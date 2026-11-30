@@ -13,14 +13,19 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import stat
 import subprocess
 import sys
+import time
 import uuid
 
 VERSION = 1
 MAX_BYTES = 1024 * 1024
 MAX_STATE = 16 * MAX_BYTES
+MAX_LIST = 100
+LOCK_TIMEOUT = 5
 SYSTEMCTL = "/usr/bin/systemctl"
 SYSTEMD_RUN = "/usr/bin/systemd-run"
 LOGINCTL = "/usr/bin/loginctl"
@@ -143,16 +148,50 @@ def identity(path, executable=False):
 
 
 def invoke(argv, timeout=30):
-    """All callers construct fixed argv; diagnostics never echo child output."""
+    """Read at most cap + 1 bytes; kill/reap the command on cap or deadline.
+
+    All callers construct fixed argv; diagnostics never echo child output.
+    A separate process group also bounds commands whose descendants retain stdout.
+    """
+    deadline = time.monotonic() + timeout
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        raise Refusal("command_unavailable", "Required local executable is unavailable.")
+    complete = False
+    try:
+        output = bytearray()
+        with selectors.DefaultSelector() as reader:
+            os.set_blocking(proc.stdout.fileno(), False)
+            reader.register(proc.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not reader.select(remaining):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                block = os.read(proc.stdout.fileno(), min(65536, MAX_BYTES + 1 - len(output)))
+                if not block:
+                    break
+                output.extend(block)
+                require(len(output) <= MAX_BYTES, "output_limit", "Local command output exceeded the limit.")
+        proc.wait(timeout=max(0, deadline - time.monotonic()))
+        complete = True
+        try:
+            return proc.returncode, output.decode("utf-8", errors="strict")
+        except UnicodeError:
+            raise Refusal("invalid_command_output", "Local command output was not valid UTF-8.")
     except subprocess.TimeoutExpired:
         raise Refusal("command_timeout", "Local command timed out; dispatch may be uncertain.")
     except OSError:
-        raise Refusal("command_unavailable", "Required local executable is unavailable.")
-    require(len(proc.stdout) <= MAX_BYTES, "output_limit", "Local command output exceeded the limit.")
-    return proc.returncode, proc.stdout.decode("utf-8", errors="strict")
+        raise Refusal("command_failed", "Local command I/O failed; dispatch may be uncertain.")
+    finally:
+        if not complete:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.stdout.close()
+        proc.wait()
 
 
 def checked(argv):
@@ -162,23 +201,31 @@ def checked(argv):
 
 
 def repository(path, github_repo):
+    # Validate the requested directory before passing it to Git.
+    fd = directory(path)
+    os.close(fd)
+    require(checked([GIT, "-C", path, "rev-parse", "--show-toplevel"]) == path,
+            "repository_root_required", "Repository must be the exact canonical worktree root.")
+    gitdir = checked([GIT, "-C", path, "rev-parse", "--absolute-git-dir"])
+    origin = checked([GIT, "-C", path, "remote", "get-url", "origin"])
+    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?", origin)
+    require(match and match[1].casefold() == github_repo.casefold(), "repository_mismatch",
+            "Origin must identify the configured GitHub owner/repository.")
+    return repository_facts(path, github_repo, gitdir)
+
+
+def repository_facts(path, github_repo, gitdir):
+    """Recheck saved filesystem identities without running Git (for list)."""
     fd = directory(path)
     try:
         info = os.fstat(fd)
     finally:
         os.close(fd)
-    require(checked([GIT, "-C", path, "rev-parse", "--show-toplevel"]) == path,
-            "repository_root_required", "Repository must be the exact canonical worktree root.")
-    gitdir = checked([GIT, "-C", path, "rev-parse", "--absolute-git-dir"])
     fd = directory(gitdir)
     try:
         gitinfo = os.fstat(fd)
     finally:
         os.close(fd)
-    origin = checked([GIT, "-C", path, "remote", "get-url", "origin"])
-    match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([^/]+/[^/]+?)(?:\.git)?", origin)
-    require(match and match[1].casefold() == github_repo.casefold(), "repository_mismatch",
-            "Origin must identify the configured GitHub owner/repository.")
     return {"path": path, "device": info.st_dev, "inode": info.st_ino,
             "gitdir": gitdir, "git_device": gitinfo.st_dev, "git_inode": gitinfo.st_ino,
             "github_repo": github_repo.casefold()}
@@ -202,10 +249,18 @@ class Store:
         return fd
 
     @contextlib.contextmanager
-    def lock(self):
-        fd = self.open("lock", os.O_RDWR | os.O_CREAT)
+    def lock(self, name="lock", shared=False):
+        fd = self.open(name, os.O_RDWR | os.O_CREAT)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            deadline = time.monotonic() + LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    require(time.monotonic() < deadline, "state_busy",
+                            "Local state lock deadline exceeded; inspect the run before another action.")
+                    time.sleep(0.01)
             yield
         finally:
             os.close(fd)
@@ -280,7 +335,7 @@ class Service:
                 "invalid_config", "Invalid machine-global runtime root identifier.")
         self.args = args
         self.binding = {"version": VERSION, "uid": os.getuid(),
-                        "repository": repository(args.repo, args.github_repo),
+                        "repository": None,
                         "maco": identity(args.maco, executable=True),
                         "machine_config": identity(args.machine_global_config),
                         "runtime_root_id": args.machine_global_runtime_root_id}
@@ -293,9 +348,77 @@ class Service:
             require(Path(trusted) != repo and repo not in Path(trusted).parents,
                     "unsafe_file", "Installed MACO and reviewed config must be outside the target worktree.")
         self.store = Store(args.state_dir)
+        self.run_id = None
+        self.request_updates = {}
+
+    def read_registry(self, snapshots=False):
+        # Caller holds only the short registry lock. No subprocesses here.
+        db = self.store.read("registry.json")
+        if db is None:
+            return {"binding": self.binding, "runs": {}, "requests": {}}
+        binding = self.binding
+        if snapshots:
+            saved = db["binding"]["repository"]
+            binding = dict(binding, repository=repository_facts(
+                self.args.repo, self.args.github_repo, saved["gitdir"]))
+        require(db.get("binding") == binding, "stale_identity",
+                "Repository, executable, config, or operator identity changed; refusing this state domain.")
+        return db
+
+    def load(self):
+        with self.store.lock():
+            self.db = self.read_registry()
+            if self.store.read("registry.json") is None:
+                self.store.write("registry.json", self.db)
+
+    def remember(self, key, fingerprint, run_id):
+        value = {"fingerprint": fingerprint, "run_id": run_id}
+        self.db["requests"][key] = value
+        self.request_updates[key] = value
 
     def save(self):
-        self.store.write("registry.json", self.db)
+        # The run lock protects this run. Merge into the latest registry so a
+        # slow command cannot overwrite another run's cancellation or request.
+        with self.store.lock():
+            latest = self.read_registry()
+            for key, value in self.request_updates.items():
+                require(latest["requests"].get(key) in (None, value), "idempotency_conflict",
+                        "request_id was already used for different input.")
+            if self.run_id is not None:
+                latest["runs"][self.run_id] = self.db["runs"][self.run_id]
+            latest["requests"].update(self.request_updates)
+            self.store.write("registry.json", latest)
+            self.db = latest
+            self.request_updates.clear()
+
+    def listing(self, request):
+        fields(request, {"limit", "after"})
+        limit = request.get("limit", MAX_LIST)
+        require(type(limit) is int and 1 <= limit <= MAX_LIST, "invalid_request",
+                "List limit must be an integer from 1 to 100.")
+        after = request.get("after")
+        require(after is None or isinstance(after, str) and RUN_ID.fullmatch(after),
+                "invalid_run_id", "List after must be a run ID.")
+        with self.store.lock(shared=True):
+            db = self.read_registry(snapshots=True)
+        ids = sorted(key for key in db["runs"] if after is None or key > after)
+        page = []
+        page_bytes = 2  # JSON array brackets; snapshots have a 512 KiB budget.
+        for run_id in ids[:limit]:
+            run = db["runs"][run_id]
+            snapshot = run.get("snapshot") or self.base_result(run)
+            item = dict(snapshot, freshness="saved_snapshot")
+            # Also bound bytes, including registries written by older versions.
+            size = len(canonical(item).encode())
+            require(size + 2 <= MAX_BYTES // 2, "output_limit",
+                    "Saved snapshot exceeds the list item limit.")
+            addition = size + bool(page)  # Comma between items.
+            if page_bytes + addition > MAX_BYTES // 2:
+                break
+            page.append(item)
+            page_bytes += addition
+        return {"runs": page, "freshness": "saved_snapshot",
+                "next_after": page[-1]["run_id"] if len(page) < len(ids) else None}
 
     def dispatch(self, request):
         require(isinstance(request, dict) and type(request.get("version")) is int
@@ -303,25 +426,22 @@ class Service:
         command = request.get("command")
         require(command in ("start", "list", "status", "cancel", "correction", "retry", "review"),
                 "invalid_command", "Unknown command.")
-        with self.store.lock():
-            self.db = self.store.read("registry.json")
-            if self.db is None:
-                self.db = {"binding": self.binding, "runs": {}, "requests": {}}
-                self.save()
-            require(self.db.get("binding") == self.binding, "stale_identity",
-                    "Repository, executable, config, or operator identity changed; refusing this state domain.")
-            if command == "start":
-                fields(request, {"request_id", "task", "issue"})
-                return self.start(request)
-            if command == "list":
-                fields(request, set())
-                return {"runs": [self.observe(run) for run in self.db["runs"].values()]}
-            fields(request, {"run_id", "request_id", "assignment_id"} if command == "review"
-                   else {"run_id", "request_id"} if command == "retry"
-                   else {"run_id", "text"} if command == "correction" else {"run_id"})
-            run_id = request.get("run_id")
-            require(isinstance(run_id, str) and RUN_ID.fullmatch(run_id), "invalid_run_id", "Invalid run ID.")
+        if command == "list":
+            return self.listing(request)
+        # Live identity probes precede locks; list never invokes a subprocess.
+        self.binding["repository"] = repository(self.args.repo, self.args.github_repo)
+        if command == "start":
+            fields(request, {"request_id", "task", "issue"})
+            return self.start(request)
+        fields(request, {"run_id", "request_id", "assignment_id"} if command == "review"
+               else {"run_id", "request_id"} if command == "retry"
+               else {"run_id", "text"} if command == "correction" else {"run_id"})
+        run_id = request.get("run_id")
+        require(isinstance(run_id, str) and RUN_ID.fullmatch(run_id), "invalid_run_id", "Invalid run ID.")
+        with self.store.lock(run_id + ".lock"):
+            self.load()
             require(run_id in self.db["runs"], "unknown_run", "Run is not owned by this service state domain.")
+            self.run_id = run_id
             run = self.db["runs"][run_id]
             if command == "status":
                 return self.observe(run)
@@ -335,18 +455,23 @@ class Service:
                                              "assignment_id": assignment})
             if command == "retry":
                 return self.retry(request, run)
-            status = self.observe(run)
+            # Optional MACO enrichment must happen after the verified stop.
+            status = self.observe(run, enrich=False)
             if status["state"] == "running":
                 attempt = run["attempts"][-1]
-                # Recheck InvocationID immediately before stop; never address a PID.
-                require(self.unit(attempt) is not None, "uncertain_unit",
+                props = self.unit(attempt)
+                require(props is not None, "uncertain_unit",
                         "Unit disappeared before cancellation; no stop was sent.")
-                code, _ = invoke([SYSTEMCTL, "--user", "stop", "--", attempt["unit"]], timeout=45)
-                require(code == 0, "cancel_failed", "systemd did not confirm stopping this run's unit.")
-                attempt["stop_confirmed"] = True
-                self.save()
-                return self.observe(run)
-            return status
+                # No registry lock or disk I/O between identity recheck and stop.
+                status = self.record_observation(run, props, persist=False)
+                if status["state"] == "running":
+                    code, _ = invoke([SYSTEMCTL, "--user", "stop", "--", attempt["unit"]], timeout=45)
+                    require(code == 0, "cancel_failed", "systemd did not confirm stopping this run's unit.")
+                    attempt["stop_confirmed"] = True
+                    status = self.record_observation(run, None)
+                else:
+                    self.save()
+            return self.enrich(run, status)
 
     def start(self, request):
         require(("task" in request) != ("issue" in request), "invalid_request",
@@ -381,17 +506,26 @@ class Service:
         return key, fingerprint, old
 
     def launch(self, request, payload):
-        key, fingerprint, old = self.request_key(request, payload)
-        if old:
-            return self.observe(self.db["runs"][old["run_id"]])
-        # Duplicate task/issue/review starts deduplicate even with another request_id.
-        for run in self.db["runs"].values():
-            if run["fingerprint"] == fingerprint:
-                self.db["requests"][key] = {"fingerprint": fingerprint, "run_id": run["run_id"]}
-                self.save()
-                return self.observe(run)
+        # Equal payloads serialize through lookup and durable reservation without
+        # blocking other runs. Request-ID conflicts are rechecked by save().
+        with self.store.lock("launch-" + digest(payload) + ".lock"):
+            self.load()
+            key, fingerprint, old = self.request_key(request, payload)
+            existing = old["run_id"] if old else next((
+                run["run_id"] for run in self.db["runs"].values()
+                if run["fingerprint"] == fingerprint), None)
+            run_id = existing or "wb-" + uuid.uuid4().hex
+            with self.store.lock(run_id + ".lock"):
+                self.load()
+                self.run_id = run_id
+                if existing:
+                    self.remember(key, fingerprint, run_id)
+                    self.save()
+                    return self.observe(self.db["runs"][run_id])
+                return self.launch_new(payload, key, fingerprint, run_id)
+
+    def launch_new(self, payload, key, fingerprint, run_id):
         self.preflight()
-        run_id = "wb-" + uuid.uuid4().hex
         run = {"run_id": run_id, "kind": payload["kind"], "fingerprint": fingerprint, "attempts": []}
         if payload["kind"] == "review":
             source = self.maco_status(payload["source_run_id"])
@@ -415,7 +549,7 @@ class Service:
                  "--machine-global-config", self.args.machine_global_config,
                  "--machine-global-runtime-root-id", self.args.machine_global_runtime_root_id, "--json"]
         self.db["runs"][run_id] = run
-        self.db["requests"][key] = {"fingerprint": fingerprint, "run_id": run_id}
+        self.remember(key, fingerprint, run_id)
         return self.submit(run, argv)
 
     def preflight(self):
@@ -430,6 +564,7 @@ class Service:
                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                    "invocation_id": None, "phase": "dispatch_uncertain", "stop_confirmed": False}
         run["attempts"].append(attempt)
+        run["snapshot"] = self.base_result(run)
         self.save()  # durable before side effects: never automatically resubmit
         argv = [SYSTEMD_RUN, "--user", "--quiet", "--unit=" + attempt["unit"],
                 "--description=" + attempt["description"], "--service-type=exec",
@@ -470,7 +605,10 @@ class Service:
         return props
 
     def maco_status(self, run_id):
-        code, raw = invoke([self.args.maco, "supervise", "status", run_id, "--repo", self.args.repo, "--json"])
+        try:
+            code, raw = invoke([self.args.maco, "supervise", "status", run_id, "--repo", self.args.repo, "--json"])
+        except Refusal as error:
+            return {"available": False, "error": error.code}
         if code:
             return {"available": False, "command_exit_code": code}
         try:
@@ -489,15 +627,41 @@ class Service:
                     "final_report_exists": report.get("final_report_exists") is True,
                     "source_report_success": success if type(success) is bool else None,
                     "runtime": runtime}
-        except (ValueError, Refusal):
+        except (ValueError, Refusal, RecursionError):
             return {"available": False, "error": "invalid_maco_status"}
 
-    def observe(self, run):
+    def base_result(self, run):
+        attempt = run["attempts"][-1]
+        result = {"run_id": run["run_id"], "kind": run["kind"], "unit": attempt["unit"],
+                  "attempt": len(run["attempts"]), "state": "unknown", "terminal": False}
+        # Older registries may have durable terminal facts without a snapshot.
+        if attempt.get("last_terminal"):
+            result.update(attempt["last_terminal"])
+        if attempt["stop_confirmed"]:
+            result.update(state="stopped", terminal=True, stop_confirmed=True)
+        if "submission_exit_code" in attempt:
+            result["submission_exit_code"] = attempt["submission_exit_code"]
+        if result["state"] == "unknown":
+            result["reason"] = "dispatch_unconfirmed_or_unit_lost_no_automatic_relaunch"
+        result.update(observed_at=None, maco_observed_at=None,
+                      maco={"available": False, "error": "not_queried"})
+        return result
+
+    def observe(self, run, enrich=True):
         attempt = run["attempts"][-1]
         props = self.unit(attempt)
+        result = self.record_observation(run, props)
+        return self.enrich(run, result) if enrich else result
+
+    def record_observation(self, run, props, persist=True):
+        attempt = run["attempts"][-1]
         result = {"run_id": run["run_id"], "kind": run["kind"], "unit": attempt["unit"],
                   "attempt": len(run["attempts"]), "state": "unknown", "terminal": False}
         if props:
+            # Only bounded manager facts are projected into saved/client status.
+            for name in ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus"):
+                require(re.fullmatch(r"[A-Za-z0-9_-]{0,128}", props.get(name, "")) is not None,
+                        "invalid_unit_status", "Invalid systemd execution facts.")
             attempt["phase"] = "observed"
             active, sub = props.get("ActiveState"), props.get("SubState")
             result.update(active_state=active, sub_state=sub, service_result=props.get("Result"),
@@ -521,7 +685,19 @@ class Service:
             result["submission_exit_code"] = attempt["submission_exit_code"]
         if result["state"] == "unknown":
             result["reason"] = "dispatch_unconfirmed_or_unit_lost_no_automatic_relaunch"
+        result.update(observed_at=time.time(), maco_observed_at=None, freshness="refreshed",
+                      maco={"available": False, "error": "not_queried"})
+        run["snapshot"] = dict(result)
+        # Persist real terminal/stop facts before optional MACO work can time out,
+        # fail, or be interrupted after the manager garbage-collects the unit.
+        if persist:
+            self.save()
+        return result
+
+    def enrich(self, run, result):
         result["maco"] = self.maco_status(run["run_id"])
+        result["maco_observed_at"] = time.time()
+        run["snapshot"] = dict(result)
         self.save()
         return result
 
@@ -534,7 +710,7 @@ class Service:
         require(status["terminal"] and status["maco"].get("lifecycle") == "resumable",
                 "retry_unavailable", "Only terminal runs with a MACO resumable finalization checkpoint can retry.")
         self.preflight()
-        self.db["requests"][key] = {"fingerprint": fingerprint, "run_id": run["run_id"]}
+        self.remember(key, fingerprint, run["run_id"])
         return self.submit(run, ["supervise", "resume", run["run_id"], "--repo", self.args.repo, "--json"])
 
 
