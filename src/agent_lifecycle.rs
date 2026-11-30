@@ -1009,6 +1009,39 @@ impl AgentRegistry {
         Ok(inspections)
     }
 
+    /// Keep native steering authorization and its transport write inside the
+    /// same registry lock as registration/removal. This reader never prunes
+    /// historical records or promotes their historical launch authority.
+    pub(crate) fn with_current_assignment<T>(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        body: impl FnOnce(&AgentProcessRecord) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let root = SafeRoot::open_or_create(self.repo.join(".maco").join("agents"))?;
+        let lock = KernelStateLock::acquire_direct(&root, REGISTRY_LOCK)?;
+        let state = read_state(&root, &self.repo)?;
+        let mut matches = state
+            .processes
+            .iter()
+            .filter(|record| record.run_id == run_id && record.task_id == task_id);
+        let Some(process) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some()
+            || !matches!(
+                process_state(process.pid, &process.process_start_time),
+                Ok(ProcessIdentityState::Live)
+            )
+        {
+            return Ok(None);
+        }
+        lock.verify_direct_binding(&root)?;
+        let result = body(process);
+        lock.verify_direct_binding(&root)?;
+        result.map(Some)
+    }
+
     pub fn unregister(&self, pid: u32, start_time: &str) -> Result<()> {
         self.remove_identity(pid, start_time)
     }

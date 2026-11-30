@@ -2,7 +2,7 @@
 
 use crate::external_agent::ExternalAgentLifecycleIdentity;
 use crate::runtime_adapter::grok_acp::{GrokAcpCorrection, GrokAcpSteering};
-use crate::steering::{SteeringAction, SteeringOutcome, SteeringPlane};
+use crate::steering::{SteeringAction, SteeringOutcome, SteeringPlane, SteeringProcessGeneration};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ pub(crate) struct GrokAcpSteeringBridge {
     run_id: String,
     assignment_id: String,
     in_flight_action_id: Option<String>,
+    transport_process: Option<SteeringProcessGeneration>,
 }
 
 impl GrokAcpSteeringBridge {
@@ -26,16 +27,55 @@ impl GrokAcpSteeringBridge {
             run_id: identity.run_id.clone(),
             assignment_id: identity.task_id.clone(),
             in_flight_action_id: None,
+            transport_process: None,
         })
     }
 
+    pub(crate) fn bind_transport(
+        &mut self,
+        process: Option<&crate::agent_lifecycle::AgentProcessRecord>,
+    ) {
+        self.transport_process = process
+            .filter(|process| {
+                process.run_id == self.run_id
+                    && process.task_id == self.assignment_id
+                    && process.repo == self.plane.repo()
+            })
+            .map(SteeringProcessGeneration::from_process);
+    }
+
     pub(crate) fn finalize_after_child_exit(&self) -> Result<()> {
-        self.plane
-            .finalize_assignment_execution_pending(&self.run_id, &self.assignment_id)
+        self.plane.finalize_assignment_execution_pending(
+            &self.run_id,
+            &self.assignment_id,
+            self.transport_process.as_ref(),
+        )
     }
 }
 
 impl GrokAcpSteering for GrokAcpSteeringBridge {
+    fn deliver<T>(
+        &mut self,
+        action_id: &str,
+        write: impl FnOnce() -> Result<T, crate::runtime_adapter::grok_acp::GrokAcpError>,
+    ) -> Result<T, crate::runtime_adapter::grok_acp::GrokAcpError> {
+        use crate::runtime_adapter::grok_acp::GrokAcpError;
+        self.plane
+            .with_process_delivery(
+                &self.run_id,
+                &self.assignment_id,
+                action_id,
+                self.transport_process.as_ref(),
+                write,
+            )
+            .map_err(|error| GrokAcpError::Transport {
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| GrokAcpError::Transport {
+                message: "steering process generation changed".into(),
+            })?
+    }
+
     fn next_correction(&mut self) -> Result<Option<GrokAcpCorrection>, String> {
         if self.in_flight_action_id.is_some() {
             return Ok(None);
@@ -58,6 +98,16 @@ impl GrokAcpSteering for GrokAcpSteeringBridge {
         ordered.sort_by(|left, right| left.action_id.cmp(&right.action_id));
 
         for directive in ordered {
+            // A predecessor's still-draining transport must not consume or
+            // refuse a successor's mailbox entries for the same assignment.
+            if let (Some(expected), Some(transport)) = (
+                directive.expected_process.as_ref(),
+                self.transport_process.as_ref(),
+            ) {
+                if expected != transport {
+                    continue;
+                }
+            }
             if !matches!(
                 directive.outcome,
                 SteeringOutcome::Pending | SteeringOutcome::Delivered
@@ -68,7 +118,7 @@ impl GrokAcpSteering for GrokAcpSteeringBridge {
                 continue;
             }
             match &directive.action {
-                SteeringAction::InjectCorrectiveInput { message } => {
+                SteeringAction::InjectCorrectiveInput { message, .. } => {
                     if directive.outcome != SteeringOutcome::Delivered {
                         continue;
                     }
@@ -137,6 +187,7 @@ mod tests {
     use crate::process_runner::WorkspaceAccess;
     use crate::runtime_adapter::{RuntimeAdapterConfig, RuntimeId};
     use crate::steering::{SteeringActor, SteeringRequest, STEERING_REQUEST_VERSION};
+
     use anyhow::{bail, Context, Result};
     use git2::Repository;
     use std::{
@@ -145,6 +196,67 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn predecessor_transport_cannot_consume_or_finalize_successor_mailbox() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        init_git_repo(temp.path())?;
+        let plane = SteeringPlane::open(temp.path())?;
+        let now = plane.current_unix_ms()?;
+        let successor = SteeringProcessGeneration {
+            pid: 42,
+            process_start_time: "linux-v2:42:00000000-0000-0000-0000-000000000000:10".into(),
+            launch_timestamp_ms: 2,
+        };
+        let predecessor = SteeringProcessGeneration {
+            pid: 41,
+            process_start_time: "linux-v2:41:00000000-0000-0000-0000-000000000000:9".into(),
+            launch_timestamp_ms: 1,
+        };
+        // Owned authenticated mailbox fixture only. This is not a provider
+        // application receipt; the test never invokes a transport write.
+        let request = SteeringRequest {
+            version: STEERING_REQUEST_VERSION,
+            action_id: "act-successor".into(),
+            run_id: "run-generation".into(),
+            assignment_id: "task-generation".into(),
+            actor: SteeringActor::Operator {
+                agent_id: "operator".into(),
+            },
+            action: SteeringAction::InjectCorrectiveInput {
+                message: "successor correction".into(),
+                expected_process: Some(successor.clone()),
+            },
+            deadline_unix_ms: now + 60_000,
+        };
+        plane.record_delivered_fixture(&request, now)?;
+        let mut bridge = GrokAcpSteeringBridge {
+            plane: plane.clone(),
+            run_id: "run-generation".into(),
+            assignment_id: "task-generation".into(),
+            in_flight_action_id: None,
+            transport_process: Some(predecessor),
+        };
+        assert!(bridge
+            .next_correction()
+            .map_err(anyhow::Error::msg)?
+            .is_none());
+        bridge.finalize_after_child_exit()?;
+        let records = plane.evidence("run-generation")?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].outcome, SteeringOutcome::Delivered);
+        assert!(!records[0].steered);
+        bridge.transport_process = Some(successor);
+        assert_eq!(
+            bridge
+                .next_correction()
+                .map_err(anyhow::Error::msg)?
+                .unwrap()
+                .action_id,
+            "act-successor"
+        );
+        Ok(())
+    }
 
     const GROK_ACP_STEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
     const PERMANENT_CONTROL_ROOTS: &[&str] = &[".maco", ".maco-cache", ".codex"];
@@ -341,6 +453,7 @@ while True:
     }
 
     fn operator_inject(
+        plane: &SteeringPlane,
         run_id: &str,
         assignment_id: &str,
         action_id: &str,
@@ -357,6 +470,18 @@ while True:
                 agent_id: "operator".to_string(),
             },
             action: SteeringAction::InjectCorrectiveInput {
+                expected_process: Some(SteeringProcessGeneration::from_process(
+                    &AgentRegistry::open(plane.repo())
+                        .expect("registry")
+                        .inspect()
+                        .expect("inspect")
+                        .into_iter()
+                        .find(|row| {
+                            row.process.run_id == run_id && row.process.task_id == assignment_id
+                        })
+                        .expect("fixture process")
+                        .process,
+                )),
                 message: message.to_string(),
             },
             deadline_unix_ms: now_unix_ms
@@ -421,6 +546,7 @@ while True:
             wait_for_signal(&signal, readiness_deadline)?;
             let now = operator_plane.current_unix_ms()?;
             let request = operator_inject(
+                &operator_plane,
                 "run-steer",
                 "task-steer",
                 "act-steer",
@@ -488,6 +614,7 @@ while True:
             wait_for_signal(&signal, readiness_deadline)?;
             let now = operator_plane.current_unix_ms()?;
             let request = operator_inject(
+                &operator_plane,
                 "run-lost",
                 "task-lost",
                 "act-lost",

@@ -282,6 +282,15 @@ pub(crate) struct GrokAcpCorrection {
 pub(crate) trait GrokAcpSteering {
     fn next_correction(&mut self) -> Result<Option<GrokAcpCorrection>, String>;
     fn acknowledge(&mut self, action_id: &str) -> Result<(), String>;
+    /// The native bridge holds its process-generation authorization through
+    /// the actual transport write. Protocol fixtures have no native registry.
+    fn deliver<T>(
+        &mut self,
+        _action_id: &str,
+        write: impl FnOnce() -> Result<T, GrokAcpError>,
+    ) -> Result<T, GrokAcpError> {
+        write()
+    }
 }
 
 impl GrokAcpSteering for () {
@@ -1646,23 +1655,27 @@ fn send_session_cancel_notification<T: GrokAcpJsonLineTransport>(
     )
 }
 
-fn apply_steering_correction<T, C>(
+fn apply_steering_correction<T, C, S>(
     state: &mut ProtocolState,
     transport: &mut T,
     prompt_ctx: &mut PromptSessionContext<'_>,
     superseded: SupersededPromptState<'_>,
     correction: &GrokAcpCorrection,
     cancelled: &C,
+    steering: &mut S,
 ) -> Result<SteeringApplication, GrokAcpError>
 where
     T: GrokAcpJsonLineTransport,
     C: Fn() -> bool,
+    S: GrokAcpSteering,
 {
     validate_steering_prompt(&correction.prompt)?;
     ensure_correction_actionable(state, correction.deadline)?;
     match superseded {
         SupersededPromptState::Active { request_id } => {
-            send_session_cancel_notification(state, transport, prompt_ctx.session_id)?;
+            steering.deliver(&correction.action_id, || {
+                send_session_cancel_notification(state, transport, prompt_ctx.session_id)
+            })?;
             drain_superseded_prompt(
                 state,
                 transport,
@@ -1677,19 +1690,21 @@ where
     }
     ensure_correction_actionable(state, correction.deadline)?;
     let new_prompt_id = state.allocate_request_id()?;
-    state.send(
-        transport,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": new_prompt_id.to_value(),
-            "method": METHOD_SESSION_PROMPT,
-            "params": session_prompt_params(
-                prompt_ctx.session_id,
-                &correction.prompt,
-                prompt_ctx.output_schema,
-            )
-        }),
-    )?;
+    steering.deliver(&correction.action_id, || {
+        state.send(
+            transport,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": new_prompt_id.to_value(),
+                "method": METHOD_SESSION_PROMPT,
+                "params": session_prompt_params(
+                    prompt_ctx.session_id,
+                    &correction.prompt,
+                    prompt_ctx.output_schema,
+                )
+            }),
+        )
+    })?;
     Ok(SteeringApplication {
         prompt_request_id: new_prompt_id,
         action_id: correction.action_id.clone(),
@@ -1728,6 +1743,7 @@ where
         superseded,
         &correction,
         cancelled,
+        steering,
     )?))
 }
 
@@ -3882,6 +3898,82 @@ mod tests {
         ));
         messages.push(set_model_ack("grok-4"));
         messages
+    }
+
+    #[test]
+    fn steering_authorizes_both_cancel_and_final_prompt_writes() {
+        struct DeliveryGate {
+            inner: QueueSteering,
+            writes: usize,
+            refuse_at: Option<usize>,
+        }
+        impl GrokAcpSteering for DeliveryGate {
+            fn next_correction(&mut self) -> Result<Option<GrokAcpCorrection>, String> {
+                self.inner.next_correction()
+            }
+            fn acknowledge(&mut self, action_id: &str) -> Result<(), String> {
+                self.inner.acknowledge(action_id)
+            }
+            fn deliver<T>(
+                &mut self,
+                _action_id: &str,
+                write: impl FnOnce() -> Result<T, GrokAcpError>,
+            ) -> Result<T, GrokAcpError> {
+                self.writes += 1;
+                if self.refuse_at == Some(self.writes) {
+                    return Err(GrokAcpError::Transport {
+                        message: "fixture process generation replaced".into(),
+                    });
+                }
+                write()
+            }
+        }
+        for refuse_at in [None, Some(1), Some(2)] {
+            let mut transport = SequenceSteeringTransport::for_steering_turn(
+                steering_early_messages("sess-generation"),
+                vec![
+                    prompt_cancelled_response(4),
+                    prompt_success_response(5, "corrected"),
+                ],
+            );
+            let mut steering = DeliveryGate {
+                inner: QueueSteering {
+                    corrections: VecDeque::from([GrokAcpCorrection {
+                        action_id: "act-generation".into(),
+                        prompt: "corrected prompt".into(),
+                        deadline: Instant::now() + Duration::from_secs(30),
+                    }]),
+                    acked: Vec::new(),
+                },
+                writes: 0,
+                refuse_at,
+            };
+            let result = run_grok_acp_turn_with_steering(
+                &mut transport,
+                &GrokAcpTurn {
+                    cwd: "/tmp".into(),
+                    prompt: "original".into(),
+                    requested_model: Some("grok-4".into()),
+                    requested_effort: Some("low".into()),
+                    output_schema: None,
+                },
+                GrokAcpLimits::for_fixture_test(),
+                || false,
+                &mut steering,
+            );
+            assert_eq!(result.is_ok(), refuse_at.is_none());
+            assert_eq!(steering.writes, refuse_at.unwrap_or(2));
+            let frames: Vec<Value> = transport
+                .outbound
+                .iter()
+                .map(|line| serde_json::from_slice(line).unwrap())
+                .collect();
+            assert_eq!(
+                prompt_frame_indices(&frames).len(),
+                if refuse_at.is_none() { 2 } else { 1 }
+            );
+            assert_eq!(steering.inner.acked.len(), usize::from(refuse_at.is_none()));
+        }
     }
 
     #[test]

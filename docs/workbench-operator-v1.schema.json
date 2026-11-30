@@ -71,8 +71,7 @@
                         "additionalProperties": false,
                         "properties": {
                           "assignment_id": {
-                            "type": "string",
-                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                            "$ref": "#/$defs/NativeEvidenceIdentifier"
                           },
                           "checkpoint_state": {
                             "enum": [
@@ -113,8 +112,7 @@
                         "additionalProperties": false,
                         "properties": {
                           "assignment_id": {
-                            "type": "string",
-                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                            "$ref": "#/$defs/NativeEvidenceIdentifier"
                           },
                           "checkpoint_state": {
                             "type": "null"
@@ -164,12 +162,10 @@
             "additionalProperties": false,
             "properties": {
               "assignment_id": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                "$ref": "#/$defs/NativeEvidenceIdentifier"
               },
               "auditor_id": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                "$ref": "#/$defs/NativeEvidenceIdentifier"
               },
               "qualified": {
                 "type": "boolean"
@@ -641,6 +637,16 @@
           }
         }
       ]
+    },
+    "NativeEvidenceIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,512}$",
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      }
     }
   }
 }

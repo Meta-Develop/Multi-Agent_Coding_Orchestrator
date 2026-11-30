@@ -135,6 +135,108 @@ class OperatorTests(unittest.TestCase):
         self.assertTrue(self.correct(target)[1]["result"]["steered"])
         self.assertEqual(len(self.calls("steer", "submit")), 1)
 
+    def test_native_request_keeps_generation_after_recheck_and_reservation(self):
+        target = self.live()["correction_target"]
+        generation = {key: self.agents[0][key] for key in (
+            "pid", "process_start_time", "launch_timestamp_ms")}
+        original = self.host.respond
+
+        def respond(argv):
+            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+                # This interval was previously uncovered: Workbench has already
+                # rechecked and durably reserved, but native dispatch is pending.
+                self.assertTrue(any(row["state"] == "dispatch_uncertain" for row in self.db()["actions"].values()))
+                self.agents[0]["process_start_time"] = "replacement-after-reservation"
+                native = json.loads(Path(argv[3]).read_text())
+                self.assertIn("--require-process-generation", argv)
+                self.assertEqual(native["action"]["expected_process"], generation)
+                result = original(argv)
+                # Model the native generation guard, never a provider receipt.
+                self.evidence.append(dict(self.evidence[-1], event="refuse", outcome="refused", steered=False))
+                result.returncode = 1
+                return result
+            return original(argv)
+
+        self.host.respond = respond
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "refused")
+        self.assertFalse(reply["result"]["steered"])
+        self.assertNotIn("process_start_time", json.dumps(reply))
+        self.assertEqual(self.correct(target)[1]["result"], reply["result"])
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_older_native_binary_cannot_ignore_generation_and_fabricate_receipt(self):
+        target = self.live()["correction_target"]
+        original = self.host.respond
+
+        def respond(argv):
+            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+                self.assertIn("--require-process-generation", argv)
+                # Older clap rejects the flag before reading/submitting JSON.
+                return action_tests.subprocess.CompletedProcess(argv, 2, b"")
+            return original(argv)
+
+        self.host.respond = respond
+        self.assertEqual(self.correct(target)[1]["error"]["code"], "native_unavailable")
+        code, replay = self.correct(target)
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(replay["result"]["outcome"], "unknown")
+        self.assertFalse(replay["result"]["steered"])
+        self.assertFalse(replay["result"]["evidence_available"])
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_generated_auditor_ids_follow_native_consumer_bound_and_preserve_status(self):
+        self.prepare()
+        cases = json.loads((Path(__file__).resolve().parents[2] /
+                           "fixtures/operator-evidence/auditor-id-bounds.json").read_text())
+        for case in cases:
+            with self.subTest(case=case):
+                assignment = "w" * case["assignment_bytes"]
+                auditor = assignment + "-review-auditor-lens-" + str(case["lens_index"])
+                self.assertEqual(len(auditor), case["auditor_bytes"])
+                value = evidence()
+                value["progress"] = {"source": "authenticated_final_report", "assignments": [
+                    {"assignment_id": assignment, "checkpoint_state": None, "report_status": "succeeded"}]}
+                row = {"assignment_id": assignment, "auditor_id": auditor, "qualified": True,
+                       "status": "succeeded", "outcome": "accept", "rejection_kind": None}
+                value["independent_review"] = [row]
+                self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+                # Independently accepted review is descriptive; source failure
+                # and native lifecycle remain authoritative.
+                self.final.update(success=False, accepted=False, rejected=True, status="failed")
+                result = self.status()
+                self.assertTrue(result["maco"]["available"])
+                self.assertEqual(result["maco"]["lifecycle"], "finalized")
+                self.assertIs(result["maco"]["source_report_success"], False)
+                projected = result["maco"]["operator_evidence"]
+                self.assertEqual(projected["independent_review"], [row] if case["native_consumer_accepts"] else [])
+                self.assertEqual(projected["progress"]["assignments"],
+                                 value["progress"]["assignments"] if len(assignment) <= 512 else [])
+                self.assertEqual(projected["truncated"], not case["native_consumer_accepts"])
+                self.assertNotIn("persistence", result)
+
+    def test_unsupported_evidence_ids_preserve_denial_and_other_rows(self):
+        self.prepare()
+        value = evidence()
+        valid = {"assignment_id": "worker-1", "auditor_id": "_native-auditor",
+                 "qualified": True, "status": "succeeded", "outcome": "accept", "rejection_kind": None}
+        value["independent_review"] = [valid] + [dict(valid, auditor_id=bad) for bad in (
+            ".", "..", "a/b", "a b", "雪", "a" * 513, None)]
+        self.host.statuses[self.run["run_id"]] = {"lifecycle": "interrupted", "final_report_exists": False,
+            "resume_gate_denial": denial(self.run["run_id"]), "operator_evidence": value}
+        result = self.status()
+        self.assertTrue(result["maco"]["available"])
+        self.assertEqual(result["maco"]["lifecycle"], "interrupted")
+        self.assertEqual(result["maco"]["resume_gate_denial"]["reason"]["denial"], "integrity_failure")
+        self.assertEqual(result["maco"]["supported_next_action"], "inspect_authenticated_checkpoint")
+        projected = result["maco"]["operator_evidence"]
+        self.assertEqual(projected["progress"], evidence()["progress"])
+        self.assertEqual(projected["independent_review"], [valid])
+        self.assertTrue(projected["truncated"])
+        self.assertFalse(result["correction"]["available"])
+        self.assertIsNone(result["maco"]["source_report_success"])
+
     def test_native_refusal_stays_refused_even_after_eligible_target_and_synchronous_ack(self):
         target = self.live()["correction_target"]
         original = self.host.respond
@@ -174,10 +276,10 @@ class OperatorTests(unittest.TestCase):
         value = evidence()
         value["progress"]["source"] = "authenticated_final_report"
         value["progress"]["assignments"] = [
-            {"assignment_id": "w" + str(i) + "a" * 120, "checkpoint_state": None,
+            {"assignment_id": "w" + str(i) + "a" * (488 - len(str(i))), "checkpoint_state": None,
              "report_status": "succeeded"} for i in range(64)]
         value["independent_review"] = [
-            {"assignment_id": row["assignment_id"], "auditor_id": "r" + str(i) + "a" * 120,
+            {"assignment_id": row["assignment_id"], "auditor_id": row["assignment_id"] + "-review-auditor-lens-" + str(i),
              "qualified": False, "status": "succeeded", "outcome": None, "rejection_kind": None}
             for i, row in enumerate(value["progress"]["assignments"])]
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
@@ -262,8 +364,8 @@ class OperatorTests(unittest.TestCase):
     def test_observation_race_before_reservation_refuses(self):
         target = self.live()["correction_target"]
         original = S.Service.correction_targets
-        def raced(service, run, observation, maco):
-            value = original(service, run, observation, maco)
+        def raced(service, run, observation, maco, processes=None):
+            value = original(service, run, observation, maco, processes)
             path = self.state / (run["run_id"] + ".attempt-1.json")
             saved = json.loads(path.read_text())
             saved["revision"] = "new-observation"
