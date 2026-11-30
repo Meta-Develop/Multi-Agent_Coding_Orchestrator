@@ -770,7 +770,11 @@ pub(crate) fn exchange(
     let execution = state.resolve(route.as_ref())?;
     // A raw renderer route handle is not durable recovery authority. Require
     // the original verified domain on every operation except initial discovery.
-    if !matches!(request, SessionRequest::List { after: None, .. }) && binding.is_none() {
+    if !matches!(
+        request,
+        SessionRequest::List { after: None, .. } | SessionRequest::InboxScan { .. }
+    ) && binding.is_none()
+    {
         return Err(failure("unbound_request", "This request has no verified service binding. Preserve legacy recovery data and investigate with operator tools; do not replay it.", false));
     }
     if let Some(expected) = &binding {
@@ -1546,6 +1550,40 @@ mod inbox_revision_tests {
         cases.push(changed);
         for value in cases {
             assert!(decode(&serde_json::to_vec(&value).unwrap(), Some(0), &request).is_err());
+        }
+    }
+    #[test]
+    fn revision_response_requires_exact_project_observation_and_valid_run_identities() {
+        let observation = format!("ci-{}", "a".repeat(64));
+        let request = SessionRequest::InboxRevision {
+            project_path: "/repo".into(),
+            observation_id: observation.clone(),
+            request_id: observation.clone(),
+        };
+        let good = json!({"version":1,"ok":true,"capabilities":{},"result":{
+            "project_path":"/repo","observation_id":observation,"state":"submitted_unconfirmed",
+            "run":{"run_id":format!("wb-{}", "1".repeat(32)),"native_run_id":format!("wb-{}", "2".repeat(32)),
+                "kind":"task","attempt":1,"state":"running","terminal":false,"maco":{"available":false}}
+        }});
+        let response = decode(&serde_json::to_vec(&good).unwrap(), Some(0), &request).unwrap();
+        assert_eq!(response.inbox_revision.unwrap().observation_id, observation);
+        for (pointer, value) in [
+            ("/result/project_path", json!("/foreign")),
+            (
+                "/result/observation_id",
+                json!(format!("ci-{}", "b".repeat(64))),
+            ),
+            ("/result/state", json!("accepted")),
+            ("/result/run/run_id", json!("arbitrary")),
+            ("/result/run/native_run_id", json!("wb-; command")),
+            ("/result/run/attempt", json!(0)),
+        ] {
+            let mut changed = good.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                decode(&serde_json::to_vec(&changed).unwrap(), Some(0), &request).is_err(),
+                "{pointer}"
+            );
         }
     }
     #[test]

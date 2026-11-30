@@ -1,5 +1,10 @@
-import { discoverSessionRoutes, runOutcome } from '@/lib/sessions'
-import type { RouteDiscovery } from '@/lib/sessions'
+import {
+  discoverSessionRoutes,
+  runOutcome,
+  sameSessionBinding,
+  validSessionBinding,
+} from '@/lib/sessions'
+import type { RouteDiscovery, SessionBinding } from '@/lib/sessions'
 import {
   ciReason,
   inboxWorkflow,
@@ -7,7 +12,11 @@ import {
   rememberedInboxRevision,
   forgetInboxRevision,
 } from '@/lib/tauri'
-import type { InboxObservation, InboxRevision } from '@/lib/tauri'
+import type {
+  InboxObservation,
+  InboxRevision,
+  PendingInboxRevision,
+} from '@/lib/tauri'
 import { useEffect, useRef, useState } from 'react'
 import { workbenchInbox } from '@/lib/tauri'
 import type { WorkbenchProjectInbox } from '@/types/workbench'
@@ -124,18 +133,23 @@ export function FailedCIInbox({
   const [route, setRoute] = useState('')
   const [observation, setObservation] = useState<InboxObservation | null>(null)
   const [revision, setRevision] = useState<InboxRevision | null>(null)
-  const [submitted, setSubmitted] = useState<string | null>(null)
+  const [binding, setBinding] = useState<SessionBinding | null>(null)
+  const [submitted, setSubmitted] = useState<PendingInboxRevision | null>(null)
   const [refused, setRefused] = useState(false)
   const [reason, setReason] = useState('')
   const [pending, setPending] = useState(false)
   const inFlight = useRef(false)
   const generation = useRef(0)
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    setObservation(null)
+    setBinding(null)
+    setSubmitted(null)
+    setRevision(null)
+    setRefused(false)
+    return () => {
       generation.current += 1
-    },
-    [projectHandle, route],
-  )
+    }
+  }, [projectHandle, route])
   async function perform(operation: () => Promise<void>) {
     if (inFlight.current) return
     inFlight.current = true
@@ -160,6 +174,7 @@ export function FailedCIInbox({
   async function read() {
     const expected = generation.current
     setObservation(null)
+    setBinding(null)
     setReason('')
     try {
       const value = await inboxWorkflow(
@@ -168,7 +183,13 @@ export function FailedCIInbox({
         { command: 'scan' },
       )
       if (expected !== generation.current) return
-      if (value.inbox) setSubmitted(rememberedInboxRevision(value.inbox))
+      if (!validSessionBinding(value.binding)) throw { code: 'unbound_request' }
+      const saved = value.inbox ? rememberedInboxRevision(value.inbox) : null
+      const original = submitted ?? saved
+      if (original && !sameSessionBinding(original.binding, value.binding))
+        throw { code: 'service_mismatch' }
+      setSubmitted(original)
+      setBinding(value.binding)
       setObservation(value.inbox ?? null)
       if (!value.inbox) setReason('Verified CI observation unavailable.')
     } catch (error) {
@@ -182,8 +203,16 @@ export function FailedCIInbox({
     setReason('')
     try {
       if (!observation) throw new Error('Missing workspace observation')
-      rememberInboxRevision(observation, observationId)
-      setSubmitted(observationId)
+      const original = submitted ?? { observation_id: observationId, binding }
+      if (
+        !validSessionBinding(original.binding) ||
+        !sameSessionBinding(original.binding, binding)
+      )
+        throw { code: 'unbound_request' }
+      if (original.observation_id !== observationId)
+        throw { code: 'service_mismatch' }
+      rememberInboxRevision(observation, observationId, original.binding)
+      setSubmitted({ observation_id: observationId, binding: original.binding })
       setRefused(false)
       const value = await inboxWorkflow(
         projectHandle,
@@ -192,6 +221,7 @@ export function FailedCIInbox({
           command: 'revision',
           observation_id: observationId,
           request_id: observationId,
+          binding: original.binding,
         },
       )
       if (expected !== generation.current) return
@@ -312,14 +342,16 @@ export function FailedCIInbox({
                     pending ||
                     !item.requestable ||
                     !item.observation_id ||
-                    (!!submitted && submitted !== item.observation_id)
+                    !binding ||
+                    (!!submitted &&
+                      submitted.observation_id !== item.observation_id)
                   }
                   onClick={() =>
                     item.observation_id &&
                     void perform(() => request(item.observation_id!))
                   }
                 >
-                  {submitted === item.observation_id
+                  {submitted && submitted.observation_id === item.observation_id
                     ? 'Reconcile revision request'
                     : 'Request revision'}
                 </button>
@@ -330,11 +362,15 @@ export function FailedCIInbox({
       )}
       {submitted &&
         observation &&
-        !observation.items.some((i) => i.observation_id === submitted) && (
+        !observation.items.some(
+          (i) => i.observation_id === submitted.observation_id,
+        ) && (
           <button
             className="btn"
-            disabled={disabled || pending || !route}
-            onClick={() => void perform(() => request(submitted))}
+            disabled={disabled || pending || !route || !binding}
+            onClick={() =>
+              void perform(() => request(submitted.observation_id))
+            }
           >
             Reconcile original revision request
           </button>

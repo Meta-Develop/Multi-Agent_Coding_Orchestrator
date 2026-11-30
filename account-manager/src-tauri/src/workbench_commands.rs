@@ -122,10 +122,11 @@ pub async fn workbench_inbox(
 #[derive(serde::Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InboxAction {
-    Scan,
+    Scan {},
     Revision {
         observation_id: String,
         request_id: String,
+        binding: crate::session_routes::SessionBinding,
     },
 }
 
@@ -149,20 +150,24 @@ pub async fn workbench_inbox_workflow(
         )
     })?;
     use crate::session_client::SessionRequest;
-    let request = match action {
-        InboxAction::Scan => SessionRequest::InboxScan { project_path },
+    let (request, binding) = match action {
+        InboxAction::Scan {} => (SessionRequest::InboxScan { project_path }, None),
         InboxAction::Revision {
             observation_id,
             request_id,
-        } => SessionRequest::InboxRevision {
-            project_path,
-            observation_id,
-            request_id,
-        },
+            binding,
+        } => (
+            SessionRequest::InboxRevision {
+                project_path,
+                observation_id,
+                request_id,
+            },
+            Some(binding),
+        ),
     };
     let sessions = sessions.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::session_client::exchange(request, Some(route), &sessions)
+        crate::session_client::exchange(request, Some(route), binding, &sessions)
     })
     .await
     .map_err(|_| {

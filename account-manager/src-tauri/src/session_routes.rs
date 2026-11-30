@@ -380,6 +380,134 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
+    fn inbox_scan_binds_and_revision_checks_original_domain_before_dispatch() {
+        use crate::session_client::{exchange, SessionRequest};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("fixture-client");
+        let marker = temp.path().join("requests");
+        let dispatches = temp.path().join("dispatches");
+        let identity = temp.path().join("identity");
+        let service = format!("s-{}", "a".repeat(64));
+        std::fs::write(&identity, &service).unwrap();
+        // Only this bounded local fixture is executable. No SSH, GitHub or
+        // provider process runs. The service identity gate precedes dispatch.
+        std::fs::write(&executable, format!(r#"#!/usr/bin/python3
+import json,sys
+r=json.load(sys.stdin)
+with open({marker:?}, 'a') as f: f.write(json.dumps(r)+'\n')
+with open({identity:?}) as f: service=f.read()
+body={{'version':1,'ok':True,'service_id':service,'capabilities':{{}}}}
+if r.get('expected_service_id',service)!=service:
+    body.update(ok=False,error={{'code':'service_mismatch','message':'fixture mismatch'}})
+    print(json.dumps(body))
+    sys.exit(1)
+if r['command']=='inbox_scan':
+    body['result']={{'project_path':r['project_path'],'repository':'example/project','items':[]}}
+else:
+    assert r['command']=='inbox_revision'
+    assert r['request_id']==r['observation_id']== 'ci-'+'1'*64
+    with open({dispatches:?}, 'a') as f: f.write(r['request_id']+'\n')
+    body['result']={{'project_path':r['project_path'],'observation_id':r['observation_id'],'state':'submitted_unconfirmed',
+        'run':{{'run_id':'wb-'+'2'*32,'kind':'task','attempt':1,'state':'running','terminal':False,'maco':{{'available':False}}}}}}
+print(json.dumps(body))
+"#, marker = marker, identity = identity, dispatches = dispatches)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = SessionState::new(
+            Arc::new(FakeDiscovery(Mutex::new(vec![
+                Execution {
+                    identity: Identity::Ssh,
+                    executable: executable.clone(),
+                },
+                Execution {
+                    identity: Identity::Wsl {
+                        distribution: "Foreign Guest".into(),
+                    },
+                    executable,
+                },
+            ]))),
+            None,
+        );
+        let routes = state.discover().unwrap();
+        let route = Some(routes.routes[0].route.clone());
+        let scan = exchange(
+            SessionRequest::InboxScan {
+                project_path: "/repo".into(),
+            },
+            route.clone(),
+            None,
+            &state,
+        )
+        .unwrap();
+        let binding = scan.binding.unwrap();
+        assert_eq!(binding.service_id, service);
+        let request = || SessionRequest::InboxRevision {
+            project_path: "/repo".into(),
+            observation_id: format!("ci-{}", "1".repeat(64)),
+            request_id: format!("ci-{}", "1".repeat(64)),
+        };
+        let before = std::fs::read(&marker).unwrap();
+        assert_eq!(
+            exchange(request(), route.clone(), None, &state)
+                .unwrap_err()
+                .code,
+            "unbound_request"
+        );
+        assert_eq!(
+            exchange(
+                request(),
+                Some(routes.routes[1].route.clone()),
+                Some(binding.clone()),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            "route_mismatch"
+        );
+        let mut invalid = binding.clone();
+        invalid.service_id = "unsafe".into();
+        assert_eq!(
+            exchange(request(), route.clone(), Some(invalid), &state)
+                .unwrap_err()
+                .code,
+            "route_mismatch"
+        );
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            before,
+            "identity refusals must not spawn a client"
+        );
+        let result = exchange(request(), route.clone(), Some(binding.clone()), &state).unwrap();
+        assert_eq!(result.binding, Some(binding.clone()));
+        assert_eq!(
+            result.inbox_revision.unwrap().state,
+            "submitted_unconfirmed"
+        );
+        let dispatched = std::fs::read(&dispatches).unwrap();
+        std::fs::write(&identity, format!("s-{}", "b".repeat(64))).unwrap();
+        let error = exchange(request(), route, Some(binding), &state).unwrap_err();
+        assert_eq!(error.code, "service_mismatch");
+        assert!(!error.ambiguous);
+        assert_eq!(
+            std::fs::read(dispatches).unwrap(),
+            dispatched,
+            "a changed service must not dispatch the revision"
+        );
+        let requests = std::fs::read_to_string(marker).unwrap();
+        let requests: Vec<serde_json::Value> = requests
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(requests[0].get("expected_service_id").is_none());
+        assert_eq!(requests[1]["expected_service_id"], service);
+        assert_eq!(
+            requests[1], requests[2],
+            "reconciliation preserves every original request field"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn actual_exchange_checks_original_route_and_keeps_service_result_on_preference_refusal() {
         use crate::session_client::{exchange, SessionRequest};
         use std::os::unix::fs::PermissionsExt;

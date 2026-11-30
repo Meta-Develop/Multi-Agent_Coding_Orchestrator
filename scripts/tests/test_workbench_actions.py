@@ -845,6 +845,25 @@ class InboxRevisionTests(unittest.TestCase):
         for argv in self.host.calls:
             self.assertFalse(any('evil.invalid' in a for a in argv))
 
+    def test_revision_service_identity_is_checked_before_any_host_command(self):
+        code, scan = self.request('inbox_scan', project_path=str(self.repo))
+        self.assertEqual(code, 0, scan)
+        row = scan['result']['items'][0]
+        identity = scan['service_id']
+        self.assertRegex(identity, r'^s-[0-9a-f]{64}$')
+        before = list(self.host.calls)
+        for foreign in ('unsafe', 's-' + '0' * 64):
+            code, response = self.revision(row, expected_service_id=foreign)
+            self.assertEqual(code, 1, response)
+            self.assertEqual(response['error']['code'], 'service_mismatch')
+            self.assertEqual(response['service_id'], identity)
+            self.assertEqual(self.host.calls, before)
+        code, response = self.revision(row, expected_service_id=identity)
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response['service_id'], identity)
+        self.assertEqual(response['result']['observation_id'], row['observation_id'])
+        self.assertEqual(len(self.host.submissions), 2)
+
     def test_replay_new_request_id_and_transport_failure_never_repeat_dispatch(self):
         row = self.scan()
         self.host.timeout_after_submission = True
