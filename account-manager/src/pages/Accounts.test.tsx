@@ -57,10 +57,10 @@ describe('Accounts page', () => {
       ],
     })
     renderApp('/')
-    const cards = await screen.findAllByRole('link', {
-      name: 'Manage Codex CLI accounts',
-    })
-    await user.click(cards[0])
+    const card = await screen.findByRole('article', { name: 'other quota' })
+    await user.click(
+      within(card).getByRole('link', { name: 'Manage Codex CLI accounts' }),
+    )
     const row = await screen.findByRole('row', { name: /work/ })
     expect(within(row).getByText('79%')).toBeVisible()
     expect(within(row).getByText('5 hours')).toBeVisible()
