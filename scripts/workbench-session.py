@@ -1522,6 +1522,33 @@ class Service:
         self.request_updates = {}
         self.confirmed_stop = False
 
+    def service_identity(self):
+        """An opaque identity for this installation AND private state domain.
+
+        The state nonce is durable before it can authorize a desktop request.
+        Configuration, repository, operator and state-directory replacement all
+        change the digest. No private path or host fact is sent to the GUI.
+        """
+        with self.store.lock():
+            identity = self.store.read("service-identity.json", 1024)
+            if identity is None:
+                identity = {"version": VERSION, "nonce": uuid.uuid4().hex}
+                self.store.write("service-identity.json", identity, 1024)
+            require(isinstance(identity, dict) and identity.get("version") == VERSION
+                    and isinstance(identity.get("nonce"), str)
+                    and re.fullmatch(r"[0-9a-f]{32}", identity["nonce"]),
+                    "unsafe_state", "Invalid service identity.")
+        state = os.fstat(self.store.fd)
+        repo = directory(self.args.repo)
+        try:
+            facts = os.fstat(repo)
+        finally:
+            os.close(repo)
+        return "s-" + digest({"binding": dict(self.binding, repository=None), "identity": identity,
+                              "state": [state.st_dev, state.st_ino],
+                              "repository": [self.args.repo, facts.st_dev, facts.st_ino,
+                                             self.args.github_repo.casefold()]})
+
     def read_registry(self, snapshots=False):
         # Caller holds only the short registry lock. No subprocesses here.
         db = self.store.read("registry.json")
@@ -1699,6 +1726,15 @@ class Service:
     def dispatch(self, request):
         require(isinstance(request, dict) and type(request.get("version")) is int
                 and request["version"] == VERSION, "invalid_request", "Expected a version 1 JSON object.")
+        # Compare before any mutation, admission, idempotency lookup, or host
+        # command. Old clients may omit this; desktop mutations always include it.
+        self.service_id = self.service_identity()
+        request = dict(request)
+        expected = request.pop("expected_service_id", None)
+        require(expected is None or isinstance(expected, str)
+                and re.fullmatch(r"s-[0-9a-f]{64}", expected)
+                and expected == self.service_id,
+                "service_mismatch", "This request belongs to another verified service domain.")
         command = request.get("command")
         require(isinstance(command, str) and command in (
             "start", "list", "status", "cancel", "correction", "answer", "questions",
@@ -2156,10 +2192,13 @@ def main(argv=None, stdin=None, stdout=None):
         service = Service(args)
         result = service.dispatch(request)
         response = {"version": VERSION, "ok": True, "result": result, "capabilities": CAPABILITIES}
+        response["service_id"] = service.service_id
         code = 0
     except Refusal as error:
         response = {"version": VERSION, "ok": False, "error": {"code": error.code, "message": error.message},
                     "capabilities": CAPABILITIES}
+        if service is not None and hasattr(service, "service_id"):
+            response["service_id"] = service.service_id
         if hasattr(error, "run_id"):
             response["error"]["run_id"] = error.run_id
         if hasattr(error, "persistence"):
