@@ -173,7 +173,10 @@ mod tests {
         );
         let sandbox = resolve_systemd_sandbox(&spec)?.unwrap();
         assert_eq!(sandbox.workspace_access, WorkspaceAccess::ReadOnly);
-        assert_eq!(sandbox.writable_artifact_roots, [state.clone()]);
+        assert_eq!(
+            sandbox.writable_artifact_roots.as_slice(),
+            std::slice::from_ref(&state)
+        );
         assert!(sandbox.visible_read_write_roots.is_empty());
         assert!(sandbox.visible_read_write_files.is_empty());
         assert!(sandbox

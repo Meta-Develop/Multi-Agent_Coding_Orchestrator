@@ -100,7 +100,7 @@ pub(crate) fn run_check(
             )?
         } else {
             ensure_no_cargo_dependencies(cargo_dependencies)?;
-            (argv.to_vec(), profile.with_visible_read_only_file(program))
+            (argv.to_vec(), command_profile(profile, program))
         };
         let (program, args) = command.split_first().context("validation argv is empty")?;
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -212,6 +212,29 @@ fn ensure_no_cargo_dependencies(dependencies: Option<&CargoDependencies>) -> Res
     Ok(())
 }
 
+fn command_profile(
+    profile: StrictOfflineWorkspaceProfile,
+    program: &str,
+) -> StrictOfflineWorkspaceProfile {
+    // isolated_check_profile has already admitted these fixed public roots
+    // (and verified any /bin alias). Both invocation and resolved program must
+    // be supplied by that view before omitting the redundant no-symlink bind.
+    let public_program_path = |path: &Path| {
+        ["/bin", "/usr/bin", "/nix/store"]
+            .iter()
+            .any(|root| path.starts_with(root) && Path::new(root).is_dir())
+    };
+    let path = Path::new(program);
+    if public_program_path(path)
+        && fs::canonicalize(path)
+            .is_ok_and(|resolved| public_program_path(&resolved) && resolved.is_file())
+    {
+        profile
+    } else {
+        profile.with_visible_read_only_file(program)
+    }
+}
+
 // An empty host filesystem plus explicit public OS tools and private run inputs.
 // Never grant the primary repository, ambient HOME, /etc, /run or cache roots.
 fn isolated_check_profile(
@@ -227,3 +250,6 @@ fn isolated_check_profile(
         .with_isolated_host_view();
     Ok(profile.with_public_system_directories()?)
 }
+
+#[cfg(test)]
+mod tests;

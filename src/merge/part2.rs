@@ -2269,6 +2269,8 @@ impl CandidateValidationSandbox {
         preview: &MergeApplyPreview,
         local_git: MergeLocalGitOptions,
     ) -> Result<Self> {
+        // Held-out observations may inspect an unchanged baseline. This does
+        // not authorize patch application through the merge validation path.
         Self::create(preview, local_git, true)
     }
 
@@ -2277,7 +2279,10 @@ impl CandidateValidationSandbox {
         local_git: MergeLocalGitOptions,
         exact_candidate: bool,
     ) -> Result<Self> {
-        if preview.safety.apply_check.status != SafetyCheckStatus::Passed
+        let unchanged_baseline = exact_candidate && preview.candidate.raw_diff.is_empty();
+        if unchanged_baseline {
+            verify_unchanged_candidate_baseline(preview)?;
+        } else if preview.safety.apply_check.status != SafetyCheckStatus::Passed
             || preview.safety.apply_mode == ApplyMode::None
         {
             bail!("candidate validation requires a successfully applicable candidate");
@@ -2329,6 +2334,7 @@ impl CandidateValidationSandbox {
         let args = match preview.safety.apply_mode {
             ApplyMode::Direct => vec!["apply", "--binary"],
             ApplyMode::ThreeWay => vec!["apply", "--3way", "--binary"],
+            ApplyMode::None if unchanged_baseline => Vec::new(),
             ApplyMode::None => bail!("candidate application was not authorized"),
         };
         if !args.is_empty() {
@@ -2438,6 +2444,38 @@ impl CandidateValidationSandbox {
             }))
         })
     }
+}
+
+fn verify_unchanged_candidate_baseline(preview: &MergeApplyPreview) -> Result<()> {
+    let candidate = &preview.candidate;
+    if !candidate.raw_diff.is_empty()
+        || !candidate.changed_paths.is_empty()
+        || !candidate.changes.is_empty()
+        || !candidate.unclaimed_changed_paths.is_empty()
+        || preview.safety.apply_check.status != SafetyCheckStatus::Skipped
+        || preview.safety.apply_mode != ApplyMode::None
+        || candidate.metadata.base_matches_primary != Some(true)
+        || candidate.validation_binding != candidate_validation_binding(&candidate.metadata, &[])?
+    {
+        bail!("unchanged held-out candidate has inconsistent application or binding");
+    }
+    let base = candidate
+        .metadata
+        .primary_head
+        .as_deref()
+        .map(Oid::from_str)
+        .transpose()?
+        .context("unchanged held-out candidate has no baseline commit")?;
+    if collection_base_oid(&candidate.metadata)? != Some(base) {
+        bail!("unchanged held-out candidate has a different collection base");
+    }
+    let repo = crate::git_repository::open(&candidate.metadata.primary_repo_root)?;
+    if head_oid(&repo)? != Some(base)
+        || repo.find_commit(base)?.tree_id() != candidate.snapshot_tree
+    {
+        bail!("unchanged held-out candidate differs from the captured baseline");
+    }
+    Ok(())
 }
 
 // Compare raw bytes and executable modes as well as Git's normalized snapshot.
