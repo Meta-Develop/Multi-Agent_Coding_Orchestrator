@@ -1,5 +1,16 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  OrcaRuntime,
+  WorkbenchDaily,
+  WorkbenchDailyAction,
+  WorkbenchDailyResult,
+  WorkbenchConnection,
+  WorkbenchHandoff,
+  WorkbenchProject,
+  WorkbenchWorktree,
+} from '@/types/workbench'
+
+import type {
   AccountObserveRequest,
   AccountObserveResult,
   AuthKind,
@@ -152,4 +163,55 @@ export function loginOpenAuthorization(input: {
   binding: LoginAccountBinding
 }): Promise<void> {
   return invoke<void>('login_open_authorization', input)
+}
+
+export function workbenchDaily(
+  worktreeHandle: string,
+): Promise<WorkbenchDaily> {
+  return invoke<WorkbenchDaily>('workbench_daily', { worktreeHandle })
+}
+
+export function workbenchDailyAction(
+  worktreeHandle: string,
+  action: WorkbenchDailyAction,
+  surfaceHandle?: string,
+): Promise<WorkbenchDailyResult> {
+  return invoke<WorkbenchDailyResult>('workbench_daily_action', {
+    worktreeHandle,
+    action,
+    ...(surfaceHandle ? { surfaceHandle } : {}),
+  })
+}
+export function workbenchRuntimes(): Promise<OrcaRuntime[]> {
+  return invoke<OrcaRuntime[]>('workbench_runtimes')
+}
+
+export function workbenchConnect(
+  runtimeId: string,
+  action?: 'openOrca',
+): Promise<WorkbenchConnection> {
+  return invoke<WorkbenchConnection>('workbench_connect', {
+    runtimeId,
+    ...(action ? { action } : {}),
+  })
+}
+
+export function workbenchProjects(): Promise<WorkbenchProject[]> {
+  return invoke<WorkbenchProject[]>('workbench_projects')
+}
+
+export function workbenchWorktrees(
+  projectHandle: string,
+): Promise<WorkbenchWorktree[]> {
+  return invoke<WorkbenchWorktree[]>('workbench_worktrees', { projectHandle })
+}
+
+export function workbenchEnter(
+  worktreeHandle: string,
+  action?: 'openOrca',
+): Promise<WorkbenchHandoff> {
+  return invoke<WorkbenchHandoff>('workbench_enter', {
+    worktreeHandle,
+    ...(action ? { action } : {}),
+  })
 }
