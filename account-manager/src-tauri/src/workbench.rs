@@ -2,13 +2,12 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex},
-    thread,
-    time::{Duration, Instant},
 };
+
+#[path = "workbench_process.rs"]
+mod process;
 
 const VERSION: &str = "1.4.282";
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -66,7 +65,7 @@ fn installed_runtimes() -> Vec<Runtime> {
             return vec![];
         };
         let executable = PathBuf::from(base).join("Programs/orca/resources/bin/orca.exe");
-        if executable.is_file() {
+        if let Some(executable) = executable.canonicalize().ok().filter(|path| path.is_file()) {
             return vec![Runtime {
                 choice: RuntimeChoice {
                     id: "windows-user-install".into(),
@@ -261,6 +260,18 @@ fn local_path(value: &str) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
 }
+// Canonical stored drive-path comparison, independent of the adapter host.
+// No filesystem access to user repositories is needed to validate the catalog.
+fn canonical_repo_path(value: &str) -> String {
+    let value = value.replace('\\', "/").to_lowercase();
+    let mut parts = Vec::new();
+    for part in value.split('/') {
+        if !part.is_empty() {
+            parts.push(part);
+        }
+    }
+    parts.join("/")
+}
 fn local_identity_ok(identity: &TreeIdentity) -> bool {
     if identity.execution_host_id != "local" || !text_ok(&identity.instance_id) {
         return false;
@@ -305,11 +316,11 @@ impl Operation {
             Self::Status => vec!["status".into()],
             Self::OpenOrca => vec!["open".into()],
             Self::Projects => vec!["repo".into(), "list".into()],
-            Self::Worktrees(path) => vec![
+            Self::Worktrees(id) => vec![
                 "worktree".into(),
                 "list".into(),
                 "--repo".into(),
-                format!("path:{path}"),
+                format!("id:{id}"),
             ],
             Self::Enter(identity) => vec![
                 "worktree".into(),
@@ -328,85 +339,7 @@ trait Cli: Send {
 struct NativeCli;
 impl Cli for NativeCli {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>> {
-        let mut command = Command::new(executable);
-        command.args(operation.args()).env_clear();
-        // Only OS location variables, never account credentials, Orca routing,
-        // executable overrides, Node injection, or another session's context.
-        for key in [
-            "SystemRoot",
-            "WINDIR",
-            "LOCALAPPDATA",
-            "APPDATA",
-            "USERPROFILE",
-            "TEMP",
-            "TMP",
-        ] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        command.current_dir(executable.parent().ok_or_else(invalid)?);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        let mut child = command.spawn().map_err(|_| {
-            error(
-                "unavailable",
-                "Unable to start the installed native Orca CLI.",
-            )
-        })?;
-        let stdout = child.stdout.take().ok_or_else(invalid)?;
-        let reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout
-                .take((OUTPUT_LIMIT + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes)
-        });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error("timeout", "Orca did not finish. An open request may have taken effect; check Orca before retrying."));
-                }
-            }
-        };
-        // Do not wait on a pipe inherited by another process indefinitely.
-        while !reader.is_finished() {
-            if Instant::now() >= deadline {
-                return Err(error(
-                    "timeout",
-                    "Orca output did not finish. Check Orca before retrying.",
-                ));
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        let bytes = reader
-            .join()
-            .map_err(|_| invalid())?
-            .map_err(|_| invalid())?;
-        if !status.success() {
-            return Err(error(
-                "cliFailed",
-                "Orca could not complete the request. Check that Orca is running and refresh.",
-            ));
-        }
-        if bytes.len() > OUTPUT_LIMIT {
-            return Err(invalid());
-        }
-        Ok(bytes)
+        process::run(executable, &operation)
     }
 }
 
@@ -485,14 +418,14 @@ impl Service {
         let status: NativeStatus = decode(&self.call(Operation::Status)?)?;
         Ok(status.into())
     }
-    pub fn projects(&mut self) -> Result<Vec<Project>> {
-        self.projects.clear();
-        self.trees.clear();
+    fn read_repos(&mut self) -> Result<Vec<RepoRow>> {
         let rows: Repos = decode(&self.call(Operation::Projects)?)?;
         if rows.repos.len() > ROW_LIMIT {
             return Err(invalid());
         }
+        let mut ids = HashSet::new();
         let mut paths = HashSet::new();
+        let mut local = Vec::new();
         for row in rows.repos {
             if row.kind.as_deref().is_some_and(|kind| kind != "git")
                 || !row.is_catalog_local()
@@ -503,10 +436,18 @@ impl Service {
             if !text_ok(&row.id) || !text_ok(&row.display_name) {
                 return Err(invalid());
             }
-            // A path selector must identify exactly one registration.
-            if !paths.insert(row.path.replace('\\', "/").to_lowercase()) {
+            // Refuse contradictory local registrations even with ID selectors.
+            if !ids.insert(row.id.clone()) || !paths.insert(canonical_repo_path(&row.path)) {
                 return Err(invalid());
             }
+            local.push(row);
+        }
+        Ok(local)
+    }
+    pub fn projects(&mut self) -> Result<Vec<Project>> {
+        self.projects.clear();
+        self.trees.clear();
+        for row in self.read_repos()? {
             let dto = Project {
                 handle: self.handle(),
                 name: row.display_name.clone(),
@@ -517,7 +458,23 @@ impl Service {
         Ok(self.projects.iter().map(|(dto, _)| dto.clone()).collect())
     }
     fn read_trees(&mut self, repo: &RepoRow) -> Result<Vec<TreeRow>> {
-        let rows: Trees = decode(&self.call(Operation::Worktrees(repo.path.clone()))?)?;
+        // Registration IDs are opaque and native-held. Re-read the catalog so
+        // an ID moved to another owner/path cannot reuse an old UI selection.
+        let rows: Repos = decode(&self.call(Operation::Projects)?)?;
+        if rows.repos.len() > ROW_LIMIT {
+            return Err(invalid());
+        }
+        let matches: Vec<_> = rows.repos.iter().filter(|row| row.id == repo.id).collect();
+        if matches.len() != 1
+            || !matches[0].is_catalog_local()
+            || matches[0].kind.as_deref().is_some_and(|kind| kind != "git")
+            || !local_path(&matches[0].path)
+            || canonical_repo_path(&matches[0].path) != canonical_repo_path(&repo.path)
+        {
+            self.trees.clear();
+            return Err(stale());
+        }
+        let rows: Trees = decode(&self.call(Operation::Worktrees(repo.id.clone()))?)?;
         if rows.truncated || rows.worktrees.len() > ROW_LIMIT {
             return Err(invalid());
         }
