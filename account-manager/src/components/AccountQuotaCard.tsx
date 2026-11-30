@@ -18,10 +18,12 @@ export default function AccountQuotaCard({
   accountId,
   displayName,
   isSelectedForLaunch,
+  isActive = false,
   planLabel,
   snapshots,
   result,
   requestError,
+  authorityFailureGrouped = false,
   loading,
   view,
 }: {
@@ -29,10 +31,12 @@ export default function AccountQuotaCard({
   accountId: string
   displayName: string
   isSelectedForLaunch: boolean
+  isActive?: boolean
   planLabel: string | null
   snapshots: QuotaSnapshot[]
   result: ProviderQuotaList | undefined
   requestError: string | null
+  authorityFailureGrouped?: boolean
   loading: boolean
   view: QuotaView
 }) {
@@ -45,21 +49,24 @@ export default function AccountQuotaCard({
       data-account={accountId}
       className={`panel provider-block h-full p-4 ${
         view === 'list'
-          ? 'md:grid md:grid-cols-[minmax(12rem,1.1fr)_minmax(12rem,1.4fr)_minmax(8rem,0.9fr)] md:items-start md:gap-6'
+          ? 'lg:grid lg:grid-cols-[minmax(12rem,1.1fr)_minmax(12rem,1.4fr)_minmax(8rem,0.9fr)] lg:items-start lg:gap-6'
           : ''
       }`}
       aria-label={`${displayName} quota`}
     >
       <header className="flex items-start gap-3">
         <InitialMark name={displayName} />
-        <div>
+        <div className="min-w-0 break-words">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="font-semibold tracking-tight">{displayName}</h3>
+            <h3 className="break-all font-semibold tracking-tight">
+              {displayName}
+            </h3>
             <span className="provider-chip">{provider.displayName}</span>
             {plan !== '' && <span className="chip chip-muted">{plan}</span>}
             {isSelectedForLaunch && (
               <span className="chip chip-accent">Selected for app launch</span>
             )}
+            {isActive && <span className="chip">Tool reports active</span>}
           </div>
           <Link
             className="mt-1 inline-block text-xs text-accent underline"
@@ -69,15 +76,16 @@ export default function AccountQuotaCard({
           </Link>
         </div>
       </header>
-      <div className={view === 'list' ? 'mt-3 md:mt-0' : 'mt-3'}>
+      <div className={view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}>
         <QuotaUsage
           snapshots={snapshots}
           result={result}
           requestError={requestError}
+          authorityFailureGrouped={authorityFailureGrouped}
           loading={loading}
         />
       </div>
-      <p className={`text-sm ${view === 'list' ? 'mt-3 md:mt-0' : 'mt-3'}`}>
+      <p className={`text-sm ${view === 'list' ? 'mt-3 lg:mt-0' : 'mt-3'}`}>
         <span className="text-ink-muted">Reset </span>
         {loading ? (
           <span className="text-ink-muted">…</span>
@@ -95,15 +103,28 @@ function QuotaUsage({
   snapshots,
   result,
   requestError,
+  authorityFailureGrouped,
   loading,
 }: {
   snapshots: QuotaSnapshot[]
   result: ProviderQuotaList | undefined
   requestError: string | null
+  authorityFailureGrouped: boolean
   loading: boolean
 }) {
   if (loading) {
     return <p className="text-sm text-ink-muted">Checking quota signal…</p>
+  }
+  if (authorityFailureGrouped) {
+    return (
+      <p className="text-sm text-ink-muted">
+        Quota unverified.{' '}
+        <a className="text-accent underline" href="#account-authority-heading">
+          See account authority
+        </a>
+        .
+      </p>
+    )
   }
   if (requestError !== null) {
     return <QuotaFailure message={`Quota collection failed: ${requestError}`} />
@@ -152,6 +173,20 @@ function SnapshotUsage({ snapshot }: { snapshot: QuotaSnapshot }) {
       {windowLabel !== '' && (
         <p className="mt-1 text-ink-muted">{windowLabel}</p>
       )}
+      {snapshot.model && (
+        <p className="mt-1 break-words text-xs text-ink-muted">
+          Model: {snapshot.model}
+        </p>
+      )}
+      <p className="mt-2 text-xs text-ink-muted">
+        Observed <Timestamp value={snapshot.capturedAt} /> · Source:{' '}
+        {snapshot.source}
+      </p>
+      <p className="mt-1 text-xs text-ink-muted">
+        {snapshot.resetsAt && Date.parse(snapshot.resetsAt) <= Date.now()
+          ? 'Reset has passed; this snapshot may be outdated.'
+          : 'Snapshot only; current remaining quota is unverified.'}
+      </p>
     </div>
   )
 }

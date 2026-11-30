@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Coding Agent Manager",
+        "title": "MACO Workbench",
         "width": 1180,
         "height": 760,
         "minWidth": 900,

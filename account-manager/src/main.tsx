@@ -11,6 +11,7 @@ const Relay = lazy(() => import('@/pages/Relay'))
 const RouterRules = lazy(() => import('@/pages/RouterRules'))
 const Settings = lazy(() => import('@/pages/Settings'))
 const Workbench = lazy(() => import('@/pages/Workbench'))
+const Sessions = lazy(() => import('@/pages/Sessions'))
 
 function lazyPage(page: ReactNode) {
   return (
@@ -40,6 +41,7 @@ const router = createHashRouter([
       { path: 'router', element: lazyPage(<RouterRules />) },
       { path: 'settings', element: lazyPage(<Settings />) },
       { path: 'workbench', element: lazyPage(<Workbench />) },
+      { path: 'sessions', element: lazyPage(<Sessions />) },
     ],
   },
 ])

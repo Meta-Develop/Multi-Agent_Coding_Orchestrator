@@ -11,7 +11,7 @@ fn stale_surface() -> WorkbenchError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Terminal,
     Agent,
     Browser,
