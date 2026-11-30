@@ -86,9 +86,10 @@ impl DeferredAuthority {
         if bound.is_none() {
             let authority = (self.load)()?;
             if let AccountAuthority::Remote(client) = &authority {
-                client
-                    .authority_id()
-                    .map_err(|error| unavailable("unavailable", &error.to_string()))?;
+                client.authority_id().map_err(|error| match error {
+                    Error::AccountAuthorityUnavailable { .. } => error,
+                    _ => unavailable("unavailable", &error.to_string()),
+                })?;
             }
             *bound = Some(authority);
         }
