@@ -15,7 +15,22 @@ const CLEANUP: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessIdentity {
     pid: u32,
-    created: u64,
+    sequence: u64,
+}
+
+#[cfg(any(windows, test))]
+fn process_sequence_identity(
+    pid: u32,
+    status: i32,
+    returned: u32,
+    sequence: u64,
+) -> io::Result<ProcessIdentity> {
+    // STATUS_SUCCESS and a complete, nonzero ULONGLONG are mandatory. Native
+    // failures (including unsupported information classes) have no fallback.
+    if pid == 0 || status != 0 || returned != 8 || sequence == 0 {
+        return Err(io::Error::other("unavailable process sequence identity"));
+    }
+    Ok(ProcessIdentity { pid, sequence })
 }
 
 #[cfg(any(windows, test))]
@@ -25,27 +40,43 @@ struct InterpreterIdentity {
     parent_pid: u32,
 }
 
-// A parent PID is only meaningful within the lifetime of this launcher.
-// Require identities from the still-open native handles, including creation
-// order: an older orphan can retain a parent PID recycled BEFORE our spawn.
 #[cfg(any(windows, test))]
-fn owns_interpreter(
+#[derive(Debug, PartialEq, Eq)]
+enum InterpreterOwnership {
+    Owned,
+    Unrelated,
+    Unresolved,
+}
+
+// Sequence numbers come from the kernel through retained process handles.
+// Unlike UTC creation times, they establish creation order across clock rollback.
+// The launcher handle pins its PID; an older orphan carrying that parent PID
+// has a lower sequence. Unavailable or ambiguous evidence grants no authority.
+#[cfg(any(windows, test))]
+fn interpreter_ownership(
     launcher: ProcessIdentity,
     launcher_handle: Option<ProcessIdentity>,
     candidate_pid: u32,
     candidate_handle: Option<InterpreterIdentity>,
-) -> bool {
+) -> InterpreterOwnership {
     let Some(candidate) = candidate_handle else {
-        return false;
+        return InterpreterOwnership::Unresolved;
     };
-    launcher.pid != 0
-        && launcher.created != 0
-        && launcher_handle == Some(launcher)
-        && candidate_pid != launcher.pid
-        && candidate_pid != 0
-        && candidate.process.pid == candidate_pid
-        && candidate.parent_pid == launcher.pid
-        && candidate.process.created > launcher.created
+    if launcher.pid == 0
+        || launcher.sequence == 0
+        || launcher_handle != Some(launcher)
+        || candidate_pid == launcher.pid
+        || candidate_pid == 0
+        || candidate.process.pid != candidate_pid
+        || candidate.process.sequence == 0
+        || candidate.process.sequence == launcher.sequence
+    {
+        return InterpreterOwnership::Unresolved;
+    }
+    if candidate.parent_pid != launcher.pid || candidate.process.sequence < launcher.sequence {
+        return InterpreterOwnership::Unrelated;
+    }
+    InterpreterOwnership::Owned
 }
 
 fn io_failure() -> super::WorkbenchError {
@@ -178,6 +209,7 @@ struct OwnedInvocation {
     #[cfg(windows)]
     job: windows::Job,
     cleaned: bool,
+    cleanup_unresolved: bool,
     cleanup_deadline: Option<Instant>,
 }
 impl OwnedInvocation {
@@ -198,6 +230,7 @@ impl OwnedInvocation {
             #[cfg(windows)]
             job,
             cleaned: false,
+            cleanup_unresolved: false,
             cleanup_deadline: None,
         };
         #[cfg(windows)]
@@ -231,11 +264,18 @@ impl OwnedInvocation {
 
     fn cleanup(&mut self) -> io::Result<()> {
         if self.cleaned {
-            return Ok(());
+            return if self.cleanup_unresolved {
+                Err(io::Error::other("invocation cleanup remains unresolved"))
+            } else {
+                Ok(())
+            };
         }
         let deadline = *self
             .cleanup_deadline
             .get_or_insert_with(|| Instant::now() + CLEANUP);
+        // Also dispose of a pipe retained on Child when spawn/resume failed or
+        // a caller entered cleanup before taking stdout. No IO worker owns it.
+        drop(self.child.stdout.take());
         #[cfg(unix)]
         let termination = {
             // The leader is unreaped, even after EOF/failed exit. Only this
@@ -256,14 +296,13 @@ impl OwnedInvocation {
         // Also covers Windows assignment/resume failure with a suspended root.
         let _ = self.child.kill();
         #[cfg(windows)]
-        let mut collected = false;
+        let mut collection = None;
         loop {
             if self.child.try_wait()?.is_some() {
                 #[cfg(windows)]
-                if !collected {
+                if collection.is_none() {
                     // Root is stopped before discovery: no launcher-child race.
-                    self.job.collect_open_interpreter(&self.child, deadline)?;
-                    collected = true;
+                    collection = Some(self.job.collect_open_interpreter(&self.child, deadline));
                 }
                 #[cfg(windows)]
                 if !self.job.empty()? {
@@ -273,7 +312,13 @@ impl OwnedInvocation {
                     thread::sleep(POLL);
                     continue;
                 }
+                #[cfg(windows)]
+                let termination =
+                    termination.and(collection.expect("collection attempted after root exit"));
+                // Disposal prevents Drop from re-enumerating. Preserve failure
+                // for any repeated caller; disposal alone is not verification.
                 self.cleaned = true;
+                self.cleanup_unresolved = termination.is_err();
                 return termination;
             }
             if Instant::now() >= deadline {
