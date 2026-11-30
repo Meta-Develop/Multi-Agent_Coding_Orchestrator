@@ -1,5 +1,9 @@
 # Roadmap
 
+The [MACO product roadmap](../../README.md#roadmap) sets the P0 operator
+workflow and P1 workbench scope. These milestones track the underlying account
+adapters and credential lifecycle.
+
 Milestones are sequenced by dependency, not by ambition. The ordering follows
 one rule: **nothing writes to a user's config until the thing that restores it
 works.**
