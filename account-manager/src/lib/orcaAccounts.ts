@@ -39,6 +39,16 @@ export function orcaAccountsSelect(
 ): Promise<OrcaAccountListing> {
   return invoke('orca_accounts_select', { accountHandle })
 }
+export interface OrcaSignInOpened {
+  provider: OrcaProvider
+  destination: 'nativeConsole' | 'orcaApp'
+}
+export function orcaAccountsOpenSignIn(
+  runtimeId: string,
+  provider: OrcaProvider,
+): Promise<OrcaSignInOpened> {
+  return invoke('orca_accounts_open_sign_in', { runtimeId, provider })
+}
 const errors: Record<string, string> = {
   invalidRuntime: 'Select an installed local Orca runtime.',
   unsupportedVersion: 'Local account management requires Orca 1.4.282.',
@@ -53,6 +63,10 @@ const errors: Record<string, string> = {
     'The account list or selection changed. Refresh accounts and choose again.',
   selectionUnconfirmed:
     'Orca selection could not be confirmed. Refresh accounts before retrying.',
+  signInUnavailable:
+    'Unable to open the official Orca sign-in UI. Check the local installation and try again.',
+  signInActive:
+    'An Orca sign-in console is already open. Complete or close it, then refresh accounts.',
 }
 export function orcaAccountsError(cause: unknown): string {
   const code =

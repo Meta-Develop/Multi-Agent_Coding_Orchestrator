@@ -12,6 +12,10 @@ type Result<T> = std::result::Result<T, WorkbenchError>;
 const VERSION: &str = "1.4.282";
 const ROW_LIMIT: usize = 2000;
 
+#[path = "orca_accounts_sign_in.rs"]
+mod sign_in;
+pub use sign_in::{Destination as SignInDestination, Opened as SignInOpened};
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -206,6 +210,7 @@ fn decode(bytes: &[u8], provider: Provider) -> Result<Snapshot> {
 
 pub struct Service {
     cli: Box<dyn Cli>,
+    sign_in: Box<dyn sign_in::Launcher>,
     runtimes: Vec<Runtime>,
     retained: Vec<Retained>,
     sequence: u64,
@@ -214,6 +219,7 @@ impl Default for Service {
     fn default() -> Self {
         Self {
             cli: Box::new(NativeCli),
+            sign_in: Box::<sign_in::NativeLauncher>::default(),
             runtimes: workbench::installed_runtimes(),
             retained: vec![],
             sequence: 0,
@@ -310,6 +316,11 @@ impl Service {
     }
     pub fn list(&mut self, runtime_id: &str, provider: Provider) -> Result<Listing> {
         self.retained.retain(|r| r.provider != provider);
+        let executable = self.verified_executable(runtime_id)?;
+        let snapshot = self.snapshot(&executable, provider)?;
+        Ok(self.project(provider, executable, snapshot))
+    }
+    fn verified_executable(&mut self, runtime_id: &str) -> Result<std::path::PathBuf> {
         let executable = self
             .runtimes
             .iter()
@@ -327,8 +338,24 @@ impl Service {
                 "Orca accounts require version 1.4.282.",
             ));
         }
-        let snapshot = self.snapshot(&executable, provider)?;
-        Ok(self.project(provider, executable, snapshot))
+        Ok(executable)
+    }
+    /// A handoff is never an authenticated/saved account or an agent session.
+    pub fn open_sign_in(&mut self, runtime_id: &str, provider: Provider) -> Result<SignInOpened> {
+        // Sign-in can change Orca's inventory/selection. Even failed handoffs
+        // invalidate all old choices, and never trigger an automatic list/retry.
+        self.retained.clear();
+        let cli = self.verified_executable(runtime_id)?;
+        let action = sign_in::Action::for_provider(provider);
+        self.sign_in.open(&action.executable(&cli)?, action)?;
+        Ok(SignInOpened {
+            provider,
+            destination: if matches!(action, sign_in::Action::Console(_)) {
+                SignInDestination::NativeConsole
+            } else {
+                SignInDestination::OrcaApp
+            },
+        })
     }
     pub fn select(&mut self, account_handle: &str) -> Result<Listing> {
         let index = self

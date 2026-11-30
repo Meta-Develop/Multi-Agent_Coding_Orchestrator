@@ -3,6 +3,7 @@ import { Confirmation } from '@/components/AccountActions'
 import {
   orcaAccountsError,
   orcaAccountsList,
+  orcaAccountsOpenSignIn,
   orcaAccountsRuntimes,
   orcaAccountsSelect,
   orcaProviders,
@@ -12,7 +13,16 @@ import {
   type OrcaRuntime,
 } from '@/lib/orcaAccounts'
 
-function OfficialSignIn({ provider }: { provider: OrcaProvider }) {
+function OfficialSignIn({
+  provider,
+  disabled,
+  onOpen,
+}: {
+  provider: OrcaProvider
+  disabled: boolean
+  onOpen: () => void
+}) {
+  const providerName = orcaProviders.find((p) => p.id === provider)?.label
   return (
     <details className="rounded border border-border-subtle p-3 text-sm">
       <summary className="cursor-pointer font-medium">
@@ -21,15 +31,18 @@ function OfficialSignIn({ provider }: { provider: OrcaProvider }) {
       <div className="mt-3 space-y-2 text-ink-muted">
         {provider === 'antigravity' ? (
           <p>
-            Save the current Antigravity login in Orca Settings → AI Provider
-            Accounts. Antigravity has no system-default choice or CLI
-            account-add flow.
+            Open Orca, then choose Settings → AI Provider Accounts to save the
+            current Antigravity login. Antigravity has no system-default choice
+            or CLI account-add flow. Orca 1.4.282 has no external link to this
+            settings section; this button opens the official app. Sign in with
+            agy first if needed, using its own UI.
           </p>
         ) : (
           <>
             <p>
-              Use Orca Settings → AI Provider Accounts, or run the official
-              interactive command in a local terminal on the same Windows host:
+              Open the official interactive sign-in in a dedicated native
+              console on this Windows host. Orca must already be running, and
+              the provider CLI must be installed. The button runs:
             </p>
             <code className="block select-all text-ink">
               orca account add --agent {provider}
@@ -40,17 +53,34 @@ function OfficialSignIn({ provider }: { provider: OrcaProvider }) {
                 : provider === 'claude'
                   ? 'Claude uses its official interactive sign-in.'
                   : provider === 'opencode'
-                    ? 'OpenCode uses its official integration and login-method picker in the terminal.'
-                    : 'Devin uses its official manual token flow in the terminal.'}
+                    ? 'OpenCode 2 uses standalone sign-in with its integration and login-method picker in the console.'
+                    : 'Devin uses its official manual token flow; enter the token only in the native console.'}
             </p>
+            {(provider === 'opencode' || provider === 'devin') && (
+              <p>
+                Profiles apply to new explicit host launches. Direct SSH relay
+                and Windows-hosted WSL profiles are unsupported here.
+              </p>
+            )}
           </>
         )}
         <p>
-          Complete sign-in outside MACO, then refresh accounts here. The GUI
-          runner cannot drive interactive sign-in. Never paste codes, keys, or
-          tokens into this page. Adding an account may also change Orca’s
-          selection; refresh to check it.
+          Complete sign-in outside MACO, then refresh accounts here. Orca owns
+          the sign-in UI, accounts, and credentials. Never paste codes, keys, or
+          tokens into this page. Opening a flow does not confirm a saved
+          account. Adding an account may also change Orca’s selection; refresh
+          to check it.
         </p>
+        <button
+          type="button"
+          className="btn"
+          disabled={disabled}
+          onClick={onOpen}
+        >
+          {provider === 'antigravity'
+            ? 'Open Orca for Antigravity settings'
+            : `Sign in to ${providerName} in Orca console`}
+        </button>
       </div>
     </details>
   )
@@ -68,6 +98,7 @@ export default function OrcaAccounts() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [refreshNeeded, setRefreshNeeded] = useState(false)
   const locked = useRef(false)
   const mounted = useRef(true)
   useEffect(() => {
@@ -98,6 +129,7 @@ export default function OrcaAccounts() {
     }
   }
   function clearSelection(clearNotice = true) {
+    setRefreshNeeded(false)
     setListing(null)
     setChoiceHandle('')
     setPending(null)
@@ -141,6 +173,20 @@ export default function OrcaAccounts() {
     if (!mounted.current) return
     accept(next)
     setNotice('Selection confirmed for future local Orca launches.')
+  }
+  async function openSignIn() {
+    clearSelection(false)
+    setRefreshNeeded(true)
+    const opened = await orcaAccountsOpenSignIn(runtimeId, provider)
+    if (!mounted.current) return
+    const expected = provider === 'antigravity' ? 'orcaApp' : 'nativeConsole'
+    if (opened.provider !== provider || opened.destination !== expected)
+      throw new Error('Unexpected sign-in handoff')
+    setNotice(
+      opened.destination === 'orcaApp'
+        ? 'Orca app open requested. Choose Settings → AI Provider Accounts to save the current Antigravity login, then refresh accounts. No saved account is confirmed yet.'
+        : 'Orca sign-in console opened. Complete sign-in there, then refresh accounts. No saved account is confirmed yet.',
+    )
   }
   const choice = listing?.choices.find((row) => row.handle === choiceHandle)
   const selected = listing?.choices.find(
@@ -233,7 +279,9 @@ export default function OrcaAccounts() {
               disabled={busy || !runtimeId}
               onClick={() => void perform('Loading Orca accounts…', refresh)}
             >
-              {listing ? 'Refresh Orca accounts' : 'List Orca accounts'}
+              {listing || refreshNeeded
+                ? 'Refresh Orca accounts'
+                : 'List Orca accounts'}
             </button>
           </div>
           {listing && (
@@ -343,7 +391,14 @@ export default function OrcaAccounts() {
                 : 'This does not change the provider’s own sign-in outside Orca.'}
             </Confirmation>
           )}
-          <OfficialSignIn key={provider} provider={provider} />
+          <OfficialSignIn
+            key={provider}
+            provider={provider}
+            disabled={busy || !runtimeId || pending !== null}
+            onOpen={() =>
+              void perform('Opening official Orca sign-in…', openSignIn)
+            }
+          />
         </>
       )}
       {notice && (
