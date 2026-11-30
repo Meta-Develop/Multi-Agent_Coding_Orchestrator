@@ -36,16 +36,22 @@ async function entry(search = '', projects = [{id: 'repo / 日本', path: '/fixt
   };
   // Inspect retention bounds without adding a production debug API. Every
   // regression fixture still enters through the shipped EventSource handler.
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(
-    '        discover();\n      })();',
-    `        window.fixture = {state, buildGraph, batch(callback) {
+  // Normalize only this in-memory test input for Windows Git checkouts.
+  let fixtureHooks = 0;
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace(/\r\n/g, '\n').replace(
+    /^        discover\(\);\n      \}\)\(\);$/gm,
+    () => {
+      fixtureHooks++;
+      return `        window.fixture = {state, buildGraph, batch(callback) {
           const savedRender = render;
           render = function () {};
           try { callback(); } finally { render = savedRender; render(); }
         }};
         discover();
-      })();`,
+      })();`;
+    },
   );
+  assert.equal(fixtureHooks, 1, 'expected exactly one retention fixture hook before script execution');
   runInNewContext(script, context);
   await new Promise(resolve => setImmediate(resolve));
   return {nodes, window, api, calls, streams, document};
