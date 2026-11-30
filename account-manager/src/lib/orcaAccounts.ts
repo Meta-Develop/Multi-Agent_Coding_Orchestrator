@@ -41,6 +41,31 @@ export function orcaAccountsSelect(
 ): Promise<OrcaAccountListing> {
   return invoke('orca_accounts_select', { accountHandle })
 }
+export interface OrcaRemovalReview {
+  confirmationHandle: string
+  provider: OrcaProvider
+  runtimeId: string
+  runtimeLabel: string
+  target: OrcaAccountChoice
+  position: number
+}
+export function orcaAccountsInvalidate(): Promise<void> {
+  return invoke('orca_accounts_invalidate')
+}
+export function orcaAccountsReviewRemoval(
+  accountHandle: string,
+): Promise<OrcaRemovalReview> {
+  return invoke('orca_accounts_review_removal', { accountHandle })
+}
+export function orcaAccountsRemove(
+  review: OrcaRemovalReview,
+): Promise<OrcaAccountListing> {
+  return invoke('orca_accounts_remove', {
+    confirmationHandle: review.confirmationHandle,
+    runtimeId: review.runtimeId,
+    provider: review.provider,
+  })
+}
 export interface OrcaSignInOpened {
   provider: OrcaProvider
   destination: 'nativeConsole' | 'orcaApp'
@@ -65,6 +90,8 @@ const errors: Record<string, string> = {
     'The account list or selection changed. Refresh accounts and choose again.',
   selectionUnconfirmed:
     'Orca selection could not be confirmed. Refresh accounts before retrying.',
+  removalUncertain:
+    'Removal could not be confirmed. It may have taken effect or Orca may have refused it, including while agents use the profile. Check Orca and explicitly refresh before another review. MACO never stops agents or retries removal automatically.',
   signInUnavailable:
     'Unable to open the official Orca sign-in UI. Check the local installation and try again.',
   signInActive:

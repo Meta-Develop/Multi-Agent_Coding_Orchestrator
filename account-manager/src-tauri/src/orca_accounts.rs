@@ -40,17 +40,19 @@ impl Provider {
     }
 }
 
-// No generic arguments, account import, remove, login answers, URLs or shell.
+// No generic arguments, account import, login answers, URLs or shell.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     List(Provider),
     Select(Provider, String),
+    Remove(Provider, String),
 }
 impl Operation {
     pub(crate) fn args(&self) -> Vec<String> {
         let (verb, provider) = match self {
             Self::List(p) => ("list", p),
             Self::Select(p, _) => ("select", p),
+            Self::Remove(p, _) => ("rm", p),
         };
         let mut args = vec![
             "account".into(),
@@ -58,7 +60,7 @@ impl Operation {
             "--agent".into(),
             provider.argument().into(),
         ];
-        if let Self::Select(_, id) = self {
+        if let Self::Select(_, id) | Self::Remove(_, id) = self {
             args.extend(["--account".into(), id.clone()]);
         }
         args.push("--json".into()); // Account operations explicitly reject --environment.
@@ -98,6 +100,17 @@ struct Row {
     managed_auth_runtime: Option<String>,
     managed_home_runtime: Option<String>,
     wsl_distro: Option<String>,
+    // Identity/revision metadata stays native. Reusing an ID for another saved
+    // profile must invalidate the review even if its display label is identical.
+    created_at: Option<Value>,
+    account_revision: Option<Value>,
+    subject: Option<String>,
+    organization_uuid: Option<String>,
+    organization_name: Option<String>,
+    account_id: Option<String>,
+    user_id: Option<String>,
+    auth_method: Option<String>,
+    last_authenticated_at: Option<Value>,
 }
 impl Row {
     fn scope(&self, provider: Provider) -> Result<Scope> {
@@ -143,12 +156,42 @@ struct Snapshot {
     selected: Option<String>,
     current: Option<String>,
     runtime_selections: Option<RuntimeSelections>,
+    current_identity: Option<CurrentIdentity>,
+}
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CurrentIdentity {
+    email: Option<String>,
+    subject: Option<String>,
+    auth_method: Option<String>,
+    identity_known: Option<bool>,
+    unread: Option<bool>,
 }
 struct Retained {
+    runtime_id: String,
     provider: Provider,
     executable: std::path::PathBuf,
     snapshot: Snapshot,
     choices: Vec<(String, Option<String>)>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalReview {
+    pub confirmation_handle: String,
+    pub provider: Provider,
+    pub runtime_id: String,
+    pub runtime_label: String,
+    pub target: AccountChoice,
+    pub position: usize,
+}
+struct PendingRemoval {
+    token: String,
+    runtime_id: String,
+    retained: Retained,
+    id: String,
+}
+fn removal_uncertain() -> WorkbenchError {
+    workbench::error("removalUncertain", "Removal could not be confirmed. Check Orca and explicitly refresh before another review. Do not retry automatically.")
 }
 fn invalid() -> WorkbenchError {
     workbench::error(
@@ -290,6 +333,12 @@ fn decode(bytes: &[u8], provider: Provider) -> Result<Snapshot> {
         selected,
         current,
         runtime_selections,
+        current_identity: if provider == Provider::Antigravity {
+            serde_json::from_value(block.get("currentAccount").cloned().unwrap_or(Value::Null))
+                .map_err(|_| invalid())?
+        } else {
+            None
+        },
     })
 }
 
@@ -299,6 +348,7 @@ pub struct Service {
     runtimes: Vec<Runtime>,
     retained: Vec<Retained>,
     sequence: u64,
+    pending_removal: Option<PendingRemoval>,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -308,12 +358,13 @@ impl Default for Service {
             runtimes: workbench::installed_runtimes(),
             retained: vec![],
             sequence: 0,
+            pending_removal: None,
         }
     }
 }
 impl Service {
     pub fn runtimes(&mut self) -> Vec<RuntimeChoice> {
-        self.retained.clear();
+        self.invalidate();
         self.runtimes = workbench::installed_runtimes();
         self.runtimes.iter().map(|r| r.choice.clone()).collect()
     }
@@ -330,6 +381,7 @@ impl Service {
     }
     fn project(
         &mut self,
+        runtime_id: String,
         provider: Provider,
         executable: std::path::PathBuf,
         snapshot: Snapshot,
@@ -396,6 +448,7 @@ impl Service {
             });
         }
         self.retained.push(Retained {
+            runtime_id,
             provider,
             executable,
             snapshot,
@@ -408,10 +461,10 @@ impl Service {
         }
     }
     pub fn list(&mut self, runtime_id: &str, provider: Provider) -> Result<Listing> {
-        self.retained.retain(|r| r.provider != provider);
+        self.invalidate();
         let executable = self.verified_executable(runtime_id)?;
         let snapshot = self.snapshot(&executable, provider)?;
-        Ok(self.project(provider, executable, snapshot))
+        Ok(self.project(runtime_id.to_owned(), provider, executable, snapshot))
     }
     fn verified_executable(&mut self, runtime_id: &str) -> Result<std::path::PathBuf> {
         let executable = self
@@ -437,7 +490,7 @@ impl Service {
     pub fn open_sign_in(&mut self, runtime_id: &str, provider: Provider) -> Result<SignInOpened> {
         // Sign-in can change Orca's inventory/selection. Even failed handoffs
         // invalidate all old choices, and never trigger an automatic list/retry.
-        self.retained.clear();
+        self.invalidate();
         let cli = self.verified_executable(runtime_id)?;
         let action = sign_in::Action::for_provider(provider);
         self.sign_in.open(&action.executable(&cli)?, action)?;
@@ -451,6 +504,7 @@ impl Service {
         })
     }
     pub fn select(&mut self, account_handle: &str) -> Result<Listing> {
+        self.pending_removal = None;
         let index = self
             .retained
             .iter()
@@ -511,7 +565,150 @@ impl Service {
                 "Orca selection could not be confirmed. Refresh accounts before retrying.",
             ));
         }
-        Ok(self.project(retained.provider, retained.executable, after))
+        Ok(self.project(
+            retained.runtime_id,
+            retained.provider,
+            retained.executable,
+            after,
+        ))
+    }
+
+    pub fn invalidate(&mut self) {
+        self.retained.clear();
+        self.pending_removal = None;
+    }
+
+    /// Read-only review: the webview supplies only an opaque native list handle.
+    pub fn review_removal(&mut self, account_handle: &str) -> Result<RemovalReview> {
+        self.pending_removal = None;
+        let retained = std::mem::take(&mut self.retained)
+            .into_iter()
+            .find(|r| r.choices.iter().any(|(h, _)| h == account_handle))
+            .ok_or_else(stale)?;
+        let id = retained
+            .choices
+            .iter()
+            .find(|(h, _)| h == account_handle)
+            .and_then(|(_, id)| id.clone())
+            .ok_or_else(stale)?;
+        let runtime = self
+            .runtimes
+            .iter()
+            .find(|r| r.choice.id == retained.runtime_id && r.executable == retained.executable)
+            .map(|r| r.choice.clone())
+            .ok_or_else(stale)?;
+        self.verified_executable(&runtime.id)?;
+        let fresh = self.snapshot(&retained.executable, retained.provider)?;
+        if fresh != retained.snapshot || !Self::removable(&fresh, retained.provider, &id) {
+            return Err(stale());
+        }
+        let position = fresh
+            .rows
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or_else(stale)?
+            + 1;
+        // Reuse the exact native display projection, without retaining its new handles.
+        let projected = self.project(
+            retained.runtime_id.clone(),
+            retained.provider,
+            retained.executable.clone(),
+            fresh,
+        );
+        let mut target = projected
+            .choices
+            .into_iter()
+            .filter(|r| !r.is_system)
+            .nth(position - 1)
+            .ok_or_else(stale)?;
+        target.handle = account_handle.to_owned();
+        self.retained.clear();
+        let token = self.handle();
+        let review = RemovalReview {
+            confirmation_handle: token.clone(),
+            provider: retained.provider,
+            runtime_id: runtime.id.clone(),
+            runtime_label: runtime.label,
+            target,
+            position,
+        };
+        self.pending_removal = Some(PendingRemoval {
+            token,
+            runtime_id: runtime.id,
+            retained,
+            id,
+        });
+        Ok(review)
+    }
+
+    fn removable(snapshot: &Snapshot, provider: Provider, id: &str) -> bool {
+        snapshot
+            .rows
+            .iter()
+            .any(|r| r.id == id && r.scope(provider) == Ok(Scope::Host))
+            && !(provider == Provider::Antigravity && snapshot.current.as_deref() == Some(id))
+            && !snapshot.current_identity.as_ref().is_some_and(|current| {
+                current.unread == Some(true) || current.identity_known == Some(false)
+            })
+    }
+
+    /// A single-use confirmation, bound to native identity and the reviewed runtime.
+    pub fn remove(&mut self, token: &str, runtime_id: &str, provider: Provider) -> Result<Listing> {
+        let pending = self.pending_removal.take().ok_or_else(stale)?;
+        self.retained.clear();
+        if pending.token != token
+            || pending.runtime_id != runtime_id
+            || pending.retained.provider != provider
+        {
+            return Err(stale());
+        }
+        let executable = self.verified_executable(runtime_id)?;
+        if executable != pending.retained.executable {
+            return Err(stale());
+        }
+        let fresh = self.snapshot(&executable, provider)?;
+        if fresh != pending.retained.snapshot || !Self::removable(&fresh, provider, &pending.id) {
+            return Err(stale());
+        }
+        // Orca owns removal and any upstream refusals; its documented running-
+        // agent prerequisite is acknowledged in the GUI. Never stop/restart an
+        // agent or fall back to filesystem deletion. Any post-dispatch failure
+        // is uncertain and cannot replay this token.
+        let response = self
+            .call(&executable, Operation::Remove(provider, pending.id.clone()))
+            .map_err(|_| removal_uncertain())?;
+        result(&response).map_err(|_| removal_uncertain())?;
+        let after = self
+            .snapshot(&executable, provider)
+            .map_err(|_| removal_uncertain())?;
+        let expected_rows: Vec<_> = fresh
+            .rows
+            .iter()
+            .filter(|r| r.id != pending.id)
+            .cloned()
+            .collect();
+        let expected_selected = fresh.selected.clone().filter(|id| id != &pending.id);
+        let mut expected_slots = fresh.runtime_selections.clone();
+        if let Some(slots) = &mut expected_slots {
+            if slots.host.as_ref() == Some(&pending.id) {
+                slots.host = None;
+            }
+        }
+        if after.rows != expected_rows
+            || after.selected != expected_selected
+            || after.runtime_selections != expected_slots
+            || (provider == Provider::Antigravity && after.current != fresh.current)
+            || after.current_identity != fresh.current_identity
+        {
+            return Err(removal_uncertain());
+        }
+        let empty_selection = after.selected.is_none();
+        let mut listing = self.project(pending.runtime_id, provider, executable, after);
+        // No implicit replacement selection after removal, including system.
+        if empty_selection {
+            listing.selected_handle = None;
+        }
+        Ok(listing)
     }
 }
 #[derive(Clone, Default)]

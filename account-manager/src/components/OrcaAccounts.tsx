@@ -1,8 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Confirmation } from '@/components/AccountActions'
 import {
   orcaAccountsError,
   orcaAccountsList,
+  orcaAccountsInvalidate,
+  orcaAccountsReviewRemoval,
+  orcaAccountsRemove,
   orcaAccountsOpenSignIn,
   orcaAccountsRuntimes,
   orcaAccountsSelect,
@@ -11,6 +14,7 @@ import {
   type OrcaAccountListing,
   type OrcaProvider,
   type OrcaRuntime,
+  type OrcaRemovalReview,
 } from '@/lib/orcaAccounts'
 
 function OfficialSignIn({
@@ -95,18 +99,30 @@ export default function OrcaAccounts() {
   const [listing, setListing] = useState<OrcaAccountListing | null>(null)
   const [choiceHandle, setChoiceHandle] = useState('')
   const [pending, setPending] = useState<OrcaAccountChoice | null>(null)
+  const [removal, setRemoval] = useState<OrcaRemovalReview | null>(null)
+  const [removalAcknowledged, setRemovalAcknowledged] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [refreshNeeded, setRefreshNeeded] = useState(false)
   const locked = useRef(false)
   const mounted = useRef(true)
+  const epoch = useRef(0)
+  const nativeActive = useRef(false)
+  const invalidate = useCallback(() => {
+    // Cleanup is read-only and never retries a mutation. Native operations also
+    // invalidate before refresh, discovery and sign-in.
+    if (nativeActive.current)
+      void orcaAccountsInvalidate().catch(() => undefined)
+  }, [])
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
+      epoch.current += 1
+      invalidate()
     }
-  }, [])
+  }, [invalidate])
 
   async function perform(message: string, action: () => Promise<void>) {
     if (locked.current) return
@@ -122,6 +138,7 @@ export default function OrcaAccounts() {
         setNotice(null)
         setListing(null)
         setChoiceHandle('')
+        setRemoval(null)
       }
     } finally {
       locked.current = false
@@ -129,10 +146,13 @@ export default function OrcaAccounts() {
     }
   }
   function clearSelection(clearNotice = true) {
+    epoch.current += 1
     setRefreshNeeded(false)
     setListing(null)
     setChoiceHandle('')
     setPending(null)
+    setRemoval(null)
+    setRemovalAcknowledged(false)
     if (clearNotice) setNotice(null)
     setError(null)
   }
@@ -140,8 +160,10 @@ export default function OrcaAccounts() {
     clearSelection(false)
     setRuntimes(null)
     setRuntimeId('')
+    const generation = epoch.current
+    nativeActive.current = true
     const found = await orcaAccountsRuntimes()
-    if (!mounted.current) return
+    if (!mounted.current || epoch.current !== generation) return
     setRuntimes(found)
     setRuntimeId(found[0]?.id ?? '')
     setNotice(
@@ -158,8 +180,9 @@ export default function OrcaAccounts() {
   }
   async function refresh() {
     clearSelection(false)
+    const generation = epoch.current
     const next = await orcaAccountsList(runtimeId, provider)
-    if (!mounted.current) return
+    if (!mounted.current || epoch.current !== generation) return
     accept(next)
     setNotice('Orca account list refreshed.')
   }
@@ -199,6 +222,67 @@ export default function OrcaAccounts() {
       opened.destination === 'orcaApp'
         ? 'Orca app open requested. Choose Settings → AI Provider Accounts to save the current Antigravity login, then refresh accounts. No saved account is confirmed yet.'
         : 'Orca sign-in console opened. Complete sign-in there, then refresh accounts. No saved account is confirmed yet.',
+    )
+  }
+  async function reviewRemoval() {
+    if (
+      !choice ||
+      choice.isSystem ||
+      choice.isCurrentLogin ||
+      choice.unavailableReason
+    )
+      return
+    const target = choice
+    setRemovalAcknowledged(false)
+    const position =
+      (listing?.choices
+        .filter((row) => !row.isSystem)
+        .findIndex((row) => row.handle === target.handle) ?? -1) + 1
+    const generation = ++epoch.current
+    setPending(null)
+    setListing(null)
+    setChoiceHandle('')
+    setRefreshNeeded(true)
+    const review = await orcaAccountsReviewRemoval(target.handle)
+    if (!mounted.current || epoch.current !== generation) return
+    if (
+      review.provider !== provider ||
+      review.runtimeId !== runtimeId ||
+      review.runtimeLabel !==
+        runtimes?.find((r) => r.id === runtimeId)?.label ||
+      review.target.label !== target.label ||
+      review.target.handle !== target.handle ||
+      review.target.detail !== target.detail ||
+      review.target.scopeLabel !== target.scopeLabel ||
+      review.target.isSystem ||
+      review.target.isCurrentLogin ||
+      review.target.unavailableReason ||
+      review.position !== position ||
+      position < 1
+    ) {
+      invalidate()
+      throw new Error('Unexpected removal review')
+    }
+    setRemoval(review)
+    setNotice(null)
+  }
+  async function remove() {
+    if (
+      !removal ||
+      !removalAcknowledged ||
+      removal.runtimeId !== runtimeId ||
+      removal.provider !== provider
+    )
+      return
+    const reviewed = removal
+    const generation = ++epoch.current
+    setRemoval(null)
+    const next = await orcaAccountsRemove(reviewed)
+    if (!mounted.current || epoch.current !== generation) return
+    accept(next)
+    setRefreshNeeded(false)
+    setNotice(
+      `Orca confirmed removal of the saved ${providerName} profile “${reviewed.target.label}” from ${reviewed.runtimeLabel} · ${reviewed.target.scopeLabel}. This does not confirm removal of any credentials outside that Orca profile.`,
     )
   }
   const choice = listing?.choices.find((row) => row.handle === choiceHandle)
@@ -262,6 +346,7 @@ export default function OrcaAccounts() {
                 disabled={busy}
                 onChange={(event) => {
                   clearSelection()
+                  invalidate()
                   setRuntimeId(event.target.value)
                 }}
               >
@@ -281,6 +366,7 @@ export default function OrcaAccounts() {
                 value={provider}
                 onChange={(event) => {
                   clearSelection()
+                  invalidate()
                   setProvider(event.target.value as OrcaProvider)
                 }}
               >
@@ -306,7 +392,7 @@ export default function OrcaAccounts() {
             <div className="space-y-3">
               <p className="text-sm font-medium">
                 Selected for future local Orca {providerName} launches:{' '}
-                {selected?.label ?? 'No saved selection known'}
+                {selected?.label ?? 'No saved account selected'}
                 {selected?.detail && ` · ${selected.detail}`}
               </p>
               {provider === 'antigravity' &&
@@ -350,9 +436,7 @@ export default function OrcaAccounts() {
                       <option
                         key={row.handle}
                         value={row.handle}
-                        disabled={
-                          row.needsSignIn || row.unavailableReason !== null
-                        }
+                        disabled={row.unavailableReason !== null}
                       >
                         {row.isSystem
                           ? row.label
@@ -414,6 +498,32 @@ export default function OrcaAccounts() {
                       ? 'Reapply saved Antigravity account'
                       : 'Select for Orca'}
                   </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={
+                      busy ||
+                      pending !== null ||
+                      !choice ||
+                      choice.isSystem ||
+                      choice.isCurrentLogin ||
+                      choice.unavailableReason !== null
+                    }
+                    onClick={() =>
+                      void perform(
+                        'Reviewing saved Orca profile…',
+                        reviewRemoval,
+                      )
+                    }
+                  >
+                    Review removal of saved profile
+                  </button>
+                  {choice?.isCurrentLogin && (
+                    <p className="text-sm text-ink-muted">
+                      The current agy login is protected and cannot be removed.
+                      Its native login is separate from Orca’s saved selection.
+                    </p>
+                  )}
                 </>
               )}
             </div>
@@ -438,10 +548,63 @@ export default function OrcaAccounts() {
                 : 'This does not change the provider’s own sign-in outside Orca.'}
             </Confirmation>
           )}
+          {removal && (
+            <Confirmation
+              label="Confirm saved Orca profile removal"
+              confirmLabel="Remove this saved Orca profile"
+              cancelLabel="Cancel Orca removal"
+              disabled={busy || !removalAcknowledged}
+              confirmDanger
+              onCancel={() => {
+                clearSelection()
+                setRefreshNeeded(true)
+                invalidate()
+              }}
+              onConfirm={() =>
+                void perform('Removing reviewed Orca profile…', remove)
+              }
+            >
+              <span className="block">
+                Remove {providerName} · {removal.runtimeLabel} ·{' '}
+                {removal.target.scopeLabel} · Managed {removal.position}:{' '}
+                {removal.target.label}
+                {removal.target.detail && ` · ${removal.target.detail}`}?
+              </span>
+              <span className="block">
+                Orca deletes the credentials saved for this profile.
+                {(removal.provider === 'opencode' ||
+                  removal.provider === 'devin') &&
+                  ' All conversation data in this profile is also deleted and lost.'}{' '}
+                If selected, its saved selection is cleared. System credentials
+                and the provider’s own sign-in outside Orca are never removed.
+                {removal.provider === 'antigravity' &&
+                  ' The current agy login cannot be removed; clearing a saved selection leaves agy using its own login.'}
+              </span>
+              <span className="block">
+                Orca requires this profile to have no running agents before
+                removal. Check in Orca first; MACO does not verify agent
+                liveness and never stops agents. This action cannot be undone
+                here. The exact target is checked again when you confirm.
+              </span>
+              <label className="block">
+                <input
+                  type="checkbox"
+                  checked={removalAcknowledged}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setRemovalAcknowledged(event.target.checked)
+                  }
+                />{' '}
+                I checked in Orca that no running agent uses this profile.
+              </label>
+            </Confirmation>
+          )}
           <OfficialSignIn
             key={provider}
             provider={provider}
-            disabled={busy || !runtimeId || pending !== null}
+            disabled={
+              busy || !runtimeId || pending !== null || removal !== null
+            }
             onOpen={() =>
               void perform('Opening official Orca sign-in…', openSignIn)
             }

@@ -314,7 +314,7 @@ kill the vendor flow on shutdown. Opening these UIs requests no agent or
 worktree session. Orca may change its account selection while adding an account;
 explicit refresh and the existing native selection checks remain necessary.
 Codes, tokens, passwords, login answers and authorization URLs stay outside MACO.
-No account deletion endpoint is exposed.
+Saved-profile removal is exposed only through the separate staged review below; sign-in never removes an account.
 
 Native `account list --help`, `account select --help`, and `account add --help`
 were attempted using the trusted installed executable. WSL rejected each before
@@ -360,7 +360,7 @@ npm test -- src/components/OrcaAccounts.test.tsx src/pages/Accounts.test.tsx src
 npm run typecheck
 ```
 
-`src-tauri/src/commands.rs` registers the account state and all four account
+`src-tauri/src/commands.rs` registers the account state and all seven account
 commands alongside every existing command/state. The existing desktop feature
 gates and account-authority/login setup are preserved.
 
@@ -394,3 +394,76 @@ validation bound after offline-cache and Linux tooling failures. Full native
 Tauri/Windows compilation remains unverified; the passing source harness is
 not a desktop build. No live account selection, sign-in, app/model launch,
 credential access, or sending was performed during this review.
+
+### Remove one saved Orca profile (1.4.282)
+
+In Accounts, deliberately choose a supported **Windows host** managed profile,
+then **Review removal of saved profile**. Review shows the exact provider,
+installation, runtime scope, numbered display label and details. A required
+acknowledgement confirms the user checked in Orca that no running agent uses
+the profile. Only **Remove this saved Orca profile** dispatches removal.
+Cancel, refresh, installation or
+provider changes, sign-in, and navigation discard the review. System default,
+WSL/distro profiles and Antigravity's current native `agy` login are protected;
+the current login is checked separately from Orca's saved selection. Profiles
+needing sign-in can be removed without selecting them for launches.
+
+Orca deletes the credentials saved for that profile. **OpenCode and Devin also
+lose all conversation data in that profile.** Removing a selected profile clears
+its saved selection; the GUI permits an empty choice and never selects a
+replacement. Antigravity then launches with agy's own login. Provider system
+credentials and credentials outside that saved Orca profile are not removed.
+Orca documents that running agents using the profile must be stopped first,
+but does not consistently gate this across providers. MACO does not independently
+verify liveness and never stops an agent. Check in Orca before acknowledging.
+
+Installed official program sources (read without opening account stores):
+`app.asar.unpacked/out/cli/specs/account.js` documents `rm`, private-data loss,
+running-agent prerequisites and active-agy protection.
+`cli/accounts/account-selection.js` resolves exact native IDs before aliases,
+rejects `system`, and calls the provider's official remove method. The installed
+`main/chunks/native-account-host-CAGueJ1M.js` refuses removal of the current agy
+login and clears a removed saved selection. Corresponding upstream sources:
+[`src/cli/specs/account.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/cli/specs/account.ts)
+and [`src/cli/accounts/account-selection.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/cli/accounts/account-selection.ts).
+The fixed native command is:
+
+```text
+orca.exe account rm --agent <allowlisted-provider> --account <native-retained-id> --json
+```
+
+Normal registered IPC adds `orca_accounts_review_removal(accountHandle)`,
+`orca_accounts_remove(confirmationHandle, runtimeId, provider)` and
+`orca_accounts_invalidate()`. Review is read-only and issues one native token.
+Removal consumes it before any recheck, revalidates exact version, executable,
+provider, retained identity/creation metadata, display fields, runtime/distro
+ownership, inventory and selection, then dispatches once. Webview input cannot
+supply native IDs, private paths, arguments or shell text. Successful readback
+must show exactly the target absent, unrelated profiles and WSL selections
+unchanged, and the expected saved selection; agy's current login must remain
+unchanged. Errors are bounded static codes/messages and do not expose CLI output.
+
+A timeout, CLI failure or uncertain readback after dispatch consumes the token
+and requires checking Orca and explicitly refreshing before a new review. There
+is no automatic retry, fallback deletion, sign-out or credential persistence.
+Orca provides no atomic compare-and-remove or idempotency key: an external
+change between the final list and `rm` remains an upstream race. Reused IDs with
+changed native identity metadata fail closed; an indistinguishable replacement
+cannot be detected through this CLI contract.
+
+Verification uses in-process fake CLI fixtures and mocked React IPC only,
+including wrong runtime/provider, reused target identity, two similar labels,
+protected accounts, scope and current-login changes, cancellation/navigation,
+duplicate confirmation, empty selection and uncertain-result replay. No live
+account listing, selection, removal, sign-out, app launch or agent stop is part
+of verification. A live deletion is not required from the operator or parent.
+
+Removal verification passed 51 native source-fixture tests (including the
+production registry assertions), 113 React tests, scoped ESLint, both TypeScript
+checks, the GUI production build, formatting and native fixture Clippy with
+warnings denied. The real Tauri command module and generated account-handler
+registration also compiled successfully against a matching cached dependency
+set. Full desktop Cargo checks did not complete after shared cache locks and
+slow dependency rebuilds; the focused handler check is not a full desktop build.
+Windows execution and live deletion remain unverified;
+no real account was listed, selected, signed out, removed or otherwise changed.
