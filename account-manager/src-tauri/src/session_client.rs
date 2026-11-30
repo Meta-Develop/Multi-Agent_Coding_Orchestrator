@@ -836,6 +836,10 @@ fn communicate(
 mod process;
 pub(crate) use process::capture;
 
+#[cfg(all(test, unix))]
+#[path = "session_client_fixture.rs"]
+mod subprocess_fixture;
+
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn session_request(
@@ -1455,32 +1459,66 @@ print('private stderr diagnostics', file=sys.stderr)
     #[cfg(unix)]
     #[test]
     fn blocked_writer_and_reader_time_out_and_child_is_reaped() {
+        let directory = tempfile::tempdir().unwrap();
         let before = Instant::now();
-        let error = fixture(
-            "import time; time.sleep(10)",
-            SessionRequest::Start {
-                request_id: "stable-timeout".into(),
-                task: Some("x".repeat(65536)),
-                issue: None,
-            },
-            Duration::from_millis(100),
+        let error = capture(
+            subprocess_fixture::command("blocked", 0, directory.path()),
+            vec![b'x'; MAX_INPUT],
+            Duration::from_secs(2),
         )
         .unwrap_err();
         assert_eq!(error.code, "timeout");
         assert!(error.ambiguous);
-        assert!(before.elapsed() < Duration::from_secs(2));
+        assert!(before.elapsed() < Duration::from_secs(3));
+        subprocess_fixture::assert_reaped(directory.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdout_and_stderr_exact_limits_allow_duplex_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = subprocess_fixture::stdout_prefix(directory.path());
+        // Emit both full streams before reading a full stdin pipe. Successful
+        // completion requires the real capture loop to make duplex progress.
+        let captured = capture(
+            subprocess_fixture::command("duplex", MAX_OUTPUT - prefix.len(), directory.path()),
+            vec![b'x'; MAX_INPUT],
+            subprocess_fixture::IO_BUDGET,
+        )
+        .unwrap();
+        assert_eq!(captured.exit, Some(0));
+        assert_eq!(captured.stdout.len(), MAX_OUTPUT);
+        assert!(captured.stdout.starts_with(&prefix));
+        assert!(captured.stdout[prefix.len()..].iter().all(|&b| b == b'x'));
+        subprocess_fixture::assert_reaped(directory.path());
     }
 
     #[cfg(unix)]
     #[test]
     fn stdout_and_stderr_overflow_terminate_the_exchange() {
-        for script in [
-            "import sys; sys.stdin.read(); sys.stdout.write('x' * (1024*1024+1)); sys.stdout.flush()",
-            "import sys; sys.stdin.read(); sys.stderr.write('x' * (64*1024+1)); sys.stderr.flush()",
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = subprocess_fixture::stdout_prefix(directory.path());
+        // Job 141754960597 raced /usr/bin/python3 startup and a 1 MiB
+        // transfer against just 1.5s of IO (2s including cleanup). Test the
+        // byte boundary with a native child; deadline coverage stays separate.
+        for (stream, count) in [
+            ("stdout", MAX_OUTPUT - prefix.len() + 1),
+            ("stderr", MAX_STDERR + 1),
         ] {
-            let error = fixture(script, SessionRequest::List { after: None, limit: None }, Duration::from_secs(2)).unwrap_err();
-            assert_eq!(error.code, "transport_io");
-            assert!(error.ambiguous);
+            let request = SessionRequest::List {
+                after: None,
+                limit: None,
+            };
+            let error = communicate(
+                subprocess_fixture::command(stream, count, directory.path()),
+                request.encode().unwrap(),
+                &request,
+                subprocess_fixture::IO_BUDGET,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, "transport_io", "{stream}: {error:?}");
+            assert!(error.ambiguous, "{stream}");
+            subprocess_fixture::assert_reaped(directory.path());
         }
     }
 }
