@@ -9,6 +9,8 @@ pub use coding_agent_manager_core::{
 pub mod authority_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod launch_client;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod login_client;
 mod login_ipc;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod orca_accounts;

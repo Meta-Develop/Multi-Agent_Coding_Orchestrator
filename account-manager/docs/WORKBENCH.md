@@ -191,6 +191,170 @@ under the user's control. A blocked/unsupported desktop requires independent
 management in Orca and reconnection. Open is never attempted as an automatic
 retry of failed activation.
 
+## Portable Windows GUI preview
+
+The **Account Manager CI** workflow (`.github/workflows/account-manager.yml`)
+can produce an unsigned Windows x64 preview without compiling on the operator's
+machine. In the first-party `Meta-Develop/Multi-Agent_Coding_Orchestrator`
+repository, open **Actions → Account Manager CI → Run workflow**, select a
+reviewed branch/ref containing this workflow, enable **windows_preview**, and run.
+The input defaults to **false**. Pushes, PRs, and manual runs without the opt-in
+keep their existing checks and do not build or upload the preview. Forks cannot
+run the preview job. The workflow must be available on the default branch before
+GitHub offers manual dispatch.
+
+Alternatively, from PowerShell with an already authenticated GitHub CLI, dispatch
+a reviewed branch (change `main` if needed):
+
+```powershell
+$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$ref = 'main'
+gh workflow run account-manager.yml --repo $repo --ref $ref -f windows_preview=true
+if ($LASTEXITCODE -ne 0) { throw 'Dispatch failed' }
+gh run list --repo $repo --workflow account-manager.yml --event workflow_dispatch --branch $ref --limit 5
+```
+
+Select the run you just dispatched by its ref, commit, and time; its URL also
+contains the run ID. The **Windows Workbench preview** job waits for the existing
+**Required account manager CI gate**. After it succeeds, the run's **Artifacts**
+contains `maco-workbench-windows-x86_64-<full-source-commit>`, retained for seven
+days. Download and extract it, or use the following PowerShell commands. GitHub
+CLI authentication is for dispatch/download only; the preview job has only
+`contents: read`, receives no operator account data or added secrets, and
+launches the real production GUI only for the bounded first-run smoke below. It
+does not connect to Orca or an account authority.
+
+```powershell
+$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$runId = Read-Host 'Run ID from the dispatched workflow URL'
+gh run view $runId --repo $repo --json status,conclusion --jq '{status, conclusion}'
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read workflow status' }
+# Repeat run view until status is "completed"; require conclusion "success".
+$run = gh run view $runId --repo $repo --json status,conclusion | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success') {
+  throw 'Workflow has not completed successfully; check status again before downloading'
+}
+$sha = (gh run view $runId --repo $repo --json headSha --jq '.headSha').Trim()
+if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot read source commit' }
+$artifact = "maco-workbench-windows-x86_64-$sha"
+$out = Join-Path $PWD $artifact
+gh run download $runId --repo $repo --name $artifact --dir $out
+if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+Set-Location $out
+```
+
+`gh run watch --exit-status` is optional. It may not work with a fine-grained
+personal access token; `gh run view --json status,conclusion` above is the status
+method for that case. A nonzero watch exit alone does not establish a failed run.
+
+The artifact contains exactly `coding-agent-manager.exe`, `LICENSE`, `NOTICE`,
+`preview.json`, and `SHA256SUMS`. The JSON records the source commit/link, target,
+embedded production frontend, unsigned status, executable size, and executable
+SHA256. `SHA256SUMS` covers the executable, license, notice, and JSON. In the
+extracted directory, verify before launching (for a browser download, set `$sha`
+to the full commit shown on the workflow run):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$preview = Get-Content -LiteralPath .\preview.json -Raw | ConvertFrom-Json
+if ($preview.source_commit -cne $sha) { throw 'Source commit mismatch' }
+$expected = @('coding-agent-manager.exe', 'LICENSE', 'NOTICE', 'preview.json')
+$lines = @(Get-Content -LiteralPath .\SHA256SUMS)
+if ($lines.Count -ne $expected.Count) { throw 'Unexpected checksum manifest' }
+for ($i = 0; $i -lt $expected.Count; $i++) {
+  $name = $expected[$i]
+  $entry = [regex]::Match($lines[$i], '^([0-9a-f]{64})  ' + [regex]::Escape($name) + '$')
+  if (!$entry.Success) {
+    throw "Invalid checksum entry: $name"
+  }
+  $digest = $entry.Groups[1].Value
+  if ((Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) {
+    throw "Checksum mismatch: $name"
+  }
+}
+if ((Get-FileHash -LiteralPath .\coding-agent-manager.exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preview.executable.sha256) {
+  throw 'Executable does not match preview.json'
+}
+Start-Process -FilePath .\coding-agent-manager.exe
+```
+
+Use Windows x64 with the Microsoft Edge WebView2 runtime and the MSVC runtime
+available. This is a portable executable, with no installer or bundled runtime;
+it embeds `dist` and needs no Node, Rust, development server, or frontend files on
+the operator's machine. It is unsigned, so Windows may show an unknown-publisher
+warning. The checksums detect corruption; compare the commit with the trusted
+workflow run as well. The normal desktop may write its application data; portable
+here means no installation step, not a separate data sandbox.
+
+Start the supported existing Orca installation independently. In the preview,
+open **Workbench**, select the local runtime, click **Connect**, choose a
+registered project and an existing local worktree, then click **Activate
+worktree**. When desktop status permits, use **Open Orca** to open it explicitly. No account setup in MACO is required for this handoff. Missing or
+unsupported Orca produces the unavailable/unsupported state described above.
+Opening is an operator action; CI performs no live connection or activation.
+
+The preview builds on `windows-latest` with the repository's pinned Rust
+toolchain and Node version, `npm ci`, `npm run build`, and:
+
+```powershell
+cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin coding-agent-manager --features custom-protocol --target x86_64-pc-windows-msvc --target-dir account-manager/src-tauri/target
+```
+
+The desktop manifest is an independent Cargo workspace with its own lockfile.
+Its `custom-protocol` feature includes `desktop` and `tauri/custom-protocol`,
+embedding the production frontend from `account-manager/dist`. The output is
+`account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe`.
+Direct Cargo compilation does not run Tauri's `beforeBuildCommand`, so the
+workflow explicitly builds the frontend first. It does not invoke the installer
+bundler, change signing, install global CLI tools, create releases, or publish
+beyond this workflow artifact. Only the five named files are uploaded; no source
+tree, caches, credentials, logs, or Orca installation are packaged.
+
+## First run without account authority
+
+The reproduced portable preview `d531b000` aborted in the Tauri setup hook when
+`authority-connection.json` was absent. Normal production setup now creates lazy
+account services. **Dashboard**, **Settings**, **Workbench**, **Sessions**, and other independent
+routes open without the managed service. Workbench and Orca provider accounts retain their own native state and use the
+existing Orca adapters independently of MACO account authority. Sessions likewise
+retains its selected WSL/SSH transport; account authority discovery never chooses
+a Sessions route. None requires MACO account setup.
+
+Dashboard and Settings show the account-authority state and **Retry account
+authority**. Missing configuration says setup is required; malformed or unsafe
+configuration says invalid configuration; transport/identity failures say
+unavailable. Ask the operator to install/configure the genuine managed Windows
+authority and its private connection record, then retry without restarting.
+Use the reviewed managed deployment described in [Packaging](../../docs/PACKAGING.md);
+the portable GUI does not install that service or create its connection record.
+Dashboard retry refreshes account/quota listings. No UI control creates a record,
+starts a service, selects an identity, accesses an in-process Windows credential
+store, or writes account credentials. Account IPC failures carry
+`code: "account-authority-unavailable"`, `state`, and an actionable `message`.
+
+Failed initial discovery is retryable. The first successfully validated Windows
+connection stays pinned for the desktop lifetime. A later configuration change
+cannot switch that session's authority: restore the original service to recover
+pending work, or resolve pending work and restart to adopt a different identity.
+Login backends, pending launch retry keys/bindings, and issued login/launch handles
+retain their original backend and service. Unix retains its in-process behavior
+and explicit Unix socket configuration.
+
+The optional Windows preview job runs a **75-second** first-run smoke against the
+real release executable with its embedded production frontend. The disposable
+Windows runner supplies isolated, initially empty application directories at the
+actual Windows Known Folder paths used by core and Tauri. The smoke refuses any
+pre-existing app data; merely changing `APPDATA` would not isolate those APIs.
+It checks process survival, visible and enabled WebView controls through Windows
+UI Automation, navigation through Settings/Workbench/Sessions/Accounts/Dashboard, an authority
+retry in both Settings and Dashboard. It observes another five seconds for
+delayed exit, then stops the process and removes only its previously absent app
+directories. The entire workflow step also has a three-minute hard timeout.
+No authority connection, account write, live login, Orca connection, network
+request, security/store override, or WebView flag is used. This smoke is a
+release regression check; the parent still independently reruns the artifact and
+actual UI on Windows.
+
 ## Validation
 
 Focused native tests in `src-tauri/src/workbench_tests.rs` retain the original
@@ -216,28 +380,30 @@ wait for their private fixture stop signal or directory removal, so their
 lifetime cannot expire during a slow suite. Test guards release them on failure.
 No regression test calls Orca or reads real account/session data.
 
+The first-run regressions also cover deferred discovery, absent/malformed
+Windows records, unreachable then configured authority, refused identity
+replacement, typed IPC/listing errors, and retained pending starts and handles.
+See `authority_recovery_tests.rs`, `authority_client.rs`,
+`launch_client_remote_tests.rs`, `login_client.rs`, and
+`src/pages/AuthorityRecovery.test.tsx`.
+
 ```sh
-cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench
+cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked --lib
+cargo test --manifest-path account-manager/src-tauri/Cargo.toml --locked --lib
 cd account-manager
 npm test
 npm run typecheck
+npm run lint
+npm run format:check
+npm run build
 ```
 
-Hardening checks passed: all 107 current frontend tests (preserving the original
-101-test baseline), frontend typecheck, 31 native adapter/process tests in an
-isolated source harness using the repository lockfile versions, touched Rust
-Clippy with warnings denied (unused public entry points in the isolated harness
-allowed), Rust formatting, and documentation formatting.
-Windows job and pipe helpers passed API type/lint checks against the actual
-`windows-sys` dependency, using host-side stand-ins for Windows standard-library
-handle/command traits; this is not a native Windows build or job execution.
-Read-only inspection confirmed the installed package version and commit above,
-CLI selector forwarding, official `id:` construction, and the detached Open
-spawn contract. No CLI implementation was run through Node. The locked repository-level Linux command with `--no-default-features` was also
-attempted offline. It progressed through dependencies into the unchanged core
-crate and was interrupted before completion; that broader native build/test
-result remains unverified. A full desktop/Tauri integration build and macOS
-execution remain unverified.
+Prior Workbench and first-run branches retain their fixture and recovery tests.
+The composed desktop is checked through the production handler IPC smoke, the
+real hash-router navigation test, provider account and quota tests, and native
+fixture checks. Windows-specific execution and the hosted portable preview smoke
+require their Windows CI runner; Linux fixtures do not establish a live desktop
+handoff.
 
 Live Windows validation remains unavailable in this environment: even native
 `orca.exe --version` fails with WSL `UtilBindVsockAnyPort: socket failed 1` before

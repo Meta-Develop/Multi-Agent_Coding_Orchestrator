@@ -52,12 +52,103 @@ impl AccountAuthority {
 pub fn account_authority() -> Result<AccountAuthority> {
     #[cfg(windows)]
     {
-        connection::load()
-            .map(|record| AccountAuthority::Remote(AuthorityClient::from_connection(record)))
+        windows_authority().resolve()
     }
     #[cfg(not(windows))]
     {
         authority_from_environment()
+    }
+}
+
+/// Failed discovery is recoverable. Once validated, the connection is pinned for
+/// this desktop lifetime, including during outages or record replacement. A retry
+/// never changes principals underneath pending login/launch work.
+#[cfg(any(windows, test))]
+struct DeferredAuthority {
+    load: Box<dyn Fn() -> Result<AccountAuthority> + Send + Sync>,
+    bound: Mutex<Option<AccountAuthority>>,
+}
+
+#[cfg(any(windows, test))]
+impl DeferredAuthority {
+    fn new(load: impl Fn() -> Result<AccountAuthority> + Send + Sync + 'static) -> Self {
+        Self {
+            load: Box::new(load),
+            bound: Mutex::new(None),
+        }
+    }
+
+    fn resolve(&self) -> Result<AccountAuthority> {
+        let mut bound = self
+            .bound
+            .lock()
+            .map_err(|_| unavailable("unavailable", "authority state lock unavailable"))?;
+        if bound.is_none() {
+            let authority = (self.load)()?;
+            if let AccountAuthority::Remote(client) = &authority {
+                client
+                    .authority_id()
+                    .map_err(|error| unavailable("unavailable", &error.to_string()))?;
+            }
+            *bound = Some(authority);
+        }
+        Ok(match bound.as_ref().expect("bound authority") {
+            AccountAuthority::Remote(client) => AccountAuthority::Remote(client.clone()),
+            AccountAuthority::InProcess(registry) => {
+                AccountAuthority::InProcess(StoredAccountRegistry::new(registry.metadata_path()))
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+fn windows_authority() -> &'static DeferredAuthority {
+    static AUTHORITY: std::sync::OnceLock<DeferredAuthority> = std::sync::OnceLock::new();
+    AUTHORITY.get_or_init(|| {
+        DeferredAuthority::new(|| {
+            connection::load()
+                .map(|record| AccountAuthority::Remote(AuthorityClient::from_connection(record)))
+        })
+    })
+}
+
+pub(crate) fn unavailable(state: &'static str, reason: &str) -> Error {
+    Error::AccountAuthorityUnavailable {
+        state,
+        reason: reason.to_string(),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorityState {
+    pub state: &'static str,
+    pub message: String,
+}
+
+/// Read-only operator retry: no service startup, configuration or credential writes.
+pub fn account_authority_state() -> AuthorityState {
+    let result = account_authority().and_then(|authority| {
+        if let AccountAuthority::Remote(client) = authority {
+            client.check_identity()?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => AuthorityState { state: "ready", message: if cfg!(windows) {
+            "Account authority is ready. The validated connection stays bound for this app session; restart the app to use a different authority identity."
+        } else { "Account authority is ready." }.into() },
+        Err(error) => {
+            let message = error.to_string();
+            #[cfg(windows)]
+            let message = if windows_authority().bound.lock().is_ok_and(|bound| bound.is_some()) {
+                format!("{message} This app session retains its original validated connection. Restore that authority to recover pending work; resolve pending work and restart the app to use a different authority identity.")
+            } else { message };
+            AuthorityState {
+                state: match &error { Error::AccountAuthorityUnavailable { state, .. } => *state, _ => "unavailable" },
+                message,
+            }
+        },
     }
 }
 
@@ -258,6 +349,20 @@ impl AuthorityClient {
         }
         *guard = Some(authority_id.clone());
         Ok(authority_id)
+    }
+
+    fn check_identity(&self) -> Result<()> {
+        let expected = self.authority_id()?;
+        let response = self.exchange(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "requestId": next_request_id(),
+            "operation": "authority.describe",
+        }))?;
+        let result = wire_result(response, "authority.describe")?;
+        if required_string_field(&result, "authorityId")? != expected {
+            return Err(unavailable("unavailable", "authority identity changed; restore the original authority or restart the app after resolving pending operations"));
+        }
+        Ok(())
     }
 
     pub fn accounts_list(&self, provider_id: &str) -> Result<Vec<StoredAccountMetadata>> {
@@ -607,9 +712,8 @@ fn map_wire_error(operation: &str, code: ErrorCode, message: &str) -> Error {
                 reason: message.to_string(),
             }
         }
-        ErrorCode::Unavailable
-        | ErrorCode::ReauthenticationRequired
-        | ErrorCode::OutcomeUnknown => Error::ConfigRead {
+        ErrorCode::Unavailable => unavailable("unavailable", message),
+        ErrorCode::ReauthenticationRequired | ErrorCode::OutcomeUnknown => Error::ConfigRead {
             provider: "account-authority".to_string(),
             reason: message.to_string(),
         },
@@ -626,10 +730,7 @@ fn required_string_field(value: &Value, field: &str) -> Result<String> {
 }
 
 fn authority_io_error(reason: &str) -> Error {
-    Error::ConfigRead {
-        provider: "account-authority".to_string(),
-        reason: reason.to_string(),
-    }
+    unavailable("unavailable", reason)
 }
 
 fn authority_decode_error(reason: &str) -> Error {
@@ -898,14 +999,28 @@ mod connection {
 
     #[cfg(windows)]
     fn load_at(path: &std::path::Path) -> Result<ConnectionRecord> {
+        read_record_at(path).map_err(|error| match error {
+            Error::AccountAuthorityUnavailable {
+                state: "setup-required",
+                ..
+            } => error,
+            Error::AccountAuthorityUnavailable { reason, .. } => {
+                unavailable("invalid-configuration", &reason)
+            }
+            _ => unavailable("invalid-configuration", &error.to_string()),
+        })
+    }
+
+    #[cfg(windows)]
+    fn read_record_at(path: &std::path::Path) -> Result<ConnectionRecord> {
         use std::io::Read;
         // The managed Windows route requires an installed private record.
         // Missing, redirected, unreadable or invalid records never select a
         // different principal through the native Windows registry.
         match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(authority_io_error(
-                    "managed Windows authority connection record is required",
+                return Err(unavailable(
+                    "setup-required", "managed Windows authority connection record is required; ask the operator to install/configure the managed authority and its private authority-connection.json",
                 ))
             }
             Err(_) => {
@@ -1469,12 +1584,56 @@ mod connection {
                 Ok(_) => panic!("missing record must not permit native registry fallback"),
                 Err(error) => error,
             };
-            assert!(matches!(error, Error::ConfigRead { .. }));
+            assert!(matches!(
+                error,
+                Error::AccountAuthorityUnavailable {
+                    state: "setup-required",
+                    ..
+                }
+            ));
             assert!(error.to_string().contains("connection record is required"));
             assert!(
                 !missing.exists(),
                 "read-only resolution must not create a record"
             );
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn missing_then_malformed_record_is_retryable_without_creating_state() {
+            let fixture = tempfile::tempdir().unwrap();
+            let record = fixture.path().join("authority-connection.json");
+            let configured = record.clone();
+            let service = DeferredAuthority::new(move || {
+                load_at(&configured).map(|record| {
+                    AccountAuthority::Remote(AuthorityClient::from_connection(record))
+                })
+            });
+            assert!(matches!(
+                service.resolve(),
+                Err(Error::AccountAuthorityUnavailable {
+                    state: "setup-required",
+                    ..
+                })
+            ));
+            assert!(!record.exists());
+            std::fs::write(&record, b"malformed fixture; not credentials").unwrap();
+            assert!(matches!(
+                service.resolve(),
+                Err(Error::AccountAuthorityUnavailable {
+                    state: "invalid-configuration",
+                    ..
+                })
+            ));
+            std::fs::remove_file(&record).unwrap();
+            assert!(matches!(
+                service.resolve(),
+                Err(Error::AccountAuthorityUnavailable {
+                    state: "setup-required",
+                    ..
+                })
+            ));
+            assert_eq!(std::fs::read_dir(fixture.path()).unwrap().count(), 0);
         }
 
         fn record() -> Value {
@@ -1952,3 +2111,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "authority_recovery_tests.rs"]
+mod recovery_tests;

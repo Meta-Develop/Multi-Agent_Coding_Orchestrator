@@ -14,6 +14,11 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
   window.location.hash = '#/sessions'
   vi.mocked(invoke).mockImplementation(async (command) => {
     switch (command) {
+      case 'account_authority_state':
+        return {
+          state: 'setup-required',
+          message: 'Configure the genuine managed authority.',
+        }
       case 'session_routes':
         return {
           routes: [],
@@ -81,6 +86,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
         .mocked(invoke)
         .mock.calls.every(([name]) =>
           [
+            'account_authority_state',
             'session_request',
             'session_routes',
             'orca_accounts_runtimes',

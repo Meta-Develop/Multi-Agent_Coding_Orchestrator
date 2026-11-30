@@ -22,6 +22,9 @@ pub enum Error {
     #[error("account `{account_id}` no longer matches the requested incarnation")]
     StaleAccount { account_id: String },
 
+    #[error("Account authority {state}: {reason}. Open Settings and retry account authority after the operator configures the genuine managed authority. Dashboard, Workbench and other independent pages remain available.")]
+    AccountAuthorityUnavailable { state: &'static str, reason: String },
+
     #[error("account authority is busy: {reason}")]
     AccountAuthorityBusy { reason: String },
 
@@ -54,6 +57,15 @@ impl Serialize for Error {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_string())
+        if let Self::AccountAuthorityUnavailable { state, .. } = self {
+            use serde::ser::SerializeStruct;
+            let mut value = serializer.serialize_struct("AccountAuthorityUnavailable", 3)?;
+            value.serialize_field("code", "account-authority-unavailable")?;
+            value.serialize_field("state", state)?;
+            value.serialize_field("message", &self.to_string())?;
+            value.end()
+        } else {
+            serializer.serialize_str(&self.to_string())
+        }
     }
 }
