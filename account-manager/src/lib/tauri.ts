@@ -6,6 +6,8 @@ import type {
   WorkbenchDailyResult,
   WorkbenchConnection,
   WorkbenchHandoff,
+  WorkbenchManagementDestination,
+  WorkbenchManagementHandoff,
   WorkbenchProject,
   WorkbenchProjectInbox,
   WorkbenchWorktree,
@@ -224,6 +226,16 @@ export function workbenchDailyAction(
 }
 export function workbenchRuntimes(): Promise<OrcaRuntime[]> {
   return invoke<OrcaRuntime[]>('workbench_runtimes')
+}
+
+export function workbenchManagement(
+  worktreeHandle: string,
+  destination: WorkbenchManagementDestination,
+): Promise<WorkbenchManagementHandoff> {
+  return invoke<WorkbenchManagementHandoff>('workbench_management', {
+    worktreeHandle,
+    destination,
+  })
 }
 
 export function workbenchConnect(

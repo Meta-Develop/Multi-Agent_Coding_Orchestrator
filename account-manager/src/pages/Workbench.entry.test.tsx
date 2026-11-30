@@ -97,6 +97,15 @@ it('reaches daily controls through the production hash entry, keeps keyboard foc
         }
       case 'workbench_enter':
         return { activated: true, desktop }
+      case 'workbench_management':
+        return { activated: true, desktop, destination: 'notifications' }
+      case 'session_routes':
+        return {
+          routes: [],
+          selected: null,
+          local: 'not_configured',
+          remote: 'not_configured',
+        }
       default:
         throw new Error('Unexpected fixture command')
     }
@@ -155,5 +164,26 @@ it('reaches daily controls through the production hash entry, keeps keyboard foc
       .mock.calls.some(([command]) =>
         /pair|send|launch|bot_create|automation_run/.test(command),
       ),
+  ).toBe(false)
+  await user.click(
+    screen.getByRole('button', { name: 'Notification preferences ↗' }),
+  )
+  expect(
+    await screen.findByText(
+      /Workspace handoff verified.*Settings → Notifications/,
+    ),
+  ).toBeVisible()
+  expect(invoke).toHaveBeenCalledWith('workbench_management', {
+    worktreeHandle: 'worktree',
+    destination: 'notifications',
+  })
+  await user.click(screen.getByRole('link', { name: 'Prepare Regression fix' }))
+  expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeVisible()
+  expect(screen.getByLabelText('Reusable template')).toHaveValue('regression')
+  expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.some(([command]) => command === 'session_request'),
   ).toBe(false)
 }, 15000)

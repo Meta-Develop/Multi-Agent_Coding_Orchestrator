@@ -4,11 +4,13 @@ import './Workbench.css'
 import PageHeader from '@/components/PageHeader'
 import ProjectInbox from '@/components/WorkbenchInbox'
 import DailyControls, { handoffs } from '@/components/WorkbenchDaily'
+import WorkbenchTemplates from '@/components/WorkbenchTemplates'
 import {
   workbenchConnect,
   workbenchDaily,
   workbenchDailyAction,
   workbenchEnter,
+  workbenchManagement,
   workbenchProjects,
   workbenchRuntimes,
   workbenchWorktrees,
@@ -267,7 +269,24 @@ export default function Workbench() {
   }
 
   async function handoff(destination: keyof typeof handoffs) {
-    const result = await workbenchEnter(treeHandle, 'openOrca')
+    let result
+    try {
+      result =
+        destination === 'bots' ||
+        destination === 'automations' ||
+        destination === 'notifications'
+          ? await workbenchManagement(treeHandle, destination)
+          : await workbenchEnter(treeHandle, 'openOrca')
+    } catch (cause) {
+      if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'staleSelection'
+      )
+        clearTrees()
+      throw cause
+    }
     if (!alive.current) return
     setDesktop(result.desktop)
     setNotice(
@@ -289,6 +308,7 @@ export default function Workbench() {
         retains run admission and publication ownership. Opening a worktree does
         not admit a MACO run or authorize publication.
       </p>
+      <WorkbenchTemplates />
       {error && (
         <p className="notice notice-danger mb-4" role="alert">
           {error}
