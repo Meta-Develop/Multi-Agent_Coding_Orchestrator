@@ -434,17 +434,106 @@ test('2003 events retain both explicit roots in one run for cross-run parents an
   assert.equal(e.nodes.get('errorMessage').textContent, '');
 });
 
+test('status and gate root declarations survive representation changes, eviction and cross-run replay', async () => {
+  const e = await entry(), stream = e.streams[0]; stream.onopen();
+  const source = checkpointRuns[0], cases = [];
+  for (const declaration of ['status', 'gate', 'nested']) {
+    for (const other of ['status', 'gate', 'nested']) {
+      cases.push({node:`root-${declaration}-then-${other}`, steps:[[declaration, 'root'], [other, 'worker']]});
+      cases.push({node:`${other}-then-root-${declaration}`, steps:[[other, 'worker'], [declaration, 'root']]});
+    }
+  }
+  // All other event kinds use ensureSubject, including an existing gate subject.
+  for (const kind of ['spawn', 'claim', 'accept', 'reject', 'escalate']) {
+    cases.push({node:`gate-then-root-${kind}`, steps:[['gate', 'worker'], [kind, 'root']]});
+  }
+  const events = [recordedEvent(1, source, 'selected-root', 'root', 'running')];
+  for (const {node, steps} of cases) {
+    for (const [kind, role] of steps) {
+      const detail = {name:'check', status:'blocked', private_detail:'fixture-private-gate-payload'};
+      events.push(recordedEvent(events.length + 1, source, node, role, undefined,
+        {kind:kind === 'nested' ? 'gate' : kind, payload:kind === 'nested' ? {validation:detail} : detail}));
+    }
+  }
+  events.push(recordedEvent(events.length + 1, source, 'ordinary-gate', 'worker', undefined,
+    {kind:'gate', payload:{status:'blocked'}}));
+  const offset = events.length;
+  // Only the checkpoint can supply root membership when the children arrive.
+  for (let cursor = 1; cursor <= 2000 - cases.length - 1; cursor++) {
+    events.push(recordedEvent(events.length + 1, source, 'selected-root', 'worker',
+      cursor === 1 ? 'blocked' : 'accepted'));
+  }
+  for (const {node} of [...cases, {node:'ordinary-gate'}]) {
+    events.push(recordedEvent(events.length + 1, {...checkpointRuns[1], run:`child-${node}`},
+      `child-${node}`, 'worker', 'running', {parent:node}));
+  }
+  e.window.fixture.batch(() => {
+    events.forEach((event, index) => sendRecorded(stream, event, index + 1));
+  });
+  const {state, buildGraph} = e.window.fixture, checkpoint = state.graphCheckpoint;
+  assert.equal(state.evictedEvents, offset);
+  assert.equal(state.events.length, 2000);
+  assert.equal(state.eventIds.size, 2000);
+  assert.equal(state.eventKeys.size, 2000);
+  assert.equal(checkpoint.runContexts.size, 1);
+  assert.equal(state.lostNodeStates, 0);
+  assert.equal(state.lostCoverageEdges, 0);
+  for (const {node} of cases) {
+    const subject = [...checkpoint.nodes.values()].find(fact => fact.rawId === node);
+    assert.ok(subject, `raw identity must survive for ${node}`);
+    assert.equal(subject.rootSubject, true, `root evidence must survive for ${node}`);
+  }
+  assert.equal([...checkpoint.nodes.values()].find(fact => fact.rawId === 'ordinary-gate').rootSubject, false);
+  const retainedFacts = JSON.stringify({nodes:[...checkpoint.nodes], runs:[...checkpoint.runContexts], coverage:checkpoint.explicitCoverage});
+  assert.doesNotMatch(retainedFacts, /private_detail|fixture-private-gate-payload|"payload"/);
+  for (const view of ['session', 'repository', 'combined']) {
+    e.nodes.get('viewSelect').value = view;
+    await e.nodes.get('viewSelect').dispatchEvent({type:'change'});
+    await e.nodes.get('replayButton').dispatchEvent({type:'click'});
+    for (const cursor of [0, 1, 1999, 2000]) {
+      await scrubTo(e, cursor);
+      const graph = buildGraph(state.events.slice(0, cursor));
+      state.graphCheckpoint = null; state.evictedEvents = 0;
+      let complete;
+      try { complete = graphFacts(buildGraph(events.slice(0, offset + cursor))); }
+      finally { state.graphCheckpoint = checkpoint; state.evictedEvents = offset; }
+      assert.equal(graphFacts(graph), complete, `${view} cursor ${cursor} must match full history`);
+      assert.equal(subjectRow(e, source, 'root · selected-root').dataset.status,
+        cursor === 0 ? 'running' : cursor === 1 ? 'blocked' : 'accepted');
+      if (view === 'session' && cursor === 2000) {
+        for (const {node} of cases) {
+          const child = [...graph.nodes.values()].find(fact => fact.rawId === `child-${node}`);
+          assert.equal(child.groupKey, `session:${node}`);
+          assert.equal(graph.nodes.get(child.parent).label, `Session · ${node}`);
+        }
+        const ordinary = [...graph.nodes.values()].find(fact => fact.rawId === 'child-ordinary-gate');
+        assert.notEqual(ordinary.groupKey, 'session:ordinary-gate', 'ordinary gates must not imply explicit roots');
+      }
+    }
+    await e.nodes.get('jumpToLive').dispatchEvent({type:'click'});
+    assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*Replay limited/);
+    assert.doesNotMatch(e.nodes.get('statusMessage').textContent, /Graph state incomplete/);
+  }
+  assert.equal(JSON.stringify({nodes:[...checkpoint.nodes], runs:[...checkpoint.runContexts], coverage:checkpoint.explicitCoverage}), retainedFacts);
+  assert.equal(e.nodes.get('errorMessage').textContent, '');
+});
+
 test('checkpoint cardinality stays bounded and explicitly reports real graph loss', async () => {
   const e = await entry('?view=combined'), stream = e.streams[0]; stream.onopen();
-  const state = e.window.fixture.state;
+  const {state, buildGraph} = e.window.fixture;
+  const lostRun = {...checkpointRuns[0], run:'run-1'}, childRun = checkpointRuns[1];
+  const events = [recordedEvent(1, lostRun, 'lost-gate-root', 'root', undefined,
+    {kind:'gate', payload:{name:'lost check', status:'blocked', private_detail:'fixture-private-cap-payload'}})];
+  for (let number = 2; number <= 4000; number++) {
+    events.push(recordedEvent(number, {...checkpointRuns[0], run:`run-${number}`}, 'shared-root', 'root', 'blocked'));
+  }
+  events.push(recordedEvent(4001, childRun, 'late-child', 'worker', 'running', {parent:'lost-gate-root'}));
   // Distinct runs test the context bound as well as the node bound. No services,
   // persistence, timers or browser accounts are involved in these fixtures.
   // Batch drawing only for the cardinality stress test; ingestion, eviction,
   // checkpointing and user feedback still run for every actual stream message.
   e.window.fixture.batch(() => {
-    for (let number = 1; number <= 4001; number++) {
-      sendRecorded(stream, recordedEvent(number, {...checkpointRuns[0], run:`run-${number}`}, 'shared-root', 'root', 'blocked'), number);
-    }
+    events.forEach((event, index) => sendRecorded(stream, event, index + 1));
   });
   assert.equal(state.events.length, 2000);
   assert.equal(state.eventIds.size, 2000);
@@ -459,6 +548,32 @@ test('checkpoint cardinality stays bounded and explicitly reports real graph los
   assert.equal(runRows(e, {...checkpointRuns[0], run:'run-1'}).length, 0);
   assert.equal(subjectRow(e, {...checkpointRuns[0], run:'run-2'}, 'root · shared-root').dataset.status, 'blocked');
   assert.match(e.nodes.get('runSummary').textContent, /Graph state incomplete/);
+  const checkpoint = state.graphCheckpoint, offset = state.evictedEvents;
+  assert.doesNotMatch(JSON.stringify({nodes:[...checkpoint.nodes], runs:[...checkpoint.runContexts]}),
+    /lost-gate-root|private_detail|fixture-private-cap-payload|"payload"/);
+  for (const view of ['session', 'repository', 'combined']) {
+    state.view = view;
+    for (const cursor of [0, 2000]) {
+      const bounded = buildGraph(state.events.slice(0, cursor));
+      state.graphCheckpoint = null; state.evictedEvents = 0;
+      let complete, afterCap;
+      try {
+        complete = buildGraph(events.slice(0, offset + cursor));
+        state.evictedEvents = 1;
+        afterCap = buildGraph(events.slice(1, offset + cursor));
+      }
+      finally { state.graphCheckpoint = checkpoint; state.evictedEvents = offset; }
+      assert.notEqual(graphFacts(bounded), graphFacts(complete), `${view} cursor ${cursor} deliberately loses capped root facts`);
+      assert.equal(graphFacts(bounded), graphFacts(afterCap), `${view} cursor ${cursor} loses only the capped root`);
+      assert.equal([...bounded.nodes.values()].some(node => node.rawId === 'lost-gate-root'), false);
+      assert.equal([...complete.nodes.values()].find(node => node.rawId === 'lost-gate-root').rootSubject, true);
+      if (view === 'session' && cursor === 2000) {
+        const child = graph => [...graph.nodes.values()].find(node => node.rawId === 'late-child');
+        assert.equal(child(complete).groupKey, 'session:lost-gate-root');
+        assert.notEqual(child(bounded).groupKey, 'session:lost-gate-root', 'root membership shares the node cap');
+      }
+    }
+  }
   await e.nodes.get('refreshProjects').dispatchEvent({type:'click'});
   assert.equal(state.graphCheckpoint, null);
   assert.equal(state.lostNodeStates, 0);
