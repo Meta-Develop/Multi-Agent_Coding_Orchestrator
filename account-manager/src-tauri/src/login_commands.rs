@@ -1,6 +1,6 @@
 //! Thin Tauri IPC over the core's provider-neutral [`LoginPort`] lifecycle.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
@@ -37,16 +37,45 @@ enum LoginBackend {
 /// One app-owned login service for the desktop process lifetime.
 #[derive(Clone)]
 pub struct ManagedLoginService {
-    backend: LoginBackend,
+    backend: Arc<Mutex<Option<LoginBackend>>>,
+    load: Arc<dyn Fn() -> Result<LoginBackend> + Send + Sync>,
 }
 
 impl ManagedLoginService {
+    #[cfg(test)]
     fn new(backend: LoginBackend) -> Self {
-        Self { backend }
+        Self {
+            backend: Arc::new(Mutex::new(Some(backend))),
+            load: Arc::new(|| unreachable!("fixed login backend")),
+        }
+    }
+
+    pub(crate) fn lazy() -> Self {
+        Self::with_loader(|| Ok(login_backend(crate::authority_client::account_authority()?)))
+    }
+
+    fn with_loader(load: impl Fn() -> Result<LoginBackend> + Send + Sync + 'static) -> Self {
+        Self {
+            backend: Arc::new(Mutex::new(None)),
+            load: Arc::new(load),
+        }
+    }
+
+    fn backend(&self) -> Result<LoginBackend> {
+        let mut backend = self.backend.lock().map_err(|_| {
+            crate::authority_client::unavailable("unavailable", "login service lock unavailable")
+        })?;
+        if backend.is_none() {
+            // Failed resolution leaves the same app-owned service recoverable.
+            // Once selected this backend is retained, including for lost start
+            // replies, idempotency keys, status, cancel and browser actions.
+            *backend = Some((self.load)()?);
+        }
+        Ok(backend.as_ref().expect("login backend").clone())
     }
 
     fn start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
-        match &self.backend {
+        match &self.backend()? {
             LoginBackend::InProcess(service) => {
                 let mode = if matches!(
                     request.provider_id.as_str(),
@@ -68,7 +97,7 @@ impl ManagedLoginService {
         handle: &LoginHandle,
         binding: &LoginAccountBinding,
     ) -> Result<LoginIpcStatus> {
-        match &self.backend {
+        match &self.backend()? {
             LoginBackend::InProcess(service) => {
                 in_process_status(service.as_ref(), service.status(handle, binding)?)
             }
@@ -81,7 +110,7 @@ impl ManagedLoginService {
         handle: &LoginHandle,
         binding: &LoginAccountBinding,
     ) -> Result<LoginIpcStatus> {
-        match &self.backend {
+        match &self.backend()? {
             LoginBackend::InProcess(service) => {
                 in_process_status(service.as_ref(), service.cancel(handle, binding)?)
             }
@@ -90,9 +119,14 @@ impl ManagedLoginService {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_managed_login_service(authority: AccountAuthority) -> ManagedLoginService {
+    ManagedLoginService::new(login_backend(authority))
+}
+
+fn login_backend(authority: AccountAuthority) -> LoginBackend {
     let runtime = tauri::async_runtime::handle().inner().clone();
-    let backend = match authority {
+    match authority {
         AccountAuthority::InProcess(registry) => {
             LoginBackend::InProcess(Arc::new(GeminiLoginPort::new(
                 LoginService::new(registry, runtime),
@@ -101,8 +135,7 @@ pub(crate) fn build_managed_login_service(authority: AccountAuthority) -> Manage
             )))
         }
         AccountAuthority::Remote(client) => LoginBackend::Remote(client),
-    };
-    ManagedLoginService::new(backend)
+    }
 }
 
 /// Refuse unsupported login attempts before registry or vendor-home work.
@@ -158,37 +191,50 @@ pub(crate) async fn login_start(
 }
 
 #[tauri::command]
-pub(crate) fn login_status(
+pub(crate) async fn login_status(
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<LoginIpcStatus> {
-    state.status(&handle, &binding)
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.status(&handle, &binding))
+        .await
+        .expect("login_status worker")
 }
 
 #[tauri::command]
-pub(crate) fn login_cancel(
+pub(crate) async fn login_cancel(
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<LoginIpcStatus> {
-    state.cancel(&handle, &binding)
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.cancel(&handle, &binding))
+        .await
+        .expect("login_cancel worker")
 }
 
 /// The owner clicks an action for a live login, never supplies an arbitrary URL.
 #[tauri::command]
-pub(crate) fn login_open_authorization(
+pub(crate) async fn login_open_authorization(
     app: tauri::AppHandle,
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<()> {
-    let view = state.status(&handle, &binding)?;
-    let url = current_authorization_url(&view, &handle, &binding)?;
+    let provider_id = binding.provider_id.clone();
+    let service = state.inner().clone();
+    let view = tauri::async_runtime::spawn_blocking(move || {
+        let view = service.status(&handle, &binding)?;
+        current_authorization_url(&view, &handle, &binding)
+    })
+    .await
+    .expect("login authorization worker")?;
+    let url = view;
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|_| Error::ConfigRead {
-            provider: binding.provider_id,
+            provider: provider_id,
             reason: "the owner browser could not be opened".to_string(),
         })
 }
@@ -234,6 +280,100 @@ mod tests {
     fn login_handle_from_json(value: &str) -> LoginHandle {
         serde_json::from_value(serde_json::Value::String(value.to_string()))
             .expect("login handle serde")
+    }
+
+    #[test]
+    fn lazy_login_recovers_without_rebinding_pending_start_or_known_handles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct InertLogin {
+            calls: Mutex<Vec<&'static str>>,
+            status: LoginStatus,
+        }
+        impl LoginPort for InertLogin {
+            fn start_with_browser_mode(
+                &self,
+                request: LoginStartRequest,
+                _: LoginBrowserMode,
+            ) -> Result<LoginStatus> {
+                self.start(request)
+            }
+            fn start(&self, request: LoginStartRequest) -> Result<LoginStatus> {
+                assert_eq!(request.idempotency_key, "retained-key");
+                let mut calls = self.calls.lock().unwrap();
+                calls.push("start");
+                if calls.len() == 1 {
+                    return Err(crate::authority_client::unavailable(
+                        "unavailable",
+                        "reply lost",
+                    ));
+                }
+                Ok(self.status.clone())
+            }
+            fn status(
+                &self,
+                handle: &LoginHandle,
+                binding: &LoginAccountBinding,
+            ) -> Result<LoginStatus> {
+                assert_eq!(handle, &self.status.handle);
+                assert_eq!(binding, &self.status.binding);
+                self.calls.lock().unwrap().push("status");
+                Ok(self.status.clone())
+            }
+            fn cancel(
+                &self,
+                handle: &LoginHandle,
+                binding: &LoginAccountBinding,
+            ) -> Result<LoginStatus> {
+                self.status(handle, binding)
+            }
+        }
+        let port = Arc::new(InertLogin {
+            calls: Mutex::new(Vec::new()),
+            status: LoginStatus {
+                handle: login_handle_from_json("original-handle"),
+                binding: LoginAccountBinding {
+                    provider_id: "gemini-cli".into(),
+                    account_id: "work".into(),
+                    account_incarnation: "original-incarnation".into(),
+                },
+                state: LoginState::WaitingForUser,
+                failure_reason: None,
+            },
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let original = port.clone();
+        let service = ManagedLoginService::with_loader(move || {
+            match observed.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(crate::authority_client::unavailable(
+                    "setup-required",
+                    "missing record",
+                )),
+                1 => Ok(LoginBackend::InProcess(original.clone())),
+                _ => panic!("must never bind pending login to replacement backend"),
+            }
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let request = LoginStartRequest {
+            provider_id: "gemini-cli".into(),
+            account_id: "work".into(),
+            label: "Work".into(),
+            auth_kind: AuthKind::OAuth,
+            idempotency_key: "retained-key".into(),
+        };
+        assert!(service.start(request.clone()).is_err());
+        assert!(service.start(request.clone()).is_err());
+        let status = service.clone().start(request).unwrap();
+        service.status(&status.handle, &status.binding).unwrap();
+        service
+            .clone()
+            .cancel(&status.handle, &status.binding)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *port.calls.lock().unwrap(),
+            vec!["start", "start", "status", "status"]
+        );
     }
 
     #[test]

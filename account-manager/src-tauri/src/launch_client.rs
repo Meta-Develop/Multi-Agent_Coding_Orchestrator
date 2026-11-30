@@ -1,7 +1,7 @@
 //! Desktop-owned launch references; the authority retains remote child custody.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
@@ -38,16 +38,32 @@ struct References {
 
 /// One desktop-process lifetime. Pending starts retain their exact retry key
 /// and binding after a lost reply; known handles retain their original service.
+#[derive(Clone)]
 pub struct ManagedLaunchService {
-    authority: AccountAuthority,
-    references: Mutex<References>,
+    authority: Option<Arc<AccountAuthority>>,
+    load: Arc<dyn Fn() -> Result<AccountAuthority> + Send + Sync>,
+    references: Arc<Mutex<References>>,
 }
 
 impl ManagedLaunchService {
     pub fn new(authority: AccountAuthority) -> Self {
         Self {
-            authority,
-            references: Mutex::new(References::default()),
+            authority: Some(Arc::new(authority)),
+            load: Arc::new(|| unreachable!("fixed launch authority")),
+            references: Arc::new(Mutex::new(References::default())),
+        }
+    }
+
+    /// Production construction performs no authority discovery or I/O.
+    pub fn lazy() -> Self {
+        Self::with_loader(crate::authority_client::account_authority)
+    }
+
+    fn with_loader(load: impl Fn() -> Result<AccountAuthority> + Send + Sync + 'static) -> Self {
+        Self {
+            authority: None,
+            load: Arc::new(load),
+            references: Arc::new(Mutex::new(References::default())),
         }
     }
 
@@ -55,8 +71,23 @@ impl ManagedLaunchService {
         if adapter.activation_mechanism() != ActivationMechanism::LaunchEnvironment {
             return Err(Error::NotImplemented("launch_provider"));
         }
-        let client = match &self.authority {
-            AccountAuthority::InProcess(registry) => {
+        let mut references = self.references.lock().map_err(|_| reference_error())?;
+        // Resolve only for a new start. Pending work always uses its retained
+        // client even if configuration is removed or replaced during an outage.
+        let discovered;
+        let authority = if references.pending.contains_key(adapter.id()) {
+            None
+        } else {
+            Some(match &self.authority {
+                Some(authority) => authority.as_ref(),
+                None => {
+                    discovered = (self.load)()?;
+                    &discovered
+                }
+            })
+        };
+        let client = match authority {
+            Some(AccountAuthority::InProcess(registry)) => {
                 let binding = registry
                     .selected_binding(adapter.id())?
                     .ok_or_else(|| Error::NoSelectedAccount(adapter.id().to_string()))?;
@@ -75,10 +106,11 @@ impl ManagedLaunchService {
                 std::thread::spawn(move || child.wait());
                 return Ok(DesktopLaunch::Local(process));
             }
-            AccountAuthority::Remote(client) => client,
+            Some(AccountAuthority::Remote(client)) => Some(client),
+            None => None,
         };
-        let mut references = self.references.lock().map_err(|_| reference_error())?;
         if !references.pending.contains_key(adapter.id()) {
+            let client = client.expect("new remote start");
             if references.pending.len() + references.started.len() >= 1024 {
                 return Err(Error::AccountAuthorityBusy {
                     reason: "desktop launch reference limit reached".into(),
