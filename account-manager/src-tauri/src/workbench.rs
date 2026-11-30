@@ -37,6 +37,12 @@ fn stale() -> WorkbenchError {
         "This selection is no longer current. Refresh and select it again.",
     )
 }
+fn desktop_blocked() -> WorkbenchError {
+    error(
+        "desktopBlocked",
+        "Orca desktop activation is blocked. Manage the running server in Orca; Workbench will not stop or replace it.",
+    )
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +99,75 @@ pub struct Worktree {
 pub struct Connection {
     pub version: &'static str,
     pub projects: Vec<Project>,
+    pub desktop: DesktopStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DesktopWindow {
+    Available,
+    Openable,
+    Blocked,
+    Initializing,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopStatus {
+    pub running: bool,
+    pub reachable: bool,
+    pub window: DesktopWindow,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum EnterAction {
+    #[default]
+    Activate,
+    OpenOrca,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handoff {
+    pub activated: bool,
+    pub desktop: DesktopStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppStatus {
+    running: bool,
+    #[serde(default)]
+    desktop_window_status: Option<String>,
+}
+#[derive(Deserialize)]
+struct RuntimeStatus {
+    reachable: bool,
+}
+#[derive(Deserialize)]
+struct NativeStatus {
+    app: AppStatus,
+    runtime: RuntimeStatus,
+}
+impl From<NativeStatus> for DesktopStatus {
+    fn from(status: NativeStatus) -> Self {
+        Self {
+            running: status.app.running,
+            reachable: status.runtime.reachable,
+            window: match status.app.desktop_window_status.as_deref() {
+                Some("available") if status.app.running && status.runtime.reachable => {
+                    DesktopWindow::Available
+                }
+                Some("openable") => DesktopWindow::Openable,
+                Some("blocked") => DesktopWindow::Blocked,
+                Some("initializing") => DesktopWindow::Initializing,
+                _ => DesktopWindow::Unknown,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -111,6 +186,30 @@ struct RepoRow {
     kind: Option<String>,
     #[serde(default)]
     host_id: Option<String>,
+    #[serde(default)]
+    execution_host_id: Option<String>,
+    #[serde(default)]
+    connection_id: Option<String>,
+}
+impl RepoRow {
+    fn is_catalog_local(&self) -> bool {
+        // Orca shared/execution-host/execution-host.js:isRepoOnCatalogHost.
+        // Blank stored host parts are absent. Unknown and contradictory owner
+        // stamps cannot prove locality, even for a Windows drive path.
+        let host = normalize_host_part(self.execution_host_id.as_deref());
+        (host.is_empty() || host == "local")
+            && normalize_host_part(self.connection_id.as_deref()).is_empty()
+            && self
+                .host_id
+                .as_deref()
+                .is_none_or(|host| normalize_host_part(Some(host)) == "local")
+    }
+}
+fn normalize_host_part(value: Option<&str>) -> &str {
+    // Match JavaScript String.trim(): BOM is whitespace, U+0085 is not.
+    value
+        .unwrap_or("")
+        .trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 #[derive(Deserialize)]
 struct Repos {
@@ -148,6 +247,7 @@ struct Trees {
 #[serde(rename_all = "camelCase")]
 struct Activated {
     worktree_id: String,
+    activated: bool,
 }
 
 fn text_ok(value: &str) -> bool {
@@ -192,6 +292,8 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[derive(Debug, PartialEq, Eq)]
 enum Operation {
     Version,
+    Status,
+    OpenOrca,
     Projects,
     Worktrees(String),
     Enter(String),
@@ -200,6 +302,8 @@ impl Operation {
     fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = match self {
             Self::Version => return vec!["--version".into()],
+            Self::Status => vec!["status".into()],
+            Self::OpenOrca => vec!["open".into()],
             Self::Projects => vec!["repo".into(), "list".into()],
             Self::Worktrees(path) => vec![
                 "worktree".into(),
@@ -362,16 +466,24 @@ impl Service {
             ));
         }
         self.connected = Some(executable);
-        match self.projects() {
-            Ok(projects) => Ok(Connection {
+        let result = (|| {
+            let projects = self.projects()?;
+            let desktop = self.desktop_status()?;
+            Ok(Connection {
                 version: VERSION,
                 projects,
-            }),
-            Err(e) => {
-                self.connected = None;
-                Err(e)
-            }
+                desktop,
+            })
+        })();
+        if result.is_err() {
+            self.connected = None;
+            self.projects.clear();
         }
+        result
+    }
+    fn desktop_status(&mut self) -> Result<DesktopStatus> {
+        let status: NativeStatus = decode(&self.call(Operation::Status)?)?;
+        Ok(status.into())
     }
     pub fn projects(&mut self) -> Result<Vec<Project>> {
         self.projects.clear();
@@ -383,7 +495,7 @@ impl Service {
         let mut paths = HashSet::new();
         for row in rows.repos {
             if row.kind.as_deref().is_some_and(|kind| kind != "git")
-                || row.host_id.as_deref().is_some_and(|host| host != "local")
+                || !row.is_catalog_local()
                 || !local_path(&row.path)
             {
                 continue;
@@ -411,10 +523,15 @@ impl Service {
         }
         let mut identities = HashSet::new();
         let mut local = Vec::new();
-        for row in rows.worktrees {
+        for mut row in rows.worktrees {
             // Local routing can still list SSH worktrees. Never activate them.
             if row.host_id.as_deref() != Some("local") {
                 continue;
+            }
+            // Orca's Git porcelain parser leaves branch empty for detached HEAD.
+            // Normalize before validation for both listing and revalidation.
+            if row.branch.as_deref() == Some("") {
+                row.branch = None;
             }
             let identity = row.identity.as_ref().ok_or_else(invalid)?;
             if row.repo_id != repo.id
@@ -450,7 +567,10 @@ impl Service {
         }
         Ok(self.trees.iter().map(|(dto, _)| dto.clone()).collect())
     }
-    pub fn enter(&mut self, worktree_handle: &str) -> Result<()> {
+    pub fn enter(&mut self, worktree_handle: &str) -> Result<Handoff> {
+        self.enter_action(worktree_handle, EnterAction::Activate)
+    }
+    pub fn enter_action(&mut self, worktree_handle: &str, action: EnterAction) -> Result<Handoff> {
         let tree = self
             .trees
             .iter()
@@ -473,12 +593,60 @@ impl Service {
             self.trees.clear();
             return Err(stale());
         }
+        if action == EnterAction::OpenOrca {
+            let status = self.desktop_status()?;
+            match status.window {
+                DesktopWindow::Available => {}
+                DesktopWindow::Openable if status.running && status.reachable => {
+                    // Explicit user action only; never stop, replace, or force a
+                    // server. Orca owns opening its ordinary desktop/profile.
+                    let opened: NativeStatus = match self.call(Operation::OpenOrca) {
+                        Ok(bytes) => decode(&bytes)?,
+                        Err(failure) => {
+                            // The activation gate can become blocked after the
+                            // preflight. Classify it by official fresh status,
+                            // never by arbitrary stderr or an inferred PID.
+                            if self.desktop_status().is_ok_and(|status| {
+                                status.window == DesktopWindow::Blocked
+                            }) {
+                                return Err(desktop_blocked());
+                            }
+                            return Err(failure);
+                        }
+                    };
+                    let verified = self.desktop_status()?;
+                    if verified.window == DesktopWindow::Blocked {
+                        return Err(desktop_blocked());
+                    }
+                    if DesktopStatus::from(opened).window != DesktopWindow::Available
+                        || verified.window != DesktopWindow::Available
+                    {
+                        return Err(error("desktopUnavailable", "No Orca desktop window was verified. Check Orca before retrying."));
+                    }
+                    // Opening can move graph ownership; revalidate the instance.
+                    if !self.read_trees(&repo)?.iter().any(|row| {
+                        row.id == tree.id && row.identity == tree.identity && row.path == tree.path
+                    }) {
+                        self.trees.clear();
+                        return Err(stale());
+                    }
+                }
+                DesktopWindow::Blocked => return Err(desktop_blocked()),
+                _ => return Err(error("desktopUnavailable", "This runtime cannot verify a desktop opening action. Open Orca manually and reconnect.")),
+            }
+        }
         let identity = tree.identity.ok_or_else(invalid)?;
         let activated: Activated = decode(&self.call(Operation::Enter(identity.key))?)?;
-        if activated.worktree_id != tree.id {
+        if !activated.activated || activated.worktree_id != tree.id {
             return Err(invalid());
         }
-        Ok(())
+        // Selection succeeded even when status subsequently fails. Do not turn
+        // that into an error that invites another activation or imply a window.
+        let desktop = self.desktop_status().unwrap_or_default();
+        Ok(Handoff {
+            activated: true,
+            desktop,
+        })
     }
 }
 

@@ -19,6 +19,18 @@ export interface WorkbenchWorktree {
 export interface WorkbenchConnection {
   version: string
   projects: WorkbenchProject[]
+  desktop: WorkbenchDesktopStatus
+}
+
+export interface WorkbenchDesktopStatus {
+  running: boolean
+  reachable: boolean
+  window: 'available' | 'openable' | 'blocked' | 'initializing' | 'unknown'
+}
+
+export interface WorkbenchHandoff {
+  activated: boolean
+  desktop: WorkbenchDesktopStatus
 }
 
 export type WorkbenchErrorCode =
@@ -30,3 +42,5 @@ export type WorkbenchErrorCode =
   | 'disconnected'
   | 'invalidRuntime'
   | 'unsupportedVersion'
+  | 'desktopBlocked'
+  | 'desktopUnavailable'
