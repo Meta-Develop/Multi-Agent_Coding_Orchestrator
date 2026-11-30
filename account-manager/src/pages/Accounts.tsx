@@ -42,6 +42,7 @@ import type {
  */
 export default function Accounts() {
   const [params, setParams] = useSearchParams()
+  const providerFilter = params.get('provider')
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -55,6 +56,12 @@ export default function Accounts() {
     runMutation,
     runLaunch,
   } = useAccountMutation()
+
+  // Unconfirmed actions belong to this provider view. Leaving the page or
+  // changing the filter via Back/Forward must not hide a pending confirmation.
+  useEffect(() => {
+    return () => cancelPending()
+  }, [cancelPending, providerFilter])
 
   useEffect(() => {
     let cancelled = false
@@ -106,7 +113,7 @@ export default function Accounts() {
     }
   }, [listingEpoch])
 
-  const selected = providers.find((p) => p.id === params.get('provider'))
+  const selected = providers.find((p) => p.id === providerFilter)
   const visibleProviders = selected ? [selected] : providers
   const cannotSelectOrSwitch = visibleProviders.filter(
     (provider) =>
