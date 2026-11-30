@@ -3256,6 +3256,7 @@ impl PreparedChildIo {
             std::io::Error::other("failed to open contained interactive stdin pipe")
         })?;
         Ok(ContainedProcessSession {
+            lifecycle_process: None,
             #[cfg(target_os = "linux")]
             peer_binding: None,
             #[cfg(target_os = "linux")]
@@ -3304,6 +3305,7 @@ impl ContainedProcessStartGate<'_> {
 }
 
 pub(crate) struct ContainedProcessSession<'a> {
+    lifecycle_process: Option<crate::agent_lifecycle::AgentProcessRecord>,
     #[cfg(target_os = "linux")]
     peer_binding: Option<(u32, String, PathBuf)>,
     #[cfg(target_os = "linux")]
@@ -3401,6 +3403,10 @@ fn private_peer_start_refusal(
 }
 
 impl ContainedProcessSession<'_> {
+    pub(crate) fn lifecycle_process(&self) -> Option<&crate::agent_lifecycle::AgentProcessRecord> {
+        self.lifecycle_process.as_ref()
+    }
+
     /// Verify the kernel peer against the guardian's exact target PID, its
     /// start-time identity and owned cgroup. Only the Gemini profile fills it.
     #[cfg(target_os = "linux")]

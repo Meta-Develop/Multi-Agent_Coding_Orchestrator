@@ -84,7 +84,16 @@ impl SteerableFakeSession {
                 SteeringAction::NarrowScope { allowed_paths } => {
                     self.allowed_paths = Some(allowed_paths.clone());
                 }
-                SteeringAction::InjectCorrectiveInput { message } => {
+                SteeringAction::InjectCorrectiveInput {
+                    expected_process: Some(_),
+                    ..
+                } => {
+                    bail!("a simulated session cannot consume process-bound steering");
+                }
+                SteeringAction::InjectCorrectiveInput {
+                    message,
+                    expected_process: None,
+                } => {
                     self.injected.push(message.clone());
                 }
                 SteeringAction::HitlDecision {

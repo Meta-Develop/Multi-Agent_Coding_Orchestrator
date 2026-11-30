@@ -222,6 +222,10 @@ new attempt of the previous task.
 
 ## JSON protocol
 
+See [the operator evidence v1 handoff](WORKBENCH_OPERATOR_V1.md) for bounded native
+checkpoint/progress/review fields, required correction bindings, and ordinary
+scoped issue submission with explicit tracked paths and native verification.
+
 All objects require integer `version: 1` and `command`. Unknown fields and duplicate
 JSON keys are refused. Input is limited to 1 MiB. IDs use letters, numbers, dot,
 underscore, or hyphen, start with a letter/number, and contain at most 128
@@ -233,13 +237,13 @@ without per-attempt native IDs continues to use its original run ID.
 
 | Command | Additional fields | Behavior |
 | --- | --- | --- |
-| `start` | `request_id`, exactly one of `task` or `issue` | Tasks (1–65536 UTF-8 bytes), or verified public issue snapshots, submit one persistent service through the existing MACO gates. |
+| `start` | `request_id`, exactly one of `task` or `issue`, optional issue-only `scope` | Tasks (1–65536 UTF-8 bytes), or verified public issue snapshots, submit one persistent service through the existing MACO gates. |
 | `list` | optional `limit`, `after` | Return a bounded page of saved snapshots, without invoking any subprocess. |
 | `status` | `run_id` | Return actual systemd execution state and a bounded projection of native MACO status. |
 | `cancel` | `run_id` | Stop only the verified run unit and its cgroup; preserve artifacts. |
 | `questions` | `run_id` | Expose an authenticated preclaim planning clarification when eligible. Native running-agent questions remain unavailable. |
 | `answer` | `run_id`, `question_id`, `request_id`, `answer` | Confirm a bounded replacement task and tracked files, obtain a native authored plan, and submit one new native attempt under this logical run. |
-| `correction` | `run_id`, `assignment_id`, `request_id`, `text` | Submit bounded corrective input using `maco steer submit` for an exact native registered live Grok ACP Worker. Legacy `answer` requests with these fields retain corrective-input semantics, without question or HITL authority. |
+| `correction` | `run_id`, `assignment_id`, `request_id`, `text`, `target` | Submit bounded corrective input using `maco steer submit` for an exact native registered live Grok ACP Worker. Legacy `answer` requests with these fields retain corrective-input semantics, without question or HITL authority. |
 | `preview` | `run_id`, `assignment_id` | Return a stored preview ID, bounded native candidate diff, source/candidate bindings, historical command facts, and pending/unavailable candidate validation. |
 | `apply` | `run_id`, `preview_id`, `request_id` | Validate and conditionally apply the exact stored preview through native `--validation-command`, `--reviewed-watermark`, `--require-validation`, and `--block-megafiles`. Requires operator branch and validation policy. |
 | `retry` | `run_id`, `request_id` | Invoke `maco supervise resume` only when the previous service is terminal and native MACO status is `resumable`. |
@@ -350,7 +354,7 @@ lookup, snapshot, and durable dispatch decision.
 
 `registry.json` is a capped 16 MiB index of run identities and request bindings.
 Mutable execution facts and snapshots live in `<run_id>.attempt-N.json` (at most
-16 KiB each), selected by `<run_id>.head.json` (at most 1 KiB). Each file is
+128 KiB each), selected by `<run_id>.head.json` (at most 1 KiB). Each file is
 atomically replaced and file/directory fsynced. The attempt file is durable before
 its head pointer is published; both are durable before submission. Prior attempt
 files remain available as history. A new request binding must also fit durably in
@@ -476,6 +480,17 @@ coordinators, ambiguous/missing targets, and unavailable native evidence are
 refused. The native submit facility resolves and authorizes the target again;
 the adapter never uses steering to bypass a review or merge gate.
 
+The private native request carries the checked PID, full process start token,
+and launch timestamp as `action.expected_process`. Native authorization uses
+the exact current registry record. The Grok bridge binds its transport to the
+record captured at child registration, then holds the registry lock through
+each steering cancel and corrective prompt write, including the final prompt
+after draining the preceding turn. Missing, stale, ambiguous, or replaced
+identities fail closed. These reads do not prune historical registry or journal
+records. A predecessor cannot consume or finalize a successor's corrections.
+The helper passes `--require-process-generation`; older binaries reject this
+flag before submission instead of silently ignoring an unfamiliar JSON field.
+
 The helper creates an owner-private typed request, fixes the actor to the
 operator UID, generates the native action ID, and sets a 60-second deadline
 (native maximum: 300 seconds). It records dispatch uncertainty before submitting.
@@ -486,6 +501,14 @@ reported as applied steering. A successful submit response alone is insufficient
 Identical corrections/answers deduplicate even with different request IDs;
 reconnection queries evidence without resubmitting or extending the deadline.
 No `steer sweep`, listener, model invocation, or arbitrary HITL decision is added.
+
+Descriptive progress and review IDs use the native lifecycle consumer's
+512-byte ASCII bound, independently of steering's 128-byte target bound.
+Native review generation appends `-review-auditor-lens-{index}` (up to index 63),
+so a legal auditor ID may exceed 128 bytes. Unsupported evidence ID rows are
+omitted with `truncated:true`; authenticated lifecycle, checkpoint denial,
+remaining progress/reviews, and source-result facts remain available. A recorded
+qualified acceptance still grants no checkpoint, retry, steering, or merge authority.
 Evidence lacks question text and tool-call IDs, so native running-agent questions
 and formal question decisions remain explicitly unavailable. The CLI's
 `SuperviseSubcommand` and steering commands expose no run-specific pending
@@ -594,8 +617,8 @@ runs/state domains and unknown IDs are refused. Already-answered conflicting
 input returns `already_answered`; reusing a request ID for different input returns
 `idempotency_conflict`.
 
-The adapter probes only help before using the native planning commands. It writes
-the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
+The adapter probes only help before using the native planning commands. When
+`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
 --from-goal GOAL --repo REPO --json`, and retains that native authored JSON intact.
 Paths and the verification target remain separate confirmation checks; no scope
 or gate suffix is appended to the task. Every authored assignment must stay
@@ -603,7 +626,8 @@ within the confirmed paths and the complete set must match exactly. Each Worker
 must carry a native typed existing-file verification contract binding its exact
 file, identity, phase, role/category and task hash, including the matching planning
 assignment for paired plans. A verified Worker must cover the verification target.
-Path membership alone supplies no verification evidence; unsupported or missing
+The named-check form below uses a separate bounded code/test contract. Path
+membership alone supplies no verification evidence; unsupported or missing
 contracts are refused with `planning_verification_missing`, without automatic
 replanning. For example, the supported literal goal is:
 
@@ -809,3 +833,9 @@ check native authored-plan shape. It never submits an answer or starts a worker.
 A real question/answer replay, live resident correction acknowledgement and
 provider-backed run require independent operator validation on the installed host.
 Do not infer those results from controlled adapter fixtures.
+
+For ordinary code/test changes, the optional typed scope/answer `check` selects
+an existing private operator policy command by SHA-256, with at most three
+tracked files. See [the bounded code/test contract](WORKBENCH_OPERATOR_V1.md)
+for the supported adapters, native typed request and exact candidate receipts.
+This path does not reinterpret a code fix as the literal append operation.
