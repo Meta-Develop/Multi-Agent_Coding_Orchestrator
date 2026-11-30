@@ -123,6 +123,24 @@ def trusted_git():
     raise ValueError("no system Git executable available")
 
 
+def project_index(source, target):
+    # Bind the timestamp to the bytes from the same open index, even if Git
+    # atomically replaces its pathname. Fail closed on an in-place change.
+    with source.open("rb") as index:
+        before = os.fstat(index.fileno())
+        raw = index.read()
+        after = os.fstat(index.fileno())
+    attributes = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    require(all(getattr(before, key) == getattr(after, key) for key in attributes)
+            and len(raw) == before.st_size, "index changed during read")
+    target.write_bytes(raw)
+    # Git uses the index mtime to decide whether matching cached file stats
+    # still need a content check (racy-clean). A fresh mtime can hide edits.
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    require(target.stat().st_mtime_ns == before.st_mtime_ns,
+            "cannot preserve index timestamp")
+
+
 @contextmanager
 def isolated_git(repo, checkout=False):
     root, gitdir, common, objects = repository_roots(repo, checkout)
@@ -138,7 +156,7 @@ def isolated_git(repo, checkout=False):
         if (common / "packed-refs").exists():
             (private / "packed-refs").write_bytes((common / "packed-refs").read_bytes())
         if (gitdir / "index").exists():
-            (private / "index").write_bytes((gitdir / "index").read_bytes())
+            project_index(gitdir / "index", private / "index")
         (private / "info").mkdir()
         if (common / "info/attributes").exists():
             (private / "info/attributes").write_bytes((common / "info/attributes").read_bytes())
