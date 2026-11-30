@@ -170,8 +170,8 @@ Ordinary scoped issue submission is available without a prior failed run:
 target among them, and 1–4096 UTF-8 bytes of operator task. The repository must be
 clean. Native `supervise plan` receives the **exact task bytes**, with no suffix or
 issue prose. Its intact authored plan must cover exactly the confirmed files and
-bind every assignment to a native existing-file verification contract. Tracked
-files, HEAD and branch are rechecked before submission. No contract means refusal,
+bind every assignment to a native existing-file or bounded code/test verification
+contract. Tracked files, HEAD and branch are rechecked before submission. No contract means refusal,
 not fabricated verification. The plan then enters ordinary native leased
 admission and independent review. The frozen verified issue snapshot is persisted
 separately as provenance. Scope changes form distinct starts and need a fresh
@@ -180,3 +180,77 @@ request ID; retries of identical starts retain their original snapshot.
 Free-task starts likewise preserve their original UTF-8 goal bytes exactly.
 Neither a free task nor scoped issue text becomes a shell command. URL-only issue
 submission remains available, but does not claim qualified scope or verification.
+
+Bounded code/test fixes use an explicit named check, including an ordinary
+scoped start for a genuine issue or an authenticated planning `answer`:
+
+```json
+{"confirmed":true,"paths":["src/review.rs","src/supervise/acceptance.rs","src/supervise/tests/review_lens_evidence.rs"],"verification_target":"src/supervise/tests/review_lens_evidence.rs","task":"Fix the confirmed review lens regression within these three files and preserve the diagnostic.","check":{"kind":"operator_policy_command","command_sha256":"<SHA-256 of the exact configured command UTF-8 bytes>"}}
+```
+
+This additive answer/scope form permits 1–3 existing tracked regular files. The
+check digest selects exactly one entry in the existing service
+`--validation-policy` version-1 `commands` array. It never carries command text,
+argv, a model, a runtime, or an override. No check is inferred from issue prose,
+a filename, or the task. An omitted check retains the literal-file contract path;
+a general code fix cannot claim to be a literal append.
+
+The supported deterministic adapters are deliberately narrow: an absolute real
+Cargo executable followed by `test --offline --lib module::filter`, or absolute
+Python 3 followed by `-I -B exact/target.py`. The Python target must equal the
+confirmed verification target; Cargo requires an existing Rust target and a
+module-qualified filter naming the target file stem (or its `_tests` module alias). Cargo must actually report at least one passing test;
+zero selected tests cannot pass. Use a real toolchain executable rather than a
+launcher whose behavior depends on its original symlink name. Other commands,
+shell syntax and prose evaluators are refused. Operator policy remains private,
+owner-controlled and outside the worktree. No policy is created or changed by
+this feature.
+
+Workbench submits a typed `bounded_code_change` request file to the existing
+`maco supervise plan <FILE> --repo <REPO> --json` command. It preserves exact task
+bytes, supplies only the confirmed scope and policy selector, and executes the
+intact authored document with ordinary `supervise run`. Native lowering still
+uses the frozen routing policy and its direct Worker or planning/Worker route;
+this feature supplies no model/runtime selection. Builds without the feature
+return `native_unsupported` with an upgrade instruction. The native request is:
+
+```json
+{"kind":"bounded_code_change","version":1,"paths":["src/review.rs"],"verification_target":"src/review.rs","task":"Fix the confirmed regression and its inline test.","command_sha256":"<exact configured command SHA-256>","validation_policy":"/private/operator/validation-policy.json"}
+```
+
+The emitted typed contract binds the base HEAD/tree, exact assignment roles and
+task hashes, proposed files and target, policy bytes, command identity, direct
+argv and executable bytes. Native loading and scheduler admission reacquire and
+check that evidence; stale base/policy or a missing/mismatched declaration denies
+dispatch. This is a declaration of a check that must run, never a successful
+check receipt.
+
+After normal contained Worker execution, the parent captures the exact candidate
+under its write lease. It records an authenticated pending receipt, executes the
+named check in the existing isolated candidate validation sandbox with private
+HOME/TMP and offline containment, and records the actual exit/timeout/containment
+observation. Candidate identity and trusted policy/executable bytes are checked
+again. The receipt binds the run, contract and exact candidate; it enters the
+parent's validation evidence before independent review. Missing, stale, failed
+or unknown execution cannot authorize acceptance. Parent review still binds that
+validation evidence and checks candidate integrity after review. Workbench apply
+still requires its exact reviewed preview, matching operator policy and native
+isolated validation before mutation. No acceptance or apply is inferred from a
+service submission or command exit alone.
+
+Policy identity acquisition currently requires Unix. Hosts without that support,
+verified process containment, usable local Git, toolchains or independent review
+refuse honestly; in particular this contract does not assert that a Windows
+installation supports execution merely because Workbench can submit the typed
+request. Primary-worktree execution, evidence-only re-audit and generated
+follow-ups are outside this initial bounded path. A fresh genuine issue start
+is supported without replaying any prior failed attempt. The real #1099 replay,
+full builds and independent qualification remain separate operator work.
+
+Parent qualification can run the deliberately explicit native process fixture:
+`cargo test --offline --lib bounded_code_change_executes_positive_and_negative_isolated_test -- --ignored`.
+It executes a benign Python assertion against repaired and broken candidates in
+an isolated disposable repository, verifies the real receipts and unchanged
+primary, and checks that changing the receipt changes review binding material.
+The fixture fails if isolation is unavailable; it never substitutes a successful
+observation. It is ignored by default because it requires a qualified native host.
