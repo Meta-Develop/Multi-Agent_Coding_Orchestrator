@@ -13,8 +13,11 @@ Supported installation: Orca **1.4.282**, current Windows user,
 `%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`. The pinned compiled package
 reports commit `9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a`. Discovery uses the native
 executable directly, without PATH, a shell, Node, or the command shim. Other
-platforms, installation layouts, and versions remain unavailable. Start Orca
-independently before connecting. Example project paths in fixtures are generic,
+platforms, installation layouts, and versions remain unavailable. **Connect**
+only connects. For first startup, **Launch Orca and connect** explicitly launches
+the installation-paired `%LOCALAPPDATA%\Programs\orca\Orca.exe`, with no arguments,
+then waits for real native status before listing projects. This ordinary desktop
+uses Orca's default profile. Workbench neither owns nor stops its process tree. Example project paths in fixtures are generic,
 such as `C:/code/example`; no workstation or local repository identifiers belong
 in this document.
 
@@ -23,7 +26,7 @@ in this document.
 | Control              | Supported operation                                                                          | What the result establishes                                                                                                                                                                   |
 | -------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Activate worktree    | `worktree activate` with retained `identity:`                                                | Runtime activation acknowledgment; headless success does not establish a window.                                                                                                              |
-| Open Orca            | Fixed `open`, official status before and after, then activation                              | Explicit ordinary desktop request. Only `available` with running/reachable status establishes desktop availability.                                                                           |
+| Open Orca            | Fixed installed GUI launch, official status before and after, then activation                | Explicit ordinary desktop request. Only `available` with running/reachable status establishes desktop availability.                                                                           |
 | New terminal         | `terminal create --worktree identity:…` with **no command**, shell, title, or focus argument | A default-shell terminal was created. Upstream `surface: visible` establishes tab adoption, not foreground visibility. `background` and missing/unknown surface remain explicitly unverified. |
 | Edit changed files   | `file open-changed --mode edit --focus --worktree identity:…`                                | Counts of opened/skipped targets, with file paths and skip reasons omitted. Deleted files may be skipped.                                                                                     |
 | Review changes       | `file open-changed --mode diff --focus --worktree identity:…`                                | Opened/skipped diff target counts; no publication, review send, or merge.                                                                                                                     |
@@ -32,7 +35,7 @@ in this document.
 | Return to browser    | `tab switch --page <retained-page-id> --focus --worktree identity:…`                         | Exact page request, never a mutable tab index. Window availability and foreground visibility are distinct.                                                                                    |
 | Agent/chat workspace | `worktree activate` through the desktop gate                                                 | Explicit workspace handoff. The pinned CLI has no chat-tab switch command; select the chat in Orca.                                                                                           |
 
-Every command has fixed argv and appends `--environment local --json`, except
+Every CLI command has fixed argv and appends `--environment local --json`, except
 `--version`. No webview endpoint accepts commands, file paths, URLs, native
 selectors, session IDs, executable paths, profiles, or remote targets. Creation
 and navigation are explicit user actions. Ambiguous failures are never retried
@@ -145,71 +148,84 @@ mutex. Opaque handles expire on reconnect, catalog/worktree refresh, scope chang
 failed inventory or changed native bindings. Normal same-scope activity refresh
 retains handles for unchanged rows so keyboard focus can survive.
 
-The existing process runner remains the sole executor: closed stdin, discarded
-stderr, cleared environment with explicit OS-location variables, 2 MiB output
-limit, 2,000-row limit, 20-second execution/IO timeout and bounded cleanup. Each
-listing has its own deadline. Windows uses an owned suspended child and
-kill-on-close job; Unix uses an owned process group. Existing user processes are
-never adopted or stopped. Only fixed explicit `open` has the pinned detached-GUI
-lifecycle exception. Raw CLI errors, envelopes, output previews, prompts, replies,
-credentials and pairing material never cross IPC. MACO retains run admission
-and publication ownership.
+The process runner uses closed stdin, discarded stderr, a cleared environment
+with explicit OS-location variables, a 2 MiB output limit, a 2,000-row limit,
+a 20-second execution/IO deadline, and a separate two-second cleanup deadline.
+Each listing has its own deadline. Unix uses an owned process group and retains
+the unreaped leader until cleanup. Windows creates a private unnamed
+kill-on-close job with **no breakaway permission for any CLI operation**.
+`CreateProcessW` uses `STARTUPINFOEXW` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` to
+admit the newly created root at creation, before it executes. An explicit
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` passes only stdout's writer and the null
+stdin/stderr handle. The job handle is not inherited. Native attributes require
+Windows 10 / Server 2016 or later; creation failures have no uncontained fallback.
+No NT identity/resume API, process/thread census, candidate source, parent-PID
+inference, timestamp or sequence evidence participates in production execution.
 
-Explicit Open has a deliberate GUI lifecycle exception. Installed 1.4.282
-`cli/runtime/launch.js` launches only the intended desktop with `detached: true`,
-`stdio: 'ignore'`, and `unref()`. Unix leaves that new session outside the CLI
-group. Windows enables silent child breakaway only for this fixed Open command,
-since libuv's detached spawn does not request job breakaway. The native Windows
-launcher also starts an interpreter child. Cleanup first kills/reaps only our
-launcher, then takes a process snapshot and adopts its remaining direct CLI
-child into the invocation job before terminating it. Snapshot parent PIDs are
-only discovery hints. Before adoption, `GetProcessId`, `ProcessSequenceNumber`
-and `ProcessBasicInformation` must agree through the same retained candidate
-handle: its parent must be our launcher and its kernel sequence must be strictly
-greater than the launcher's recorded sequence. The still-open launcher handle
-must also match its recorded PID and sequence. That handle pins the launcher PID
-through cleanup, while the sequence rejects older orphans carrying a parent PID
-recycled before this launch. UTC creation timestamps are not used: after clock
-rollback an older orphan can have a later timestamp than our launcher, and a new
-child can have an earlier timestamp. Parent PID and wall-clock ordering cannot
-prove ownership.
+Windows cleanup targets only the retained root creation handle and the job
+whose members the kernel admitted. It closes stdout without a worker or EOF
+wait, terminates the job, polls the root handle and the job's active-process
+count, then closes owned handles. It never discovers, opens, assigns or stops
+another process by PID, image/path, window, apparent ancestry or creation order.
+A failed termination, wait, accounting query or drain deadline reports a typed
+`timeout` with **cleanup could not be verified**, even after successful CLI exit.
+Repeated cleanup retains that failure; disposal or kill-on-close is not proof of
+a verified drain. A later window probe cannot replace that timeout with success
+or a blocked-window classification. Raw CLI errors, envelopes, output previews,
+prompts, replies, credentials and pairing material never cross IPC. MACO retains
+run admission and publication ownership.
 
-The handle query uses `NtQueryInformationProcess`, information class 92, an
-eight-byte `ULONGLONG`, on Windows supporting `ProcessSequenceNumber` (Windows
-10 RS4 / 1803 onward). This is an internal native API, not a Win32 compatibility
-guarantee. The primary implementation references are System Informer's
-[query definition](https://github.com/winsiderss/phnt/blob/master/ntpsapi.h)
-and [kernel sequence definition](https://github.com/winsiderss/phnt/blob/master/ntexapi.h),
-which describes a unique, monotonically increasing number assigned at process
-creation; its [parent validation](https://github.com/winsiderss/systeminformer/blob/master/SystemInformer/proctree.c)
-also uses sequence ordering. Microsoft's newer
-[system process query](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
-documents sequence identity for PID reuse detection, but uniqueness alone is
-not the ordering guarantee used here. We do not use that system-wide NT query.
-Native qualification must verify sequence ordering and stability with the
-child-only fixture below on supported target builds.
+### Explicit operator desktop handoff
 
-Open requires a successful, complete, nonzero sequence query before resuming
-its suspended launcher. An unsupported query fails before any breakaway child
-can run. Ordinary commands do not require sequence queries and retain their
-default job containment. During cleanup, unavailable identities, equal
-sequences, inconsistent handles or native query failures grant no authority;
-cleanup verification fails with the timeout warning. A proven older candidate
-or a different parent is unrelated and left alone. Discovery takes one snapshot,
-checks the shared two-second monotonic cleanup deadline on every entry, and
-does not retry after an incomplete collection once the owned job is emptied.
-Already adopted children are terminated even if a later candidate cannot be
-verified. Retained stdout handles are disposed on cleanup without an IO worker
-or an EOF wait.
-Adoption uses that verified handle without reopening the PID, and the job owns
-the interpreter until termination and empty-job polling complete. The GUI is a
-child of that interpreter and is never adopted. That intended new
-GUI can survive Open success or failure, including timeout; all other commands
-have no job breakaway permission. This exception relies on the pinned Open
-spawn contract and must be reviewed before supporting another Orca version.
-The ownership and breakaway rules follow Microsoft's
-[job-object contract](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
-and [process-ID lifetime](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_information).
+The pinned 1.4.282 native CLI starts an interpreter, and `cli/runtime/launch.js`
+intentionally spawns an independently lived desktop with `detached: true`,
+`stdio: 'ignore'`, and `unref()`. Silent job breakaway would also release its
+interpreter; parentage and process order cannot authorize recapturing it. There
+is no qualified upstream Windows CLI new-window launch compatible with strict
+containment here. **Production Windows Open never executes CLI `open`.**
+
+Instead, **Launch Orca and connect** (before connection) and **Open Orca** (for a
+selected worktree) perform a first-party operator handoff:
+
+1. Verify the pinned CLI version and obtain official local desktop status.
+   The native launch rechecks the version even for an existing connection.
+   Refuse `blocked`; do not stop or replace a running server. Initial launch is
+   allowed before the runtime is running; a selected-worktree Open requires an
+   already reachable, openable runtime. An already available window needs no launch.
+2. Resolve the canonical installation-paired `Orca.exe` beside `resources`,
+   rejecting missing or redirected GUI files outside that installation root.
+   This is installation verification, never evidence about a running process.
+3. Launch that GUI directly with no arguments, shell, PATH lookup, profile,
+   executable override or new helper. All standard streams are null. Its closed
+   environment keeps OS location and tool-discovery variables (including PATH,
+   PATHEXT and COMSPEC) so the ordinary desktop can find installed tools; CLI
+   invocations retain their stricter location-only environment. Node/Electron,
+   profile and Orca launch overrides remain excluded. The desktop
+   is outside the CLI invocation jobs; its creation handle is closed without a
+   wait or termination. Workbench does not claim ownership or cleanup of its tree.
+4. Poll fixed, normally contained `status --environment local --json` commands
+   against one shared 20-second readiness deadline. Only `app.running`,
+   `runtime.reachable` and `desktopWindowStatus: available` establish a window.
+   Startup `cliFailed` responses can be retried within that deadline; cleanup
+   timeouts and invalid metadata propagate. There is no repeated GUI launch.
+5. Require another fresh native status. For a selected worktree, revalidate its
+   retained identity/path after launch, then request normal activation and report
+   the post-activation status. Cold startup lists projects without activating an
+   arbitrary workspace.
+
+The GUI can remain open after success, failure or timeout, including during its
+initial startup. Its independent lifecycle is intentional, not an assertion of
+verified cleanup. Ordinary launch may reuse Orca's existing first-party instance;
+it cannot force a new window, bypass a blocked provider, guarantee foreground
+focus or select a custom profile. If window verification fails, check Orca before
+retrying. Workbench's launch buttons and timeout feedback state these limits.
+An outer host/administrator job can still restrict the desktop's lifetime; this
+handoff does not bypass host containment.
+
+The supported OS contracts are Microsoft's
+[process creation and retained handles](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw),
+[creation attributes, including job and handle lists](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute),
+and [job membership and termination](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
 
 ## Regression replay
 
@@ -227,38 +243,47 @@ The catalog-only fake rejects every unexpected operation, including operation
 families integrated by other supported desktop features. Its rejecting fallback
 does not require provider/account types in the daily-only sources.
 
-Native process tests launch only this test executable and its owned helpers.
-The sentinel has no fixed lifetime and is killed/reaped by its own guard.
-Readiness files are published by atomic rename. Fake descendants and the GUI
-wait for their private fixture stop signal or directory removal, so their
-lifetime cannot expire during a slow suite. Test guards release them on failure.
-Portable identity predicates cover wall-clock rollback in both directions,
-equal UTC timestamps, an older candidate retaining a recycled parent PID,
-equal/zero/missing sequences, launcher PID reuse, mismatched handles, and
-unsupported, incomplete or failed native query results. The Windows-only
-`windows_open_cleans_owned_interpreter_and_preserves_detached_gui` fixture keeps
-its interpreter alive after launcher success or failure, and also exercises
-timeout, inherited-pipe timeout and injected read failure. It retains native
-handles before permitting launcher exit, independently checks the fixture's
-published parent/child topology against strictly increasing native sequences,
-checks sequence stability after termination, verifies interpreter termination
-and GUI-surrogate survival, then releases the GUI through private fixture IPC.
-`windows_open_never_adopts_candidates_with_unproven_sequence_evidence` injects
-unavailable/equal/mismatched and older-orphan evidence on fixture-only handles:
-unproven candidates survive and unresolved cleanup reports an error, including
-after a successful launcher exit. A late query failure also verifies disposal
-of an already adopted interpreter while preserving the GUI.
-Repeated-cleanup coverage ensures that disposal retains an unresolved result
-without another discovery pass, including from `Drop`.
-Windows test builds exclude both
-process and thread enumeration; candidate discovery accepts only private fixture
-PIDs. Post-cleanup Windows assertions wait on retained handles, never reopen PIDs.
-No regression test calls Orca or reads real account/session data.
-Fixture startup has a separate bounded readiness handshake. Timeout cases pass
-an already-expired execution deadline only after descendants are ready and, on
-Windows, their native handles are retained. The inherited-pipe case also waits
-for the direct child to exit. Read failures are injected after readiness. These
-paths do not depend on helpers starting within the short execution/IO budget.
+Native process tests launch only this test executable and purpose-built helpers.
+No test calls installed Orca, opens real accounts, launches agents or publishes.
+The independent sentinel has no fixed lifetime and is killed/reaped by its own
+guard. Atomic readiness files and a separate 15-second fixture startup handshake
+ensure slow host startup is excluded from runtime deadlines. Timeout cases pass
+an already-expired deadline only after helpers are ready; inherited-pipe cases
+also verify the direct child has exited first. Windows tests retain fixture
+handles before releasing the launcher. No global process/thread sweep runs,
+even in tests; fixture-only PIDs are supplied through private IPC and never used
+as production ownership evidence.
+
+Targeted tests in `workbench_process_tests.rs` cover:
+
+- `timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants`:
+  ordinary containment and an independent ready sentinel across all exit paths,
+  including the prior Windows/macOS inherited-pipe and runtime timeout cases.
+- `read_error_cleans_the_same_owned_tree_as_timeout` and
+  `nonblocking_pipe_is_cancellable_without_waiting_for_writer`: same-thread IO,
+  bounded read failure, and retained-pipe disposal.
+- `windows_operator_desktop_survives_initial_startup_and_all_cli_outcomes`:
+  the production OS desktop launch with a private GUI stand-in; closing the
+  creation handle before readiness; successful startup; survival and fresh IPC
+  responses after CLI success, failure, timeout, inherited pipe, overflow and
+  injected read failure; release only through private fixture IPC.
+- `windows_cli_job_contains_even_detached_descendants_without_adoption`:
+  kernel containment of a launcher/interpreter/detached-descendant stand-in,
+  including an accidentally routed Open, with no adoption mechanism.
+- `windows_unverified_job_drain_is_sticky_and_never_reported_as_success`:
+  injected accounting failure remains unresolved and overrides successful exit.
+- `desktop_status_probe_requires_real_available_status_and_preserves_cleanup_timeouts`
+  and `desktop_launch_requires_a_canonical_installation_paired_gui`: native
+  status interpretation, startup retries, blocked/expired probes, typed failures,
+  fixed installation pairing and redirected GUI rejection.
+
+Adapter tests separately cover cold startup before catalog access, version and
+blocked gates, launch/status/activation ordering, stale worktree replacement,
+window loss and preserving cleanup timeouts without another status query.
+Frontend tests cover the one-click startup IPC action, duplicate-action guard,
+visible independent-desktop limits, and safe timeout feedback. Native Windows
+and macOS execution is required to qualify OS behavior; a Linux type check alone
+cannot establish those results.
 
 ```sh
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench

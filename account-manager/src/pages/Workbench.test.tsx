@@ -706,3 +706,72 @@ describe('Workbench', () => {
     ).toBeVisible()
   })
 })
+
+describe('operator desktop startup', () => {
+  it('launches the selected installation explicitly before connecting and exposes desktop lifetime limits', async () => {
+    stub()
+    render(<Workbench />)
+    const user = userEvent.setup()
+    const launch = await screen.findByRole('button', {
+      name: 'Launch Orca and connect',
+    })
+    await waitFor(() => expect(launch).toBeEnabled())
+    expect(
+      screen.getByText(/Workbench does not stop it on failure or timeout/),
+    ).toBeVisible()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_connect',
+      expect.anything(),
+    )
+    await user.click(launch)
+    expect(invoke).toHaveBeenCalledWith('workbench_connect', {
+      runtimeId: runtime.id,
+      action: 'openOrca',
+    })
+    expect(await screen.findByText(/Connected · Orca 1.4.282/)).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Launch Orca and connect' }),
+    ).not.toBeInTheDocument()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_enter',
+      expect.anything(),
+    )
+  })
+
+  it('prevents duplicate startup and preserves actionable, redacted timeout feedback', async () => {
+    let rejectLaunch!: (cause: unknown) => void
+    stub({
+      workbench_connect: () =>
+        new Promise((_, reject) => {
+          rejectLaunch = reject
+        }),
+    })
+    render(<Workbench />)
+    const user = userEvent.setup()
+    const launch = await screen.findByRole('button', {
+      name: 'Launch Orca and connect',
+    })
+    await waitFor(() => expect(launch).toBeEnabled())
+    await user.click(launch)
+    expect(launch).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeDisabled()
+    await user.click(launch)
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_connect'),
+    ).toHaveLength(1)
+    await act(async () => {
+      rejectLaunch({ code: 'timeout', message: 'PRIVATE-OUTPUT' })
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /cleanup could not be verified.*desktop may remain open/,
+    )
+    expect(screen.queryByText(/PRIVATE-OUTPUT/)).not.toBeInTheDocument()
+    expect(launch).toBeEnabled()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_enter',
+      expect.anything(),
+    )
+  })
+})
