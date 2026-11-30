@@ -79,7 +79,21 @@ fn persist(
         writer.write_bytes(path, &bytes, ArtifactFileDisposition::PrivateEvidence)?;
     }
     if !complete {
-        bail!("spawned helper is missing a typed containment/quiescence receipt");
+        let missing = helpers
+            .iter()
+            .enumerate()
+            .filter(|(_, helper)| !helper.complete())
+            .map(|(index, helper)| {
+                format!(
+                    "helper[{index}] kind={} process_tree_missing={} side_effects_missing={}",
+                    serde_json::to_string(&helper.kind).expect("helper kind serializes"),
+                    helper.process_tree.is_none(),
+                    helper.side_effects.is_none(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!("spawned helper is missing a typed containment/quiescence receipt: {missing}; retained inventory: {}; inspect the bound command summary's error and environment_failures for the original operational failure before a fresh run", path.display());
     }
     Ok(())
 }
@@ -161,6 +175,138 @@ mod tests {
     use super::*;
     use crate::external_agent::HelperProcessReceipt;
     use crate::process_runner::{ContainmentBackend, SideEffectConfinementProfileKind};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kernel_observed_helper_receipt_survives_authenticated_inventory() -> Result<()> {
+        use crate::process_runner::{
+            run_process, ExternalCodexProfile, ProcessSpec, SideEffectConfinementProfile, StdinMode,
+        };
+
+        skip_without_containment!(ok);
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let program = crate::process_runner::trusted_system_executable(
+            "sh",
+            &["/bin/sh", "/usr/bin/sh", "/run/current-system/sw/bin/sh"],
+        )?;
+        // Only the runner's observation of this exact owned child can supply
+        // the receipt. A nonzero child exit still needs honest safety evidence.
+        for exit in [0, 7] {
+            let id = RunId::new(format!("observed-helper-{exit}"))?;
+            let lifecycle = crate::agent_lifecycle::AgentLaunchMetadata::new(
+                &repo,
+                "worker",
+                id.as_str(),
+                "owned-helper",
+            )?;
+            let result = run_process(
+                ProcessSpec::direct(
+                    "helper inventory child-only fixture",
+                    &program,
+                    ["-c", &format!("printf helper-observed; exit {exit}")],
+                    &repo,
+                    128,
+                )
+                .with_stdin(StdinMode::Null)
+                .with_timeout(Some(Duration::from_secs(10)))
+                .with_private_runtime_home(true)
+                .with_private_runtime_codex_home(true)
+                .with_agent_lifecycle(lifecycle)
+                .with_side_effect_confinement(
+                    SideEffectConfinementProfile::ExternalCodex(ExternalCodexProfile::read_only(
+                        &repo,
+                    )),
+                ),
+            );
+            let observed = result.as_ref().map_err(|error| anyhow!("{error}"))?;
+            assert!(observed.safety_evidence_verified(), "{observed:?}");
+            assert_eq!(observed.status.and_then(|status| status.code()), Some(exit));
+            assert_eq!(observed.stdout.as_bytes(), b"helper-observed");
+            let receipt = HelperProcessReceipt::capture(&program, &result);
+            assert_eq!(receipt.process_tree, Some(observed.process_tree));
+            assert_eq!(receipt.side_effects, Some(observed.side_effects));
+
+            let mut writer = ArtifactRunWriter::reserve(
+                &repo,
+                RunArtifactFamily::Supervise,
+                id.clone(),
+                "test",
+            )?;
+            let path = Path::new("logs/observed.helper-inventory.json");
+            persist(
+                &mut writer,
+                path,
+                &json!({"run_id": id.as_str(), "task_id": "owned-helper", "attempt": 1}),
+                &[HelperReceipt {
+                    kind: HelperKind::VersionProbe,
+                    program: Some(receipt.program),
+                    process_tree: receipt.process_tree,
+                    side_effects: receipt.side_effects,
+                }],
+            )?;
+            let retained: Value =
+                serde_json::from_slice(&writer.read_authenticated(path, MAX_BYTES)?)?;
+            assert_eq!(retained["complete"], true);
+            assert_eq!(retained["quiescence_verified"], true);
+            assert_eq!(
+                retained["helpers"][0]["process_tree"],
+                serde_json::to_value(observed.process_tree)?
+            );
+            assert_eq!(
+                retained["helpers"][0]["side_effects"],
+                serde_json::to_value(observed.side_effects)?
+            );
+            assert_eq!(
+                retained["helpers"][0]["program"],
+                serde_json::to_value(&program)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn untyped_helper_failure_retains_unknowns_and_identifies_the_missing_observation() -> Result<()>
+    {
+        use crate::process_runner::ProcessRunError;
+
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            RunId::new("missing-helper")?,
+            "test",
+        )?;
+        let result = Err(ProcessRunError::ProcessOwnership {
+            label: "owned version helper".into(),
+            command: "child-only --version".into(),
+            source: std::io::Error::other("cleanup verified empty; not a typed receipt"),
+        });
+        let receipt = HelperProcessReceipt::capture(Path::new("owned-helper"), &result);
+        let path = Path::new("logs/missing.helper-inventory.json");
+        let error = persist(
+            &mut writer,
+            path,
+            &json!({"task_id": "owned-helper"}),
+            &[HelperReceipt {
+                kind: HelperKind::VersionProbe,
+                program: Some(receipt.program),
+                process_tree: receipt.process_tree,
+                side_effects: receipt.side_effects,
+            }],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("spawned helper is missing a typed containment/quiescence receipt"));
+        assert!(error.contains("kind=\"version_probe\""));
+        assert!(error.contains("process_tree_missing=true side_effects_missing=true"));
+        assert!(error.contains("logs/missing.helper-inventory.json"));
+        let retained: Value = serde_json::from_slice(&writer.read_authenticated(path, MAX_BYTES)?)?;
+        assert_eq!(retained["complete"], false);
+        assert_eq!(retained["quiescence_verified"], false);
+        assert!(retained["helpers"][0]["process_tree"].is_null());
+        assert!(retained["helpers"][0]["side_effects"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn catalog_helper_inventory_retains_failed_probe_and_refuses_missing_receipts() -> Result<()> {
