@@ -42,25 +42,179 @@ function reply(runs: SessionRun[] = []): SessionResponse {
 function requests(): SessionRequest[] {
   return vi
     .mocked(invoke)
-    .mock.calls.map((call) => (call[1] as { request: SessionRequest }).request)
+    .mock.calls.filter((call) => call[0] === 'session_request')
+    .map((call) => (call[1] as { request: SessionRequest }).request)
 }
 function mount() {
   return render(<Sessions />)
 }
+const ROUTE = { handle: 'fixture-ssh-route' }
+const discovery = {
+  routes: [
+    { route: ROUTE, label: 'Remote SSH · maco-workbench' },
+    { route: { handle: 'fixture-wsl-route' }, label: 'Local WSL · Test Guest' },
+  ],
+  selected: null,
+  local: 'available',
+  remote: 'available',
+}
+function mockTransport(
+  implementation: (name: string, args?: unknown) => Promise<unknown>,
+) {
+  vi.mocked(invoke).mockImplementation((name, args) =>
+    name === 'session_routes'
+      ? Promise.resolve(discovery)
+      : implementation(name, args),
+  )
+}
 async function ready() {
+  if (!screen.queryByText('Operator task or scoped issue')) {
+    const user = userEvent.setup()
+    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+  }
   await screen.findByText('Operator task or scoped issue')
 }
 
 beforeEach(() => {
   localStorage.clear()
   vi.mocked(invoke).mockReset()
-  vi.mocked(invoke).mockImplementation(async (_name, args) => {
+  mockTransport(async (_name, args) => {
     const request = (args as { request: SessionRequest }).request
     return reply(request.command === 'list' ? [] : [run])
   })
 })
 
 describe('Sessions operator workflow', () => {
+  it('only discovers on mount, including a remembered WSL route, and sends only its handle after explicit connection', async () => {
+    const user = userEvent.setup()
+    vi.mocked(invoke).mockImplementation(async (name, args) => {
+      if (name === 'session_routes')
+        return { ...discovery, selected: { handle: 'fixture-wsl-route' } }
+      const request = (args as { request: SessionRequest }).request
+      return reply(request.command === 'list' ? [] : [run])
+    })
+    render(
+      <StrictMode>
+        <Sessions />
+      </StrictMode>,
+    )
+    await screen.findByRole('option', { name: 'Local WSL · Test Guest' })
+    expect(screen.getByRole('combobox', { name: 'Session route' })).toHaveValue(
+      'fixture-wsl-route',
+    )
+    expect(requests()).toEqual([])
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    expect(screen.getByText(/Not connected/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await screen.findByText('Operator task or scoped issue')
+    expect(screen.getByText('Connected')).toBeVisible()
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Existing prepared workbench task',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByText('Running — task completion is unconfirmed')
+    for (const [name, args] of vi.mocked(invoke).mock.calls) {
+      if (name === 'session_request') {
+        expect(args).toEqual({
+          request: expect.any(Object),
+          route: { handle: 'fixture-wsl-route' },
+        })
+        expect(args).not.toHaveProperty('distribution')
+        expect(args).not.toHaveProperty('executable')
+      }
+    }
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    expect(screen.queryByText('Connected')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    expect(
+      requests().filter((request) => request.command === 'start'),
+    ).toHaveLength(1)
+  })
+
+  it('shows unavailable and unconfigured environments with setup links and no automatic execution', async () => {
+    vi.mocked(invoke).mockResolvedValue({
+      routes: [],
+      selected: { handle: 'stale' },
+      local: 'not_configured',
+      remote: 'unavailable',
+    })
+    mount()
+    await screen.findByText(/Local WSL: not configured/)
+    expect(screen.getByRole('combobox', { name: 'Session route' })).toHaveValue(
+      '',
+    )
+    expect(screen.getByRole('button', { name: 'Connect route' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reconnect run' })).toBeDisabled()
+    expect(screen.getByRole('link', { name: 'installation' })).toHaveAttribute(
+      'href',
+      expect.stringContaining('/docs/PACKAGING.md'),
+    )
+    expect(
+      screen.getByRole('link', { name: 'Linux operator prerequisites' }),
+    ).toBeVisible()
+    expect(requests()).toEqual([])
+  })
+
+  it('clears stale route capabilities and lets the operator rediscover without starting a guest', async () => {
+    const user = userEvent.setup()
+    mount()
+    await ready()
+    vi.mocked(invoke).mockImplementation(async (name) => {
+      if (name === 'session_routes')
+        return {
+          routes: [],
+          selected: null,
+          local: 'unavailable',
+          remote: 'available',
+        }
+      throw {
+        code: 'stale_route',
+        message: 'Choose an available route.',
+        ambiguous: false,
+      }
+    })
+    await user.click(screen.getByRole('button', { name: 'Refresh sessions' }))
+    await screen.findByRole('alert')
+    expect(screen.queryByText('Connected')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    const calls = requests().length
+    await user.click(screen.getByRole('button', { name: 'Discover routes' }))
+    await screen.findByText(/Local WSL: unavailable/)
+    expect(screen.getByRole('combobox', { name: 'Session route' })).toHaveValue(
+      '',
+    )
+    expect(requests()).toHaveLength(calls)
+  })
+
+  it('keeps a verified route usable when a saved run belongs to another state domain', async () => {
+    localStorage.setItem('maco.sessions.v1.selected', ID)
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'status')
+        throw {
+          code: 'unknown_run',
+          message: 'Run is not owned by this state domain.',
+          ambiguous: true,
+        }
+      return reply()
+    })
+    mount()
+    await ready()
+    await screen.findByRole('alert')
+    expect(screen.getByText('Connected')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: /^Task/ })).toBeEnabled()
+    expect(screen.getByRole('textbox', { name: 'Run ID' })).toBeEnabled()
+  })
+
   it('adds the Sessions navigation and retains the existing links', () => {
     render(<Sidebar />, { wrapper: MemoryRouter })
     for (const label of [
@@ -82,7 +236,7 @@ describe('Sessions operator workflow', () => {
 
   it('starts a task using only typed IPC and saves the original request before dispatch', async () => {
     const user = userEvent.setup()
-    vi.mocked(invoke).mockImplementation(async (_name, args) => {
+    mockTransport(async (_name, args) => {
       const request = (args as { request: SessionRequest }).request
       if (request.command === 'start') expect(readPending()).toEqual(request)
       return reply(request.command === 'list' ? [] : [run])
@@ -99,7 +253,9 @@ describe('Sessions operator workflow', () => {
     expect(
       vi
         .mocked(invoke)
-        .mock.calls.every((call) => call[0] === 'session_request'),
+        .mock.calls.every((call) =>
+          ['session_request', 'session_routes'].includes(call[0]),
+        ),
     ).toBe(true)
     expect(requests()[1]).toEqual({
       command: 'start',
@@ -115,7 +271,7 @@ describe('Sessions operator workflow', () => {
   it('retains the same idempotency key and payload after timeout and reopen; never automatically starts', async () => {
     const user = userEvent.setup()
     let failed = false
-    vi.mocked(invoke).mockImplementation(async (_name, args) => {
+    mockTransport(async (_name, args) => {
       const request = (args as { request: SessionRequest }).request
       if (request.command === 'start' && !failed) {
         failed = true
@@ -185,7 +341,7 @@ describe('Sessions operator workflow', () => {
   it('reopens the saved run, refreshes status, and confirms cancellation before IPC', async () => {
     const user = userEvent.setup()
     localStorage.setItem('maco.sessions.v1.selected', ID)
-    vi.mocked(invoke).mockImplementation(async (_name, args) => {
+    mockTransport(async (_name, args) => {
       const request = (args as { request: SessionRequest }).request
       return reply([
         {
@@ -201,6 +357,7 @@ describe('Sessions operator workflow', () => {
       ])
     })
     mount()
+    await ready()
     await screen.findByText('Running — task completion is unconfirmed')
     expect(requests()).toEqual([
       { command: 'list' },
@@ -235,7 +392,7 @@ describe('Sessions operator workflow', () => {
 
   it('shows actual failed service facts even when the source report says success', async () => {
     localStorage.setItem('maco.sessions.v1.selected', ID)
-    vi.mocked(invoke).mockResolvedValue(
+    mockTransport(async () =>
       reply([
         {
           ...run,
@@ -254,6 +411,7 @@ describe('Sessions operator workflow', () => {
       ]),
     )
     mount()
+    await ready()
     await screen.findByText('Service failed')
     expect(screen.getByText(/wait code 1, status 2/)).toBeVisible()
     expect(screen.getByText(/Success — source report only/)).toBeVisible()
@@ -267,7 +425,7 @@ describe('Sessions operator workflow', () => {
 
   it('keeps unknown outcomes honest and supports reconnect by run ID', async () => {
     const user = userEvent.setup()
-    vi.mocked(invoke).mockImplementation(async (_name, args) => {
+    mockTransport(async (_name, args) => {
       const r = (args as { request: SessionRequest }).request
       return reply(
         r.command === 'list'
@@ -289,10 +447,21 @@ describe('Sessions operator workflow', () => {
 
   it('renders safe connection failures, disables unavailable starts, and refreshes to recover', async () => {
     const user = userEvent.setup()
-    vi.mocked(invoke).mockRejectedValueOnce(
-      new Error('private raw ssh diagnostics'),
-    )
+    let fail = true
+    mockTransport(async () => {
+      if (fail) {
+        fail = false
+        throw new Error('private raw ssh diagnostics')
+      }
+      return reply()
+    })
     mount()
+    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
     expect(await screen.findByRole('alert')).not.toHaveTextContent('private')
     expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Refresh sessions' }))
@@ -341,9 +510,10 @@ describe('Sessions operator workflow', () => {
 
 describe('session boundary and outcomes', () => {
   it('uses the fixed native command with no SSH endpoint or command fields', async () => {
-    await sessionRequest({ command: 'list' })
+    await sessionRequest({ command: 'list' }, ROUTE)
     expect(invoke).toHaveBeenCalledWith('session_request', {
       request: { command: 'list' },
+      route: ROUTE,
     })
   })
   it('validates UTF-8 task size and structured issue identifiers', () => {

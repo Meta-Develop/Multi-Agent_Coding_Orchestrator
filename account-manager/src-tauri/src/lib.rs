@@ -12,6 +12,8 @@ pub mod launch_client;
 mod login_ipc;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod session_client;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod session_routes;
 pub mod workbench;
 #[cfg(feature = "desktop")]
 mod workbench_commands;

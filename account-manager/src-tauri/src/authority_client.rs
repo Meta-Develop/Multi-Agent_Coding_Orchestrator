@@ -768,6 +768,12 @@ fn decode_response(bytes: &[u8], request_id: &str) -> Result<AuthorityResponse> 
     Ok(response)
 }
 
+// Shared trusted OS resolver; session discovery does not read account connection records.
+#[cfg(windows)]
+pub(crate) fn system_wsl_path() -> Result<std::path::PathBuf> {
+    connection::system_wsl_path()
+}
+
 // The installer writes this non-secret record only after the package is known.
 // Neither the webview nor the record can choose a command to execute.
 #[cfg(any(windows, test))]
@@ -1010,6 +1016,11 @@ mod connection {
         job.terminate();
         let _ = io_worker.join();
         outcome
+    }
+
+    #[cfg(windows)]
+    pub(super) fn system_wsl_path() -> Result<std::path::PathBuf> {
+        windows_security::wsl_path()
     }
 
     #[cfg(windows)]
