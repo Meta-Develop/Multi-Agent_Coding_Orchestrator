@@ -39,6 +39,10 @@ enum SteerSubcommand {
 struct SteerSubmitArgs {
     /// JSON steering request with explicit run, assignment, action, actor, and deadline fields.
     request: PathBuf,
+    /// Require corrective input to carry an exact expected process generation.
+    /// Older binaries reject this flag rather than silently ignoring a new JSON field.
+    #[arg(long)]
+    require_process_generation: bool,
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
@@ -83,6 +87,17 @@ fn run_steering_submit(args: SteerSubmitArgs) -> Result<()> {
             args.request.display()
         )
     })?;
+    if args.require_process_generation
+        && !matches!(
+            request.action,
+            crate::steering::SteeringAction::InjectCorrectiveInput {
+                expected_process: Some(_),
+                ..
+            }
+        )
+    {
+        bail!("steering requires an exact expected process generation");
+    }
     let plane = SteeringPlane::open(&args.repo)
         .with_context(|| format!("failed to open steering plane for {}", args.repo.display()))?;
     let now_unix_ms = plane
@@ -183,6 +198,7 @@ mod tests {
                 agent_id: "operator-cli".to_string(),
             },
             action: SteeringAction::InjectCorrectiveInput {
+                expected_process: None,
                 message: "focus on the steering CLI".to_string(),
             },
             deadline_unix_ms,
@@ -229,11 +245,13 @@ mod tests {
             "steer",
             "submit",
             "request.json",
+            "--require-process-generation",
             "--repo",
             "my-repo",
             "--json",
         ]);
         assert_eq!(submit.request, PathBuf::from("request.json"));
+        assert!(submit.require_process_generation);
         assert_eq!(submit.repo, PathBuf::from("my-repo"));
         assert!(submit.json);
 
@@ -266,6 +284,7 @@ mod tests {
 
         run_steering_submit(SteerSubmitArgs {
             request: request_path,
+            require_process_generation: false,
             repo: repo.clone(),
             json: false,
         })
@@ -294,6 +313,7 @@ mod tests {
 
         let error = run_steering_submit(SteerSubmitArgs {
             request: request_path,
+            require_process_generation: false,
             repo,
             json: false,
         })
@@ -304,6 +324,38 @@ mod tests {
                 .contains("failed to parse steering request"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn steer_submit_required_generation_rejects_missing_identity_before_submission() {
+        let (_temp, repo) = init_repo();
+        let plane = SteeringPlane::open(&repo).unwrap();
+        plane
+            .register_assignment(worker_binding("run-cli", "assign-cli"))
+            .unwrap();
+        let request_path = repo.join("unbound.json");
+        let request = sample_request(
+            "run-cli",
+            "assign-cli",
+            "act-unbound",
+            plane.current_unix_ms().unwrap() + 60_000,
+        );
+        fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        let error = run_steering_submit(SteerSubmitArgs {
+            request: request_path,
+            require_process_generation: true,
+            repo,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("requires an exact expected process generation"));
+        assert!(plane
+            .evidence("run-cli")
+            .unwrap()
+            .iter()
+            .all(|row| row.action_id != "act-unbound"));
     }
 
     #[test]
@@ -321,6 +373,7 @@ mod tests {
 
         let error = run_steering_submit(SteerSubmitArgs {
             request: request_path,
+            require_process_generation: false,
             repo,
             json: false,
         })

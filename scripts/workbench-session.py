@@ -28,7 +28,7 @@ import uuid
 VERSION = 1
 MAX_BYTES = 1024 * 1024
 MAX_STATE = 16 * MAX_BYTES
-MAX_ATTEMPT = 128 * 1024  # bounded progress/review/target arrays plus attempt metadata
+MAX_ATTEMPT = 256 * 1024  # bounded native evidence IDs/rows plus attempt metadata
 MAX_HEAD = 1024
 MAX_LIST = 100
 LOCK_TIMEOUT = 5
@@ -380,6 +380,14 @@ def scoped_paths(value):
 
 REVIEW_STATUSES = {"pending", "succeeded", "failed", "rejected", "missing"}
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+# AgentRegistry's native run/task identifier consumer accepts 512 bytes.
+# Supervisor generation appends -review-auditor-lens-{0..63}; evidence is
+# descriptive and must not inherit steering's separate 128-byte target bound.
+EVIDENCE_ID = re.compile(r"[A-Za-z0-9_.-]{1,512}\Z")
+
+
+def evidence_identifier(value):
+    return isinstance(value, str) and EVIDENCE_ID.fullmatch(value) and value not in (".", "..")
 
 
 def operator_evidence(value):
@@ -388,6 +396,7 @@ def operator_evidence(value):
             and value["version"] == 1 and type(value.get("truncated")) is bool,
             "invalid_status", "Invalid native operator evidence.")
     progress = value.get("progress")
+    truncated = value["truncated"]
     if progress is not None:
         require(isinstance(progress, dict) and progress.get("source") in (
             "authenticated_checkpoint", "authenticated_final_report")
@@ -395,7 +404,11 @@ def operator_evidence(value):
             "invalid_status", "Invalid native progress.")
         rows, seen = [], set()
         for row in progress["assignments"]:
-            assignment = identifier(row.get("assignment_id"))
+            require(isinstance(row, dict), "invalid_status", "Invalid native progress row.")
+            assignment = row.get("assignment_id")
+            if not evidence_identifier(assignment):
+                truncated = True
+                continue
             require(assignment not in seen and row.get("checkpoint_state") in (
                 None, "completed", "pending", "uncertain")
                 and row.get("report_status") in REVIEW_STATUSES | {None},
@@ -421,11 +434,14 @@ def operator_evidence(value):
                 and (row["qualified"] is True or row.get("outcome") in (None, "procedural_failure"))
                 and row.get("rejection_kind") in (None, "implementation_defect", "evidence_quality"),
                 "invalid_status", "Invalid native review row.")
-        rows.append({"assignment_id": identifier(row.get("assignment_id")),
-                     "auditor_id": identifier(row.get("auditor_id")),
+        if not all(evidence_identifier(row.get(key)) for key in ("assignment_id", "auditor_id")):
+            truncated = True
+            continue
+        rows.append({"assignment_id": row["assignment_id"],
+                     "auditor_id": row["auditor_id"],
                      **{k: row.get(k) for k in ("qualified", "status", "outcome", "rejection_kind")}})
     return {"version": 1, "progress": progress, "independent_review": rows,
-            "truncated": value["truncated"]}
+            "truncated": truncated}
 
 
 def checkpoint_denial(value, native_id):
@@ -888,7 +904,8 @@ class Actions:
                 "stale_correction_target", "Correction snapshot changed; refresh status.")
         observation = self.s.record_observation(run, self.s.unit(run["attempts"][-1]), persist=False)
         maco = self.s.maco_status(native_id)
-        correction = self.s.correction_targets(run, observation, maco)
+        processes = {}
+        correction = self.s.correction_targets(run, observation, maco, processes)
         fingerprint = self.s.correction_binding(run, maco, correction)["snapshot_generation"]
         require(fingerprint == run["attempts"][-1].get("operator_evidence_fingerprint"),
                 "stale_correction_target", "Native attempt or target changed; refresh status.")
@@ -899,7 +916,8 @@ class Actions:
         actor = "workbench-uid-" + str(os.getuid())
         native_request = {"version": 1, "action_id": action_id, "run_id": native_id,
                           "assignment_id": assignment, "actor": {"kind": "operator", "agent_id": actor},
-                          "action": {"type": "inject_corrective_input", "message": text},
+                          "action": {"type": "inject_corrective_input", "message": text,
+                                     "expected_process": processes[assignment]},
                           "deadline_unix_ms": int(time.time() * 1000) + 60000}
         name = action_id + ".steer.json"
         self.s.store.write(name, native_request)
@@ -910,7 +928,8 @@ class Actions:
             action = self.reserve_locked_correction(key, payload, run, {
                 "action_id": action_id, "native_run_id": native_id,
                 "assignment_id": assignment, "actor_id": actor, "target": expected})
-        code, _ = self.native(["steer", "submit", str(Path(self.s.args.state_dir) / name)],
+        code, _ = self.native(["steer", "submit", str(Path(self.s.args.state_dir) / name),
+                              "--require-process-generation"],
                               allow_failure=True, mutation=True)
         action.update(state="observed", command_exit_code=code)
         self.s.save()
@@ -2139,7 +2158,7 @@ class Service:
         return dict(binding, snapshot_generation="sg-" + digest({
             **binding, "maco": maco, "correction": correction}))
 
-    def correction_targets(self, run, observation, maco):
+    def correction_targets(self, run, observation, maco, processes=None):
         unavailable = {"available": False, "reason": "no_verified_live_native_target", "assignments": []}
         if observation.get("state") != "running" or maco.get("available") is not True or maco.get("lifecycle") != "active":
             return unavailable
@@ -2167,6 +2186,9 @@ class Service:
                             and type(target.get("launch_timestamp_ms")) is int and target["launch_timestamp_ms"] > 0
                             and target.get("identity", "live") == "live")
                 eligible = bool(verified and ACTIONS.Actions.corrective_runtime(target))
+                if eligible and processes is not None:
+                    processes[assignment] = {key: target[key] for key in (
+                        "pid", "process_start_time", "launch_timestamp_ms")}
                 rows.append({"assignment_id": assignment, "eligible": eligible,
                              "reason": "eligible_to_request_native_steering" if eligible else (
                                  "unsupported_runtime_or_role" if verified else "unverified_or_ambiguous_identity"),
