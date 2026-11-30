@@ -255,6 +255,46 @@ fn normal_intake_launchable_binary_requires_selected_account_and_safe_identity()
 }
 
 #[test]
+fn normal_intake_safe_custom_codex_is_refused_before_account_scoring() -> Result<()> {
+    let mut device = DeviceFixture::new()?;
+    let custom = device.root.path().join("custom-codex");
+    fs::copy(&device.codex, &custom)?;
+    device.grok = device.root.path().join("grok");
+    fs::copy(&device.codex, &device.grok)?;
+    let error = independently_verified_supervisor_catalog_codex_executable(
+        &custom,
+        device.root.path(),
+    ).unwrap_err();
+    assert!(error.to_string().contains("untrusted_custom_executable"));
+    let (accounts, reasons) = normal_intake_observations(
+        [SupervisorRuntime::Codex, SupervisorRuntime::Grok],
+        |runtime| if runtime == SupervisorRuntime::Codex {
+            qualify_normal_intake_runtime(device.root.path(), runtime, Some(&custom))
+        } else {
+            device.qualify(runtime)
+        },
+        |runtime| {
+            assert_eq!(runtime, SupervisorRuntime::Grok,
+                "production-rejected Codex must never read accounts or enter scoring");
+            Ok(Some(qualified_account_fixture("grok-cli", "grok-4.7-build-fast", "low")))
+        },
+    )?;
+    let reasons: Value = serde_json::from_str(&reasons)?;
+    assert_eq!(reasons[0]["reason"], "unsafe_selection");
+    assert!(reasons[0]["detail"].as_str().unwrap().contains(custom.to_str().unwrap()));
+    let (selected, decision) = select(&accounts)?;
+    assert_eq!(selected.context("qualified alternative")?.candidate().runtime, "grok");
+    assert!(decision.candidate_set.iter().all(|entry| entry.candidate.runtime == "grok"));
+    assert!(!custom.with_extension("executed").exists());
+    // The explicit trusted identity still passes the independent production gate.
+    assert_eq!(independently_verified_supervisor_catalog_codex_executable(
+        &device.codex, device.root.path()).map_err(|failure| anyhow!(failure.summary))?, fs::canonicalize(&device.codex)?);
+    assert_eq!(qualify_normal_intake_runtime(device.root.path(),
+        SupervisorRuntime::Codex, Some(&device.codex))?, fs::canonicalize(&device.codex)?);
+    Ok(())
+}
+
+#[test]
 fn normal_intake_codex_override_cannot_displace_qualified_alternative() -> Result<()> {
     let mut device = DeviceFixture::new()?;
     let root = fs::canonicalize(device.root.path())?;
@@ -332,15 +372,13 @@ fn normal_intake_and_cross_runtime_dispatch_use_the_same_codex_program() -> Resu
     fs::create_dir(&repo)?;
     git2::Repository::init(&repo)?;
     let repo = fs::canonicalize(repo)?;
-    let custom = device.root.path().join("custom-codex");
-    fs::copy(&device.codex, &custom)?;
-    let custom = fs::canonicalize(custom)?;
+    let trusted = fs::canonicalize(&device.codex)?;
     let mut options = SupervisorRunOptions {
         repo: repo.clone(),
         plan_file: repo.join("plan.json"),
         run_id: RunId::new("intake-cross-dispatch")?,
         parent_node: None,
-        codex_bin: custom.clone(),
+        codex_bin: trusted.clone(),
         runtime: SupervisorRuntime::Codex,
         allow_dirty_primary: false,
         allow_live_run_collision: false,
@@ -359,10 +397,10 @@ fn normal_intake_and_cross_runtime_dispatch_use_the_same_codex_program() -> Resu
         )
     };
     assert_eq!(
-        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, Some(&custom))?,
-        custom
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, Some(&trusted))?,
+        trusted
     );
-    assert_eq!(qualify_dispatch(&options)?, custom);
+    assert_eq!(qualify_dispatch(&options)?, trusted);
     // A non-Codex primary's executable must never become secondary Codex's binary.
     options.runtime = SupervisorRuntime::Grok;
     options.codex_bin = device.grok.clone();
@@ -383,21 +421,21 @@ fn normal_intake_and_cross_runtime_dispatch_use_the_same_codex_program() -> Resu
         &options.run_id,
         SupervisorRuntime::Grok,
         &grok,
-        &[(SupervisorRuntime::Codex, custom.clone())],
+        &[(SupervisorRuntime::Codex, trusted.clone())],
     )?;
     assert_eq!(
         qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, Some(&device.grok))?,
-        custom
+        trusted
     );
-    assert_eq!(qualify_dispatch(&options)?, custom);
+    assert_eq!(qualify_dispatch(&options)?, trusted);
     assert_eq!(
-        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Grok, Some(&custom))?,
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Grok, Some(&trusted))?,
         selected_runtime_program(SupervisorRuntime::Grok, &options)?,
     );
     assert!(
-        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Cursor, Some(&custom)).is_err()
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Cursor, Some(&trusted)).is_err()
     );
     assert!(selected_runtime_program(SupervisorRuntime::Cursor, &options).is_err());
-    assert!(!custom.with_extension("executed").exists());
+    assert!(!trusted.with_extension("executed").exists());
     Ok(())
 }

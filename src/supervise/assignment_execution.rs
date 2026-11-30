@@ -88,7 +88,12 @@ fn runtime_model_catalog_for_launch(
     run_runtime: SupervisorRuntime,
     launch_runtime: SupervisorRuntime,
 ) -> Result<RuntimeModelCatalog> {
-    if launch_runtime == run_runtime {
+    // Secondary Codex still needs an independently acquired Codex catalog;
+    // an adapter primary's operator declarations cannot qualify its models.
+    if launch_runtime == run_runtime
+        || (launch_runtime == SupervisorRuntime::Codex
+            && matches!(catalog, RuntimeModelCatalog::Codex(_)))
+    {
         return Ok(catalog.clone());
     }
     if launch_runtime.is_adapter_subprocess() {
@@ -765,6 +770,8 @@ fn bind_selected_runtime_launch(
         command = command.with_workspace_access(WorkspaceAccess::ReadOnly);
     }
     if launch_runtime.is_adapter_subprocess()
+        || (launch_runtime == SupervisorRuntime::Codex
+            && options.runtime != SupervisorRuntime::Codex)
         || super::runtime_executables::captured_binding().is_some()
     {
         command.program = selected_runtime_program(launch_runtime, options)?;
@@ -7245,6 +7252,8 @@ fn prepare_parent_auditor<'a>(
             auditor_command.with_development_codex_network(options.development_codex_network);
     }
     if launch_runtime.is_adapter_subprocess()
+        || (launch_runtime == SupervisorRuntime::Codex
+            && options.runtime != SupervisorRuntime::Codex)
         || super::runtime_executables::captured_binding().is_some()
     {
         auditor_command.program = selected_runtime_program(launch_runtime, options)?;
@@ -12998,7 +13007,7 @@ mod decomposition_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prepare_child_and_parent_auditor_issuers_reach_production_sink() -> Result<()> {
-        exercise_child_and_parent_auditor_issuers(false)
+        exercise_child_and_parent_auditor_issuers(false, None)
     }
 
     #[cfg(target_os = "linux")]
@@ -13037,11 +13046,26 @@ mod decomposition_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn local_auth_direct_worker_prepares_app_server_authority() -> Result<()> {
-        exercise_child_and_parent_auditor_issuers(true)
+        exercise_child_and_parent_auditor_issuers(true, None)
     }
 
     #[cfg(target_os = "linux")]
-    fn exercise_child_and_parent_auditor_issuers(local_auth: bool) -> Result<()> {
+    #[test]
+    fn non_codex_primary_prepares_secondary_codex_worker_and_auditor_defaults() -> Result<()> {
+        exercise_child_and_parent_auditor_issuers(true, Some(false))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_codex_primary_prepares_secondary_codex_worker_and_auditor_frozen() -> Result<()> {
+        exercise_child_and_parent_auditor_issuers(true, Some(true))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn exercise_child_and_parent_auditor_issuers(
+        local_auth: bool,
+        frozen_secondary: Option<bool>,
+    ) -> Result<()> {
         use crate::mutation_taxonomy::{
             AssignmentProcessLaunchGrantError, AssignmentProcessLaunchKind,
             ASSIGNMENT_CHILD_PROCESS_DUTY, PARENT_AUDITOR_PROCESS_DUTY,
@@ -13099,7 +13123,7 @@ mod decomposition_tests {
         let budget_config = SupervisorBudgetConfig::default();
         let consultant = SupervisorConsultantPlan::default();
         let assignment_metadata = AssignmentMetadata::new();
-        let options = SupervisorRunOptions {
+        let mut options = SupervisorRunOptions {
             repo: repo.clone(),
             plan_file: temp.path().join("plan.json"),
             run_id: RunId::new(if local_auth {
@@ -13127,6 +13151,41 @@ mod decomposition_tests {
                 owner: "maco-supervise".to_string(),
                 correction_correlation_id: "issuer-sink-admission".to_string(),
             }),
+        };
+        let trusted = temp.path().join("codex");
+        let primary = temp.path().join("grok");
+        for program in [&trusted, &primary] {
+            fs::write(program, "#!/bin/sh\ntouch \"${0}.executed\"\nexit 99\n")?;
+            fs::set_permissions(program, fs::Permissions::from_mode(0o555))?;
+        }
+        struct RestoreTrusted;
+        impl Drop for RestoreTrusted {
+            fn drop(&mut self) {
+                crate::external_agent::set_injected_trusted_codex_executable_for_test(None);
+            }
+        }
+        let _trusted = frozen_secondary.map(|_| {
+            crate::external_agent::set_injected_trusted_codex_executable_for_test(Some(
+                trusted.clone(),
+            ));
+            RestoreTrusted
+        });
+        let _binding = if let Some(frozen) = frozen_secondary {
+            options.runtime = SupervisorRuntime::Grok;
+            options.codex_bin = primary.clone();
+            if frozen {
+                Some(super::super::runtime_executables::bind_new(
+                    &repo,
+                    &options.run_id,
+                    SupervisorRuntime::Grok,
+                    &primary,
+                    &[(SupervisorRuntime::Codex, trusted.clone())],
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let mut artifact_writer = ArtifactRunWriter::reserve(
             &repo,
@@ -13210,6 +13269,28 @@ mod decomposition_tests {
         } else {
             None
         };
+        if frozen_secondary.is_some() {
+            assert!(
+                runtime_model_catalog_for_launch(
+                    &RuntimeModelCatalog::OperatorDeclared,
+                    SupervisorRuntime::Grok,
+                    SupervisorRuntime::Codex,
+                )
+                .is_err(),
+                "secondary Codex still requires its authenticated catalog"
+            );
+            for role in [AgentRole::Worker, AgentRole::Auditor] {
+                budget_policy.set_selector_binding_for_test(
+                    role,
+                    SupervisorRuntime::Codex,
+                    RoleModelSelection {
+                        model: Some("gpt-6.1-sol".into()),
+                        reasoning_effort: Some("xhigh".into()),
+                        unavailable_model_fallback: UnavailableModelFallback::FailClosed,
+                    },
+                );
+            }
+        }
         let cancellation = ProcessCancellation::new();
         let mut journal = initialize_orchestration_event_journal(
             &repo,
@@ -13375,6 +13456,135 @@ mod decomposition_tests {
                 .map(|id| id.task_id.as_str()),
             Some(assignment.id.as_str())
         );
+
+        if let Some(frozen) = frozen_secondary {
+            let expected = if frozen {
+                trusted.clone()
+            } else {
+                PathBuf::from("codex")
+            };
+            assert_eq!(
+                prepared.command.program, expected,
+                "Worker command must select secondary Codex"
+            );
+            assert!(prepared.command.runtime_adapter.is_none());
+            assert_eq!(
+                super::super::scheduler::qualify_normal_intake_runtime(
+                    &repo,
+                    SupervisorRuntime::Codex,
+                    None
+                )?,
+                trusted
+            );
+            assert_eq!(
+                independently_verified_supervisor_catalog_codex_executable(
+                    &prepared.command.program,
+                    &repo
+                )
+                .map_err(|failure| anyhow!(failure.summary))?,
+                trusted
+            );
+            // Release the prepared Worker's scratch before constructing the actual parent Auditor.
+            let PreparedChildAttempt {
+                incoming_scratch,
+                capture_scratch,
+                incoming_output_root,
+                capture_output_root,
+                ..
+            } = *prepared;
+            drop(incoming_output_root);
+            drop(capture_output_root);
+            with_supervisor_artifacts(&artifacts, |writer, _| {
+                discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
+            })?;
+            let mut child_report = OrchestratorReviewReport {
+                id: assignment.id.clone(),
+                role: assignment.role,
+                assigned_paths: assignment.assigned_paths.clone(),
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                claim_token: None,
+                semantic_intent_token: None,
+                commands_run: Vec::new(),
+                environment_failures: Vec::new(),
+                files_changed: Vec::new(),
+                validation_results: Vec::new(),
+                findings: Vec::new(),
+                field_guide_entries: Vec::new(),
+                worker_reports: Vec::new(),
+                audit_reports: Vec::new(),
+                review_lens_aggregate: None,
+                decomposition_completions: Vec::new(),
+                licensed_breakage_review: None,
+                generated_follow_up_tasks: Vec::new(),
+                gate_denials: Vec::new(),
+                gate_correction_outcomes: Vec::new(),
+                accepted: true,
+                rejected: false,
+                status: ReviewStatus::Succeeded,
+                remaining_risk: String::new(),
+                next_safe_action: String::new(),
+            };
+            let active_plan = context.budget_policy.apply(&plan);
+            let lens = &active_plan.review_lenses[0];
+            let report_json = serde_json::to_string(&child_report)?;
+            let request = build_review_lens_request(
+                lens,
+                ReviewLensRequestSources {
+                    child_transcript: "local fixture",
+                    diff: "",
+                    output_report: &report_json,
+                },
+            )?;
+            let coverage = ReviewCoverageRequirement {
+                worker_ids: vec![],
+                paths: assignment.assigned_paths.clone(),
+            };
+            let mut attempt = 0;
+            let auditor = match prepare_parent_auditor(
+                &context,
+                &mut outcome,
+                &preflight,
+                options.run_id.as_str(),
+                &mut child_report,
+                &mut attempt,
+                ParentAuditorLensExecution {
+                    budget_policy: &context.budget_policy,
+                    lens,
+                    lens_index: 0,
+                    expected_request: &request,
+                    required_coverage: &coverage,
+                },
+            )? {
+                ParentAuditorPreparation::Ready(prepared) => prepared,
+                _ => bail!("secondary Codex Auditor did not prepare"),
+            };
+            assert_eq!(auditor.launch_runtime, SupervisorRuntime::Codex);
+            assert_eq!(
+                auditor.auditor_command.assignment_process_launch_kind,
+                Some(AssignmentProcessLaunchKind::ParentAuditor)
+            );
+            assert_eq!(
+                auditor.auditor_command.program, expected,
+                "Auditor command must select secondary Codex"
+            );
+            assert!(auditor.auditor_command.runtime_adapter.is_none());
+            assert_eq!(
+                auditor.auditor_command.workspace_access,
+                WorkspaceAccess::ReadOnly
+            );
+            assert_eq!(
+                independently_verified_supervisor_catalog_codex_executable(
+                    &auditor.auditor_command.program,
+                    &repo
+                )
+                .map_err(|failure| anyhow!(failure.summary))?,
+                trusted
+            );
+            assert!(!trusted.with_extension("executed").exists());
+            assert!(!primary.with_extension("executed").exists());
+            return Ok(());
+        }
 
         if local_auth {
             // The legacy issuer test below exercises executable release and

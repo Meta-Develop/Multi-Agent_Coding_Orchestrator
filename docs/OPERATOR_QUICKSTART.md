@@ -13,10 +13,15 @@ an eligible account with a qualified installed runtime. This is scored selection
 there is no fixed Codex fallback or invented account catalog.
 
 Discovery uses the same executable configuration as dispatch. The Codex candidate
-uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. Grok uses
+uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. An explicit
+Codex override must resolve to that same trusted identity before account scoring;
+safe file permissions alone do not qualify a custom Codex executable. Grok uses
 its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
-configured binaries and pins. Frozen run bindings remain authoritative. Discovery
-does not run availability probes or search ambient PATH. Permitted system-entry
+configured binaries and pins. Frozen run bindings remain authoritative and must
+pass the same identity checks. Secondary Codex uses its own logical default or
+frozen binding, independently of a non-Codex primary's executable. Secondary
+Codex still requires its authenticated model catalog and launch admission.
+Discovery does not run availability probes or search ambient PATH. Permitted system-entry
 or adapter-pin symlinks still resolve
 to their qualified identities; other explicit symlinks remain refused. If no candidate
 can be offered, intake stops before Worker dispatch with `runtime_reasons`:

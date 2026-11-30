@@ -265,6 +265,85 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn kernel_observed_helper_cancellation_and_start_gate_rollback() -> Result<()> {
+        use crate::process_runner::{
+            run_process_cancellable_with_start_gate, ExternalCodexProfile, ProcessCancellation,
+            ProcessSpec, SideEffectConfinementProfile, StdinMode,
+        };
+
+        skip_without_containment!(ok);
+        let (_temp, repo) = super::super::tests::injected_repository();
+        let program = crate::process_runner::trusted_system_executable(
+            "sh",
+            &["/bin/sh", "/usr/bin/sh", "/run/current-system/sw/bin/sh"],
+        )?;
+        for cancel in [false, true] {
+            let cancellation = ProcessCancellation::new();
+            let marker = repo.join("helper-target-released");
+            let spec = ProcessSpec::direct(
+                "helper pre-release failure fixture",
+                &program,
+                ["-c", "touch helper-target-released"],
+                &repo,
+                128,
+            )
+            .with_stdin(StdinMode::Null)
+            .with_timeout(Some(Duration::from_secs(10)))
+            .with_private_runtime_home(true)
+            .with_private_runtime_codex_home(true)
+            .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(
+                ExternalCodexProfile::read_only(&repo),
+            ));
+            let mut attached = false;
+            let result = run_process_cancellable_with_start_gate(spec, &cancellation, |_| {
+                attached = true;
+                if cancel {
+                    cancellation.cancel();
+                    Ok(())
+                } else {
+                    Err("fixture owner refused release".into())
+                }
+            });
+            assert!(
+                attached,
+                "fixture must reach the real contained start gate: {result:?}"
+            );
+            let error = result.as_ref().expect_err("target must not be released");
+            let evidence = if cancel {
+                error.cancellation_evidence()
+            } else {
+                error.pre_release_rollback_evidence()
+            }
+            .context("runner must return typed cleanup evidence")?;
+            assert!(evidence.process_tree.is_verified_empty(), "{evidence:?}");
+            assert!(evidence.side_effects.is_verified(), "{evidence:?}");
+            assert!(!marker.exists());
+            let receipt = HelperProcessReceipt::capture(&program, &result);
+            let id = RunId::new(format!("helper-pre-release-{cancel}"))?;
+            let mut writer =
+                ArtifactRunWriter::reserve(&repo, RunArtifactFamily::Supervise, id, "test")?;
+            let path = Path::new("logs/pre-release.helper-inventory.json");
+            persist(
+                &mut writer,
+                path,
+                &json!({"cancelled": cancel}),
+                &[HelperReceipt {
+                    kind: HelperKind::VersionProbe,
+                    program: Some(receipt.program),
+                    process_tree: receipt.process_tree,
+                    side_effects: receipt.side_effects,
+                }],
+            )?;
+            let retained: Value =
+                serde_json::from_slice(&writer.read_authenticated(path, MAX_BYTES)?)?;
+            assert_eq!(retained["complete"], true);
+            assert_eq!(retained["quiescence_verified"], true);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn untyped_helper_failure_retains_unknowns_and_identifies_the_missing_observation() -> Result<()>
     {
         use crate::process_runner::ProcessRunError;

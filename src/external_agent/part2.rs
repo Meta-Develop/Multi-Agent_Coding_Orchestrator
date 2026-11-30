@@ -1861,7 +1861,11 @@ fn resolve_external_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
             )
         })?
     } else if program.is_absolute() {
-        if fs::symlink_metadata(program)?.file_type().is_symlink() {
+        if fs::symlink_metadata(program)
+            .with_context(|| format!("failed to inspect external executable {}", program.display()))?
+            .file_type()
+            .is_symlink()
+        {
             bail!(
                 "explicit external executable may not be a symlink: {}",
                 program.display()
@@ -1946,7 +1950,23 @@ pub(crate) fn qualify_runtime_executable_for_selection(
     let resolved = resolve_external_program(program, cwd)?;
     (|| -> Result<()> {
         match runtime {
-            RuntimeId::Codex | RuntimeId::Grok => {}
+            RuntimeId::Codex => {
+                let trusted = resolve_trusted_system_codex_executable_for_catalog(cwd)
+                    .with_context(|| {
+                        format!(
+                            "failed to qualify Codex executable {} against trusted logical codex",
+                            program.display()
+                        )
+                    })?;
+                if resolved != trusted {
+                    bail!(
+                        "Codex executable {} does not match trusted logical codex {}",
+                        program.display(),
+                        trusted.display()
+                    );
+                }
+            }
+            RuntimeId::Grok => {}
             RuntimeId::ClaudeCode => {
                 let (path, digest) = resolve_claude_native_program_identity(program, cwd)?;
                 if !claude::admitted_native_executable(&path, &digest) {

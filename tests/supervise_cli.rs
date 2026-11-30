@@ -1900,7 +1900,7 @@ fn run_intake_failure_stderr(args: &[&str], absent_executable: &Path) -> Result<
 
 #[cfg(target_os = "linux")]
 #[test]
-fn normal_intake_cli_executable_precedence_retains_authority_denial() -> Result<()> {
+fn normal_intake_cli_executable_precedence_refuses_untrusted_or_missing_codex() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = TempDir::new()?;
@@ -1917,8 +1917,13 @@ fn normal_intake_cli_executable_precedence_retains_authority_denial() -> Result<
         "CAM authority socket path `{}` failed ancestry checks",
         socket.display()
     );
-    for (index, flags, expect_authority) in [
-        (0, vec!["--codex-bin", path_str(&executable)?], true),
+    for (index, flags, expected_reason, expected_path) in [
+        (
+            0,
+            vec!["--codex-bin", path_str(&executable)?],
+            "unsafe_selection",
+            &executable,
+        ),
         (
             1,
             vec![
@@ -1927,7 +1932,8 @@ fn normal_intake_cli_executable_precedence_retains_authority_denial() -> Result<
                 "--runtime-bin",
                 path_str(&executable)?,
             ],
-            true,
+            "unsafe_selection",
+            &executable,
         ),
         (
             2,
@@ -1937,11 +1943,12 @@ fn normal_intake_cli_executable_precedence_retains_authority_denial() -> Result<
                 "--runtime-bin",
                 path_str(&missing)?,
             ],
-            false,
+            "missing_executable",
+            &missing,
         ),
     ] {
         let run_id = format!("intake-binding-{index}");
-        // Retain authority-denial coverage for both automatic goal entrypoints.
+        // Both automatic entrypoints must refuse the effective executable before account access.
         let goal_source = if index == 1 {
             ["--from-goal", path_str(&goal)?]
         } else {
@@ -1962,36 +1969,35 @@ fn normal_intake_cli_executable_precedence_retains_authority_denial() -> Result<
         ];
         args.extend(flags);
         let stderr = run_intake_failure_stderr(&args, &missing)?;
-        if expect_authority {
-            assert!(stderr.contains(&authority_refusal), "{stderr}");
-        } else {
-            assert!(!stderr.contains(&authority_refusal), "{stderr}");
-            let reasons = serde_json::Deserializer::from_str(
-                stderr
-                    .split_once("runtime_reasons=")
-                    .context("structured runtime reasons")?
-                    .1
-                    .trim(),
-            )
-            .into_iter::<Value>()
-            .next()
-            .context("structured runtime reasons JSON")??;
-            let codex = reasons
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|reason| reason["runtime"] == "codex")
-                .context("Codex refusal")?;
-            assert_eq!(codex["reason"], "missing_executable");
-            assert!(codex["detail"]
+        assert!(!stderr.contains(&authority_refusal), "{stderr}");
+        let reasons = serde_json::Deserializer::from_str(
+            stderr
+                .split_once("runtime_reasons=")
+                .context("structured runtime reasons")?
+                .1
+                .trim(),
+        )
+        .into_iter::<Value>()
+        .next()
+        .context("structured runtime reasons JSON")??;
+        let codex = reasons
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|reason| reason["runtime"] == "codex")
+            .context("Codex refusal")?;
+        assert_eq!(codex["reason"], expected_reason);
+        assert!(
+            codex["detail"]
                 .as_str()
                 .unwrap()
-                .contains(path_str(&missing)?));
-        }
+                .contains(path_str(expected_path)?),
+            "{stderr}"
+        );
         assert!(!repo.join(".maco/o2/runs").join(run_id).exists());
         assert!(
             !marker.exists(),
-            "authority denial must precede executable launch"
+            "screening refusal must precede executable launch"
         );
     }
     Ok(())
