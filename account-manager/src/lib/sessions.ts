@@ -8,12 +8,120 @@ export type SessionRequest =
   | StartRequest
   | { command: 'list' }
   | { command: 'status' | 'cancel'; run_id: string }
+  | { command: 'questions'; run_id: string }
+  | { command: 'preview'; run_id: string; assignment_id: string }
+  | { command: 'retry'; run_id: string; request_id: string }
+  | {
+      command: 'review'
+      run_id: string
+      request_id: string
+      assignment_id: string
+    }
+  | {
+      command: 'correction'
+      run_id: string
+      request_id: string
+      assignment_id: string
+      text: string
+    }
+  | {
+      command: 'answer'
+      run_id: string
+      request_id: string
+      question_id: string
+      answer: PlanningAnswer
+    }
+  | { command: 'apply'; run_id: string; request_id: string; preview_id: string }
+export type MutationRequest = Extract<SessionRequest, { request_id: string }>
+export interface PlanningAnswer {
+  confirmed: true
+  paths: string[]
+  verification_target: string
+  task: string
+}
+export interface PlanningQuestions {
+  run_id: string
+  available: boolean
+  native_agent_questions_available: boolean
+  questions?: {
+    question_id: string
+    kind: 'planning_clarification'
+    native_run_id: string
+    observations: { assignment_id: string; message: string; paths: string[] }[]
+    prompt: string
+  }[]
+}
+export interface CandidateBinding {
+  version: number
+  agent_id: string
+  primary_head: string
+  agent_head: string
+  merge_base: string
+  diff_oid: string
+}
+export interface CandidatePreview {
+  run_id: string
+  assignment_id: string
+  preview_id: string
+  source_binding: CandidateBinding
+  candidate_binding: CandidateBinding | null
+  source_matches_candidate: boolean
+  source_review_eligible: boolean
+  candidate_validation_status: string
+  native_validation_status?: string | null
+  native_validation_evidence_status?: string | null
+  native_validation_binding_status?: string | null
+  validation_facts: {
+    name: string
+    status: string
+    validates_candidate: boolean
+    journal_bound: boolean
+    command_sha256: string
+    journal_sha256: string
+  }[]
+  diff: string
+  diff_truncated: boolean
+  changed_paths: string[]
+  apply_available: boolean
+}
+export interface ActionOutcome {
+  run_id: string
+  state: 'observed' | 'dispatch_uncertain' | 'not_started'
+  applied?: boolean
+  review_bound?: boolean
+  review_binding_status?: string
+  candidate_validation_status?: string
+  native_status?: string
+  preview_id?: string
+  steered?: boolean
+  evidence_available?: boolean
+  outcome?: string
+}
 export interface SessionRun {
   run_id: string
-  kind: 'task' | 'issue' | 'review'
+  kind: 'task' | 'issue' | 'review' | 'planning_clarification'
   attempt: number
   state: 'running' | 'exited' | 'failed' | 'stopped' | 'unknown'
   terminal: boolean
+  native_run_id?: string
+  freshness?: 'saved_snapshot' | 'refreshed'
+  observed_at?: number | null
+  maco_observed_at?: number | null
+  enrichment_discarded?: string | null
+  persistence?: {
+    saved: boolean
+    stage: string
+    error: string
+    execution_saved?: boolean
+  } | null
+  issue?: {
+    repository: string
+    number: number
+    id: number
+    url: string
+    updated_at: string
+    sha256: string
+  } | null
   active_state?: string | null
   sub_state?: string | null
   service_result?: string | null
@@ -40,10 +148,17 @@ export interface Capabilities {
   retry: boolean
   review: boolean
   publication: boolean
+  questions?: boolean
+  answer?: boolean
+  preview?: boolean
+  apply?: boolean
 }
 export interface SessionResponse {
   runs: SessionRun[]
   capabilities: Capabilities
+  questions?: PlanningQuestions | null
+  preview?: CandidatePreview | null
+  action?: ActionOutcome | null
 }
 export interface SessionError {
   code: string
@@ -72,6 +187,8 @@ export function sessionRequest(
 
 const PENDING = 'maco.sessions.v1.pending'
 const SELECTED = 'maco.sessions.v1.selected'
+const ATTEMPT = 'maco.sessions.v1.attempt'
+const ACTION = 'maco.sessions.v1.action'
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
 export const RUN_ID = /^wb-[a-f0-9]{32}$/
 export function validIssue(issue: Issue): boolean {
@@ -136,6 +253,143 @@ export function acknowledgeStart(runId: string): void {
 }
 export function rememberRun(runId: string): void {
   localStorage.setItem(SELECTED, runId)
+}
+export function rememberAttempt(run: SessionRun): void {
+  if (run.native_run_id)
+    localStorage.setItem(
+      ATTEMPT,
+      JSON.stringify({
+        run_id: run.run_id,
+        attempt: run.attempt,
+        native_run_id: run.native_run_id,
+        ...(run.issue ? { issue: run.issue } : {}),
+      }),
+    )
+}
+export function sameIssueSnapshot(
+  expected: NonNullable<SessionRun['issue']>,
+  actual: SessionRun['issue'],
+): boolean {
+  return (
+    !!actual &&
+    (
+      ['repository', 'number', 'id', 'url', 'updated_at', 'sha256'] as const
+    ).every((key) => expected[key] === actual[key])
+  )
+}
+export function rememberedAttempt(): Pick<
+  SessionRun,
+  'run_id' | 'attempt' | 'native_run_id' | 'issue'
+> | null {
+  const raw = localStorage.getItem(ATTEMPT)
+  if (!raw) return null
+  const p = JSON.parse(raw) as SessionRun
+  if (
+    !RUN_ID.test(p.run_id) ||
+    !p.native_run_id ||
+    !RUN_ID.test(p.native_run_id) ||
+    !Number.isInteger(p.attempt) ||
+    p.attempt < 1 ||
+    (p.issue != null &&
+      (typeof p.issue.repository !== 'string' ||
+        typeof p.issue.sha256 !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(p.issue.sha256) ||
+        !Number.isSafeInteger(p.issue.id) ||
+        p.issue.id <= 0 ||
+        !validIssue({
+          owner: p.issue.repository.split('/')[0] ?? '',
+          repo: p.issue.repository.split('/')[1] ?? '',
+          number: p.issue.number,
+        }) ||
+        p.issue.repository.split('/').length !== 2 ||
+        p.issue.url !==
+          `https://github.com/${p.issue.repository}/issues/${p.issue.number}`))
+  )
+    throw new Error('invalid attempt')
+  return {
+    run_id: p.run_id,
+    attempt: p.attempt,
+    native_run_id: p.native_run_id,
+    ...(p.issue ? { issue: p.issue } : {}),
+  }
+}
+// A journal entry prevents remount/reconnect from replaying a mutation. It stores
+// identity only: no correction text, answer task, diff, or issue contents.
+export function actionSubmitted(identity: string): boolean {
+  const ids: unknown = JSON.parse(
+    localStorage.getItem(`${ACTION}.sent`) ?? '[]',
+  )
+  if (
+    !Array.isArray(ids) ||
+    ids.length > 256 ||
+    !ids.every((s) => typeof s === 'string')
+  )
+    throw new Error('invalid action identities')
+  return ids.includes(identity)
+}
+export function saveAction(request: MutationRequest, identity: string): void {
+  const ids: string[] = JSON.parse(
+    localStorage.getItem(`${ACTION}.sent`) ?? '[]',
+  ) as string[]
+  if (actionSubmitted(identity) || ids.length >= 256)
+    throw new Error('action already submitted or journal full')
+  localStorage.setItem(`${ACTION}.sent`, JSON.stringify([...ids, identity]))
+  localStorage.setItem(
+    ACTION,
+    JSON.stringify({
+      command: request.command,
+      request_id: request.request_id,
+      run_id: 'run_id' in request ? request.run_id : null,
+      resolved: false,
+    }),
+  )
+}
+export function readAction(): {
+  command: string
+  request_id: string
+  run_id: string
+  resolved: boolean
+} | null {
+  actionSubmitted('') // Validate the bounded identity journal before allowing new work.
+  const raw = localStorage.getItem(ACTION)
+  if (!raw) return null
+  const p = JSON.parse(raw) as Record<string, unknown>
+  if (
+    typeof p.command !== 'string' ||
+    !['answer', 'correction', 'review', 'retry', 'apply'].includes(p.command) ||
+    typeof p.request_id !== 'string' ||
+    !ID.test(p.request_id) ||
+    typeof p.run_id !== 'string' ||
+    !RUN_ID.test(p.run_id) ||
+    typeof p.resolved !== 'boolean'
+  )
+    throw new Error('invalid action journal')
+  return p as ReturnType<typeof readAction>
+}
+export function resolveAction(): void {
+  const p = readAction()
+  if (p) localStorage.setItem(ACTION, JSON.stringify({ ...p, resolved: true }))
+}
+export function validAnswer(answer: PlanningAnswer): boolean {
+  return (
+    answer.confirmed &&
+    validTask(answer.task) &&
+    new TextEncoder().encode(answer.task).length <= 4096 &&
+    Array.from(answer.task).every(
+      (c) => c.charCodeAt(0) >= 32 || c === '\n' || c === '\t',
+    ) &&
+    answer.paths.length >= 1 &&
+    answer.paths.length <= 16 &&
+    new Set(answer.paths).size === answer.paths.length &&
+    answer.paths.includes(answer.verification_target) &&
+    answer.paths.every(
+      (p) =>
+        /^[A-Za-z0-9_][A-Za-z0-9_./-]{0,1023}$/.test(p) &&
+        p
+          .split('/')
+          .every((s) => !['', '.', '..', '.git', '.maco'].includes(s)),
+    )
+  )
 }
 export function rememberedRun(): string | null {
   const id = localStorage.getItem(SELECTED)

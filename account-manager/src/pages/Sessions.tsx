@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
+import SessionsActions from './SessionsActions'
 import {
   acknowledgeStart,
   discoverSessionRoutes,
   readPending,
+  readAction,
+  sameIssueSnapshot,
   rememberedRun,
+  rememberedAttempt,
+  rememberAttempt,
   rememberRun,
   runOutcome,
   savePending,
@@ -23,9 +28,15 @@ import {
 
 function restore() {
   try {
-    return { pending: readPending(), selected: rememberedRun(), error: null }
+    return {
+      pending: readPending(),
+      selected: rememberedRun(),
+      attempt: rememberedAttempt(),
+      error: null,
+    }
   } catch {
     return {
+      attempt: null,
       pending: null,
       selected: null,
       error:
@@ -41,12 +52,15 @@ export default function Sessions() {
   const [saved] = useState(restore)
   const [pending, setPending] = useState(saved.pending)
   const [selected, setSelected] = useState(saved.selected ?? '')
+  const selectedRef = useRef(saved.selected ?? '')
   const [storageError, setStorageError] = useState(saved.error)
   const [runs, setRuns] = useState<SessionRun[]>([])
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null)
   const [busy, setBusy] = useState(false)
   const locked = useRef(false)
   const alive = useRef(true)
+  const generation = useRef(0)
+  const attemptPin = useRef(saved.attempt)
   const [error, setError] = useState<SessionError | null>(null)
   const [observedAt, setObservedAt] = useState<string | null>(null)
   const [mode, setMode] = useState<'task' | 'issue'>('task')
@@ -56,19 +70,54 @@ export default function Sessions() {
   const [number, setNumber] = useState('')
   const [reconnectId, setReconnectId] = useState('')
   const [confirmCancel, setConfirmCancel] = useState<string | null>(null)
+  const cancelButton = useRef<HTMLButtonElement>(null)
+  const keepButton = useRef<HTMLButtonElement>(null)
+  const errorFocus = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (confirmCancel) keepButton.current?.focus()
+  }, [confirmCancel])
+  useEffect(() => {
+    if (error) errorFocus.current?.focus()
+  }, [error])
 
   const accept = useCallback((response: SessionResponse, replace = false) => {
     setCapabilities(response.capabilities)
-    setRuns((old) =>
-      replace
-        ? response.runs
-        : [
-            ...response.runs,
-            ...old.filter(
-              (r) => !response.runs.some((n) => n.run_id === r.run_id),
-            ),
-          ],
-    )
+    setRuns((old) => {
+      const incoming = response.runs
+        .map((next) => {
+          const prior = old.find((r) => r.run_id === next.run_id)
+          const pin = attemptPin.current
+          if (
+            (prior &&
+              (prior.attempt > next.attempt ||
+                (prior.attempt === next.attempt &&
+                  prior.native_run_id &&
+                  next.native_run_id &&
+                  prior.native_run_id !== next.native_run_id) ||
+                (prior.attempt === next.attempt &&
+                  (prior.observed_at ?? -1) > (next.observed_at ?? -1)))) ||
+            (pin?.run_id === next.run_id &&
+              pin.issue &&
+              !sameIssueSnapshot(pin.issue, next.issue)) ||
+            (pin?.run_id === next.run_id &&
+              (pin.attempt > next.attempt ||
+                (pin.attempt === next.attempt &&
+                  next.native_run_id &&
+                  pin.native_run_id !== next.native_run_id)))
+          )
+            return prior
+          return next
+        })
+        .filter((r): r is SessionRun => !!r)
+      return [
+        ...incoming,
+        ...old.filter(
+          (r) =>
+            !incoming.some((n) => n.run_id === r.run_id) &&
+            (!replace || r.run_id === selectedRef.current),
+        ),
+      ]
+    })
     setObservedAt(new Date().toISOString())
   }, [])
 
@@ -76,6 +125,7 @@ export default function Sessions() {
   // be explicitly connected; mounting never executes in a distribution.
   useEffect(() => {
     alive.current = true
+    generation.current += 1
     let cancelled = false
     void discoverSessionRoutes()
       .then((result) => {
@@ -96,6 +146,7 @@ export default function Sessions() {
     return () => {
       cancelled = true
       alive.current = false
+      generation.current += 1
     }
   }, [])
 
@@ -109,7 +160,54 @@ export default function Sessions() {
         message: 'Choose an available session route.',
         ambiguous: false,
       }
-    return sessionRequest(request, { handle: route })
+    const current = generation.current
+    const response = await sessionRequest(request, { handle: route })
+    if (!alive.current || generation.current !== current)
+      throw {
+        code: 'stale_response',
+        message: 'A superseded connection response was discarded.',
+        ambiguous: true,
+      }
+    if (['status', 'cancel', 'retry', 'answer'].includes(request.command)) {
+      const run = response.runs[0]
+      const pin = attemptPin.current
+      if (
+        run &&
+        pin?.run_id === run.run_id &&
+        (run.attempt < pin.attempt ||
+          (run.attempt === pin.attempt &&
+            pin.native_run_id !== run.native_run_id))
+      )
+        throw {
+          code: 'stale_response',
+          message:
+            'The service returned a superseded native attempt. Refresh status; no action was replayed.',
+          ambiguous: true,
+        }
+      if (
+        run &&
+        pin?.run_id === run.run_id &&
+        pin.issue &&
+        !sameIssueSnapshot(pin.issue, run.issue)
+      )
+        throw {
+          code: 'stale_response',
+          message:
+            'The verified issue snapshot changed for this pinned run. Preserve its original identity and investigate with operator tools.',
+          ambiguous: true,
+        }
+      if (run?.native_run_id) {
+        try {
+          rememberAttempt(run)
+        } catch {
+          setStorageError(
+            'The native attempt could not be saved. Restore app storage before submitting another action.',
+          )
+        }
+        attemptPin.current = run
+      }
+    }
+    return response
   }
   async function connect() {
     await perform(async () => {
@@ -125,13 +223,14 @@ export default function Sessions() {
 
   async function perform(action: () => Promise<void>) {
     if (locked.current) return
+    const current = generation.current
     locked.current = true
     setBusy(true)
     setError(null)
     try {
       await action()
     } catch (cause) {
-      if (alive.current) {
+      if (alive.current && generation.current === current) {
         const failure = sessionError(cause)
         setError(failure)
         // A refused operation (for example a run ID in another state domain)
@@ -155,13 +254,14 @@ export default function Sessions() {
         }
       }
     } finally {
-      if (alive.current) {
+      if (alive.current && generation.current === current) {
         locked.current = false
         setBusy(false)
       }
     }
   }
   function select(id: string) {
+    selectedRef.current = id
     setSelected(id)
     setConfirmCancel(null)
     try {
@@ -181,6 +281,8 @@ export default function Sessions() {
     if (!run) throw new Error('missing run')
     select(run.run_id)
     try {
+      rememberAttempt(run)
+      attemptPin.current = run.native_run_id ? run : null
       acknowledgeStart(run.run_id)
       setPending(null)
       setTask('')
@@ -195,6 +297,7 @@ export default function Sessions() {
     if (
       pending ||
       storageError ||
+      unresolvedAction ||
       !connected ||
       !capabilities?.start ||
       !inputValid
@@ -222,6 +325,13 @@ export default function Sessions() {
     })
   }
   const chosen = runs.find((run) => run.run_id === selected)
+  const unresolvedAction = (() => {
+    try {
+      return readAction()?.resolved === false
+    } catch {
+      return true
+    }
+  })()
   const inputValid =
     mode === 'task'
       ? validTask(task)
@@ -241,6 +351,7 @@ export default function Sessions() {
             value={route}
             disabled={busy}
             onChange={(event) => {
+              generation.current += 1
               setRoute(event.target.value)
               setConnected(false)
               setCapabilities(null)
@@ -345,13 +456,25 @@ export default function Sessions() {
           .
         </p>
       </section>
+      {unresolvedAction && (
+        <p className="notice notice-warn mb-4" role="status">
+          An action result or its recovery storage is uncertain. New submissions
+          are disabled. Reconnect the original run and investigate with
+          authenticated operator tools; no action is replayed.
+        </p>
+      )}
       {storageError && (
         <p className="notice notice-danger mb-4" role="alert">
           {storageError}
         </p>
       )}
       {error && (
-        <div className="notice notice-danger mb-4" role="alert">
+        <div
+          ref={errorFocus}
+          tabIndex={-1}
+          className="notice notice-danger mb-4"
+          role="alert"
+        >
           <p>
             {error.code}: {error.message}
           </p>
@@ -410,7 +533,13 @@ export default function Sessions() {
             </h2>
             <form className="mt-4 space-y-4" onSubmit={start}>
               <fieldset
-                disabled={busy || !connected || !!pending || !!storageError}
+                disabled={
+                  busy ||
+                  !connected ||
+                  !!pending ||
+                  !!storageError ||
+                  unresolvedAction
+                }
                 className="space-y-4"
               >
                 <label className="block text-sm">
@@ -477,8 +606,9 @@ export default function Sessions() {
                       />
                     </label>
                     <p className="text-xs text-ink-muted">
-                      Must match the operator-configured repository. This screen
-                      does not fetch or authenticate issue contents.
+                      Must match the operator-configured repository. The service
+                      fetches a bounded public GitHub snapshot and pins its
+                      fingerprint to the run. Private issues are unavailable.
                     </p>
                   </>
                 )}
@@ -520,13 +650,17 @@ export default function Sessions() {
                 </div>
                 <div>
                   <dt className="inline font-medium">Live correction: </dt>
-                  <dd className="inline">Unsupported</dd>
+                  <dd className="inline">
+                    {capabilities.correction
+                      ? 'Native support; eligible target discovery unavailable'
+                      : 'Unavailable'}
+                  </dd>
                 </div>
                 <div>
                   <dt className="inline font-medium">Retry: </dt>
                   <dd className="inline">
                     {capabilities.retry
-                      ? 'Safe finalization only; use operator tools'
+                      ? 'Safe finalization only; requires authenticated checkpoint'
                       : 'Unavailable'}
                   </dd>
                 </div>
@@ -534,7 +668,7 @@ export default function Sessions() {
                   <dt className="inline font-medium">Review: </dt>
                   <dd className="inline">
                     {capabilities.review
-                      ? 'Evidence-only re-audit; use operator tools'
+                      ? 'Evidence-only re-audit; never apply authorization'
                       : 'Unavailable'}
                   </dd>
                 </div>
@@ -612,6 +746,12 @@ export default function Sessions() {
                   : 'No sessions in this configured state domain.'}
             </p>
           )}
+          {selected && !chosen && (
+            <p className="mt-3 break-all text-sm">
+              Pinned logical run: {selected}. Current observations unavailable;
+              reconnect this run to inspect its native attempt.
+            </p>
+          )}
           <ul className="mt-4 space-y-2" aria-label="Sessions">
             {runs.map((run) => (
               <li key={run.run_id}>
@@ -648,6 +788,85 @@ export default function Sessions() {
                 {chosen.run_id}
               </h3>
               <p className="mt-2 font-medium">{runOutcome(chosen)}</p>
+              <p className="mt-2 break-all text-sm">
+                Native attempt:{' '}
+                {chosen.native_run_id ?? 'Not provided by service'} ·
+                observation: {chosen.freshness ?? 'freshness not provided'}
+                {error || !connected
+                  ? ' · stale or disconnected; refresh before acting'
+                  : ''}
+                .
+              </p>
+              {chosen.observed_at != null && (
+                <p className="mt-2 text-xs">
+                  Execution observed by service:{' '}
+                  <time
+                    dateTime={new Date(chosen.observed_at * 1000).toISOString()}
+                  >
+                    {new Date(chosen.observed_at * 1000).toLocaleString()}
+                  </time>
+                  {chosen.maco_observed_at != null && (
+                    <>
+                      {' '}
+                      · MACO observed:{' '}
+                      <time
+                        dateTime={new Date(
+                          chosen.maco_observed_at * 1000,
+                        ).toISOString()}
+                      >
+                        {new Date(
+                          chosen.maco_observed_at * 1000,
+                        ).toLocaleString()}
+                      </time>
+                    </>
+                  )}
+                </p>
+              )}
+              {chosen.enrichment_discarded === 'observation_changed' && (
+                <p className="notice notice-warn mt-2 text-sm">
+                  Native enrichment was superseded by another observation.
+                  Refresh current status before acting.
+                </p>
+              )}
+              <p className="mt-2 text-sm">
+                Progress: {chosen.state}. Assignment progress is not exposed by
+                this service.
+              </p>
+              {chosen.issue && (
+                <p className="mt-2 break-all text-sm">
+                  Verified public GitHub snapshot:{' '}
+                  <a
+                    className="underline"
+                    href={chosen.issue.url}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {chosen.issue.repository}#{chosen.issue.number}
+                  </a>{' '}
+                  · GitHub ID {chosen.issue.id} · updated{' '}
+                  {chosen.issue.updated_at} · SHA-256 {chosen.issue.sha256}.
+                  Issue text is not exposed by the service; this is the
+                  immutable intake snapshot, not a fresh fetch.
+                </p>
+              )}
+              {chosen.persistence && !chosen.persistence.saved && (
+                <p className="notice notice-warn mt-2">
+                  Service persistence incomplete at {chosen.persistence.stage}:{' '}
+                  {chosen.persistence.error}. Execution saved:{' '}
+                  {chosen.persistence.execution_saved === true
+                    ? 'yes'
+                    : 'unconfirmed'}
+                  . Preserve this run and investigate before another submission.
+                </p>
+              )}
+              {chosen.terminal && chosen.maco.final_report_exists !== true && (
+                <p className="notice notice-warn mt-2">
+                  Service ended without an authenticated final report.
+                  Checkpoint denial reason is unavailable in this service
+                  projection. Investigate authenticated native status with
+                  operator tools; never resume an unverifiable checkpoint.
+                </p>
+              )}
               <dl className="mt-3 space-y-2 text-sm">
                 <div>
                   <dt className="inline font-medium">Work: </dt>
@@ -719,6 +938,26 @@ export default function Sessions() {
                 <div
                   role="alertdialog"
                   aria-label="Confirm session cancellation"
+                  onKeyDown={(event) => {
+                    if (event.key === 'Escape') {
+                      setConfirmCancel(null)
+                      requestAnimationFrame(() => cancelButton.current?.focus())
+                    }
+                    if (event.key === 'Tab') {
+                      const buttons =
+                        event.currentTarget.querySelectorAll('button')
+                      const next = event.shiftKey
+                        ? buttons[buttons.length - 1]
+                        : buttons[0]
+                      const edge = event.shiftKey
+                        ? buttons[0]
+                        : buttons[buttons.length - 1]
+                      if (document.activeElement === edge) {
+                        event.preventDefault()
+                        next?.focus()
+                      }
+                    }
+                  }}
                   aria-describedby="cancel-effect"
                   className="notice notice-warn mt-4"
                 >
@@ -748,7 +987,13 @@ export default function Sessions() {
                     <button
                       className="btn"
                       disabled={busy}
-                      onClick={() => setConfirmCancel(null)}
+                      ref={keepButton}
+                      onClick={() => {
+                        setConfirmCancel(null)
+                        requestAnimationFrame(() =>
+                          cancelButton.current?.focus(),
+                        )
+                      }}
                     >
                       Keep running
                     </button>
@@ -756,6 +1001,7 @@ export default function Sessions() {
                 </div>
               ) : (
                 <button
+                  ref={cancelButton}
                   className="btn btn-danger mt-4"
                   disabled={
                     busy ||
@@ -768,6 +1014,26 @@ export default function Sessions() {
                 >
                   Cancel session
                 </button>
+              )}
+              {capabilities && (
+                <SessionsActions
+                  key={`${route}:${chosen.run_id}`}
+                  run={chosen}
+                  capabilities={capabilities}
+                  disabled={
+                    busy ||
+                    !connected ||
+                    !!error ||
+                    !!storageError ||
+                    !!pending ||
+                    chosen.enrichment_discarded === 'observation_changed' ||
+                    (!!chosen.persistence && !chosen.persistence.saved)
+                  }
+                  observation={observedAt}
+                  send={send}
+                  perform={perform}
+                  accept={accept}
+                />
               )}
               {chosen.state === 'unknown' && (
                 <p className="notice notice-warn mt-3">
