@@ -25,6 +25,7 @@ use crate::providers::{ActivationMechanism, ProviderAdapter};
 use crate::relay;
 use crate::router::{self, RouteError, RouteRuleField};
 use crate::storage;
+use crate::workbench_commands;
 
 use crate::account_authority::{LaunchOperationStatus, OperationHandle};
 use crate::authority_client;
@@ -660,12 +661,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            app.manage(crate::workbench::WorkbenchState::default());
             app.manage(ManagedLaunchService::new(account_authority()?));
             let login = build_managed_login_service(account_authority()?);
             app.manage(login);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            workbench_commands::workbench_runtimes,
+            workbench_commands::workbench_connect,
+            workbench_commands::workbench_projects,
+            workbench_commands::workbench_worktrees,
+            workbench_commands::workbench_enter,
+            workbench_commands::workbench_daily,
+            workbench_commands::workbench_daily_action,
             list_providers,
             list_accounts,
             add_account,
