@@ -18,9 +18,13 @@ Codex override must resolve to that same trusted identity before account scoring
 safe file permissions alone do not qualify a custom Codex executable. Grok uses
 its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
 configured binaries and pins. Frozen run bindings remain authoritative and must
-pass the same identity checks. Secondary Codex uses its own logical default or
-frozen binding, independently of a non-Codex primary's executable. Secondary
-Codex still requires its authenticated model catalog and launch admission.
+pass the same identity checks. Cursor checks both its launcher and the exact
+managed Node executable returned by source binding, including executable and
+ancestor permissions. An ineligible Node excludes Cursor before account scoring,
+so an eligible alternative can still be selected. Secondary Codex uses its own
+logical default or frozen binding, independently of a non-Codex primary's
+executable. Secondary Codex still requires its authenticated model catalog and
+launch admission.
 Discovery does not run availability probes or search ambient PATH. Permitted system-entry
 or adapter-pin symlinks still resolve
 to their qualified identities; other explicit symlinks remain refused. If no candidate
