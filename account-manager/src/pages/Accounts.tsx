@@ -5,6 +5,8 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import AccountWindow from '@/components/AccountWindow'
 import AccountActions, {
   Confirmation,
   accountDisplayName,
@@ -20,13 +22,14 @@ import {
   useAccountMutation,
   type PendingConfirmation,
 } from '@/lib/accountMutation'
-import { listAccounts, listProviders } from '@/lib/tauri'
+import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
 import type {
   Account,
   AuthKind,
   ProviderAccountList,
   ProviderCapability,
   ProviderDescriptor,
+  ProviderQuotaList,
 } from '@/types'
 
 /**
@@ -38,6 +41,8 @@ import type {
  * incomplete slots (`FR-1`, `NFR-8`).
  */
 export default function Accounts() {
+  const [params, setParams] = useSearchParams()
+  const providerFilter = params.get('provider')
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -51,6 +56,12 @@ export default function Accounts() {
     runMutation,
     runLaunch,
   } = useAccountMutation()
+
+  // Unconfirmed actions belong to this provider view. Leaving the page or
+  // changing the filter via Back/Forward must not hide a pending confirmation.
+  useEffect(() => {
+    return () => cancelPending()
+  }, [cancelPending, providerFilter])
 
   useEffect(() => {
     let cancelled = false
@@ -79,7 +90,32 @@ export default function Accounts() {
     }
   }, [listingEpoch])
 
-  const cannotSelectOrSwitch = providers.filter(
+  const [quota, setQuota] = useState<ProviderQuotaList[]>([])
+  const [quotaState, setQuotaState] = useState<'loading' | 'ready' | 'failed'>(
+    'loading',
+  )
+  useEffect(() => {
+    let current = true
+    setQuotaState('loading')
+    listQuota().then(
+      (rows) => {
+        if (current) {
+          setQuota(rows)
+          setQuotaState('ready')
+        }
+      },
+      () => {
+        if (current) setQuotaState('failed')
+      },
+    )
+    return () => {
+      current = false
+    }
+  }, [listingEpoch])
+
+  const selected = providers.find((p) => p.id === providerFilter)
+  const visibleProviders = selected ? [selected] : providers
+  const cannotSelectOrSwitch = visibleProviders.filter(
     (provider) =>
       !hasCapability(provider, 'switch-account') &&
       !hasCapability(provider, 'launch-tool'),
@@ -131,10 +167,38 @@ export default function Accounts() {
               No providers were returned.
             </p>
           )}
-          {providers.map((provider) => (
+          {providers.length > 1 && (
+            <label className="flex items-center gap-3 text-sm font-medium">
+              Provider
+              <select
+                className="rounded border border-border-subtle bg-surface-raised px-3 py-2"
+                value={selected?.id ?? ''}
+                disabled={busy || pending !== null}
+                onChange={(event) => {
+                  const next = new URLSearchParams(params)
+                  if (event.target.value) {
+                    next.set('provider', event.target.value)
+                  } else {
+                    next.delete('provider')
+                  }
+                  setParams(next)
+                }}
+              >
+                <option value="">All providers</option>
+                {providers.map((provider) => (
+                  <option key={provider.id} value={provider.id}>
+                    {provider.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {visibleProviders.map((provider) => (
             <ProviderAccounts
               key={`${provider.id}:${listingEpoch}`}
               provider={provider}
+              quota={quota.find((result) => result.providerId === provider.id)}
+              quotaState={quotaState}
               listing={listingFor(listings, provider.id)}
               busy={busy}
               pending={
@@ -176,6 +240,8 @@ export default function Accounts() {
 }
 
 function ProviderAccounts({
+  quota,
+  quotaState,
   provider,
   listing,
   busy,
@@ -186,6 +252,8 @@ function ProviderAccounts({
   onCancelPending,
   onConfirmPending,
 }: {
+  quota: ProviderQuotaList | undefined
+  quotaState: 'loading' | 'ready' | 'failed'
   provider: ProviderDescriptor
   listing: ProviderAccountList | undefined
   busy: boolean
@@ -228,6 +296,8 @@ function ProviderAccounts({
         </div>
       </div>
       {listingBody({
+        quota,
+        quotaState,
         headingId,
         listing,
         provider,
@@ -264,6 +334,8 @@ function ProviderAccounts({
 }
 
 function listingBody({
+  quota,
+  quotaState,
   headingId,
   listing,
   provider,
@@ -277,6 +349,8 @@ function listingBody({
   onCancelPending,
   onConfirmPending,
 }: {
+  quota: ProviderQuotaList | undefined
+  quotaState: 'loading' | 'ready' | 'failed'
   headingId: string
   listing: ProviderAccountList | undefined
   provider: ProviderDescriptor
@@ -300,6 +374,8 @@ function listingBody({
 
   const table = (accounts: Account[]) => (
     <AccountTable
+      quota={quota}
+      quotaState={quotaState}
       headingId={headingId}
       accounts={accounts}
       provider={provider}
@@ -412,6 +488,8 @@ function LimitationNote({ children }: { children: React.ReactNode }) {
 }
 
 function AccountTable({
+  quota,
+  quotaState,
   headingId,
   accounts,
   provider,
@@ -425,6 +503,8 @@ function AccountTable({
   onCancelPending,
   onConfirmPending,
 }: {
+  quota: ProviderQuotaList | undefined
+  quotaState: 'loading' | 'ready' | 'failed'
   headingId: string
   accounts: Account[]
   provider: ProviderDescriptor
@@ -450,7 +530,7 @@ function AccountTable({
         account.isSelectedForLaunch) ||
       (canDelete && account.isStored),
   )
-  const columnCount = 4 + (showExpires ? 1 : 0) + (showActions ? 1 : 0)
+  const columnCount = 5 + (showExpires ? 1 : 0) + (showActions ? 1 : 0)
 
   return (
     <>
@@ -470,6 +550,7 @@ function AccountTable({
             <col className="col-identity" />
             <col className="col-auth" />
             <col className="col-status" />
+            <col />
             {showExpires && <col className="col-expires" />}
             {showActions && <col className="col-actions" />}
           </colgroup>
@@ -489,6 +570,9 @@ function AccountTable({
                 className={showExpires || showActions ? 'py-2 pr-3' : 'py-2'}
               >
                 Status
+              </th>
+              <th scope="col" className="py-2 pr-3">
+                Quota left
               </th>
               {showExpires && (
                 <th scope="col" className={showActions ? 'py-2 pr-3' : 'py-2'}>
@@ -549,6 +633,13 @@ function AccountTable({
                       }
                     >
                       {statusCell(account, activeKnown)}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <AccountWindow
+                        accountId={account.id}
+                        result={quota}
+                        state={quotaState}
+                      />
                     </td>
                     {showExpires && (
                       <td

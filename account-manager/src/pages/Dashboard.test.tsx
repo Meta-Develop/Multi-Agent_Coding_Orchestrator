@@ -1,4 +1,5 @@
 import { render, screen, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Dashboard from '@/pages/Dashboard'
@@ -33,7 +34,7 @@ describe('Dashboard quota visibility', () => {
   })
 
   it('keeps the account name visible next to an honest no-signal state', async () => {
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     for (const provider of PROVIDERS) {
       const name = accountLabel(provider)
@@ -51,7 +52,7 @@ describe('Dashboard quota visibility', () => {
 
   it('switches between accessible grid and list views', async () => {
     const user = userEvent.setup()
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     expect(
       await screen.findByRole('list', { name: 'Quota grid' }),
@@ -107,7 +108,7 @@ describe('Dashboard quota visibility', () => {
       },
     ])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const card = await screen.findByRole('article', {
       name: 'Work quota',
@@ -152,7 +153,7 @@ describe('Dashboard quota visibility', () => {
       noSignal(emptyProvider.id),
     ])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const failedCard = await screen.findByRole('article', {
       name: `${accountLabel(failedProvider)} quota`,
@@ -185,7 +186,7 @@ describe('Dashboard quota visibility', () => {
     vi.mocked(listAccounts).mockResolvedValue([listing(CLAUDE_PROVIDER)])
     vi.mocked(listQuota).mockResolvedValue([])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const card = await screen.findByRole('article', {
       name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
@@ -227,7 +228,7 @@ describe('Dashboard quota visibility', () => {
       noSignal(otherProvider.id),
     ])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const selectedCard = await screen.findByRole('article', {
       name: 'Grok selected quota',
@@ -278,7 +279,7 @@ describe('Dashboard quota visibility', () => {
       noSignal(noLaunchProvider.id),
     ])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const status = await screen.findByRole('list', { name: 'Adapter status' })
     expect(status).toHaveTextContent(
@@ -299,7 +300,7 @@ describe('Dashboard quota visibility', () => {
     ])
     vi.mocked(listQuota).mockResolvedValue([noSignal(launchProvider.id)])
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     await screen.findByRole('article', {
       name: `${accountLabel(launchProvider)} quota`,
@@ -316,7 +317,7 @@ describe('Dashboard quota visibility', () => {
       throw new Error('quota command unavailable')
     })
 
-    render(<Dashboard />)
+    render(<Dashboard />, { wrapper: MemoryRouter })
 
     const card = await screen.findByRole('article', {
       name: `${accountLabel(CLAUDE_PROVIDER)} quota`,

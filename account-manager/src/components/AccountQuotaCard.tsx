@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import InitialMark from '@/components/InitialMark'
 import type {
   ProviderDescriptor,
@@ -60,6 +61,12 @@ export default function AccountQuotaCard({
               <span className="chip chip-accent">Selected for app launch</span>
             )}
           </div>
+          <Link
+            className="mt-1 inline-block text-xs text-accent underline"
+            to={`/accounts?provider=${encodeURIComponent(provider.id)}`}
+          >
+            Manage {provider.displayName} accounts
+          </Link>
         </div>
       </header>
       <div className={view === 'list' ? 'mt-3 md:mt-0' : 'mt-3'}>
