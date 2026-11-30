@@ -1,5 +1,9 @@
 # Orca Workbench daily controls
 
+The [Project Inbox](WORKBENCH_INBOX.md) reads scoped stored GitHub/Linear links
+and known actor counts. Workflow intake and revision preparation require the
+integrated session producer; the current connection reports them unavailable.
+
 Open **Workbench** from the normal MACO sidebar (`#/workbench`). Connect the
 installed local runtime, select a registered Git project, and select its existing
 worktree. Activity loads for that worktree. **Refresh activity** retains the

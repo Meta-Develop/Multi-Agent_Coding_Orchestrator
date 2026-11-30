@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from 'react'
 import { OverviewContext } from '@/App'
 import './Workbench.css'
 import PageHeader from '@/components/PageHeader'
+import ProjectInbox from '@/components/WorkbenchInbox'
 import DailyControls, { handoffs } from '@/components/WorkbenchDaily'
 import {
   workbenchConnect,
@@ -399,6 +400,13 @@ export default function Workbench() {
               </option>
             ))}
           </select>
+          {projectHandle && (
+            <ProjectInbox
+              key={projectHandle}
+              projectHandle={projectHandle}
+              disabled={busy}
+            />
+          )}
           {projectHandle && (
             <>
               <div className="flex flex-wrap items-center gap-3">
