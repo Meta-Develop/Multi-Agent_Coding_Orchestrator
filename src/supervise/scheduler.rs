@@ -6226,6 +6226,83 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) objective_profile: Option<&'a str>,
 }
 
+#[cfg(target_os = "linux")]
+fn qualify_normal_intake_runtime(repo: &Path, runtime: SupervisorRuntime) -> Result<PathBuf> {
+    crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+    let program = match super::runtime_executables::catalog_program(repo, runtime)? {
+        Some(Some(program)) => program,
+        Some(None) => bail!("runtime has no frozen executable binding"),
+        None => super::assignment_execution::configured_runtime_program(runtime, None)?,
+    };
+    crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations(
+    repo: &Path,
+    run_id: Option<&str>,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let runtimes = coding_agent_manager_lib::providers::registry()
+        .iter()
+        .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
+        .collect::<Vec<_>>();
+    normal_intake_observations(
+        runtimes,
+        |runtime| qualify_normal_intake_runtime(repo, runtime),
+        |runtime| account_observation_for_launch_runtime(runtime, run_id),
+    )
+}
+
+/// Only launchable device candidates reach account/model scoring. Keep concrete
+/// normalized reasons when all candidates are absent, unsafe or unselected.
+#[cfg(target_os = "linux")]
+pub(super) fn normal_intake_observations(
+    runtimes: impl IntoIterator<Item = SupervisorRuntime>,
+    mut qualify: impl FnMut(SupervisorRuntime) -> Result<PathBuf>,
+    mut observe: impl FnMut(SupervisorRuntime) -> Result<Option<AccountObserveResult>>,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let mut observations = Vec::new();
+    let mut reasons = Vec::new();
+    for runtime in runtimes {
+        let (reason, detail) = match qualify(runtime) {
+            Ok(_) => match observe(runtime)? {
+                Some(observation) => {
+                    observations.push((runtime, observation));
+                    continue;
+                }
+                None => (
+                    "no_selected_account",
+                    "no selected complete account".to_string(),
+                ),
+            },
+            Err(error) => {
+                let missing = !error
+                    .is::<crate::external_agent::RuntimeExecutableQualificationRefused>()
+                    && error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    });
+                (
+                    if missing {
+                        "missing_executable"
+                    } else {
+                        "unsafe_selection"
+                    },
+                    format!("{error:#}"),
+                )
+            }
+        };
+        reasons.push(json!({"runtime": runtime.as_str(), "reason": reason, "detail": detail}));
+    }
+    let reasons = serde_json::to_string(&reasons)?;
+    if observations.is_empty() {
+        bail!("normal account-bound intake refused before dispatch: no launchable runtime with a selected account; runtime_reasons={reasons}");
+    }
+    Ok((observations, reasons))
+}
+
 pub(crate) fn select_normal_intake(
     repo: &Path,
     run_id: &RunId,
@@ -6258,22 +6335,8 @@ pub(crate) fn select_normal_intake(
             None,
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let mut observations = Vec::new();
-        for adapter in coding_agent_manager_lib::providers::registry() {
-            let runtime = match adapter.id() {
-                "codex-cli" => SupervisorRuntime::Codex,
-                "grok-cli" => SupervisorRuntime::Grok,
-                "cursor" => SupervisorRuntime::Cursor,
-                "claude-code" => SupervisorRuntime::ClaudeCode,
-                "gemini-cli" => SupervisorRuntime::GeminiCli,
-                _ => continue,
-            };
-            if let Some(observation) =
-                account_observation_for_launch_runtime(runtime, Some(run_id.as_str()))?
-            {
-                observations.push((runtime, observation));
-            }
-        }
+        let (observations, runtime_reasons) =
+            discover_normal_intake_observations(repo, Some(run_id.as_str()))?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment(
@@ -6284,10 +6347,10 @@ pub(crate) fn select_normal_intake(
                 &objective,
                 Some(&history),
                 Some(assessment),
-            )?;
+            ).with_context(|| format!("normal intake selection refused before dispatch; runtime_reasons={runtime_reasons}"))?;
         let selected = selected.with_context(|| {
             format!(
-                "normal account-bound intake refused before dispatch: {}{}",
+                "normal account-bound intake refused before dispatch: {}{}; runtime_reasons={runtime_reasons}",
                 decision.decision_reason,
                 crate::selection::runtime_model_policy::missing_model_guidance(
                     &decision.normalized_input
@@ -6295,6 +6358,8 @@ pub(crate) fn select_normal_intake(
             )
         })?;
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
+        qualify_normal_intake_runtime(repo, runtime)
+            .context("normal intake executable qualification changed before dispatch")?;
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
@@ -7007,11 +7072,15 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                     assignment.runtime.is_none()
                         || assignment.runtime == Some(SupervisorRuntime::Fake)
                 });
-            let advertised = if local_deterministic_fake {
-                AdvertisedCatalogSet::empty()
-            } else {
-                discover_catalogs(repo)?
-            };
+            // Normal intake already uses account-bound model observations.
+            // Optional live catalog discovery cannot add authority to that
+            // route, and must not launch an absent unrelated runtime.
+            let advertised =
+                if local_deterministic_fake || plan_metadata.normal_intake_selection.is_some() {
+                    AdvertisedCatalogSet::empty()
+                } else {
+                    discover_catalogs(repo)?
+                };
             #[cfg(all(test, target_os = "linux"))]
             let advertised = CAM_OBSERVE_TEST_OVERRIDE
                 .with(|cell| {
@@ -7023,8 +7092,18 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let frozen_history = current_run
                 .map(|run| load_frozen_outcome_history(repo, run))
                 .transpose()?;
-            let account_observations =
-                account_observations_for_selection(runtime, current_run.map(RunId::as_str))?;
+            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
+                #[cfg(target_os = "linux")]
+                {
+                    discover_normal_intake_observations(repo, current_run.map(RunId::as_str))?.0
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Vec::new()
+                }
+            } else {
+                account_observations_for_selection(runtime, current_run.map(RunId::as_str))?
+            };
             #[cfg(target_os = "linux")]
             let account_observation = account_observations
                 .iter()
@@ -10465,6 +10544,60 @@ mod selection_policy_tests {
                     crate::account_authority::cursor_run_account_binding(run.as_str()).is_none()
                 );
             }
+            Ok(())
+        }
+
+        #[test]
+        fn prepared_normal_intake_uses_qualified_accounts_without_catalog_probes() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _socket = crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(None);
+            let _cam = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                prepared_selection_fixture()?;
+            let program = repo.parent().unwrap().join("codex");
+            fs::write(&program, "#!/bin/sh\nexit 99\n")?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o555))?;
+            struct RestoreExecutable;
+            impl Drop for RestoreExecutable {
+                fn drop(&mut self) {
+                    crate::external_agent::set_injected_trusted_codex_executable_for_test(None);
+                }
+            }
+            crate::external_agent::set_injected_trusted_codex_executable_for_test(Some(program));
+            let _executable = RestoreExecutable;
+            crate::external_agent::reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
+            plan.task = "Create marker.txt with one line: ready".into();
+            plan.assignments = vec![super::terminal_worker_assignment("normal-worker")];
+            plan.assignments[0].assigned_paths = vec!["marker.txt".into()];
+            plan.role_models.clear();
+            let _policy =
+                crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+            let (observations, _) = discover_normal_intake_observations(&repo, None)?;
+            let (selected, _) =
+                super::super::super::selection_bridge::select_normal_account_intake_with_assessment(
+                    &plan,
+                    metadata.resolved_routing_policy.as_ref().unwrap(),
+                    &observations,
+                    &admission,
+                    metadata.resolved_objective_profile.as_ref().unwrap(),
+                    None,
+                    metadata.task_routing_assessment.as_ref(),
+                )?;
+            metadata.normal_intake_selection = Some(selected.context("qualified normal intake")?);
+            let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                &mut plan,
+                &mut metadata,
+                prepared_codex_request(&repo, &catalog, &admission),
+                |_| panic!("normal intake must not execute optional runtime catalog probes"),
+            )?;
+            assert!(resolution.selection_preflight_failure.is_none());
+            assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+            assert_eq!(
+                crate::external_agent::codex_runtime_model_catalog_process_launch_attempts_for_test(
+                ),
+                0,
+            );
             Ok(())
         }
 

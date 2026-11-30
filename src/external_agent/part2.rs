@@ -1854,7 +1854,12 @@ fn resolve_external_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
         .into_iter()
         .map(PathBuf::from)
         .find(|candidate| candidate.exists())
-        .context("trusted Codex executable was not found at a fixed system path")?
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "trusted Codex executable was not found at a fixed system path",
+            )
+        })?
     } else if program.is_absolute() {
         if fs::symlink_metadata(program)?.file_type().is_symlink() {
             bail!(
@@ -1890,6 +1895,75 @@ fn resolve_external_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
     }
     validate_external_program_identity(&canonical, require_root_owned)?;
     Ok(canonical)
+}
+
+/// Distinguish adapter/pin refusal from a missing requested executable, including
+/// when the adapter's own qualification fails because an auxiliary pin is absent.
+#[derive(Debug, thiserror::Error)]
+#[error("runtime adapter executable qualification refused")]
+#[cfg(target_os = "linux")]
+pub(crate) struct RuntimeExecutableQualificationRefused;
+
+/// Read-only selection preflight. Reuse launch identity and installed adapter
+/// qualification without executing a version probe or acquiring credentials.
+/// This grants no account, model, protocol, or containment authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn qualify_runtime_executable_for_selection(
+    runtime: RuntimeId,
+    program: &Path,
+    cwd: &Path,
+) -> Result<PathBuf> {
+    if runtime == RuntimeId::GeminiCli {
+        // The managed bridge admits the exact canonical pin, including its
+        // system-entry symlink. Do not impose the generic explicit-path rule
+        // before the adapter has qualified that identity.
+        if !program.is_absolute() {
+            bail!("Gemini executable must be an absolute path; ambient PATH and relative resolution are refused");
+        }
+        let resolved = fs::canonicalize(program)
+            .with_context(|| format!("failed to canonicalize {}", program.display()))?;
+        let config = RuntimeAdapterConfig::try_from_environment(runtime)?;
+        (|| -> Result<()> {
+            use crate::runtime_adapter::GeminiBootstrapDescriptor as Descriptor;
+            Descriptor::select(&config, &resolved)?;
+            // Match the managed bridge's installed Node binding without
+            // running either executable or acquiring account credentials.
+            if fs::canonicalize(Descriptor::NODE)? != Path::new(Descriptor::NODE_RESOLVED) {
+                bail!("Gemini pinned Node entry changed target");
+            }
+            validate_external_program_identity(Path::new(Descriptor::NODE_RESOLVED), false)?;
+            if external_program_sha256(Path::new(Descriptor::NODE_RESOLVED))?
+                != Descriptor::NODE_SHA256
+            {
+                bail!("Gemini pinned Node identity mismatch");
+            }
+            Ok(())
+        })()
+        .context(RuntimeExecutableQualificationRefused)?;
+        validate_external_program_identity(&resolved, false)?;
+        return Ok(resolved);
+    }
+    let resolved = resolve_external_program(program, cwd)?;
+    (|| -> Result<()> {
+        match runtime {
+            RuntimeId::Codex | RuntimeId::Grok => {}
+            RuntimeId::ClaudeCode => {
+                let (path, digest) = resolve_claude_native_program_identity(program, cwd)?;
+                if !claude::admitted_native_executable(&path, &digest) {
+                    bail!("writable Claude requires its admitted native executable and SHA-256");
+                }
+            }
+            RuntimeId::Cursor => {
+                crate::runtime_adapter::cursor_managed_parent::CursorManagedInstall::bind(
+                    &resolved,
+                )?;
+            }
+            _ => bail!("runtime has no qualified normal account intake executable"),
+        }
+        Ok(())
+    })()
+    .context(RuntimeExecutableQualificationRefused)?;
+    Ok(resolved)
 }
 
 #[cfg(unix)]
