@@ -145,6 +145,77 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(native["action"]["expected_process"], {
             key: worker[key] for key in ("pid", "process_start_time", "launch_timestamp_ms")})
 
+    def test_native_role_id_boundaries_preserve_distinct_addressable_workers(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        # AgentRole wire names plus the native lifecycle coordinator aliases.
+        roles = {
+            "worker": "non_delegating_terminal_worker",
+            "supervisor": "delegating_coordinator", "child_orchestrator": "delegating_coordinator",
+            "orchestrator": "delegating_coordinator", "root": "delegating_coordinator",
+            "supervise": "delegating_coordinator", "autopilot": "delegating_coordinator",
+            "researcher": "read_only_researcher", "gate_classifier": "read_only_review_auditor",
+            "auditor": "read_only_review_auditor"}
+        # All long IDs share the exact prefix of a distinct addressable Worker.
+        # Truncation would make that Worker's identity ambiguous.
+        prefix = "w" * 128
+        self.agents = [dict(worker, task_id=prefix, pid=2345)]
+        expected = {"worker-1": True, prefix: True}
+        long_ids, oversized = [], []
+        for index, (role, category) in enumerate(roles.items()):
+            row = dict(worker, role=role, launch_authority={"category": category, "probe_only": False})
+            if role != "worker":
+                row["argv"] = ["/opt/bin/codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "read-only"]
+            bounded_id = role + "w" * (128 - len(role))
+            expected[bounded_id] = role == "worker"
+            for size, assignment in ((128, bounded_id), (129, prefix + str(index)),
+                                     (512, prefix + str(index) + "x" * 383)):
+                self.assertEqual(len(assignment.encode()), size)
+                self.agents.append(dict(row, task_id=assignment, pid=3000 + len(self.agents)))
+                if size > 128:
+                    long_ids.append((role, assignment))
+            oversized.append(dict(row, task_id=prefix + str(index) + "x" * 384, pid=4000 + index))
+        self.agents.append(worker)
+        result = self.status()
+        self.assertEqual(result["state"], "running")
+        self.assertTrue(result["maco"]["available"])
+        self.assertEqual(result["maco"]["lifecycle"], "active")
+        self.assertEqual(result["maco"]["operator_evidence"], evidence())
+        self.assertNotIn("persistence", result)
+        self.assertTrue(result["correction"]["available"])
+        self.assertEqual({r["assignment_id"]: r["eligible"] for r in result["correction"]["assignments"]}, expected)
+        target = result["correction_target"]
+        for role, assignment in long_ids:
+            with self.subTest(role=role, size=len(assignment)):
+                code, reply = self.correct(target, assignment_id=assignment)
+                self.assertEqual(code, 1, reply)
+                self.assertEqual(reply["error"]["code"], "invalid_assignment")
+        self.assertFalse(self.calls("steer", "submit"))
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "delivered")
+        calls = self.calls("steer", "submit")
+        self.assertEqual(len(calls), 1)
+        native = json.loads(Path(calls[0][3]).read_text())
+        self.assertEqual(native["assignment_id"], "worker-1")
+        self.assertEqual(native["action"]["expected_process"], {
+            key: worker[key] for key in ("pid", "process_start_time", "launch_timestamp_ms")})
+        for row in oversized:
+            with self.subTest(role=row["role"], size=513):
+                self.assertEqual(len(row["task_id"].encode()), 513)
+                self.agents.insert(0, row)
+                result = self.status()
+                self.assertTrue(result["maco"]["available"])
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                target = result["correction_target"]
+                self.assertEqual(self.correct(target, request_id="oversized-" + row["role"])[1]["error"]["code"],
+                                 "steering_unavailable")
+                self.assertEqual(self.correct(target, assignment_id=row["task_id"])[1]["error"]["code"],
+                                 "invalid_assignment")
+                self.agents.pop(0)
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
     def test_corrupt_and_mixed_authority_rows_remain_ineligible_individually(self):
         self.live()
         worker = copy.deepcopy(self.agents[0])
@@ -173,9 +244,11 @@ class OperatorTests(unittest.TestCase):
     def test_ineligible_duplicate_still_makes_worker_identity_ambiguous(self):
         self.live()
         worker = copy.deepcopy(self.agents[0])
-        for changes in ({"role": "auditor"}, {"launch_authority": None}, {"argv": []}):
+        for changes in ({"role": "auditor"}, {"launch_authority": None}, {"argv": []},
+                        {"identity": "stale"}, {"process_start_time": None}):
             with self.subTest(changes=changes):
-                self.agents = [worker, dict(worker, **changes)]
+                self.agents = [dict(worker, task_id="w" * 129, pid=2345),
+                               worker, dict(worker, **changes)]
                 result = self.status()
                 self.assertEqual(result["correction"]["assignments"], [{
                     "assignment_id": "worker-1", "eligible": False,
@@ -187,11 +260,70 @@ class OperatorTests(unittest.TestCase):
     def test_invalid_worker_identity_still_fails_closed(self):
         self.live()
         worker = copy.deepcopy(self.agents[0])
-        for changes in ({"task_id": None}, {"task_id": "w" * 129}, {"task_id": "a/b"},
+        for changes in ({"task_id": None}, {"task_id": "w" * 513}, {"task_id": "a/b"},
                         {"task_id": None, "role": None}):
             with self.subTest(changes=changes):
                 self.agents = [worker, dict(worker, **changes, pid=2345)]
                 result = self.status()
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_malformed_ids_and_registry_structure_still_refuse_with_long_rows(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        long_worker = dict(worker, task_id="w" * 512, pid=2345)
+        malformed = (None, 123, [], {}, "", ".", "..", "a/b", "a b", "雪", "w" * 128 + "/",
+                     "w" * 128 + "\n", "w" * 128 + "\0")
+        roles = ("worker", "auditor", "supervisor", "child_orchestrator", "researcher", "gate_classifier")
+        for index, assignment in enumerate(malformed):
+            role = roles[index % len(roles)]
+            with self.subTest(role=role, assignment=assignment):
+                self.agents = [long_worker, worker, dict(worker, role=role, task_id=assignment, pid=3456)]
+                result = self.status()
+                self.assertTrue(result["maco"]["available"])
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                target = result["correction_target"]
+                self.assertEqual(self.correct(target)[1]["error"]["code"], "steering_unavailable")
+                self.assertEqual(self.correct(target, assignment_id=assignment)[1]["error"]["code"],
+                                 "invalid_assignment")
+        for agents in (None, {}, [long_worker, worker, None], [None, worker, long_worker],
+                       [long_worker, worker, []], [worker] * 64 + [long_worker],
+                       *([worker, dict(long_worker, role=role)] for role in (None, "", [], {}))):
+            with self.subTest(agents=agents):
+                self.agents = agents
+                result = self.status()
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_long_rows_do_not_bypass_reused_process_or_forged_native_evidence(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        # Native registry inspection labels both gone and reused PIDs stale.
+        self.agents = [dict(worker, task_id="w" * 129, pid=2345),
+                       dict(worker, identity="stale"), dict(worker, task_id="w" * 512, pid=3456)]
+        result = self.status()
+        self.assertEqual(result["correction"]["assignments"], [{
+            "assignment_id": "worker-1", "eligible": False,
+            "reason": "unverified_or_ambiguous_identity", "identity_sha256": None}])
+        self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"], "steering_unavailable")
+        self.agents[1] = worker
+        invalid_progress = evidence()
+        invalid_progress["progress"]["assignments"] = [None]
+        for changes in ({"final_report": {"run_id": "wb-" + "f" * 32}, "final_report_exists": True},
+                        {"resume_gate_denial": denial("wb-" + "f" * 32)},
+                        {"operator_evidence": invalid_progress}):
+            with self.subTest(changes=changes):
+                self.host.statuses[self.run["run_id"]] = {
+                    "lifecycle": "active", "final_report_exists": False, **changes}
+                result = self.status()
+                self.assertFalse(result["maco"]["available"])
                 self.assertFalse(result["correction"]["available"])
                 self.assertEqual(result["correction"]["assignments"], [])
                 self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],

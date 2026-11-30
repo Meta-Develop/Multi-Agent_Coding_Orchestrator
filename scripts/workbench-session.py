@@ -2177,14 +2177,17 @@ class Service:
                 try:
                     assignment = identifier(row.get("task_id"))
                 except Refusal:
-                    # Non-Worker registry IDs (notably generated Auditor IDs)
-                    # need not fit the mutation target domain. Keep malformed
-                    # Worker/unknown identity fail-closed; group all bounded IDs
-                    # before eligibility checks so duplicates remain ambiguous.
+                    # Native IDs can exceed steering's target bound for any
+                    # role. Omit only valid unaddressable IDs, never truncate or
+                    # let malformed identities bypass the full-run refusal.
+                    task_id = row.get("task_id")
                     role = row.get("role")
-                    if not isinstance(role, str) or role in ("", "worker"):
-                        raise
-                    continue
+                    if (isinstance(role, str) and role
+                            and evidence_identifier(task_id) and len(task_id) > 128):
+                        continue
+                    raise
+                # Group exact addressable IDs before checking eligibility so
+                # even an ineligible duplicate keeps the identity ambiguous.
                 grouped.setdefault(assignment, []).append(row)
             rows = []
             for assignment, matches in sorted(grouped.items()):
