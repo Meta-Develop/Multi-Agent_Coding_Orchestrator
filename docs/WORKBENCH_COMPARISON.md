@@ -111,8 +111,15 @@ environment, following the private Git metadata pattern used by bounded
 worktree inspection. Ambient repository, worktree, index, object-store, config,
 helper, executable-search and prompt variables cannot redirect `--repo`.
 Each command uses private Git metadata, the named repository's objects and refs,
-and a copy of its own HEAD and index. Repository config is read only as inert
-structural metadata, without following includes; operational config and
+and a copy of its own HEAD and index. The index copy preserves the original
+nanosecond mtime from the same open file used to read its bytes, checking size,
+identity and modification/change timestamps before and after the read. A change
+during that read or an unrepresentable timestamp fails inspection. Preserving
+the index timestamp keeps Git's racy-clean content checks active for same-size
+edits near that timestamp. Local regression tests cover genuinely clean and
+dirty content in ordinary and linked worktrees without filters or hooks.
+Repository config is read only as inert structural metadata, without following
+includes; operational config and
 repository-supplied helpers are never enabled. System/global config and
 attributes are disabled. Missing evidence keeps its existing unavailable or
 unverifiable meaning; it never becomes a zero observation or an accepted run.

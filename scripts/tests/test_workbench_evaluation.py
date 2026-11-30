@@ -4,12 +4,14 @@ from __future__ import annotations
 import contextlib
 from copy import deepcopy
 from datetime import timedelta
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -600,6 +602,105 @@ class WorkbenchTests(unittest.TestCase):
         (checkout / "change.py").write_text("# modified file with text attributes\n")
         with self.assertRaisesRegex(ValueError, "must be clean"):
             WB.snapshot(checkout, plan)
+
+    def test_snapshot_rechecks_same_size_content_near_index_timestamp(self):
+        normal = self.root / "timestamp-repo"
+        self.git("init", "-q", "--object-format=sha1", str(normal))
+        (normal / "source.txt").write_bytes(b"alpha\n")
+        self.git("-C", str(normal), "add", "source.txt")
+        self.git("-C", str(normal), "commit", "-qm", "timestamp fixture")
+        base = self.git("-C", str(normal), "rev-parse", "HEAD")
+        linked = self.root / "timestamp-linked"
+        self.git("-C", str(normal), "worktree", "add", "--detach", str(linked), base)
+        plan = {**self.plan, "repository_base_snapshot": base}
+        # Historical, equal timestamps ensure a newly written private index is
+        # strictly newer, without sleeps or dependence on wall-clock granularity.
+        near_ns = 1_600_000_000_123_456_789
+        for checkout in (normal, linked):
+            self.git("-C", str(checkout), "update-index", "--index-version=2")
+            _, gitdir, _, _ = WB.repository_roots(checkout)
+            index = gitdir / "index"
+            original = index.read_bytes()
+            self.assertEqual(struct.unpack_from(">4sII", original), (b"DIRC", 2, 1))
+            self.assertEqual(original[74:85], b"source.txt\0")
+            for content in (b"alpha\n", b"bravo\n"):
+                with self.subTest(checkout=checkout.name, content=content):
+                    source = checkout / "source.txt"
+                    source.write_bytes(content)
+                    os.utime(source, ns=(near_ns, near_ns))
+                    observed = source.stat()
+                    # Reproduce matching cached stats on a coarse filesystem:
+                    # keep the committed blob ID, but match ctime/mtime to the
+                    # current file so only Git's racy content check sees the edit.
+                    raw = bytearray(original)
+                    struct.pack_into(">4I", raw, 12,
+                                     *divmod(observed.st_ctime_ns, 1_000_000_000),
+                                     *divmod(observed.st_mtime_ns, 1_000_000_000))
+                    raw[-20:] = hashlib.sha1(raw[:-20]).digest()
+                    index.write_bytes(raw)
+                    os.utime(index, ns=(near_ns, near_ns))
+                    source_index_stat = index.stat()
+                    self.assertEqual(source_index_stat.st_mtime_ns, observed.st_mtime_ns)
+                    # Native Git must see the exact same clean/dirty state.
+                    status = self.git("--no-optional-locks", "-C", str(checkout),
+                                      "status", "--porcelain=v1")
+                    self.assertEqual(status, "" if content == b"alpha\n" else "M source.txt")
+                    if content == b"alpha\n":
+                        self.assertEqual(WB.snapshot(checkout, plan)["status_porcelain"], "")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "must be clean"):
+                            WB.snapshot(checkout, plan)
+                    self.assertEqual(index.read_bytes(), raw)
+                    self.assertEqual(index.stat().st_mtime_ns, source_index_stat.st_mtime_ns)
+
+    def test_project_index_rejects_change_during_read(self):
+        source = self.root / "source-index"
+        target = self.root / "projected-index"
+        source.write_bytes(b"benign index fixture")
+        real_fstat = os.fstat
+        calls = 0
+
+        def change_before_second_stat(fd):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                observed = real_fstat(fd)
+                os.utime(fd, ns=(observed.st_atime_ns, observed.st_mtime_ns + 1_000_000_000))
+            return real_fstat(fd)
+
+        with mock.patch.object(WB.os, "fstat", side_effect=change_before_second_stat):
+            with self.assertRaisesRegex(ValueError, "index changed during read"):
+                WB.project_index(source, target)
+        self.assertEqual(calls, 2)
+        self.assertFalse(target.exists())
+
+    def test_project_index_timestamp_belongs_to_opened_contents(self):
+        source = self.root / "source-index"
+        replacement = self.root / "replacement-index"
+        target = self.root / "projected-index"
+        source.write_bytes(b"original benign fixture")
+        replacement.write_bytes(b"replacement fixture")
+        old_ns = 1_600_000_000_123_456_789
+        os.utime(source, ns=(old_ns, old_ns))
+        expected_ns = source.stat().st_mtime_ns
+        real_fstat = os.fstat
+        calls = 0
+
+        def replace_after_verified_read(fd):
+            nonlocal calls
+            calls += 1
+            observed = real_fstat(fd)
+            if calls == 2:
+                os.replace(replacement, source)
+            return observed
+
+        with mock.patch.object(WB.os, "fstat", side_effect=replace_after_verified_read):
+            WB.project_index(source, target)
+        self.assertEqual(calls, 2)
+        self.assertEqual(target.read_bytes(), b"original benign fixture")
+        self.assertEqual(target.stat().st_mtime_ns, expected_ns)
+        self.assertEqual(source.read_bytes(), b"replacement fixture")
+        self.assertNotEqual(source.stat().st_mtime_ns, expected_ns)
 
     def test_explicit_repository_roots_and_unsupported_forms_fail_closed(self):
         plan = {**self.plan, "repository_base_snapshot": self.candidate}
