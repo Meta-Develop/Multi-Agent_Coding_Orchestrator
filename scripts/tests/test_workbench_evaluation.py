@@ -9,8 +9,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -500,33 +500,182 @@ class WorkbenchTests(unittest.TestCase):
     def test_git_inspection_forces_offline_environment(self):
         with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "https:ssh:file:fixture",
                                           "GIT_NO_LAZY_FETCH": "0", "GIT_TERMINAL_PROMPT": "1"}):
-            with mock.patch.object(WB.subprocess, "run") as run:
-                WB.git(self.repo, "cat-file", "-p", self.base)
+            with mock.patch.object(WB.subprocess, "run", return_value=mock.Mock(stdout=b"")) as run:
+                WB.git(self.root / "maco", "cat-file", "-p", self.base)
         env = run.call_args.kwargs["env"]
         self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
         self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
         self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
 
-    @unittest.skipIf(os.name == "nt", "Git helper executable fixture uses a POSIX shebang")
+    def test_snapshot_uses_named_checkout_despite_ambient_git_state(self):
+        checkout = self.root / "maco"
+        decoy = self.root / "orca"
+        _, decoy_git, _, _ = WB.repository_roots(decoy)
+        ambient_config = self.root / "ambient-config"
+        ambient_config.write_text("[core]\nworktree = fixture-unused\n")
+        pollution = {
+            "GIT_DIR": str(decoy_git), "GIT_WORK_TREE": str(decoy),
+            "GIT_COMMON_DIR": str(self.repo / ".git"),
+            "GIT_INDEX_FILE": str(decoy_git / "index"),
+            "GIT_OBJECT_DIRECTORY": str(self.root / "unused-objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(self.root / "unused-alternates"),
+            "GIT_CONFIG": str(ambient_config), "GIT_CONFIG_SYSTEM": str(ambient_config),
+            "GIT_CONFIG_GLOBAL": str(ambient_config), "GIT_CONFIG_NOSYSTEM": "0",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.bare",
+            "GIT_CONFIG_VALUE_0": "true", "GIT_CONFIG_PARAMETERS": "'core.bare=true'",
+            "GIT_EXEC_PATH": str(self.root), "GIT_NAMESPACE": "fixture",
+            "GIT_CEILING_DIRECTORIES": str(self.root), "GIT_DISCOVERY_ACROSS_FILESYSTEM": "1",
+            "GIT_ASKPASS": "fixture-unused-prompt", "SSH_ASKPASS": "fixture-unused-prompt",
+            "GIT_TERMINAL_PROMPT": "1", "PATH": str(self.root),
+        }
+        real_run = subprocess.run
+
+        def inspect_command(args, **kwargs):
+            env = kwargs["env"]
+            for key in pollution.keys() - {"GIT_OBJECT_DIRECTORY", "GIT_CONFIG_GLOBAL",
+                                           "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "PATH"}:
+                self.assertNotIn(key, env)
+            self.assertEqual(env["GIT_OBJECT_DIRECTORY"], str(self.repo / ".git/objects"))
+            self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+            self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            self.assertTrue(Path(args[0]).is_absolute())
+            self.assertNotEqual(Path(args[args.index("--git-dir") + 1]), decoy_git)
+            return real_run(args, **kwargs)
+
+        with mock.patch.dict(os.environ, pollution), \
+                mock.patch.object(WB.subprocess, "run", side_effect=inspect_command):
+            observed = WB.snapshot(checkout, self.plan)
+            self.assertEqual(observed["checkout"], str(checkout))
+            (checkout / "change.py").write_text("# actual checkout has unstaged content\n")
+            with self.assertRaisesRegex(ValueError, "must be clean"):
+                WB.snapshot(checkout, self.plan)
+            # A clean decoy must never hide a staged change or untracked file.
+        self.git("-C", str(checkout), "add", "change.py")
+        with mock.patch.dict(os.environ, pollution):
+            with self.assertRaisesRegex(ValueError, "must be clean"):
+                WB.snapshot(checkout, self.plan)
+        self.git("-C", str(checkout), "reset", "--hard", self.base)
+        (checkout / "untracked.txt").write_text("fixture overlay\n")
+        with mock.patch.dict(os.environ, pollution):
+            with self.assertRaisesRegex(ValueError, "must be clean"):
+                WB.snapshot(checkout, self.plan)
+
+    def test_snapshot_rejects_filter_attributes_before_status_without_running_drivers(self):
+        # Names are inert metadata, never executable fixtures or shell payloads.
+        for setting in ("filter.fixture.clean", "filter.fixture.process", "core.fsmonitor",
+                        "core.hooksPath", "diff.external", "credential.helper"):
+            self.git("config", setting, "fixture-unused-helper")
+        attributes = self.repo / ".git/info/attributes"
+        attributes.write_text("change.py filter=fixture\n")
+        real_run = subprocess.run
+        commands = []
+        reject_before_status = True
+
+        def inspect_command(args, **kwargs):
+            commands.append(args)
+            if reject_before_status:
+                self.assertNotIn("status", args)
+            private = Path(args[args.index("--git-dir") + 1])
+            self.assertFalse((private / "config").exists())
+            self.assertFalse((private / "hooks").exists())
+            return real_run(args, **kwargs)
+
+        with mock.patch.object(WB.subprocess, "run", side_effect=inspect_command):
+            with self.assertRaisesRegex(ValueError, "filter attributes"):
+                WB.snapshot(self.root / "maco", self.plan)
+            attributes.unlink()
+            reject_before_status = False
+            self.assertEqual(WB.snapshot(self.root / "maco", self.plan)["status_porcelain"], "")
+        self.assertTrue(any("check-attr" in command for command in commands))
+        self.assertTrue(any("status" in command for command in commands))
+
+    def test_normal_attributes_and_linked_index_are_inspected(self):
+        checkout = self.root / "maco"
+        (checkout / ".gitattributes").write_text("*.py text eol=lf\n")
+        self.git("-C", str(checkout), "add", ".gitattributes")
+        self.git("-C", str(checkout), "commit", "-qm", "fixture attributes")
+        plan = {**self.plan, "repository_base_snapshot": self.git("-C", str(checkout), "rev-parse", "HEAD")}
+        self.assertEqual(WB.snapshot(checkout, plan)["status_porcelain"], "")
+        (checkout / "change.py").write_text("# modified file with text attributes\n")
+        with self.assertRaisesRegex(ValueError, "must be clean"):
+            WB.snapshot(checkout, plan)
+
+    def test_explicit_repository_roots_and_unsupported_forms_fail_closed(self):
+        plan = {**self.plan, "repository_base_snapshot": self.candidate}
+        self.assertEqual(WB.snapshot(self.repo, plan)["checkout"], str(self.repo))
+        nested = self.root / "maco/nested"
+        nested.mkdir()
+        with self.assertRaisesRegex(ValueError, "actual checkout root"):
+            WB.snapshot(nested, self.plan)
+        alternate = self.repo / ".git/objects/info/alternates"
+        alternate.write_text(str(self.root / "unused-objects") + "\n")
+        with self.assertRaisesRegex(ValueError, "alternate object stores"):
+            WB.snapshot(self.root / "orca", self.plan)
+        alternate.unlink()
+        self.git("config", "include.path", str(self.root / "unused-config"))
+        with self.assertRaisesRegex(ValueError, "config includes"):
+            WB.snapshot(self.root / "orca", self.plan)
+
+    def test_linked_worktree_requires_matching_backlink(self):
+        checkout = self.root / "maco"
+        _, gitdir, _, _ = WB.repository_roots(checkout)
+        (gitdir / "gitdir").write_text(str(self.root / "orca/.git") + "\n")
+        with self.assertRaisesRegex(ValueError, "does not bind --repo"):
+            WB.snapshot(checkout, self.plan)
+
+    def test_relative_linked_worktree_metadata_is_supported(self):
+        checkout = self.root / "maco"
+        _, gitdir, _, _ = WB.repository_roots(checkout)
+        (checkout / ".git").write_text("gitdir: " + os.path.relpath(gitdir, checkout) + "\n")
+        (gitdir / "gitdir").write_text(os.path.relpath(checkout / ".git", gitdir) + "\n")
+        self.git("config", "core.repositoryformatversion", "1")
+        self.git("config", "extensions.relativeWorktrees", "true")
+        self.assertEqual(WB.snapshot(checkout, self.plan)["commit"], self.base)
+
+    def test_linked_worktree_private_head_refs_are_refused(self):
+        checkout = self.root / "maco"
+        _, gitdir, _, _ = WB.repository_roots(checkout)
+        (gitdir / "HEAD").write_text("ref: refs/worktree/fixture\n")
+        with self.assertRaisesRegex(ValueError, "outside shared branch refs"):
+            WB.snapshot(checkout, self.plan)
+
+    def test_separate_gitdir_is_refused_without_repository_discovery(self):
+        checkout = self.root / "maco"
+        (checkout / ".git").write_text("gitdir: " + str(self.repo / ".git") + "\n")
+        with self.assertRaisesRegex(ValueError, "separate Git directories"):
+            WB.snapshot(checkout, self.plan)
+
+    def test_packed_refs_and_bare_object_verification(self):
+        self.git("pack-refs", "--all")
+        plan = {**self.plan, "repository_base_snapshot": self.candidate}
+        self.assertEqual(WB.snapshot(self.repo, plan)["commit"], self.candidate)
+        bare = self.root / "bare.git"
+        shutil.copytree(self.repo / ".git", bare)
+        self.git("config", "--file", str(bare / "config"), "core.bare", "true")
+        self.assertEqual(WB.commit_tree(bare, self.candidate), WB.commit_tree(self.repo, self.candidate))
+        with self.assertRaisesRegex(ValueError, "actual checkout root"):
+            WB.snapshot(bare, plan)
+
+    def test_sha256_checkout_and_worktree_config_remain_isolated(self):
+        checkout = self.root / "sha256"
+        self.git("init", "-q", "--object-format=sha256", str(checkout))
+        (checkout / "source.txt").write_text("fixture content\n")
+        self.git("-C", str(checkout), "add", ".")
+        self.git("-C", str(checkout), "commit", "-qm", "fixture sha256")
+        base = self.git("-C", str(checkout), "rev-parse", "HEAD")
+        self.assertEqual(len(base), 64)
+        self.git("-C", str(checkout), "config", "extensions.worktreeConfig", "true")
+        (checkout / ".git/config.worktree").write_text(
+            "[core]\nfsmonitor = fixture-unused-helper\n"
+            "[filter \"fixture\"]\nprocess = fixture-unused-helper\n")
+        self.assertEqual(WB.snapshot(checkout, {**self.plan, "repository_base_snapshot": base})["commit"], base)
+        self.git("-C", str(checkout), "config", "core.repositoryformatversion", "0")
+        with self.assertRaisesRegex(ValueError, "SHA-256 requires repository format"):
+            WB.snapshot(checkout, {**self.plan, "repository_base_snapshot": base})
+
     def test_partial_clone_missing_objects_never_invoke_transport_or_credentials(self):
-        helpers = self.root / "helpers"
-        helpers.mkdir()
-        marker = self.root / "transport-invoked"
-        helper = helpers / "git-remote-fixture"
-        helper.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
-                          f"Path({str(marker)!r}).write_text('fixture helper only')\n"
-                          "raise SystemExit(1)\n", encoding="utf-8")
-        helper.chmod(0o755)
-        credential_marker = self.root / "credentials-invoked"
-        credential = helpers / "credential-fixture"
-        credential.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
-                              f"Path({str(credential_marker)!r}).write_text('fake credentials only')\n"
-                              "raise SystemExit(1)\n", encoding="utf-8")
-        credential.chmod(0o755)
-        # Prove the sentinel works without a Git transport or any connection.
-        subprocess.run([str(helper)], check=False, capture_output=True)
-        self.assertTrue(marker.exists())
-        marker.unlink()
+        # Inert fixture metadata only: no helper program or transport is run.
         self.git("config", "core.repositoryformatversion", "1")
         self.git("config", "extensions.partialClone", "origin")
         self.git("config", "remote.origin.promisor", "true")
@@ -534,45 +683,51 @@ class WorkbenchTests(unittest.TestCase):
         self.git("config", "remote.origin.url", "fixture::no-server-or-credentials")
         for protocol in ("fixture", "https", "ssh", "file"):
             self.git("config", f"protocol.{protocol}.allow", "always")
-        self.git("config", "credential.helper", str(credential))
+        self.git("config", "credential.helper", "fixture-unavailable-helper")
         missing = self.repo / ".git/objects" / self.candidate[:2] / self.candidate[2:]
         missing.unlink()
         real_run = subprocess.run
 
-        def without_new_git_switch(*args, **kwargs):
+        def inspect_command(args, **kwargs):
+            env = kwargs["env"]
+            self.assertEqual(Path(args[0]), Path(WB.trusted_git()))
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
+            self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+            private = Path(args[args.index("--git-dir") + 1])
+            self.assertNotEqual(private, self.repo / ".git")
+            self.assertNotIn("remote", (private / "config").read_text()
+                             if (private / "config").exists() else "")
             # Also exercise the transport whitelist as on older Git versions
             # that do not implement GIT_NO_LAZY_FETCH.
-            kwargs["env"] = {key: value for key, value in kwargs.get("env", os.environ).items()
-                             if key != "GIT_NO_LAZY_FETCH"}
-            return real_run(*args, **kwargs)
+            if old_git:
+                kwargs["env"] = {key: value for key, value in env.items()
+                                 if key != "GIT_NO_LAZY_FETCH"}
+            return real_run(args, **kwargs)
 
-        with mock.patch.dict(os.environ, {"PATH": str(helpers) + os.pathsep + os.environ.get("PATH", "")}):
-            for old_git in (False, True):
-                with self.subTest(old_git=old_git):
-                    marker.unlink(missing_ok=True)
-                    credential_marker.unlink(missing_ok=True)
-                    with mock.patch.object(WB.subprocess, "run", side_effect=(
-                            without_new_git_switch if old_git else real_run)):
-                        with self.assertRaises(subprocess.CalledProcessError):
-                            WB.commit_tree(self.repo, self.candidate)
-                        run = self.run_document()
-                        path = self.save(self.root / "missing-object.json", run)
-                        index = self.root / "missing-object-index.json"
-                        status, _, _ = self.cli("record", self.plan_path, path,
-                                                "--repo", self.repo, "--output", index)
-                        self.assertEqual(status, 2)
-                        self.assertFalse(index.exists())
-                        cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
-                        self.assertEqual(cell["status"], "unverifiable")
-                    self.assertFalse(marker.exists())
-                    self.assertFalse(credential_marker.exists())
+        for old_git in (False, True):
+            with self.subTest(old_git=old_git), \
+                    mock.patch.object(WB.subprocess, "run", side_effect=inspect_command):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    WB.commit_tree(self.repo, self.candidate)
+                run = self.run_document()
+                path = self.save(self.root / "missing-object.json", run)
+                index = self.root / "missing-object-index.json"
+                status, _, _ = self.cli("record", self.plan_path, path,
+                                        "--repo", self.repo, "--output", index)
+                self.assertEqual(status, 2)
+                self.assertFalse(index.exists())
+                cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+                self.assertEqual(cell["status"], "unverifiable")
 
     def test_start_refuses_hidden_tracked_changes(self):
         checkout = self.root / "maco"
-        WB.git(checkout, "update-index", "--assume-unchanged", "change.py")
-        (checkout / "change.py").write_text("hidden dirty content")
-        with self.assertRaisesRegex(ValueError, "assume-unchanged"):
-            WB.snapshot(checkout, self.plan)
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("-C", str(checkout), "update-index", "--" + flag, "change.py")
+                (checkout / "change.py").write_text("hidden dirty content")
+                with self.assertRaisesRegex(ValueError, "assume-unchanged or skip-worktree"):
+                    WB.snapshot(checkout, self.plan)
+                self.git("-C", str(checkout), "update-index", "--no-" + flag, "change.py")
 
     def test_plan_bytes_are_frozen_and_unregistered_cells_refused(self):
         run = self.run_document()

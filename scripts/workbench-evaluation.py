@@ -8,6 +8,7 @@ Git inspection and explicitly requested JSON writes are performed.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -17,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 
 ARMS = ("maco", "orca")
@@ -76,19 +78,121 @@ def write(path, value):
         output.write("\n")
 
 
+def repository_roots(repo, checkout=False):
+    # Resolve only the explicitly named root, never Git's ambient discovery.
+    root = Path(repo).resolve(strict=True)
+    require(root.is_dir(), "--repo must name a repository root")
+    dotgit = root / ".git"
+    require(not dotgit.is_symlink(), "symlinked .git is unsupported")
+    if dotgit.is_dir():
+        require(not os.path.lexists(dotgit / "commondir"), "unsupported checkout metadata")
+        gitdir = common = dotgit
+    elif dotgit.is_file():
+        pointer = dotgit.read_text().strip()
+        require(pointer.startswith("gitdir: "), "invalid .git file")
+        gitdir = (root / pointer[8:]).resolve(strict=True)
+        require(gitdir.is_dir() and (gitdir / "commondir").is_file(),
+                "separate Git directories are unsupported; use a normal linked worktree")
+        common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve(strict=True)
+        require(gitdir.parent == common / "worktrees"
+                and (gitdir / (gitdir / "gitdir").read_text().strip()).resolve(strict=True) == dotgit,
+                "linked worktree metadata does not bind --repo")
+    else:
+        require(not checkout, "snapshot --repo must name the actual checkout root")
+        gitdir = common = root  # Bare local object repositories remain usable.
+    require(common.is_dir() and (common / "refs").is_dir()
+            and (gitdir / "HEAD").is_file() and not (gitdir / "HEAD").is_symlink()
+            and (common / "config").is_file(),
+            "unsupported repository metadata")
+    objects = common / "objects"
+    require(objects.is_dir() and not objects.is_symlink(), "unsupported object directory")
+    for name in ("alternates", "http-alternates"):
+        require(not os.path.lexists(objects / "info" / name),
+                "alternate object stores are unsupported; retain objects directly in --repo")
+    return root, gitdir, common, objects.resolve(strict=True)
+
+
+def trusted_git():
+    # Same fixed system entries as merge::resolve_trusted_executable. Never
+    # search the checkout, ambient PATH, or an ambient GIT_EXEC_PATH.
+    require(os.name == "posix", "isolated Git inspection currently requires POSIX")
+    for directory in ("/run/current-system/sw/bin", "/usr/bin", "/bin"):
+        candidate = Path(directory) / "git"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.resolve(strict=True))
+    raise ValueError("no system Git executable available")
+
+
+@contextmanager
+def isolated_git(repo, checkout=False):
+    root, gitdir, common, objects = repository_roots(repo, checkout)
+    executable = trusted_git()
+    # As in bounded worktree inspection, use private metadata and an explicit
+    # object binding. Source config is never operational: hooks, fsmonitor,
+    # filter drivers, aliases and credential/transport helpers stay disabled.
+    with tempfile.TemporaryDirectory(prefix="workbench-git-") as directory:
+        private = Path(directory)
+        (private / "refs").symlink_to(common / "refs", target_is_directory=True)
+        head = (gitdir / "HEAD").read_bytes()
+        (private / "HEAD").write_bytes(head)
+        if (common / "packed-refs").exists():
+            (private / "packed-refs").write_bytes((common / "packed-refs").read_bytes())
+        if (gitdir / "index").exists():
+            (private / "index").write_bytes((gitdir / "index").read_bytes())
+        (private / "info").mkdir()
+        if (common / "info/attributes").exists():
+            (private / "info/attributes").write_bytes((common / "info/attributes").read_bytes())
+        env = {"PATH": os.defpath, "HOME": directory, "XDG_CONFIG_HOME": directory,
+               "LANG": "C", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
+               "GIT_OBJECT_DIRECTORY": str(objects), "GIT_NO_LAZY_FETCH": "1",
+               "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0"}
+
+        def run(*args, input=None):
+            return subprocess.run(
+                [executable, "--no-optional-locks", "--no-replace-objects",
+                 "--git-dir", str(private), "--work-tree", str(root),
+                 "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+                 "-c", "core.hooksPath=" + os.devnull, "-c", "protocol.allow=never", *args],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}),
+                cwd=private, timeout=30, env=env).stdout
+
+        # Parse structural settings only, as inert data, without includes. All
+        # operational config is deliberately absent from the private Git dir.
+        config = run("config", "--file", str(common / "config"), "--no-includes", "--null", "--list")
+        formats = []
+        version = b"0"
+        for entry in config.split(b"\0"):
+            key, _, value = entry.partition(b"\n")
+            require(not key.startswith((b"include.", b"includeif.")),
+                    "repository config includes are unsupported")
+            if key == b"core.repositoryformatversion":
+                require(value in (b"0", b"1"), "unsupported repository format version")
+                version = value
+            if key.startswith(b"extensions."):
+                require(key in (b"extensions.objectformat", b"extensions.worktreeconfig",
+                                b"extensions.relativeworktrees", b"extensions.partialclone"),
+                        "unsupported repository extension")
+            if key == b"extensions.objectformat":
+                formats.append(value)
+        require(len(formats) <= 1 and (not formats or formats[0] in (b"sha1", b"sha256")),
+                "unsupported object format")
+        if formats == [b"sha256"]:
+            require(version == b"1", "SHA-256 requires repository format version 1")
+            (private / "config").write_text(
+                "[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n")
+        if head.startswith(b"ref:"):
+            # Limit symbolic HEAD to shared branch refs in normal linked worktrees.
+            # Never resolve a worktree-private HEAD through the common refs link.
+            require(run("symbolic-ref", "HEAD").strip().startswith(b"refs/heads/"),
+                    "HEAD outside shared branch refs is unsupported")
+        yield run
+
+
 def git(repo, *args):
-    # Disable configured fsmonitor hooks, replacement objects and lazy-fetch
-    # transports: inspection must stay local and bind the actual commit objects.
-    env = os.environ.copy()
-    # This whitelist overrides even protocol.<name>.allow=always. The generic
-    # protocol.allow setting alone can be overridden by repository config.
-    # Keep the whitelist for Git versions predating GIT_NO_LAZY_FETCH as well.
-    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
-    return subprocess.run(["git", "--no-optional-locks", "--no-replace-objects",
-                           "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
-                           "-C", str(repo), *args],
-                          check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=30, env=env).stdout
+    with isolated_git(repo) as run:
+        return run(*args)
 
 
 def commit_tree(repo, commit):
@@ -181,18 +285,23 @@ def context(plan, plan_path, task_id, product, repetition):
 
 
 def snapshot(repo, plan):
-    before = git(repo, "rev-parse", "HEAD").decode().strip()
-    require(before == plan["repository_base_snapshot"], "HEAD differs from registered base")
-    # Include ignored files too: an ignored source overlay must not escape the check.
-    entries = git(repo, "ls-files", "-v", "-z").split(b"\0")
-    require(all(not entry or (entry[:1].isupper() and entry[:1] != b"S") for entry in entries),
-            "assume-unchanged or skip-worktree paths cannot establish a clean start")
-    require(not any(entry.startswith(b"160000 ") for entry in
-                    git(repo, "ls-files", "--stage", "-z").split(b"\0")),
-            "submodule starting state is unsupported; use a task repository without submodules")
-    status = git(repo, "status", "--porcelain=v1", "--untracked-files=all", "--ignored",
-                 "--ignore-submodules=none").decode()
-    require(not status, "starting checkout must be clean, including untracked/ignored files")
+    with isolated_git(repo, checkout=True) as run:
+        before = run("rev-parse", "HEAD").decode().strip()
+        require(before == plan["repository_base_snapshot"], "HEAD differs from registered base")
+        # Include ignored files too: an ignored source overlay must not escape the check.
+        entries = run("ls-files", "-v", "-z").split(b"\0")
+        require(all(not entry or (entry[:1].isupper() and entry[:1] != b"S") for entry in entries),
+                "assume-unchanged or skip-worktree paths cannot establish a clean start")
+        require(not any(entry.startswith(b"160000 ") for entry in
+                        run("ls-files", "--stage", "-z").split(b"\0")),
+                "submodule starting state is unsupported; use a task repository without submodules")
+        paths = run("ls-files", "-z")
+        attrs = run("check-attr", "-z", "--stdin", "filter", input=paths).split(b"\0")
+        require(all(value in (b"unspecified", b"unset") for value in attrs[2::3]),
+                "filter attributes are unsupported for starting snapshots")
+        status = run("status", "--porcelain=v1", "--untracked-files=all", "--ignored",
+                     "--ignore-submodules=none").decode()
+        require(not status, "starting checkout must be clean, including untracked/ignored files")
     tree = commit_tree(repo, before)
     require(git(repo, "rev-parse", "HEAD").decode().strip() == before, "HEAD changed during capture")
     return {"commit": before, "tree": tree, "status_porcelain": status,
