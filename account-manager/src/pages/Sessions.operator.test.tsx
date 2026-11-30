@@ -19,6 +19,7 @@ import {
   validAnswer,
   type ActionOutcome,
   type Capabilities,
+  type CorrectionRequest,
   type SessionBinding,
   type SessionRequest,
   type SessionResponse,
@@ -298,20 +299,39 @@ it('never reconciles a pending correction on another route or service', async ()
   expect(send).toHaveBeenCalledTimes(1)
 })
 
-it('only settles a correction from native acceptance or a terminal native refusal', () => {
-  expect(correctionSettled(delivered)).toBe(false)
-  expect(correctionSettled({ ...delivered, state: 'dispatch_uncertain' })).toBe(
-    false,
-  )
-  expect(correctionSettled({ ...delivered, outcome: 'unknown' })).toBe(false)
-  expect(correctionSettled({ ...delivered, outcome: 'acknowledged' })).toBe(
-    false,
-  )
-  expect(correctionSettled(acknowledged)).toBe(true)
-  expect(
-    correctionSettled({ ...acknowledged, state: 'dispatch_uncertain' }),
-  ).toBe(true)
-  expect(correctionSettled({ ...delivered, outcome: 'refused' })).toBe(true)
+it('only settles an identity-matched correction from native acceptance or a terminal native refusal', () => {
+  const request = fixture.correction_request as CorrectionRequest
+  const settled = (action: ActionOutcome) => correctionSettled(action, request)
+  expect(settled(delivered)).toBe(false)
+  expect(settled({ ...delivered, state: 'dispatch_uncertain' })).toBe(false)
+  expect(settled({ ...delivered, outcome: 'unknown' })).toBe(false)
+  expect(settled({ ...delivered, outcome: 'acknowledged' })).toBe(false)
+  expect(settled(acknowledged)).toBe(true)
+  expect(settled({ ...acknowledged, state: 'dispatch_uncertain' })).toBe(true)
+  for (const outcome of ['refused', 'timed_out', 'lost_child']) {
+    expect(settled({ ...delivered, outcome })).toBe(true)
+    expect(settled({ ...delivered, outcome, evidence_available: false })).toBe(
+      false,
+    )
+  }
+  for (const foreign of [
+    { run_id: `wb-${'f'.repeat(32)}` },
+    { native_run_id: `wb-${'f'.repeat(32)}` },
+    { assignment_id: 'other-worker' },
+    { action_id: null },
+    { target: null },
+    { target: { ...request.target, attempt: 2 } },
+    { target: { ...request.target, issue_sha256: 'f'.repeat(64) } },
+    {
+      target: {
+        ...request.target,
+        snapshot_generation: `sg-${'f'.repeat(64)}`,
+      },
+    },
+    { state: 'not_started' as const },
+  ])
+    expect(settled({ ...acknowledged, ...foreign })).toBe(false)
+  expect(correctionSettled(acknowledged, request, 'other-action')).toBe(false)
 })
 
 it('preserves explicit scoped issue task bytes and binding through pending recovery', () => {

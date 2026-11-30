@@ -177,12 +177,55 @@ function validCorrection(r: CorrectionRequest): boolean {
 }
 export function correctionSettled(
   action: ActionOutcome | null | undefined,
+  request: CorrectionRequest,
+  actionId?: string,
 ): boolean {
   return (
-    !!action &&
+    correctionReceiptMatches(action, request, actionId) &&
     action.evidence_available === true &&
     ((action.steered === true && action.outcome === 'acknowledged') ||
       ['refused', 'timed_out', 'lost_child'].includes(action.outcome ?? ''))
+  )
+}
+function sameCorrectionTarget(
+  a: CorrectionTarget,
+  b: CorrectionTarget,
+): boolean {
+  return (
+    validCorrectionTarget(a) &&
+    validCorrectionTarget(b) &&
+    (Object.keys(b) as (keyof CorrectionTarget)[]).every((k) => a[k] === b[k])
+  )
+}
+function correctionReceiptMatches(
+  action: ActionOutcome | null | undefined,
+  request: CorrectionRequest,
+  actionId?: string,
+): action is ActionOutcome {
+  return (
+    !!action &&
+    ['observed', 'dispatch_uncertain'].includes(action.state) &&
+    action.run_id === request.run_id &&
+    action.native_run_id === request.target.native_run_id &&
+    action.assignment_id === request.assignment_id &&
+    typeof action.action_id === 'string' &&
+    ID.test(action.action_id) &&
+    (actionId === undefined || action.action_id === actionId) &&
+    !!action.target &&
+    sameCorrectionTarget(action.target, request.target) &&
+    typeof action.evidence_available === 'boolean' &&
+    typeof action.steered === 'boolean' &&
+    [
+      'pending',
+      'delivered',
+      'acknowledged',
+      'refused',
+      'timed_out',
+      'lost_child',
+      'unknown',
+    ].includes(action.outcome ?? '') &&
+    (!action.steered ||
+      (action.evidence_available && action.outcome === 'acknowledged'))
   )
 }
 
@@ -572,7 +615,11 @@ export function readAction(): {
   request_id: string
   run_id: string
   resolved: boolean
-  correction?: { request: CorrectionRequest; binding: SessionBinding }
+  correction?: {
+    request: CorrectionRequest
+    binding: SessionBinding
+    action_id?: string
+  }
 } | null {
   actionSubmitted('') // Validate the bounded identity journal before allowing new work.
   const raw = localStorage.getItem(ACTION)
@@ -592,18 +639,51 @@ export function readAction(): {
     const c = p.correction as {
       request: CorrectionRequest
       binding: SessionBinding
+      action_id?: string
     }
     if (
       p.command !== 'correction' ||
       !c ||
       !validSessionBinding(c.binding) ||
       !validCorrection(c.request) ||
+      (c.action_id !== undefined &&
+        (typeof c.action_id !== 'string' || !ID.test(c.action_id))) ||
       c.request.request_id !== p.request_id ||
       c.request.run_id !== p.run_id
     )
       throw new Error('invalid correction recovery')
   }
   return p as ReturnType<typeof readAction>
+}
+// Only a receipt for the saved original can update its recovery state. Remember
+// the native action ID even when delivery has not yet established acceptance.
+export function recordCorrectionReceipt(
+  request: CorrectionRequest,
+  action: ActionOutcome | null | undefined,
+): boolean {
+  const p = readAction()
+  const c = p?.correction
+  if (
+    !p ||
+    !c ||
+    p.resolved ||
+    c.request.request_id !== request.request_id ||
+    c.request.run_id !== request.run_id ||
+    c.request.assignment_id !== request.assignment_id ||
+    c.request.text !== request.text ||
+    !sameCorrectionTarget(c.request.target, request.target) ||
+    !correctionReceiptMatches(action, request, c.action_id)
+  )
+    return false
+  localStorage.setItem(
+    ACTION,
+    JSON.stringify({
+      ...p,
+      resolved: correctionSettled(action, request, c.action_id),
+      correction: { ...c, action_id: action.action_id },
+    }),
+  )
+  return true
 }
 export function resolveAction(): void {
   const p = readAction()

@@ -1,11 +1,15 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { createHashRouter } from 'react-router-dom'
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import fixture from '@/lib/sessions.fixture.json'
+import operatorFixture from '@/lib/sessions.operator.fixture.json'
+import { readAction, readPending } from '@/lib/sessions'
 import type {
+  ActionOutcome,
+  CorrectionRequest,
   Capabilities,
   SessionRequest,
   SessionResponse,
@@ -245,6 +249,384 @@ afterEach(async () => {
     localStorage.clear()
   }
 })
+
+const delivered = operatorFixture.delivered.result as ActionOutcome
+const acknowledged = operatorFixture.acknowledged.result as ActionOutcome
+async function submitCorrection() {
+  const user = userEvent.setup()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Correction assignment' }),
+    'worker-1',
+  )
+  fireEvent.change(screen.getByRole('textbox', { name: 'Correction text' }), {
+    target: { value: 'Preserve exact scope.\n\t日本語' },
+  })
+  await user.click(
+    screen.getByRole('checkbox', { name: /Confirm correction to/ }),
+  )
+  await user.dblClick(
+    screen.getByRole('button', {
+      name: 'Send correction to selected assignment',
+    }),
+  )
+  await waitFor(() =>
+    expect(calls().filter((r) => r.command === 'correction')).toHaveLength(1),
+  )
+  const request = calls().find(
+    (r): r is CorrectionRequest => r.command === 'correction',
+  )!
+  expect(readAction()?.correction?.request).toEqual(request)
+  expect(readAction()?.resolved).toBe(false)
+  return { user, request }
+}
+async function reopenSessions(user: ReturnType<typeof userEvent.setup>) {
+  const before = calls().length
+  await user.click(screen.getByRole('link', { name: 'Workbench' }))
+  await screen.findByRole('heading', { name: 'Workbench' })
+  await user.click(screen.getByRole('link', { name: 'Sessions' }))
+  await screen.findByRole('heading', { name: 'Sessions' })
+  expect(calls()).toHaveLength(before)
+  await connect()
+}
+
+it.each([
+  { code: 'service_mismatch', ambiguous: false },
+  { code: 'stale_route', ambiguous: false },
+  { code: 'timeout', ambiguous: true },
+  { code: 'invalid_response', ambiguous: false },
+])(
+  'keeps the original correction after reconciliation $code and settles only its later receipt',
+  async (failure) => {
+    status = operatorFixture.live.result as SessionRun
+    const original = handler
+    let attempt = 0
+    handler = async (r) => {
+      if (r.command !== 'correction') return original(r)
+      expect(readAction()?.correction?.request).toEqual(r)
+      attempt += 1
+      if (attempt === 2 || (attempt === 1 && failure.code === 'timeout'))
+        throw { ...failure, message: 'Reconciliation denied.' }
+      return {
+        ...projected(),
+        action: attempt === 1 ? delivered : acknowledged,
+      }
+    }
+    await boot(status.run_id)
+    const { user, request } = await submitCorrection()
+    const saved = readAction()
+    if (failure.code === 'timeout') {
+      await user.click(screen.getByRole('button', { name: 'Connect route' }))
+      await waitFor(() =>
+        expect(
+          screen.queryByText('Contacting workbench…'),
+        ).not.toBeInTheDocument(),
+      )
+    }
+    await user.click(
+      screen.getByRole('button', { name: 'Reconcile saved correction' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(failure.code)
+    expect(readAction()).toEqual(saved)
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', {
+        name: 'Send correction to selected assignment',
+      }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('Correction acknowledged by native evidence.'),
+    ).not.toBeInTheDocument()
+    status = operatorFixture.refreshed.result as SessionRun
+    await reopenSessions(user)
+    expect(readAction()).toEqual(saved)
+    expect(
+      screen.getByRole('button', {
+        name: 'Send correction to selected assignment',
+      }),
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('textbox', { name: 'Correction text' }),
+    ).toBeDisabled()
+    expect(calls().filter((r) => r.command === 'correction')).toEqual([
+      request,
+      request,
+    ])
+    await user.click(
+      screen.getByRole('button', { name: 'Reconcile saved correction' }),
+    )
+    await screen.findByText('Correction acknowledged by native evidence.')
+    expect(readAction()?.resolved).toBe(true)
+    expect(readAction()?.correction?.request).toEqual(request)
+    expect(calls().filter((r) => r.command === 'correction')).toEqual([
+      request,
+      request,
+      request,
+    ])
+    await reopenSessions(user)
+    expect(
+      screen.queryByRole('button', { name: 'Reconcile saved correction' }),
+    ).not.toBeInTheDocument()
+    expect(calls().filter((r) => r.command === 'correction')).toHaveLength(3)
+  },
+  30000,
+)
+
+it('ignores foreign and malformed reconciliation receipts, retaining delivery and dispatch uncertainty until proven original refusal', async () => {
+  status = operatorFixture.live.result as SessionRun
+  const original = handler
+  const receipts: (ActionOutcome | null)[] = [
+    delivered,
+    { ...acknowledged, run_id: ID },
+    { ...acknowledged, native_run_id: ID },
+    { ...acknowledged, assignment_id: 'other-worker' },
+    { ...acknowledged, action_id: 'other-action' },
+    { ...acknowledged, target: { ...acknowledged.target!, attempt: 2 } },
+    { ...acknowledged, target: null },
+    { ...acknowledged, evidence_available: false },
+    null,
+    { ...delivered, state: 'dispatch_uncertain', outcome: 'unknown' },
+    { ...delivered, outcome: 'refused', evidence_available: false },
+    { ...delivered, outcome: 'refused' },
+  ]
+  handler = async (r) =>
+    r.command === 'correction'
+      ? { ...projected(), action: receipts.shift() ?? null }
+      : original(r)
+  await boot(status.run_id)
+  const { user, request } = await submitCorrection()
+  const saved = readAction()
+  while (receipts.length > 1) {
+    const before = calls().length
+    await user.click(
+      screen.getByRole('button', { name: 'Reconcile saved correction' }),
+    )
+    await waitFor(() =>
+      expect(
+        screen.queryByText('Contacting workbench…'),
+      ).not.toBeInTheDocument(),
+    )
+    expect(calls().length).toBeGreaterThan(before)
+    expect(readAction()).toEqual(saved)
+    expect(
+      screen.queryByText('Correction acknowledged by native evidence.'),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+  }
+  await reopenSessions(user)
+  expect(readAction()).toEqual(saved)
+  await user.click(
+    screen.getByRole('button', { name: 'Reconcile saved correction' }),
+  )
+  await screen.findByText(/Service outcome: refused/)
+  expect(readAction()?.resolved).toBe(true)
+  expect(
+    screen.getByRole('button', {
+      name: 'Send correction to selected assignment',
+    }),
+  ).toBeDisabled()
+  expect(
+    calls()
+      .filter((r) => r.command === 'correction')
+      .every((r) => JSON.stringify(r) === JSON.stringify(request)),
+  ).toBe(true)
+  await reopenSessions(user)
+  expect(
+    screen.queryByRole('button', { name: 'Reconcile saved correction' }),
+  ).not.toBeInTheDocument()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Correction assignment' }),
+    'worker-1',
+  )
+  fireEvent.change(screen.getByRole('textbox', { name: 'Correction text' }), {
+    target: { value: 'Another correction at the same target' },
+  })
+  expect(
+    screen.getByRole('checkbox', { name: /Confirm correction to/ }),
+  ).toBeDisabled()
+  expect(
+    screen.getByRole('button', {
+      name: 'Send correction to selected assignment',
+    }),
+  ).toBeDisabled()
+}, 30000)
+
+async function configureScopedIssue() {
+  const user = userEvent.setup()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Work source' }),
+    'issue',
+  )
+  for (const [name, value] of [
+    ['GitHub owner', 'Example'],
+    ['Repository', 'Project'],
+  ] as const)
+    fireEvent.change(screen.getByRole('textbox', { name }), {
+      target: { value },
+    })
+  fireEvent.change(screen.getByRole('spinbutton', { name: 'Issue number' }), {
+    target: { value: '43' },
+  })
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Provide explicit scope and task for this issue',
+    }),
+  )
+  fireEvent.change(
+    screen.getByRole('textbox', { name: 'Issue implementation task' }),
+    { target: { value: 'Keep exact task bytes.\n\t日本語' } },
+  )
+  fireEvent.change(
+    screen.getByRole('textbox', {
+      name: 'Issue tracked paths (one per line, 1–16)',
+    }),
+    { target: { value: 'src/lib.rs' } },
+  )
+  fireEvent.change(
+    screen.getByRole('textbox', { name: 'Issue verification target' }),
+    { target: { value: 'src/lib.rs' } },
+  )
+  await user.click(
+    screen.getByRole('checkbox', { name: /^Confirm this issue task/ }),
+  )
+  return user
+}
+
+// Scoped starts must use the common start-recovery implementation. Keep this
+// regression at the entry boundary rather than adding a second recovery path.
+it('requires a fresh scoped start and permits edited scope after a proven original pre-dispatch refusal', async () => {
+  const original = handler
+  let attempt = 0
+  handler = async (r) => {
+    if (r.command !== 'start') return original(r)
+    expect(readPending()).toEqual(r)
+    attempt += 1
+    if (attempt === 1)
+      throw {
+        code: 'persistence_failed',
+        message: 'No submission was attempted.',
+        ambiguous: false,
+        persistence: {
+          saved: false,
+          stage: 'reservation',
+          error: 'disk_full',
+          execution_saved: false,
+        },
+      }
+    return projected([operatorFixture.scoped_start.result as SessionRun])
+  }
+  await boot()
+  const user = await configureScopedIssue()
+  await user.click(screen.getByRole('button', { name: 'Start session' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'No submission was attempted.',
+  )
+  const originalRequest = calls().find((r) => r.command === 'start')!
+  expect(readPending()).toBeNull()
+  expect(
+    screen.queryByRole('button', { name: 'Reconnect pending start' }),
+  ).not.toBeInTheDocument()
+  const taskInput = screen.getByRole('textbox', {
+    name: 'Issue implementation task',
+  })
+  expect(taskInput).toBeEnabled()
+  const task = 'Edit the changed scope.\n\t日本語'
+  fireEvent.change(taskInput, { target: { value: task } })
+  fireEvent.change(
+    screen.getByRole('textbox', {
+      name: 'Issue tracked paths (one per line, 1–16)',
+    }),
+    { target: { value: 'tests/parser.rs' } },
+  )
+  fireEvent.change(
+    screen.getByRole('textbox', { name: 'Issue verification target' }),
+    { target: { value: 'tests/parser.rs' } },
+  )
+  expect(
+    screen.getByRole('checkbox', { name: /^Confirm this issue task/ }),
+  ).not.toBeChecked()
+  expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+  await user.click(
+    screen.getByRole('checkbox', { name: /^Confirm this issue task/ }),
+  )
+  await user.click(screen.getByRole('button', { name: 'Start session' }))
+  await waitFor(() => expect(readPending()).toBeNull())
+  const starts = calls().filter((r) => r.command === 'start')
+  expect(starts).toHaveLength(2)
+  expect(starts[1]).toMatchObject({
+    command: 'start',
+    request_id: expect.any(String),
+    issue: { owner: 'Example', repo: 'Project', number: 43 },
+    scope: {
+      confirmed: true,
+      paths: ['tests/parser.rs'],
+      verification_target: 'tests/parser.rs',
+      task,
+    },
+  })
+  expect(starts[1]!.request_id).not.toBe(originalRequest.request_id)
+}, 30000)
+
+it('retains an ambiguous scoped start through reconciliation refusal and reopening until its original request settles', async () => {
+  const original = handler
+  let attempt = 0
+  handler = async (r) => {
+    if (r.command !== 'start') return original(r)
+    expect(readPending()).toEqual(r)
+    attempt += 1
+    if (attempt < 3)
+      throw {
+        code: attempt === 1 ? 'timeout' : 'service_mismatch',
+        message: 'The original submission remains unconfirmed.',
+        ambiguous: attempt === 1,
+      }
+    return projected([operatorFixture.scoped_start.result as SessionRun])
+  }
+  await boot()
+  const user = await configureScopedIssue()
+  await user.dblClick(screen.getByRole('button', { name: 'Start session' }))
+  await screen.findByRole('alert')
+  const request = calls().find((r) => r.command === 'start')!
+  expect(request).toMatchObject({
+    issue: { owner: 'Example', repo: 'Project', number: 43 },
+    scope: {
+      confirmed: true,
+      task: 'Keep exact task bytes.\n\t日本語',
+      paths: ['src/lib.rs'],
+      verification_target: 'src/lib.rs',
+    },
+  })
+  expect(calls().filter((r) => r.command === 'start')).toEqual([request])
+  expect(readPending()).toEqual(request)
+  await user.click(screen.getByRole('button', { name: 'Connect route' }))
+  await waitFor(() =>
+    expect(screen.queryByText('Contacting workbench…')).not.toBeInTheDocument(),
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Reconnect pending start' }),
+  )
+  expect(await screen.findByRole('alert')).toHaveTextContent('service_mismatch')
+  expect(readPending()).toEqual(request)
+  await reopenSessions(user)
+  expect(readPending()).toEqual(request)
+  expect(calls().filter((r) => r.command === 'start')).toEqual([
+    request,
+    request,
+  ])
+  expect(screen.getByRole('combobox', { name: 'Work source' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+  await user.click(
+    screen.getByRole('button', { name: 'Reconnect pending start' }),
+  )
+  await waitFor(() => expect(readPending()).toBeNull())
+  expect(calls().filter((r) => r.command === 'start')).toEqual([
+    request,
+    request,
+    request,
+  ])
+  expect(
+    screen.queryByRole('button', { name: 'Reconnect pending start' }),
+  ).not.toBeInTheDocument()
+}, 30000)
 
 it('carries actual session evidence to Overview and reconnects the offered run deliberately', async () => {
   const user = userEvent.setup()
