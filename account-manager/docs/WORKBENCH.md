@@ -547,20 +547,20 @@ tree, caches, credentials, logs, or Orca installation are packaged.
 
 The reproduced portable preview `d531b000` aborted in the Tauri setup hook when
 `authority-connection.json` was absent. Normal production setup now creates lazy
-account services. **Dashboard**, **Settings**, **Workbench**, **Sessions**, and other independent
+account services. **Overview**, **Settings**, **Workbench**, **Sessions**, and other independent
 routes open without the managed service. Workbench and Orca provider accounts retain their own native state and use the
 existing Orca adapters independently of MACO account authority. Sessions likewise
 retains its selected WSL/SSH transport; account authority discovery never chooses
 a Sessions route. None requires MACO account setup.
 
-Dashboard and Settings show the account-authority state and **Retry account
+Overview and Settings show the account-authority state and **Retry account
 authority**. Missing configuration says setup is required; malformed or unsafe
 configuration says invalid configuration; transport/identity failures say
 unavailable. Ask the operator to install/configure the genuine managed Windows
 authority and its private connection record, then retry without restarting.
 Use the reviewed managed deployment described in [Packaging](../../docs/PACKAGING.md);
 the portable GUI does not install that service or create its connection record.
-Dashboard retry refreshes account/quota listings. No UI control creates a record,
+Overview retry refreshes account/quota listings. No UI control creates a record,
 starts a service, selects an identity, accesses an in-process Windows credential
 store, or writes account credentials. Account IPC failures carry
 `code: "account-authority-unavailable"`, `state`, and an actionable `message`.
@@ -573,20 +573,70 @@ Login backends, pending launch retry keys/bindings, and issued login/launch hand
 retain their original backend and service. Unix retains its in-process behavior
 and explicit Unix socket configuration.
 
-The optional Windows preview job runs a **75-second** first-run smoke against the
+The optional Windows preview job runs a **100-second** first-run smoke against the
 real release executable with its embedded production frontend. The disposable
 Windows runner supplies isolated, initially empty application directories at the
 actual Windows Known Folder paths used by core and Tauri. The smoke refuses any
 pre-existing app data; merely changing `APPDATA` would not isolate those APIs.
-It checks process survival, visible and enabled WebView controls through Windows
-UI Automation, navigation through Settings/Workbench/Sessions/Accounts/Dashboard, an authority
-retry in both Settings and Dashboard. It observes another five seconds for
-delayed exit, then stops the process and removes only its previously absent app
-directories. The entire workflow step also has a three-minute hard timeout.
-No authority connection, account write, live login, Orca connection, network
-request, security/store override, or WebView flag is used. This smoke is a
-release regression check; the parent still independently reruns the artifact and
-actual UI on Windows.
+It requires the native window title **MACO Workbench**, checks actual WebView
+roles/names through Windows UI Automation, and covers these supported views:
+
+| View      | Disposable replay                                                                                                                                                                                                            |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Overview  | Workspace/session headings, account quota observation disclaimer, empty account state, List/Grid controls, no fabricated numeric quota. Lower-page text is checked in the accessibility tree even when outside the viewport. |
+| Settings  | **Retry account authority** must complete a new native typed response: exactly the previous generation + 1, still **Setup required**, with the missing managed connection explanation.                                       |
+| Workbench | Missing native Orca installation, disabled Local runtime and Connect, usable Check again.                                                                                                                                    |
+| Accounts  | Independent local Orca section, MACO Provider picker and Claude Code/Codex CLI/Cursor/Grok CLI/Gemini CLI headings; **Find local Orca** completes with the real missing-installation state.                                  |
+| Sessions  | Initial disconnected state, disabled Connect route, **Discover routes** completes with native WSL/SSH availability, still disconnected. Discovery does not execute a guest command or connect to a service.                  |
+
+The Orca Accounts provider picker (Claude, Codex, OpenCode, Devin, Antigravity)
+requires a supported installation and is left to the parent's physical acceptance;
+it is not fabricated on the hosted VM. The MACO provider headings describe
+adapters, not successful authentication or model access.
+
+The replay uses the real Skip to content link, Tab/Enter through
+Overview → Workbench → Sessions → Accounts, then Shift+Tab/Enter back to
+Overview. It repeats the Overview and authority retry checks and observes five
+idle seconds for delayed exit, within the same 100-second deadline. The entire
+step also has a three-minute hard timeout. It stops only the process it started
+and leaves app/cache folders for disposable VM cleanup.
+No authority connection, account write, live login, Orca connection, external
+provider request, security/store override, or WebView flag is used. This is a
+regression check, not evidence of physical GUI or service acceptance. The parent
+independently verifies artifact provenance, reruns the actual Windows UI, and
+accepts genuine service connections. No agent launch or publication is part of
+this replay.
+
+For a signed-in Windows developer, build from the repository root in an MSVC
+developer PowerShell with a fresh target directory. Do not run the hosted
+first-run script against an existing user profile or relocate/delete its Known
+Folders. This compiles without opening the app or changing provider state:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$previewTarget = Join-Path $env:TEMP ('maco-preview-' + [guid]::NewGuid().ToString('N'))
+npm --prefix account-manager ci
+if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+npm --prefix account-manager run build
+if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
+cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin coding-agent-manager --features custom-protocol --target x86_64-pc-windows-msvc --target-dir $previewTarget
+if ($LASTEXITCODE -ne 0) { throw 'MSVC build failed' }
+$previewExe = Join-Path $previewTarget 'x86_64-pc-windows-msvc/release/coding-agent-manager.exe'
+Get-FileHash -LiteralPath $previewExe -Algorithm SHA256
+```
+
+For workflow artifacts, use the commit, `preview.json`, and `SHA256SUMS`
+verification commands above before normal `Start-Process`. A locally built
+executable has no workflow provenance manifest; record its source commit and
+hash separately. The custom-protocol build embeds the freshly built production
+frontend; no development server or loose frontend is required at runtime.
+During the parent's protected signed-in-user idle check, open normally and
+leave existing account selections and running work untouched. Check the same
+view names and disconnected states where applicable, without provider login,
+account switch/removal, model launch or publication. Service connection
+acceptance is a separate parent action against the genuine prepared services;
+do not create a substitute authority record. Evidence should contain outcomes,
+commit and binary hash, never credential documents or secrets.
 
 ## Local Orca provider accounts in Accounts
 
@@ -797,6 +847,16 @@ cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-fea
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --locked --test session_ipc
 cd account-manager
 npm test -- src/components/OrcaAccounts.test.tsx src/pages/Accounts.test.tsx src/pages/Workbench.test.tsx
+```
+
+For the combined desktop, run the normal CI commands from the repository root
+as well as those focused tests (the normal test path includes `session_ipc`):
+
+```bash
+cargo fmt --manifest-path account-manager/src-tauri/Cargo.toml --all -- --check
+cargo check --locked --manifest-path account-manager/src-tauri/Cargo.toml --all-targets
+cargo clippy --locked --manifest-path account-manager/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path account-manager/src-tauri/Cargo.toml -p coding-agent-manager-desktop
 ```
 
 The desktop uses one shared production handler for Accounts, Sessions, authority
