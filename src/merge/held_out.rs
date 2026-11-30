@@ -100,6 +100,7 @@ pub(crate) fn run_check(
             )?
         } else {
             ensure_no_cargo_dependencies(cargo_dependencies)?;
+            validate_relative_program(program, sandbox.path(), &environment)?;
             (argv.to_vec(), command_profile(profile, program))
         };
         let (program, args) = command.split_first().context("validation argv is empty")?;
@@ -212,19 +213,76 @@ fn ensure_no_cargo_dependencies(dependencies: Option<&CargoDependencies>) -> Res
     Ok(())
 }
 
+fn public_program_path(path: &Path) -> bool {
+    ["/bin", "/usr/bin", "/nix/store"]
+        .iter()
+        .any(|root| path.starts_with(root) && Path::new(root).is_dir())
+}
+
+fn validate_relative_program(
+    program: &str,
+    workspace: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    if Path::new(program).is_absolute() {
+        return Ok(());
+    }
+    let workspace = fs::canonicalize(workspace)?;
+    let executable = |candidate: &Path, workspace_program: bool| {
+        let Ok(resolved) = fs::canonicalize(candidate) else {
+            return false;
+        };
+        // Workspace scripts must not resolve through a symlink outside the
+        // captured tree. PATH entries must exist in the admitted public view.
+        let visible = if workspace_program {
+            resolved.starts_with(&workspace)
+        } else {
+            public_program_path(candidate) && public_program_path(&resolved)
+        };
+        if !visible {
+            return false;
+        }
+        let Ok(metadata) = fs::metadata(resolved) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        metadata.is_file()
+    };
+    // Match exec lookup using the actual isolated PATH, whose NixOS system
+    // directory is already resolved into /nix/store. Never use the ambient PATH
+    // or the parent's cwd, and never infer launch failure from target exit 127.
+    let available = if program.contains(std::path::MAIN_SEPARATOR) {
+        executable(&workspace.join(program), true)
+    } else {
+        environment.get("PATH").is_some_and(|path| {
+            env::split_paths(path).any(|directory| executable(&directory.join(program), false))
+        })
+    };
+    if !available {
+        bail!("relative validation executable is unavailable in the isolated view");
+    }
+    Ok(())
+}
+
 fn command_profile(
     profile: StrictOfflineWorkspaceProfile,
     program: &str,
 ) -> StrictOfflineWorkspaceProfile {
+    let path = Path::new(program);
+    // Relative invocations use the isolated workspace and trusted validation
+    // PATH/exec lookup, never a file bound from the parent's current directory.
+    if !path.is_absolute() {
+        return profile;
+    }
     // isolated_check_profile has already admitted these fixed public roots
     // (and verified any /bin alias). Both invocation and resolved program must
     // be supplied by that view before omitting the redundant no-symlink bind.
-    let public_program_path = |path: &Path| {
-        ["/bin", "/usr/bin", "/nix/store"]
-            .iter()
-            .any(|root| path.starts_with(root) && Path::new(root).is_dir())
-    };
-    let path = Path::new(program);
     if public_program_path(path)
         && fs::canonicalize(path)
             .is_ok_and(|resolved| public_program_path(&resolved) && resolved.is_file())
