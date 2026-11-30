@@ -3,6 +3,7 @@
 No systemd units, agent CLIs, accounts, network, or other sessions are touched.
 """
 import concurrent.futures
+import contextlib
 import errno
 import importlib.util
 import io
@@ -58,6 +59,9 @@ class Host:
                 return result(text="git@github.com:Example/Project.git")
         if argv[0] == SESSION.LOGINCTL:
             return result(text=self.linger)
+        if argv[0] == SESSION.SYSTEMD_RUN and "--scope" in argv:
+            self.calls.append(argv[argv.index("--") + 1:])
+            return self.respond(argv[argv.index("--") + 1:])
         if argv[0] == SESSION.SYSTEMD_RUN:
             self.submissions.append(argv)
             if self.reject_submission:
@@ -95,6 +99,10 @@ class Host:
 @unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux operator tests")
 class ServiceTests(unittest.TestCase):
     def setUp(self):
+        # Observe real fsync, including the file and parent-directory writes.
+        fsync = patch.object(SESSION.os, "fsync", wraps=os.fsync)
+        self.fsync = fsync.start()
+        self.addCleanup(fsync.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         # Some sandbox fixtures remap the filesystem administrator's UID.
@@ -121,6 +129,10 @@ class ServiceTests(unittest.TestCase):
         self.mock = patch.object(SESSION, "invoke", self.host.invoke)
         self.mock.start()
         self.addCleanup(self.mock.stop)
+        network = patch.object(SESSION.http.client, "HTTPSConnection",
+                               side_effect=AssertionError("ordinary service tests cannot access the network"))
+        network.start()
+        self.addCleanup(network.stop)
 
     def request(self, command, **fields):
         output = io.StringIO()
@@ -144,8 +156,16 @@ class ServiceTests(unittest.TestCase):
                 if head.exists():
                     number = json.loads(head.read_text())["attempt"]
                     saved = json.loads((self.state / (run_id + ".attempt-%d.json" % number)).read_text())
-                    run.update(attempts=[saved["attempt"]], attempt_number=number,
-                               snapshot=saved["snapshot"])
+                    attempts = []
+                    for n in range(1, number + 1):
+                        prior = self.state / (run_id + ".attempt-%d.json" % n)
+                        attempts.append(json.loads(prior.read_text())["attempt"] if prior.exists()
+                                        else run["attempts"][n - 1])
+                    run.update(attempts=attempts, attempt_number=number, snapshot=saved["snapshot"])
+            for path in self.state.glob("*.metadata.json"):
+                meta = json.loads(path.read_text())
+                for table in SESSION.Service.METADATA_TABLES:
+                    db.setdefault(table, {}).update(meta.get(table, {}))
         return db
 
     def write_legacy(self, db):
@@ -199,19 +219,29 @@ class ServiceTests(unittest.TestCase):
 
     def test_concurrent_clients_share_atomic_idempotency(self):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.start(), range(2)))
-        self.assertEqual(results[0]["run_id"], results[1]["run_id"])
+            results = list(pool.map(lambda _: self.request(
+                "start", request_id="start-1", task="Fix parser"), range(2)))
+        for code, response in results:
+            if code:
+                self.assertEqual(response["error"]["code"], "state_busy", response)
+        replay = self.start()
+        for code, response in results:
+            if not code:
+                self.assertEqual(response["result"]["run_id"], replay["run_id"])
+        self.assertEqual(self.start()["run_id"], replay["run_id"])
         self.assertEqual(len(self.host.submissions), 1)
 
     def test_concurrent_different_payloads_cannot_claim_same_request_id(self):
         ready = threading.Barrier(2)
-        preflight = SESSION.Service.preflight
+        launch = SESSION.Service.launch
 
-        def synchronized_preflight(service):
-            preflight(service)
-            ready.wait(timeout=5)
+        def synchronized_launch(service, request, payload):
+            # Rendezvous before registry initialization/fsync and every lock.
+            # This proves concurrent input without imposing a disk-speed limit.
+            ready.wait()
+            return launch(service, request, payload)
 
-        with patch.object(SESSION.Service, "preflight", synchronized_preflight):
+        with patch.object(SESSION.Service, "launch", synchronized_launch):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(lambda task: self.request(
                     "start", request_id="shared", task=task), ("first", "second")))
@@ -224,6 +254,127 @@ class ServiceTests(unittest.TestCase):
         code, response = self.request("start", request_id="shared", task=losing_task)
         self.assertEqual(code, 1)
         self.assertEqual(response["error"]["code"], "idempotency_conflict")
+
+    def test_busy_replay_after_durable_start_and_retry_reservation_dispatches_once(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.host.invoke
+
+        def held_dispatch(argv, timeout=30):
+            if argv[0] == SESSION.SYSTEMD_RUN:
+                entered.set()
+                release.wait()
+            return original(argv, timeout)
+
+        with patch.object(SESSION, "invoke", held_dispatch), patch.object(SESSION, "LOCK_TIMEOUT", 0):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self.request, "start", request_id="reserved", task="Fix parser")
+                try:
+                    self.await_phase(entered, pending)
+                    run_id = next(iter(self.db()["runs"]))
+                    self.assertFalse(self.host.submissions)
+                    code, response = self.request("start", request_id="reserved", task="Fix parser")
+                    self.assertEqual(code, 1, response)
+                    self.assertEqual(response["error"]["code"], "state_busy")
+                finally:
+                    release.set()
+                self.assertEqual(pending.result()[0], 0)
+        self.assertEqual(self.start(request_id="reserved")["run_id"], run_id)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.host.units[next(a.split("=", 1)[1] for a in self.host.submissions[0] if a.startswith("--unit="))].update(
+            ActiveState="failed", SubState="failed")
+        self.host.statuses[run_id] = {"lifecycle": "resumable"}
+        entered.clear(); release.clear()
+        with patch.object(SESSION, "invoke", held_dispatch), patch.object(SESSION, "LOCK_TIMEOUT", 0):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(self.request, "retry", run_id=run_id, request_id="reserved-retry")
+                try:
+                    self.await_phase(entered, pending)
+                    self.assertEqual(self.db()["runs"][run_id]["attempt_number"], 2)
+                    code, response = self.request("retry", run_id=run_id, request_id="reserved-retry")
+                    self.assertEqual(code, 1, response)
+                    self.assertEqual(response["error"]["code"], "state_busy")
+                finally:
+                    release.set()
+                self.assertEqual(pending.result()[0], 0)
+        self.assertEqual(self.request("retry", run_id=run_id, request_id="reserved-retry")[0], 0)
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def test_late_manager_query_cannot_restore_stopped_snapshot_or_previous_generation(self):
+        run = self.start()
+        entered, release = threading.Event(), threading.Event()
+        original = self.host.invoke
+
+        def delayed_manager(argv, timeout=30):
+            answer = original(argv, timeout)
+            if (threading.current_thread().name == "late-manager" and argv[0] == SESSION.SYSTEMCTL
+                    and "--no-pager" in argv):
+                entered.set()
+                release.wait()
+            return answer
+
+        def status():
+            threading.current_thread().name = "late-manager"
+            return self.request("status", run_id=run["run_id"])
+
+        for operation in ("cancel", "retry"):
+            with self.subTest(operation=operation):
+                if operation == "retry":
+                    self.host.statuses[run["run_id"]] = {"lifecycle": "resumable"}
+                entered.clear(); release.clear()
+                with patch.object(SESSION, "invoke", delayed_manager):
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        pending = pool.submit(status)
+                        try:
+                            self.await_phase(entered, pending)
+                            fields = {"request_id": "new-generation"} if operation == "retry" else {}
+                            code, response = self.request(operation, run_id=run["run_id"], **fields)
+                            self.assertEqual(code, 0, response)
+                        finally:
+                            release.set()
+                        code, late = pending.result()
+                self.assertEqual(code, 0, late)
+                expected = "stopped" if operation == "cancel" else "running"
+                self.assertEqual(late["result"]["state"], expected)
+                self.assertEqual(self.db()["runs"][run["run_id"]]["snapshot"]["state"], expected)
+        self.assertEqual(late["result"]["attempt"], 2)
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def test_cached_stop_is_not_new_cancellation_authority_during_status_race(self):
+        run = self.start()
+        live = dict(self.host.units[run["unit"]])
+        self.assertEqual(self.request("cancel", run_id=run["run_id"])[0], 0)
+        entered, release = threading.Event(), threading.Event()
+        original = self.host.invoke
+
+        def delayed_absence(argv, timeout=30):
+            answer = original(argv, timeout)
+            if (threading.current_thread().name == "cached-stop" and argv[0] == SESSION.SYSTEMCTL
+                    and "--no-pager" in argv):
+                entered.set()
+                release.wait()
+            return answer
+
+        def status():
+            threading.current_thread().name = "cached-stop"
+            return self.request("status", run_id=run["run_id"])
+
+        with patch.object(SESSION, "invoke", delayed_absence):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(status)
+                try:
+                    self.await_phase(entered, pending)
+                    self.host.units[run["unit"]] = live
+                    current = self.request("status", run_id=run["run_id"])
+                    self.assertEqual(current[0], 0, current)
+                    self.assertEqual(current[1]["result"]["state"], "running")
+                finally:
+                    release.set()
+                late = pending.result()
+        self.assertEqual(late[0], 0, late)
+        self.assertEqual(late[1]["result"]["state"], "running")
+        self.host.units.clear()
+        self.assertEqual(self.request("status", run_id=run["run_id"])[1]["result"]["state"], "unknown")
+        self.assertEqual(len(self.host.submissions), 1)
 
     def test_disconnect_after_submission_reconciles_without_relaunch(self):
         self.host.timeout_after_submission = True
@@ -407,6 +558,11 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(response["error"]["code"], "output_limit")
 
+    def await_phase(self, event, pending):
+        pending.add_done_callback(lambda _: event.set())
+        event.wait()
+        self.assertFalse(pending.done(), pending.result() if pending.done() else None)
+
     def test_slow_status_and_concurrent_list_do_not_starve_other_run_cancel_or_lose_updates(self):
         slow = self.start()
         other = self.start(request_id="other", task="other task")
@@ -419,14 +575,14 @@ class ServiceTests(unittest.TestCase):
                 list_calls.append(argv)
             if argv[:4] == [str(self.maco), "supervise", "status", slow["run_id"]]:
                 status_entered.set()
-                self.assertTrue(release.wait(10), "slow status was not released")
+                release.wait()
             return self.host.invoke(argv, timeout)
 
         def encode(value):
             if (threading.current_thread().name == "snapshot-list" and isinstance(value, dict)
                     and value.get("freshness") == "saved_snapshot"):
                 list_entered.set()
-                self.assertTrue(release.wait(10), "list was not released")
+                release.wait()
             return canonical(value)
 
         def listing():
@@ -437,17 +593,17 @@ class ServiceTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
                 try:
                     status = pool.submit(self.request, "status", run_id=slow["run_id"])
-                    self.assertTrue(status_entered.wait(5))
+                    self.await_phase(status_entered, status)
                     listed = pool.submit(listing)
-                    self.assertTrue(list_entered.wait(5))
+                    self.await_phase(list_entered, listed)
                     cancelled = pool.submit(self.request, "cancel", run_id=other["run_id"])
-                    code, response = cancelled.result(timeout=5)
+                    code, response = cancelled.result()
                     self.assertEqual(code, 0, response)
                     self.assertTrue(response["result"]["stop_confirmed"])
                 finally:
                     release.set()
-                self.assertEqual(status.result(timeout=5)[0], 0)
-                self.assertEqual(listed.result(timeout=5)[0], 0)
+                self.assertEqual(status.result()[0], 0)
+                self.assertEqual(listed.result()[0], 0)
         self.assertFalse(list_calls)
         saved = self.db()
         self.assertTrue(saved["runs"][other["run_id"]]["attempts"][-1]["stop_confirmed"])
@@ -476,7 +632,7 @@ class ServiceTests(unittest.TestCase):
             if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
                     and threading.current_thread().name == "blocked-status"):
                 entered.set()
-                self.assertTrue(release.wait(10))
+                release.wait()
                 return 0, json.dumps({"run_id": run["run_id"], "lifecycle": "active"})
             return self.host.invoke(argv, timeout)
 
@@ -488,15 +644,15 @@ class ServiceTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(status)
                 try:
-                    self.assertTrue(entered.wait(5))
-                    code, cancelled = pool.submit(self.request, "cancel", run_id=run["run_id"]).result(timeout=3)
+                    self.await_phase(entered, pending)
+                    code, cancelled = pool.submit(self.request, "cancel", run_id=run["run_id"]).result()
                     self.assertEqual(code, 0, cancelled)
                     self.assertTrue(cancelled["result"]["stop_confirmed"])
                     self.assertFalse(pending.done())
                     self.assertEqual(self.db()["runs"][run["run_id"]]["snapshot"]["state"], "stopped")
                 finally:
                     release.set()
-                code, observed = pending.result(timeout=3)
+                code, observed = pending.result()
         self.assertEqual(code, 0, observed)
         self.assertEqual(observed["result"]["state"], "stopped")
         self.assertEqual(observed["result"]["enrichment_discarded"], "observation_changed")
@@ -514,7 +670,7 @@ class ServiceTests(unittest.TestCase):
             if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
                     and threading.current_thread().name == "old-generation"):
                 entered.set()
-                self.assertTrue(release.wait(10))
+                release.wait()
                 return 0, json.dumps({"run_id": run["run_id"], "lifecycle": "finalized"})
             return self.host.invoke(argv, timeout)
 
@@ -526,14 +682,14 @@ class ServiceTests(unittest.TestCase):
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 pending = pool.submit(status)
                 try:
-                    self.assertTrue(entered.wait(5))
+                    self.await_phase(entered, pending)
                     code, retried = pool.submit(self.request, "retry", run_id=run["run_id"],
-                                                request_id="retry").result(timeout=3)
+                                                request_id="retry").result()
                     self.assertEqual(code, 0, retried)
                     self.assertEqual(retried["result"]["attempt"], 2)
                 finally:
                     release.set()
-                code, observed = pending.result(timeout=3)
+                code, observed = pending.result()
         self.assertEqual(code, 0, observed)
         self.assertEqual(observed["result"]["attempt"], 2)
         self.assertEqual(observed["result"]["state"], "running")
@@ -793,10 +949,12 @@ class ServiceTests(unittest.TestCase):
         code, _ = self.request("start", request_id="argv", task="x", argv=["/bin/sh"])
         self.assertEqual(code, 1)
         self.assertEqual(len(self.host.submissions), 1)
-        code, issue = self.request("start", request_id="issue", issue={"owner": "example", "repo": "project", "number": 42})
-        self.assertEqual(code, 0)
-        self.assertIn("https://github.com/example/project/issues/42", (
-            self.state / (issue["result"]["run_id"] + ".goal")).read_text())
+        with patch.object(SESSION.ISSUES, "lookup", side_effect=SESSION.ISSUES.IssueRefusal(
+                "issue_content_unavailable", "Controlled public issue reader refusal.")):
+            code, issue = self.request("start", request_id="issue", issue={"owner": "example", "repo": "project", "number": 42})
+        self.assertEqual(code, 1)
+        self.assertEqual(issue["error"]["code"], "issue_content_unavailable")
+        self.assertEqual(len(self.host.submissions), 1)
 
     def test_state_symlinks_hardlinks_permissions_and_ancestor_symlinks(self):
         self.state.mkdir(mode=0o700)
@@ -881,8 +1039,13 @@ class ServiceTests(unittest.TestCase):
             results = list(pool.map(lambda _: self.request(
                 "retry", run_id=run["run_id"], request_id="retry"), range(2)))
         for code, response in results:
-            self.assertEqual(code, 0, response)
-            self.assertEqual(response["result"]["attempt"], 2)
+            if code:
+                self.assertEqual(response["error"]["code"], "state_busy", response)
+            else:
+                self.assertEqual(response["result"]["attempt"], 2)
+        replay = self.request("retry", run_id=run["run_id"], request_id="retry")
+        self.assertEqual(replay[0], 0, replay)
+        self.assertEqual(replay[1]["result"]["attempt"], 2)
         argv = self.host.submissions[-1]
         self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:3], ["supervise", "resume", run["run_id"]])
         self.assertNotIn("run", argv)
@@ -904,7 +1067,14 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.request("review", run_id=run["run_id"], request_id="review", assignment_id="worker-1")[0], 0)
         self.assertEqual(len(self.host.submissions), 2)
         code, response = self.request("correction", run_id=run["run_id"], text="change target")
-        self.assertEqual(response["error"]["code"], "unsupported")
+        self.assertEqual(response["error"]["code"], "invalid_assignment")
+
+    def test_final_response_is_bounded_by_encoded_bytes(self):
+        with patch.object(SESSION.Service, "dispatch", return_value={"text": "日" * (SESSION.MAX_BYTES // 2)}):
+            code, response = self.request("list")
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["code"], "output_limit")
+        self.assertLess(len(SESSION.canonical(response).encode()), SESSION.MAX_BYTES)
 
     def test_duplicate_json_keys_rejected_without_os_commands(self):
         output = io.StringIO()
