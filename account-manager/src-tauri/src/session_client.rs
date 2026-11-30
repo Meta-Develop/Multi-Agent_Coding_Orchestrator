@@ -929,12 +929,8 @@ mod tests {
             let parsed = serde_json::from_value(request.clone()).unwrap();
             let mut wire = request;
             wire["version"] = json!(1);
-            let script = format!(
-                "import sys, json\nassert json.load(sys.stdin) == json.loads({:?})\nprint({:?})",
-                wire.to_string(),
-                response().to_string()
-            );
-            let result = fixture(&script, parsed, Duration::from_secs(2)).unwrap();
+            let result =
+                fixture(parsed, &wire, &serde_json::to_vec(&response()).unwrap(), 0).unwrap();
             assert_eq!(result.runs[0].run_id, id);
         }
     }
@@ -1201,12 +1197,15 @@ mod tests {
                 .contains("receipt.json"));
             #[cfg(unix)]
             {
-                let script = format!(
-                    "import json,sys\nassert json.load(sys.stdin) == json.loads({:?})\nprint({:?})",
-                    String::from_utf8(request.encode().unwrap()).unwrap(),
-                    f[name].to_string()
-                );
-                fixture(&script, request, Duration::from_secs(2)).unwrap();
+                let expected = serde_json::from_slice(&request.encode().unwrap()).unwrap();
+                let piped = fixture(
+                    request,
+                    &expected,
+                    &serde_json::to_vec(&f[name]).unwrap(),
+                    0,
+                )
+                .unwrap();
+                assert_eq!(serde_json::to_value(piped).unwrap(), projected);
             }
         }
         let mut swapped = f["preview"].clone();
@@ -1287,12 +1286,8 @@ mod tests {
             seen.push(result.runs[0].run_id.clone());
             #[cfg(unix)]
             {
-                let script = format!(
-                    "import sys,json\nassert json.load(sys.stdin)==json.loads({:?})\nprint({:?})",
-                    String::from_utf8(request.encode().unwrap()).unwrap(),
-                    pages[name].to_string()
-                );
-                let piped = fixture(&script, request, Duration::from_secs(2)).unwrap();
+                let expected = serde_json::from_slice(&request.encode().unwrap()).unwrap();
+                let piped = fixture(request, &expected, &bytes, 0).unwrap();
                 assert_eq!(piped.next_after, result.next_after);
                 assert_eq!(piped.runs[0].run_id, result.runs[0].run_id);
             }
@@ -1364,40 +1359,31 @@ mod tests {
     #[test]
     fn retained_pipe_ends_do_not_leave_workers_or_target_descendants() {
         let _capture = subprocess_fixture::lock_capture();
-        // The forked fixture retains all three ends after its parent exits.
-        // It must survive the transport deadline and exit on its own shortly.
-        let directory = tempfile::tempdir().unwrap();
-        let survived = directory.path().join("survived");
-        let script = format!("import os,time\nif os.fork() == 0:\n time.sleep(.4)\n open({:?}, 'w').write('survived')\n os._exit(0)\nos._exit(0)", survived.to_str().unwrap());
-        let mut command = Command::new("/usr/bin/python3");
-        command.args(["-I", "-c", &script]);
-        let before = Instant::now();
-        let error =
-            capture(command, vec![b'x'; MAX_INPUT], Duration::from_millis(100)).unwrap_err();
-        assert_eq!(error.code, "timeout");
-        assert!(before.elapsed() < Duration::from_millis(350));
-        while !survived.exists() && before.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            survived.exists(),
-            "only the direct client may be terminated"
-        );
-        // Repeated inherited-pipe deadlines remain bounded by slots, with no
-        // detached readers/writers accumulating behind successful child exits.
-        for _ in 0..5 {
-            let mut command = Command::new("/usr/bin/python3");
-            command.args([
-                "-I",
-                "-c",
-                "import os,time\nif os.fork() == 0: time.sleep(.1)\nos._exit(0)",
-            ]);
-            assert_eq!(
-                capture(command, vec![], Duration::from_millis(60))
-                    .unwrap_err()
-                    .code,
-                "timeout"
-            );
+        // All three inherited ends stay open until explicitly released after
+        // the deadline. Readiness is acknowledged before the direct child
+        // exits, so a cold interpreter or a sleep cannot fake this regression.
+        for attempt in 0..6 {
+            let directory = tempfile::tempdir().unwrap();
+            let (command, mut grandchild) = subprocess_fixture::retained_command(directory.path());
+            let (bytes, timeout) = if attempt == 0 {
+                (vec![b'x'; MAX_INPUT], Duration::from_millis(100))
+            } else {
+                (vec![], Duration::from_millis(60))
+            };
+            let before = Instant::now();
+            let error = capture(command, bytes, timeout).unwrap_err();
+            assert_eq!(error.code, "timeout");
+            assert!(error.ambiguous);
+            assert!(before.elapsed() < Duration::from_millis(350));
+            subprocess_fixture::assert_reaped(directory.path());
+            grandchild.expect(b"live");
+            // A fresh reply from this exact grandchild after capture returned
+            // proves survival, rather than accepting a stale readiness file.
+            grandchild.send(b'?');
+            grandchild.expect(b"live");
+            grandchild.send(b'!');
+            grandchild.expect(b"survived");
+            grandchild.expect_eof();
         }
     }
 
@@ -1415,47 +1401,59 @@ mod tests {
 
     #[cfg(unix)]
     fn fixture(
-        script: &str,
         request: SessionRequest,
-        timeout: Duration,
+        expected: &serde_json::Value,
+        response: &[u8],
+        exit: i32,
     ) -> Result<SessionResponse, SessionError> {
         let _capture = subprocess_fixture::lock_capture();
-        // Local stdlib fixture only: no SSH, agents, credential access, or system changes.
-        let mut command = Command::new("/usr/bin/python3");
-        command.args(["-I", "-c", script]);
-        communicate(command, request.encode().unwrap(), &request, timeout)
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = request.encode().unwrap();
+        let result = communicate(
+            subprocess_fixture::exchange_command(directory.path(), response, exit),
+            bytes.clone(),
+            &request,
+            Duration::from_secs(2),
+        );
+        subprocess_fixture::assert_reaped(directory.path());
+        let input = std::fs::read(directory.path().join("input")).unwrap();
+        assert_eq!(input, bytes);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&input).unwrap(),
+            *expected
+        );
+        result
     }
 
     #[cfg(unix)]
     #[test]
     fn actual_pipe_exchange_closes_stdin_and_projects_failure() {
         let response = fixture(
-            r#"
-import sys, json
-request = json.load(sys.stdin)
-assert request == {'version': 1, 'command': 'list'}
-print(json.dumps({'version': 1, 'ok': True, 'result': {'runs': []}, 'capabilities': {}}))
-print('private stderr diagnostics', file=sys.stderr)
-"#,
             SessionRequest::List {
                 after: None,
                 limit: None,
             },
-            Duration::from_secs(2),
+            &json!({"version":1,"command":"list"}),
+            br#"{"version":1,"ok":true,"result":{"runs":[]},"capabilities":{}}"#,
+            0,
         )
         .unwrap();
         assert!(response.runs.is_empty());
+        assert!(!serde_json::to_string(&response)
+            .unwrap()
+            .contains("private"));
         let error = fixture(
-            "import sys; sys.stdin.read(); print('private stderr', file=sys.stderr); sys.exit(255)",
             SessionRequest::List {
                 after: None,
                 limit: None,
             },
-            Duration::from_secs(2),
+            &json!({"version":1,"command":"list"}),
+            b"",
+            255,
         )
         .unwrap_err();
         assert_eq!(error.code, "ssh_failed");
-        assert!(!error.message.contains("private"));
+        assert!(!serde_json::to_string(&error).unwrap().contains("private"));
     }
 
     #[cfg(unix)]
