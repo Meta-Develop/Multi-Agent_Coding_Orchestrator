@@ -2181,6 +2181,7 @@ struct CandidateValidationSandbox {
     runtime_directory: PrivateRuntimeDirectory,
     git_context: TemporaryIndex,
     baseline_integrity: Option<CandidateValidationSandboxIntegrity>,
+    expected_tree: Option<Oid>,
     local_git: MergeLocalGitOptions,
 }
 
@@ -2267,6 +2268,26 @@ impl CandidateValidationSandbox {
         preview: &MergeApplyPreview,
         local_git: MergeLocalGitOptions,
     ) -> Result<Self> {
+        Self::create(preview, local_git, false)
+    }
+
+    fn create_exact_with_local_git_options(
+        preview: &MergeApplyPreview,
+        local_git: MergeLocalGitOptions,
+    ) -> Result<Self> {
+        Self::create(preview, local_git, true)
+    }
+
+    fn create(
+        preview: &MergeApplyPreview,
+        local_git: MergeLocalGitOptions,
+        exact_candidate: bool,
+    ) -> Result<Self> {
+        if preview.safety.apply_check.status != SafetyCheckStatus::Passed
+            || preview.safety.apply_mode == ApplyMode::None
+        {
+            bail!("candidate validation requires a successfully applicable candidate");
+        }
         let primary_repo_root = preview.candidate.metadata.primary_repo_root.clone();
         let runtime_directory = PrivateRuntimeDirectory::create(
             &primary_repo_root,
@@ -2294,6 +2315,7 @@ impl CandidateValidationSandbox {
             runtime_directory,
             git_context,
             baseline_integrity: None,
+            expected_tree: exact_candidate.then_some(preview.candidate.snapshot_tree),
             local_git,
         };
         initialize_isolated_index(&sandbox.git_context, sandbox.path(), base_oid)?;
@@ -2313,7 +2335,7 @@ impl CandidateValidationSandbox {
         let args = match preview.safety.apply_mode {
             ApplyMode::Direct => vec!["apply", "--binary"],
             ApplyMode::ThreeWay => vec!["apply", "--3way", "--binary"],
-            ApplyMode::None => Vec::new(),
+            ApplyMode::None => bail!("candidate application was not authorized"),
         };
         if !args.is_empty() {
             let apply_output = run_isolated_git_process_with_writable_worktree(
@@ -2332,7 +2354,11 @@ impl CandidateValidationSandbox {
             }
         }
 
-        sandbox.baseline_integrity = Some(sandbox.current_integrity(preview)?);
+        let materialized = sandbox.current_integrity(preview)?;
+        if exact_candidate {
+            verify_materialized_candidate(preview, &materialized)?;
+        }
+        sandbox.baseline_integrity = Some(materialized);
 
         Ok(sandbox)
     }
@@ -2395,6 +2421,14 @@ impl CandidateValidationSandbox {
                 &self.git_context,
                 local_git,
             )?;
+            if let Some(expected) = self.expected_tree {
+                if captured.oid != expected {
+                    bail!("materialized validation tree differs from the captured candidate");
+                }
+                // Uncommitted capture objects need not exist in the primary ODB.
+                // The recapture has now populated this sandbox's private ODB.
+                verify_materialized_tree_bytes(&repo, self.path(), captured.oid)?;
+            }
             let binding =
                 candidate_validation_binding(&preview.candidate.metadata, &captured.raw_diff)?;
             let repository = validation_repository_fingerprint_with_local_git_options(
@@ -2410,6 +2444,68 @@ impl CandidateValidationSandbox {
             }))
         })
     }
+}
+
+// Compare raw bytes and executable modes as well as Git's normalized snapshot.
+// A clean/smudge conversion must not make different executed bytes look identical.
+fn verify_materialized_tree_bytes(repo: &Repository, root: &Path, expected: Oid) -> Result<()> {
+    fn walk(repo: &Repository, root: &Path, tree: Oid, prefix: &Path) -> Result<()> {
+        for entry in repo.find_tree(tree)?.iter() {
+            let name = path_buf_from_git_bytes(entry.name_bytes())?;
+            let relative = prefix.join(name);
+            let path = root.join(&relative);
+            match entry.filemode() {
+                0o040000 => walk(repo, root, entry.id(), &relative)?,
+                0o100644 | 0o100755 => {
+                    let bytes = crate::safe_state::BoundedRegularReader::read_tree_no_follow(
+                        &path,
+                        VALIDATION_RAW_MAX_SINGLE_FILE_BYTES,
+                    )?;
+                    if Oid::hash_object(ObjectType::Blob, &bytes)? != entry.id() {
+                        bail!("materialized candidate raw file bytes differ");
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let executable =
+                            fs::symlink_metadata(&path)?.permissions().mode() & 0o111 != 0;
+                        if executable != (entry.filemode() == 0o100755) {
+                            bail!("materialized candidate executable mode differs");
+                        }
+                    }
+                }
+                0o120000 => {
+                    let target = fs::read_link(&path)?;
+                    #[cfg(unix)]
+                    let bytes = {
+                        use std::os::unix::ffi::OsStrExt;
+                        target.as_os_str().as_bytes().to_vec()
+                    };
+                    #[cfg(not(unix))]
+                    let bytes = target.to_string_lossy().as_bytes().to_vec();
+                    if Oid::hash_object(ObjectType::Blob, &bytes)? != entry.id() {
+                        bail!("materialized candidate symlink differs");
+                    }
+                }
+                0o160000 => {} // Recursive submodule integrity is checked separately.
+                _ => bail!("unsupported materialized candidate tree entry"),
+            }
+        }
+        Ok(())
+    }
+    walk(repo, root, expected, Path::new(""))
+}
+
+fn verify_materialized_candidate(
+    preview: &MergeApplyPreview,
+    materialized: &CandidateValidationSandboxIntegrity,
+) -> Result<()> {
+    if materialized.binding != preview.candidate.validation_binding
+        || materialized.repository.snapshot_tree != preview.candidate.snapshot_tree
+    {
+        bail!("materialized validation bytes or modes differ from the captured candidate");
+    }
+    Ok(())
 }
 
 fn capture_matching_candidate_validation_snapshot<T, F>(

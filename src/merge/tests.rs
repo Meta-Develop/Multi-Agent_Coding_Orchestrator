@@ -2884,7 +2884,7 @@ fn uninitialized_submodule_raw_fingerprint_fails_with_typed_size_limit() {
 }
 
 #[test]
-fn candidate_validation_sandbox_is_removed_when_patch_apply_fails() {
+fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_path = temp.path().join("repo");
     fs::create_dir(&repo_path).expect("create repo dir");
@@ -2985,6 +2985,60 @@ fn candidate_validation_sandbox_is_removed_when_patch_apply_fails() {
         },
     };
 
+    let exact = CandidateValidationSandboxIntegrity {
+        binding: preview.candidate.validation_binding.clone(),
+        repository: ValidationRepositoryFingerprint {
+            head: None,
+            index_digest: None,
+            status: vec![],
+            snapshot_tree: tree_id,
+            submodules: vec![],
+        },
+    };
+    verify_materialized_candidate(&preview, &exact).expect("exact snapshot");
+    let mut wrong = exact.clone();
+    wrong.binding.diff_oid = "0".repeat(40);
+    assert!(verify_materialized_candidate(&preview, &wrong).is_err());
+    wrong = exact;
+    wrong.repository.snapshot_tree = Oid::zero();
+    assert!(verify_materialized_candidate(&preview, &wrong).is_err());
+    verify_materialized_tree_bytes(&repo, &repo_path, tree_id).expect("exact raw bytes");
+    fs::write(repo_path.join("README.md"), "# Smoke\r\n").expect("change raw bytes");
+    assert!(verify_materialized_tree_bytes(&repo, &repo_path, tree_id).is_err());
+    fs::write(repo_path.join("README.md"), "# Smoke\n").expect("restore raw bytes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repo_path.join("README.md"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(verify_materialized_tree_bytes(&repo, &repo_path, tree_id).is_err());
+        fs::set_permissions(
+            repo_path.join("README.md"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    for (status, mode) in [
+        (SafetyCheckStatus::Failed, ApplyMode::None),
+        (SafetyCheckStatus::Passed, ApplyMode::None),
+        (SafetyCheckStatus::Failed, ApplyMode::Direct),
+    ] {
+        let mut failed = preview.clone();
+        failed.safety.apply_check.status = status;
+        failed.safety.apply_mode = mode;
+        // This refusal must precede filesystem preparation and process launch.
+        failed.candidate.metadata.primary_repo_root = repo_path.join("missing");
+        let error = CandidateValidationSandbox::create_exact_with_local_git_options(
+            &failed,
+            MergeLocalGitOptions::default(),
+        )
+        .err()
+        .expect("failed application cannot validate base");
+        assert!(error.to_string().contains("successfully applicable"));
+    }
     let result = CandidateValidationSandbox::create_with_local_git_options(
         &preview,
         MergeLocalGitOptions::default(),
