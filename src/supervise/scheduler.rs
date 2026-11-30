@@ -4114,6 +4114,8 @@ fn prepare_supervisor_run(
                 assignment_shapes: Some(&assignment_shapes),
                 repo: &repo,
                 current_run: Some(&options.run_id),
+                codex_bin: (runtime == SupervisorRuntime::Codex)
+                    .then_some(options.codex_bin.as_path()),
                 runtime,
                 execution_runtime,
                 runtime_model_catalog: &runtime_model_catalog,
@@ -4241,6 +4243,8 @@ pub(super) struct PreparedSupervisorSelectionRequest<'a> {
     pub(super) repo: &'a Path,
     pub(super) current_run: Option<&'a RunId>,
     pub(super) runtime: SupervisorRuntime,
+    /// Primary Codex executable, if Codex is primary; secondary Codex uses its default.
+    pub(super) codex_bin: Option<&'a Path>,
     pub(super) execution_runtime: SupervisorExecutionRuntime,
     pub(super) runtime_model_catalog: &'a RuntimeModelCatalogAcquisition,
     pub(super) admission_policy_input: &'a SupervisorAdmissionPolicyInput,
@@ -6224,15 +6228,21 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) admission_overrides: SupervisorAdmissionConfig,
     pub(crate) max_concurrent_children: usize,
     pub(crate) objective_profile: Option<&'a str>,
+    /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
+    pub(crate) codex_bin: &'a Path,
 }
 
 #[cfg(target_os = "linux")]
-fn qualify_normal_intake_runtime(repo: &Path, runtime: SupervisorRuntime) -> Result<PathBuf> {
+pub(super) fn qualify_normal_intake_runtime(
+    repo: &Path,
+    runtime: SupervisorRuntime,
+    codex_bin: Option<&Path>,
+) -> Result<PathBuf> {
     crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
     let program = match super::runtime_executables::catalog_program(repo, runtime)? {
         Some(Some(program)) => program,
         Some(None) => bail!("runtime has no frozen executable binding"),
-        None => super::assignment_execution::configured_runtime_program(runtime, None)?,
+        None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
     };
     crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
 }
@@ -6241,6 +6251,7 @@ fn qualify_normal_intake_runtime(repo: &Path, runtime: SupervisorRuntime) -> Res
 fn discover_normal_intake_observations(
     repo: &Path,
     run_id: Option<&str>,
+    codex_bin: Option<&Path>,
 ) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
     let runtimes = coding_agent_manager_lib::providers::registry()
         .iter()
@@ -6249,7 +6260,7 @@ fn discover_normal_intake_observations(
         .collect::<Vec<_>>();
     normal_intake_observations(
         runtimes,
-        |runtime| qualify_normal_intake_runtime(repo, runtime),
+        |runtime| qualify_normal_intake_runtime(repo, runtime, codex_bin),
         |runtime| account_observation_for_launch_runtime(runtime, run_id),
     )
 }
@@ -6335,8 +6346,11 @@ pub(crate) fn select_normal_intake(
             None,
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let (observations, runtime_reasons) =
-            discover_normal_intake_observations(repo, Some(run_id.as_str()))?;
+        let (observations, runtime_reasons) = discover_normal_intake_observations(
+            repo,
+            Some(run_id.as_str()),
+            Some(config.codex_bin),
+        )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment(
@@ -6358,7 +6372,7 @@ pub(crate) fn select_normal_intake(
             )
         })?;
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
-        qualify_normal_intake_runtime(repo, runtime)
+        qualify_normal_intake_runtime(repo, runtime, Some(config.codex_bin))
             .context("normal intake executable qualification changed before dispatch")?;
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
@@ -6963,11 +6977,14 @@ fn initialize_supervisor_selection_with_catalog_discovery(
         repo,
         current_run,
         runtime,
+        codex_bin,
         execution_runtime,
         runtime_model_catalog,
         admission_policy_input,
         quota,
     } = request;
+    #[cfg(not(target_os = "linux"))]
+    let _ = codex_bin;
     if plan_metadata.resolved_routing_policy.is_none() {
         plan_metadata.resolved_routing_policy =
             Some(crate::selection::routing_policy::load_routing_policy(repo)?);
@@ -7014,6 +7031,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                 repo,
                 current_run,
                 runtime,
+                codex_bin,
                 execution_runtime,
                 runtime_model_catalog,
                 admission_policy_input,
@@ -7095,7 +7113,12 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let account_observations = if plan_metadata.normal_intake_selection.is_some() {
                 #[cfg(target_os = "linux")]
                 {
-                    discover_normal_intake_observations(repo, current_run.map(RunId::as_str))?.0
+                    discover_normal_intake_observations(
+                        repo,
+                        current_run.map(RunId::as_str),
+                        codex_bin,
+                    )?
+                    .0
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -10253,6 +10276,7 @@ mod selection_policy_tests {
                 repo,
                 current_run: None,
                 runtime: SupervisorRuntime::Codex,
+                codex_bin: None,
                 execution_runtime: SupervisorExecutionRuntime::Verified,
                 runtime_model_catalog: catalog,
                 admission_policy_input: admission,
@@ -10558,6 +10582,8 @@ mod selection_policy_tests {
             let program = repo.parent().unwrap().join("codex");
             fs::write(&program, "#!/bin/sh\nexit 99\n")?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o555))?;
+            let custom_program = repo.parent().unwrap().join("custom-codex");
+            fs::copy(&program, &custom_program)?;
             struct RestoreExecutable;
             impl Drop for RestoreExecutable {
                 fn drop(&mut self) {
@@ -10589,7 +10615,8 @@ mod selection_policy_tests {
             plan.role_models.clear();
             let _policy =
                 crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
-            let (observations, _) = discover_normal_intake_observations(&repo, None)?;
+            let (observations, _) =
+                discover_normal_intake_observations(&repo, None, Some(&custom_program))?;
             let (selected, _) =
                 super::super::super::selection_bridge::select_normal_account_intake_with_assessment(
                     &plan,
@@ -10604,14 +10631,35 @@ mod selection_policy_tests {
             assert_eq!(selected.account_binding().provider_id, "codex-cli");
             assert_eq!(selected.account_binding().account_id, "work");
             metadata.normal_intake_selection = Some(selected);
+            let mut request = prepared_codex_request(&repo, &catalog, &admission);
+            request.codex_bin = Some(&custom_program);
             let resolution = initialize_supervisor_selection_with_catalog_discovery(
                 &mut plan,
                 &mut metadata,
-                prepared_codex_request(&repo, &catalog, &admission),
+                request,
                 |_| panic!("normal intake must not execute optional runtime catalog probes"),
             )?;
             assert!(resolution.selection_preflight_failure.is_none());
             assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+            // Keep the qualified logical default installed. Revalidation must
+            // still refuse a missing override rather than rediscover that default.
+            fs::remove_file(&custom_program)?;
+            let mut request = prepared_codex_request(&repo, &catalog, &admission);
+            request.codex_bin = Some(&custom_program);
+            let error = initialize_supervisor_selection_with_catalog_discovery(
+                &mut plan,
+                &mut metadata,
+                request,
+                |_| panic!("normal intake must not probe catalogs on refusal"),
+            )
+            .expect_err("missing effective Codex override must fail revalidation");
+            let message = format!("{error:#}");
+            assert!(message.contains("runtime_reasons="), "{message}");
+            assert!(message.contains("missing_executable"), "{message}");
+            assert!(
+                message.contains(&custom_program.display().to_string()),
+                "{message}"
+            );
             assert_eq!(
                 crate::external_agent::codex_runtime_model_catalog_process_launch_attempts_for_test(
                 ),

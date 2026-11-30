@@ -12,10 +12,12 @@ task scope gates. An absent optional Grok or Claude executable does not displace
 an eligible account with a qualified installed runtime. This is scored selection;
 there is no fixed Codex fallback or invented account catalog.
 
-Discovery uses the same executable configuration as dispatch: trusted logical
-`codex`, the fixed Grok system entry or absolute `MACO_GROK_BIN`, and the other
-adapters' configured binaries and pins. It does not run availability probes or
-search ambient PATH. Permitted system-entry or adapter-pin symlinks still resolve
+Discovery uses the same executable configuration as dispatch. The Codex candidate
+uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. Grok uses
+its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
+configured binaries and pins. Frozen run bindings remain authoritative. Discovery
+does not run availability probes or search ambient PATH. Permitted system-entry
+or adapter-pin symlinks still resolve
 to their qualified identities; other explicit symlinks remain refused. If no candidate
 can be offered, intake stops before Worker dispatch with `runtime_reasons`:
 `missing_executable`, `unsafe_selection` (identity/configuration/qualification

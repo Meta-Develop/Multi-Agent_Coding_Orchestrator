@@ -1,5 +1,5 @@
 use super::*;
-use crate::supervise::scheduler::normal_intake_observations;
+use crate::supervise::scheduler::{normal_intake_observations, qualify_normal_intake_runtime};
 use coding_agent_manager_lib::account_authority::ModelAccessOutcome;
 use std::os::unix::fs::PermissionsExt;
 
@@ -251,5 +251,153 @@ fn normal_intake_launchable_binary_requires_selected_account_and_safe_identity()
     .unwrap_err();
     assert!(error.to_string().contains("unsafe_selection"));
     assert!(!error.to_string().contains("missing_executable"));
+    Ok(())
+}
+
+#[test]
+fn normal_intake_codex_override_cannot_displace_qualified_alternative() -> Result<()> {
+    let mut device = DeviceFixture::new()?;
+    let root = fs::canonicalize(device.root.path())?;
+    device.grok = root.join("grok");
+    fs::copy(&device.codex, &device.grok)?;
+    // A qualified logical Codex is installed, but dispatch would use the override.
+    assert!(
+        qualify_normal_intake_runtime(device.root.path(), SupervisorRuntime::Codex, None).is_ok()
+    );
+    let missing = root.join("missing-codex");
+    let writable = root.join("writable-codex");
+    fs::copy(&device.codex, &writable)?;
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777))?;
+    let link = root.join("codex-link");
+    std::os::unix::fs::symlink(&device.codex, &link)?;
+    for (program, reason) in [
+        (missing.as_path(), "missing_executable"),
+        (Path::new("relative-codex"), "unsafe_selection"),
+        (writable.as_path(), "unsafe_selection"),
+        (link.as_path(), "unsafe_selection"),
+    ] {
+        let (accounts, reasons) = normal_intake_observations(
+            [SupervisorRuntime::Codex, SupervisorRuntime::Grok],
+            |runtime| {
+                if runtime == SupervisorRuntime::Codex {
+                    qualify_normal_intake_runtime(device.root.path(), runtime, Some(program))
+                } else {
+                    device.qualify(runtime)
+                }
+            },
+            |runtime| {
+                assert_eq!(
+                    runtime,
+                    SupervisorRuntime::Grok,
+                    "refused Codex must not observe accounts"
+                );
+                Ok(Some(qualified_account_fixture(
+                    "grok-cli",
+                    "grok-4.7-build-fast",
+                    "low",
+                )))
+            },
+        )?;
+        let reasons: Value = serde_json::from_str(&reasons)?;
+        assert_eq!(reasons[0]["runtime"], "codex");
+        assert_eq!(reasons[0]["reason"], reason);
+        assert!(reasons[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&program.display().to_string()));
+        let (selected, decision) = select(&accounts)?;
+        assert_eq!(
+            selected
+                .context("qualified alternative")?
+                .candidate()
+                .runtime,
+            "grok"
+        );
+        assert!(decision
+            .candidate_set
+            .iter()
+            .all(|entry| entry.candidate.runtime == "grok"));
+    }
+    assert!(!writable.with_extension("executed").exists());
+    Ok(())
+}
+
+#[test]
+fn normal_intake_and_cross_runtime_dispatch_use_the_same_codex_program() -> Result<()> {
+    use crate::supervise::assignment_execution::selected_runtime_program;
+    use crate::supervise::runtime_executables;
+
+    let device = DeviceFixture::new()?;
+    let repo = device.root.path().join("repo");
+    fs::create_dir(&repo)?;
+    git2::Repository::init(&repo)?;
+    let repo = fs::canonicalize(repo)?;
+    let custom = device.root.path().join("custom-codex");
+    fs::copy(&device.codex, &custom)?;
+    let custom = fs::canonicalize(custom)?;
+    let mut options = SupervisorRunOptions {
+        repo: repo.clone(),
+        plan_file: repo.join("plan.json"),
+        run_id: RunId::new("intake-cross-dispatch")?,
+        parent_node: None,
+        codex_bin: custom.clone(),
+        runtime: SupervisorRuntime::Codex,
+        allow_dirty_primary: false,
+        allow_live_run_collision: false,
+        development_codex_network: false,
+        admission_overrides: SupervisorAdmissionConfig::default(),
+        budget_overrides: RunBudgetLimits::default(),
+        budget_max_duration_seconds: None,
+        machine_global_retention: None,
+    };
+    let qualify_dispatch = |options: &SupervisorRunOptions| -> Result<PathBuf> {
+        let program = selected_runtime_program(SupervisorRuntime::Codex, options)?;
+        crate::external_agent::qualify_runtime_executable_for_selection(
+            SupervisorRuntime::Codex,
+            &program,
+            &repo,
+        )
+    };
+    assert_eq!(
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, Some(&custom))?,
+        custom
+    );
+    assert_eq!(qualify_dispatch(&options)?, custom);
+    // A non-Codex primary's executable must never become secondary Codex's binary.
+    options.runtime = SupervisorRuntime::Grok;
+    options.codex_bin = device.grok.clone();
+    assert_eq!(
+        selected_runtime_program(SupervisorRuntime::Codex, &options)?,
+        Path::new("codex")
+    );
+    assert_eq!(
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, None)?,
+        qualify_dispatch(&options)?
+    );
+    // A mixed-runtime frozen binding wins for both primary and secondary dispatch.
+    fs::create_dir_all(device.grok.parent().unwrap())?;
+    fs::copy(&device.codex, &device.grok)?;
+    let grok = fs::canonicalize(&device.grok)?;
+    let _bound = runtime_executables::bind_new(
+        &repo,
+        &options.run_id,
+        SupervisorRuntime::Grok,
+        &grok,
+        &[(SupervisorRuntime::Codex, custom.clone())],
+    )?;
+    assert_eq!(
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Codex, Some(&device.grok))?,
+        custom
+    );
+    assert_eq!(qualify_dispatch(&options)?, custom);
+    assert_eq!(
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Grok, Some(&custom))?,
+        selected_runtime_program(SupervisorRuntime::Grok, &options)?,
+    );
+    assert!(
+        qualify_normal_intake_runtime(&repo, SupervisorRuntime::Cursor, Some(&custom)).is_err()
+    );
+    assert!(selected_runtime_program(SupervisorRuntime::Cursor, &options).is_err());
+    assert!(!custom.with_extension("executed").exists());
     Ok(())
 }
