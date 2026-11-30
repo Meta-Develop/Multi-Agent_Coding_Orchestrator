@@ -312,6 +312,7 @@ jobs:
               }
               if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
             }
+            Assert-Alive
             Write-Output 'Real portable preview stayed alive; Dashboard, Settings retry and Workbench navigation were usable without authority.'
           } finally {
             if ($null -ne $process) {

@@ -145,7 +145,7 @@ pub fn account_authority_state() -> AuthorityState {
                 format!("{message} This app session retains its original validated connection. Restore that authority to recover pending work; resolve pending work and restart the app to use a different authority identity.")
             } else { message };
             AuthorityState {
-                state: match &error { Error::AccountAuthorityUnavailable { state, .. } => state, _ => "unavailable" },
+                state: match &error { Error::AccountAuthorityUnavailable { state, .. } => *state, _ => "unavailable" },
                 message,
             }
         },

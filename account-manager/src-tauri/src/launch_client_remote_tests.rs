@@ -189,14 +189,15 @@ impl Fixture {
     }
 
     fn start(&self) -> LaunchOperationStatus {
-        let DesktopLaunch::Remote(status) = self.service.start(&self.adapter).unwrap() else {
+        let DesktopLaunch::Remote(status) = self.service.clone().start(&self.adapter).unwrap()
+        else {
             panic!("expected remote launch")
         };
         status
     }
 
     fn status(&self, handle: &OperationHandle, cancel: bool) -> LaunchOperationStatus {
-        self.service.status(handle, cancel).unwrap()
+        self.service.clone().status(handle, cancel).unwrap()
     }
 
     fn assert_busy(&self) {
