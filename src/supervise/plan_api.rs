@@ -7493,10 +7493,27 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
     let run_dir = run_dir(&repo, &run_id);
     let final_report_path = supervisor_final_report_path(&run_dir);
     let final_report = read_finalized_supervisor_report(&repo, &run_id, &run_dir)?;
+    if final_report
+        .as_ref()
+        .is_some_and(|report| report.run_id != run_id)
+    {
+        bail!("authenticated status final report has a foreign run identity");
+    }
+    // The read-only authenticated checkpoint is also the sole source of
+    // unfinished progress. Active/integrity-refused journals expose no rows.
+    let checkpoint = if final_report.is_none() {
+        Some(read_supervisor_checkpoint(&repo, &run_id))
+    } else {
+        None
+    };
+    let operator_evidence = operator_evidence::project(
+        final_report.as_ref(),
+        checkpoint.as_ref().and_then(|value| value.as_ref().ok()),
+    );
     let (lifecycle, resume_gate_denial) = if final_report.is_some() {
         (SupervisorRunLifecycle::Finalized, None)
     } else {
-        match read_supervisor_checkpoint(&repo, &run_id) {
+        match checkpoint.expect("unfinished status reads checkpoint") {
             Ok(snapshot) if !snapshot.uncertain_assignments.is_empty() => {
                 let denial = GateDenial::new(
                     run_id.as_str(),
@@ -7557,6 +7574,7 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
         final_report_exists: final_report.is_some(),
         lifecycle,
         resume_gate_denial,
+        operator_evidence,
         last_heartbeat: heartbeats.last().cloned(),
         heartbeat_count: heartbeats.len(),
         operator_summary_exists: crate::run_ops::operator_summary_exists(&run_dir),

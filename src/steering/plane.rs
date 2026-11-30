@@ -239,6 +239,12 @@ impl SteeringPlane {
                 actor_id: action.request.actor.agent_id().to_string(),
                 deadline_unix_ms: action.request.deadline_unix_ms,
                 outcome: action.outcome,
+                expected_process: match &action.request.action {
+                    SteeringAction::InjectCorrectiveInput {
+                        expected_process, ..
+                    } => expected_process.clone(),
+                    _ => None,
+                },
             })
             .collect())
     }
@@ -299,6 +305,39 @@ impl SteeringPlane {
                     refusal: None,
                     steered: false,
                 });
+            }
+            if matches!(
+                existing.request.action,
+                SteeringAction::InjectCorrectiveInput {
+                    expected_process: Some(_),
+                    ..
+                }
+            ) {
+                if let Some(result) = self.with_request_process(&existing.request, None, || {
+                    append_event(
+                        journal,
+                        "ack",
+                        &payload_for_action(
+                            "ack",
+                            &existing.request,
+                            SteeringOutcome::Acknowledged,
+                            None,
+                            now_unix_ms,
+                        ),
+                    )
+                })? {
+                    result?;
+                    return Ok(
+                        accepted_ack(&existing.request, SteeringOutcome::Acknowledged)
+                            .ack()
+                            .clone(),
+                    );
+                }
+                return Ok(
+                    Self::record_process_refusal(journal, &existing.request, now_unix_ms)?
+                        .ack()
+                        .clone(),
+                );
             }
             append_event(
                 journal,
@@ -362,6 +401,30 @@ impl SteeringPlane {
     pub fn evidence(&self, run_id: &str) -> Result<Vec<SteeringEvidenceRecord>> {
         validate_identifier("run id", run_id)?;
         Ok(load_run_state(&self.repo, run_id)?.evidence)
+    }
+
+    /// Controlled mailbox fixture, never a provider application/ack receipt.
+    #[cfg(test)]
+    pub(crate) fn record_delivered_fixture(
+        &self,
+        request: &SteeringRequest,
+        now: u64,
+    ) -> Result<()> {
+        validate_request_shape(request)?;
+        with_run_journal(&self.repo, &request.run_id, |journal| {
+            append_event(
+                journal,
+                "deliver",
+                &payload_for_request(
+                    "deliver",
+                    request,
+                    SteeringOutcome::Delivered,
+                    None,
+                    None,
+                    now,
+                ),
+            )
+        })
     }
 
     /// Expire pending or delivered actions for one assignment whose deadlines passed.
@@ -449,6 +512,7 @@ impl SteeringPlane {
         &self,
         run_id: &str,
         assignment_id: &str,
+        transport_process: Option<&super::SteeringProcessGeneration>,
     ) -> Result<()> {
         validate_identifier("run id", run_id)?;
         validate_identifier("assignment id", assignment_id)?;
@@ -458,6 +522,15 @@ impl SteeringPlane {
             for action in state.actions.values() {
                 if action.request.assignment_id != assignment_id {
                     continue;
+                }
+                if let SteeringAction::InjectCorrectiveInput {
+                    expected_process: Some(expected),
+                    ..
+                } = &action.request.action
+                {
+                    if transport_process != Some(expected) {
+                        continue;
+                    }
                 }
                 if !matches!(
                     action.outcome,
@@ -572,6 +645,163 @@ impl SteeringPlane {
     }
 
     fn deliver_and_record(
+        &self,
+        journal: &mut crate::state_journal::AuthenticatedStateJournal<
+            crate::steering::evidence::SteeringJournalSpec,
+        >,
+        request: &SteeringRequest,
+        now_unix_ms: u64,
+    ) -> Result<SteeringDecision> {
+        if let SteeringAction::InjectCorrectiveInput {
+            expected_process: Some(_),
+            ..
+        } = &request.action
+        {
+            if let Some(decision) = self.with_request_process(request, None, || {
+                self.record_delivery(journal, request, now_unix_ms)
+            })? {
+                return decision;
+            }
+            return Self::record_process_refusal(journal, request, now_unix_ms);
+        }
+        // A legacy unbound request must never acquire a native process target.
+        // Provider-neutral mailboxes remain readable and usable by fake sessions.
+        if matches!(request.action, SteeringAction::InjectCorrectiveInput { .. })
+            && AgentRegistry::open(&self.repo)?
+                .inspect()?
+                .iter()
+                .any(|row| {
+                    row.process.run_id == request.run_id
+                        && row.process.task_id == request.assignment_id
+                })
+        {
+            return Self::record_process_refusal(journal, request, now_unix_ms);
+        }
+        self.record_delivery(journal, request, now_unix_ms)
+    }
+
+    fn record_process_refusal(
+        journal: &mut crate::state_journal::AuthenticatedStateJournal<
+            crate::steering::evidence::SteeringJournalSpec,
+        >,
+        request: &SteeringRequest,
+        now_unix_ms: u64,
+    ) -> Result<SteeringDecision> {
+        let refusal = SteeringRefusal::ProcessGenerationChanged;
+        append_event(
+            journal,
+            "refuse",
+            &payload_for_action(
+                "refuse",
+                request,
+                SteeringOutcome::Refused,
+                Some(refusal),
+                now_unix_ms,
+            ),
+        )?;
+        Ok(refused_ack(request, refusal))
+    }
+
+    fn with_request_process<T>(
+        &self,
+        request: &SteeringRequest,
+        transport_process: Option<&super::SteeringProcessGeneration>,
+        delivery: impl FnOnce() -> T,
+    ) -> Result<Option<T>> {
+        let SteeringAction::InjectCorrectiveInput {
+            expected_process: Some(expected),
+            ..
+        } = &request.action
+        else {
+            return Ok(None);
+        };
+        if transport_process.is_some_and(|process| process != expected) {
+            return Ok(None);
+        }
+        AgentRegistry::open(&self.repo)?
+            .with_current_assignment(&request.run_id, &request.assignment_id, |process| {
+                // Acquiring the registry lock may have waited past the deadline.
+                if current_unix_ms()? > request.deadline_unix_ms {
+                    return Ok(None);
+                }
+                if super::SteeringProcessGeneration::from_process(process) != *expected {
+                    return Ok(None);
+                }
+                // Derive current authority from this exact record, never a saved
+                // assignment binding or historically admitted role/model.
+                let Ok(authority) = process.launch_authority() else {
+                    return Ok(None);
+                };
+                if authority.category
+                    != crate::hierarchy_ledger::RoleCategory::NonDelegatingTerminalWorker
+                {
+                    return Ok(None);
+                }
+                let binding = AssignmentBinding {
+                    run_id: process.run_id.clone(),
+                    assignment_id: process.task_id.clone(),
+                    role_category: authority.category,
+                    model_capability: authority.model_capability,
+                    parent_agent_id: process.parent.clone(),
+                    kind: AssignmentKind::Execution,
+                };
+                if authorize(request, &binding).is_err() {
+                    return Ok(None);
+                }
+                Ok(Some(delivery()))
+            })
+            .map(Option::flatten)
+    }
+
+    /// Authorize a cancel/prompt write against both its authenticated request
+    /// and the actual transport's launch identity. Lock order is journal then
+    /// registry; registration/removal cannot cross the final authorized write.
+    pub(crate) fn with_process_delivery<T>(
+        &self,
+        run_id: &str,
+        assignment_id: &str,
+        action_id: &str,
+        transport_process: Option<&super::SteeringProcessGeneration>,
+        delivery: impl FnOnce() -> T,
+    ) -> Result<Option<T>> {
+        with_run_journal(&self.repo, run_id, |journal| {
+            let state = crate::steering::evidence::reconstruct(journal)?;
+            let Some(existing) = state.actions.get(action_id) else {
+                return Ok(None);
+            };
+            if existing.request.assignment_id != assignment_id
+                || existing.outcome != SteeringOutcome::Delivered
+            {
+                return Ok(None);
+            }
+            let now = current_unix_ms()?;
+            if now > existing.request.deadline_unix_ms {
+                append_event(
+                    journal,
+                    "timeout",
+                    &payload_for_action(
+                        "timeout",
+                        &existing.request,
+                        SteeringOutcome::TimedOut,
+                        None,
+                        now,
+                    ),
+                )?;
+                return Ok(None);
+            }
+            let result = if let Some(process) = transport_process {
+                self.with_request_process(&existing.request, Some(process), delivery)?
+            } else {
+                None
+            };
+            if result.is_none() {
+                Self::record_process_refusal(journal, &existing.request, now)?;
+            }
+            Ok(result)
+        })
+    }
+
+    fn record_delivery(
         &self,
         journal: &mut crate::state_journal::AuthenticatedStateJournal<
             crate::steering::evidence::SteeringJournalSpec,
@@ -819,24 +1049,17 @@ fn binding_from_registry(
     request: &SteeringRequest,
 ) -> Result<Option<AssignmentBinding>> {
     let registry = AgentRegistry::open(repo)?;
-    let live = registry.list(&crate::agent_lifecycle::AgentListFilter {
-        run_id: Some(request.run_id.clone()),
-    })?;
-    let Some(process) = live
-        .into_iter()
-        .find(|process| process.task_id == request.assignment_id)
-    else {
-        return Ok(None);
-    };
-    let authority = process.launch_authority()?;
-    Ok(Some(AssignmentBinding {
-        run_id: process.run_id,
-        assignment_id: process.task_id,
-        role_category: authority.category,
-        model_capability: authority.model_capability,
-        parent_agent_id: process.parent,
-        kind: AssignmentKind::Execution,
-    }))
+    registry.with_current_assignment(&request.run_id, &request.assignment_id, |process| {
+        let authority = process.launch_authority()?;
+        Ok(AssignmentBinding {
+            run_id: process.run_id.clone(),
+            assignment_id: process.task_id.clone(),
+            role_category: authority.category,
+            model_capability: authority.model_capability,
+            parent_agent_id: process.parent.clone(),
+            kind: AssignmentKind::Execution,
+        })
+    })
 }
 
 pub(crate) fn current_unix_ms() -> Result<u64> {

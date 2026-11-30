@@ -472,6 +472,7 @@ use acceptance::*;
 use researcher::*;
 
 mod helper_inventory;
+mod operator_evidence;
 mod reporting;
 mod target_containment;
 #[cfg(all(test, target_os = "linux"))]
@@ -3641,6 +3642,7 @@ pub struct SupervisorStatusReport {
     pub final_report_path: PathBuf,
     pub final_report_exists: bool,
     pub lifecycle: SupervisorRunLifecycle,
+    pub operator_evidence: operator_evidence::OperatorEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_gate_denial: Option<GateDenial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
