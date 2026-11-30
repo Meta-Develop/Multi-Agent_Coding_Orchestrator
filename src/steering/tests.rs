@@ -372,9 +372,14 @@ fn process_request(
         .inspect()
         .unwrap()
         .into_iter()
-        .find(|row| row.process.run_id == "run-1")
+        .find(|row| row.process.run_id == "run-1" && row.process.task_id == "task-1")
         .unwrap();
     let generation = SteeringProcessGeneration::from_process(&row.process);
+    assert_eq!(
+        crate::agent_lifecycle::process_start_time(generation.pid).unwrap(),
+        generation.process_start_time
+    );
+    assert!(generation.launch_timestamp_ms > 0);
     let mut request = operator_inject("run-1", "task-1", "act-process", now);
     request.action = SteeringAction::InjectCorrectiveInput {
         message: "bounded process correction".into(),
@@ -384,9 +389,91 @@ fn process_request(
 }
 
 #[cfg(target_os = "linux")]
+fn stale_process_generation(generation: &SteeringProcessGeneration) -> SteeringProcessGeneration {
+    let (incarnation, ticks) = generation.process_start_time.rsplit_once(':').unwrap();
+    let mut stale = generation.clone();
+    // Flip a tick instead of appending a digit, which can overflow u64 and
+    // accidentally test a malformed identity rather than a valid stale one.
+    stale.process_start_time = format!("{incarnation}:{}", ticks.parse::<u64>().unwrap() ^ 1);
+    assert_ne!(&stale, generation);
+    assert!(crate::agent_lifecycle::supported_process_start_time(
+        stale.pid,
+        &stale.process_start_time,
+    ));
+    stale
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn correction_generation_is_signed_and_missing_or_replaced_targets_refuse_before_delivery() {
-    for missing in [false, true] {
+fn correction_invalid_generation_transforms_are_denied_without_mailbox_writes() {
+    let (_temp, path) = repo();
+    let plane = SteeringPlane::open(&path).unwrap();
+    let _fixture_child = CancellationChild::registered(&path, "run-1");
+    let now = plane.current_unix_ms().unwrap();
+    let (request, generation) = process_request(&path, now);
+    let signed = plane.sign(&request).unwrap();
+    let registry = crate::agent_lifecycle::AgentRegistry::open(&path).unwrap();
+    let before = std::fs::read(registry.registry_path()).unwrap();
+    for change in [
+        "zero_pid",
+        "mismatched_pid",
+        "zero_launch_time",
+        "nil_boot",
+        "legacy",
+        "overflow_ticks",
+        "noncanonical_ticks",
+    ] {
+        let mut transformed = signed.clone();
+        let SteeringAction::InjectCorrectiveInput {
+            expected_process: Some(process),
+            ..
+        } = &mut transformed.request.action
+        else {
+            unreachable!();
+        };
+        let (incarnation, ticks) = generation.process_start_time.rsplit_once(':').unwrap();
+        match change {
+            "zero_pid" => process.pid = 0,
+            "mismatched_pid" => process.pid = generation.pid.checked_add(1).unwrap(),
+            "zero_launch_time" => process.launch_timestamp_ms = 0,
+            "nil_boot" => {
+                process.process_start_time = format!(
+                    "linux-v2:{}:00000000-0000-0000-0000-000000000000:{ticks}",
+                    generation.pid
+                );
+            }
+            "legacy" => process.process_start_time = "123:456".into(),
+            "overflow_ticks" => {
+                process.process_start_time = format!("{incarnation}:18446744073709551616");
+            }
+            "noncanonical_ticks" => process.process_start_time = format!("{incarnation}:0{ticks}"),
+            _ => unreachable!(),
+        }
+        assert!(plane.sign(&transformed.request).is_err(), "{change}");
+        assert!(
+            plane
+                .record_delivered_fixture(&transformed.request, now)
+                .is_err(),
+            "{change}"
+        );
+        let decision = plane.submit_signed(transformed, now).unwrap();
+        assert_eq!(
+            decision.refused(),
+            Some(SteeringRefusal::IllTyped),
+            "{change}"
+        );
+        assert!(!decision.ack().steered);
+    }
+    assert_eq!(std::fs::read(registry.registry_path()).unwrap(), before);
+    let reopened = SteeringPlane::open(&path).unwrap();
+    assert!(reopened.inbox("run-1", "task-1").unwrap().is_empty());
+    assert!(reopened.evidence("run-1").unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn correction_generation_is_signed_and_missing_stale_or_replaced_targets_refuse_before_delivery() {
+    for change in ["missing", "stale", "replacement"] {
         let (_temp, path) = repo();
         let plane = SteeringPlane::open(&path).unwrap();
         plane
@@ -395,23 +482,49 @@ fn correction_generation_is_signed_and_missing_or_replaced_targets_refuse_before
         let _fixture_child = CancellationChild::registered(&path, "run-1");
         let registry = crate::agent_lifecycle::AgentRegistry::open(&path).unwrap();
         let now = plane.current_unix_ms().unwrap();
-        let (request, generation) = process_request(&path, now);
-        let mut signed = plane.sign(&request).unwrap();
-        if let SteeringAction::InjectCorrectiveInput {
-            expected_process: Some(process),
-            ..
-        } = &mut signed.request.action
-        {
-            process.launch_timestamp_ms += 1;
-        }
-        assert_eq!(
-            plane.submit_signed(signed, now).unwrap().refused(),
-            Some(SteeringRefusal::Unauthenticated)
-        );
-        registry
-            .unregister(generation.pid, &generation.process_start_time)
+        let (mut request, generation) = process_request(&path, now);
+        let _other_child = CancellationChild::registered(&path, "run-other");
+        let other = registry
+            .inspect()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.process.run_id == "run-other")
             .unwrap();
-        let _replacement = (!missing).then(|| CancellationChild::registered(&path, "run-1"));
+        let other_generation = SteeringProcessGeneration::from_process(&other.process);
+        for change in ["identity", "start_time", "launch_time"] {
+            let mut signed = plane.sign(&request).unwrap();
+            if let SteeringAction::InjectCorrectiveInput {
+                expected_process: Some(process),
+                ..
+            } = &mut signed.request.action
+            {
+                match change {
+                    "identity" => *process = other_generation.clone(),
+                    "start_time" => *process = stale_process_generation(&generation),
+                    "launch_time" => process.launch_timestamp_ms += 1,
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(
+                plane.submit_signed(signed, now).unwrap().refused(),
+                Some(SteeringRefusal::Unauthenticated),
+                "{change}"
+            );
+        }
+        if change == "stale" {
+            if let SteeringAction::InjectCorrectiveInput {
+                expected_process, ..
+            } = &mut request.action
+            {
+                *expected_process = Some(stale_process_generation(&generation));
+            }
+        } else {
+            registry
+                .unregister(generation.pid, &generation.process_start_time)
+                .unwrap();
+        }
+        let _replacement =
+            (change == "replacement").then(|| CancellationChild::registered(&path, "run-1"));
         let before = std::fs::read(registry.registry_path()).unwrap();
         let decision = plane.submit(request.clone(), now).unwrap();
         assert_eq!(
@@ -446,8 +559,12 @@ fn correction_final_write_rechecks_generation_and_retains_stale_history() {
         "replacement",
         "missing",
         "stale",
+        "invalid",
+        "duplicate",
         "transport_missing",
         "transport_replaced",
+        "transport_stale",
+        "transport_invalid",
     ] {
         let (_temp, path) = repo();
         let plane = SteeringPlane::open(&path).unwrap();
@@ -459,7 +576,11 @@ fn correction_final_write_rechecks_generation_and_retains_stale_history() {
         let now = plane.current_unix_ms().unwrap();
         let (request, generation) = process_request(&path, now);
         assert_eq!(
-            plane.submit(request, now).unwrap().ack().outcome,
+            plane
+                .submit_signed(plane.sign(&request).unwrap(), now)
+                .unwrap()
+                .ack()
+                .outcome,
             SteeringOutcome::Delivered
         );
         // Polling the mailbox is not the final delivery authority.
@@ -477,24 +598,32 @@ fn correction_final_write_rechecks_generation_and_retains_stale_history() {
                     replacement = Some(CancellationChild::registered(&path, "run-1"));
                 }
             }
-            "stale" => {
+            "stale" | "invalid" => {
                 let mut state: serde_json::Value =
                     serde_json::from_slice(&std::fs::read(registry.registry_path()).unwrap())
                         .unwrap();
-                state["processes"][0]["process_start_time"] =
-                    json!(format!("{}0", generation.process_start_time));
+                state["processes"][0]["process_start_time"] = json!(if change == "stale" {
+                    stale_process_generation(&generation).process_start_time
+                } else {
+                    "123:456".into()
+                });
                 std::fs::write(
                     registry.registry_path(),
                     serde_json::to_vec(&state).unwrap(),
                 )
                 .unwrap();
             }
+            "duplicate" => replacement = Some(CancellationChild::registered(&path, "run-1")),
             _ => {}
         }
         let registry_before = std::fs::read(registry.registry_path()).unwrap();
         let mut transport = generation.clone();
         if change == "transport_replaced" {
             transport.launch_timestamp_ms += 1;
+        } else if change == "transport_stale" {
+            transport = stale_process_generation(&generation);
+        } else if change == "transport_invalid" {
+            transport.process_start_time = "123:456".into();
         }
         let mut writes = 0;
         let result = plane
