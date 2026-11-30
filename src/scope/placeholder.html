@@ -2415,6 +2415,9 @@ function pageFromLocation(location) {
             var parent = event.parent ? scopedNodeId(contextForRun.scope, event.parent) : null;
             var gate = newNode(subjectId, gateLabel(detail), "gate", parent,
               gateStatus(detail), index, contextForRun);
+            // Standalone gates are subjects too; replacement must retain root evidence.
+            gate.rawId = String(event.node);
+            gate.rootSubject = Boolean(subject && subject.rootSubject) || event.role === "root";
             gate.parentRaw = event.parent || null;
             nodes.set(subjectId, gate);
             return gate;
