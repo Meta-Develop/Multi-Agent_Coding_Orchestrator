@@ -1,5 +1,5 @@
 {
-  "producer_commit": "9a556058642132cdcfdaa251a5dc1ccda42af26c",
+  "producer_commit": "ab7457f0a2f0339bb63a362670eac339134800f4",
   "capabilities": {
     "start": "operator_task_or_bound_public_github_issue_immutable_snapshot",
     "cancel": "stop_only_this_run_unit_and_its_cgroup",
@@ -42,17 +42,18 @@
         "runtime": "codex",
         "source_report_success": true
       },
-      "maco_observed_at": 1796017687.4213722,
-      "native_run_id": "wb-3cd840f270154babb4dc8c48227aa066",
-      "observed_at": 1796017686.2017019,
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "maco_observed_at": 1796024248.7226646,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024248.722087,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "service_result": "success",
       "state": "exited",
       "sub_state": "exited",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-3cd840f270154babb4dc8c48227aa066-1.service"
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "preview": {
@@ -102,8 +103,8 @@
       "native_validation_binding_status": "not_required",
       "native_validation_evidence_status": "skipped",
       "native_validation_status": "skipped",
-      "preview_id": "p-6b7497e1dac926ea6779897e90fe6b20d66c375a7b9152c95abbddfd82784fd7",
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "preview_id": "p-82ecf5f1d8e5c9edd641d048769bb2be725bf363492759d05295976ec2950b7d",
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "source_binding": {
         "agent_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "agent_id": "worker-1",
@@ -131,6 +132,7 @@
         }
       ]
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "apply": {
@@ -150,17 +152,18 @@
     "ok": true,
     "result": {
       "applied": true,
-      "attempt_id": "attempt-05742f6cd790460db4e26db3bed49ccc",
+      "attempt_id": "attempt-292de84f53dd4184b8824544d6eb46f9",
       "candidate_validation_status": "passed",
       "command_exit_code": 0,
       "native_status": "applied",
-      "preview_id": "p-6b7497e1dac926ea6779897e90fe6b20d66c375a7b9152c95abbddfd82784fd7",
-      "receipt": "attempt-05742f6cd790460db4e26db3bed49ccc.receipt.json",
+      "preview_id": "p-82ecf5f1d8e5c9edd641d048769bb2be725bf363492759d05295976ec2950b7d",
+      "receipt": "attempt-292de84f53dd4184b8824544d6eb46f9.receipt.json",
       "review_binding_status": "matched",
       "review_bound": true,
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "state": "observed"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "review": {
@@ -189,17 +192,18 @@
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796017700.0639756,
-      "native_run_id": "wb-00d46ff593c54fb6a4853a45c0c91711",
-      "observed_at": 1796017699.6571724,
-      "run_id": "wb-00d46ff593c54fb6a4853a45c0c91711",
+      "maco_observed_at": 1796024261.855025,
+      "native_run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
+      "observed_at": 1796024256.3635495,
+      "run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
       "service_result": "success",
       "state": "running",
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-00d46ff593c54fb6a4853a45c0c91711-1.service"
+      "unit": "maco-workbench-5e6a9e44e6274391a9101704cffec7de-1.service"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "integrity_stop": {
@@ -231,17 +235,18 @@
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796017700.0672443,
-      "native_run_id": "wb-3cd840f270154babb4dc8c48227aa066",
-      "observed_at": 1796017700.0669165,
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "maco_observed_at": 1796024261.8582172,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024261.8578947,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "service_result": "exit-code",
       "state": "failed",
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-3cd840f270154babb4dc8c48227aa066-1.service"
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "retry_denied": {
@@ -263,6 +268,7 @@
       "message": "Only terminal runs with a MACO resumable finalization checkpoint can retry."
     },
     "ok": false,
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "resumable_status": {
@@ -294,17 +300,18 @@
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796017700.8942816,
-      "native_run_id": "wb-3cd840f270154babb4dc8c48227aa066",
-      "observed_at": 1796017700.350673,
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "maco_observed_at": 1796024263.3777251,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024262.2588243,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "service_result": "exit-code",
       "state": "failed",
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-3cd840f270154babb4dc8c48227aa066-1.service"
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "retry": {
@@ -336,17 +343,18 @@
         "runtime": null,
         "source_report_success": null
       },
-      "maco_observed_at": 1796017702.2126827,
-      "native_run_id": "wb-3cd840f270154babb4dc8c48227aa066",
-      "observed_at": 1796017701.6244962,
-      "run_id": "wb-3cd840f270154babb4dc8c48227aa066",
+      "maco_observed_at": 1796024263.7310624,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024263.5033338,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
       "service_result": "success",
       "state": "running",
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-3cd840f270154babb4dc8c48227aa066-2.service"
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-2.service"
     },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
     "version": 1
   },
   "planning_status": {
@@ -378,17 +386,18 @@
         "runtime": "codex",
         "source_report_success": false
       },
-      "maco_observed_at": 1796017707.5037107,
-      "native_run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af",
-      "observed_at": 1796017705.53726,
-      "run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af",
+      "maco_observed_at": 1796024263.8417356,
+      "native_run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+      "observed_at": 1796024263.8410363,
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
       "service_result": "exit-code",
       "state": "failed",
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-6c908ea2a7b849c3b23adcf85e2545af-1.service"
+      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-1.service"
     },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
     "version": 1
   },
   "questions": {
@@ -412,7 +421,7 @@
       "questions": [
         {
           "kind": "planning_clarification",
-          "native_run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af",
+          "native_run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
           "observations": [
             {
               "assignment_id": "plan-1",
@@ -421,18 +430,19 @@
             }
           ],
           "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate.",
-          "question_id": "pq-9c728a2458444fc4527b15e3828d97ee920af19aba21b2dbc60a577e49bd2539"
+          "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5"
         }
       ],
-      "run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af"
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09"
     },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
     "version": 1
   },
   "answer_request": {
     "command": "answer",
-    "run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af",
+    "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
     "request_id": "fixture-answer",
-    "question_id": "pq-9c728a2458444fc4527b15e3828d97ee920af19aba21b2dbc60a577e49bd2539",
+    "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5",
     "answer": {
       "confirmed": true,
       "paths": ["src/lib.rs", "tests/test_parser.py"],
@@ -468,19 +478,20 @@
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796017708.9539266,
-      "native_run_id": "wb-6d23c0c5a18a43b098963df0b29f3c98",
-      "observed_at": 1796017708.5115364,
+      "maco_observed_at": 1796024264.1970801,
+      "native_run_id": "wb-9f6d7e654cbc4d4cb2ee525cff26e950",
+      "observed_at": 1796024264.0387163,
       "outcome": "new_attempt_observation",
-      "question_id": "pq-9c728a2458444fc4527b15e3828d97ee920af19aba21b2dbc60a577e49bd2539",
-      "run_id": "wb-6c908ea2a7b849c3b23adcf85e2545af",
+      "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5",
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
       "service_result": "success",
       "state": "running",
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-6c908ea2a7b849c3b23adcf85e2545af-2.service"
+      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-2.service"
     },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
     "version": 1
   },
   "issue_status": {
@@ -517,17 +528,18 @@
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796017709.946528,
-      "native_run_id": "wb-9b40eb705c624bb4b91171fc9e40b674",
-      "observed_at": 1796017709.4746082,
-      "run_id": "wb-9b40eb705c624bb4b91171fc9e40b674",
+      "maco_observed_at": 1796024264.3107536,
+      "native_run_id": "wb-d125513466754a7b9f6955e16bbdb240",
+      "observed_at": 1796024264.2051282,
+      "run_id": "wb-d125513466754a7b9f6955e16bbdb240",
       "service_result": "success",
       "state": "running",
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-9b40eb705c624bb4b91171fc9e40b674-1.service"
+      "unit": "maco-workbench-d125513466754a7b9f6955e16bbdb240-1.service"
     },
+    "service_id": "s-8d7e142be82b1162c4f333ed57f248731af68d48612e194136f9a26e6453fab6",
     "version": 1
   }
 }
