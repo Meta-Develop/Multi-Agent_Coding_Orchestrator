@@ -1,6 +1,6 @@
 //! Bounded projections from the Sessions producer and its Inbox extension.
 //! No raw reports, command argv, journal text, or service diagnostic strings.
-use super::{run_id, token};
+use super::{evidence::CorrectionTarget, run_id, token};
 use serde::{Deserialize, Serialize};
 
 pub(super) fn hash_id(value: &str, prefix: &str) -> bool {
@@ -66,7 +66,7 @@ pub struct IssueSnapshot {
     id: u64,
     url: String,
     updated_at: String,
-    sha256: String,
+    pub(super) sha256: String,
 }
 impl IssueSnapshot {
     pub(super) fn valid(&self) -> bool {
@@ -232,6 +232,10 @@ impl CandidatePreview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionOutcome {
     pub run_id: String,
+    native_run_id: Option<String>,
+    assignment_id: Option<String>,
+    action_id: Option<String>,
+    target: Option<CorrectionTarget>,
     state: String,
     command_exit_code: Option<i32>,
     applied: Option<bool>,
@@ -245,6 +249,34 @@ pub struct ActionOutcome {
     outcome: Option<String>,
 }
 impl ActionOutcome {
+    pub(super) fn valid_correction(&self, assignment: &str, target: &CorrectionTarget) -> bool {
+        self.valid()
+            && self.applied.is_none()
+            && self.preview_id.is_none()
+            && self.review_bound.is_none()
+            && self.native_status.is_none()
+            && self.candidate_validation_status.is_none()
+            && self.target.as_ref() == Some(target)
+            && self.native_run_id.as_ref() == Some(&target.native_run_id)
+            && self.assignment_id.as_deref() == Some(assignment)
+            && self.action_id.as_deref().is_some_and(token)
+            && ["observed", "dispatch_uncertain"].contains(&self.state.as_str())
+            && self.evidence_available.is_some()
+            && self.steered.is_some()
+            && self.outcome.as_deref().is_some_and(|s| {
+                [
+                    "pending",
+                    "delivered",
+                    "acknowledged",
+                    "refused",
+                    "timed_out",
+                    "lost_child",
+                    "unknown",
+                ]
+                .contains(&s)
+            })
+    }
+
     pub(super) fn valid(&self) -> bool {
         ["observed", "dispatch_uncertain", "not_started"].contains(&self.state.as_str())
             && [
@@ -265,8 +297,7 @@ impl ActionOutcome {
                     && self.review_binding_status.as_deref() == Some("matched")
                     && self.candidate_validation_status.as_deref() == Some("passed")))
             && (self.steered != Some(true)
-                || (self.state == "observed"
-                    && self.evidence_available == Some(true)
+                || (self.evidence_available == Some(true)
                     && self.outcome.as_deref() == Some("acknowledged")))
     }
 }

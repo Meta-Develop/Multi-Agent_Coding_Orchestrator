@@ -1022,3 +1022,66 @@ describe('session boundary and outcomes', () => {
     ).toBe('Service completed successfully')
   })
 })
+
+it('submits an ordinary explicitly scoped issue with exact task bytes and confirmation', async () => {
+  const user = userEvent.setup()
+  mount()
+  await ready()
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Work source' }),
+    'issue',
+  )
+  await user.type(
+    screen.getByRole('textbox', { name: 'GitHub owner' }),
+    'Example',
+  )
+  await user.type(
+    screen.getByRole('textbox', { name: 'Repository' }),
+    'Project',
+  )
+  await user.type(
+    screen.getByRole('spinbutton', { name: 'Issue number' }),
+    '43',
+  )
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Provide explicit scope and task for this issue',
+    }),
+  )
+  const task = 'Fix the parser within the confirmed files.\n日本語\t'
+  // Preserve literal whitespace rather than treating task bytes as key presses.
+  const { fireEvent } = await import('@testing-library/react')
+  fireEvent.change(
+    screen.getByRole('textbox', { name: 'Issue implementation task' }),
+    { target: { value: task } },
+  )
+  fireEvent.change(
+    screen.getByRole('textbox', {
+      name: 'Issue tracked paths (one per line, 1–16)',
+    }),
+    { target: { value: 'src/parser.rs\ntests/parser.rs' } },
+  )
+  await user.type(
+    screen.getByRole('textbox', { name: 'Issue verification target' }),
+    'tests/parser.rs',
+  )
+  expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+  await user.click(
+    screen.getByRole('checkbox', {
+      name: 'Confirm this issue task, paths and verification target for normal native admission.',
+    }),
+  )
+  await user.click(screen.getByRole('button', { name: 'Start session' }))
+  await waitFor(() =>
+    expect(requests().filter((r) => r.command === 'start')).toHaveLength(1),
+  )
+  expect(requests().find((r) => r.command === 'start')).toMatchObject({
+    issue: { owner: 'Example', repo: 'Project', number: 43 },
+    scope: {
+      confirmed: true,
+      paths: ['src/parser.rs', 'tests/parser.rs'],
+      verification_target: 'tests/parser.rs',
+      task,
+    },
+  })
+})

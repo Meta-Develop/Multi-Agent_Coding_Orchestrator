@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 #[path = "session_client_actions.rs"]
 mod actions;
 use actions::*;
+#[path = "session_client_evidence.rs"]
+mod evidence;
+use evidence::*;
 use std::io::Read;
 #[cfg(all(test, unix))]
 use std::process::Command;
@@ -63,6 +66,8 @@ pub enum SessionRequest {
         task: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         issue: Option<Issue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<PlanningAnswer>,
     },
     Questions {
         run_id: String,
@@ -85,6 +90,7 @@ pub enum SessionRequest {
         request_id: String,
         assignment_id: String,
         text: String,
+        target: CorrectionTarget,
     },
     Answer {
         run_id: String,
@@ -193,8 +199,10 @@ impl SessionRequest {
                 request_id,
                 task,
                 issue,
+                scope,
             } => {
                 token(request_id)
+                    && scope.as_ref().is_none_or(|s| issue.is_some() && s.valid())
                     && match (task, issue) {
                         (Some(text), None) => {
                             !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536
@@ -222,6 +230,7 @@ impl SessionRequest {
                 request_id,
                 assignment_id,
                 text,
+                target,
             } => {
                 run_id(id)
                     && token(request_id)
@@ -229,6 +238,8 @@ impl SessionRequest {
                     && !text.trim().is_empty()
                     && !text.contains('\0')
                     && text.len() <= 4096
+                    && target.valid()
+                    && &target.run_id == id
             }
             Self::Answer {
                 run_id: id,
@@ -294,12 +305,25 @@ pub struct MacoStatus {
     pub final_report_exists: Option<bool>,
     pub source_report_success: Option<bool>,
     pub runtime: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "evidence::present_evidence",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operator_evidence: Option<Option<OperatorEvidence>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_gate_denial: Option<CheckpointDenial>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_next_action: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRun {
     pub run_id: String,
     pub native_run_id: Option<String>,
     pub freshness: Option<String>,
+    pub snapshot_generation: Option<String>,
+    pub correction_target: Option<CorrectionTarget>,
+    pub correction: Option<CorrectionAvailability>,
     pub observed_at: Option<f64>,
     pub maco_observed_at: Option<f64>,
     pub enrichment_discarded: Option<String>,
@@ -376,7 +400,7 @@ enum WireResult {
     Run(Box<SessionRun>),
     Questions(PlanningQuestions),
     Preview(Box<CandidatePreview>),
-    Action(ActionOutcome),
+    Action(Box<ActionOutcome>),
     List {
         runs: Vec<SessionRun>,
         next_after: Option<String>,
@@ -456,6 +480,9 @@ fn decode(
             "retry_unavailable" => "Safe finalization is unavailable. The service requires a terminal run and an authenticated resumable checkpoint. Never resume an unverifiable checkpoint.",
             "stale_question" | "already_answered" => "The planning question changed or was already answered. Refresh questions and confirm the current scope.",
             "invalid_answer" | "invalid_scope" | "planning_scope_mismatch" | "planning_verification_missing" => "The service declined the scoped answer. Confirm existing tracked files and a native verification target; no gate override is available.",
+            "invalid_request" | "invalid_fields" | "unsupported_command" => "The service refused this request or does not support this contract. No older request form will be substituted.",
+            "changed_repository" => "The repository changed during scoped planning. No service was submitted; inspect it before confirming a new task.",
+            "stale_correction_target" => "The correction target changed. Refresh status and select an eligible assignment again; the previous request was refused.",
             "steering_unavailable" | "runtime_unsupported" => "No exact eligible live Grok ACP Worker could consume this correction. Native agent questions and gate approvals are unavailable.",
             "changed_evidence" | "changed_head" | "changed_branch" | "unknown_preview" | "apply_unavailable" => "The reviewed candidate or its authority is unavailable or changed. Refresh the preview and explicitly confirm its new identity.",
             "native_unsupported" | "source_unavailable" | "preview_unavailable" | "review_unavailable" | "planning_unavailable" => "The installed service cannot provide the required authenticated native evidence. Use the prepared operator tools to investigate.",
@@ -498,6 +525,11 @@ fn decode(
             | "invalid_scope"
             | "planning_scope_mismatch"
             | "planning_verification_missing"
+            | "invalid_request"
+            | "invalid_fields"
+            | "unsupported_command"
+            | "changed_repository"
+            | "stale_correction_target"
             | "steering_unavailable"
             | "runtime_unsupported"
             | "changed_evidence"
@@ -539,6 +571,11 @@ fn decode(
                         | "invalid_scope"
                         | "planning_scope_mismatch"
                         | "planning_verification_missing"
+                        | "invalid_request"
+                        | "invalid_fields"
+                        | "unsupported_command"
+                        | "changed_repository"
+                        | "stale_correction_target"
                         | "steering_unavailable"
                         | "runtime_unsupported"
                         | "changed_evidence"
@@ -627,13 +664,19 @@ fn decode(
             && value.preview_id.as_ref() == Some(preview_id)
             && value.valid() =>
         {
-            action = Some(value);
+            action = Some(*value);
             vec![]
         }
-        (SessionRequest::Correction { run_id: id, .. }, Some(WireResult::Action(value)))
-            if &value.run_id == id && value.valid() =>
-        {
-            action = Some(value);
+        (
+            SessionRequest::Correction {
+                run_id: id,
+                assignment_id,
+                target,
+                ..
+            },
+            Some(WireResult::Action(value)),
+        ) if &value.run_id == id && value.valid_correction(assignment_id, target) => {
+            action = Some(*value);
             vec![]
         }
         (
@@ -669,7 +712,8 @@ fn decode(
         _ => return Err(bad_response()),
     };
     for run in &runs {
-        if !run_id(&run.run_id)
+        if !evidence::valid_run(run)
+            || !run_id(&run.run_id)
             || run.native_run_id.as_ref().is_some_and(|id| !run_id(id))
             || run.issue.as_ref().is_some_and(|i| !i.valid())
             || run.persistence.as_ref().is_some_and(|p| !p.valid())
@@ -861,6 +905,242 @@ pub async fn session_request(
 }
 
 #[cfg(test)]
+fn operator_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!("../../src/lib/sessions.operator.fixture.json")).unwrap()
+}
+
+#[cfg(test)]
+mod operator_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pinned_operator_envelopes_preserve_public_status_bounded_progress_and_denial() {
+        let f = operator_fixture();
+        assert_eq!(
+            f["producer_commit"],
+            "e1110ca4b3c59f5027d0bb85bafa38b4746bed06"
+        );
+        for name in [
+            "live",
+            "refreshed",
+            "ineligible",
+            "denied",
+            "reviews",
+            "bounded",
+        ] {
+            let raw = &f[name];
+            let request = SessionRequest::Status {
+                run_id: raw["result"]["run_id"].as_str().unwrap().into(),
+            };
+            let decoded = decode(&serde_json::to_vec(raw).unwrap(), Some(0), &request).unwrap();
+            let safe = serde_json::to_value(decoded).unwrap();
+            for key in [
+                "run_id",
+                "native_run_id",
+                "attempt",
+                "state",
+                "terminal",
+                "snapshot_generation",
+                "correction_target",
+                "correction",
+            ] {
+                assert_eq!(safe["runs"][0][key], raw["result"][key], "{name}: {key}");
+            }
+            for (key, value) in raw["result"]["maco"].as_object().unwrap() {
+                assert_eq!(&safe["runs"][0]["maco"][key], value, "{name}: maco.{key}");
+            }
+        }
+        let decoded = decode(
+            &serde_json::to_vec(&f["saved"]).unwrap(),
+            Some(0),
+            &SessionRequest::List {
+                after: None,
+                limit: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(decoded.runs[0].freshness.as_deref(), Some("saved_snapshot"));
+        let request: SessionRequest =
+            serde_json::from_value(f["correction_request"].clone()).unwrap();
+        let failure =
+            decode(&serde_json::to_vec(&f["stale"]).unwrap(), Some(1), &request).unwrap_err();
+        assert_eq!(failure.code, "stale_correction_target");
+        assert!(!failure.ambiguous);
+    }
+
+    #[test]
+    fn correction_receipts_require_exact_original_target_and_native_ack() {
+        let f = operator_fixture();
+        let request: SessionRequest =
+            serde_json::from_value(f["correction_request"].clone()).unwrap();
+        for name in ["delivered", "acknowledged"] {
+            let result = decode(&serde_json::to_vec(&f[name]).unwrap(), Some(0), &request).unwrap();
+            let safe = serde_json::to_value(result).unwrap();
+            assert_eq!(safe["action"]["target"], f["correction_request"]["target"]);
+            assert_eq!(safe["action"]["steered"], json!(name == "acknowledged"));
+        }
+        for (pointer, value) in [
+            ("/result/assignment_id", json!("other-worker")),
+            (
+                "/result/native_run_id",
+                json!(format!("wb-{}", "f".repeat(32))),
+            ),
+            (
+                "/result/target/snapshot_generation",
+                f["refreshed"]["result"]["snapshot_generation"].clone(),
+            ),
+            ("/result/steered", json!(true)),
+            ("/result/outcome", json!("arbitrary")),
+        ] {
+            let mut raw = f["delivered"].clone();
+            *raw.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).is_err(),
+                "{pointer}"
+            );
+        }
+        // The authoritative native ack can outlive uncertain dispatch bookkeeping.
+        let mut uncertain = f["acknowledged"].clone();
+        uncertain["result"]["state"] = json!("dispatch_uncertain");
+        assert!(decode(&serde_json::to_vec(&uncertain).unwrap(), Some(0), &request).is_ok());
+        // A changed current status must not reinterpret the request's original ID.
+        let mut changed = f["correction_request"].clone();
+        changed["target"] = f["refreshed"]["result"]["correction_target"].clone();
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(decode(
+            &serde_json::to_vec(&f["acknowledged"]).unwrap(),
+            Some(0),
+            &changed
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn bounded_evidence_and_qualification_fail_closed_without_leaking_prose() {
+        let f = operator_fixture();
+        let request = SessionRequest::Status {
+            run_id: f["reviews"]["result"]["run_id"].as_str().unwrap().into(),
+        };
+        for (pointer, value) in [
+            ("/result/maco/operator_evidence/version", json!(2)),
+            (
+                "/result/maco/operator_evidence/progress/source",
+                json!("text_log"),
+            ),
+            (
+                "/result/maco/operator_evidence/independent_review/0/qualified",
+                json!(false),
+            ),
+            (
+                "/result/maco/operator_evidence/independent_review/0/auditor_id",
+                json!("a".repeat(513)),
+            ),
+            ("/result/correction_target/attempt", json!(2)),
+            (
+                "/result/correction_target/issue_sha256",
+                json!("a".repeat(64)),
+            ),
+            (
+                "/result/maco/resume_gate_denial/retryability",
+                json!("retryable"),
+            ),
+        ] {
+            let mut raw = f["reviews"].clone();
+            *raw.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).is_err(),
+                "{pointer}"
+            );
+        }
+        let mut too_many = f["bounded"].clone();
+        let rows = too_many["result"]["maco"]["operator_evidence"]["independent_review"]
+            .as_array_mut()
+            .unwrap();
+        rows.push(rows[0].clone());
+        assert!(decode(&serde_json::to_vec(&too_many).unwrap(), Some(0), &request).is_err());
+        let mut raw = f["reviews"].clone();
+        raw["result"]["maco"]["operator_evidence"]["reviewer_prose"] = json!("PRIVATE");
+        let safe = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
+        assert!(!serde_json::to_string(&safe).unwrap().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn older_service_missing_evidence_differs_from_explicit_native_unavailability() {
+        let f = operator_fixture();
+        let mut raw = f["denied"].clone();
+        let request = SessionRequest::Status {
+            run_id: raw["result"]["run_id"].as_str().unwrap().into(),
+        };
+        for key in ["snapshot_generation", "correction", "correction_target"] {
+            raw["result"].as_object_mut().unwrap().remove(key);
+        }
+        for key in [
+            "operator_evidence",
+            "resume_gate_denial",
+            "supported_next_action",
+        ] {
+            raw["result"]["maco"].as_object_mut().unwrap().remove(key);
+        }
+        let old = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
+        assert!(serde_json::to_value(old).unwrap()["runs"][0]["maco"]
+            .get("operator_evidence")
+            .is_none());
+        raw["result"]["maco"]["operator_evidence"] = serde_json::Value::Null;
+        let native = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
+        assert_eq!(
+            serde_json::to_value(native).unwrap()["runs"][0]["maco"]["operator_evidence"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn ordinary_scoped_issue_encodes_exact_task_and_rejects_unconfirmed_or_task_scope() {
+        let f = operator_fixture();
+        let request: SessionRequest = serde_json::from_value(f["scoped_request"].clone()).unwrap();
+        let mut expected = f["scoped_request"].clone();
+        expected["version"] = json!(1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&request.encode().unwrap()).unwrap(),
+            expected
+        );
+        decode(
+            &serde_json::to_vec(&f["scoped_start"]).unwrap(),
+            Some(0),
+            &request,
+        )
+        .unwrap();
+        for (pointer, value) in [
+            ("/scope/confirmed", json!(false)),
+            ("/scope/paths", json!(["../x"])),
+            ("/scope/verification_target", json!("elsewhere.rs")),
+            ("/scope/task", json!("雪".repeat(1366))),
+        ] {
+            let mut raw = f["scoped_request"].clone();
+            *raw.pointer_mut(pointer).unwrap() = value;
+            assert!(serde_json::from_value::<SessionRequest>(raw)
+                .unwrap()
+                .encode()
+                .is_err());
+        }
+        let mut raw = f["scoped_request"].clone();
+        raw.as_object_mut().unwrap().remove("issue");
+        raw["task"] = json!("task");
+        assert!(serde_json::from_value::<SessionRequest>(raw)
+            .unwrap()
+            .encode()
+            .is_err());
+    }
+}
+
+#[cfg(test)]
+fn test_correction_target(id: &str) -> serde_json::Value {
+    let mut target = operator_fixture()["live"]["result"]["correction_target"].clone();
+    target["run_id"] = id.into();
+    target
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -948,6 +1228,7 @@ mod tests {
         let start = SessionRequest::Start {
             request_id: "stable-1".into(),
             task: Some("data; $(never executed)".into()),
+            scope: None,
             issue: None,
         };
         let value: serde_json::Value = serde_json::from_slice(&start.encode().unwrap()).unwrap();
@@ -958,6 +1239,7 @@ mod tests {
         assert!(SessionRequest::Start {
             request_id: "x".into(),
             task: Some("a".repeat(65537)),
+            scope: None,
             issue: None
         }
         .encode()
@@ -965,6 +1247,7 @@ mod tests {
         assert!(SessionRequest::Start {
             request_id: "x".into(),
             task: Some("task".into()),
+            scope: None,
             issue: Some(Issue {
                 owner: "Owner".into(),
                 repo: "Repo".into(),
@@ -1009,6 +1292,7 @@ mod tests {
             &SessionRequest::Start {
                 request_id: "x".into(),
                 task: Some("t".into()),
+                scope: None,
                 issue: None,
             },
         )
@@ -1070,7 +1354,7 @@ mod tests {
         for value in [
             json!({"command":"questions", "run_id":id}),
             json!({"command":"preview", "run_id":id,"assignment_id":"worker-1"}),
-            json!({"command":"correction", "run_id":id,"assignment_id":"worker-1","request_id":"fix-1","text":"Bounded goal data"}),
+            json!({"command":"correction", "run_id":id,"assignment_id":"worker-1","request_id":"fix-1","text":"Bounded goal data","target":test_correction_target(id)}),
             json!({"command":"review", "run_id":id,"assignment_id":"worker-1","request_id":"review-1"}),
             json!({"command":"retry", "run_id":id,"request_id":"retry-1"}),
             json!({"command":"apply", "run_id":id,"preview_id":fixture["preview"]["result"]["preview_id"],"request_id":"apply-1"}),
@@ -1086,7 +1370,7 @@ mod tests {
         }
         for value in [
             json!({"command":"apply","run_id":id,"preview_id":"fresh","request_id":"x"}),
-            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097)}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097),"target":test_correction_target(id)}),
             json!({"command":"answer","run_id":id,"request_id":"x","question_id":"pq-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","answer":{"confirmed":true,"paths":["../secret"],"verification_target":"../secret","task":"task"}}),
             json!({"command":"answer","run_id":id,"request_id":"x","question_id":"pq-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","answer":{"confirmed":false,"paths":["src/lib.rs"],"verification_target":"src/lib.rs","task":"task"}}),
         ] {
