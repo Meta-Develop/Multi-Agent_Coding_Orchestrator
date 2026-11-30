@@ -196,7 +196,7 @@ a filename, or the task. An omitted check retains the literal-file contract path
 a general code fix cannot claim to be a literal append.
 
 The supported deterministic adapters are deliberately narrow: an absolute real
-Cargo executable followed by `test --offline --lib module::filter`, or absolute
+Cargo executable followed by `test --offline --locked --lib module::filter`, or absolute
 Python 3 followed by `-I -B exact/target.py`. The Python target must equal the
 confirmed verification target; Cargo requires an existing Rust target and a
 module-qualified filter naming the target file stem (or its `_tests` module alias). Cargo must actually report at least one passing test;
@@ -218,18 +218,69 @@ return `native_unsupported` with an upgrade instruction. The native request is:
 {"kind":"bounded_code_change","version":1,"paths":["src/review.rs"],"verification_target":"src/review.rs","task":"Fix the confirmed regression and its inline test.","command_sha256":"<exact configured command SHA-256>","validation_policy":"/private/operator/validation-policy.json"}
 ```
 
+Rust policies must explicitly declare a standalone public dependency bundle;
+there is no discovery or mounting of an operator's Cargo/Rustup home or shared
+cache. For example (hash placeholders must be replaced with actual SHA-256):
+
+```json
+{"version":1,"commands":["/var/lib/maco/public-inputs/rust/toolchain/bin/cargo test --offline --locked --lib review::tests"],"cargo_dependencies":{"root":"/var/lib/maco/public-inputs/rust","non_sensitive":true,"manifest_sha256":"<SHA-256 of exact manifest.json bytes>"}}
+```
+
+The bundle's `manifest.json` has the exact shape
+`{"files":{"vendor/crate/file":{"sha256":"<file SHA-256>","executable":false},"toolchain/bin/cargo":{"sha256":"<file SHA-256>","executable":true}}}`.
+List every required regular file in a `cargo vendor --locked` directory (including
+`.cargo-checksum.json` files), plus the native Cargo, rustc, rustdoc and complete
+relocatable toolchain/sysroot under `toolchain/`. Include native build tools and
+libraries needed by the selected crate: `toolchain/bin` is first in PATH, and
+`toolchain/lib/pkgconfig`, `toolchain/lib`, `toolchain/include` provide the explicit
+pkg-config, library and header search paths. For this repository that closure must
+also satisfy native dependencies such as D-Bus; a registry cache alone is
+insufficient. Relocatable `.pc` files and any compiler/tool wrappers must be
+reviewed and pinned in the same manifest. Cargo must be the exact
+`toolchain/bin/cargo` in this bundle; Rustup proxies and script wrappers do not
+qualify. Preparing/vendoring this public closure is a separate operator action,
+never an action inferred from a candidate or performed by this service. The
+operator must review every listed file as non-sensitive before setting
+`non_sensitive:true`. No host configs, credential files, sockets or caches belong
+in the bundle. Paths must be canonical, outside the repository and ambient home;
+symlinks and special files are refused. The manifest is limited to 16 MiB and
+65,536 files, each at most 256 MiB and together at most 2 GiB.
+
+Admission reacquires the manifest and all file hashes. Before dispatch the parent
+copies only those pinned bytes into a fresh private directory, mounts the copy
+read-only, and selects its native toolchain explicitly. Private Git control files
+are also read-only to the target, preventing it from injecting Git config or hooks
+into the parent's subsequent integrity capture. Cargo gets private
+`CARGO_HOME`, `CARGO_TARGET_DIR`, HOME and TMP, cleared inherited compiler/wrapper
+variables, and a parent-generated `--config` selecting the pinned vendored source.
+The candidate must contain a lockfile and the approved argv must include both
+`--offline` and `--locked`. No writable shared dependency or target cache is
+exposed. Python policies omit `cargo_dependencies`. Existing Rust declarations
+must be reauthored against this policy format and locked argv.
+
 The emitted typed contract binds the base HEAD/tree, exact assignment roles and
 task hashes, proposed files and target, policy bytes, command identity, direct
 argv and executable bytes. Native loading and scheduler admission reacquire and
 check that evidence; stale base/policy or a missing/mismatched declaration denies
-dispatch. This is a declaration of a check that must run, never a successful
+dispatch. Clean-base checks ignore only the established untracked runtime roots
+(such as `.maco/o2/runs`); staged/tracked runtime changes and user changes still
+deny dispatch. Only notes beginning with `maco-preclaim-v1:` whose parsed
+`verification_contract.kind` is exactly `bounded_code_change` select this contract.
+This is a declaration of a check that must run, never a successful
 check receipt.
 
 After normal contained Worker execution, the parent captures the exact candidate
 under its write lease. It records an authenticated pending receipt, executes the
 named check in the existing isolated candidate validation sandbox with private
 HOME/TMP and offline containment, and records the actual exit/timeout/containment
-observation. Candidate identity and trusted policy/executable bytes are checked
+observation and materialized tree. Failed apply checks or `ApplyMode::None` refuse
+preparation. Before command dispatch, the sandbox's diff binding, tree, raw file
+bytes and executable modes must match the captured candidate; integrity is checked
+again after execution. The command uses an empty host filesystem with explicit
+read-only public OS tools and private run inputs; ambient home, credentials,
+primary repository, shared writable caches, host sockets and network are absent.
+The current isolated host view requires the native Linux backend and its public
+Nix runtime support; unavailable containment fails closed. Candidate identity and trusted policy/executable bytes are checked
 again. The receipt binds the run, contract and exact candidate; it enters the
 parent's validation evidence before independent review. Missing, stale, failed
 or unknown execution cannot authorize acceptance. Parent review still binds that
@@ -249,8 +300,27 @@ full builds and independent qualification remain separate operator work.
 
 Parent qualification can run the deliberately explicit native process fixture:
 `cargo test --offline --lib bounded_code_change_executes_positive_and_negative_isolated_test -- --ignored`.
-It executes a benign Python assertion against repaired and broken candidates in
-an isolated disposable repository, verifies the real receipts and unchanged
-primary, and checks that changing the receipt changes review binding material.
-The fixture fails if isolation is unavailable; it never substitutes a successful
-observation. It is ignored by default because it requires a qualified native host.
+It is an opt-in Python process fixture against a disposable repository; it
+constructs its receipt manually and checks review binding material. It does not
+qualify native scheduler admission, real Rust dependency resolution, authenticated
+receipt retention, independent model review, or genuine issue replay. Those
+operational paths require separate qualification. The fixture fails if isolation
+is unavailable and remains ignored by default. Focused source regressions check
+failed-apply refusal, exact materialization, runtime-aware cleanliness, typed
+contract discrimination, and dependency pinning/staging without running models
+or real projects.
+
+The opt-in Rust process fixture is
+`bounded_code_change_executes_locked_vendored_rust_fixture`. Prepare an
+owner-private external policy with exactly
+`<bundle>/toolchain/bin/cargo test --offline --locked --lib lib_tests::uses_vendored_dependency`,
+set `MACO_BOUNDED_RUST_FIXTURE_POLICY` to that policy path, and include the
+`tests/fixtures/bounded_rust/vendor` files and their exact hashes in its public
+bundle manifest along with the complete toolchain. This tiny unpublished fixture
+uses a synthetic package checksum consistent between its lockfile and vendored
+checksum file. It checks actual positive/negative Cargo observations, exact
+materialization and unchanged primary bytes; it does not fabricate a check
+observation. It remains ignored unless explicitly selected with `--ignored` and
+does not run a model or a real project. A successful fixture alone still does not
+qualify scheduler admission, native authenticated receipt retention or independent
+model review.

@@ -61,6 +61,8 @@ pub(super) struct Contract {
     pub command_sha256: String,
     pub argv: Vec<String>,
     pub executable_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_dependencies: Option<crate::merge::held_out::CargoDependencies>,
     execution_assignment: AssignmentBinding,
     planning_assignment: Option<AssignmentBinding>,
 }
@@ -70,6 +72,8 @@ pub(super) struct Contract {
 struct Policy {
     version: u32,
     commands: Vec<String>,
+    #[serde(default)]
+    cargo_dependencies: Option<crate::merge::held_out::CargoDependencies>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -140,14 +144,14 @@ fn adapter(command: &str, target: &str) -> Result<Vec<String>> {
         .and_then(OsStr::to_str)
         .unwrap_or_default();
     let cargo_filter = name == "cargo"
-        && argv.len() == 5
-        && argv[1..4] == ["test", "--offline", "--lib"]
-        && !argv[4].starts_with('-')
-        && argv[4].contains("::")
-        && argv[4].split("::").all(|part| {
+        && argv.len() == 6
+        && argv[1..5] == ["test", "--offline", "--locked", "--lib"]
+        && !argv[5].starts_with('-')
+        && argv[5].contains("::")
+        && argv[5].split("::").all(|part| {
             !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         })
-        && argv[4]
+        && argv[5]
             .split("::")
             .any(|part| part == target_module || part == format!("{target_module}_tests"))
         && target.ends_with(".rs");
@@ -160,16 +164,18 @@ fn adapter(command: &str, target: &str) -> Result<Vec<String>> {
         && argv[2] == "-B"
         && argv[3] == target
         && target.ends_with(".py");
-    ensure!(cargo_filter || python, "unsupported bounded check: use absolute cargo test --offline --lib <module::filter> or absolute Python3 -I -B <exact target.py>");
+    ensure!(cargo_filter || python, "unsupported bounded check: use absolute cargo test --offline --locked --lib <module::filter> or absolute Python3 -I -B <exact target.py>");
     Ok(argv)
 }
 
-fn policy(
-    repo: &Path,
-    path: &Path,
-    command_sha256: &str,
-    target: &str,
-) -> Result<(String, Vec<String>, String)> {
+type PolicyIdentity = (
+    String,
+    Vec<String>,
+    String,
+    Option<crate::merge::held_out::CargoDependencies>,
+);
+
+fn policy(repo: &Path, path: &Path, command_sha256: &str, target: &str) -> Result<PolicyIdentity> {
     ensure!(cfg!(unix), "bounded code change policy identity is unsupported on this host; no check can be authorized");
     ensure!(
         path.components().all(|p| matches!(
@@ -220,8 +226,11 @@ fn policy(
         // Pin a symlink-resolved executable, never PATH or the candidate's program.
         let executable = std::fs::canonicalize(&argv[0])?;
         ensure!(
-            !executable.starts_with(repo),
-            "bounded check executable cannot belong to the repository"
+            !executable.starts_with(repo)
+                && !executable.starts_with("/home")
+                && !executable.starts_with("/root")
+                && std::env::var_os("HOME").is_none_or(|home| !executable.starts_with(home)),
+            "bounded check executable must be outside the repository and ambient home"
         );
         let executable_bytes = BoundedRegularReader::read_tree_no_follow_validated(
             &executable,
@@ -234,11 +243,32 @@ fn policy(
                 Ok(())
             },
         )?;
+        if argv.get(1).is_some_and(|s| s == "test") {
+            let cargo_hash = policy
+                .cargo_dependencies
+                .as_ref()
+                .context("Cargo policy requires explicit pinned dependencies")?
+                .validate(repo, &executable)?;
+            ensure!(
+                cargo_hash == digest(&executable_bytes),
+                "Cargo executable changed during policy acquisition"
+            );
+        } else {
+            ensure!(
+                policy.cargo_dependencies.is_none(),
+                "Python policy cannot expose Cargo dependencies"
+            );
+        }
         argv[0] = executable
             .to_str()
             .context("bounded executable path is not UTF-8")?
             .to_string();
-        Ok((digest(&bytes), argv, digest(&executable_bytes)))
+        Ok((
+            digest(&bytes),
+            argv,
+            digest(&executable_bytes),
+            policy.cargo_dependencies,
+        ))
     }
 }
 
@@ -248,10 +278,8 @@ fn base(repo: &Path, paths: &[String]) -> Result<(String, String)> {
         !repository.head_detached()?,
         "bounded change requires an attached immutable HEAD"
     );
-    let mut options = git2::StatusOptions::new();
-    options.include_untracked(true).recurse_untracked_dirs(true);
     ensure!(
-        repository.statuses(Some(&mut options))?.is_empty(),
+        !super::repository::repository_is_dirty(&repository, "bounded base status unavailable")?,
         "bounded change requires a clean repository"
     );
     let commit = repository.head()?.peel_to_commit()?;
@@ -271,7 +299,26 @@ pub(super) fn declaration(assignment: &OrchestratorAssignment) -> Result<Option<
     let Some(notes) = assignment.notes.as_deref() else {
         return Ok(None);
     };
-    if !notes.contains(KIND) {
+    let Some(json) = notes.strip_prefix(PREFIX) else {
+        return Ok(None);
+    };
+    // Discriminate the typed envelope before interpreting this contract's payload.
+    // Ordinary notes and other directives may mention KIND in arbitrary fields.
+    #[derive(Deserialize)]
+    struct Envelope {
+        verification_contract: Option<Discriminator>,
+    }
+    #[derive(Deserialize)]
+    struct Discriminator {
+        kind: Option<String>,
+    }
+    let envelope: Envelope = serde_json::from_str(json)?;
+    if envelope
+        .verification_contract
+        .and_then(|v| v.kind)
+        .as_deref()
+        != Some(KIND)
+    {
         return Ok(None);
     }
     #[derive(Deserialize)]
@@ -285,11 +332,7 @@ pub(super) fn declaration(assignment: &OrchestratorAssignment) -> Result<Option<
         kind: String,
         contract: Contract,
     }
-    let directive: Directive = serde_json::from_str(
-        notes
-            .strip_prefix(PREFIX)
-            .context("invalid bounded check directive")?,
-    )?;
+    let directive: Directive = serde_json::from_str(json)?;
     ensure!(
         directive.verification_contract.kind == KIND,
         "invalid bounded check kind"
@@ -316,7 +359,8 @@ pub(super) fn validate(
         )? == (
             contract.policy_sha256.clone(),
             contract.argv.clone(),
-            contract.executable_sha256.clone()
+            contract.executable_sha256.clone(),
+            contract.cargo_dependencies.clone()
         ),
         "bounded check command/policy identity changed"
     );
@@ -425,7 +469,7 @@ pub(super) fn author(repo: &Path, request: Request) -> Result<LoadedSupervisorPl
         "bounded task must be 1 to 4096 UTF-8 bytes"
     );
     let (head, tree) = base(repo, &request.paths)?;
-    let (policy_sha256, argv, executable_sha256) = policy(
+    let (policy_sha256, argv, executable_sha256, cargo_dependencies) = policy(
         repo,
         &request.validation_policy,
         &request.command_sha256,
@@ -475,6 +519,7 @@ pub(super) fn author(repo: &Path, request: Request) -> Result<LoadedSupervisorPl
         command_sha256: request.command_sha256,
         argv,
         executable_sha256,
+        cargo_dependencies,
         execution_assignment: AssignmentBinding::from_assignment(execution)?,
         planning_assignment: loaded
             .plan
@@ -513,6 +558,7 @@ impl CheckReceipt {
             && &self.candidate == candidate
             && self.candidate_revalidated
             && self.observation.status == crate::merge::held_out::CommandObservationStatus::Passed
+            && self.observation.materialized_tree.is_some()
             && self.observation.exit_code == Some(0)
             && !self.observation.timed_out)
     }
@@ -540,6 +586,11 @@ pub(super) fn check_candidate(
             "bounded checks cannot authorize fake execution"
         );
         let candidate = candidate.context("bounded check candidate evidence is missing")?;
+        ensure!(
+            base(context.repo, &contract.paths)?
+                == (contract.base_head.clone(), contract.base_tree.clone()),
+            "bounded check requires the clean immutable base"
+        );
         let budget = context.budget_ledger.report()?;
         ensure!(
             budget.new_dispatch_allowed,
@@ -556,7 +607,7 @@ pub(super) fn check_candidate(
             "run deadline prevents bounded check dispatch"
         );
         let deadline = Instant::now() + Duration::from_secs(remaining);
-        let (policy_hash, argv, executable_hash) = policy(
+        let (policy_hash, argv, executable_hash, cargo_dependencies) = policy(
             context.repo,
             &contract.validation_policy,
             &contract.command_sha256,
@@ -565,7 +616,8 @@ pub(super) fn check_candidate(
         ensure!(
             policy_hash == contract.policy_sha256
                 && argv == contract.argv
-                && executable_hash == contract.executable_sha256,
+                && executable_hash == contract.executable_sha256
+                && cargo_dependencies == contract.cargo_dependencies,
             "bounded check trusted command changed"
         );
         ensure!(
@@ -603,14 +655,24 @@ pub(super) fn check_candidate(
             preview.candidate.validation_binding == candidate.binding,
             "bounded check candidate is stale"
         );
-        let repository = git2::Repository::open(context.repo)?;
-        let target = repository
-            .find_tree(preview.candidate.snapshot_tree)?
-            .get_path(Path::new(&contract.verification_target))?;
         ensure!(
-            matches!(target.filemode(), 0o100644 | 0o100755),
-            "bounded candidate test target is missing or not a regular file"
+            preview.safety.apply_check.status == crate::merge::SafetyCheckStatus::Passed
+                && preview.safety.apply_mode == crate::merge::ApplyMode::Direct
+                && preview.safety.dirty_primary.status == crate::merge::SafetyCheckStatus::Passed
+                && preview.safety.primary_state_unchanged.status
+                    == crate::merge::SafetyCheckStatus::Passed,
+            "bounded candidate cannot be applied to a clean unchanged primary"
         );
+        // Capture objects for uncommitted Worker edits are private and ephemeral;
+        // never assume snapshot_tree is available in the primary object database.
+        BoundedRegularReader::read_tree_no_follow(
+            preview
+                .candidate
+                .metadata
+                .worktree_path
+                .join(&contract.verification_target),
+            16 * 1024 * 1024,
+        )?;
         let mut receipt = CheckReceipt {
             version: 1,
             run_id: run_id.into(),
@@ -628,6 +690,7 @@ pub(super) fn check_candidate(
             deadline,
             preflight.managed_process_cancellation().cancellation(),
             contract.argv.get(1).is_some_and(|arg| arg == "test"),
+            contract.cargo_dependencies.as_ref(),
         );
         receipt.candidate_revalidated =
             super::assignment_execution::inspect_assignment_candidate(context, preflight)?.binding
@@ -641,7 +704,10 @@ pub(super) fn check_candidate(
                     contract.policy_sha256.clone(),
                     contract.argv.clone(),
                     contract.executable_sha256.clone(),
+                    contract.cargo_dependencies.clone(),
                 )
+                && base(context.repo, &contract.paths)?
+                    == (contract.base_head.clone(), contract.base_tree.clone())
                 && Instant::now() < deadline;
         retain(context, &preflight.assignment.id, &receipt)?;
         Ok(receipt)
@@ -782,6 +848,9 @@ mod tests {
                 "change {change}"
             );
         }
+        let mut without_review = loaded.clone();
+        without_review.plan.review_lenses.clear();
+        assert!(validate_plan(Some(&repo), &without_review.plan, Some(contract)).is_err());
         let mut missing = loaded.clone();
         for a in &mut missing.plan.assignments {
             a.notes = None;
@@ -799,6 +868,77 @@ mod tests {
         )?;
         std::fs::write(repo.join("src/calc.py"), "changed after planning\n")?;
         assert!(validate(&repo, &loaded.plan.assignments, contract).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_code_change_clean_base_allows_only_runtime_untracked_state() -> Result<()> {
+        let (_temp, repo, request) = fixture()?;
+        let loaded = author(&repo, request)?;
+        let contract = loaded.plan_metadata.bounded_code_change.as_ref().unwrap();
+        std::fs::create_dir_all(repo.join(".maco/o2/runs/native/reports"))?;
+        std::fs::write(
+            repo.join(".maco/o2/runs/native/reports/pending.json"),
+            b"{}",
+        )?;
+        validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
+        for path in ["user.txt", ".maco-visible", ".agents/config.json"] {
+            let file = repo.join(path);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(&file, b"user change")?;
+            assert!(
+                validate_plan(Some(&repo), &loaded.plan, Some(contract)).is_err(),
+                "{path}"
+            );
+            std::fs::remove_file(file)?;
+        }
+        // Runtime filtering applies only to WT_NEW, never tracked edits or staged files.
+        let repository = git2::Repository::open(&repo)?;
+        let mut index = repository.index()?;
+        index.add_path(Path::new(".maco/o2/runs/native/reports/pending.json"))?;
+        index.write()?;
+        assert!(validate_plan(Some(&repo), &loaded.plan, Some(contract)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_code_change_discriminates_only_exact_typed_directives() -> Result<()> {
+        let (_temp, repo, request) = fixture()?;
+        let loaded = author(&repo, request)?;
+        let mut plan = loaded.plan.clone();
+        for notes in [
+            "Please mention bounded_code_change in the release notes".to_string(),
+            format!("{PREFIX}{{\"verification_contract\":{{\"kind\":\"other\",\"path\":\"bounded_code_change.txt\"}}}}"),
+            format!("{PREFIX}{{\"ordinary\":\"bounded_code_change\"}}"),
+        ] {
+            for assignment in &mut plan.assignments {
+                assignment.notes = Some(notes.clone());
+                assert!(declaration(assignment)?.is_none());
+            }
+            validate_plan(Some(&repo), &plan, None)?;
+            if !notes.starts_with(PREFIX) {
+                let mut ordinary = loaded.clone();
+                ordinary.plan = plan.clone();
+                ordinary.plan_metadata.bounded_code_change = None;
+                let document = super::super::plan_api::supervisor_plan_value(
+                    &ordinary.plan, &ordinary.consultant, &ordinary.assignment_metadata, &ordinary.plan_metadata,
+                )?;
+                super::super::plan_api::parse_supervisor_plan_with_consultant_in_repo(&document.to_string(), Some(&repo))?;
+            }
+        }
+        for notes in [
+            format!(
+                "{PREFIX}{{\"verification_contract\":{{\"kind\":\"{KIND}\",\"contract\":{{}}}}}}"
+            ),
+            format!(
+                "{PREFIX}{{\"verification_contract\":{{\"kind\":\"{KIND}\",\"kind\":\"other\"}}}}"
+            ),
+            format!("{PREFIX}{{"),
+        ] {
+            plan.assignments[0].notes = Some(notes);
+            assert!(declaration(&plan.assignments[0]).is_err());
+        }
+        assert!(declaration(&loaded.plan.assignments[0])?.is_some());
         Ok(())
     }
 
@@ -834,6 +974,37 @@ mod tests {
             missing
         ));
         assert!(!receipt_passes("fixture", contract, None, Some(&receipt)));
+        let mut unmaterialized = receipt;
+        unmaterialized.candidate_revalidated = true;
+        unmaterialized.observation.status =
+            crate::merge::held_out::CommandObservationStatus::Passed;
+        unmaterialized.observation.exit_code = Some(0);
+        assert!(!unmaterialized.passed_for("fixture", contract, &candidate)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_code_change_cargo_requires_explicit_inputs_before_admission() -> Result<()> {
+        let (temp, repo, request) = fixture()?;
+        let cargo = temp.path().join("cargo");
+        std::fs::write(&cargo, b"\x7fELF not executed fixture")?;
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o500))?;
+        let command = format!(
+            "{} test --offline --locked --lib lib_tests::regression",
+            cargo.display()
+        );
+        std::fs::write(
+            &request.validation_policy,
+            serde_json::to_vec(&json!({"version":1,"commands":[command]}))?,
+        )?;
+        let error = policy(
+            &repo,
+            &request.validation_policy,
+            &digest(command.as_bytes()),
+            "src/lib.rs",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("explicit pinned dependencies"));
         Ok(())
     }
 
@@ -841,17 +1012,17 @@ mod tests {
     fn bounded_code_change_refuses_prose_shell_unapproved_check_and_extra_scope() -> Result<()> {
         let (_temp, repo, mut request) = fixture()?;
         assert!(adapter(
-            "/usr/bin/cargo test --offline --lib review::tests",
+            "/usr/bin/cargo test --offline --locked --lib review::tests",
             "src/review.rs"
         )
         .is_ok());
         assert!(adapter(
-            "/usr/bin/cargo test --offline --lib acceptance::review_lens_evidence_tests",
+            "/usr/bin/cargo test --offline --locked --lib acceptance::review_lens_evidence_tests",
             "src/supervise/tests/review_lens_evidence.rs"
         )
         .is_ok());
         assert!(adapter(
-            "/usr/bin/cargo test --offline --lib review::tests",
+            "/usr/bin/cargo test --offline --locked --lib review::tests",
             "src/unrelated.rs"
         )
         .is_err());
@@ -861,7 +1032,7 @@ mod tests {
             "/usr/bin/python3 -c print(1)",
             "/usr/bin/python3 -I -B other.py",
             "/usr/bin/cargo test --lib",
-            "/usr/bin/cargo test --offline --lib --help",
+            "/usr/bin/cargo test --offline --locked --lib --help",
         ] {
             assert!(
                 adapter(command, &request.verification_target).is_err(),
@@ -874,6 +1045,124 @@ mod tests {
             .paths
             .extend(["src/more.py".into(), "src/extra.py".into()]);
         assert!(author(&repo, request).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires explicitly prepared public Rust fixture policy and verified native containment"]
+    fn bounded_code_change_executes_locked_vendored_rust_fixture() -> Result<()> {
+        use crate::merge::{MergeApplyReviewIntent, MergeForceOptions, MergePreviewOptions};
+        use crate::process_runner::ProcessCancellation;
+        use crate::worktree::{WorktreeCreateOptions, WorktreeManager};
+        let (_temp, repo, mut request) = fixture()?;
+        let policy_path = PathBuf::from(
+            std::env::var_os("MACO_BOUNDED_RUST_FIXTURE_POLICY")
+                .context("explicit owner-private Rust fixture policy required")?,
+        );
+        let bytes = BoundedRegularReader::read_tree_no_follow(&policy_path, 65536)?;
+        let configured: Policy = serde_json::from_slice(&bytes)?;
+        ensure!(
+            configured.commands.len() == 1,
+            "fixture requires one reviewed command"
+        );
+        ensure!(
+            configured.commands[0]
+                .ends_with(" test --offline --locked --lib lib_tests::uses_vendored_dependency"),
+            "unexpected Rust fixture filter"
+        );
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            include_str!("../../tests/fixtures/bounded_rust/Cargo.toml"),
+        )?;
+        std::fs::write(
+            repo.join("Cargo.lock"),
+            include_str!("../../tests/fixtures/bounded_rust/Cargo.lock"),
+        )?;
+        let source = "pub fn sum(a: u32, b: u32) -> u32 { 0 }\n#[cfg(test)] mod lib_tests { #[test] fn uses_vendored_dependency() { assert_eq!(super::sum(1, 2), 3); } }\n";
+        std::fs::write(repo.join("src/lib.rs"), source)?;
+        let repository = git2::Repository::open(&repo)?;
+        let mut index = repository.index()?;
+        for path in ["Cargo.toml", "Cargo.lock", "src/lib.rs"] {
+            index.add_path(Path::new(path))?;
+        }
+        index.write()?;
+        let tree = repository.find_tree(index.write_tree()?)?;
+        let parent = repository.head()?.peel_to_commit()?;
+        let sig = git2::Signature::now("bounded fixture", "fixture@example.invalid")?;
+        repository.commit(
+            Some("HEAD"),
+            &sig,
+            &sig,
+            "disposable Rust fixture",
+            &tree,
+            &[&parent],
+        )?;
+        request.paths = vec!["src/lib.rs".into()];
+        request.verification_target = "src/lib.rs".into();
+        request.task = "Repair sum and execute its vendored Rust fixture regression".into();
+        request.validation_policy = policy_path;
+        request.command_sha256 = digest(configured.commands[0].as_bytes());
+        let loaded = author(&repo, request)?;
+        let contract = loaded.plan_metadata.bounded_code_change.as_ref().unwrap();
+        let id = &contract.execution_assignment.id;
+        let manager = WorktreeManager::new(&repo);
+        let worker = manager.create_for_test(WorktreeCreateOptions {
+            agent_id: id.clone(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })?;
+        let lease = manager.acquire_write_execution_lease(id)?;
+        let capture = || {
+            crate::merge::preview_merge_apply_with_evidence_and_write_lease(
+                MergePreviewOptions {
+                    collect: MergeCollectOptions {
+                        repo: repo.clone(),
+                        agent_id: id.clone(),
+                        claimed_paths: vec!["src/lib.rs".into()],
+                        include_full_diff: true,
+                        diff_summary_char_limit: 4096,
+                        validations: vec![],
+                    },
+                    forces: MergeForceOptions::default(),
+                    require_validation: false,
+                    review_intent: MergeApplyReviewIntent::default(),
+                },
+                ValidationEvidenceBundle::default(),
+                &lease,
+            )
+        };
+        for (implementation, expected) in [
+            (
+                "bounded_fixture_dep::add(a, b)",
+                crate::merge::held_out::CommandObservationStatus::Passed,
+            ),
+            (
+                "bounded_fixture_dep::add(a, b) + 1",
+                crate::merge::held_out::CommandObservationStatus::Failed,
+            ),
+        ] {
+            std::fs::write(
+                worker.path.join("src/lib.rs"),
+                source.replace("{ 0 }", &format!("{{ {implementation} }}")),
+            )?;
+            let preview = capture()?;
+            let observation = crate::merge::held_out::run_check(
+                &preview,
+                &contract.argv,
+                Instant::now() + Duration::from_secs(120),
+                &ProcessCancellation::new(),
+                true,
+                contract.cargo_dependencies.as_ref(),
+            );
+            assert_eq!(observation.status, expected, "{observation:?}");
+            assert_eq!(
+                observation.materialized_tree.as_deref(),
+                Some(preview.candidate.snapshot_tree.to_string().as_str())
+            );
+        }
+        assert_eq!(std::fs::read_to_string(repo.join("src/lib.rs"))?, source);
+        validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
         Ok(())
     }
 
@@ -1004,6 +1293,27 @@ mod tests {
             "{failed:?}"
         );
         assert_ne!(failed.exit_code, Some(0));
+        std::fs::write(
+            repo.join("src/calc.py"),
+            "primary changed after collection\n",
+        )?;
+        let unapplied = capture()?;
+        assert_eq!(
+            unapplied.candidate.validation_binding,
+            negative.candidate.validation_binding
+        );
+        assert_eq!(unapplied.safety.apply_mode, crate::merge::ApplyMode::None);
+        let refused = crate::merge::held_out::run(
+            &unapplied,
+            &contract.argv,
+            Instant::now() + Duration::from_secs(30),
+            &ProcessCancellation::new(),
+        );
+        assert_ne!(
+            refused.status,
+            crate::merge::held_out::CommandObservationStatus::Passed
+        );
+        assert!(refused.materialized_tree.is_none());
         Ok(())
     }
 }

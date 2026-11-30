@@ -2,6 +2,8 @@
 use super::*;
 use crate::process_runner::{run_process_cancellable, ProcessCancellation};
 use std::time::Instant;
+mod cargo_dependencies;
+pub(crate) use cargo_dependencies::CargoDependencies;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +17,8 @@ pub enum CommandObservationStatus {
 #[serde(deny_unknown_fields)]
 pub struct CommandObservation {
     pub status: CommandObservationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_tree: Option<String>,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub duration_ms: u64,
@@ -25,6 +29,7 @@ impl CommandObservation {
     pub(crate) fn unknown(message: impl Into<String>) -> Self {
         Self {
             status: CommandObservationStatus::Unknown,
+            materialized_tree: None,
             exit_code: None,
             timed_out: false,
             duration_ms: 0,
@@ -41,7 +46,7 @@ pub(crate) fn run(
     deadline: Instant,
     cancellation: &ProcessCancellation,
 ) -> CommandObservation {
-    run_check(preview, argv, deadline, cancellation, false)
+    run_check(preview, argv, deadline, cancellation, false, None)
 }
 
 /// The bounded Cargo adapter must observe at least one passing libtest test.
@@ -52,23 +57,52 @@ pub(crate) fn run_check(
     deadline: Instant,
     cancellation: &ProcessCancellation,
     require_libtest_result: bool,
+    cargo_dependencies: Option<&CargoDependencies>,
 ) -> CommandObservation {
     let started = Instant::now();
     let result = (|| -> Result<CommandObservation> {
-        let (program, args) = argv.split_first().context("validation argv is empty")?;
+        let (program, _) = argv.split_first().context("validation argv is empty")?;
         if program.is_empty() || argv.iter().any(|arg| arg.contains('\0')) {
             bail!("validation argv contains an invalid program or NUL");
         }
         if cancellation.is_cancelled() || Instant::now() >= deadline {
             bail!("validation deadline or cancellation prevents candidate preparation");
         }
-        let sandbox = CandidateValidationSandbox::create_with_local_git_options(
+        let sandbox = CandidateValidationSandbox::create_exact_with_local_git_options(
             preview,
             MergeLocalGitOptions::default(),
         )?;
         let environment_root = sandbox.validation_environment_root();
-        let redactor = validation_diagnostics_redactor(&environment_root);
-        let environment = validation_command_environment(&environment_root)?;
+        let redactor = validation_diagnostics_redactor(&environment_root)
+            .with_private_value(
+                "validation-workspace",
+                sandbox.path().to_string_lossy().into_owned(),
+            )
+            .with_private_value(
+                "validation-control",
+                sandbox.git_context.directory.to_string_lossy().into_owned(),
+            );
+        let mut environment = validation_command_environment(&environment_root)?;
+        let profile = isolated_check_profile(
+            sandbox.path(),
+            &environment_root,
+            &sandbox.git_context.directory,
+        )?;
+        let (command, profile) = if require_libtest_result {
+            cargo_dependencies::prepare_cargo(
+                cargo_dependencies.context("Cargo check requires pinned dependencies")?,
+                preview,
+                argv,
+                sandbox.path(),
+                &sandbox.git_context.directory,
+                &mut environment,
+                profile,
+            )?
+        } else {
+            ensure_no_cargo_dependencies(cargo_dependencies)?;
+            (argv.to_vec(), profile.with_visible_read_only_file(program))
+        };
+        let (program, args) = command.split_first().context("validation argv is empty")?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || cancellation.is_cancelled() {
             bail!("validation deadline or cancellation prevents command dispatch");
@@ -81,6 +115,9 @@ pub(crate) fn run_check(
                 sandbox.path(),
                 VALIDATION_CAPTURE_LIMIT_BYTES,
             )
+            .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+                profile,
+            ))
             .with_environment(EnvironmentMode::ClearAndSet(environment))
             .with_stdin(StdinMode::Null)
             .with_timeout(Some(remaining.min(CANDIDATE_VALIDATION_PROCESS_TIMEOUT))),
@@ -111,6 +148,7 @@ pub(crate) fn run_check(
                     && output.process_error.is_none()
                     && output.stdin_error.is_none();
                 CommandObservation {
+                    materialized_tree: Some(preview.candidate.snapshot_tree.to_string()),
                     status: if !completed {
                         CommandObservationStatus::Unknown
                     } else if !test_executed {
@@ -165,4 +203,41 @@ pub(crate) fn run_check(
     }
     observation.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     observation
+}
+
+fn ensure_no_cargo_dependencies(dependencies: Option<&CargoDependencies>) -> Result<()> {
+    if dependencies.is_some() {
+        bail!("non-Cargo check cannot expose Cargo inputs");
+    }
+    Ok(())
+}
+
+// An empty host filesystem plus explicit public OS tools and private run inputs.
+// Never grant the primary repository, ambient HOME, /etc, /run or cache roots.
+fn isolated_check_profile(
+    workspace: &Path,
+    environment: &Path,
+    control: &Path,
+) -> Result<StrictOfflineWorkspaceProfile> {
+    let mut profile = StrictOfflineWorkspaceProfile::read_write(workspace)
+        // The target must never rewrite Git config/hooks/objects consumed by the
+        // parent's subsequent integrity capture. Only private build state is RW.
+        .with_visible_read_only_root(control)
+        .with_writable_artifact_root(environment)
+        .with_isolated_host_view();
+    for root in [
+        "/nix/store",
+        "/usr/bin",
+        "/bin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/include",
+    ] {
+        if Path::new(root).is_dir() {
+            profile = profile.with_visible_read_only_root(root);
+        }
+    }
+    Ok(profile)
 }
