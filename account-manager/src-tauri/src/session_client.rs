@@ -1,6 +1,9 @@
 //! Fixed, bounded OS-SSH / explicit WSL transport for the operator workbench v1 protocol.
 //! No endpoint, executable, argv, environment, or shell text comes from IPC.
 use serde::{Deserialize, Serialize};
+#[path = "session_client_actions.rs"]
+mod actions;
+use actions::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -52,6 +55,39 @@ pub enum SessionRequest {
         task: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         issue: Option<Issue>,
+    },
+    Questions {
+        run_id: String,
+    },
+    Preview {
+        run_id: String,
+        assignment_id: String,
+    },
+    Retry {
+        run_id: String,
+        request_id: String,
+    },
+    Review {
+        run_id: String,
+        request_id: String,
+        assignment_id: String,
+    },
+    Correction {
+        run_id: String,
+        request_id: String,
+        assignment_id: String,
+        text: String,
+    },
+    Answer {
+        run_id: String,
+        request_id: String,
+        question_id: String,
+        answer: PlanningAnswer,
+    },
+    Apply {
+        run_id: String,
+        request_id: String,
+        preview_id: String,
     },
     List {},
     Status {
@@ -133,6 +169,44 @@ impl SessionRequest {
                         _ => false,
                     }
             }
+            Self::Questions { run_id: id } => run_id(id),
+            Self::Preview {
+                run_id: id,
+                assignment_id,
+            } => run_id(id) && token(assignment_id),
+            Self::Retry {
+                run_id: id,
+                request_id,
+            } => run_id(id) && token(request_id),
+            Self::Review {
+                run_id: id,
+                request_id,
+                assignment_id,
+            } => run_id(id) && token(request_id) && token(assignment_id),
+            Self::Correction {
+                run_id: id,
+                request_id,
+                assignment_id,
+                text,
+            } => {
+                run_id(id)
+                    && token(request_id)
+                    && token(assignment_id)
+                    && !text.trim().is_empty()
+                    && !text.contains('\0')
+                    && text.len() <= 4096
+            }
+            Self::Answer {
+                run_id: id,
+                request_id,
+                question_id,
+                answer,
+            } => run_id(id) && token(request_id) && hash_id(question_id, "pq-") && answer.valid(),
+            Self::Apply {
+                run_id: id,
+                request_id,
+                preview_id,
+            } => run_id(id) && token(request_id) && hash_id(preview_id, "p-"),
             Self::List {} => true,
             Self::Status { run_id: id } | Self::Cancel { run_id: id } => run_id(id),
         };
@@ -161,6 +235,7 @@ pub enum RunState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
+    PlanningClarification,
     Task,
     Issue,
     Review,
@@ -186,6 +261,13 @@ pub struct MacoStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRun {
     pub run_id: String,
+    pub native_run_id: Option<String>,
+    pub freshness: Option<String>,
+    pub observed_at: Option<f64>,
+    pub maco_observed_at: Option<f64>,
+    pub enrichment_discarded: Option<String>,
+    pub persistence: Option<Persistence>,
+    pub issue: Option<IssueSnapshot>,
     pub kind: RunKind,
     pub attempt: u32,
     pub state: RunState,
@@ -210,10 +292,19 @@ pub struct Capabilities {
     pub retry: bool,
     pub review: bool,
     pub publication: bool,
+    pub questions: bool,
+    pub answer: bool,
+    pub preview: bool,
+    pub apply: bool,
 }
 #[derive(Deserialize)]
 struct WireCapabilities {
     start: Option<String>,
+    questions: Option<String>,
+    answer: Option<String>,
+    answer_verification: Option<String>,
+    preview: Option<String>,
+    apply: Option<String>,
     cancel: Option<String>,
     correction: Option<String>,
     retry: Option<String>,
@@ -223,11 +314,15 @@ struct WireCapabilities {
 impl WireCapabilities {
     fn project(self) -> Capabilities {
         // Recognize exact protocol values; never forward arbitrary server strings.
-        let _ = (self.correction, self.publication);
+        let _ = self.publication;
         Capabilities {
-            start: self.start.as_deref() == Some("operator_task_or_scoped_github_issue"),
+            start: matches!(self.start.as_deref(), Some("operator_task_or_scoped_github_issue" | "operator_task_or_bound_public_github_issue_immutable_snapshot")),
+            questions: self.questions.as_deref() == Some("authenticated_preclaim_planning_clarifications_only"),
+            answer: self.answer.as_deref() == Some("confirmed_scoped_planning_new_attempt_normal_native_admission") && self.answer_verification.as_deref() == Some("native_typed_existing_file_contracts_required"),
+            preview: self.preview.as_deref() == Some("native_candidate_diff_historical_facts_and_pending_validation"),
+            apply: self.apply.as_deref() == Some("exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only"),
             cancel: self.cancel.as_deref() == Some("stop_only_this_run_unit_and_its_cgroup"),
-            correction: false,
+            correction: self.correction.as_deref() == Some("native_steer_grok_acp_exact_live_worker_evidence_required"),
             retry: self.retry.as_deref()
                 == Some("authenticated_safe_finalization_only_not_worker_reexecution"),
             review: self.review.as_deref()
@@ -240,6 +335,9 @@ impl WireCapabilities {
 #[serde(untagged)]
 enum WireResult {
     Run(SessionRun),
+    Questions(PlanningQuestions),
+    Preview(CandidatePreview),
+    Action(ActionOutcome),
     List { runs: Vec<SessionRun> },
 }
 #[derive(Deserialize)]
@@ -259,6 +357,9 @@ struct WireResponse {
 pub struct SessionResponse {
     pub runs: Vec<SessionRun>,
     pub capabilities: Capabilities,
+    pub questions: Option<PlanningQuestions>,
+    pub preview: Option<CandidatePreview>,
+    pub action: Option<ActionOutcome>,
 }
 fn bad_response() -> SessionError {
     failure("invalid_response", "The workbench returned an invalid response. Dispatch may be unconfirmed; reconnect using the same request.", true)
@@ -290,6 +391,14 @@ fn decode(
             "idempotency_conflict" => "This request ID is already bound to different input. Preserve the original request and investigate.",
             "unknown_run" => "This run is not owned by the configured service state domain.",
             "command_timeout" | "submission_timeout" => "The remote command timed out. Reconnect using the same request ID; do not submit a replacement.",
+            "retry_unavailable" => "Safe finalization is unavailable. The service requires a terminal run and an authenticated resumable checkpoint. Never resume an unverifiable checkpoint.",
+            "stale_question" | "already_answered" => "The planning question changed or was already answered. Refresh questions and confirm the current scope.",
+            "invalid_answer" | "invalid_scope" | "planning_scope_mismatch" | "planning_verification_missing" => "The service declined the scoped answer. Confirm existing tracked files and a native verification target; no gate override is available.",
+            "steering_unavailable" | "runtime_unsupported" => "No exact eligible live Grok ACP Worker could consume this correction. Native agent questions and gate approvals are unavailable.",
+            "changed_evidence" | "changed_head" | "changed_branch" | "unknown_preview" | "apply_unavailable" => "The reviewed candidate or its authority is unavailable or changed. Refresh the preview and explicitly confirm its new identity.",
+            "native_unsupported" | "source_unavailable" | "preview_unavailable" | "review_unavailable" | "planning_unavailable" => "The installed service cannot provide the required authenticated native evidence. Use the prepared operator tools to investigate.",
+            "issue_content_unavailable" | "issue_lookup_timeout" | "issue_too_large" | "issue_identity_mismatch" | "issue_is_pull_request" | "issue_redirect_refused" | "invalid_issue_response" => "The service could not verify a bounded public GitHub issue snapshot. Private issues, pull requests, and redirects are unsupported.",
+            "state_busy" => "The service state is busy. Refresh observations; do not replace request identities or replay uncertain actions.",
             "operator_required" => "The selected workbench must use a non-root Linux operator installation.",
             _ => "The workbench refused the operation. Check the approved installation and configuration with operator tools.",
         };
@@ -304,33 +413,146 @@ fn decode(
             | "unknown_run"
             | "command_timeout"
             | "submission_timeout"
-            | "operator_required" => error.code,
+            | "operator_required"
+            | "retry_unavailable"
+            | "stale_question"
+            | "already_answered"
+            | "invalid_answer"
+            | "invalid_scope"
+            | "planning_scope_mismatch"
+            | "planning_verification_missing"
+            | "steering_unavailable"
+            | "runtime_unsupported"
+            | "changed_evidence"
+            | "changed_head"
+            | "changed_branch"
+            | "unknown_preview"
+            | "apply_unavailable"
+            | "native_unsupported"
+            | "source_unavailable"
+            | "preview_unavailable"
+            | "review_unavailable"
+            | "planning_unavailable"
+            | "issue_content_unavailable"
+            | "issue_lookup_timeout"
+            | "issue_too_large"
+            | "issue_identity_mismatch"
+            | "issue_is_pull_request"
+            | "issue_redirect_refused"
+            | "invalid_issue_response"
+            | "state_busy" => error.code,
             _ => "remote_refused".into(),
         };
         return Err(SessionError {
-            code,
+            code: code.clone(),
             message: message.into(),
-            ambiguous: true,
+            ambiguous: !matches!(
+                code.as_str(),
+                "retry_unavailable"
+                    | "stale_question"
+                    | "already_answered"
+                    | "invalid_answer"
+                    | "invalid_scope"
+                    | "planning_scope_mismatch"
+                    | "planning_verification_missing"
+                    | "steering_unavailable"
+                    | "runtime_unsupported"
+                    | "changed_evidence"
+                    | "changed_head"
+                    | "changed_branch"
+                    | "unknown_preview"
+                    | "apply_unavailable"
+                    | "native_unsupported"
+                    | "source_unavailable"
+                    | "preview_unavailable"
+                    | "review_unavailable"
+                    | "planning_unavailable"
+                    | "repository_mismatch"
+                    | "issue_content_unavailable"
+                    | "issue_lookup_timeout"
+                    | "issue_too_large"
+                    | "issue_identity_mismatch"
+                    | "issue_is_pull_request"
+                    | "issue_redirect_refused"
+                    | "invalid_issue_response"
+            ),
             run_id: error.run_id.filter(|id| run_id(id)),
         });
     }
     if exit != Some(0) {
         return Err(bad_response());
     }
+    let mut questions = None;
+    let mut preview = None;
+    let mut action = None;
     let runs = match (request, wire.result) {
+        (SessionRequest::Questions { run_id: id }, Some(WireResult::Questions(value)))
+            if &value.run_id == id && value.valid() =>
+        {
+            questions = Some(value);
+            vec![]
+        }
+        (
+            SessionRequest::Preview {
+                run_id: id,
+                assignment_id,
+            },
+            Some(WireResult::Preview(value)),
+        ) if &value.run_id == id && &value.assignment_id == assignment_id && value.valid() => {
+            preview = Some(value);
+            vec![]
+        }
+        (
+            SessionRequest::Apply {
+                run_id: id,
+                preview_id,
+                ..
+            },
+            Some(WireResult::Action(value)),
+        ) if &value.run_id == id
+            && value.preview_id.as_ref() == Some(preview_id)
+            && value.valid() =>
+        {
+            action = Some(value);
+            vec![]
+        }
+        (SessionRequest::Correction { run_id: id, .. }, Some(WireResult::Action(value)))
+            if &value.run_id == id && value.valid() =>
+        {
+            action = Some(value);
+            vec![]
+        }
         (SessionRequest::List {}, Some(WireResult::List { runs })) => runs,
         (
             SessionRequest::Start { .. }
             | SessionRequest::Status { .. }
-            | SessionRequest::Cancel { .. },
+            | SessionRequest::Cancel { .. }
+            | SessionRequest::Answer { .. }
+            | SessionRequest::Retry { .. }
+            | SessionRequest::Review { .. },
             Some(WireResult::Run(run)),
         ) => vec![run],
         _ => return Err(bad_response()),
     };
     for run in &runs {
         if !run_id(&run.run_id)
+            || run.native_run_id.as_ref().is_some_and(|id| !run_id(id))
+            || run.issue.as_ref().is_some_and(|i| !i.valid())
+            || run.persistence.as_ref().is_some_and(|p| !p.valid())
+            || run
+                .freshness
+                .as_ref()
+                .is_some_and(|s| !["saved_snapshot", "refreshed"].contains(&s.as_str()))
+            || run
+                .enrichment_discarded
+                .as_ref()
+                .is_some_and(|s| s != "observation_changed")
+            || [run.observed_at, run.maco_observed_at]
+                .iter()
+                .flatten()
+                .any(|n| !n.is_finite() || *n < 0.0 || *n > 253402300799.0)
             || run.attempt == 0
-            || matches!(request, SessionRequest::Status { run_id } | SessionRequest::Cancel { run_id } if run_id != &run.run_id)
+            || matches!(request, SessionRequest::Status { run_id } | SessionRequest::Cancel { run_id } | SessionRequest::Retry { run_id, .. } | SessionRequest::Answer { run_id, .. } if run_id != &run.run_id)
             || [
                 &run.active_state,
                 &run.sub_state,
@@ -359,6 +581,9 @@ fn decode(
     }
     Ok(SessionResponse {
         runs,
+        questions,
+        preview,
+        action,
         capabilities: wire.capabilities.project(),
     })
 }
@@ -698,6 +923,209 @@ mod tests {
         assert!(error.run_id.is_some());
         assert!(!error.message.contains("private"));
     }
+    fn producer_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../src/lib/sessions.fixture.json")).unwrap()
+    }
+
+    #[test]
+    fn exact_action_requests_and_rejections_use_producer_schema() {
+        let fixture = producer_fixture();
+        let id = fixture["status"]["result"]["run_id"].as_str().unwrap();
+        for value in [
+            json!({"command":"questions", "run_id":id}),
+            json!({"command":"preview", "run_id":id,"assignment_id":"worker-1"}),
+            json!({"command":"correction", "run_id":id,"assignment_id":"worker-1","request_id":"fix-1","text":"Bounded goal data"}),
+            json!({"command":"review", "run_id":id,"assignment_id":"worker-1","request_id":"review-1"}),
+            json!({"command":"retry", "run_id":id,"request_id":"retry-1"}),
+            json!({"command":"apply", "run_id":id,"preview_id":fixture["preview"]["result"]["preview_id"],"request_id":"apply-1"}),
+            fixture["answer_request"].clone(),
+        ] {
+            let parsed: SessionRequest = serde_json::from_value(value.clone()).unwrap();
+            let mut expected = value;
+            expected["version"] = json!(1);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&parsed.encode().unwrap()).unwrap(),
+                expected
+            );
+        }
+        for value in [
+            json!({"command":"apply","run_id":id,"preview_id":"fresh","request_id":"x"}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097)}),
+            json!({"command":"answer","run_id":id,"request_id":"x","question_id":"pq-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","answer":{"confirmed":true,"paths":["../secret"],"verification_target":"../secret","task":"task"}}),
+            json!({"command":"answer","run_id":id,"request_id":"x","question_id":"pq-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","answer":{"confirmed":false,"paths":["src/lib.rs"],"verification_target":"src/lib.rs","task":"task"}}),
+        ] {
+            assert!(serde_json::from_value::<SessionRequest>(value)
+                .unwrap()
+                .encode()
+                .is_err());
+        }
+        assert!(serde_json::from_value::<SessionRequest>(json!({"command":"apply","run_id":id,"preview_id":"p-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","request_id":"x","force":true})).is_err());
+    }
+
+    #[test]
+    fn captured_producer_questions_preview_answer_and_apply_are_typed_and_bound() {
+        let f = producer_fixture();
+        let id = f["status"]["result"]["run_id"].as_str().unwrap().to_owned();
+        let plan = f["planning_status"]["result"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let requests = [
+            ("status", SessionRequest::Status { run_id: id.clone() }),
+            (
+                "questions",
+                SessionRequest::Questions {
+                    run_id: plan.clone(),
+                },
+            ),
+            (
+                "preview",
+                SessionRequest::Preview {
+                    run_id: id.clone(),
+                    assignment_id: "worker-1".into(),
+                },
+            ),
+            (
+                "apply",
+                SessionRequest::Apply {
+                    run_id: id.clone(),
+                    preview_id: f["preview"]["result"]["preview_id"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                    request_id: "apply-1".into(),
+                },
+            ),
+            (
+                "answer",
+                serde_json::from_value(f["answer_request"].clone()).unwrap(),
+            ),
+            (
+                "issue_status",
+                SessionRequest::Status {
+                    run_id: f["issue_status"]["result"]["run_id"]
+                        .as_str()
+                        .unwrap()
+                        .into(),
+                },
+            ),
+            (
+                "retry",
+                SessionRequest::Retry {
+                    run_id: id.clone(),
+                    request_id: "fixture-retry".into(),
+                },
+            ),
+            (
+                "review",
+                SessionRequest::Review {
+                    run_id: id.clone(),
+                    assignment_id: "worker-1".into(),
+                    request_id: "fixture-review".into(),
+                },
+            ),
+        ];
+        for (name, request) in requests {
+            let response = decode(&serde_json::to_vec(&f[name]).unwrap(), Some(0), &request)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert!(
+                response.capabilities.start
+                    && response.capabilities.questions
+                    && response.capabilities.answer
+                    && response.capabilities.preview
+                    && response.capabilities.apply
+            );
+            let projected = serde_json::to_value(&response).unwrap();
+            if name == "preview" {
+                assert_eq!(
+                    projected["preview"]["validation_facts"][0]["status"],
+                    "historical_success"
+                );
+                assert_eq!(
+                    projected["preview"]["validation_facts"][0]["validates_candidate"],
+                    false
+                );
+                assert_eq!(
+                    projected["preview"]["candidate_validation_status"],
+                    "pending"
+                );
+            }
+            if name == "apply" {
+                assert_eq!(projected["action"]["applied"], true);
+            }
+            if name == "answer" {
+                assert_ne!(projected["runs"][0]["native_run_id"], plan);
+            }
+            assert!(!serde_json::to_string(&projected)
+                .unwrap()
+                .contains("receipt.json"));
+            #[cfg(unix)]
+            {
+                let script = format!(
+                    "import json,sys\nassert json.load(sys.stdin) == json.loads({:?})\nprint({:?})",
+                    String::from_utf8(request.encode().unwrap()).unwrap(),
+                    f[name].to_string()
+                );
+                fixture(&script, request, Duration::from_secs(2)).unwrap();
+            }
+        }
+        let mut swapped = f["preview"].clone();
+        swapped["result"]["assignment_id"] = json!("worker-2");
+        assert!(decode(
+            &serde_json::to_vec(&swapped).unwrap(),
+            Some(0),
+            &SessionRequest::Preview {
+                run_id: id.clone(),
+                assignment_id: "worker-1".into()
+            }
+        )
+        .is_err());
+        let mut forged = f["apply"].clone();
+        forged["result"]["review_bound"] = json!(false);
+        assert!(decode(
+            &serde_json::to_vec(&forged).unwrap(),
+            Some(0),
+            &SessionRequest::Apply {
+                run_id: id,
+                preview_id: f["preview"]["result"]["preview_id"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+                request_id: "apply-1".into()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn real_integrity_stop_shape_does_not_fabricate_resume_authority_or_leak_reports() {
+        let f = producer_fixture();
+        let mut raw = f["integrity_stop"].clone();
+        // The producer fixture received native resume_checkpoint/integrity_failure,
+        // but the exact producer head omits that projection. Do not guess fields.
+        raw["result"]["raw_report"] = json!({"prompt":"PRIVATE", "credentials":"PRIVATE"});
+        let request = SessionRequest::Status {
+            run_id: raw["result"]["run_id"].as_str().unwrap().into(),
+        };
+        let response = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
+        assert!(response.runs[0].terminal);
+        assert_eq!(response.runs[0].maco.final_report_exists, Some(false));
+        assert!(!matches!(
+            response.runs[0].maco.lifecycle,
+            Some(Lifecycle::Resumable)
+        ));
+        let safe = serde_json::to_string(&response).unwrap();
+        assert!(!safe.contains("PRIVATE") && !safe.contains("resume_gate_denial"));
+        let error = decode(
+            &serde_json::to_vec(&f["retry_denied"]).unwrap(),
+            Some(1),
+            &request,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "retry_unavailable");
+        assert!(!error.ambiguous);
+    }
+
     #[test]
     fn bounded_io_and_fixed_ssh() {
         assert!(read_capped(&b"12345"[..], 4).is_err());
