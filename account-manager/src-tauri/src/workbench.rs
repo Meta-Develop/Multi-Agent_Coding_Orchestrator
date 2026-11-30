@@ -6,8 +6,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "workbench_daily.rs"]
+mod daily;
 #[path = "workbench_process.rs"]
 mod process;
+pub use daily::{DailyAction, DailyResult, DailySnapshot};
 
 const VERSION: &str = "1.4.282";
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -145,6 +148,8 @@ struct AppStatus {
 #[derive(Deserialize)]
 struct RuntimeStatus {
     reachable: bool,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 struct NativeStatus {
@@ -308,10 +313,39 @@ enum Operation {
     Projects,
     Worktrees(String),
     Enter(String),
+    DailyList(daily::Kind, String),
+    DailyCreate(DailyAction, String),
+    TerminalSwitch(String),
+    TabSwitch(String, String),
 }
 impl Operation {
     fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = match self {
+            Self::DailyList(kind, identity) => {
+                let mut args = kind.list_args();
+                args.extend(["--worktree".into(), format!("identity:{identity}")]);
+                args
+            }
+            Self::DailyCreate(action, identity) => {
+                let mut args = action.create_args();
+                args.extend(["--worktree".into(), format!("identity:{identity}")]);
+                args
+            }
+            Self::TerminalSwitch(handle) => vec![
+                "terminal".into(),
+                "switch".into(),
+                "--terminal".into(),
+                handle.clone(),
+            ],
+            Self::TabSwitch(identity, page) => vec![
+                "tab".into(),
+                "switch".into(),
+                "--worktree".into(),
+                format!("identity:{identity}"),
+                "--page".into(),
+                page.clone(),
+                "--focus".into(),
+            ],
             Self::Version => return vec!["--version".into()],
             Self::Status => vec!["status".into()],
             Self::OpenOrca => vec!["open".into()],
@@ -350,6 +384,7 @@ pub struct Service {
     projects: Vec<(Project, RepoRow)>,
     trees: Vec<(Worktree, TreeRow)>,
     sequence: u64,
+    surfaces: Vec<daily::RetainedSurface>,
 }
 impl Default for Service {
     fn default() -> Self {
@@ -360,6 +395,7 @@ impl Default for Service {
             projects: vec![],
             trees: vec![],
             sequence: 0,
+            surfaces: vec![],
         }
     }
 }
@@ -383,6 +419,7 @@ impl Service {
         self.connected = None;
         self.projects.clear();
         self.trees.clear();
+        self.surfaces.clear();
         let executable = self
             .runtimes
             .iter()
@@ -447,6 +484,7 @@ impl Service {
     pub fn projects(&mut self) -> Result<Vec<Project>> {
         self.projects.clear();
         self.trees.clear();
+        self.surfaces.clear();
         for row in self.read_repos()? {
             let dto = Project {
                 handle: self.handle(),
@@ -472,6 +510,7 @@ impl Service {
             || canonical_repo_path(&matches[0].path) != canonical_repo_path(&repo.path)
         {
             self.trees.clear();
+            self.surfaces.clear();
             return Err(stale());
         }
         let rows: Trees = decode(&self.call(Operation::Worktrees(repo.id.clone()))?)?;
@@ -507,6 +546,7 @@ impl Service {
     }
     pub fn worktrees(&mut self, project_handle: &str) -> Result<Vec<Worktree>> {
         self.trees.clear();
+        self.surfaces.clear();
         let repo = self
             .projects
             .iter()
@@ -548,6 +588,7 @@ impl Service {
             .any(|row| row.id == tree.id && row.identity == tree.identity && row.path == tree.path)
         {
             self.trees.clear();
+            self.surfaces.clear();
             return Err(stale());
         }
         if action == EnterAction::OpenOrca {
@@ -585,6 +626,7 @@ impl Service {
                         row.id == tree.id && row.identity == tree.identity && row.path == tree.path
                     }) {
                         self.trees.clear();
+        self.surfaces.clear();
                         return Err(stale());
                     }
                 }

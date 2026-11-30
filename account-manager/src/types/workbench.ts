@@ -33,6 +33,49 @@ export interface WorkbenchHandoff {
   desktop: WorkbenchDesktopStatus
 }
 
+export interface WorkbenchSurface {
+  handle: string
+  label: string
+  state: string
+  active: boolean | null
+  target: 'terminal' | 'browser' | 'workspace'
+  canReturn: boolean
+}
+
+export interface WorkbenchSection {
+  tabCount: number | null
+  rows: WorkbenchSurface[]
+  error: WorkbenchErrorCode | null
+}
+
+export interface WorkbenchDaily {
+  desktop: WorkbenchDesktopStatus
+  structuredChat: boolean | null
+  terminalProgress: boolean | null
+  terminals: WorkbenchSection
+  agents: WorkbenchSection
+  tabs: WorkbenchSection
+  references: WorkbenchSection
+}
+
+export type WorkbenchDailyAction =
+  'createTerminal' | 'openBrowser' | 'openFiles' | 'openDiff' | 'returnSurface'
+
+export interface WorkbenchDailyResult {
+  outcome:
+    | 'terminalTabCreated'
+    | 'terminalBackgroundCreated'
+    | 'terminalCreated'
+    | 'browserRequested'
+    | 'filesRequested'
+    | 'workspaceHandoff'
+    | 'navigationSkipped'
+    | 'terminalRequested'
+  desktop: WorkbenchDesktopStatus
+  opened: number | null
+  skipped: number | null
+}
+
 export type WorkbenchErrorCode =
   | 'invalidResponse'
   | 'staleSelection'

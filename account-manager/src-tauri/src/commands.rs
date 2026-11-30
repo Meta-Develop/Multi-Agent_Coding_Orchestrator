@@ -673,6 +673,8 @@ pub fn run() {
             workbench_commands::workbench_projects,
             workbench_commands::workbench_worktrees,
             workbench_commands::workbench_enter,
+            workbench_commands::workbench_daily,
+            workbench_commands::workbench_daily_action,
             list_providers,
             list_accounts,
             add_account,
