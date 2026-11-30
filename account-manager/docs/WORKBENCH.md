@@ -13,7 +13,7 @@ activate a worktree or open the desktop automatically.
 
 This unit supports the native Windows desktop with the current user's existing
 Orca **1.4.282** installation at
-`%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`. The supplied installation
+`%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`. The inspected installation for this hardening pass
 was `C:\Users\testuser\AppData\Local\Programs\orca\resources`. The native executable
 is used directly, without a shell, PATH lookup, `orca.cmd`, Node, or `index.js`.
 Other platforms, installation layouts, and versions produce an unavailable or
@@ -35,7 +35,7 @@ through Node. Sources under `resources/app.asar.unpacked/out/`:
 | `cli/specs/repo.js`, `cli/projects/repo.js`, `cli/projects/repo-format.js`                 | `repo list --json` returns an envelope with `result.repos`; rows include `id`, `displayName`, `path`.                                                                                                                               |
 | `cli/specs/core.js`, `cli/workspaces/worktree.js`                                          | `worktree list --repo <selector> --json` returns `result.worktrees`.                                                                                                                                                                |
 | `cli/hosts/local-environment-selector.js`, `cli/index.js`                                  | Explicit `--environment local` targets this computer and suppresses ambient remote environment/pairing selection.                                                                                                                   |
-| `cli/workspace-selection/workspace-selector.js`, `cli/hosts/local-environment-selector.js` | Documented selectors include `path:<absolute-path>` and `identity:<identity>`.                                                                                                                                                      |
+| `cli/workspace-selection/workspace-selector.js`, `cli/hosts/local-environment-selector.js` | Documented selectors include `id:<repo-id>`, `path:<absolute-path>` and `identity:<identity>`. Repo selection by path can be ambiguous across hosts.                                                                                |
 | `shared/worktree/identity.js`                                                              | Row `identity` is an object with `key`, `executionHostId`, and `instanceId`. Its canonical key is `wt2:<encoded-host>:<encoded-instance>`.                                                                                          |
 | `cli/workspaces/workspace-format.js`                                                       | Worktree metadata includes `hostId`; missing host identity is unverifiable.                                                                                                                                                         |
 | `cli/specs/core.js`, `cli/workspaces/worktree-activate.js`                                 | `worktree activate --worktree <selector> --json` selects the worktree on its host; successful result includes `worktreeId` and `activated: true`. This succeeds headlessly too. CLI activation of folder workspaces is unsupported. |
@@ -48,13 +48,19 @@ orca.exe --version
 orca.exe status --environment local --json
 orca.exe open --environment local --json
 orca.exe repo list --environment local --json
-orca.exe worktree list --repo path:<registered-path> --environment local --json
+orca.exe worktree list --repo id:<retained-repo-id> --environment local --json
 orca.exe worktree activate --worktree identity:<retained-identity.key> --environment local --json
 ```
 
-Each line is built as a fixed argument vector. Paths and identities come only
+Each line is built as a fixed argument vector. Repo IDs, paths and identities come only
 from native-held validated listing results. The webview cannot supply selectors.
-Projects use their registered paths rather than treating repo IDs as paths.
+Projects retain the official opaque repo ID internally. Before every worktree
+query, native code reads the current repo catalog and requires exactly one
+matching ID, verified local ownership, Git kind, and the same canonical stored
+drive path (case, slash, repeated separator and trailing separator normalization).
+A deleted, recreated, moved, duplicated-ID or remotely reassigned registration
+returns a stale-selection error before querying worktrees. No repo filesystem
+access is needed for this catalog check.
 Repository locality follows the installed
 `shared/execution-host/execution-host.js:isRepoOnCatalogHost`: trimmed
 `executionHostId` must be absent or `local`, and trimmed legacy `connectionId`
@@ -62,7 +68,8 @@ must be absent. Unknown hosts and contradictory `local` plus connection stamps
 are excluded. JavaScript trim semantics include BOM and exclude U+0085. A
 Windows drive path alone cannot prove locality. Remote rows are filtered before
 local path deduplication, so a remote Windows registration with the same path
-does not hide or invalidate its local counterpart. Duplicate local path
+does not hide or invalidate its local counterpart. Native queries use `id:`
+rather than passing that shared path back into Orca's ambiguous path resolver. Duplicate local path
 registrations are still refused. Local Git worktree rows require
 `hostId: "local"`, a matching `repoId`, an identity, and a local drive path.
 Projects on non-drive paths and remote, unverifiable-host, and folder workspaces
@@ -87,7 +94,7 @@ React wrappers live in `src/lib/tauri.ts`; DTOs in `src/types/workbench.ts`.
 `src-tauri/src/workbench_commands.rs` executes the synchronous adapter on Tauri's
 blocking pool. One native mutex serializes requests. Handles expire on reconnect,
 project refresh, and worktree refresh/selection changes. Before opening, native
-code lists the selected project's worktrees again and checks the retained ID,
+code revalidates the selected registration, lists its worktrees again, and checks the retained ID,
 identity, path, and local host. It activates the retained instance identity and
 checks the returned worktree ID and positive `activated` acknowledgment.
 The default action only activates; it never opens the desktop automatically.
@@ -96,7 +103,44 @@ Only project name/path, worktree name/path/branch, opaque handles, activation
 acknowledgment, and projected desktop status cross the IPC boundary. Raw envelopes, comments, sessions, accounts, runtime tokens,
 stderr, selectors, and arbitrary error text do not reach the webview or logs.
 CLI input is closed, stderr discarded, output capped at 2 MiB, listings capped at
-2,000 rows, and each subprocess bounded to 20 seconds. Timeout feedback explains
+2,000 rows, and each subprocess has a 20-second execution/IO deadline plus at
+most two seconds of cleanup polling. Output is read on the invocation thread:
+Unix uses nonblocking pipe reads and Windows peeks available pipe bytes before
+bounded reads. There are no stdout worker threads, EOF joins, or unbounded child
+waits. Oversize output, IO/exit errors, inherited stdout after parent exit, and
+timeouts all run the same cleanup; success also cleans leftover CLI children.
+
+Windows starts the CLI suspended in a new process group, assigns it to a new
+unnamed kill-on-close job, then resumes only its primary thread. Setup failure
+kills/reaps only that owned child; cleanup terminates the job and polls until it
+is empty. Unix creates a new process group, observes parent exit with `waitid`
+`WNOWAIT` to pin its PID, kills the owned group, and polls to reap the direct
+child. Orphan descendant zombies are the host reaper's responsibility; no global
+subreaper or process-wide wait is installed. A cleanup verification failure is
+reported with the existing timeout warning, which asks the user to check Orca
+before retrying. IO failures use the existing CLI-failure code. Discovery retains a canonical absolute native binary path,
+which is checked again on invocation.
+
+Explicit Open has a deliberate GUI lifecycle exception. Installed 1.4.282
+`cli/runtime/launch.js` launches only the intended desktop with `detached: true`,
+`stdio: 'ignore'`, and `unref()`. Unix leaves that new session outside the CLI
+group. Windows enables silent child breakaway only for this fixed Open command,
+since libuv's detached spawn does not request job breakaway. The native Windows
+launcher also starts an interpreter child. Cleanup first kills/reaps only our
+launcher, then takes a process snapshot and adopts its remaining direct CLI
+child into the invocation job before terminating it. A live process handle and
+`ProcessBasicInformation` parent check prevent targeting a reused snapshot PID;
+the launcher's handle pins the parent PID. The GUI is a child of that
+interpreter and is never adopted. That intended new
+GUI can survive Open success or failure, including timeout; all other commands
+have no job breakaway permission. This exception relies on the pinned Open
+spawn contract and must be reviewed before supporting another Orca version.
+The ownership and breakaway rules follow Microsoft's
+[job-object contract](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+and [process-ID lifetime](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_information).
+Existing desktops, servers and terminals are never selected, attached,
+detached, signaled or terminated by cleanup. Linux/macOS have no runtime
+discovery in this unit; the Unix runner is exercised with local test fixtures. Timeout feedback explains
 that an open request may already have taken effect; the client does not retry
 automatically. The environment is cleared and only explicit OS location variables
 are inherited. No credentials or Orca session/routing/command overrides are copied
@@ -155,27 +199,42 @@ status, explicit Open sequencing, and failed window verification. React tests in
 refresh, empty/error states and duplicate-action checks; they add detached
 selection and separate headless, blocked, initializing, unknown, desktop, and
 explicit Open feedback. Fixtures are source-derived, not captured live responses.
+The new catalog fake applies native selector resolution before host filtering,
+so a local/remote identical path actually fails with `path:` and succeeds with
+`id:`. Tests also refuse registration deletion, recreation, changed ownership,
+changed canonical path, and duplicate IDs before listing or activation.
+`src-tauri/src/workbench_process_tests.rs` launches only the test executable and
+covers inherited stdout after parent exit, live descendants, immediate output
+overflow, failed exit, injected IO failure, successful-parent cleanup, an
+unrelated sentinel, and a launcher/interpreter/detached-GUI chain for explicit
+Open. The sentinel has no fixed lifetime and is killed/reaped by its own guard.
+Readiness files are published by atomic rename. Fake descendants and the GUI
+wait for their private fixture stop signal or directory removal, so their
+lifetime cannot expire during a slow suite. Test guards release them on failure.
 No regression test calls Orca or reads real account/session data.
 
 ```sh
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench
 cd account-manager
-npm test -- src/pages/Workbench.test.tsx
+npm test
 npm run typecheck
 ```
 
-Repair checks passed: all 101 frontend tests (including 14 Workbench tests),
-frontend typecheck and production build, touched-file ESLint, Rust/Prettier
-formatting, and 22 native adapter tests in an isolated source harness. The
-full locked repository native build did not complete: after correcting the
-missing Linux linker PATH, it stalled in bundled `aws-lc-sys` dependency
-compilation and was interrupted. A full desktop/Tauri integration build is
-unverified; the 22 passing native tests compile the adapter source directly
-with the same serde/serde_json versions as the repository lockfile. Read-only inspection
-confirmed the installed package version and commit above. Direct calls to its
-pure source helpers passed 13 repository ownership/normalization cases,
-detached-sibling parsing, and desktop status projection. No CLI implementation
-was run through Node.
+Hardening checks passed: all 107 current frontend tests (preserving the original
+101-test baseline), frontend typecheck, 31 native adapter/process tests in an
+isolated source harness using the repository lockfile versions, touched Rust
+Clippy with warnings denied (unused public entry points in the isolated harness
+allowed), Rust formatting, and documentation formatting.
+Windows job and pipe helpers passed API type/lint checks against the actual
+`windows-sys` dependency, using host-side stand-ins for Windows standard-library
+handle/command traits; this is not a native Windows build or job execution.
+Read-only inspection confirmed the installed package version and commit above,
+CLI selector forwarding, official `id:` construction, and the detached Open
+spawn contract. No CLI implementation was run through Node. The locked repository-level Linux command with `--no-default-features` was also
+attempted offline. It progressed through dependencies into the unchanged core
+crate and was interrupted before completion; that broader native build/test
+result remains unverified. A full desktop/Tauri integration build and macOS
+execution remain unverified.
 
 Live Windows validation remains unavailable in this environment: even native
 `orca.exe --version` fails with WSL `UtilBindVsockAnyPort: socket failed 1` before
