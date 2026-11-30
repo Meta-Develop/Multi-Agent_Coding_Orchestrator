@@ -21,6 +21,9 @@ import {
   acknowledgeStart,
   discoverSessionRoutes,
   readPending,
+  pendingBinding,
+  validSessionBinding,
+  sameSessionBinding,
   readAction,
   sameIssueSnapshot,
   rememberedRun,
@@ -40,12 +43,14 @@ import {
   type SessionResponse,
   type SessionRun,
   type StartRequest,
+  type SessionBinding,
 } from '@/lib/sessions'
 
 function restore() {
   try {
     return {
       pending: readPending(),
+      binding: pendingBinding(),
       selected: rememberedRun(),
       attempt: rememberedAttempt(),
       error: null,
@@ -54,6 +59,7 @@ function restore() {
     return {
       attempt: null,
       pending: null,
+      binding: null,
       selected: null,
       error:
         'Saved session recovery data is unavailable. Restore access to app storage before starting; do not discard an uncertain request.',
@@ -96,6 +102,8 @@ function SessionsPage({
     }
   })
   const [pending, setPending] = useState(saved.pending)
+  const [pendingRoute, setPendingRoute] = useState(saved.binding)
+  const verifiedBinding = useRef<SessionBinding | null>(null)
   const [selected, setSelected] = useState(saved.selected ?? '')
   const selectedRef = useRef(saved.selected ?? '')
   const [storageError, setStorageError] = useState(saved.error)
@@ -107,6 +115,9 @@ function SessionsPage({
   const generation = useRef(0)
   const attemptPin = useRef(saved.attempt)
   const [error, setError] = useState<SessionError | null>(null)
+  const [nextAfter, setNextAfter] = useState<string | null>(null)
+  const [loadedPages, setLoadedPages] = useState(0)
+  const [preferenceWarning, setPreferenceWarning] = useState(false)
   const [observedAt, setObservedAt] = useState<string | null>(null)
   const [initialTemplate] = useState(() => {
     try {
@@ -135,7 +146,11 @@ function SessionsPage({
   const [repo, setRepo] = useState('')
   const [number, setNumber] = useState('')
   const [reconnectId, setReconnectId] = useState('')
-  const [confirmCancel, setConfirmCancel] = useState<string | null>(null)
+  const [confirmCancel, setConfirmCancel] = useState<{
+    run: SessionRun
+    route: string
+    generation: number
+  } | null>(null)
   const cancelButton = useRef<HTMLButtonElement>(null)
   const keepButton = useRef<HTMLButtonElement>(null)
   const errorFocus = useRef<HTMLDivElement>(null)
@@ -147,6 +162,8 @@ function SessionsPage({
   }, [error])
 
   const accept = useCallback((response: SessionResponse, replace = false) => {
+    setConfirmCancel(null)
+    setPreferenceWarning(response.route_preference_saved === false)
     setConnected(true)
     setCapabilities(response.capabilities)
     setRuns((old) => {
@@ -217,7 +234,10 @@ function SessionsPage({
     }
   }, [])
 
-  async function send(request: Parameters<typeof sessionRequest>[0]) {
+  async function send(
+    request: Parameters<typeof sessionRequest>[0],
+    expected?: SessionBinding,
+  ) {
     if (
       !route ||
       !routes?.routes.some((choice) => choice.route.handle === route)
@@ -227,14 +247,26 @@ function SessionsPage({
         message: 'Choose an available session route.',
         ambiguous: false,
       }
+    setConfirmCancel(null)
     const current = generation.current
-    const response = await sessionRequest(request, { handle: route })
+    const binding = expected ?? verifiedBinding.current
+    const response = await sessionRequest(request, { handle: route }, binding)
     if (!alive.current || generation.current !== current)
       throw {
         code: 'stale_response',
         message: 'A superseded connection response was discarded.',
         ambiguous: true,
       }
+    if (binding && !sameSessionBinding(binding, response.binding ?? null))
+      throw {
+        code: 'service_mismatch',
+        message:
+          'The verified service changed. Preserve the original request and reconnect its original installation.',
+        ambiguous: true,
+      }
+    verifiedBinding.current = validSessionBinding(response.binding)
+      ? response.binding
+      : null
     if (['status', 'cancel', 'retry', 'answer'].includes(request.command)) {
       const run = response.runs[0]
       const pin = attemptPin.current
@@ -278,11 +310,15 @@ function SessionsPage({
   }
   async function connect() {
     await perform(async () => {
+      setConfirmCancel(null)
+      verifiedBinding.current = null
       setConnected(false)
       setCapabilities(null)
-      const response = await send({ command: 'list' })
+      const response = await send({ command: 'list', limit: 100 })
       if (!alive.current) return
       accept(response, true)
+      setNextAfter(response.next_after ?? null)
+      setLoadedPages(1)
       if (selected) {
         accept(await send({ command: 'status', run_id: selected }))
         if (offeredRun === selected) select(selected)
@@ -296,6 +332,7 @@ function SessionsPage({
     locked.current = true
     setBusy(true)
     setError(null)
+    setConfirmCancel(null)
     try {
       await action()
     } catch (cause) {
@@ -307,6 +344,8 @@ function SessionsPage({
         if (
           [
             'stale_route',
+            'service_mismatch',
+            'unbound_request',
             'route_unavailable',
             'invalid_response',
             'transport_unavailable',
@@ -341,11 +380,18 @@ function SessionsPage({
       )
     }
   }
-  async function submit(request: StartRequest) {
+  async function submit(request: StartRequest, binding: SessionBinding | null) {
+    if (!binding || !sameSessionBinding(binding, verifiedBinding.current))
+      throw {
+        code: 'route_mismatch',
+        message:
+          'Reconnect the original verified route and service before recovering this request.',
+        ambiguous: false,
+      }
     // Native errors and transport uncertainty retain exactly the same payload/key.
     let response: SessionResponse
     try {
-      response = await send(request)
+      response = await send(request, binding)
     } catch (cause) {
       const failure = sessionError(cause)
       // A failed admission can already have a real logical run. Pin that run
@@ -364,6 +410,7 @@ function SessionsPage({
       attemptPin.current = run.native_run_id ? run : null
       acknowledgeStart(run.run_id)
       setPending(null)
+      setPendingRoute(null)
       setTask('')
     } catch {
       setStorageError(
@@ -379,6 +426,7 @@ function SessionsPage({
       unresolvedAction ||
       !connected ||
       !capabilities?.start ||
+      !verifiedBinding.current ||
       !inputValid
     )
       return
@@ -396,15 +444,18 @@ function SessionsPage({
               issue: { owner, repo, number: Number(number) },
             }
       try {
-        savePending(request)
+        if (!verifiedBinding.current) throw new Error('unverified service')
+        savePending(request, verifiedBinding.current)
       } catch {
         setStorageError(
           'The request could not be saved. Restore app storage before starting.',
         )
         return
       }
+      const binding = verifiedBinding.current
       setPending(request)
-      await submit(request)
+      setPendingRoute(binding)
+      await submit(request, binding)
     })
   }
   const chosen = runs.find((run) => run.run_id === selected)
@@ -462,11 +513,14 @@ function SessionsPage({
             disabled={busy}
             onChange={(event) => {
               generation.current += 1
+              verifiedBinding.current = null
               setRoute(event.target.value)
               setConnected(false)
               setCapabilities(null)
               setRuns([])
               setObservedAt(null)
+              setNextAfter(null)
+              setLoadedPages(0)
               setConfirmCancel(null)
               setError(null)
             }}
@@ -492,6 +546,7 @@ function SessionsPage({
             disabled={busy}
             onClick={() =>
               void perform(async () => {
+                verifiedBinding.current = null
                 setConnected(false)
                 setCapabilities(null)
                 setRuns([])
@@ -531,9 +586,10 @@ function SessionsPage({
         )}
         <p className="mt-2 text-sm">
           Connecting may start the selected WSL distribution. The operator must
-          already have prepared its Linux workbench. For recovery through
-          another route, choose the same operator installation, repository, and
-          state directory.
+          already have prepared its Linux workbench. For recovery through the
+          original route, connect its verified operator installation,
+          repository, and state directory. Pending starts cannot be replayed
+          through another route.
         </p>
         <p className="mt-2 text-sm">
           Setup:{' '}
@@ -566,6 +622,11 @@ function SessionsPage({
           .
         </p>
       </section>
+      {preferenceWarning && (
+        <p className="notice notice-warn mb-4" role="status">
+          The exchange completed, but the route preference could not be saved.
+        </p>
+      )}
       {unresolvedAction && (
         <p className="notice notice-warn mb-4" role="status">
           An action result or its recovery storage is uncertain. New submissions
@@ -588,6 +649,16 @@ function SessionsPage({
           <p>
             {error.code}: {error.message}
           </p>
+          {error.persistence && (
+            <p>
+              Service persistence incomplete at {error.persistence.stage}:{' '}
+              {error.persistence.error}. Execution saved:{' '}
+              {error.persistence.execution_saved === true
+                ? 'Yes'
+                : 'Unconfirmed'}
+              .
+            </p>
+          )}
           {error.ambiguous && (
             <p>
               Keep the original request ID. Refresh or reconnect; an error does
@@ -622,14 +693,35 @@ function SessionsPage({
         <section className="notice notice-warn mb-6" aria-label="Pending start">
           <h2 className="font-semibold">Start acknowledgement pending</h2>
           <p className="break-all text-sm">Request ID: {pending.request_id}</p>
+          {pendingRoute && (
+            <p className="text-sm">
+              Original route:{' '}
+              {pendingRoute.route.kind === 'ssh'
+                ? 'Remote SSH · maco-workbench'
+                : `Local WSL · ${pendingRoute.route.distribution}`}
+              . Reconnect this route to its original verified workbench.
+            </p>
+          )}
+          {connected &&
+            !sameSessionBinding(pendingRoute, verifiedBinding.current) && (
+              <p className="text-sm">
+                This connection does not match the pending request. Restore its
+                original route and workbench setup before recovery.
+              </p>
+            )}
           <p className="text-sm">
             The remote run may already exist. Recover this exact request before
             starting other work.
           </p>
           <button
             className="btn mt-3"
-            disabled={busy || !connected || !!storageError}
-            onClick={() => void perform(() => submit(pending))}
+            disabled={
+              busy ||
+              !connected ||
+              !!storageError ||
+              !sameSessionBinding(pendingRoute, verifiedBinding.current)
+            }
+            onClick={() => void perform(() => submit(pending, pendingRoute))}
           >
             Reconnect pending start
           </button>
@@ -734,6 +826,7 @@ function SessionsPage({
                 disabled={
                   busy ||
                   !connected ||
+                  !verifiedBinding.current ||
                   !!pending ||
                   !!storageError ||
                   unresolvedAction
@@ -892,6 +985,31 @@ function SessionsPage({
             >
               Refresh sessions
             </button>
+            {nextAfter && (
+              <button
+                className="btn"
+                disabled={busy || !connected || loadedPages >= 10}
+                onClick={() =>
+                  void perform(async () => {
+                    const response = await send({
+                      command: 'list',
+                      after: nextAfter,
+                      limit: 100,
+                    })
+                    accept(response)
+                    setNextAfter(response.next_after ?? null)
+                    setLoadedPages((pages) => pages + 1)
+                  })
+                }
+              >
+                Load more sessions
+              </button>
+            )}
+            {nextAfter && loadedPages >= 10 && (
+              <p className="text-sm">
+                Session page limit reached. Reconnect a specific run by its ID.
+              </p>
+            )}
           </div>
           <p className="mt-2 text-sm text-ink-muted">
             Run instances · Select the real run to inspect its attempts and
@@ -1138,7 +1256,14 @@ function SessionsPage({
                   ),
                 )}
               </dl>
-              {confirmCancel === chosen.run_id ? (
+              {confirmCancel?.run === chosen &&
+              confirmCancel.route === route &&
+              confirmCancel.generation === generation.current &&
+              connected &&
+              !error &&
+              capabilities?.cancel &&
+              !chosen.terminal &&
+              chosen.state === 'running' ? (
                 <div
                   role="alertdialog"
                   aria-label="Confirm session cancellation"
@@ -1172,8 +1297,27 @@ function SessionsPage({
                   <div className="mt-3 flex gap-2">
                     <button
                       className="btn btn-danger"
-                      disabled={busy}
+                      disabled={
+                        busy ||
+                        !connected ||
+                        !!error ||
+                        !capabilities?.cancel ||
+                        chosen.terminal ||
+                        chosen.state !== 'running'
+                      }
                       onClick={() => {
+                        if (
+                          !confirmCancel ||
+                          confirmCancel.run !== chosen ||
+                          confirmCancel.route !== route ||
+                          confirmCancel.generation !== generation.current ||
+                          !connected ||
+                          !!error ||
+                          !capabilities?.cancel ||
+                          chosen.terminal ||
+                          chosen.state !== 'running'
+                        )
+                          return
                         const id = chosen.run_id
                         setConfirmCancel(null)
                         void perform(async () =>
@@ -1210,11 +1354,18 @@ function SessionsPage({
                   disabled={
                     busy ||
                     !connected ||
+                    !!error ||
                     chosen.terminal ||
                     !capabilities?.cancel ||
                     chosen.state !== 'running'
                   }
-                  onClick={() => setConfirmCancel(chosen.run_id)}
+                  onClick={() =>
+                    setConfirmCancel({
+                      run: chosen,
+                      route,
+                      generation: generation.current,
+                    })
+                  }
                 >
                   Cancel session
                 </button>
