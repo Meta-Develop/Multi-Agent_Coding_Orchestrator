@@ -163,7 +163,9 @@ node --test tests/mobile-renderer.test.mjs
 The renderer test opens the **shipped** `src/scope/placeholder.html` entry in a
 headless Chromium with fixture API/stream responses. It checks 320, 390, 560 and
 1280 px layouts, live lifecycle changes, exact routes (including Unicode and
-duplicate run names), normal page navigation, reconnects, unavailable runs, HTTP
+duplicate run names and shared session/worker IDs across repositories), keyboard
+refresh after process-local event ID reuse, partial-history reconnect feedback,
+normal page navigation, unavailable runs, HTTP
 failure and malformed inventory. Exact-link replay waits at `about:blank` before
 returning to the saved URL, and checks that a new document and stream were created.
 Node 22's built-in WebSocket connects to Chromium's ephemeral loopback DevTools

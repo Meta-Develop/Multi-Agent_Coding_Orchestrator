@@ -13,16 +13,16 @@ const fixture = `
     if(url!=='/api/projects') throw Error('Unexpected fixture request: '+url);
     calls.push({url,options}); return {ok:!apiFailure,status:apiFailure?503:200,json:async()=>invalidInventory?{}:{projects:[
       {id:'repo / 日本',path:'/fixture/repo',runs:[{family:'o2',run:'durable & exact',event_count:2}]},
-      {id:'second',path:'/fixture/second',runs:[{family:'consult',run:'durable & exact',event_count:1}]}]}};
+      {id:'second',path:'/fixture/second',runs:[{family:'o2',run:'durable & exact',event_count:1}]}]}};
   };
   window.EventSource=class {
     constructor(url){
       if(url!=='/api/stream' && !url.startsWith('/api/stream?')) throw Error('Unexpected fixture stream: '+url);
-      this.url=url;streams.push(this);queueMicrotask(()=>this.onopen?.());
+      this.url=url;this.sequence=0;streams.push(this);queueMicrotask(()=>this.onopen?.());
     }
     close(){this.closed=true;}
   };
-  window.emit=(status)=>streams.at(-1).onmessage({lastEventId:String(streams.length)+status,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',ts:'2026-11-30T04:00:00Z',payload:{status}})});
+  window.emit=(status,id=String(++streams.at(-1).sequence),identity={})=>streams.at(-1).onmessage({lastEventId:id,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',ts:'2026-11-30T04:00:00Z',payload:{status},...identity})});
 `;
 
 // Parse the exact injected source even on machines without SCOPE_CHROMIUM.
@@ -35,6 +35,11 @@ test('renderer fixture JavaScript parses and emits a status event', async () => 
   stream.onmessage = message => { event = message; };
   context.emit('blocked');
   assert.equal(JSON.parse(event.data).payload.status, 'blocked');
+  assert.equal(event.lastEventId, '1');
+  context.emit('running', '1', {repo:'second',node:'shared-session',role:'root'});
+  assert.equal(event.lastEventId, '1');
+  assert.equal(JSON.parse(event.data).repo, 'second');
+  assert.equal(JSON.parse(event.data).node, 'shared-session');
   assert.equal((await context.fetch('/api/projects', { cache: 'no-store' })).status, 200);
 });
 
@@ -134,15 +139,48 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     assert.equal(await evaluate('streams[0].url'), '/api/stream');
     assert.equal(await evaluate('calls.length'), 1);
     assert.equal(await evaluate('document.querySelector("#exactRunLink").hidden'), true);
+    // The default session projection can merge roots but every real status row
+    // must still identify its exact run, including reused worker/session IDs.
+    await evaluate(`
+      emit('running','1',{node:'shared-session',role:'root'});
+      emit('running','2',{parent:'shared-session'});
+      emit('running','3',{repo:'second',node:'shared-session',role:'root'});
+      emit('blocked','4',{repo:'second',parent:'shared-session'});
+    `);
+    const workers = await evaluate(`Array.from(document.querySelectorAll('#treeSummary li')).filter(e=>e.textContent.startsWith('worker-with-')).map(e=>({text:e.textContent,status:e.dataset.status}))`);
+    assert.equal(workers.length, 2);
+    assert.match(workers.find(row=>row.status==='running').text, /repository "repo \/ 日本", family "o2", run "durable & exact"/);
+    assert.match(workers.find(row=>row.status==='blocked').text, /repository "second", family "o2", run "durable & exact"/);
+    for (const width of [320, 390, 560]) {
+      await page('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: true });
+      assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), `multi-run page overflow at ${width}px`);
+      assert.equal(await evaluate('getComputedStyle(document.querySelector("#treeSummary")).position'), 'static');
+      assert.equal(await evaluate('document.querySelector("#treeSummary").getAttribute("aria-live")'), 'polite');
+    }
     for (const [id, value] of [['projectSelect', 'repo / 日本'], ['familySelect', 'o2'], ['runSelect', 'durable & exact']]) {
       await evaluate(`{const e=document.getElementById(${JSON.stringify(id)});e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change'));}`);
     }
     assert.equal(await evaluate('streams.slice(0,-1).every(s=>s.closed)'), true);
     assert.equal(await evaluate('streams.at(-1).url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
-    await evaluate('emit("running")');
+    await evaluate('emit("running", "1")');
     await until('document.querySelector("#treeSummary").textContent.includes("running")');
-    await evaluate('emit("blocked")');
+    const oldStreamCount = await evaluate('streams.length');
+    // Activate the ordinary Refresh runs button with the keyboard. The new
+    // process starts at id 1 again and must replace both history and replay.
+    await evaluate('document.querySelector("#replayButton").click(); document.querySelector("#refreshProjects").focus()');
+    assert.equal(await evaluate('document.activeElement.id'), 'refreshProjects');
+    await page('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+    await page('Input.dispatchKeyEvent', {type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+    await until(`streams.length===${oldStreamCount+1} && document.querySelector("#connection").dataset.state==="live"`);
+    assert.equal(await evaluate('document.querySelectorAll("#treeSummary li").length'), 0);
+    await evaluate('emit("blocked", "1")');
     await until('document.querySelector("#treeSummary li[data-status=blocked]")');
+    assert.equal(await evaluate('document.querySelector("#scrubber").max'), '1');
+    assert.equal(await evaluate('document.querySelector("#scrubber").value'), '1');
+    assert.doesNotMatch(await evaluate('document.querySelector("#statusMessage").textContent'), /Partial|stale/);
+    await evaluate(`{const old=streams.at(-2);old.onopen();old.onerror();old.onmessage({lastEventId:'2',data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',payload:{status:'accepted'}})});}`);
+    assert.equal(await evaluate('document.querySelectorAll("#treeSummary li[data-status=blocked]").length'), 1);
+    assert.equal(await evaluate('document.querySelector("#connection").dataset.state'), 'live');
     assert.match(await evaluate('document.querySelector("#selectionSummary").textContent'), /repo \/ 日本 · o2 · durable & exact/);
     const exact = await evaluate('document.querySelector("#exactRunLink").getAttribute("href")');
     assert.equal(exact, '?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact#/live');
@@ -160,6 +198,10 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     assert.match(await evaluate('document.querySelector("#statusMessage").textContent'), /stale/);
     await evaluate('streams.at(-1).onopen()');
     assert.equal(await evaluate('document.querySelector("#connection").dataset.state'), 'live');
+    assert.match(await evaluate('document.querySelector("#statusMessage").textContent'), /Partial history.*stale.*Refresh runs/);
+    await evaluate('emit("accepted", "1")');
+    await until('document.querySelector("#treeSummary li[data-status=accepted]")');
+    assert.match(await evaluate('document.querySelector("#statusMessage").textContent'), /Partial history.*stale/);
     // Exact return runs the complete shipped application again, preserving all three identities.
     const exactUrl = new URL(exact, url).href;
     assert.equal(await evaluate('location.href'), exactUrl, 'selection already replaced the current URL');

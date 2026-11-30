@@ -390,6 +390,7 @@
           done: "✓"
         };
         var roleOrder = { root: 0, o2: 0, o1: 1, worker: 2, auditor: 3, gate: 4 };
+        var maxBufferedEvents = 2000;
 
         var elements = {
           mode: document.getElementById("modeSelect"),
@@ -439,6 +440,7 @@
           eventKeys: new Set(),
           eventIds: new Set(),
           lastEventId: "",
+          streamPartial: false,
           cursor: 0,
           playing: false,
           live: true,
@@ -510,6 +512,16 @@
           }
           state.eventKeys.add(key);
           state.events.push(event);
+          if (state.events.length > maxBufferedEvents) {
+            var removed = state.events.length - maxBufferedEvents;
+            state.events.splice(0, removed);
+            state.cursor = Math.max(0, state.cursor - removed);
+            state.eventKeys = new Set(state.events.map(eventKey));
+            state.streamPartial = true;
+          }
+          while (state.eventIds.size > maxBufferedEvents) {
+            state.eventIds.delete(state.eventIds.values().next().value);
+          }
           if (wasAtLiveEdge) {
             state.cursor = state.events.length;
             state.live = true;
@@ -750,6 +762,9 @@
               groupNode: false,
               groupKey: contextForRun ? contextForRun.groupKey : "combined",
               scope: contextForRun ? contextForRun.scope : "",
+              repo: contextForRun ? contextForRun.repo : "",
+              family: contextForRun ? contextForRun.family : "",
+              run: contextForRun ? contextForRun.run : "",
               column: contextForRun ? contextForRun.column : 0,
               depth: 0
             };
@@ -1131,6 +1146,7 @@
             item.dataset.viewGroup = node.groupKey || "combined";
             item.dataset.status = node.groupNode ? "group" : node.status;
             item.textContent = node.groupNode ? node.label + ", projection group" : node.label + ", " + node.role + ", " + node.status +
+              ", repository " + JSON.stringify(node.repo) + ", family " + JSON.stringify(node.family) + ", run " + JSON.stringify(node.run) +
               (node.parent ? ", parent " + (parentNode ? parentNode.label : "unknown") : "") +
               ", depth " + node.depth + ", column " + node.column +
               (node.groupNode ? ", view group " + node.groupKey : "") +
@@ -1412,15 +1428,17 @@
         }
 
         function applyFilters() {
-          stopPlayback();
-          replaceEvents([]);
           updateLocation();
-          updateControls();
           connectStream();
         }
 
         function connectStream() {
           if (state.source) state.source.close();
+          // SSE IDs belong to one server process. A fresh request replays history
+          // and must not reuse the previous process's IDs or graph/replay cursor.
+          stopPlayback();
+          state.streamPartial = false;
+          replaceEvents([]);
           var params = new URLSearchParams();
           if (state.selectedProject) params.set("repo", state.selectedProject);
           if (state.selectedFamily) params.set("family", state.selectedFamily);
@@ -1430,13 +1448,26 @@
           var source = new EventSource(streamUrl);
           state.source = source;
           setConnection("CONNECTING", "loading");
+          elements.status.textContent = "Connecting read-only stream · waiting for recorded events";
+          var opened = false;
+          function partialFeedback() {
+            return state.streamPartial ? " · Partial history; retained events may be stale. Refresh runs to reload history." : "";
+          }
           source.onopen = function () {
             if (state.source !== source) return;
-            elements.status.textContent = "Read-only stream connected · connection does not imply run progress";
+            if (opened) {
+              // EventSource can reconnect to a restarted process with reused IDs.
+              state.eventIds.clear();
+              state.lastEventId = "";
+              state.streamPartial = true;
+            }
+            opened = true;
+            elements.status.textContent = "Read-only stream connected · connection does not imply run progress" + partialFeedback();
             setConnection(state.mode === "archive" ? "ARCHIVE BUFFERING" : "LIVE STREAM", state.mode === "archive" ? "loading" : "live");
           };
           source.onerror = function () {
             if (state.source !== source) return;
+            state.streamPartial = true;
             setConnection(state.mode === "archive" ? "ARCHIVE RECONNECTING" : "RECONNECTING", "error");
             elements.status.textContent = "Stream disconnected · displayed events may be stale. Retrying the existing route.";
           };
@@ -1450,9 +1481,9 @@
               if (appendEvent(event, message.lastEventId)) {
                 if (state.mode === "archive") {
                   setConnection("ARCHIVE REPLAY", "loading");
-                  elements.status.textContent = "Archive event received: " + event.kind + " · " + event.node;
+                  elements.status.textContent = "Archive event received: " + event.kind + " · " + event.node + partialFeedback();
                 } else {
-                  elements.status.textContent = "Live event received: " + event.kind + " · " + event.node;
+                  elements.status.textContent = "Live event received: " + event.kind + " · " + event.node + partialFeedback();
                 }
               }
             } catch (error) {
