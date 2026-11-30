@@ -11,6 +11,10 @@ pub mod authority_client;
 pub mod launch_client;
 mod login_ipc;
 pub mod workbench;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod orca_accounts;
+#[cfg(feature = "desktop")]
+mod orca_accounts_commands;
 #[cfg(feature = "desktop")]
 mod workbench_commands;
 
