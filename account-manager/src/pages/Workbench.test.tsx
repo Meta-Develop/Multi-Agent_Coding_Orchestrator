@@ -8,7 +8,11 @@ import Workbench from '@/pages/Workbench'
 
 const desktop = { running: true, reachable: true, window: 'available' }
 const runtime = { id: 'windows-user-install', label: 'Installed Orca' }
-const project = { handle: 'project-opaque', name: 'MACO', path: 'C:/code/maco' }
+const project = {
+  handle: 'project-opaque',
+  name: 'Example',
+  path: 'C:/code/example',
+}
 const tree = {
   handle: 'tree-opaque',
   name: 'Daily controls',
@@ -17,6 +21,7 @@ const tree = {
 }
 
 function stub(overrides: Record<string, () => unknown> = {}) {
+  let currentDesktop = desktop
   const responses: Record<string, () => unknown> = {
     workbench_runtimes: () => [runtime],
     workbench_connect: () => ({
@@ -27,13 +32,30 @@ function stub(overrides: Record<string, () => unknown> = {}) {
     workbench_projects: () => [project],
     workbench_worktrees: () => [tree],
     workbench_enter: () => ({ activated: true, desktop }),
+    workbench_daily: () => ({
+      desktop: currentDesktop,
+      structuredChat: true,
+      terminalProgress: true,
+      terminals: { rows: [], error: null },
+      agents: { rows: [], error: null },
+      tabs: { rows: [], error: null },
+      references: { rows: [], error: null },
+    }),
     ...overrides,
   }
   vi.mocked(invoke).mockImplementation(async (command) => {
     const response = responses[command]
     if (!Object.hasOwn(responses, command) || !response)
       throw new Error('Unexpected command')
-    return response()
+    const result = await response()
+    if (
+      (command === 'workbench_connect' || command === 'workbench_enter') &&
+      typeof result === 'object' &&
+      result !== null &&
+      'desktop' in result
+    )
+      currentDesktop = result.desktop as typeof desktop
+    return result
   })
 }
 
@@ -55,6 +77,46 @@ async function selectTree() {
 }
 
 describe('Workbench', () => {
+  it('does not offer direct return to a sleeping or unverified terminal process', async () => {
+    stub({
+      workbench_daily: () => ({
+        desktop,
+        structuredChat: true,
+        terminalProgress: true,
+        terminals: {
+          error: null,
+          tabCount: 1,
+          rows: [
+            {
+              handle: 'opaque-slept',
+              label: 'Saved terminal',
+              state: 'connected',
+              active: true,
+              target: 'terminal',
+              canReturn: false,
+            },
+          ],
+        },
+        agents: { rows: [], error: null },
+        tabs: { rows: [], error: null },
+        references: { rows: [], error: null },
+      }),
+    })
+    render(<Workbench />)
+    await selectTree()
+    expect(
+      screen.getByRole('button', {
+        name: 'Verify live process in Orca for Saved terminal',
+      }),
+    ).toBeDisabled()
+    expect(screen.getByText('Check in Orca')).toBeVisible()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.some(([command]) => command === 'workbench_daily_action'),
+    ).toBe(false)
+  })
+
   it('is navigable through the normal sidebar and invokes only typed handles', async () => {
     stub()
     const user = userEvent.setup()
@@ -114,6 +176,65 @@ describe('Workbench', () => {
     expect(
       await screen.findByText(/No supported local Git projects registered/),
     ).toBeVisible()
+  })
+
+  it('reports a background terminal without claiming it was shown and never retries creation', async () => {
+    stub({
+      workbench_daily_action: () => ({
+        outcome: 'terminalBackgroundCreated',
+        desktop: { running: true, reachable: true, window: 'openable' },
+        opened: null,
+        skipped: null,
+      }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    await user.click(screen.getByRole('button', { name: 'New terminal' }))
+    expect(
+      await screen.findByText(
+        /Background terminal created. No visible tab was confirmed/,
+      ),
+    ).toBeVisible()
+    expect(invoke).toHaveBeenCalledWith('workbench_daily_action', {
+      worktreeHandle: tree.handle,
+      action: 'createTerminal',
+    })
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_daily_action'),
+    ).toHaveLength(1)
+  })
+
+  it('shows unavailable inventory without invented zero counts, and guards desktop-only controls', async () => {
+    const blocked = { running: true, reachable: true, window: 'blocked' }
+    stub({
+      workbench_daily: () => ({
+        desktop: blocked,
+        structuredChat: null,
+        terminalProgress: false,
+        terminals: { rows: [], error: 'invalidResponse' },
+        agents: { rows: [], error: 'cliFailed' },
+        tabs: { rows: [], error: null },
+        references: { rows: [], error: null },
+      }),
+    })
+    render(<Workbench />)
+    await selectTree()
+    expect(
+      screen.getByRole('heading', { name: 'Terminals · unavailable' }),
+    ).toBeVisible()
+    expect(screen.getByText(/Incomplete or unverified metadata/)).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'New browser tab' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Review changes' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Mobile companion ↗' }),
+    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'New terminal' })).toBeEnabled()
   })
 
   it('shows connection errors without rendering raw payloads', async () => {

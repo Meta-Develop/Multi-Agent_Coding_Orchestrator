@@ -100,6 +100,7 @@ fn with_steps(steps: Vec<(Operation, Result<Vec<u8>>)>) -> Service {
         projects: vec![],
         trees: vec![],
         sequence: 0,
+        surfaces: vec![],
     }
 }
 
@@ -698,6 +699,7 @@ impl Cli for CatalogCli {
                 activated("repo-1::C:/code/tree")
             }
             Operation::OpenOrca => panic!("no desktop launch expected"),
+            _ => panic!("unexpected operation in catalog fixture: {operation:?}"),
         }
     }
 }
@@ -788,3 +790,6 @@ fn canonical_stored_drive_path_can_reuse_id_without_retargeting() {
     let trees = service.worktrees(&connected.projects[0].handle).unwrap();
     service.enter(&trees[0].handle).unwrap();
 }
+
+#[path = "workbench_daily_tests.rs"]
+mod daily_tests;

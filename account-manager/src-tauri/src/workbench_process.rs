@@ -11,6 +11,43 @@ use std::{
 const POLL: Duration = Duration::from_millis(5);
 const CLEANUP: Duration = Duration::from_secs(2);
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessIdentity {
+    pid: u32,
+    created: u64,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct InterpreterIdentity {
+    process: ProcessIdentity,
+    parent_pid: u32,
+}
+
+// A parent PID is only meaningful within the lifetime of this launcher.
+// Require identities from the still-open native handles, including creation
+// order: an older orphan can retain a parent PID recycled BEFORE our spawn.
+#[cfg(any(windows, test))]
+fn owns_interpreter(
+    launcher: ProcessIdentity,
+    launcher_handle: Option<ProcessIdentity>,
+    candidate_pid: u32,
+    candidate_handle: Option<InterpreterIdentity>,
+) -> bool {
+    let Some(candidate) = candidate_handle else {
+        return false;
+    };
+    launcher.pid != 0
+        && launcher.created != 0
+        && launcher_handle == Some(launcher)
+        && candidate_pid != launcher.pid
+        && candidate_pid != 0
+        && candidate.process.pid == candidate_pid
+        && candidate.parent_pid == launcher.pid
+        && candidate.process.created > launcher.created
+}
+
 fn io_failure() -> super::WorkbenchError {
     error("cliFailed", "Unable to complete bounded Orca CLI IO.")
 }
@@ -62,19 +99,27 @@ fn invoke_with_reader(
     mut command: Command,
     operation: &Operation,
     budget: Duration,
-    mut read: impl FnMut(&mut ChildStdout, &mut [u8]) -> io::Result<Option<usize>>,
+    read: impl FnMut(&mut ChildStdout, &mut [u8]) -> io::Result<Option<usize>>,
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + budget;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut owned = OwnedInvocation::spawn(&mut command, operation).map_err(|_| {
+    let owned = OwnedInvocation::spawn(&mut command, operation).map_err(|_| {
         error(
             "unavailable",
             "Unable to contain the installed native Orca CLI.",
         )
     })?;
+    finish_invocation(owned, deadline, read)
+}
+
+fn finish_invocation(
+    mut owned: OwnedInvocation,
+    deadline: Instant,
+    mut read: impl FnMut(&mut ChildStdout, &mut [u8]) -> io::Result<Option<usize>>,
+) -> Result<Vec<u8>> {
     let outcome = (|| {
         let mut stdout = owned.child.stdout.take().ok_or_else(io_failure)?;
         configure_pipe(&stdout).map_err(|_| io_failure())?;
@@ -147,7 +192,8 @@ impl OwnedInvocation {
         #[cfg(not(any(unix, windows)))]
         return Err(io::Error::other("unsupported containment host"));
         let child = command.spawn()?;
-        let owned = Self {
+        #[allow(unused_mut)]
+        let mut owned = Self {
             child,
             #[cfg(windows)]
             job,

@@ -1,11 +1,15 @@
 import { invoke as nativeInvoke } from '@tauri-apps/api/core'
 import type {
   OrcaRuntime,
+  WorkbenchDaily,
+  WorkbenchDailyAction,
+  WorkbenchDailyResult,
   WorkbenchConnection,
   WorkbenchHandoff,
   WorkbenchProject,
   WorkbenchWorktree,
 } from '@/types/workbench'
+
 import type {
   AccountObserveRequest,
   AccountObserveResult,
@@ -200,6 +204,23 @@ export function loginOpenAuthorization(input: {
   return invoke<void>('login_open_authorization', input)
 }
 
+export function workbenchDaily(
+  worktreeHandle: string,
+): Promise<WorkbenchDaily> {
+  return invoke<WorkbenchDaily>('workbench_daily', { worktreeHandle })
+}
+
+export function workbenchDailyAction(
+  worktreeHandle: string,
+  action: WorkbenchDailyAction,
+  surfaceHandle?: string,
+): Promise<WorkbenchDailyResult> {
+  return invoke<WorkbenchDailyResult>('workbench_daily_action', {
+    worktreeHandle,
+    action,
+    ...(surfaceHandle ? { surfaceHandle } : {}),
+  })
+}
 export function workbenchRuntimes(): Promise<OrcaRuntime[]> {
   return invoke<OrcaRuntime[]>('workbench_runtimes')
 }
