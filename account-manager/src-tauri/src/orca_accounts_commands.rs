@@ -1,6 +1,6 @@
 //! Fixed account IPC; all CLI calls run on the blocking pool under one mutex.
 use crate::{
-    orca_accounts::{Listing, OrcaAccountsState, Provider, Service},
+    orca_accounts::{Listing, OrcaAccountsState, Provider, Service, SignInOpened},
     workbench::{error, RuntimeChoice, WorkbenchError},
 };
 
@@ -49,6 +49,19 @@ pub async fn orca_accounts_select(
 ) -> Result<Listing, WorkbenchError> {
     perform(state.inner().clone(), move |service| {
         service.select(&account_handle)
+    })
+    .await
+}
+
+/// Opens only a fixed provider's vendor-owned UI after an explicit user click.
+#[tauri::command]
+pub async fn orca_accounts_open_sign_in(
+    state: tauri::State<'_, OrcaAccountsState>,
+    runtime_id: String,
+    provider: Provider,
+) -> Result<SignInOpened, WorkbenchError> {
+    perform(state.inner().clone(), move |service| {
+        service.open_sign_in(&runtime_id, provider)
     })
     .await
 }

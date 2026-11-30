@@ -18,6 +18,7 @@ use crate::model::{
     QuotaListOutcome, QuotaSnapshot, RelayStatus, RouteRule, StoredAccountMetadata,
     StoredAccountState,
 };
+use crate::orca_accounts_commands;
 use crate::providers;
 use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::codex_cli::CodexCliAdapter;
@@ -662,12 +663,17 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             app.manage(crate::workbench::WorkbenchState::default());
+            app.manage(crate::orca_accounts::OrcaAccountsState::default());
             app.manage(ManagedLaunchService::new(account_authority()?));
             let login = build_managed_login_service(account_authority()?);
             app.manage(login);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            orca_accounts_commands::orca_accounts_runtimes,
+            orca_accounts_commands::orca_accounts_list,
+            orca_accounts_commands::orca_accounts_select,
+            orca_accounts_commands::orca_accounts_open_sign_in,
             workbench_commands::workbench_runtimes,
             workbench_commands::workbench_connect,
             workbench_commands::workbench_projects,

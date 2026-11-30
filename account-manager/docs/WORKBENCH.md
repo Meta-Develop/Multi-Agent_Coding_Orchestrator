@@ -142,14 +142,14 @@ account profiles, vaults, or session stores were read.
 
 Sources under `app.asar.unpacked/out/`:
 
-| Source | Verified account contract |
-| --- | --- |
-| `cli/specs/account.js`, `cli/discovery/help.js` | Official account list/select/add help. Account commands reject `--environment` and remote pairing flags. |
-| `cli/accounts/account-selection.js` | Targeted Claude/Codex/Antigravity lists return provider blocks. Select resolves exact IDs before email/label aliases; this adapter supplies exact retained IDs only. |
-| `cli/accounts/data-account-commands.js` | OpenCode/Devin list returns the containing provider snapshot; select returns a single block. Missing host capabilities produce errors. |
-| `cli/accounts/account-list-format.js` | Claude/Codex host selection is distinct from WSL slots. Antigravity has no system default and can have different selected/current accounts. |
-| `shared/agent-accounts/managed-account-display-names.js`, `shared/agent-accounts/codex-account-display-label.js` | Display names, emails, and workspace labels are display metadata; emails/names can be ambiguous. |
-| `cli/accounts/account.js`, `cli/accounts/windows-console-input.js` | Official add requires interactive provider authentication in a terminal. Codex uses device authorization; OpenCode uses an integration/method picker; Devin uses a manual token flow. Antigravity add is through Orca Settings. |
+| Source                                                                                                           | Verified account contract                                                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cli/specs/account.js`, `cli/discovery/help.js`                                                                  | Official account list/select/add help. Account commands reject `--environment` and remote pairing flags.                                                                                                                        |
+| `cli/accounts/account-selection.js`                                                                              | Targeted Claude/Codex/Antigravity lists return provider blocks. Select resolves exact IDs before email/label aliases; this adapter supplies exact retained IDs only.                                                            |
+| `cli/accounts/data-account-commands.js`                                                                          | OpenCode/Devin list returns the containing provider snapshot; select returns a single block. Missing host capabilities produce errors.                                                                                          |
+| `cli/accounts/account-list-format.js`                                                                            | Claude/Codex host selection is distinct from WSL slots. Antigravity has no system default and can have different selected/current accounts.                                                                                     |
+| `shared/agent-accounts/managed-account-display-names.js`, `shared/agent-accounts/codex-account-display-label.js` | Display names, emails, and workspace labels are display metadata; emails/names can be ambiguous.                                                                                                                                |
+| `cli/accounts/account.js`, `cli/accounts/windows-console-input.js`                                               | Official add requires interactive provider authentication in a terminal. Codex uses device authorization; OpenCode uses an integration/method picker; Devin uses a manual token flow. Antigravity add is through Orca Settings. |
 
 Additional native execution vocabulary:
 
@@ -178,14 +178,46 @@ refresh, never automatic retries. Orca offers no atomic compare-and-select, so a
 change between recheck and select remains an upstream race; readback reports the
 observed result.
 
-The **Official Orca sign-in** disclosure supplies the supported provider's exact
-fixed `orca account add --agent ...` command and Orca Settings → AI Provider
-Accounts guidance. It does not claim to launch sign-in. The bounded GUI runner
-cannot safely drive an interactive console, so there is no add/login IPC.
-Antigravity has no CLI add command. Complete sign-in outside MACO and refresh
-to observe changes. Codes, keys, tokens, authorization URLs, terminal output,
-and login answers never pass through the webview. No account deletion or
-arbitrary command endpoint is exposed.
+The **Official Orca sign-in** disclosure now has an explicit user-triggered
+button. `orca_accounts_open_sign_in` accepts only an installed `runtimeId` and
+the closed provider enum. It rechecks 1.4.282 and invalidates retained account
+choices before handing off. It returns only `{ provider, destination }`, never
+an account or authentication result. Refresh is offered after both successful
+and failed handoffs; listing and sign-in are never automatically retried.
+
+| Provider    | First-party action on the supported Windows installation                      | Limits                                                                                                                                                                                                                                                                   |
+| ----------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude      | Dedicated native console: `orca.exe account add --agent claude`               | Orca and the installed Claude CLI own interactive sign-in.                                                                                                                                                                                                               |
+| Codex       | Dedicated native console: `orca.exe account add --agent codex`                | Orca invokes device authorization; complete it in the vendor console/browser.                                                                                                                                                                                            |
+| OpenCode    | Dedicated native console: `orca.exe account add --agent opencode`             | OpenCode 2 standalone authentication, integration/method picker. Profiles apply to new explicit host launches; direct SSH relay and Windows-hosted WSL profiles are unsupported here.                                                                                    |
+| Devin       | Dedicated native console: `orca.exe account add --agent devin`                | Official manual-token flow, with any token entered only in the vendor console. Same host-profile limits as OpenCode.                                                                                                                                                     |
+| Antigravity | **Open Orca for Antigravity settings** starts/reveals the official `Orca.exe` | Navigate to Settings → AI Provider Accounts and save the current `agy` login. Sign in through agy's own UI first if needed. There is no CLI add, system option, or external account-settings link in this version. The button itself does not sign in or save a profile. |
+
+The pinned official source at commit
+[`9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a`](https://github.com/stablyai/orca/tree/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a)
+was checked again for these entry points:
+
+- [`src/cli/specs/account.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/cli/specs/account.ts), `src/cli/accounts/account.ts` and `data-account-commands.ts`: exact add allowlist, provider-specific login methods and runtime capabilities.
+- [`src/main/startup/deep-link-state.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/main/startup/deep-link-state.ts) and `open-routing/orca-deep-link-url.ts`: share/bot/connector links, no external settings route. No invented `orca://settings` URL is used.
+- [`src/main/startup/main-window/main-window-actions.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/main/startup/main-window/main-window-actions.ts): Settings is available from the official app/system menu via internal `ui:openSettings`; this is not an external handler MACO can call.
+- [`native/windows-cli-launcher/src/main.rs`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/native/windows-cli-launcher/src/main.rs) and `src/cli/accounts/windows-console-input.ts`: packaged native launcher delegates to the packaged app and preserves the terminal for provider login.
+
+Sign-in has a separate native launcher in `orca_accounts_sign_in.rs`, rather
+than using the bounded JSON runner. Win32 `CreateProcessW` uses a fixed native
+executable and fixed literal argv. `CREATE_NEW_CONSOLE`, no inherited handles,
+and no `STARTF_USESTDHANDLES` give Orca its own console input/output handles.
+MACO never opens, captures, streams, logs, or relays those handles. The launcher
+copies only allowlisted OS location variables and PATH/PATHEXT (needed by
+Orca's provider CLI resolver), excluding credential, Node, pairing, session and
+runtime-routing overrides. It runs in the trusted binary directory, with no
+shell, CLI/URL text input, integration/answer arguments, or project selector.
+An active console prevents another handoff until it closes. MACO only observes
+process liveness, never interprets exit as authenticated or saved, and does not
+kill the vendor flow on shutdown. Opening these UIs requests no agent or
+worktree session. Orca may change its account selection while adding an account;
+explicit refresh and the existing native selection checks remain necessary.
+Codes, tokens, passwords, login answers and authorization URLs stay outside MACO.
+No account deletion endpoint is exposed.
 
 Native `account list --help`, `account select --help`, and `account add --help`
 were attempted using the trusted installed executable. WSL rejected each before
@@ -195,10 +227,20 @@ execution and live Windows UI remain unverified.
 
 ### Account validation
 
-Fixture validation passed: 18 native account/Workbench tests in an isolated
-harness, all 102 frontend tests, frontend typechecking and production build,
-and lint of touched frontend files. Existing cached dependencies were used.
-No live account list, switch, add, removal, provider agent, or login was run.
+Merged fixture validation passed: 23 native account/Workbench tests in an
+isolated harness that imports this checkout's actual source, all 109 frontend
+tests, frontend typechecking and production build, touched-file lint, and
+Rust/Prettier formatting. Existing cached dependencies were used. No live
+account list, switch, add, removal, provider agent, or login was run. The new
+Windows console handoff was not exercised with real identities; these results
+do not claim an end-to-end Windows sign-in test.
+
+The final Linux desktop `cargo check --locked --offline --lib` passed with the
+default desktop feature, compiling the actual generated production Tauri
+handler against the merged checkout. Native fixture Clippy also passed with
+`-D warnings`. Windows compilation and native console interaction remain
+unverified in this Linux environment; no Windows target or host software was
+installed for verification.
 
 `src-tauri/src/orca_accounts_tests.rs` injects an in-process fake CLI. It checks
 fixed arguments without `--environment`, provider-specific shapes, system and
@@ -208,7 +250,11 @@ results, handle invalidation, failure redaction, and readback confirmation.
 `src/components/OrcaAccounts.test.tsx` mocks Tauri IPC, including embedding when
 MACO listing fails, explicit discovery, loading/error/empty states, confirmation,
 cancellation, refresh/provider changes, duplicate-action prevention, and official
-sign-in instructions without launching login.
+sign-in handoff fixtures without launching login. Handoff fixtures cover the
+exact provider argv/app path, version/runtime refusal, handle invalidation,
+redacted errors, duplicate prevention, receipt validation and explicit refresh.
+The native suite also checks the actual production command registry and state
+setup; desktop compilation checks the generated Tauri handler.
 
 ```sh
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked orca_accounts
@@ -217,8 +263,6 @@ npm test -- src/components/OrcaAccounts.test.tsx src/pages/Accounts.test.tsx src
 npm run typecheck
 ```
 
-Desktop activation still requires adding the account state and these three
-commands to the existing registry in `src-tauri/src/commands.rs`. That narrow
-registration patch is prepared separately pending permission to extend the
-requested write scope. The frontend and native adapters are not connected until
-that registration is applied.
+`src-tauri/src/commands.rs` registers the account state and all four account
+commands alongside every existing command/state. The existing desktop feature
+gates and account-authority/login setup are preserved.

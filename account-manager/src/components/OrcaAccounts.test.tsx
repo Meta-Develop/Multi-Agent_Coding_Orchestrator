@@ -51,6 +51,13 @@ function stub(overrides: Record<string, (...args: unknown[]) => unknown> = {}) {
     orca_accounts_list: (args) =>
       listing((args as { provider: OrcaProvider }).provider),
     orca_accounts_select: () => listing('claude', 'managed-handle'),
+    orca_accounts_open_sign_in: (args) => {
+      const { provider } = args as { provider: OrcaProvider }
+      return {
+        provider,
+        destination: provider === 'antigravity' ? 'orcaApp' : 'nativeConsole',
+      }
+    },
     ...overrides,
   }
   vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -81,6 +88,145 @@ async function requestSelection() {
 }
 
 describe('Local Orca accounts', () => {
+  it.each([
+    ['claude', 'Claude'],
+    ['codex', 'Codex'],
+    ['opencode', 'OpenCode'],
+    ['devin', 'Devin'],
+  ] as const)(
+    'opens %s only on request, clears choices and offers explicit refresh',
+    async (provider, name) => {
+      stub()
+      render(<OrcaAccounts />)
+      const user = await load()
+      await user.selectOptions(screen.getByLabelText('Orca provider'), provider)
+      await user.click(
+        screen.getByRole('button', { name: 'List Orca accounts' }),
+      )
+      await screen.findByLabelText(`${name} account for Orca`)
+      await user.click(screen.getByText('Official Orca sign-in'))
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(
+            ([command]) => command === 'orca_accounts_open_sign_in',
+          ),
+      ).toBe(false)
+      await user.click(
+        screen.getByRole('button', {
+          name: `Sign in to ${name} in Orca console`,
+        }),
+      )
+      expect(invoke).toHaveBeenCalledWith('orca_accounts_open_sign_in', {
+        runtimeId: runtime.id,
+        provider,
+      })
+      expect(
+        await screen.findByText(/Orca sign-in console opened/),
+      ).toHaveTextContent('No saved account is confirmed yet')
+      expect(
+        screen.queryByLabelText(`${name} account for Orca`),
+      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+      const callCount = vi.mocked(invoke).mock.calls.length
+      await user.click(
+        screen.getByRole('button', { name: 'Refresh Orca accounts' }),
+      )
+      expect(vi.mocked(invoke).mock.calls.length).toBe(callCount + 1)
+      expect(vi.mocked(invoke).mock.calls.at(-1)).toEqual([
+        'orca_accounts_list',
+        { runtimeId: runtime.id, provider },
+      ])
+      expect(
+        await screen.findByLabelText(`${name} account for Orca`),
+      ).toHaveValue('system-handle')
+    },
+  )
+  it('opens the first-party app for Antigravity and states that Settings navigation is required', async () => {
+    stub()
+    render(<OrcaAccounts />)
+    const user = await load()
+    await user.selectOptions(
+      screen.getByLabelText('Orca provider'),
+      'antigravity',
+    )
+    await user.click(screen.getByText('Official Orca sign-in'))
+    expect(
+      screen.getByText(/no external link to this settings section/),
+    ).toBeVisible()
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Open Orca for Antigravity settings',
+      }),
+    )
+    expect(invoke).toHaveBeenCalledWith('orca_accounts_open_sign_in', {
+      runtimeId: runtime.id,
+      provider: 'antigravity',
+    })
+    expect(
+      await screen.findByText(/Orca app open requested/),
+    ).toHaveTextContent('Choose Settings → AI Provider Accounts')
+    expect(
+      screen.queryByText(/orca account add --agent/),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Refresh Orca accounts' }),
+    ).toBeEnabled()
+  })
+  it('locks duplicate handoffs, redacts failure and retains a refresh action', async () => {
+    let reject: (error: unknown) => void = () => undefined
+    stub({
+      orca_accounts_open_sign_in: () =>
+        new Promise((_, fail) => {
+          reject = fail
+        }),
+    })
+    render(<OrcaAccounts />)
+    const user = await load()
+    await user.click(screen.getByText('Official Orca sign-in'))
+    await user.dblClick(
+      screen.getByRole('button', { name: 'Sign in to Claude in Orca console' }),
+    )
+    expect(screen.getByLabelText('Orca provider')).toBeDisabled()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(
+          ([command]) => command === 'orca_accounts_open_sign_in',
+        ),
+    ).toHaveLength(1)
+    await act(async () =>
+      reject({ code: 'signInActive', message: 'FIXTURE-SECRET' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'console is already open',
+    )
+    expect(screen.queryByText(/FIXTURE-SECRET/)).not.toBeInTheDocument()
+    expect(
+      screen.queryByLabelText('Claude account for Orca'),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Refresh Orca accounts' }),
+    ).toBeEnabled()
+  })
+  it('refuses an unexpected handoff receipt without claiming sign-in success', async () => {
+    stub({
+      orca_accounts_open_sign_in: () => ({
+        provider: 'codex',
+        destination: 'nativeConsole',
+      }),
+    })
+    render(<OrcaAccounts />)
+    const user = await load()
+    await user.click(screen.getByText('Official Orca sign-in'))
+    await user.click(
+      screen.getByRole('button', { name: 'Sign in to Claude in Orca console' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'could not complete',
+    )
+    expect(screen.queryByText(/console opened/)).not.toBeInTheDocument()
+  })
   it('is independent on Accounts even when MACO listing fails, and does nothing until requested', async () => {
     stub({
       list_providers: () => Promise.reject('fixture failure'),
