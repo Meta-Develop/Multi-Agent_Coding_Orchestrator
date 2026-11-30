@@ -36,6 +36,9 @@ thiserror = "2"
 # RFC 3339 validation at the IPC boundary (`commands::is_rfc3339`); same pin as core.
 time = { version = "0.3", features = ["formatting", "parsing"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Mock dispatch only in tests; production desktop features remain unchanged.
 tauri = { version = "2.12.5", default-features = false, features = ["test"] }

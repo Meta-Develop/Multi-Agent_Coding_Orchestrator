@@ -47,7 +47,7 @@ impl PlanningAnswer {
             && self.paths.contains(&self.verification_target)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Persistence {
     saved: bool,
     stage: String,
