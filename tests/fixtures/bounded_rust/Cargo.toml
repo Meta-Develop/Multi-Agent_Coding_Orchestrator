@@ -1,0 +1,6 @@
+[package]
+name = "bounded-rust-fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+bounded-fixture-dep = "=0.1.0"

@@ -28,7 +28,7 @@ import uuid
 VERSION = 1
 MAX_BYTES = 1024 * 1024
 MAX_STATE = 16 * MAX_BYTES
-MAX_ATTEMPT = 16 * 1024
+MAX_ATTEMPT = 256 * 1024  # bounded native evidence IDs/rows plus attempt metadata
 MAX_HEAD = 1024
 MAX_LIST = 100
 LOCK_TIMEOUT = 5
@@ -360,8 +360,12 @@ MAX_DIFF = 65536
 MAX_PATHS = 256
 
 
+def addressable_identifier(value):
+    return bool(isinstance(value, str) and TOKEN.fullmatch(value) and value not in (".", ".."))
+
+
 def identifier(value):
-    require(isinstance(value, str) and TOKEN.fullmatch(value) and value not in (".", ".."),
+    require(addressable_identifier(value),
             "invalid_assignment", "An exact canonical assignment ID is required.")
     return value
 
@@ -376,6 +380,96 @@ def scoped_paths(value):
                 and "\\" not in path and path not in ("", "."),
                 "source_unavailable", "Authenticated source contains an unsupported scope path.")
     return value
+
+
+REVIEW_STATUSES = {"pending", "succeeded", "failed", "rejected", "missing"}
+HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+# AgentRegistry's native run/task identifier consumer accepts 512 bytes.
+# Supervisor generation appends -review-auditor-lens-{0..63}; evidence is
+# descriptive and must not inherit steering's separate 128-byte target bound.
+EVIDENCE_ID = re.compile(r"[A-Za-z0-9_.-]{1,512}\Z")
+
+
+def evidence_identifier(value):
+    return isinstance(value, str) and EVIDENCE_ID.fullmatch(value) and value not in (".", "..")
+
+
+def operator_evidence(value):
+    """Allowlist the trusted Rust status projection, never reviewer prose."""
+    require(isinstance(value, dict) and type(value.get("version")) is int
+            and value["version"] == 1 and type(value.get("truncated")) is bool,
+            "invalid_status", "Invalid native operator evidence.")
+    progress = value.get("progress")
+    truncated = value["truncated"]
+    if progress is not None:
+        require(isinstance(progress, dict) and progress.get("source") in (
+            "authenticated_checkpoint", "authenticated_final_report")
+            and isinstance(progress.get("assignments"), list) and len(progress["assignments"]) <= 64,
+            "invalid_status", "Invalid native progress.")
+        rows, seen = [], set()
+        for row in progress["assignments"]:
+            require(isinstance(row, dict), "invalid_status", "Invalid native progress row.")
+            assignment = row.get("assignment_id")
+            if not evidence_identifier(assignment):
+                truncated = True
+                continue
+            require(assignment not in seen and row.get("checkpoint_state") in (
+                None, "completed", "pending", "uncertain")
+                and row.get("report_status") in REVIEW_STATUSES | {None},
+                "invalid_status", "Invalid native progress row.")
+            require((progress["source"] == "authenticated_checkpoint"
+                     and row.get("checkpoint_state") is not None and row.get("report_status") is None)
+                    or (progress["source"] == "authenticated_final_report"
+                        and row.get("checkpoint_state") is None),
+                    "invalid_status", "Native progress source and row disagree.")
+            seen.add(assignment)
+            rows.append({"assignment_id": assignment, "checkpoint_state": row.get("checkpoint_state"),
+                         "report_status": row.get("report_status")})
+        progress = {"source": progress["source"], "assignments": rows}
+    reviews = value.get("independent_review")
+    require(isinstance(reviews, list) and len(reviews) <= 64,
+            "invalid_status", "Invalid native independent review.")
+    rows = []
+    for row in reviews:
+        require(isinstance(row, dict) and type(row.get("qualified")) is bool
+                and row.get("status") in REVIEW_STATUSES
+                and row.get("outcome") in (None, "accept", "reject", "procedural_failure")
+                and (row["qualified"] is False or row.get("outcome") in ("accept", "reject"))
+                and (row["qualified"] is True or row.get("outcome") in (None, "procedural_failure"))
+                and row.get("rejection_kind") in (None, "implementation_defect", "evidence_quality"),
+                "invalid_status", "Invalid native review row.")
+        if not all(evidence_identifier(row.get(key)) for key in ("assignment_id", "auditor_id")):
+            truncated = True
+            continue
+        rows.append({"assignment_id": row["assignment_id"],
+                     "auditor_id": row["auditor_id"],
+                     **{k: row.get(k) for k in ("qualified", "status", "outcome", "rejection_kind")}})
+    return {"version": 1, "progress": progress, "independent_review": rows,
+            "truncated": truncated}
+
+
+def checkpoint_denial(value, native_id):
+    if value is None:
+        return None
+    require(isinstance(value, dict) and type(value.get("version")) is int and value["version"] == 1
+            and isinstance(value.get("denial_id"), str) and HEX64.fullmatch(value["denial_id"])
+            and value.get("context", {}).get("owner") == native_id
+            and value.get("correction_correlation_id") == native_id,
+            "invalid_status", "Invalid native checkpoint denial.")
+    reason = value.get("reason", {})
+    family = reason.get("family")
+    require((family == "resume_checkpoint" and reason.get("denial") in (
+                "integrity_failure", "unsupported_lifecycle")
+             and value.get("next_safe_operation") == "inspect_authenticated_checkpoint")
+            or (family == "external_side_effect" and reason.get("state") == "ambiguous"
+                and value.get("next_safe_operation") == "reconcile_external_side_effect"),
+            "invalid_status", "Unsupported native checkpoint denial.")
+    require(value.get("retryability") == "not_retryable", "invalid_status",
+            "Checkpoint denial cannot authorize retry.")
+    return {"version": 1, "denial_id": value["denial_id"],
+            "reason": {"family": family, **({"denial": reason["denial"]} if family == "resume_checkpoint"
+                                          else {"state": reason["state"]})},
+            "retryability": "not_retryable", "next_safe_operation": value["next_safe_operation"]}
 
 
 class Actions:
@@ -651,7 +745,7 @@ class Actions:
     def outcome(action):
         return {k: action[k] for k in ("run_id", "state", "command_exit_code", "applied",
                                        "native_status", "review_bound", "review_binding_status", "action_id",
-                                       "attempt_id", "preview_id", "receipt", "candidate_validation_status", "native_run_id") if k in action}
+                                       "attempt_id", "preview_id", "receipt", "candidate_validation_status", "native_run_id", "target", "assignment_id") if k in action}
 
     def apply(self, request, run):
         preview_id = request.get("preview_id")
@@ -761,15 +855,37 @@ class Actions:
         require(isinstance(records, list), "steering_unavailable", "Native steering evidence is unavailable.")
         if action is None:
             return records
-        selected = [e for e in records if e.get("action_id") == action["action_id"]
+        selected = [e for e in records if isinstance(e, dict) and e.get("action_id") == action["action_id"]
                     and e.get("assignment_id") == action["assignment_id"]
                     and e.get("actor_id") == action["actor_id"]
                     and e.get("action") == "inject_corrective_input"]
         last = selected[-1] if selected else {}
         return {**self.outcome(action), "evidence_available": bool(selected),
-                "outcome": last.get("outcome", "unknown"),
+                "outcome": last.get("outcome") if last.get("outcome") in (
+                    "pending", "delivered", "acknowledged", "refused", "timed_out", "lost_child") else "unknown",
                 "steered": last.get("event") == "ack" and last.get("outcome") == "acknowledged"
                 and last.get("steered") is True}
+
+    def reserve_locked_correction(self, key, payload, run, extra):
+        action = {"key": key, "fingerprint": fingerprint(payload), "run_id": run["run_id"],
+                  "state": "dispatch_uncertain", **extra}
+        self.s.db.setdefault("actions", {})[key] = action
+        self.s.db["requests"][key] = {"fingerprint": action["fingerprint"],
+                                     "run_id": run["run_id"], "action_key": key}
+        require(self.s.save_locked(), "stale_correction_target", "Correction reservation changed.")
+        return action
+
+    @staticmethod
+    def corrective_runtime(target):
+        authority = target.get("launch_authority", {})
+        argv = target.get("argv", [])
+        return (isinstance(authority, dict) and target.get("role") == "worker" and authority.get("probe_only") is False
+                and authority.get("category") == "non_delegating_terminal_worker"
+                and isinstance(argv, list) and len(argv) == 13 and all(isinstance(a, str) for a in argv)
+                and Path(argv[0]).name == "grok"
+                and argv[1:9] == ["--no-auto-update", "--sandbox", "strict", "--disable-web-search",
+                                   "agent", "--always-approve", "--no-leader", "-m"]
+                and bool(argv[9]) and argv[10] == "--reasoning-effort" and bool(argv[11]) and argv[12] == "stdio")
 
     def correct(self, request, run):
         assignment = identifier(request.get("assignment_id"))
@@ -777,42 +893,48 @@ class Actions:
         require(isinstance(text, str) and text.strip() and "\0" not in text
                 and len(text.encode()) <= 4096, "invalid_correction", "Correction requires 1 to 4096 UTF-8 bytes.")
         native_id = self.s.native_run_id(run)
-        payload = {"kind": "correction", "run_id": run["run_id"], "assignment_id": assignment, "text": text}
-        if native_id != run["run_id"]:
-            payload["native_run_id"] = native_id
+        payload = {"kind": "correction", "run_id": run["run_id"], "assignment_id": assignment,
+                   "text": text, "target": request.get("target")}
         key, old = self.mutation(request, payload, run)
         self.support(steering=True)
         if old:
             return self.evidence(run, self.previous(old))
-        _, agents = self.native(["agents", "list", "--run-id", native_id])
-        targets = [a for a in agents.get("agents", []) if a.get("run_id") == native_id
-                   and a.get("task_id") == assignment]
-        require(len(targets) == 1, "steering_unavailable", "Exact owned live assignment is absent or ambiguous.")
-        target = targets[0]
-        authority = target.get("launch_authority", {})
-        argv = target.get("argv", [])
-        require(target.get("role") == "worker" and authority.get("probe_only") is False
-                and authority.get("category") == "non_delegating_terminal_worker"
-                and isinstance(argv, list) and len(argv) == 13 and all(isinstance(a, str) for a in argv)
-                and Path(argv[0]).name == "grok"
-                and argv[1:9] == ["--no-auto-update", "--sandbox", "strict", "--disable-web-search",
-                                   "agent", "--always-approve", "--no-leader", "-m"]
-                and bool(argv[9]) and argv[10] == "--reasoning-effort" and bool(argv[11]) and argv[12] == "stdio",
-                "runtime_unsupported", "Only a native registered live Grok ACP terminal Worker supports corrective input here.")
-        # Verify journal access before mutation. The native submit command
-        # resolves/authorizes the assignment again; it refuses review/merge gates.
-        self.evidence(run)
+        expected = request.get("target")
+        require(isinstance(expected, dict) and set(expected) == {
+            "run_id", "native_run_id", "attempt", "snapshot_generation", "issue_sha256"}
+            and type(expected.get("attempt")) is int,
+            "stale_correction_target", "Use the exact correction_target from a refreshed status.")
+        require(expected == run.get("snapshot", {}).get("correction_target"),
+                "stale_correction_target", "Correction snapshot changed; refresh status.")
+        observation = self.s.record_observation(run, self.s.unit(run["attempts"][-1]), persist=False)
+        maco = self.s.maco_status(native_id)
+        processes = {}
+        correction = self.s.correction_targets(run, observation, maco, processes)
+        fingerprint = self.s.correction_binding(run, maco, correction)["snapshot_generation"]
+        require(fingerprint == run["attempts"][-1].get("operator_evidence_fingerprint"),
+                "stale_correction_target", "Native attempt or target changed; refresh status.")
+        targets = [row for row in correction["assignments"] if row["assignment_id"] == assignment]
+        require(len(targets) == 1 and targets[0]["eligible"] is True,
+                "steering_unavailable", "Assignment is not a verified eligible current-attempt target.")
         action_id = "wb-" + uuid.uuid4().hex
         actor = "workbench-uid-" + str(os.getuid())
         native_request = {"version": 1, "action_id": action_id, "run_id": native_id,
                           "assignment_id": assignment, "actor": {"kind": "operator", "agent_id": actor},
-                          "action": {"type": "inject_corrective_input", "message": text},
+                          "action": {"type": "inject_corrective_input", "message": text,
+                                     "expected_process": processes[assignment]},
                           "deadline_unix_ms": int(time.time() * 1000) + 60000}
         name = action_id + ".steer.json"
         self.s.store.write(name, native_request)
-        action = self.reserve(key, payload, run, {"action_id": action_id, "native_run_id": native_id,
-                              "assignment_id": assignment, "actor_id": actor})
-        code, _ = self.native(["steer", "submit", str(Path(self.s.args.state_dir) / name)], allow_failure=True)
+        with self.s.store.lock(run["run_id"] + ".lock"):
+            current, revision = self.s.read_run(run)
+            require(revision == self.s.revision and self.s.native_run_id(current) == native_id,
+                    "stale_correction_target", "Observation changed before dispatch; refresh status.")
+            action = self.reserve_locked_correction(key, payload, run, {
+                "action_id": action_id, "native_run_id": native_id,
+                "assignment_id": assignment, "actor_id": actor, "target": expected})
+        code, _ = self.native(["steer", "submit", str(Path(self.s.args.state_dir) / name),
+                              "--require-process-generation"],
+                              allow_failure=True, mutation=True)
         action.update(state="observed", command_exit_code=code)
         self.s.save()
         return self.evidence(run, action)
@@ -1238,8 +1360,9 @@ class Questions:
                     "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate."}]}
 
     def validate_answer(self, answer):
-        self.require(isinstance(answer, dict) and set(answer) == {
-            "confirmed", "paths", "verification_target", "task"} and answer["confirmed"] is True,
+        self.require(isinstance(answer, dict) and set(answer) in ({
+            "confirmed", "paths", "verification_target", "task"}, {
+            "confirmed", "paths", "verification_target", "task", "check"}) and answer["confirmed"] is True,
             "invalid_answer", "Confirm a scoped task, paths, and existing verification_target.")
         paths, target, task = answer["paths"], answer["verification_target"], answer["task"]
         self.require(isinstance(paths, list) and 0 < len(paths) <= MAX_QUESTION_PATHS
@@ -1255,6 +1378,17 @@ class Questions:
         self.require(isinstance(task, str) and task.strip() and len(task.encode()) <= 4096
                      and all(ord(c) >= 32 or c in "\n\t" for c in task),
                      "invalid_answer", "Task must contain 1 to 4096 UTF-8 bytes of goal data.")
+        if "check" in answer:
+            check = answer["check"]
+            self.require(len(paths) <= 3 and isinstance(check, dict)
+                         and set(check) == {"kind", "command_sha256"}
+                         and check["kind"] == "operator_policy_command"
+                         and isinstance(check["command_sha256"], str)
+                         and re.fullmatch(r"[0-9a-f]{64}", check["command_sha256"]),
+                         "invalid_answer", "Bounded code changes require 1 to 3 files and a named operator policy check.")
+            self.require(sum(hashlib.sha256(c.encode()).hexdigest() == check["command_sha256"]
+                             for c in self.s.validation_commands) == 1,
+                         "planning_validation_policy_missing", "Named check must occur exactly once in the configured private validation policy.")
         return dict(answer, paths=sorted(paths))
 
     def tracked(self, paths):
@@ -1332,7 +1466,7 @@ class Questions:
         # Native literal verification recognizes the exact confirmed goal.
         # Keep scope/target as separate checks, never suffixes or plan edits.
         goal = self.s.store.goal(native_id, answer["task"])
-        _, plan = self.native(["supervise", "plan", "--from-goal", goal])
+        plan = self.author_plan(answer, native_id, goal)
         self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
         self.validate_plan(plan, answer)
         # The service runs exactly this authored document, never an edited plan
@@ -1352,7 +1486,91 @@ class Questions:
         observation = self.s.submit(run, argv, native_run_id=native_id)
         return self.result(run, record, observation)
 
+    def author_plan(self, answer, native_id, goal):
+        if "check" not in answer:
+            return self.native(["supervise", "plan", "--from-goal", goal])[1]
+        code, help_text = self.s.action_invoke([self.s.args.maco, "supervise", "plan", "--help"])
+        self.require(code == 0 and "bounded_code_change" in help_text, "native_unsupported",
+                     "Installed MACO lacks bounded_code_change planning and candidate checks; upgrade native MACO.")
+        name = native_id + ".scope-request.json"
+        self.s.store.write(name, {"kind": "bounded_code_change", "version": 1,
+                                 **{k: answer[k] for k in ("paths", "verification_target", "task")},
+                                 "command_sha256": answer["check"]["command_sha256"],
+                                 "validation_policy": str(self.s.args.validation_policy)})
+        code, plan = self.native(["supervise", "plan", str(Path(self.s.args.state_dir) / name)], allow_failure=True)
+        if code:
+            error = plan.get("error", "") if isinstance(plan, dict) else ""
+            error = error if isinstance(error, str) else ""
+            self.require("unsupported on this host" not in error, "native_check_unsupported",
+                         "Native MACO cannot acquire bounded check identity on this host; no service submitted.")
+            self.require(False, "planning_check_unavailable",
+                         "Native bounded planning refused the scope, base, or trusted check. Inspect the native plan diagnostic; no service submitted.")
+        return plan
+
+    def validate_code_plan(self, plan, answer):
+        assignments = plan.get("assignments")
+        self.require(isinstance(assignments, list) and len(assignments) in (1, 2)
+                     and not plan.get("execution_target") and not plan.get("evidence_only_reaudit")
+                     and bool(plan.get("review_lenses")), "planning_scope_mismatch",
+                     "Bounded code plan requires an ordinary Worker route and independent review.")
+        snapshot = self.snapshot()
+        tree = self.git("rev-parse", "--verify", "HEAD^{tree}").strip()
+        command = next(c for c in self.s.validation_commands
+                       if hashlib.sha256(c.encode()).hexdigest() == answer["check"]["command_sha256"])
+        argv = command.split(" ")
+        argv[0] = str(Path(argv[0]).resolve())
+        contracts, participants = [], set()
+        for assignment in assignments:
+            self.require(isinstance(assignment, dict), "planning_verification_missing", "Native bounded assignment must be an object.")
+            contract = self.verification_contract(assignment)
+            self.require(contract.get("kind") == "bounded_code_change", "planning_verification_missing",
+                         "Native planner did not author a bounded code check.")
+            contract = contract["contract"]
+            contracts.append(contract)
+            self.require(contract["paths"] == answer["paths"]
+                         and contract["verification_target"] == answer["verification_target"]
+                         and contract["base_head"] == snapshot["head"]
+                         and contract["base_tree"] == tree and contract["argv"] == argv
+                         and contract["validation_policy"] == str(self.s.args.validation_policy)
+                         and contract["policy_sha256"] == self.s.binding["validation_policy"]["sha256"]
+                         and contract["command_sha256"] == answer["check"]["command_sha256"],
+                         "planning_scope_mismatch", "Native check differs from confirmed scope, base, or private operator policy.")
+            execution = assignment.get("phase") == "execution"
+            key = "execution_assignment" if execution else "planning_assignment"
+            role, category = (("worker", "non_delegating_terminal_worker") if execution
+                              else ("child_orchestrator", "delegating_coordinator"))
+            task = assignment.get("task")
+            self.require(assignment.get("phase") in ("execution", "planning")
+                and isinstance(task, str) and contract[key] == {
+                "id": assignment.get("id"), "phase": assignment.get("phase"), "role": role,
+                "role_category": category, "task_sha256": hashlib.sha256(task.encode()).hexdigest()}
+                and assignment.get("role") == role and assignment.get("role_category") == category
+                and assignment.get("assigned_paths") == answer["paths"]
+                and not any(assignment.get(k) for k in ("semantic_symbols", "semantic_modules", "worker_assignments",
+                           "child_assignments", "environment_requirements", "licensed_breakage", "decision_refs"))
+                and assignment.get("id") not in participants,
+                "planning_verification_missing", "Native check must bind exact assignment identity, role, task, and files.")
+            if execution:
+                self.require(task == answer["task"], "planning_scope_mismatch", "Native Worker must receive the exact confirmed task.")
+            participants.add(assignment["id"])
+        contract = contracts[0]
+        if contract["planning_assignment"]:
+            planning = next((a for a in assignments if a["id"] == contract["planning_assignment"].get("id")), None)
+            self.require(planning is not None, "planning_verification_missing", "Native bounded planner is missing.")
+            expected = ("Read-only planning gate for workstream '" + contract["execution_assignment"]["id"]
+                        + "'. Review the proposed scope and implementation task without editing files or delegating implementation. "
+                        + "Confirm whether the execution child can proceed safely.\n\nExecution task:\n" + answer["task"])
+            self.require(planning["task"] == expected, "planning_verification_missing", "Native bounded planning task differs.")
+        self.require(plan.get("bounded_code_change") == contract
+                     and all(c == contract for c in contracts)
+                     and {contract["execution_assignment"]["id"]}
+                     | ({contract["planning_assignment"]["id"]} if contract["planning_assignment"] else set()) == participants,
+                     "planning_verification_missing", "Native bounded check participants differ.")
+
     def validate_plan(self, plan, answer):
+        self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
+        if "check" in answer:
+            return self.validate_code_plan(plan, answer)
         allowed, seen, assignments_by_id = set(answer["paths"]), set(), {}
         def visit(assignments, depth=0):
             self.require(isinstance(assignments, list) and 0 < len(assignments) <= 64,
@@ -1388,6 +1606,8 @@ class Questions:
             if assignment.get("role") != "worker":
                 continue
             contract = self.verification_contract(assignment)
+            self.require(contract["kind"] != "bounded_code_change", "planning_verification_missing",
+                         "Bounded code contracts require a confirmed named policy check.")
             direct = contract["kind"] == "direct_existing_git_visible_regular_file_edit"
             self.require(not direct or len(assignments_by_id) == 1, "planning_verification_missing",
                          "Native direct verification requires a sole execution Worker.")
@@ -1437,9 +1657,19 @@ class Questions:
             except (ValueError, Refusal):
                 pass
         self.require(isinstance(directive, dict) and set(directive) == {"verification_contract"},
-                     "planning_verification_missing", "Native typed verification without overrides is required.")
+                     "planning_verification_missing", "Native typed verification without overrides is required. For code/test fixes, confirm a check selecting an existing private operator policy command.",)
         contract = directive["verification_contract"]
         self.require(isinstance(contract, dict), "planning_verification_missing", "Native verification contract is missing.")
+        if contract.get("kind") == "bounded_code_change":
+            keys = {"paths", "verification_target", "base_head", "base_tree", "validation_policy", "policy_sha256",
+                    "command_sha256", "argv", "executable_sha256", "execution_assignment", "planning_assignment"}
+            self.require(set(contract) == {"kind", "contract"} and isinstance(contract["contract"], dict)
+                         and set(contract["contract"]) == keys
+                         and isinstance(contract["contract"]["execution_assignment"], dict)
+                         and (contract["contract"]["planning_assignment"] is None
+                              or isinstance(contract["contract"]["planning_assignment"], dict)),
+                         "planning_verification_missing", "Native bounded code contract has an unsupported shape.")
+            return contract
         direct = contract.get("kind") == "direct_existing_git_visible_regular_file_edit"
         keys = {"kind", "assigned_path", "execution_assignment"} | (set() if direct else {"planning_assignment"})
         self.require(contract.get("kind") in (
@@ -1709,12 +1939,12 @@ class Service:
         # Live identity probes precede locks; list never invokes a subprocess.
         self.binding["repository"] = repository(self.args.repo, self.args.github_repo)
         if command == "start":
-            fields(request, {"request_id", "task", "issue"})
+            fields(request, {"request_id", "task", "issue", "scope"})
             return self.enrich(self.start(request))
         action_fields = {
             "questions": {"run_id"}, "preview": {"run_id", "assignment_id"},
             "apply": {"run_id", "preview_id", "request_id"},
-            "correction": {"run_id", "assignment_id", "request_id", "text"},
+            "correction": {"run_id", "assignment_id", "request_id", "text", "target"},
             "answer": {"run_id", "question_id", "request_id", "answer"},
         }
         planning_answer = command == "answer" and ("question_id" in request or "answer" in request)
@@ -1793,6 +2023,9 @@ class Service:
             number = issue["number"]
             require(type(number) is int and 0 < number <= 2147483647, "invalid_issue", "Invalid issue number.")
             payload = {"kind": "issue", "repository": bound_repo, "number": number}
+        if "scope" in request:
+            require(payload["kind"] == "issue", "invalid_scope", "Submit scope only with an issue reference.")
+            payload["scope"] = QUESTIONS.Questions(self, ACTIONS).validate_answer(request["scope"])
         return self.launch(request, payload)
 
     def request_key(self, request, payload):
@@ -1843,12 +2076,26 @@ class Service:
                 except ISSUES.IssueRefusal as error:
                     raise Refusal(error.code, error.message) from None
                 run["issue_snapshot"] = issue
-                text = ISSUES.goal(issue)
+                text = (payload["scope"]["task"] if "scope" in payload else ISSUES.goal(issue)
+                        + "\nRespect protected branches and normal MACO admission and review gates.")
             else:
+                # Literal native verification is bound to the exact UTF-8 goal.
                 text = payload["task"]
-            text += "\nRespect protected branches and normal MACO admission and review gates."
             goal = self.store.goal(run_id, text)
             argv = ["supervise", "run", "--from-goal", goal]
+            if "scope" in payload:
+                questions = QUESTIONS.Questions(self, ACTIONS)
+                questions.support()
+                before = (questions.snapshot(), questions.tracked(payload["scope"]["paths"]))
+                plan = questions.author_plan(payload["scope"], run_id, goal)
+                questions.validate_plan(plan, payload["scope"])
+                require(before == (questions.snapshot(), questions.tracked(payload["scope"]["paths"])),
+                        "changed_repository", "Repository changed during scoped planning; no service submitted.")
+                name = run_id + ".plan.json"
+                self.store.write(name, plan)
+                run["scope"] = payload["scope"]
+                run["plan_sha256"] = digest(plan)
+                argv = ["supervise", "run", str(Path(self.args.state_dir) / name)]
         argv += ["--repo", self.args.repo, "--run-id", run_id,
                  "--machine-global-config", self.args.machine_global_config,
                  "--machine-global-runtime-root-id", self.args.machine_global_runtime_root_id, "--json"]
@@ -1988,13 +2235,89 @@ class Service:
             runtime = final.get("runtime") if isinstance(final, dict) else None
             if not isinstance(runtime, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime):
                 runtime = None
-            success = final.get("success") if isinstance(final, dict) else None
+            require(final is None or (isinstance(final, dict) and final.get("run_id") == run_id
+                    and lifecycle == "finalized" and report.get("final_report_exists") is True),
+                    "invalid_status", "Final report identity mismatch.")
+            require(report.get("final_report_exists") is not True or final is not None,
+                    "invalid_status", "Final report is missing.")
+            require(lifecycle != "finalized" or final is not None,
+                    "invalid_status", "Finalized native status requires an authenticated final report.")
+            denial = checkpoint_denial(report.get("resume_gate_denial"), run_id)
+            require(denial is None or lifecycle in ("interrupted", "uncertain"),
+                    "invalid_status", "Native checkpoint refusal conflicts with lifecycle.")
+            evidence = operator_evidence(report["operator_evidence"]) if "operator_evidence" in report else None
+            require(runtime != "fake" or evidence is None or all(
+                row["qualified"] is False and row["outcome"] is None for row in evidence["independent_review"]),
+                "invalid_status", "Simulated review cannot supply independent review evidence.")
+            success = final.get("success") if isinstance(final, dict) and runtime not in (None, "fake") else None
             return {"available": True, "lifecycle": lifecycle,
+                    "resume_gate_denial": denial,
+                    "supported_next_action": (denial["next_safe_operation"] if denial else {
+                        "active": "wait_for_native_status", "interrupted": "inspect_authenticated_checkpoint",
+                        "uncertain": "reconcile_external_side_effect", "resumable": "resume_finalization",
+                        "finalized": "inspect_final_report"}[lifecycle]),
+                    "operator_evidence": evidence,
                     "final_report_exists": report.get("final_report_exists") is True,
                     "source_report_success": success if type(success) is bool else None,
                     "runtime": runtime}
-        except (ValueError, Refusal, RecursionError):
+        except (ValueError, Refusal, RecursionError, TypeError, KeyError, AttributeError):
             return {"available": False, "error": "invalid_maco_status"}
+
+    def correction_binding(self, run, maco, correction):
+        binding = {"run_id": run["run_id"], "native_run_id": self.native_run_id(run),
+                   "attempt": self.attempt_number(run),
+                   "issue_sha256": run.get("issue_snapshot", {}).get("sha256")}
+        return dict(binding, snapshot_generation="sg-" + digest({
+            **binding, "maco": maco, "correction": correction}))
+
+    def correction_targets(self, run, observation, maco, processes=None):
+        unavailable = {"available": False, "reason": "no_verified_live_native_target", "assignments": []}
+        if observation.get("state") != "running" or maco.get("available") is not True or maco.get("lifecycle") != "active":
+            return unavailable
+        try:
+            actions = ACTIONS.Actions(self)
+            actions.support(steering=True)
+            _, report = actions.native(["agents", "list", "--run-id", self.native_run_id(run)])
+            actions.evidence(run)
+            require(isinstance(report, dict) and isinstance(report.get("agents"), list)
+                    and len(report["agents"]) <= 64, "invalid_status", "Invalid native assignments.")
+            grouped = {}
+            for row in report["agents"]:
+                require(isinstance(row, dict), "invalid_status", "Invalid native assignment row.")
+                if row.get("run_id") != self.native_run_id(run):
+                    continue
+                assignment = row.get("task_id")
+                role = row.get("role")
+                require(evidence_identifier(assignment) and isinstance(role, str) and role,
+                        "invalid_status", "Invalid native assignment row.")
+                # Native-valid IDs may exceed the adapter's bound or start
+                # with punctuation, for any role. Project the addressable
+                # subset only after validation; never truncate or rebind IDs.
+                if not addressable_identifier(assignment):
+                    continue
+                # Group exact addressable IDs before checking eligibility so
+                # even an ineligible duplicate keeps the identity ambiguous.
+                grouped.setdefault(assignment, []).append(row)
+            rows = []
+            for assignment, matches in sorted(grouped.items()):
+                target = matches[0]
+                verified = (len(matches) == 1 and target.get("repo") == self.args.repo
+                            and type(target.get("pid")) is int and target["pid"] > 0
+                            and isinstance(target.get("process_start_time"), str)
+                            and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", target["process_start_time"])
+                            and type(target.get("launch_timestamp_ms")) is int and target["launch_timestamp_ms"] > 0
+                            and target.get("identity", "live") == "live")
+                eligible = bool(verified and ACTIONS.Actions.corrective_runtime(target))
+                if eligible and processes is not None:
+                    processes[assignment] = {key: target[key] for key in (
+                        "pid", "process_start_time", "launch_timestamp_ms")}
+                rows.append({"assignment_id": assignment, "eligible": eligible,
+                             "reason": "eligible_to_request_native_steering" if eligible else (
+                                 "unsupported_runtime_or_role" if verified else "unverified_or_ambiguous_identity"),
+                             "identity_sha256": digest(target) if verified else None})
+            return {"available": True, "reason": "native_live_registry", "assignments": rows}
+        except (Refusal, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return unavailable
 
     def base_result(self, run):
         attempt = run["attempts"][-1]
@@ -2095,6 +2418,13 @@ class Service:
         # No run, launch, or registry lock is held during optional native work.
         run = self.db["runs"][run_id]
         maco = self.maco_status(self.native_run_id(run))
+        correction = self.correction_targets(run, result, maco)
+        binding = self.correction_binding(run, maco, correction)
+        evidence_fingerprint = binding["snapshot_generation"]
+        # A generation identifies this published observation, even when the
+        # native facts are unchanged. Keep their separate digest owner-private
+        # for the read-before-dispatch comparison.
+        binding["snapshot_generation"] = "sg-" + uuid.uuid4().hex + uuid.uuid4().hex
         observed_at = time.time()
         try:
             self.run_id = run_id
@@ -2108,7 +2438,10 @@ class Service:
                     # Return its facts without publishing stale enrichment.
                     return dict(run["snapshot"], freshness="saved_snapshot",
                                 enrichment_discarded="observation_changed")
-                result.update(maco=maco, maco_observed_at=observed_at)
+                result.update(maco=maco, maco_observed_at=observed_at,
+                              correction=correction, correction_target=binding,
+                              snapshot_generation=binding["snapshot_generation"])
+                run["attempts"][-1]["operator_evidence_fingerprint"] = evidence_fingerprint
                 run["snapshot"] = dict(result)
                 try:
                     self.save_locked()

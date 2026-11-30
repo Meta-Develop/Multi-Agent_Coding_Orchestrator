@@ -8919,6 +8919,14 @@ fn execute_supervisor_assignment_inner(
             } else {
                 None
             };
+            if assignment.phase == AssignmentPhase::Execution {
+                bounded_change::check_candidate(
+                    context,
+                    &preflight,
+                    pre_auditor_candidate.as_ref(),
+                    &mut child_report,
+                )?;
+            }
             let parent_held_out =
                 if let Some(authority) = &context.assignment_metadata.parent_validation {
                     let evidence = authority.validate_candidate(

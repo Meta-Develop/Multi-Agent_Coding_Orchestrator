@@ -73,6 +73,7 @@ fn public_api_records_authenticated_inject_evidence_without_checkpoint_state() -
                 agent_id: "operator".to_string(),
             },
             action: SteeringAction::InjectCorrectiveInput {
+                expected_process: None,
                 message: "keep the change inside src/steering.rs".to_string(),
             },
             deadline_unix_ms: now + 10_000,

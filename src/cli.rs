@@ -1652,7 +1652,7 @@ struct WorkerJournalAppendArgs {
 
 #[derive(Debug, Args)]
 struct PlanSuperviseArgs {
-    /// Plain-text task/spec file or JSON supervisor plan file.
+    /// Plain-text task/spec, JSON supervisor plan, or typed bounded_code_change request file.
     #[arg(
         value_name = "TASK_FILE",
         required_unless_present = "from_goal",

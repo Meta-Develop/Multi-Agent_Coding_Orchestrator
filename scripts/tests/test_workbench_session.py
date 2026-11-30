@@ -87,6 +87,8 @@ class Host:
                 return result()
             props = self.units.get(unit, {"LoadState": "not-found"})
             return result(text="\n".join(k + "=" + v for k, v in props.items()))
+        if argv[0] == self.maco and argv[1:] == ["--help"]:
+            return result(text="Commands:\n  supervise  runs\n")
         if argv[0] == self.maco and argv[1:3] == ["supervise", "status"]:
             run_id = argv[3]
             status = self.statuses.get(run_id)
@@ -1111,7 +1113,7 @@ class ServiceTests(unittest.TestCase):
         run = self.start()
         self.assertEqual(self.request("review", run_id=run["run_id"], request_id="review", assignment_id="worker-1")[0], 1)
         self.host.statuses[run["run_id"]] = {"lifecycle": "finalized", "final_report_exists": True,
-                                               "final_report": {"runtime": "codex", "success": False}}
+                                               "final_report": {"run_id": run["run_id"], "runtime": "codex", "success": False}}
         code, response = self.request("review", run_id=run["run_id"], request_id="review", assignment_id="worker-1")
         self.assertEqual(code, 0, response)
         self.assertNotEqual(response["result"]["run_id"], run["run_id"])
