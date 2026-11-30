@@ -262,6 +262,7 @@ pub use assignment_shape::{
 };
 mod assignment_executor;
 pub mod authored_checks;
+mod bounded_change;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
 pub mod remote_execution;
@@ -299,6 +300,7 @@ pub(crate) use follow_up_lease::{
 };
 
 mod repository;
+pub(crate) use repository::repository_dirty_paths;
 use repository::*;
 
 mod decision_shadow;
@@ -2158,6 +2160,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
+    bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
     task_routing_assessment: Option<TaskRoutingAssessment>,

@@ -1578,8 +1578,9 @@ class Questions:
                     "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate."}]}
 
     def validate_answer(self, answer):
-        self.require(isinstance(answer, dict) and set(answer) == {
-            "confirmed", "paths", "verification_target", "task"} and answer["confirmed"] is True,
+        self.require(isinstance(answer, dict) and set(answer) in ({
+            "confirmed", "paths", "verification_target", "task"}, {
+            "confirmed", "paths", "verification_target", "task", "check"}) and answer["confirmed"] is True,
             "invalid_answer", "Confirm a scoped task, paths, and existing verification_target.")
         paths, target, task = answer["paths"], answer["verification_target"], answer["task"]
         self.require(isinstance(paths, list) and 0 < len(paths) <= MAX_QUESTION_PATHS
@@ -1595,6 +1596,17 @@ class Questions:
         self.require(isinstance(task, str) and task.strip() and len(task.encode()) <= 4096
                      and all(ord(c) >= 32 or c in "\n\t" for c in task),
                      "invalid_answer", "Task must contain 1 to 4096 UTF-8 bytes of goal data.")
+        if "check" in answer:
+            check = answer["check"]
+            self.require(len(paths) <= 3 and isinstance(check, dict)
+                         and set(check) == {"kind", "command_sha256"}
+                         and check["kind"] == "operator_policy_command"
+                         and isinstance(check["command_sha256"], str)
+                         and re.fullmatch(r"[0-9a-f]{64}", check["command_sha256"]),
+                         "invalid_answer", "Bounded code changes require 1 to 3 files and a named operator policy check.")
+            self.require(sum(hashlib.sha256(c.encode()).hexdigest() == check["command_sha256"]
+                             for c in self.s.validation_commands) == 1,
+                         "planning_validation_policy_missing", "Named check must occur exactly once in the configured private validation policy.")
         return dict(answer, paths=sorted(paths))
 
     def tracked(self, paths):
@@ -1672,7 +1684,7 @@ class Questions:
         # Native literal verification recognizes the exact confirmed goal.
         # Keep scope/target as separate checks, never suffixes or plan edits.
         goal = self.s.store.goal(native_id, answer["task"])
-        _, plan = self.native(["supervise", "plan", "--from-goal", goal])
+        plan = self.author_plan(answer, native_id, goal)
         self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
         self.validate_plan(plan, answer)
         # The service runs exactly this authored document, never an edited plan
@@ -1692,7 +1704,91 @@ class Questions:
         observation = self.s.submit(run, argv, native_run_id=native_id)
         return self.result(run, record, observation)
 
+    def author_plan(self, answer, native_id, goal):
+        if "check" not in answer:
+            return self.native(["supervise", "plan", "--from-goal", goal])[1]
+        code, help_text = self.s.action_invoke([self.s.args.maco, "supervise", "plan", "--help"])
+        self.require(code == 0 and "bounded_code_change" in help_text, "native_unsupported",
+                     "Installed MACO lacks bounded_code_change planning and candidate checks; upgrade native MACO.")
+        name = native_id + ".scope-request.json"
+        self.s.store.write(name, {"kind": "bounded_code_change", "version": 1,
+                                 **{k: answer[k] for k in ("paths", "verification_target", "task")},
+                                 "command_sha256": answer["check"]["command_sha256"],
+                                 "validation_policy": str(self.s.args.validation_policy)})
+        code, plan = self.native(["supervise", "plan", str(Path(self.s.args.state_dir) / name)], allow_failure=True)
+        if code:
+            error = plan.get("error", "") if isinstance(plan, dict) else ""
+            error = error if isinstance(error, str) else ""
+            self.require("unsupported on this host" not in error, "native_check_unsupported",
+                         "Native MACO cannot acquire bounded check identity on this host; no service submitted.")
+            self.require(False, "planning_check_unavailable",
+                         "Native bounded planning refused the scope, base, or trusted check. Inspect the native plan diagnostic; no service submitted.")
+        return plan
+
+    def validate_code_plan(self, plan, answer):
+        assignments = plan.get("assignments")
+        self.require(isinstance(assignments, list) and len(assignments) in (1, 2)
+                     and not plan.get("execution_target") and not plan.get("evidence_only_reaudit")
+                     and bool(plan.get("review_lenses")), "planning_scope_mismatch",
+                     "Bounded code plan requires an ordinary Worker route and independent review.")
+        snapshot = self.snapshot()
+        tree = self.git("rev-parse", "--verify", "HEAD^{tree}").strip()
+        command = next(c for c in self.s.validation_commands
+                       if hashlib.sha256(c.encode()).hexdigest() == answer["check"]["command_sha256"])
+        argv = command.split(" ")
+        argv[0] = str(Path(argv[0]).resolve())
+        contracts, participants = [], set()
+        for assignment in assignments:
+            self.require(isinstance(assignment, dict), "planning_verification_missing", "Native bounded assignment must be an object.")
+            contract = self.verification_contract(assignment)
+            self.require(contract.get("kind") == "bounded_code_change", "planning_verification_missing",
+                         "Native planner did not author a bounded code check.")
+            contract = contract["contract"]
+            contracts.append(contract)
+            self.require(contract["paths"] == answer["paths"]
+                         and contract["verification_target"] == answer["verification_target"]
+                         and contract["base_head"] == snapshot["head"]
+                         and contract["base_tree"] == tree and contract["argv"] == argv
+                         and contract["validation_policy"] == str(self.s.args.validation_policy)
+                         and contract["policy_sha256"] == self.s.binding["validation_policy"]["sha256"]
+                         and contract["command_sha256"] == answer["check"]["command_sha256"],
+                         "planning_scope_mismatch", "Native check differs from confirmed scope, base, or private operator policy.")
+            execution = assignment.get("phase") == "execution"
+            key = "execution_assignment" if execution else "planning_assignment"
+            role, category = (("worker", "non_delegating_terminal_worker") if execution
+                              else ("child_orchestrator", "delegating_coordinator"))
+            task = assignment.get("task")
+            self.require(assignment.get("phase") in ("execution", "planning")
+                and isinstance(task, str) and contract[key] == {
+                "id": assignment.get("id"), "phase": assignment.get("phase"), "role": role,
+                "role_category": category, "task_sha256": hashlib.sha256(task.encode()).hexdigest()}
+                and assignment.get("role") == role and assignment.get("role_category") == category
+                and assignment.get("assigned_paths") == answer["paths"]
+                and not any(assignment.get(k) for k in ("semantic_symbols", "semantic_modules", "worker_assignments",
+                           "child_assignments", "environment_requirements", "licensed_breakage", "decision_refs"))
+                and assignment.get("id") not in participants,
+                "planning_verification_missing", "Native check must bind exact assignment identity, role, task, and files.")
+            if execution:
+                self.require(task == answer["task"], "planning_scope_mismatch", "Native Worker must receive the exact confirmed task.")
+            participants.add(assignment["id"])
+        contract = contracts[0]
+        if contract["planning_assignment"]:
+            planning = next((a for a in assignments if a["id"] == contract["planning_assignment"].get("id")), None)
+            self.require(planning is not None, "planning_verification_missing", "Native bounded planner is missing.")
+            expected = ("Read-only planning gate for workstream '" + contract["execution_assignment"]["id"]
+                        + "'. Review the proposed scope and implementation task without editing files or delegating implementation. "
+                        + "Confirm whether the execution child can proceed safely.\n\nExecution task:\n" + answer["task"])
+            self.require(planning["task"] == expected, "planning_verification_missing", "Native bounded planning task differs.")
+        self.require(plan.get("bounded_code_change") == contract
+                     and all(c == contract for c in contracts)
+                     and {contract["execution_assignment"]["id"]}
+                     | ({contract["planning_assignment"]["id"]} if contract["planning_assignment"] else set()) == participants,
+                     "planning_verification_missing", "Native bounded check participants differ.")
+
     def validate_plan(self, plan, answer):
+        self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
+        if "check" in answer:
+            return self.validate_code_plan(plan, answer)
         allowed, seen, assignments_by_id = set(answer["paths"]), set(), {}
         def visit(assignments, depth=0):
             self.require(isinstance(assignments, list) and 0 < len(assignments) <= 64,
@@ -1728,6 +1824,8 @@ class Questions:
             if assignment.get("role") != "worker":
                 continue
             contract = self.verification_contract(assignment)
+            self.require(contract["kind"] != "bounded_code_change", "planning_verification_missing",
+                         "Bounded code contracts require a confirmed named policy check.")
             direct = contract["kind"] == "direct_existing_git_visible_regular_file_edit"
             self.require(not direct or len(assignments_by_id) == 1, "planning_verification_missing",
                          "Native direct verification requires a sole execution Worker.")
@@ -1777,9 +1875,19 @@ class Questions:
             except (ValueError, Refusal):
                 pass
         self.require(isinstance(directive, dict) and set(directive) == {"verification_contract"},
-                     "planning_verification_missing", "Native typed verification without overrides is required.")
+                     "planning_verification_missing", "Native typed verification without overrides is required. For code/test fixes, confirm a check selecting an existing private operator policy command.",)
         contract = directive["verification_contract"]
         self.require(isinstance(contract, dict), "planning_verification_missing", "Native verification contract is missing.")
+        if contract.get("kind") == "bounded_code_change":
+            keys = {"paths", "verification_target", "base_head", "base_tree", "validation_policy", "policy_sha256",
+                    "command_sha256", "argv", "executable_sha256", "execution_assignment", "planning_assignment"}
+            self.require(set(contract) == {"kind", "contract"} and isinstance(contract["contract"], dict)
+                         and set(contract["contract"]) == keys
+                         and isinstance(contract["contract"]["execution_assignment"], dict)
+                         and (contract["contract"]["planning_assignment"] is None
+                              or isinstance(contract["contract"]["planning_assignment"], dict)),
+                         "planning_verification_missing", "Native bounded code contract has an unsupported shape.")
+            return contract
         direct = contract.get("kind") == "direct_existing_git_visible_regular_file_edit"
         keys = {"kind", "assigned_path", "execution_assignment"} | (set() if direct else {"planning_assignment"})
         self.require(contract.get("kind") in (
@@ -2247,7 +2355,7 @@ class Service:
                 questions = QUESTIONS.Questions(self, ACTIONS)
                 questions.support()
                 before = (questions.snapshot(), questions.tracked(payload["scope"]["paths"]))
-                _, plan = questions.native(["supervise", "plan", "--from-goal", goal])
+                plan = questions.author_plan(payload["scope"], run_id, goal)
                 questions.validate_plan(plan, payload["scope"])
                 require(before == (questions.snapshot(), questions.tracked(payload["scope"]["paths"])),
                         "changed_repository", "Repository changed during scoped planning; no service submitted.")

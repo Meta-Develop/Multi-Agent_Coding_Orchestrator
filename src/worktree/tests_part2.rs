@@ -1587,14 +1587,18 @@
 
     #[test]
     fn bounded_status_process_lock_wait_does_not_consume_execution_budget() {
-        let held = lock_bounded_status_process();
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().to_path_buf();
+        let held = lock_bounded_status_process(&path).expect("hold process scope");
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || -> Result<()> {
             ready_tx
                 .send(())
                 .context("failed to signal bounded-status process-lock wait")?;
             let (_guard, deadline, _process_queue_wait) =
-                enter_bounded_status_process_scope(Duration::from_millis(100))?;
+                enter_bounded_status_process_scope(&path.join("."), Duration::from_millis(100))?;
+            admitted_tx.send(()).context("failed to signal admission")?;
             ensure_worktree_status_deadline(
                 deadline,
                 "immediately after bounded-status process lock acquisition",
@@ -1604,12 +1608,198 @@
         ready_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("worker started waiting for process lock");
-        std::thread::sleep(Duration::from_millis(150));
+        let waiting = admitted_rx.recv_timeout(Duration::from_millis(150));
         drop(held);
         worker
             .join()
             .expect("bounded-status process-lock worker panicked")
             .expect("process-lock queue wait must be excluded from execution budget");
+        assert!(
+            matches!(waiting, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "the same canonical worktree must wait for its process scope"
+        );
+    }
+
+    #[test]
+    fn bounded_status_process_locks_admit_disjoint_worktrees() {
+        let temp = TempDir::new().expect("tempdir");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir(&first).expect("first worktree");
+        fs::create_dir(&second).expect("second worktree");
+        let held = lock_bounded_status_process(&first).expect("hold first process scope");
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || -> Result<()> {
+            let (_guard, _, _) = enter_bounded_status_process_scope(&second, Duration::from_secs(1))?;
+            admitted_tx.send(()).context("failed to signal admission")?;
+            Ok(())
+        });
+        let admitted = admitted_rx.recv_timeout(Duration::from_secs(2));
+        // Release before joining even on failure, so a regression cannot hang the test.
+        drop(held);
+        worker
+            .join()
+            .expect("worker panicked")
+            .expect("second scope");
+        admitted.expect("a disjoint worktree must not wait for the first process scope");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_status_scoped_roots_isolate_locks_and_crash_scavenging() {
+        let temp = TempDir::new().expect("tempdir");
+        let first = temp.path().join("repo");
+        WorktreeManager::init_repository(&first, "main").expect("init repo");
+        let repo = crate::git_repository::open(&first).expect("open repo");
+        commit_readme(&repo).expect("initial commit");
+        let second = temp.path().join("neighbor");
+        let _neighbor = repo
+            .worktree("neighbor", &second, None)
+            .expect("linked worktree");
+        let tmpdir = temp.path().join("sticky-tmp");
+        fs::create_dir(&tmpdir).expect("tmpdir");
+        fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o1777)).expect("sticky tmpdir");
+        let config = BoundedStatusRuntimeRootConfig {
+            explicit_root: None,
+            tmpdir: Some(tmpdir.clone()),
+            prefer_shared_tmp: true,
+        };
+        let first_root = open_bounded_status_runtime_root(&first, &config).expect("first root");
+        let second_root = open_bounded_status_runtime_root(&second, &config).expect("second root");
+        let reopened =
+            open_bounded_status_runtime_root(&first.join("."), &config).expect("same worktree root");
+        assert_eq!(first_root.path(), reopened.path());
+        assert_eq!(first_root.identity(), reopened.identity());
+        assert_ne!(first_root.path(), second_root.path());
+        for root in [&first_root, &second_root] {
+            assert_eq!(root.path().parent(), Some(tmpdir.as_path()));
+            let metadata = fs::symlink_metadata(root.path()).expect("root metadata");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+            assert_eq!(metadata.uid(), bounded_status_runtime_user_id());
+            ensure_bounded_status_runtime_root_on_worktree_filesystem(&first, root)
+                .expect("same filesystem");
+        }
+
+        let first_lock = KernelStateLock::acquire_direct(&first_root, WORKTREE_STATUS_RUNTIME_LOCK)
+            .expect("first lock");
+        let second_lock = KernelStateLock::acquire_direct_with_timeout(
+            &second_root,
+            WORKTREE_STATUS_RUNTIME_LOCK,
+            Duration::from_millis(50),
+        )
+        .expect("neighboring worktree must acquire its own lock immediately");
+        assert_ne!(first_lock.path(), second_lock.path());
+        first_lock
+            .verify_direct_binding(&reopened)
+            .expect("reopened root binding");
+        assert!(first_lock.verify_direct_binding(&second_root).is_err());
+        assert!(
+            KernelStateLock::acquire_direct_with_timeout(
+                &reopened,
+                WORKTREE_STATUS_RUNTIME_LOCK,
+                Duration::from_millis(50),
+            )
+            .is_err(),
+            "same-worktree callers must serialize"
+        );
+
+        let residue = first_root
+            .reserve_random_direct_child_directory(WORKTREE_STATUS_RUNTIME_SEED)
+            .expect("crash residue");
+        let residue_root = SafeRoot::open_existing(residue.path()).expect("residue root");
+        AtomicStateWriter::write_direct(&residue_root, "index", b"stale index").expect("stale index");
+        let live = second_root
+            .reserve_random_direct_child_directory(WORKTREE_STATUS_RUNTIME_SEED)
+            .expect("neighbor's live runtime");
+        let live_root = SafeRoot::open_existing(live.path()).expect("live runtime root");
+        AtomicStateWriter::write_direct(&live_root, "index", b"live index").expect("live index");
+        assert_eq!(
+            scavenge_bounded_status_runtimes_until(
+                &first_root,
+                WORKTREE_STATUS_SCAVENGE_LIMITS,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("scavenge only first worktree"),
+            1
+        );
+        assert!(!residue.path().exists());
+        live.verify(&second_root)
+            .expect("neighbor's live runtime is untouched");
+        assert_eq!(fs::read(live.path().join("index")).unwrap(), b"live index");
+        first_lock
+            .verify_direct_binding(&first_root)
+            .expect("first binding preserved");
+        second_lock
+            .verify_direct_binding(&second_root)
+            .expect("neighbor binding preserved");
+        assert_status_root_contains_only_lock(&first_root);
+        finish_bounded_status_runtime(Ok(()), &second_root, &second_lock).expect("neighbor cleanup");
+        assert_status_root_contains_only_lock(&second_root);
+        drop(first_lock);
+        let next_lock = KernelStateLock::acquire_direct(&reopened, WORKTREE_STATUS_RUNTIME_LOCK)
+            .expect("same worktree admitted after release");
+        next_lock
+            .verify_direct_binding(&reopened)
+            .expect("stable lock binding");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_status_scoped_root_rejects_symlinks_and_nonprivate_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().expect("tempdir");
+        let worktree = temp.path().join("repo");
+        fs::create_dir(&worktree).expect("worktree");
+        let tmpdir = temp.path().join("sticky-tmp");
+        fs::create_dir(&tmpdir).expect("tmpdir");
+        fs::set_permissions(&tmpdir, fs::Permissions::from_mode(0o1777)).expect("sticky tmpdir");
+        let candidate = tmpdir.join(shared_bounded_status_runtime_root_name(&worktree));
+        let external = SafeRoot::open_or_create(temp.path().join("external")).expect("external");
+        symlink(external.path(), &candidate).expect("preplanted root symlink");
+        assert!(open_usable_bounded_status_runtime_root(&worktree, &candidate).is_err());
+        assert!(fs::read_dir(external.path()).unwrap().next().is_none());
+        fs::remove_file(&candidate).expect("remove test symlink");
+        fs::create_dir(&candidate).expect("preplanted directory");
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).expect("unsafe mode");
+        assert!(open_usable_bounded_status_runtime_root(&worktree, &candidate).is_err());
+        assert_eq!(
+            fs::metadata(&candidate).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_status_explicit_runtime_root_remains_an_exact_shared_override() {
+        let temp = TempDir::new().expect("tempdir");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        fs::create_dir(&first).expect("first worktree");
+        fs::create_dir(&second).expect("second worktree");
+        let configured = temp.path().join("explicit-root");
+        let config = BoundedStatusRuntimeRootConfig {
+            explicit_root: Some(configured.clone()),
+            tmpdir: None,
+            prefer_shared_tmp: true,
+        };
+        let first_root = open_bounded_status_runtime_root(&first, &config).expect("first override");
+        let second_root = open_bounded_status_runtime_root(&second, &config).expect("second override");
+        assert_eq!(first_root.path(), configured);
+        assert_eq!(first_root.identity(), second_root.identity());
+        let lock = KernelStateLock::acquire_direct(&first_root, WORKTREE_STATUS_RUNTIME_LOCK)
+            .expect("explicit-root lock");
+        lock.verify_direct_binding(&second_root)
+            .expect("same configured binding");
+        assert!(
+            KernelStateLock::acquire_direct_with_timeout(
+                &second_root,
+                WORKTREE_STATUS_RUNTIME_LOCK,
+                Duration::from_millis(50),
+            )
+            .is_err(),
+            "sharing an explicit root must retain exclusive locking"
+        );
     }
 
     #[cfg(target_os = "linux")]

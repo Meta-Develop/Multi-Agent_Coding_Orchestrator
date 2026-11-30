@@ -4,6 +4,37 @@ One `maco supervise run` on Linux, or on WSL2 when that guest already has a
 systemd user session. Native Windows is refused before spawn. The commands
 below are the ones the CLI accepts.
 
+For a fresh goal without `--runtime`, automatic intake offers only runtimes
+whose configured executable passes the existing device identity and adapter
+qualification checks. It uses the selected CAM account's observed model and
+effort metadata, then applies the loaded routing policy, account access and
+task scope gates. An absent optional Grok or Claude executable does not displace
+an eligible account with a qualified installed runtime. This is scored selection;
+there is no fixed Codex fallback or invented account catalog.
+
+Discovery uses the same executable configuration as dispatch. The Codex candidate
+uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. An explicit
+Codex override must resolve to that same trusted identity before account scoring;
+safe file permissions alone do not qualify a custom Codex executable. Grok uses
+its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
+configured binaries and pins. Frozen run bindings remain authoritative and must
+pass the same identity checks. Cursor checks both its launcher and the exact
+managed Node executable returned by source binding, including executable and
+ancestor permissions. An ineligible Node excludes Cursor before account scoring,
+so an eligible alternative can still be selected. Secondary Codex uses its own
+logical default or frozen binding, independently of a non-Codex primary's
+executable. Secondary Codex still requires its authenticated model catalog and
+launch admission.
+Discovery does not run availability probes or search ambient PATH. Permitted system-entry
+or adapter-pin symlinks still resolve
+to their qualified identities; other explicit symlinks remain refused. If no candidate
+can be offered, intake stops before Worker dispatch with `runtime_reasons`:
+`missing_executable`, `unsafe_selection` (identity/configuration/qualification
+refused), or `no_selected_account`, plus the concrete cause. Explicit `--runtime`
+retains its existing behavior. Executable screening grants no account approval,
+protocol, guest-containment or execution-policy exception; launch revalidates
+those requirements independently.
+
 For USD ceilings or rolling USD quotas, prepare a
 [dated operator pricing contract](OPERATOR_PRICING.md) using the deliberately
 invalid [fill-in template](../examples/supervise/operator-pricing.template.json).
@@ -749,6 +780,7 @@ acceptance evidence.
 | Codex `exec_command` reports `CreateProcess` / `Failed to create unified exec process` before starting the journal wrapper | The worker may retry once with the exact assigned worktree as tool `workdir`, using the copyable call in its prompt. After a native edit, that corrected post-edit observation must be the next action; never reapply the edit or run an inspection first. The saved Codex stream may omit the rejected call's tool `workdir`; inspect stderr and the worker findings without guessing the missing path. |
 | `wrapped command failed to launch; journal retained`, a timeout, or an executed/possibly executed command fails | Stop and preserve the evidence. These errors do not authorize retry, journal repair, or discarding records, even if no changed paths were observed. The no-launch correction applies only to the explicit rejections above. |
 | `current cgroup <path> is not inside a delegated systemd user manager` | The process is outside `user@<uid>.service`. Re-run under `systemd-run --user --scope --quiet -p Delegate=yes` with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` set as above. The user session must already be up. |
+| `spawned helper is missing a typed containment/quiescence receipt` | Preserve the failed attempt. Inspect the named helper inventory and bound command summary's original setup error, then run the [child-only helper observation check](qualification/helper-observation.md) from a supported host session before a fresh provider run. An isolated systemd scope alone does not prove helper containment; missing evidence cannot be reconstructed from cleanup text. |
 | Sandboxed or hosted runner with no systemd user manager. Tests print `SKIP <test>: current cgroup <path> is not inside a delegated systemd user manager`. | Same admission rule. GitHub-hosted runners do not provide that manager. The delegated-scope CI script is only for those ephemeral runners. |
 | `explicit Grok executable may not be a symlink` | `MACO_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
 | `CAM model/effort metadata is unobserved or unusable` | CAM login completed but no usable model observation was supplied. Check the selected account's native `models_cache.json` and the saved selector catalog; a separate CLI listing does not replace CAM-bound metadata. |
