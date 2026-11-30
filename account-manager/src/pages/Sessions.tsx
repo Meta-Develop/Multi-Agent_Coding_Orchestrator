@@ -10,6 +10,7 @@ import { useInRouterContext, useLocation } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import SessionsActions from './SessionsActions'
+import SessionsSetup from './SessionsSetup'
 import {
   taskTemplate,
   taskTemplates,
@@ -570,6 +571,27 @@ function SessionsPage({
             Discover routes
           </button>
         </div>
+        {routes?.routes.find((choice) => choice.route.handle === route)
+          ?.setup_available && (
+          <SessionsSetup
+            key={route}
+            route={{ handle: route }}
+            label={routeLabel ?? ''}
+            disabled={busy || !!pending || !!storageError || unresolvedAction}
+            perform={perform}
+            onPrepared={async (result) => {
+              if (!validSessionBinding(result.binding))
+                throw new Error('missing setup binding')
+              const response = await send(
+                { command: 'list', limit: 100 },
+                result.binding,
+              )
+              accept(response, true)
+              setNextAfter(response.next_after ?? null)
+              setLoadedPages(1)
+            }}
+          />
+        )}
         <p className="mt-3 text-sm" role="status">
           {connected
             ? 'Connected'
@@ -586,10 +608,11 @@ function SessionsPage({
         )}
         <p className="mt-2 text-sm">
           Connecting may start the selected WSL distribution. The operator must
-          already have prepared its Linux workbench. For recovery through the
-          original route, connect its verified operator installation,
-          repository, and state directory. Pending starts cannot be replayed
-          through another route.
+          already have a compatible MACO and Linux prerequisites. Use project
+          setup below the route controls to preview and confirm an existing
+          project. For recovery through the original route, connect its verified
+          operator installation, repository, and state directory. Pending starts
+          cannot be replayed through another route.
         </p>
         <p className="mt-2 text-sm">
           Setup:{' '}

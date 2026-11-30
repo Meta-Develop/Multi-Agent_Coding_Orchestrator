@@ -41,16 +41,19 @@ SSH configuration, or provider selection occurs.
 
 Explicitly connecting may start the chosen distribution. It must **already**
 contain the supported non-root Linux operator installation, systemd user manager,
-and the fixed `maco-workbench-session` wrapper described below. WSL uses its
+and either the private prepared entry or the legacy wrapper described below. WSL uses its
 existing default Linux user; the app does not pick a user or run a login shell.
 Native code re-lists registered names before each request, verifies the retained
 exact name and system executable path, then executes only:
 
 ```text
-<Windows system directory>/wsl.exe --distribution <exact registered name> --exec maco-workbench-session
+<Windows system directory>/wsl.exe --distribution <exact registered name> --exec /usr/bin/python3 -I -c <embedded first-party dispatch>
 ```
 
-There is no shell or additional guest command. Distribution names, paths, and
+The fixed dispatch preserves an existing trusted legacy wrapper, including its
+nonzero result. With no wrapper it opens the private passwd-home
+`~/.local/share/maco/workbench/entry.pyz` without symlinks and executes its verified
+open file with fixed Python. There is no shell or renderer-selected guest program. Distribution names, paths, and
 execution selection stay in native state; the renderer receives display labels,
 opaque handles, and a non-secret verified binding. It sends the handle, binding,
 and typed request; binding fields only compare identity and cannot select an executable.
@@ -78,6 +81,38 @@ documents quiet installed-distribution listing and explicit distribution selecti
 Microsoft's [WSL CLI help](https://github.com/microsoft/WSL/blob/master/localization/strings/en-US/Resources.resw)
 documents `--exec` for execution without the default Linux shell.
 
+## Set up an existing WSL project from Sessions
+
+Choose an installed **Local WSL** route. Its ordinary Sessions connection panel
+shows **Set up an existing WSL project**. Enter the exact existing physical Linux
+Git worktree path and exact GitHub `owner/repository`, then choose **Preview
+project setup**. Preview can start that selected distro to verify local facts but
+writes no installation/configuration, launches no models, and contacts no account
+or network service. Every origin URL must match your entered scope.
+
+Review the chosen distro, repository, GitHub scope, installed MACO, permanent entry,
+configuration, data, runtime and claims paths. **Confirm project setup** rechecks
+the same facts and preview ID, then writes the private persistent entry and its
+registry/service nonce. The first list uses the returned service ID and the same
+native route; a changed domain is refused. Editing the path/scope or selecting
+another route discards the preview. Repeating the same confirmation is idempotent.
+Unresolved start/action recovery disables setup and preserves its original binding.
+
+The application embeds the first-party package builder, preparer, current combined
+service and checked-in SOURCE manifest. No temporary checkout, user PATH change,
+arbitrary executable/flags, account secret, or extra download is needed for GUI
+preparation. MACO itself must already be installed: fixed locations are checked in
+order `~/.local/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`; the preview names
+the exact selected executable. An existing default machine-global config with one
+runtime root is validated and pinned in place. An ambiguous config requires the
+explicit operator package workflow in [the service guide](../../docs/WORKBENCH_SESSIONS.md).
+
+Existing legacy routes keep precedence. Different private installation bytes or
+project bindings are retained and refused, never overwritten or rebound. Setup
+does not install tools, enable systemd/linger, change user-manager environment,
+select accounts, publish, or start work. See the [prerequisites and package
+layout](../../docs/WORKBENCH_SESSIONS.md#first-use-on-an-already-installed-linux--wsl-maco).
+
 ## Operator preparation
 
 An operator must first prepare a **non-root Linux** persistent MACO installation,
@@ -96,7 +131,7 @@ renderer-supplied executable or PATH lookup. The remote route uses OS OpenSSH;
 the local route uses the trusted system WSL path resolver already used by the account transport. Neither accepts renderer
 transport configuration.
 
-Both routes require the existing noninteractive trusted Linux PATH to resolve
+The SSH route requires the existing noninteractive trusted Linux PATH to resolve
 **`maco-workbench-session`** to an operator-reviewed wrapper (for example in
 `/usr/local/bin`). This fixed program accepts no desktop arguments and
 executes the installed v1 adapter with **fixed approved configuration**, for

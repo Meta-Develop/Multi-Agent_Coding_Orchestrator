@@ -101,6 +101,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify embedded Sessions source and canonical archive
+        run: python3 -m unittest scripts.tests.test_workbench_package
       - name: Install Linux native prerequisites
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -511,6 +513,9 @@ jobs:
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item -LiteralPath $exe -Destination $stage
           Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          python scripts/workbench-package.py (Join-Path $stage 'maco-workbench.pyz')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath 'scripts/workbench-SOURCE.json' -Destination $stage
           $binary = Join-Path $stage 'coding-agent-manager.exe'
           $manifest = [ordered]@{
             schema = 1
@@ -526,7 +531,7 @@ jobs:
             }
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'preview.json') -Encoding utf8NoBOM
-          $files = @('coding-agent-manager.exe', 'LICENSE', 'NOTICE', 'preview.json')
+          $files = @('coding-agent-manager.exe', 'maco-workbench.pyz', 'workbench-SOURCE.json', 'LICENSE', 'NOTICE', 'preview.json')
           $sums = foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $file"
@@ -538,6 +543,8 @@ jobs:
           name: maco-workbench-windows-x86_64-${{ github.sha }}
           path: |
             ${{ runner.temp }}/maco-workbench-windows-preview/coding-agent-manager.exe
+            ${{ runner.temp }}/maco-workbench-windows-preview/maco-workbench.pyz
+            ${{ runner.temp }}/maco-workbench-windows-preview/workbench-SOURCE.json
             ${{ runner.temp }}/maco-workbench-windows-preview/LICENSE
             ${{ runner.temp }}/maco-workbench-windows-preview/NOTICE
             ${{ runner.temp }}/maco-workbench-windows-preview/preview.json
