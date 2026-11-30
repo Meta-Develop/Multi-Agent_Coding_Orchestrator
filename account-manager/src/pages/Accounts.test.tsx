@@ -136,6 +136,112 @@ describe('Accounts page', () => {
     },
   )
 
+  describe.each(['Back', 'Forward'] as const)(
+    'query-only %s navigation',
+    (direction) => {
+      it.each(['switch', 'delete'] as const)(
+        'discards an unconfirmed %s and leaves the selected provider usable',
+        async (kind) => {
+          const user = userEvent.setup()
+          stubInvoke({
+            providers: [provider(), claudeProviderDescriptor()],
+            listings: [
+              listing('codex-cli', {
+                accounts: [account({ id: 'work', label: 'Work' })],
+              }),
+              listing('claude-code', {
+                accounts: [
+                  account({
+                    id: 'work',
+                    label: 'Work',
+                    providerId: 'claude-code',
+                  }),
+                ],
+              }),
+            ],
+          })
+          const { router } = renderApp('/accounts?provider=codex-cli')
+          const filter = await screen.findByRole('combobox', {
+            name: 'Provider',
+          })
+          // Push a second query-only entry through the real provider picker.
+          await user.selectOptions(filter, 'claude-code')
+          if (direction === 'Forward') {
+            await act(async () => {
+              await router.navigate(-1)
+            })
+          }
+          const delta = direction === 'Back' ? -1 : 1
+          const destination = direction === 'Back' ? 'codex-cli' : 'claude-code'
+          const destinationName =
+            direction === 'Back' ? 'Codex CLI' : 'Claude Code'
+          const origin = direction === 'Back' ? 'claude-code' : 'codex-cli'
+          const actionLabel =
+            kind === 'switch' ? 'Switch to Work' : 'Delete Work'
+          const cancelLabel =
+            kind === 'switch' ? 'Cancel switch' : 'Cancel deletion'
+
+          await user.click(screen.getByRole('button', { name: actionLabel }))
+          expect(
+            screen.getByRole('button', { name: cancelLabel }),
+          ).toBeVisible()
+          expect(filter).toBeDisabled()
+
+          // A history delta exercises POP navigation without remounting Accounts.
+          await act(async () => {
+            await router.navigate(delta)
+          })
+
+          expect(router.state.historyAction).toBe('POP')
+          expect(router.state.location.pathname).toBe('/accounts')
+          expect(router.state.location.search).toBe(`?provider=${destination}`)
+          expect(filter).toHaveValue(destination)
+          expect(filter).toBeEnabled()
+          expect(
+            screen.getByRole('region', { name: destinationName }),
+          ).toBeVisible()
+          expect(screen.getAllByRole('region')).toHaveLength(1)
+          expect(
+            screen.queryByRole('button', { name: /Confirm|Cancel/ }),
+          ).toBeNull()
+
+          // The destination can open a new confirmation and cancel by keyboard.
+          await user.click(screen.getByRole('button', { name: actionLabel }))
+          await user.tab()
+          expect(
+            screen.getByRole('button', { name: cancelLabel }),
+          ).toHaveFocus()
+          await user.keyboard('{Enter}')
+          expect(filter).toBeEnabled()
+          expect(
+            screen.getByRole('button', { name: actionLabel }),
+          ).toBeEnabled()
+
+          await act(async () => {
+            await router.navigate(-delta)
+          })
+          expect(filter).toHaveValue(origin)
+          expect(filter).toBeEnabled()
+          expect(
+            screen.queryByRole('button', { name: /Confirm|Cancel/ }),
+          ).toBeNull()
+          expect(
+            screen.getByRole('button', { name: actionLabel }),
+          ).toBeEnabled()
+          expect(
+            vi
+              .mocked(invoke)
+              .mock.calls.every(([command]) =>
+                ['list_providers', 'list_accounts', 'list_quota'].includes(
+                  command,
+                ),
+              ),
+          ).toBe(true)
+        },
+      )
+    },
+  )
+
   it('shows no Add, Switch, or Delete when the provider advertises nothing', async () => {
     stubInvoke({
       providers: [
@@ -1538,7 +1644,7 @@ function renderApp(path = '/accounts') {
     ],
     { initialEntries: [path] },
   )
-  return render(<RouterProvider router={router} />)
+  return { ...render(<RouterProvider router={router} />), router }
 }
 
 function stubInvoke(options: {
