@@ -655,6 +655,40 @@ pub async fn relay_status() -> Result<RelayStatus> {
     relay::relay_status().await
 }
 
+/// The production generated handler is shared with the isolated IPC test harness.
+/// Keep every command registered here so tests exercise the desktop dispatch table.
+pub fn invoke_handler<R: tauri::Runtime>(
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        crate::session_client::session_request,
+        workbench_commands::workbench_runtimes,
+        workbench_commands::workbench_connect,
+        workbench_commands::workbench_projects,
+        workbench_commands::workbench_worktrees,
+        workbench_commands::workbench_enter,
+        list_providers,
+        list_accounts,
+        add_account,
+        activate_account,
+        delete_account,
+        launch_provider,
+        launch_status,
+        launch_cancel,
+        list_quota,
+        list_route_rules,
+        replace_route_rules,
+        start_relay,
+        stop_relay,
+        relay_status,
+        login_commands::login_start,
+        login_commands::login_status,
+        login_commands::login_cancel,
+        login_commands::login_open_authorization,
+        observe_commands::observe_account,
+        observe_commands::selected_account_binding,
+    ]
+}
+
 /// Start the desktop application. Tauri remains confined to this IPC module.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -667,33 +701,7 @@ pub fn run() {
             app.manage(login);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            workbench_commands::workbench_runtimes,
-            workbench_commands::workbench_connect,
-            workbench_commands::workbench_projects,
-            workbench_commands::workbench_worktrees,
-            workbench_commands::workbench_enter,
-            list_providers,
-            list_accounts,
-            add_account,
-            activate_account,
-            delete_account,
-            launch_provider,
-            launch_status,
-            launch_cancel,
-            list_quota,
-            list_route_rules,
-            replace_route_rules,
-            start_relay,
-            stop_relay,
-            relay_status,
-            login_commands::login_start,
-            login_commands::login_status,
-            login_commands::login_cancel,
-            login_commands::login_open_authorization,
-            observe_commands::observe_account,
-            observe_commands::selected_account_binding,
-        ])
+        .invoke_handler(invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running Coding Agent Manager");
 }
