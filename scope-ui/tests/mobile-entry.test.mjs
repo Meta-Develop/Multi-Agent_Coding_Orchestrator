@@ -60,6 +60,19 @@ test('normal shipped Scope entry uses only the read-only API and preserves exact
   assert.doesNotMatch(e.nodes.get('statusMessage').textContent, /stale/);
 });
 
+test('exact link opens a fresh entry with the same project, family and run', async () => {
+  const original = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+  const saved = new URL(original.nodes.get('exactRunLink').href, 'http://127.0.0.1/');
+  const returned = await entry(saved.search);
+  assert.notEqual(returned.streams[0], original.streams[0]);
+  assert.equal(returned.calls.length, 1);
+  assert.equal(returned.streams.length, 1);
+  assert.equal(returned.streams[0].url, original.streams[0].url);
+  for (const [id, value] of [['projectSelect', 'repo / 日本'], ['familySelect', 'o2'], ['runSelect', 'durable & exact']]) {
+    assert.equal(returned.nodes.get(id).value, value);
+  }
+});
+
 test('missing route stays selected, API failure closes stream and explicit refresh recovers', async () => {
   const e = await entry('?repo=missing&family=o2&run=gone');
   assert.equal(e.nodes.get('runSelect').value, 'gone');

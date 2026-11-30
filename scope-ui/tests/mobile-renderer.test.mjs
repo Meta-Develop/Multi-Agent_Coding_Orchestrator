@@ -1,42 +1,114 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { Script } from 'node:vm';
+
+const fixture = `
+  window.calls=[]; window.streams=[]; window.apiFailure=false; window.invalidInventory=false;
+  window.fetch=async(url,options)=>{
+    if(url!=='/api/projects') throw Error('Unexpected fixture request: '+url);
+    calls.push({url,options}); return {ok:!apiFailure,status:apiFailure?503:200,json:async()=>invalidInventory?{}:{projects:[
+      {id:'repo / 日本',path:'/fixture/repo',runs:[{family:'o2',run:'durable & exact',event_count:2}]},
+      {id:'second',path:'/fixture/second',runs:[{family:'consult',run:'durable & exact',event_count:1}]}]}};
+  };
+  window.EventSource=class {
+    constructor(url){
+      if(url!=='/api/stream' && !url.startsWith('/api/stream?')) throw Error('Unexpected fixture stream: '+url);
+      this.url=url;streams.push(this);queueMicrotask(()=>this.onopen?.());
+    }
+    close(){this.closed=true;}
+  };
+  window.emit=(status)=>streams.at(-1).onmessage({lastEventId:String(streams.length)+status,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',ts:'2026-11-30T04:00:00Z',payload:{status}})});
+`;
+
+// Parse the exact injected source even on machines without SCOPE_CHROMIUM.
+test('renderer fixture JavaScript parses and emits a status event', async () => {
+  const context = { queueMicrotask };
+  context.window = context;
+  new Script(fixture, { filename: 'mobile-renderer-fixture.js' }).runInNewContext(context);
+  let event;
+  const stream = new context.EventSource('/api/stream');
+  stream.onmessage = message => { event = message; };
+  context.emit('blocked');
+  assert.equal(JSON.parse(event.data).payload.status, 'blocked');
+  assert.equal((await context.fetch('/api/projects', { cache: 'no-store' })).status, 200);
+});
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function within(promise, ms, message) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error(message)), ms);
+    })]);
+  } finally { clearTimeout(timer); }
+}
 
 const chromium = process.env.SCOPE_CHROMIUM;
 // No install or network download. Run explicitly with the available local renderer.
 test('shipped Scope entry renders live mobile runs, exact routes and failures', { skip: !chromium, timeout: 60000 }, async () => {
   assert.ok(existsSync(chromium), 'SCOPE_CHROMIUM must name an installed renderer');
   const profile = mkdtempSync(join(tmpdir(), 'scope-mobile-renderer-'));
-  const browser = spawn(chromium, ['--headless', '--no-sandbox', '--no-zygote', '--disable-crash-reporter', '--disable-breakpad', '--disable-gpu', '--disable-dev-shm-usage',
+  const browser = spawn(chromium, ['--headless', '--disable-crash-reporter', '--disable-breakpad', '--disable-gpu', '--disable-dev-shm-usage',
     '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions',
-    '--no-first-run', '--no-default-browser-check', '--metrics-recording-only', '--remote-debugging-pipe',
+    '--no-first-run', '--no-default-browser-check', '--metrics-recording-only',
+    '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
     '--host-resolver-rules=MAP * ~NOTFOUND', `--user-data-dir=${profile}`, 'about:blank'],
-  { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
-  let seq = 0, buffer = '', browserErrors = '';
+  { stdio: ['ignore', 'ignore', 'pipe'] });
+  let seq = 0, browserErrors = '', launchError, browserClosed = false, socket;
   browser.stderr.on('data', chunk => { browserErrors += chunk; });
+  browser.on('error', error => { launchError = error; });
+  const closed = new Promise(resolve => browser.once('close', () => { browserClosed = true; resolve(); }));
   const pending = new Map();
-  browser.stdio[3].on('error', () => {});
-  browser.stdio[4].on('data', chunk => {
-    buffer += chunk;
-    let end;
-    while ((end = buffer.indexOf('\0')) >= 0) {
-      const line = buffer.slice(0, end); buffer = buffer.slice(end + 1);
-      if (!line) continue;
-      const reply = JSON.parse(line), item = pending.get(reply.id);
-      if (item) { pending.delete(reply.id); clearTimeout(item.timer); reply.error ? item.reject(Error(reply.error.message)) : item.resolve(reply.result); }
+  const rejectPending = error => {
+    for (const item of pending.values()) {
+      clearTimeout(item.timer);
+      item.reject(error);
     }
-  });
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    pending.clear();
+  };
+  const send = (method, params = {}, sessionId, timeout = 8000) => new Promise((resolve, reject) => {
+    if (socket?.readyState !== WebSocket.OPEN) return reject(Error('DevTools socket is not open'));
     const id = ++seq;
-    const timer = setTimeout(() => { pending.delete(id); reject(Error(`CDP timeout: ${method}: ${browserErrors}`)); }, 8000);
+    const timer = setTimeout(() => { pending.delete(id); reject(Error(`CDP timeout: ${method}: ${browserErrors}`)); }, timeout);
     pending.set(id, { resolve, reject, timer });
-    browser.stdio[3].write(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+    socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
   try {
+    // Chromium writes the ephemeral port and browser path in this owned profile.
+    // Check its advertised address too; never connect to an owner browser or a remote endpoint.
+    let endpoint;
+    const deadline = Date.now() + 15000;
+    while (!endpoint) {
+      if (launchError) throw launchError;
+      if (browserClosed) throw Error(`Chromium exited during startup: ${browserErrors}`);
+      if (Date.now() >= deadline) throw Error(`Chromium startup timed out: ${browserErrors}`);
+      const activePort = join(profile, 'DevToolsActivePort');
+      const advertised = browserErrors.match(/DevTools listening on (ws:\/\/[^\s]+)/)?.[1];
+      if (existsSync(activePort) && advertised) {
+        const [port, path] = readFileSync(activePort, 'utf8').trim().split(/\r?\n/);
+        assert.match(port, /^\d+$/);
+        assert.ok(Number(port) > 0 && Number(port) <= 65535);
+        assert.match(path, /^\/devtools\/browser\/[\w-]+$/);
+        endpoint = `ws://127.0.0.1:${port}${path}`;
+        assert.equal(advertised, endpoint, 'DevTools must advertise only the owned loopback endpoint');
+      } else await delay(25);
+    }
+    socket = new WebSocket(endpoint);
+    socket.addEventListener('message', ({ data }) => {
+      const reply = JSON.parse(data), item = pending.get(reply.id);
+      if (item) { pending.delete(reply.id); clearTimeout(item.timer); reply.error ? item.reject(Error(reply.error.message)) : item.resolve(reply.result); }
+    });
+    socket.addEventListener('close', () => rejectPending(Error('DevTools socket closed')));
+    socket.addEventListener('error', () => rejectPending(Error('DevTools socket failed')));
+    await within(new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve, { once: true });
+      socket.addEventListener('error', () => reject(Error('Cannot connect to owned Chromium')), { once: true });
+    }), 8000, 'DevTools connection timed out');
     const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     const page = (method, params) => send(method, params, sessionId);
@@ -53,14 +125,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
       assert.fail(`UI did not settle: ${expression}`);
     };
     await page('Page.enable');
-    await page('Page.addScriptToEvaluateOnNewDocument', { source: `
-      window.calls=[]; window.streams=[]; window.apiFailure=false; window.invalidInventory=false;
-      window.fetch=async(url,options)=>{ calls.push({url,options}); return {ok:!apiFailure,status:503,json:async()=>invalidInventory?{}:{projects:[
-        {id:'repo / 日本',path:'/fixture/repo',runs:[{family:'o2',run:'durable & exact',event_count:2}]},
-        {id:'second',path:'/fixture/second',runs:[{family:'consult',run:'durable & exact',event_count:1}]}]}} };
-      window.EventSource=class {constructor(url){this.url=url;streams.push(this);queueMicrotask(()=>this.onopen?.());}close(){this.closed=true;}};
-      window.emit=(status)=>streams.at(-1).onmessage({lastEventId:String(streams.length)+status,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker-with-a-very-long-identifier-0123456789',role:'worker',kind:'status',ts:'2026-11-30T04:00:00Z',payload:{status}})};
-    ` });
+    await page('Page.addScriptToEvaluateOnNewDocument', { source: fixture });
     const url = pathToFileURL(fileURLToPath(new URL('../../src/scope/placeholder.html', import.meta.url))).href;
     await page('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await page('Page.navigate', { url });
@@ -96,9 +161,25 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     await evaluate('streams.at(-1).onopen()');
     assert.equal(await evaluate('document.querySelector("#connection").dataset.state'), 'live');
     // Exact return runs the complete shipped application again, preserving all three identities.
-    await page('Page.navigate', { url: url + exact });
-    await until('streams.length===1 && !document.querySelector("#exactRunLink").hidden');
-    assert.match(await evaluate('streams[0].url'), /repo=.*&family=o2&run=durable/);
+    const exactUrl = new URL(exact, url).href;
+    assert.equal(await evaluate('location.href'), exactUrl, 'selection already replaced the current URL');
+    await evaluate('window.previousDocument = true');
+    const { loaderId: blankLoader, errorText: blankError } = await page('Page.navigate', { url: 'about:blank' });
+    assert.equal(blankError, undefined);
+    assert.ok(blankLoader, 'about:blank must create a new document');
+    await until('location.href==="about:blank" && document.readyState==="complete" && !window.previousDocument');
+    const { loaderId: exactLoader, errorText: exactError } = await page('Page.navigate', { url: exactUrl });
+    assert.equal(exactError, undefined);
+    assert.ok(exactLoader, 'exact return must create a new document');
+    assert.notEqual(exactLoader, blankLoader);
+    await until('window.streams?.length===1 && document.querySelector("#exactRunLink")?.hidden===false');
+    assert.equal(await evaluate('location.href'), exactUrl);
+    assert.equal(await evaluate('window.previousDocument'), undefined);
+    assert.equal(await evaluate('calls.length'), 1);
+    assert.equal(await evaluate('streams[0].url'), '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+    for (const [id, value] of [['projectSelect', 'repo / 日本'], ['familySelect', 'o2'], ['runSelect', 'durable & exact']]) {
+      assert.equal(await evaluate(`document.getElementById(${JSON.stringify(id)}).value`), value);
+    }
     // A route no longer watched must never silently observe another run.
     await page('Page.navigate', { url: url + '?repo=missing&family=o2&run=gone#/live' });
     await until('document.querySelector("#routeStatus").textContent.includes("Selected run is unavailable")');
@@ -121,10 +202,19 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
       assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), `${name} overflow`);
     }
   } finally {
-    if (browser.exitCode === null && browser.signalCode === null) {
-      await new Promise(resolve => { browser.once('exit', resolve); browser.kill(); });
+    try {
+      if (socket?.readyState === WebSocket.OPEN) await send('Browser.close', {}, undefined, 2000).catch(() => {});
+      socket?.close();
+      if (!browserClosed && browser.pid) {
+        try { await within(closed, 3000, 'Chromium did not shut down'); }
+        catch {
+          browser.kill('SIGKILL');
+          await within(closed, 3000, 'Owned Chromium did not exit after termination');
+        }
+      }
+    } finally {
+      rejectPending(Error('Renderer test finished'));
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
-    for (const item of pending.values()) clearTimeout(item.timer);
-    rmSync(profile, { recursive: true, force: true });
   }
 });
