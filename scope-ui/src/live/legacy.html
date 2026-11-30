@@ -736,8 +736,11 @@
           var explicitCoverage = checkpoint ? checkpoint.explicitCoverage.slice() : [];
           var projectionGroups = new Map();
           var explicitRootIds = new Set();
-          runContexts.forEach(function (run) {
-            if (run.rootRaw && !run.rootExternal) explicitRootIds.add(run.rootRaw);
+          // A run can contain multiple explicit roots. Rebuild membership from
+          // retained subjects, not its single selected projection root, so the
+          // evidence shares the node bound and disappears when its node is lost.
+          nodes.forEach(function (node) {
+            if (node.rootSubject) explicitRootIds.add(node.rawId);
           });
           events.forEach(function (event) {
             if (event.role === "root") explicitRootIds.add(String(event.node));

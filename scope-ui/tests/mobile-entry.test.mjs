@@ -248,6 +248,12 @@ async function scrubTo(e, value) {
   e.nodes.get('scrubber').value = String(value);
   await e.nodes.get('scrubber').dispatchEvent({type:'input'});
 }
+function graphFacts(graph) {
+  return JSON.stringify({
+    nodes: Array.from(graph.nodes.values()).sort((a,b)=>a.id.localeCompare(b.id)),
+    edges: graph.edges.slice().sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  });
+}
 function checkpointFixture(count = 4008) {
   const events = [];
   checkpointRuns.forEach((identity, i) => {
@@ -318,12 +324,6 @@ test('2001+ recorded events preserve quiet roots and exact run state across evic
   // Compare the checkpoint reduction with a full-history reduction, including
   // gate identity, hierarchy, coverage and escalation, in every projection.
   const {state, buildGraph} = e.window.fixture;
-  function graphFacts(graph) {
-    return JSON.stringify({
-      nodes: Array.from(graph.nodes.values()).sort((a,b)=>a.id.localeCompare(b.id)),
-      edges: graph.edges.slice().sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))),
-    });
-  }
   for (const view of ['session','repository','combined']) {
     state.view = view;
     const checkpoint = state.graphCheckpoint, offset = state.evictedEvents;
@@ -364,6 +364,73 @@ test('2001+ recorded events preserve quiet roots and exact run state across evic
   assert.equal(e.nodes.get('runSummary').dataset.partial, 'false');
   sendRecorded(stream, events[0], '2');
   assert.equal(subjectRow(e, checkpointRuns[0], 'root · shared-root').dataset.status, 'blocked');
+  assert.equal(e.nodes.get('errorMessage').textContent, '');
+});
+
+test('2003 events retain both explicit roots in one run for cross-run parents and replay', async () => {
+  const e = await entry(), stream = e.streams[0]; stream.onopen();
+  const source = checkpointRuns[0], child = checkpointRuns[1];
+  const events = [
+    recordedEvent(1, source, 'first-root', 'root', 'running'),
+    recordedEvent(2, source, 'second-root', 'root', 'blocked'),
+  ];
+  for (let heartbeat = 1; heartbeat <= 2000; heartbeat++) {
+    const status = heartbeat === 1 ? 'running' : heartbeat < 1000 ? 'blocked' : 'accepted';
+    events.push(recordedEvent(events.length + 1, source, 'first-root', 'root', status,
+      {payload:{heartbeat:true, status, private_detail:'fixture-private-payload'}}));
+  }
+  events.push(recordedEvent(2003, child, 'cross-run-worker', 'worker', 'running', {parent:'second-root'}));
+  e.window.fixture.batch(() => {
+    events.forEach((event, index) => sendRecorded(stream, event, index + 1));
+  });
+  const {state, buildGraph} = e.window.fixture;
+  const checkpoint = state.graphCheckpoint, offset = state.evictedEvents;
+  assert.equal(events.length, 2003);
+  assert.equal(offset, 3);
+  assert.equal(state.events.length, 2000);
+  assert.equal(state.eventIds.size, 2000);
+  assert.equal(state.eventKeys.size, 2000);
+  assert.equal(checkpoint.nodes.size, 2);
+  assert.equal(checkpoint.runContexts.size, 1);
+  assert.equal(checkpoint.explicitCoverage.length, 0);
+  assert.deepEqual(Array.from(checkpoint.nodes.values(), node => [node.rawId, node.rootSubject]),
+    [['first-root', true], ['second-root', true]]);
+  assert.equal(state.lostNodeStates, 0);
+  assert.equal(state.lostCoverageEdges, 0);
+  const retainedFacts = JSON.stringify({nodes:[...checkpoint.nodes], runs:[...checkpoint.runContexts]});
+  assert.doesNotMatch(retainedFacts, /private_detail|fixture-private-payload|"payload"/);
+
+  for (const view of ['session', 'repository', 'combined']) {
+    e.nodes.get('viewSelect').value = view;
+    await e.nodes.get('viewSelect').dispatchEvent({type:'change'});
+    await e.nodes.get('replayButton').dispatchEvent({type:'click'});
+    for (const cursor of [0, 1, 1999, 2000]) {
+      await scrubTo(e, cursor);
+      assert.equal(subjectRow(e, source, 'root · first-root').dataset.status,
+        cursor === 0 ? 'running' : cursor === 1 ? 'blocked' : 'accepted');
+      assert.equal(subjectRow(e, source, 'root · second-root').dataset.status, 'blocked');
+      assert.equal(runRows(e, child).filter(row => row.textContent.startsWith('cross-run-worker,')).length,
+        cursor === 2000 ? 1 : 0);
+      const bounded = graphFacts(buildGraph(state.events.slice(0, state.cursor)));
+      state.graphCheckpoint = null; state.evictedEvents = 0;
+      let complete;
+      try { complete = graphFacts(buildGraph(events.slice(0, offset + state.cursor))); }
+      finally { state.graphCheckpoint = checkpoint; state.evictedEvents = offset; }
+      assert.equal(bounded, complete, `${view} cursor ${cursor} must match full history`);
+      if (view === 'session' && cursor === 2000) {
+        const graph = buildGraph(state.events);
+        const worker = [...graph.nodes.values()].find(node => node.rawId === 'cross-run-worker');
+        assert.equal(worker.groupKey, 'session:second-root');
+        assert.equal(graph.nodes.get(worker.parent).label, 'Session · second-root');
+      }
+    }
+    await e.nodes.get('jumpToLive').dispatchEvent({type:'click'});
+    assert.equal(subjectRow(e, source, 'root · first-root').dataset.status, 'accepted');
+    assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*Replay limited/);
+    assert.doesNotMatch(e.nodes.get('statusMessage').textContent, /Graph state incomplete/);
+  }
+  assert.equal(JSON.stringify({nodes:[...checkpoint.nodes], runs:[...checkpoint.runContexts]}), retainedFacts,
+    'replay and projections must not mutate the retained checkpoint facts');
   assert.equal(e.nodes.get('errorMessage').textContent, '');
 });
 
