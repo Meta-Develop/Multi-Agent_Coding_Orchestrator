@@ -179,6 +179,9 @@ fn unchanged_held_out_baseline_uses_shared_materialization_and_integrity() -> Re
 fn held_out_public_shell_omits_only_a_redundant_file_binding() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let profile = isolated_check_profile(temp.path(), temp.path(), temp.path())?;
+    for relative in ["true", "./checks/verify", "checks/verify"] {
+        assert_eq!(command_profile(profile.clone(), relative), profile);
+    }
     assert_eq!(command_profile(profile.clone(), "/bin/sh"), profile);
     for missing in [
         "/maco-missing-held-out-executable",
@@ -195,5 +198,70 @@ fn held_out_public_shell_omits_only_a_redundant_file_binding() -> Result<()> {
         command_profile(profile.clone(), private.to_str().context("fixture path")?),
         profile.with_visible_read_only_file(private)
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn held_out_relative_programs_require_an_executable_in_the_isolated_view() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(workspace.join("checks"))?;
+    let verify = workspace.join("checks/verify");
+    fs::write(&verify, b"#!/bin/sh\nexit 127\n")?;
+    fs::set_permissions(&verify, fs::Permissions::from_mode(0o755))?;
+    let environment = validation_command_environment(&temp.path().join("environment"))?;
+    for program in ["true", "./checks/verify", "checks/verify"] {
+        validate_relative_program(program, &workspace, &environment)?;
+    }
+    for missing in [
+        "maco-missing-held-out-executable",
+        "./missing-check",
+        "checks/missing",
+    ] {
+        assert!(validate_relative_program(missing, &workspace, &environment).is_err());
+    }
+    // A host file reached through a workspace symlink is not a workspace tool.
+    let outside = temp.path().join("outside");
+    fs::copy(&verify, &outside)?;
+    symlink(&outside, workspace.join("escape"))?;
+    assert!(validate_relative_program("./escape", &workspace, &environment).is_err());
+    fs::set_permissions(&verify, fs::Permissions::from_mode(0o644))?;
+    assert!(validate_relative_program("./checks/verify", &workspace, &environment).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn held_out_missing_relative_programs_are_unknown_but_target_exit_127_is_failed() -> Result<()> {
+    skip_without_containment!(ok);
+    let (_temp, preview) = unchanged_preview()?;
+    let cancellation = ProcessCancellation::new();
+    for program in [
+        "maco-missing-held-out-executable",
+        "./missing-check",
+        "checks/missing",
+    ] {
+        let observation = run(
+            &preview,
+            &[program.into()],
+            Instant::now() + Duration::from_secs(30),
+            &cancellation,
+        );
+        assert_eq!(observation.status, CommandObservationStatus::Unknown);
+        assert_eq!(observation.exit_code, None);
+    }
+    // The relative shell is available via the trusted PATH: its own failure
+    // must not be confused with the guardian failing to exec a missing target.
+    let observation = run(
+        &preview,
+        &["sh".into(), "-c".into(), "exit 127".into()],
+        Instant::now() + Duration::from_secs(30),
+        &cancellation,
+    );
+    assert_eq!(observation.status, CommandObservationStatus::Failed);
+    assert_eq!(observation.exit_code, Some(127));
     Ok(())
 }
