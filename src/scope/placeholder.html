@@ -406,6 +406,63 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
 }
 .chart-empty { color: var(--muted); font: 0.7rem var(--mono); }
 
+.selection-panel {
+  padding: 0.8rem;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font: 0.78rem/1.55 var(--mono);
+  overflow-wrap: anywhere;
+}
+.selection-panel p { margin: 0 0 0.6rem; }
+#selectionSummary { color: var(--cyan); }
+#routeStatus { color: var(--muted); }
+#exactRunLink { color: var(--cyan); padding: 0.5rem 0; }
+[hidden] { display: none !important; }
+.app-nav a:focus-visible, a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+@media (max-width: 560px) {
+  .masthead { flex-wrap: wrap; gap: 0.6rem; }
+  .connection { font-size: 0.7rem; }
+  button, select, .app-nav a, #exactRunLink { min-height: 44px; }
+  select, input[type="file"] { max-width: 100%; font-size: 16px; }
+  .app-nav a { display: inline-flex; align-items: center; }
+  .panel-heading { flex-wrap: wrap; }
+  .panel-heading .hint { display: inline; margin-left: 0; overflow-wrap: anywhere; }
+  .canvas-wrap { min-height: 0; }
+  #treeCanvas { display: none; }
+  #emptyState { position: static; padding: 1rem; }
+  #treeSummary {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding: 0.75rem 0.75rem 0.75rem 2rem;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+    font: 0.82rem/1.6 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  #treeSummary:empty { display: none; }
+  #treeSummary li { margin-bottom: 0.7rem; padding-left: 0.2rem; }
+  #treeSummary li[data-status="blocked"], #treeSummary li[data-status="queued"] { color: var(--amber); }
+  #treeSummary li[data-status="rejected"] { color: var(--red); }
+  #treeSummary li[data-status="accepted"] { color: var(--green); }
+  .timeline { display: flex; flex-wrap: wrap; }
+  .timeline #scrubber { flex: 1 1 100%; min-height: 44px; }
+  .timeline .clock { min-width: 0; white-space: normal; overflow-wrap: anywhere; width: 100%; }
+  .event-log { font-size: 0.78rem; }
+  .log-line { grid-template-columns: auto minmax(0, 1fr); }
+  .log-line > :last-child { grid-column: 1 / -1; }
+  .statusbar { flex-direction: column; overflow-wrap: anywhere; }
+  .data-table { display: block; overflow-x: auto; max-width: 100%; }
+  .data-table td { overflow-wrap: anywhere; }
+  .chart-grid, .weight-grid { grid-template-columns: minmax(0, 1fr); }
+  .chart-row { grid-template-columns: minmax(0, 1fr) minmax(2rem, 1fr); }
+  .chart-value { grid-column: 1 / -1; white-space: normal; }
+  .page-panel, .workspace, .chart { min-width: 0; }
+}
+
     </style>
   </head>
   <body data-maco-scope-ui="client-v1">
@@ -456,6 +513,15 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
         <div id="runSummary" class="summary">0 events</div>
       </section>
 
+      <section class="selection-panel" aria-label="Observed run">
+        <p id="selectionSummary" aria-live="polite">All projects · All families · All runs</p>
+        <p id="runLocation" hidden></p>
+        <p id="routeStatus" role="status">Read-only observer. Use your existing authenticated private route on a phone.</p>
+        <div class="inline-actions">
+          <a id="exactRunLink" hidden>Return to this exact run</a>
+          <button id="refreshProjects" type="button">Refresh runs</button>
+        </div>
+      </section>
       <section class="workspace" aria-label="Run visualization">
         <div class="tree-panel">
           <div class="panel-heading">
@@ -469,7 +535,7 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
               <strong>No run selected</strong>
               <span>Choose a project and run to load its normalized events.</span>
             </div>
-            <ol id="treeSummary" class="sr-only" aria-live="polite"></ol>
+            <ol id="treeSummary" class="sr-only" aria-label="Session status" aria-live="polite"></ol>
             <ol id="edgeSummary" class="sr-only" aria-live="polite" aria-label="Graph relationships"></ol>
           </div>
           <div class="timeline" aria-label="Live timeline controls">
@@ -1875,6 +1941,11 @@ function pageFromLocation(location) {
           project: document.getElementById("projectSelect"),
           family: document.getElementById("familySelect"),
           run: document.getElementById("runSelect"),
+          selection: document.getElementById("selectionSummary"),
+          runLocation: document.getElementById("runLocation"),
+          routeStatus: document.getElementById("routeStatus"),
+          exactRun: document.getElementById("exactRunLink"),
+          refresh: document.getElementById("refreshProjects"),
           summary: document.getElementById("runSummary"),
           connection: document.getElementById("connection"),
           status: document.getElementById("statusMessage"),
@@ -1900,6 +1971,8 @@ function pageFromLocation(location) {
         var initialView = ["session", "repository", "combined"].includes(initialParams.get("view")) ?
           initialParams.get("view") : "session";
         var state = {
+          discovering: false,
+          discovered: false,
           projects: [],
           mode: initialMode,
           view: initialView,
@@ -2600,7 +2673,8 @@ function pageFromLocation(location) {
             var item = document.createElement("li");
             var parentNode = node.parent ? layout.nodes.get(node.parent) : null;
             item.dataset.viewGroup = node.groupKey || "combined";
-            item.textContent = node.label + ", " + node.role + ", " + node.status +
+            item.dataset.status = node.groupNode ? "group" : node.status;
+            item.textContent = node.groupNode ? node.label + ", projection group" : node.label + ", " + node.role + ", " + node.status +
               (node.parent ? ", parent " + (parentNode ? parentNode.label : "unknown") : "") +
               ", depth " + node.depth + ", column " + node.column +
               (node.groupNode ? ", view group " + node.groupKey : "") +
@@ -2743,10 +2817,36 @@ function pageFromLocation(location) {
           elements.liveEdge.hidden = state.mode !== "live" || !state.live;
           elements.play.textContent = state.playing ? "⏸ Pause" : "▶ Play";
           var timestamp = state.cursor > 0 && state.events[state.cursor - 1] ? state.events[state.cursor - 1].ts : "start";
+          updateSelection();
           elements.clock.textContent = "event " + state.cursor + " / " + count + " · " + timestamp;
           elements.summary.textContent = count + " event" + (count === 1 ? "" : "s") +
             (state.mode === "archive" ? " · archive replay" : "") +
             (state.live ? (state.mode === "live" ? " · LIVE edge" : " · archive edge") : " · history");
+        }
+
+        function updateSelection() {
+          elements.selection.textContent = (state.selectedProject || "All projects") + " · " +
+            (state.selectedFamily || "All families") + " · " + (state.selectedRun || "All runs");
+          var exact = Boolean(state.selectedProject && state.selectedFamily && state.selectedRun);
+          var found = exact && state.projects.some(function (project) {
+            return String(project.id) === state.selectedProject && (project.runs || []).some(function (run) {
+              return run.family === state.selectedFamily && run.run === state.selectedRun;
+            });
+          });
+          elements.runLocation.hidden = !found;
+          elements.runLocation.textContent = found ? "Repository on observer host: " +
+            state.projects.find(function (project) { return String(project.id) === state.selectedProject; }).path : "";
+          elements.exactRun.hidden = !found;
+          elements.exactRun.removeAttribute("href");
+          if (found) {
+            var params = new URLSearchParams({repo: state.selectedProject, family: state.selectedFamily, run: state.selectedRun});
+            elements.exactRun.href = "?" + params.toString() + "#/live";
+          }
+          elements.routeStatus.textContent = !state.discovered ?
+            "Run inventory unavailable. Refresh after your existing private access route is restored." :
+            exact && !found ? "Selected run is unavailable in this observer. Filters are preserved; no other run was substituted." :
+            found ? "Exact run selected · read-only. This link returns to Scope; it does not resume execution." :
+            "Observing multiple runs. Choose a project, family and run for an exact return link.";
         }
 
         function stopPlayback() {
@@ -2859,6 +2959,7 @@ function pageFromLocation(location) {
           stopPlayback();
           replaceEvents([]);
           updateLocation();
+          updateControls();
           connectStream();
         }
 
@@ -2872,13 +2973,19 @@ function pageFromLocation(location) {
           var streamUrl = "/api/stream" + (params.toString() ? "?" + params.toString() : "");
           var source = new EventSource(streamUrl);
           state.source = source;
+          setConnection("CONNECTING", "loading");
           source.onopen = function () {
+            if (state.source !== source) return;
+            elements.status.textContent = "Read-only stream connected · connection does not imply run progress";
             setConnection(state.mode === "archive" ? "ARCHIVE BUFFERING" : "LIVE STREAM", state.mode === "archive" ? "loading" : "live");
           };
           source.onerror = function () {
+            if (state.source !== source) return;
             setConnection(state.mode === "archive" ? "ARCHIVE RECONNECTING" : "RECONNECTING", "error");
+            elements.status.textContent = "Stream disconnected · displayed events may be stale. Retrying the existing route.";
           };
           source.onmessage = function (message) {
+            if (state.source !== source) return;
             try {
               var event = JSON.parse(message.data);
               if (state.selectedProject && event.repo !== state.selectedProject) return;
@@ -2899,12 +3006,17 @@ function pageFromLocation(location) {
         }
 
         async function discover() {
+          if (state.discovering) return;
+          state.discovering = true;
+          elements.refresh.disabled = true;
           showError("");
           try {
             var response = await fetch("/api/projects", { cache: "no-store" });
             if (!response.ok) throw new Error("projects request returned HTTP " + response.status);
             var snapshot = await response.json();
-            state.projects = Array.isArray(snapshot.projects) ? snapshot.projects : [];
+            if (!snapshot || !Array.isArray(snapshot.projects)) throw new Error("invalid project inventory");
+            state.projects = snapshot.projects;
+            state.discovered = true;
             populateProjects();
             connectStream();
             if (!state.projects.length) {
@@ -2912,13 +3024,22 @@ function pageFromLocation(location) {
               elements.status.textContent = "No watched repositories were discovered";
             }
           } catch (error) {
+            state.discovered = false;
+            if (state.source) state.source.close();
+            state.source = null;
             state.projects = [];
             populateProjects();
             setConnection("API ERROR", "error");
             showError("Could not discover projects: " + error.message);
-            elements.status.textContent = "Project discovery failed";
+            elements.status.textContent = "Project discovery failed · displayed events may be stale";
+          } finally {
+            state.discovering = false;
+            elements.refresh.disabled = false;
+            updateSelection();
           }
         }
+
+        elements.refresh.addEventListener("click", discover);
 
         elements.project.addEventListener("change", function () {
           state.selectedProject = elements.project.value;

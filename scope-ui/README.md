@@ -6,8 +6,13 @@ file the operator supplies. There are no write endpoints and no telemetry.
 
 ## Pages
 
-- **Live** — the existing live-first multi-project observer (`/api/stream`,
-  `/api/projects`). Graph projection query `?view=` is unchanged.
+- **Live** — the live-first multi-project observer (`/api/stream`,
+  `/api/projects`). On phones, a readable session status list replaces the wide
+  canvas; lifecycle status still comes from the same normalized events. Full
+  project/family/run selection, an exact Scope return link and **Refresh runs**
+  make it possible to return to a durable run. Unavailable selections stay
+  selected; disconnected streams warn that displayed events may be stale.
+  Graph projection query `?view=` is unchanged.
 - **Catalog** — run inventory from `/api/projects`, plus a local switch-cost
   evidence import (see below).
 - **Objective** — named weight-profile preview against a recorded evaluation
@@ -140,5 +145,29 @@ embeds via `include_str!`. Do not edit that generated file by hand.
 
 ## Verification
 
-Tests are headless. They do not open a window. GUI sandboxing is not required
-for this package.
+The default suite uses Node's test runner. Two explicit local acceptance checks
+skip when their inputs are absent; no tools are installed or downloaded:
+
+```bash
+SCOPE_CHROMIUM=/path/to/installed/chromium node --test tests/mobile-renderer.test.mjs
+ORCA_ASAR_PATH=/path/to/installed/orca/resources/app.asar node --test tests/orca-contract.test.mjs
+```
+
+The renderer test opens the **shipped** `src/scope/placeholder.html` entry in a
+headless Chromium with fixture API/stream responses. It checks 320, 390, 560 and
+1280 px layouts, live lifecycle changes, exact routes (including Unicode and
+duplicate run names), normal page navigation, reconnects, unavailable runs, HTTP
+failure and malformed inventory. It uses a temporary browser profile, blocks
+external DNS and never contacts a phone or Orca runtime. This verifies the real
+application renderer, not an isolated component. The embedded freshness and Rust
+Scope server regressions remain the checks for the normal HTTP entry.
+
+The contract check reads the installed 1.4.282 archive and its MIT notice, then
+runs the real pairing handler in a VM with all runtime calls/output stubbed. It
+checks default flags, unavailable offers and invalid flag combinations without
+creating or reading any invitation. Neither acceptance check runs the Orca CLI.
+
+See [the mobile operator guide](../docs/mobile-scope-operator.md) for the official
+Orca pairing/reconnect workflow, read-only exact-run status, device boundaries,
+and existing private-route prerequisites. Scope remains loopback-only and adds
+no authentication or public network surface.
