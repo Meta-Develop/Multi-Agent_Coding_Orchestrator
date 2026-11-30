@@ -208,8 +208,9 @@ def invoke(argv, timeout=30, mutation=False):
 
 
 class ProcessNotStarted(Refusal):
-    def __init__(self):
-        super().__init__("command_not_started", "Native process creation failed; no mutation was dispatched.")
+    def __init__(self, stage="process_creation"):
+        super().__init__("command_not_started", "Native command could not start; no mutation was dispatched.")
+        self.stage = stage
 
 
 def invoke_mutation(argv, timeout=30):
@@ -534,8 +535,12 @@ class Actions:
                 if fd is not None:
                     try:
                         info = os.fstat(fd)
-                        current = os.stat("HEAD.lock", dir_fd=parent, follow_symlinks=False)
+                        try:
+                            current = os.stat("HEAD.lock", dir_fd=parent, follow_symlinks=False)
+                        except FileNotFoundError:
+                            current = None
                         if ((not lease["dispatched"] or lease["confirmed"])
+                                and current is not None
                                 and (info.st_dev, info.st_ino) == (current.st_dev, current.st_ino)):
                             os.unlink("HEAD.lock", dir_fd=parent)
                     finally:
@@ -685,10 +690,13 @@ class Actions:
             lease["dispatched"] = True
             try:
                 code, report = self.native(argv, allow_failure=True, mutation=True)
-            except self.s.action_not_started:
+            except self.s.action_not_started as error:
                 lease["confirmed"] = True
                 action.update(state="not_started", applied=False)
-                self.s.save()
+                try:
+                    self.s.save()
+                except (Refusal, OSError) as persistence_error:
+                    error.persistence = self.s.persistence_failure(persistence_error, "not_started")
                 raise
             self.check_apply_report(code, report, record)
             # Preserve the native receipt without manufacturing/rebinding any
@@ -1279,15 +1287,21 @@ class Questions:
 
     def result(self, run, record, observation=None):
         if self.s.attempt_number(run) == record["answer_attempt"]:
-            result = self.s.enrich(observation if observation is not None else self.s.observe(run))
+            result = observation if observation is not None else self.s.observe(run)
         else:
             saved = self.s.store.read(run["run_id"] + ".attempt-%d.json" % record["answer_attempt"])
             self.require(saved is not None, "unsafe_state", "Answered attempt is unavailable; reconcile without replay.")
             result = dict(saved["snapshot"], freshness="saved_snapshot")
-        result.update(question_id=record["question_id"], kind="planning_clarification",
-                      answer_recorded=True, outcome="new_attempt_observation",
-                      admission="native_maco_gates_no_acceptance_inferred")
         return result
+
+    def enrich_result(self, result, question_id):
+        # Called only after releasing the operation lease. Historical replays
+        # retain their exact attempt; current answers use the normal revision CAS.
+        if result["attempt"] == self.s.attempt_number(self.s.db["runs"][result["run_id"]]):
+            result = self.s.enrich(result)
+        return dict(result, question_id=question_id, kind="planning_clarification",
+                    answer_recorded=True, outcome="new_attempt_observation",
+                    admission="native_maco_gates_no_acceptance_inferred")
 
     def answer(self, request, run):
         self.require(not set(request) - {"version", "command", "run_id", "question_id", "request_id", "answer"},
@@ -1615,8 +1629,11 @@ class Service:
                         current["snapshot"][field] = terminal[field]
                 run["snapshot"].update(current["snapshot"])
                 stale = False
-            run = current
-            self.db["runs"][self.run_id] = run
+            # Callers may still hold this object after observe() loses its CAS.
+            # Keep one canonical identity so their next reservation is saved.
+            if current is not run:
+                run.clear()
+                run.update(current)
         if not updates and not meta_changed:
             if not stale:
                 self.save_run(run)
@@ -1716,11 +1733,14 @@ class Service:
             self.load()
             require(run_id in self.db["runs"], "unknown_run", "Run is not owned by this service state domain.")
             run = self.db["runs"][run_id]
-            if command in action_fields:
-                if command == "questions" or planning_answer:
+            if planning_answer:
+                questions = QUESTIONS.Questions(self, ACTIONS)
+                status = questions.dispatch(command, request, run)
+            elif command in action_fields:
+                if command == "questions":
                     return QUESTIONS.Questions(self, ACTIONS).dispatch(command, request, run)
                 return ACTIONS.Actions(self).dispatch(command, request, run)
-            if command == "status":
+            elif command == "status":
                 status = self.observe(run)
             elif command == "review":
                 assignment = request.get("assignment_id")
@@ -1750,7 +1770,7 @@ class Service:
                     attempt["terminal_superseded"] = False
                     status = self.record_observation(run, None, persist=False)
                 self.persist_result(status, "execution")
-        return self.enrich(status)
+        return questions.enrich_result(status, request["question_id"]) if planning_answer else self.enrich(status)
 
     def start(self, request):
         require(("task" in request) != ("issue" in request), "invalid_request",
@@ -1837,11 +1857,18 @@ class Service:
         return self.submit(run, argv)
 
     def native_command(self, argv, timeout=30, mutation=False):
-        self.preflight()
-        unit = "maco-workbench-command-" + uuid.uuid4().hex + ".scope"
-        command = [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--expand-environment=no", "--unit=" + unit,
-                   "--property=Delegate=yes", "--property=RuntimeMaxSec=" + str(timeout) + "s",
-                   "--", *argv]
+        try:
+            self.preflight()
+            unit = "maco-workbench-command-" + uuid.uuid4().hex + ".scope"
+            command = [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--expand-environment=no", "--unit=" + unit,
+                       "--property=Delegate=yes", "--property=RuntimeMaxSec=" + str(timeout) + "s",
+                       "--", *argv]
+        except BaseException:
+            if mutation:
+                # No scope client (or native child) has been created yet.
+                # Never expose raw preflight diagnostics through this boundary.
+                raise ProcessNotStarted("preflight") from None
+            raise
         def stop_scope():
             code, _ = invoke([SYSTEMCTL, "--user", "stop", "--", unit], timeout=45)
             if code:
@@ -1890,7 +1917,10 @@ class Service:
         run["attempt_number"] = number
         run["snapshot"] = self.base_result(run)
         try:
-            self.save()  # durable before side effects: never automatically resubmit
+            require(self.db["runs"][run["run_id"]] is run, "stale_reservation",
+                    "Dispatch requires the canonical run reservation; no submission was attempted.")
+            require(self.save(), "stale_reservation",
+                    "Dispatch reservation was superseded; no submission was attempted.")
         except (Refusal, OSError) as error:
             failure = error if isinstance(error, Refusal) else Refusal(
                 "persistence_failed", "Durable dispatch reservation failed; no submission was attempted.")
@@ -2134,6 +2164,8 @@ def main(argv=None, stdin=None, stdout=None):
             response["error"]["run_id"] = error.run_id
         if hasattr(error, "persistence"):
             response["error"]["persistence"] = error.persistence
+        if isinstance(error, ProcessNotStarted):
+            response["error"]["stage"] = error.stage
         code = 1
     except json.JSONDecodeError:
         response = {"version": VERSION, "ok": False, "error": {

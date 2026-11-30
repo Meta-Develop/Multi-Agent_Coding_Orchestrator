@@ -5,6 +5,7 @@ never answer/start a live run. Fixture evidence exercises adapter policy only;
 MACO remains responsible for authenticating real finalized artifacts.
 """
 import copy
+import concurrent.futures
 import errno
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +28,8 @@ class QuestionTests(unittest.TestCase):
     request = session_tests.ServiceTests.request
     start = session_tests.ServiceTests.start
     db = session_tests.ServiceTests.db
+    await_phase = session_tests.ServiceTests.await_phase
+    observation_race_before_dispatch = session_tests.ServiceTests.observation_race_before_dispatch
 
     def prepare(self, limited="no", verification="yes"):
         self.run = self.start()
@@ -440,6 +444,82 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(self.answer(stale, request_id="stale")[1]["error"]["code"], "stale_question")
         self.assertEqual(len(self.host.submissions), 2)
         self.assertEqual(self.plan_calls, 1)
+
+    def test_answer_losing_observation_keeps_durable_dispatch_reservation(self):
+        self.prepare()
+        question = self.question()
+        with self.observation_race_before_dispatch(self.run) as reservations:
+            code, response = self.answer(question)
+            self.assertEqual(code, 0, response)
+        result = response["result"]
+        self.assertEqual(reservations[0]["attempt"]["native_run_id"], result["native_run_id"])
+        self.assertEqual(result["attempt"], 2)
+        self.assertEqual(result["state"], "running")
+        saved = self.db()["runs"][self.run["run_id"]]
+        self.assertEqual(saved["snapshot"]["kind"], saved["kind"])
+        self.assertNotIn("answer_recorded", saved["snapshot"])
+        self.assertEqual(self.answer(question)[0], 0)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def check_answer_enrichment_releases_lease(self, replay):
+        self.prepare()
+        question = self.question()
+        if replay:
+            self.assertEqual(self.answer(question)[0], 0)
+        entered, release = threading.Event(), threading.Event()
+
+        def invoke(argv, timeout=30):
+            if (threading.current_thread().name == "answer-enrichment"
+                    and argv[:3] == [str(self.maco), "supervise", "status"]
+                    and argv[3] != self.run["run_id"]):
+                entered.set()
+                release.wait()
+                return 0, json.dumps({"run_id": argv[3], "lifecycle": "finalized"})
+            return self.host.invoke(argv, timeout)
+
+        def answer():
+            threading.current_thread().name = "answer-enrichment"
+            return self.answer(question)
+
+        with patch.object(SESSION, "invoke", invoke), patch.object(SESSION, "LOCK_TIMEOUT", 0.2):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(answer)
+                try:
+                    self.await_phase(entered, pending)
+                    current = self.db()["runs"][self.run["run_id"]]
+                    native_id = current["attempts"][-1]["native_run_id"]
+                    code, stopped = pool.submit(self.request, "cancel", run_id=self.run["run_id"]).result()
+                    self.assertEqual(code, 0, stopped)
+                    self.assertTrue(stopped["result"]["stop_confirmed"])
+                    self.assertFalse(pending.done())
+                    self.host.statuses[native_id] = {"lifecycle": "resumable"}
+                    code, retried = pool.submit(self.request, "retry", run_id=self.run["run_id"],
+                                                request_id="after-answer-stop").result()
+                    self.assertEqual(code, 0, retried)
+                    self.assertEqual(retried["result"]["attempt"], 3)
+                    before = (self.state / (self.run["run_id"] + ".attempt-3.json")).read_bytes()
+                finally:
+                    release.set()
+                code, response = pending.result()
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response["result"]["attempt"], 3)
+        self.assertEqual(response["result"]["state"], "running")
+        self.assertEqual(response["result"]["enrichment_discarded"], "observation_changed")
+        self.assertEqual(response["result"]["question_id"], question["question_id"])
+        self.assertTrue(response["result"]["answer_recorded"])
+        self.assertEqual((self.state / (self.run["run_id"] + ".attempt-3.json")).read_bytes(), before)
+        historical = self.answer(question, request_id="historical-replay")[1]["result"]
+        self.assertEqual(historical["attempt"], 2)
+        self.assertEqual(historical["native_run_id"], native_id)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 3)
+
+    def test_answer_enrichment_allows_stop_and_cannot_change_new_attempt(self):
+        self.check_answer_enrichment_releases_lease(replay=False)
+
+    def test_answer_replay_enrichment_allows_stop_and_cannot_change_new_attempt(self):
+        self.check_answer_enrichment_releases_lease(replay=True)
 
     def test_timeout_and_missing_receipt_reconnect_never_resubmits(self):
         self.prepare()

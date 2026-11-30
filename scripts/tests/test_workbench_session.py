@@ -563,6 +563,61 @@ class ServiceTests(unittest.TestCase):
         event.wait()
         self.assertFalse(pending.done(), pending.result() if pending.done() else None)
 
+    @contextlib.contextmanager
+    def observation_race_before_dispatch(self, run):
+        """Another reader wins after this caller's manager query, before CAS.
+
+        Inspect the real files at the systemd boundary, before the host fixture
+        can accept the submission. All writes retain real file/directory fsync.
+        """
+        raced, reserved = [], []
+
+        def invoke(argv, timeout=30):
+            if (not raced and argv[0] == SESSION.SYSTEMCTL and "show" in argv
+                    and argv[-1] == run["unit"]):
+                observed = self.host.invoke(argv, timeout)
+                raced.append(True)
+                code, winner = self.request("status", run_id=run["run_id"])
+                self.assertEqual(code, 0, winner)
+                return observed
+            if argv[0] == SESSION.SYSTEMD_RUN and "--scope" not in argv:
+                head = json.loads((self.state / (run["run_id"] + ".head.json")).read_text())
+                self.assertEqual(head["attempt"], 2)
+                saved = json.loads((self.state / (run["run_id"] + ".attempt-2.json")).read_text())
+                unit = next(a.split("=", 1)[1] for a in argv if a.startswith("--unit="))
+                nonce = next(a.split("=", 1)[1] for a in argv if a.startswith("--description="))
+                self.assertEqual(saved["number"], 2)
+                self.assertEqual(saved["run_id"], run["run_id"])
+                self.assertEqual(saved["attempt"]["unit"], unit)
+                self.assertEqual(saved["attempt"]["description"], nonce)
+                self.assertNotEqual(nonce, self.db()["runs"][run["run_id"]]["attempts"][0]["description"])
+                self.assertEqual(saved["attempt"]["phase"], "dispatch_uncertain")
+                self.assertEqual(saved["snapshot"]["unit"], unit)
+                self.assertEqual(saved["snapshot"]["attempt"], 2)
+                self.assertTrue(saved["revision"])
+                self.fsync.assert_called()
+                reserved.append(saved)
+            return self.host.invoke(argv, timeout)
+
+        with patch.object(SESSION, "invoke", invoke):
+            yield reserved
+        self.assertEqual(len(raced), 1)
+        self.assertEqual(len(reserved), 1)
+
+    def test_retry_losing_observation_keeps_durable_dispatch_reservation(self):
+        run = self.start()
+        self.host.units[run["unit"]].update(ActiveState="failed", SubState="failed")
+        self.host.statuses[run["run_id"]] = {"lifecycle": "resumable"}
+        with self.observation_race_before_dispatch(run):
+            code, response = self.request("retry", run_id=run["run_id"], request_id="racing-retry")
+            self.assertEqual(code, 0, response)
+        result = response["result"]
+        self.assertEqual(result["attempt"], 2)
+        self.assertEqual(result["state"], "running")
+        self.assertEqual(self.request("retry", run_id=run["run_id"], request_id="racing-retry")[0], 0)
+        self.assertEqual(self.request("cancel", run_id=run["run_id"])[1]["result"]["unit"], result["unit"])
+        self.assertEqual(len(self.host.submissions), 2)
+
     def test_slow_status_and_concurrent_list_do_not_starve_other_run_cancel_or_lose_updates(self):
         slow = self.start()
         other = self.start(request_id="other", task="other task")
