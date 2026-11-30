@@ -45,6 +45,7 @@ CAPABILITIES = {
     "questions": "authenticated_preclaim_planning_clarifications_only",
     "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
     "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+    "answer_verification": "native_typed_existing_file_contracts_required",
     "preview": "native_candidate_diff_historical_facts_and_pending_validation",
     "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
     "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
@@ -1276,9 +1277,9 @@ class Questions:
             self.require(code == 0 and set(words) <= commands, "native_unsupported",
                          "Installed MACO lacks the native planning contract.")
 
-    def result(self, run, record):
+    def result(self, run, record, observation=None):
         if self.s.attempt_number(run) == record["answer_attempt"]:
-            result = self.s.enrich(self.s.observe(run))
+            result = self.s.enrich(observation if observation is not None else self.s.observe(run))
         else:
             saved = self.s.store.read(run["run_id"] + ".attempt-%d.json" % record["answer_attempt"])
             self.require(saved is not None, "unsafe_state", "Answered attempt is unavailable; reconcile without replay.")
@@ -1314,12 +1315,9 @@ class Questions:
         self.support()
         self.s.preflight()
         native_id = "wb-" + uuid.uuid4().hex
-        # Do not append the old broad goal: the operator explicitly confirms a
-        # replacement bounded task. No answer value is interpreted as a program.
-        goal = self.s.store.goal(native_id, answer["task"] + "\nUse only these repository files: "
-                                 + ", ".join("`" + p + "`" for p in answer["paths"])
-                                 + ". Verify using the existing target `" + answer["verification_target"]
-                                 + "`. Respect protected branches and normal MACO admission and review gates.")
+        # Native literal verification recognizes the exact confirmed goal.
+        # Keep scope/target as separate checks, never suffixes or plan edits.
+        goal = self.s.store.goal(native_id, answer["task"])
         _, plan = self.native(["supervise", "plan", "--from-goal", goal])
         self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
         self.validate_plan(plan, answer)
@@ -1337,36 +1335,105 @@ class Questions:
                 "--repo", self.s.args.repo, "--run-id", native_id,
                 "--machine-global-config", self.s.args.machine_global_config,
                 "--machine-global-runtime-root-id", self.s.args.machine_global_runtime_root_id, "--json"]
-        self.s.submit(run, argv, native_run_id=native_id)
-        return self.result(run, record)
+        observation = self.s.submit(run, argv, native_run_id=native_id)
+        return self.result(run, record, observation)
 
     def validate_plan(self, plan, answer):
-        allowed, seen, verification = set(answer["paths"]), set(), False
-        count = 0
+        allowed, seen, assignments_by_id = set(answer["paths"]), set(), {}
         def visit(assignments, depth=0):
-            nonlocal verification
-            nonlocal count
             self.require(isinstance(assignments, list) and 0 < len(assignments) <= 64,
                          "planning_scope_mismatch", "Native plan has no bounded assignment set.")
             for assignment in assignments:
-                count += 1
-                self.require(isinstance(assignment, dict) and count <= 64 and depth <= 16,
+                self.require(isinstance(assignment, dict) and len(assignments_by_id) < 64 and depth <= 16,
                              "planning_scope_mismatch", "Native plan assignment tree exceeds its bound.")
+                assignment_id = assignment.get("id")
+                self.require(isinstance(assignment_id, str) and TOKEN.fullmatch(assignment_id)
+                             and assignment_id not in assignments_by_id,
+                             "planning_scope_mismatch", "Native plan requires distinct assignment identities.")
+                assignments_by_id[assignment_id] = assignment
                 paths = assignment.get("assigned_paths")
-                self.require(isinstance(paths, list) and paths and set(paths) <= allowed
+                self.require(isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)
+                             and len(set(paths)) == len(paths) and set(paths) <= allowed
                              and len(paths) <= MAX_QUESTION_PATHS and not assignment.get("environment_requirements")
                              and not assignment.get("licensed_breakage"),
                              "planning_scope_mismatch", "Native authored scope exceeds the confirmed answer.")
                 seen.update(paths)
-                if assignment.get("role") == "worker":
-                    verification = verification or answer["verification_target"] in paths
-                for nested in ("worker_assignments", "child_assignments"):
-                    if assignment.get(nested):
-                        visit(assignment[nested], depth + 1)
+                # WorkerAssignment has no native preclaim notes/phase carrier.
+                # It cannot supply the typed existing-file contract required here.
+                self.require(assignment.get("worker_assignments", []) == [], "planning_verification_missing",
+                             "Native nested Workers lack a typed existing-file verification contract.")
+                if "child_assignments" in assignment:
+                    children = assignment["child_assignments"]
+                    self.require(isinstance(children, list), "planning_scope_mismatch",
+                                 "Native child assignments must be an array.")
+                    if children:
+                        visit(children, depth + 1)
         visit(plan.get("assignments"))
+        verification, bound = False, set()
+        for assignment in assignments_by_id.values():
+            if assignment.get("role") != "worker":
+                continue
+            contract = self.verification_contract(assignment)
+            direct = contract["kind"] == "direct_existing_git_visible_regular_file_edit"
+            self.require(not direct or len(assignments_by_id) == 1, "planning_verification_missing",
+                         "Native direct verification requires a sole execution Worker.")
+            participants = [("execution_assignment", assignment, "execution", "worker", "non_delegating_terminal_worker")]
+            if not direct:
+                planning_id = contract["planning_assignment"].get("id")
+                self.require(isinstance(planning_id, str) and isinstance(assignment.get("task"), str),
+                             "planning_verification_missing", "Native paired verification requires typed task and identity.")
+                planning = assignments_by_id.get(planning_id)
+                self.require(planning is not None and planning is not assignment
+                             and self.verification_contract(planning) == contract,
+                             "planning_verification_missing", "Native paired verification lost its planning binding.")
+                expected_task = ("Read-only planning gate for workstream '" + assignment["id"]
+                                 + "'. Review the proposed scope and implementation task without editing files or delegating implementation. "
+                                 + "Confirm whether the execution child can proceed safely.\n\nExecution task:\n" + assignment.get("task", ""))
+                self.require(planning.get("task") == expected_task, "planning_verification_missing",
+                             "Native paired verification lost its planning task.")
+                participants.append(("planning_assignment", planning, "planning", "child_orchestrator", "delegating_coordinator"))
+            for key, participant, phase, role, category in participants:
+                binding, task = contract[key], participant.get("task")
+                self.require(isinstance(task, str) and bool(task) and binding == {
+                    "id": participant["id"], "phase": phase, "role": role, "role_category": category,
+                    "task_sha256": hashlib.sha256(task.encode()).hexdigest()}
+                    and all(participant.get(k) == v for k, v in (
+                        ("phase", phase), ("role", role), ("role_category", category)))
+                    and participant["assigned_paths"] == [contract["assigned_path"]]
+                    and not participant.get("semantic_symbols") and not participant.get("semantic_modules")
+                    and not participant.get("child_assignments"),
+                    "planning_verification_missing", "Native verification must bind exact assignment inputs and scope.")
+                bound.add(participant["id"])
+            verification = verification or contract["assigned_path"] == answer["verification_target"]
         self.require(seen == allowed and verification and not plan.get("execution_target")
                      and not plan.get("evidence_only_reaudit"), "planning_scope_mismatch",
-                     "Native plan must cover exactly the confirmed files and a Worker verification target.")
+                     "Native plan must cover exactly the confirmed files and a verified Worker target.")
+        self.require(bound == set(assignments_by_id), "planning_verification_missing",
+                     "Every authored assignment requires native existing-file verification evidence.")
+
+    def verification_contract(self, assignment):
+        # Match RequestedPreclaimDirective / RequestedPreclaimVerificationContract
+        # in scheduler/preclaim.rs. Hash raw UTF-8 tasks, not canonical JSON.
+        notes = assignment.get("notes")
+        prefix = "maco-preclaim-v1:"
+        directive = None
+        if isinstance(notes, str) and notes.strip().startswith(prefix) and notes.count(prefix) == 1:
+            try:
+                directive = decode(notes.strip()[len(prefix):])
+            except (ValueError, Refusal):
+                pass
+        self.require(isinstance(directive, dict) and set(directive) == {"verification_contract"},
+                     "planning_verification_missing", "Native typed verification without overrides is required.")
+        contract = directive["verification_contract"]
+        self.require(isinstance(contract, dict), "planning_verification_missing", "Native verification contract is missing.")
+        direct = contract.get("kind") == "direct_existing_git_visible_regular_file_edit"
+        keys = {"kind", "assigned_path", "execution_assignment"} | (set() if direct else {"planning_assignment"})
+        self.require(contract.get("kind") in (
+            "direct_existing_git_visible_regular_file_edit", "existing_git_visible_regular_file_edit")
+            and set(contract) == keys and isinstance(contract.get("assigned_path"), str)
+            and all(isinstance(contract.get(k), dict) for k in keys - {"kind", "assigned_path"}),
+            "planning_verification_missing", "Native existing-file verification contract has an unsupported shape.")
+        return contract
 
 
 # Internal feature namespaces share this one trusted entrypoint. There are no

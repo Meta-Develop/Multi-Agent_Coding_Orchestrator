@@ -5,12 +5,15 @@ never answer/start a live run. Fixture evidence exercises adapter policy only;
 MACO remains responsible for authenticating real finalized artifacts.
 """
 import copy
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from scripts.tests import test_workbench_session as session_tests
 
@@ -55,9 +58,9 @@ class QuestionTests(unittest.TestCase):
             full.parent.mkdir(exist_ok=True)
             full.write_text("existing tracked test or implementation\n")
         self.head, self.branch, self.dirty = "b" * 40, "refs/heads/workbench/task", ""
-        self.plan = {"version": 1, "assignments": [{"id": "worker-1", "role": "worker",
-                                                     "assigned_paths": self.answer_data["paths"]}]}
+        self.plan = self.verified_plan(self.answer_data["paths"])
         self.plan_calls = 0
+        self.planner_goal_bytes = []
         self.on_plan = None
         self.plan_failure = False
         original = self.host.respond
@@ -89,6 +92,7 @@ class QuestionTests(unittest.TestCase):
                     self.assertEqual(argv[3], "--from-goal")
                     self.assertEqual(argv[5:], ["--repo", str(self.repo), "--json"])
                     self.assertTrue(Path(argv[4]).is_file())
+                    self.planner_goal_bytes.append(Path(argv[4]).read_bytes())
                     if self.on_plan:
                         self.on_plan()
                     return result(self.plan, 1 if self.plan_failure else 0)
@@ -102,6 +106,34 @@ class QuestionTests(unittest.TestCase):
                 self.fsync.assert_called()
             return original(argv)
         self.host.respond = respond
+
+    def verified_plan(self, paths, task=None, direct=False):
+        """Wire evidence from plan_api.rs; this fixture never invokes a model."""
+        assignments = []
+        for index, path in enumerate(paths):
+            worker = {"id": "worker-%d" % index, "phase": "execution", "role": "worker",
+                      "role_category": "non_delegating_terminal_worker", "assigned_paths": [path],
+                      "task": task or ("Update `" + path + "`: append one final line that reads exactly "
+                                       "`Verified.`. Do not change any other file."),
+                      "worker_assignments": []}
+            planning = {"id": worker["id"] + "-planning", "phase": "planning", "role": "child_orchestrator",
+                        "role_category": "delegating_coordinator", "assigned_paths": [path],
+                        "task": ("Read-only planning gate for workstream '" + worker["id"]
+                                 + "'. Review the proposed scope and implementation task without editing files or delegating implementation. "
+                                 + "Confirm whether the execution child can proceed safely.\n\nExecution task:\n" + worker["task"]),
+                        "worker_assignments": []}
+            def binding(assignment):
+                return {**{k: assignment[k] for k in ("id", "phase", "role", "role_category")},
+                        "task_sha256": hashlib.sha256(assignment["task"].encode()).hexdigest()}
+            contract = {"kind": ("direct_" if direct else "") + "existing_git_visible_regular_file_edit",
+                        "assigned_path": path, "execution_assignment": binding(worker)}
+            if not direct:
+                contract["planning_assignment"] = binding(planning)
+            worker["notes"] = planning["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": contract})
+            assignments.append(worker)
+            if not direct:
+                assignments.append(planning)
+        return {"version": 1, "assignments": assignments}
 
     def question(self):
         code, response = self.request("questions", run_id=self.run["run_id"])
@@ -251,6 +283,149 @@ class QuestionTests(unittest.TestCase):
         self.assertEqual(self.request("cancel", run_id=self.run["run_id"])[0], 0)
         self.assertIn([SESSION.SYSTEMCTL, "--user", "stop", "--", result["unit"]], self.host.calls)
         self.assertIn(self.run["unit"], self.host.units)
+
+    def test_supported_literal_goal_is_sent_verbatim_and_submits_intact_native_plan(self):
+        self.prepare()
+        path = "docs/reconnect.md"
+        (self.repo / "docs").mkdir()
+        (self.repo / path).write_text("Reconnect using the saved run.\n")
+        task = ("Update `docs/reconnect.md`: append one final line that reads exactly "
+                "`Use the saved run ID to read status.`. Do not change any other file.")
+        self.answer_data = {"confirmed": True, "paths": [path], "verification_target": path, "task": task}
+        self.plan = self.verified_plan([path], task=task, direct=True)
+        authored = copy.deepcopy(self.plan)
+        question = self.question()
+        code, response = self.answer(question)
+        self.assertEqual(code, 0, response)
+        self.assertEqual(self.planner_goal_bytes, [task.encode("utf-8")])
+        self.assertEqual(response["capabilities"]["answer_verification"],
+                         "native_typed_existing_file_contracts_required")
+        self.assertEqual(response["result"]["admission"], "native_maco_gates_no_acceptance_inferred")
+        record = self.db()["planning_questions"][question["question_id"]]
+        self.assertEqual(record["confirmed_answer"], self.answer_data)
+        argv = self.host.submissions[-1]
+        saved_plan = Path(argv[argv.index("run") + 1])
+        self.assertEqual(json.loads(saved_plan.read_text()), authored)
+        self.assertEqual(record["plan_sha256"], SESSION.fingerprint(authored))
+        self.assertEqual(self.answer(question, request_id="reconnect")[0], 0)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def test_goal_bytes_preserve_whitespace_unicode_and_no_shell_interpretation(self):
+        self.prepare()
+        task = "\tFix café.\nKeep this text: `id` $(touch /tmp/never-run)\n\n"
+        self.answer_data["task"] = task
+        self.assertEqual(self.answer(self.question())[0], 0)
+        self.assertEqual(self.planner_goal_bytes, [task.encode("utf-8")])
+        self.assertNotIn(task, self.host.submissions[-1])
+
+    def test_native_verification_is_required_for_every_worker_and_exact_inputs(self):
+        self.prepare()
+        question, original = self.question(), copy.deepcopy(self.plan)
+        mutations = {
+            "missing notes": lambda w: w.pop("notes"),
+            "ordinary notes": lambda w: w.update(notes="verified by tests"),
+            "bad JSON": lambda w: w.update(notes="maco-preclaim-v1:{"),
+            "wrong task hash": lambda w: w.update(task=w["task"] + " changed"),
+            "wrong phase": lambda w: w.update(phase="planning"),
+            "wrong category": lambda w: w.update(role_category="delegating_coordinator"),
+            "semantic scope": lambda w: w.update(semantic_symbols=["outside"]),
+            "nested worker": lambda w: w.update(worker_assignments=[{"assigned_paths": ["outside.rs"]}]),
+        }
+        for label, mutation in mutations.items():
+            with self.subTest(label=label):
+                self.plan = copy.deepcopy(original)
+                mutation(self.plan["assignments"][2])  # target Worker, not just the first one
+                code, response = self.answer(question)
+                self.assertEqual(code, 1, response)
+                self.assertEqual(response["error"]["code"], "planning_verification_missing")
+                self.assertNotIn("result", response)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assertNotIn("answer_fingerprint", self.db()["planning_questions"][question["question_id"]])
+
+    def test_verbatim_goal_outside_confirmed_scope_is_refused_without_submission(self):
+        self.prepare()
+        task = ("Update `docs/outside.md`: append one final line that reads exactly "
+                "`Outside scope.`. Do not change any other file.")
+        self.answer_data["task"] = task
+        self.plan = self.verified_plan(["docs/outside.md"], task=task, direct=True)
+        question = self.question()
+        code, response = self.answer(question)
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["code"], "planning_scope_mismatch")
+        self.assertEqual(response["capabilities"]["answer_verification"],
+                         "native_typed_existing_file_contracts_required")
+        self.assertEqual(self.planner_goal_bytes, [task.encode("utf-8")])
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assertNotIn("answer_fingerprint", self.db()["planning_questions"][question["question_id"]])
+
+    def test_verified_plan_cannot_expand_scope_or_bypass_existing_admission_checks(self):
+        self.prepare()
+        question, original = self.question(), copy.deepcopy(self.plan)
+        mutations = {
+            "primary target": lambda p: p.update(execution_target={"kind": "primary_worktree"}),
+            "reaudit": lambda p: p.update(evidence_only_reaudit={"source_run_id": "old"}),
+            "environment": lambda p: p["assignments"][0].update(environment_requirements=[{"kind": "network"}]),
+            "breakage": lambda p: p["assignments"][0].update(licensed_breakage={"reason": "bypass"}),
+            "duplicate identity": lambda p: p["assignments"][1].update(id=p["assignments"][0]["id"]),
+            "malformed paths": lambda p: p["assignments"][0].update(assigned_paths=[{}]),
+            "nested outside": lambda p: p["assignments"][0].update(child_assignments=[
+                {"id": "outside", "assigned_paths": ["outside.rs"]}]),
+        }
+        for label, mutation in mutations.items():
+            with self.subTest(label=label):
+                self.plan = copy.deepcopy(original)
+                mutation(self.plan)
+                self.assertEqual(self.answer(question)[1]["error"]["code"], "planning_scope_mismatch")
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_unbound_contract_scope_override_and_forged_identity_are_refused(self):
+        self.prepare()
+        question, original = self.question(), copy.deepcopy(self.plan)
+        mutations = {
+            "wrong file": lambda c: c.update(assigned_path="outside.rs"),
+            "new file": lambda c: c.update(kind="explicit_new_file_creation"),
+            "wrong execution identity": lambda c: c["execution_assignment"].update(id="foreign"),
+            "wrong planning identity": lambda c: c["planning_assignment"].update(id="foreign"),
+            "unknown binding field": lambda c: c["execution_assignment"].update(approved=True),
+        }
+        for label, mutation in mutations.items():
+            with self.subTest(label=label):
+                self.plan = copy.deepcopy(original)
+                worker = self.plan["assignments"][0]
+                directive = json.loads(worker["notes"].split(":", 1)[1])
+                mutation(directive["verification_contract"])
+                worker["notes"] = "maco-preclaim-v1:" + json.dumps(directive)
+                self.assertEqual(self.answer(question)[1]["error"]["code"], "planning_verification_missing")
+        self.plan = copy.deepcopy(original)
+        worker = self.plan["assignments"][0]
+        directive = json.loads(worker["notes"].split(":", 1)[1])
+        directive["operator_override"] = {"disposition": "admit", "rationale": "confirmed"}
+        worker["notes"] = "maco-preclaim-v1:" + json.dumps(directive)
+        self.assertEqual(self.answer(question)[1]["error"]["code"], "planning_verification_missing")
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_answer_preserves_partial_dispatch_persistence_failure_without_replay(self):
+        self.prepare()
+        question = self.question()
+        write = SESSION.Store.write
+        def full(store, name, value, limit=SESSION.MAX_STATE):
+            if len(self.host.submissions) == 2 and ".attempt-" in name:
+                raise OSError(errno.ENOSPC, "fixture disk full")
+            return write(store, name, value, limit)
+        with patch.object(SESSION.Store, "write", full):
+            code, response = self.answer(question)
+        self.assertEqual(code, 0, response)
+        result = response["result"]
+        self.assertTrue(result["answer_recorded"])
+        self.assertEqual(result["state"], "unknown")
+        self.assertFalse(result["maco"]["available"])
+        self.assertEqual(result["persistence"], {"saved": False, "stage": "dispatch_outcome",
+                                                "error": "disk_full", "execution_saved": False})
+        self.assertEqual(self.answer(question)[0], 0)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 2)
 
     def test_idempotency_other_ids_conflicts_and_stale_ids(self):
         self.prepare(verification="unknown")
