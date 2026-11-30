@@ -185,12 +185,13 @@ mod tests {
         let fixture: Value =
             serde_json::from_str(include_str!("../../src/lib/sessions.fixture.json")).unwrap();
         let id = &fixture["status"]["result"]["run_id"];
+        let target = json!({"run_id":id,"native_run_id":id,"attempt":1,"issue_sha256":null,"snapshot_generation":format!("sg-{}", "a".repeat(64))});
         for request in [
             json!({"command":"inbox_scan","project_path":"/repo"}),
             json!({"command":"inbox_revision","project_path":"/repo","observation_id":observation,"request_id":observation}),
             json!({"command":"questions","run_id":id}),
             json!({"command":"preview","run_id":id,"assignment_id":"worker-1"}),
-            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"correct-1","text":"Goal data"}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"correct-1","text":"Goal data","target":target}),
             json!({"command":"retry","run_id":id,"request_id":"retry-1"}),
             json!({"command":"review","run_id":id,"assignment_id":"worker-1","request_id":"review-1"}),
             json!({"command":"apply","run_id":id,"preview_id":fixture["preview"]["result"]["preview_id"],"request_id":"apply-1"}),
@@ -202,7 +203,7 @@ mod tests {
         for request in [
             json!({"command":"preview","run_id":id,"assignment_id":"../arbitrary"}),
             json!({"command":"apply","run_id":id,"preview_id":"unverified","request_id":"x"}),
-            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097)}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097),"target":target}),
         ] {
             let error = call("session_request", json!({"request":request})).unwrap_err();
             assert_eq!(error["code"], "invalid_request", "{error}");
@@ -234,6 +235,7 @@ mod tests {
             json!({"request":{"command":"inbox_revision","project_path":"/repo","observation_id":observation,"request_id":observation,"command_text":"anything"}}),
             json!({"request":{"command":"list","host":"elsewhere"}}),
             json!({"request":{"command":"list","version":1}}),
+            json!({"request":{"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"missing-target","text":"Goal data"}}),
             json!({"request":{"command":"start","request_id":"stable",
                 "issue":{"owner":"Example","repo":"Project","number":1,"url":"x"}}}),
         ] {

@@ -553,6 +553,7 @@ print(json.dumps(body))
         let request = || SessionRequest::Start {
             request_id: "uncertain".into(),
             task: Some("exact goal".into()),
+            scope: None,
             issue: None,
         };
         let result = exchange(request(), route.clone(), Some(binding.clone()), &state).unwrap();

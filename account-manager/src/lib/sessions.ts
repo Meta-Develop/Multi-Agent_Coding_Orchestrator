@@ -2,7 +2,8 @@ import { invoke } from '@tauri-apps/api/core'
 
 export type Issue = { owner: string; repo: string; number: number }
 export type StartRequest = { command: 'start'; request_id: string } & (
-  { task: string; issue?: never } | { issue: Issue; task?: never }
+  | { task: string; issue?: never }
+  | { issue: Issue; task?: never; scope?: PlanningAnswer }
 )
 export type SessionRequest =
   | StartRequest
@@ -23,6 +24,7 @@ export type SessionRequest =
       request_id: string
       assignment_id: string
       text: string
+      target: CorrectionTarget
     }
   | {
       command: 'answer'
@@ -93,10 +95,97 @@ export interface ActionOutcome {
   candidate_validation_status?: string
   native_status?: string
   preview_id?: string
+  native_run_id?: string | null
+  assignment_id?: string | null
+  action_id?: string | null
+  target?: CorrectionTarget | null
   steered?: boolean
   evidence_available?: boolean
   outcome?: string
 }
+export interface CorrectionTarget {
+  run_id: string
+  native_run_id: string
+  attempt: number
+  issue_sha256: string | null
+  snapshot_generation: string
+}
+export interface OperatorEvidence {
+  version: 1
+  progress: null | {
+    source: 'authenticated_checkpoint' | 'authenticated_final_report'
+    assignments: {
+      assignment_id: string
+      checkpoint_state: 'completed' | 'pending' | 'uncertain' | null
+      report_status: string | null
+    }[]
+  }
+  independent_review: {
+    assignment_id: string
+    auditor_id: string
+    qualified: boolean
+    status: string
+    rejection_kind: 'implementation_defect' | 'evidence_quality' | null
+    outcome: 'accept' | 'reject' | 'procedural_failure' | null
+  }[]
+  truncated: boolean
+}
+export interface CheckpointDenial {
+  version: 1
+  denial_id: string
+  retryability: 'not_retryable'
+  reason:
+    | {
+        family: 'resume_checkpoint'
+        denial: 'integrity_failure' | 'unsupported_lifecycle'
+      }
+    | { family: 'external_side_effect'; state: 'ambiguous' }
+  next_safe_operation:
+    'inspect_authenticated_checkpoint' | 'reconcile_external_side_effect'
+}
+export function validCorrectionTarget(t: CorrectionTarget): boolean {
+  return (
+    !!t &&
+    RUN_ID.test(t.run_id) &&
+    RUN_ID.test(t.native_run_id) &&
+    Number.isInteger(t.attempt) &&
+    t.attempt >= 1 &&
+    t.attempt <= 2147483647 &&
+    (t.issue_sha256 === null || /^[a-f0-9]{64}$/.test(t.issue_sha256)) &&
+    /^sg-[a-f0-9]{64}$/.test(t.snapshot_generation) &&
+    Object.keys(t).sort().join(',') ===
+      'attempt,issue_sha256,native_run_id,run_id,snapshot_generation'
+  )
+}
+export type CorrectionRequest = Extract<
+  SessionRequest,
+  { command: 'correction' }
+>
+function validCorrection(r: CorrectionRequest): boolean {
+  return (
+    !!r &&
+    r.command === 'correction' &&
+    Object.keys(r).sort().join(',') ===
+      'assignment_id,command,request_id,run_id,target,text' &&
+    ID.test(r.request_id) &&
+    ID.test(r.assignment_id) &&
+    validTask(r.text) &&
+    new TextEncoder().encode(r.text).length <= 4096 &&
+    validCorrectionTarget(r.target) &&
+    r.run_id === r.target.run_id
+  )
+}
+export function correctionSettled(
+  action: ActionOutcome | null | undefined,
+): boolean {
+  return (
+    !!action &&
+    action.evidence_available === true &&
+    ((action.steered === true && action.outcome === 'acknowledged') ||
+      ['refused', 'timed_out', 'lost_child'].includes(action.outcome ?? ''))
+  )
+}
+
 export interface SessionRun {
   run_id: string
   kind: 'task' | 'issue' | 'review' | 'planning_clarification'
@@ -104,6 +193,21 @@ export interface SessionRun {
   state: 'running' | 'exited' | 'failed' | 'stopped' | 'unknown'
   terminal: boolean
   native_run_id?: string
+  snapshot_generation?: string | null
+  correction_target?: CorrectionTarget | null
+  correction?: {
+    available: boolean
+    reason: 'native_live_registry' | 'no_verified_live_native_target'
+    assignments: {
+      assignment_id: string
+      eligible: boolean
+      reason:
+        | 'eligible_to_request_native_steering'
+        | 'unsupported_runtime_or_role'
+        | 'unverified_or_ambiguous_identity'
+      identity_sha256: string | null
+    }[]
+  } | null
   freshness?: 'saved_snapshot' | 'refreshed'
   observed_at?: number | null
   maco_observed_at?: number | null
@@ -139,6 +243,14 @@ export interface SessionRun {
     final_report_exists?: boolean | null
     source_report_success?: boolean | null
     runtime?: string | null
+    operator_evidence?: OperatorEvidence | null
+    resume_gate_denial?: CheckpointDenial | null
+    supported_next_action?:
+      | 'wait_for_native_status'
+      | 'resume_finalization'
+      | 'inspect_authenticated_checkpoint'
+      | 'reconcile_external_side_effect'
+      | 'inspect_final_report'
   }
 }
 export interface Capabilities {
@@ -299,6 +411,11 @@ export function readPending(): StartRequest | null {
   )
     throw new Error('invalid pending request')
   if (
+    p.scope !== undefined &&
+    (!p.issue || !validAnswer(p.scope as PlanningAnswer))
+  )
+    throw new Error('invalid pending scope')
+  if (
     typeof p.task === 'string' &&
     p.issue === undefined &&
     validTask(p.task)
@@ -314,7 +431,12 @@ export function readPending(): StartRequest | null {
     ) {
       const issue = { owner: i.owner, repo: i.repo, number: i.number }
       if (validIssue(issue))
-        return { command: 'start', request_id: p.request_id, issue }
+        return {
+          command: 'start',
+          request_id: p.request_id,
+          issue,
+          ...(p.scope ? { scope: p.scope as PlanningAnswer } : {}),
+        }
     }
   }
   throw new Error('invalid pending request')
@@ -402,7 +524,8 @@ export function rememberedAttempt(): Pick<
   }
 }
 // A journal entry prevents remount/reconnect from replaying a mutation. It stores
-// identity only: no correction text, answer task, diff, or issue contents.
+// identity only for older actions. Correction recovery also retains the exact
+// payload and service binding: replay must reconcile the original target.
 export function actionSubmitted(identity: string): boolean {
   const ids: unknown = JSON.parse(
     localStorage.getItem(`${ACTION}.sent`) ?? '[]',
@@ -415,7 +538,16 @@ export function actionSubmitted(identity: string): boolean {
     throw new Error('invalid action identities')
   return ids.includes(identity)
 }
-export function saveAction(request: MutationRequest, identity: string): void {
+export function saveAction(
+  request: MutationRequest,
+  identity: string,
+  binding?: SessionBinding | null,
+): void {
+  if (
+    request.command === 'correction' &&
+    (!validCorrection(request) || !validSessionBinding(binding))
+  )
+    throw new Error('unbound correction')
   const ids: string[] = JSON.parse(
     localStorage.getItem(`${ACTION}.sent`) ?? '[]',
   ) as string[]
@@ -429,6 +561,9 @@ export function saveAction(request: MutationRequest, identity: string): void {
       request_id: request.request_id,
       run_id: 'run_id' in request ? request.run_id : null,
       resolved: false,
+      ...(request.command === 'correction'
+        ? { correction: { request, binding } }
+        : {}),
     }),
   )
 }
@@ -437,6 +572,7 @@ export function readAction(): {
   request_id: string
   run_id: string
   resolved: boolean
+  correction?: { request: CorrectionRequest; binding: SessionBinding }
 } | null {
   actionSubmitted('') // Validate the bounded identity journal before allowing new work.
   const raw = localStorage.getItem(ACTION)
@@ -452,6 +588,21 @@ export function readAction(): {
     typeof p.resolved !== 'boolean'
   )
     throw new Error('invalid action journal')
+  if (p.correction !== undefined) {
+    const c = p.correction as {
+      request: CorrectionRequest
+      binding: SessionBinding
+    }
+    if (
+      p.command !== 'correction' ||
+      !c ||
+      !validSessionBinding(c.binding) ||
+      !validCorrection(c.request) ||
+      c.request.request_id !== p.request_id ||
+      c.request.run_id !== p.run_id
+    )
+      throw new Error('invalid correction recovery')
+  }
   return p as ReturnType<typeof readAction>
 }
 export function resolveAction(): void {
@@ -460,7 +611,11 @@ export function resolveAction(): void {
 }
 export function validAnswer(answer: PlanningAnswer): boolean {
   return (
-    answer.confirmed &&
+    !!answer &&
+    answer.confirmed === true &&
+    Array.isArray(answer.paths) &&
+    typeof answer.task === 'string' &&
+    typeof answer.verification_target === 'string' &&
     validTask(answer.task) &&
     new TextEncoder().encode(answer.task).length <= 4096 &&
     Array.from(answer.task).every(
@@ -472,6 +627,7 @@ export function validAnswer(answer: PlanningAnswer): boolean {
     answer.paths.includes(answer.verification_target) &&
     answer.paths.every(
       (p) =>
+        typeof p === 'string' &&
         /^[A-Za-z0-9_][A-Za-z0-9_./-]{0,1023}$/.test(p) &&
         p
           .split('/')
