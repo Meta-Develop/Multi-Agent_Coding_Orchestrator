@@ -39,6 +39,18 @@ jobs:
       - name: Run repository portability unit tests
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
+      - name: Run Python workbench service regressions on Linux disk
+        env:
+          TMPDIR: ${{ runner.temp }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          WORKBENCH_TEST_MACO: ""
+          WORKBENCH_TEST_PUBLIC_ISSUE: ""
+          WORKBENCH_QUESTIONS_LIVE_CONFIG: ""
+        run: >-
+          python3 -m unittest -v
+          scripts.tests.test_workbench_session scripts.tests.test_workbench_actions
+          scripts.tests.test_workbench_issues scripts.tests.test_workbench_questions
+
       - name: Run Linux library shard partition unit tests
         run: python3 -m unittest discover -s .github/scripts -p test_linux_ci_library_shards.py
 
