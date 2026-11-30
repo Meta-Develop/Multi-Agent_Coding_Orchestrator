@@ -2,7 +2,7 @@ import { useContext, useEffect, useRef, useState } from 'react'
 import { OverviewContext } from '@/App'
 import {
   actionSubmitted,
-  correctionSettled,
+  recordCorrectionReceipt,
   sameSessionBinding,
   validCorrectionTarget,
   validTask,
@@ -294,16 +294,18 @@ export default function SessionsActions({
         }
         throw cause
       }
-      // Never clear an unresolved journal from an uncertain service receipt.
-      if (
+      const matched =
         request.command === 'correction'
-          ? correctionSettled(response.action)
-          : response.action?.state !== 'dispatch_uncertain'
+          ? recordCorrectionReceipt(request, response.action)
+          : true
+      if (
+        request.command !== 'correction' &&
+        response.action?.state !== 'dispatch_uncertain'
       )
         resolveAction()
       if (epoch.current !== current) return
       setJournal({ action: readAction(), error: false })
-      if (response.action) setOutcome(response.action)
+      if (matched && response.action) setOutcome(response.action)
       if (request.command === 'review')
         setReviewRun(response.runs[0]?.run_id ?? null)
       else if (response.runs.length) accept(response)
@@ -317,13 +319,17 @@ export default function SessionsActions({
     void perform(async () => {
       try {
         const response = await send(recovery.request)
-        if (correctionSettled(response.action)) resolveAction()
+        const matched = recordCorrectionReceipt(
+          recovery.request,
+          response.action,
+        )
         if (epoch.current !== current) return
-        setOutcome(response.action ?? null)
+        setOutcome(matched ? (response.action ?? null) : null)
         setJournal({ action: readAction(), error: false })
         announce()
       } catch (cause) {
-        if (!sessionError(cause).ambiguous) resolveAction()
+        // A refusal of this reconciliation says nothing about whether the
+        // original correction was accepted. Keep its exact request recoverable.
         if (epoch.current === current)
           setJournal({ action: readAction(), error: false })
         throw cause
