@@ -73,6 +73,8 @@ mod tests {
             "workbench_projects",
             "workbench_worktrees",
             "workbench_enter",
+            "workbench_daily",
+            "workbench_daily_action",
             "add_account",
             "activate_account",
             "delete_account",
@@ -92,6 +94,17 @@ mod tests {
                 !error.to_string().contains("not found"),
                 "{command}: {error}"
             );
+        }
+        app.manage(coding_agent_manager_desktop_lib::workbench::WorkbenchState::default());
+        for (command, body) in [
+            ("workbench_daily", json!({"worktreeHandle":"expired"})),
+            (
+                "workbench_daily_action",
+                json!({"worktreeHandle":"expired", "action":"createTerminal"}),
+            ),
+        ] {
+            let error = call(command, body).unwrap_err();
+            assert_eq!(error["code"], "staleSelection", "{command}: {error}");
         }
         app.manage(coding_agent_manager_desktop_lib::session_routes::SessionState::default());
 

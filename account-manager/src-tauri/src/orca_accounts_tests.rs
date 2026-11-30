@@ -178,28 +178,42 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
     // Inspect the actual production registry, also compiled by desktop cargo check.
     // This runs in the headless fixture suite without constructing a GUI or authority.
     let source = include_str!("commands.rs");
+    let run = source.split("pub fn run() {").nth(1).unwrap();
+    assert!(run.contains("manage_native_states(app)"));
+    assert!(run.contains(".invoke_handler(invoke_handler())"));
+    assert_eq!(source.matches("tauri::generate_handler![").count(), 1);
     let setup = source
-        .split(".setup(|app| {")
+        .split("pub fn manage_native_states")
         .nth(1)
         .unwrap()
-        .split(".invoke_handler(")
+        .split("/// Start the desktop application.")
         .next()
         .unwrap();
     for state in [
         "WorkbenchState::default()",
         "OrcaAccountsState::default()",
-        "ManagedLaunchService::new(account_authority()?)",
-        "build_managed_login_service(account_authority()?)",
+        "SessionState::default()",
+        "ManagedLaunchService::lazy()",
+        "build_lazy_managed_login_service()",
     ] {
         assert!(setup.contains(state), "missing managed state: {state}");
     }
+    assert!(!setup.contains("account_authority()?"));
     let handler = source
         .split("tauri::generate_handler![")
         .nth(1)
         .unwrap()
-        .split("])")
+        .split(']')
         .next()
         .unwrap();
+    let commands: Vec<_> = handler
+        .lines()
+        .map(|line| line.trim().trim_end_matches(','))
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(commands.len(), 37);
+    let unique: std::collections::HashSet<_> = commands.iter().collect();
+    assert_eq!(unique.len(), commands.len(), "duplicate production command");
     for command in [
         "orca_accounts_commands::orca_accounts_runtimes",
         "orca_accounts_commands::orca_accounts_list",
@@ -213,6 +227,11 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "workbench_commands::workbench_projects",
         "workbench_commands::workbench_worktrees",
         "workbench_commands::workbench_enter",
+        "workbench_commands::workbench_daily",
+        "workbench_commands::workbench_daily_action",
+        "crate::session_client::session_request",
+        "crate::session_routes::session_routes",
+        "account_authority_state",
         "list_providers",
         "list_accounts",
         "add_account",
