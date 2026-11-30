@@ -153,12 +153,27 @@ SCOPE_CHROMIUM=/path/to/installed/chromium node --test tests/mobile-renderer.tes
 ORCA_ASAR_PATH=/path/to/installed/orca/resources/app.asar node --test tests/orca-contract.test.mjs
 ```
 
+On Windows PowerShell, use an installed or extracted portable Chromium executable:
+
+```powershell
+$env:SCOPE_CHROMIUM = 'C:\path\to\chrome.exe'
+node --test tests/mobile-renderer.test.mjs
+```
+
 The renderer test opens the **shipped** `src/scope/placeholder.html` entry in a
 headless Chromium with fixture API/stream responses. It checks 320, 390, 560 and
 1280 px layouts, live lifecycle changes, exact routes (including Unicode and
 duplicate run names), normal page navigation, reconnects, unavailable runs, HTTP
-failure and malformed inventory. It uses a temporary browser profile, blocks
-external DNS and never contacts a phone or Orca runtime. This verifies the real
+failure and malformed inventory. Exact-link replay waits at `about:blank` before
+returning to the saved URL, and checks that a new document and stream were created.
+Node 22's built-in WebSocket connects to Chromium's ephemeral loopback DevTools
+port (`--remote-debugging-port=0`, `--remote-debugging-address=127.0.0.1`), checked
+against `DevToolsActivePort` in a dedicated temporary profile. Browser shutdown
+has explicit timeouts. No browser sandbox is disabled; the environment must
+support Chromium's normal sandbox. The injected fixture is syntax-checked and
+smoke-tested even when the renderer check skips. The fixture supplies API/stream
+responses without credentials; the test blocks external DNS, uses no owner
+profile and never contacts a phone or Orca runtime. This verifies the real
 application renderer, not an isolated component. The embedded freshness and Rust
 Scope server regressions remain the checks for the normal HTTP entry.
 
