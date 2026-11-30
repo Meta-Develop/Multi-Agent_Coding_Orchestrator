@@ -126,6 +126,7 @@ class OperatorTests(unittest.TestCase):
         code, reply = self.correct(target)
         self.assertEqual(code, 0, reply)
         self.assertEqual(reply["result"]["outcome"], "delivered")
+        self.assertEqual(reply["result"]["assignment_id"], "worker-1")
         self.assertFalse(reply["result"]["steered"])
         # A foreign action/actor is not the receipt for this correction.
         self.evidence.append(dict(self.evidence[-1], actor_id="foreign", event="ack", outcome="acknowledged", steered=True))

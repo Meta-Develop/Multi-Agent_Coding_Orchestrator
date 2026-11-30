@@ -558,6 +558,89 @@
         "verification_target",
         "task"
       ]
+    },
+    "CorrectionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "native_run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "action_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "target": {
+          "$ref": "#/$defs/CorrectionTarget"
+        },
+        "state": {
+          "enum": [
+            "dispatch_uncertain",
+            "observed"
+          ]
+        },
+        "command_exit_code": {
+          "type": "integer"
+        },
+        "evidence_available": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "pending",
+            "delivered",
+            "acknowledged",
+            "refused",
+            "timed_out",
+            "lost_child",
+            "unknown"
+          ]
+        },
+        "steered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_id",
+        "native_run_id",
+        "assignment_id",
+        "action_id",
+        "target",
+        "state",
+        "evidence_available",
+        "outcome",
+        "steered"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "steered": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_available": {
+                "const": true
+              },
+              "outcome": {
+                "const": "acknowledged"
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }
