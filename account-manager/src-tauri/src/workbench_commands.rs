@@ -1,8 +1,8 @@
 //! Typed native entrypoints. Blocking CLI work stays off the webview thread.
 use crate::workbench::{
     Connection, DailyAction, DailyResult, DailySnapshot, EnterAction, Handoff,
-    ManagementDestination, ManagementHandoff, Project, ProjectInbox, RuntimeChoice, Service, WorkbenchError,
-    WorkbenchState, Worktree,
+    ManagementDestination, ManagementHandoff, Project, ProjectInbox, RuntimeChoice, Service,
+    WorkbenchError, WorkbenchState, Worktree,
 };
 
 async fn perform<T: Send + 'static>(
