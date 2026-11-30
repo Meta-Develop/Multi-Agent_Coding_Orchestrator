@@ -448,3 +448,28 @@ fn disconnected_terminal_cannot_be_returned_to_even_with_unchanged_binding() {
         );
     }
 }
+
+#[test]
+fn acknowledged_creation_does_not_hide_cleanup_timeout_from_status_probe() {
+    let mut service = setup(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (
+            Operation::DailyCreate(DailyAction::CreateTerminal, format!("wt2:local:{IDENTITY}")),
+            json(
+                value!({"result":{"terminal":{"handle":"term_created","worktreeId":TREE,
+                "executionHostId":"local","surface":"background"}}}),
+            ),
+        ),
+        (
+            Operation::Status,
+            Err(error("timeout", "cleanup could not be verified")),
+        ),
+    ]);
+    let handle = connect_tree(&mut service);
+    assert_eq!(
+        service
+            .daily_action(&handle, DailyAction::CreateTerminal, None)
+            .unwrap_err(),
+        error("timeout", "cleanup could not be verified")
+    );
+}

@@ -30,7 +30,7 @@ const errors: Record<WorkbenchErrorCode, string> = {
   unavailable:
     'The installed native Orca CLI is unavailable. Start Orca and reconnect.',
   timeout:
-    'Orca did not finish. The worktree may have opened; check Orca before retrying.',
+    'Orca did not finish or CLI cleanup could not be verified. The action may have taken effect and the desktop may remain open; check Orca before retrying.',
   cliFailed:
     'Orca could not complete the request. Check that Orca is running and refresh.',
   disconnected: 'Connect an installed Orca runtime first.',
@@ -161,13 +161,13 @@ export default function Workbench() {
     }
   }
 
-  async function connect() {
+  async function connect(action?: 'openOrca') {
     setVersion(null)
     setDesktop(null)
     setProjects([])
     setProjectHandle('')
     clearTrees()
-    const connection = await workbenchConnect(runtimeId)
+    const connection = await workbenchConnect(runtimeId, action)
     if (!alive.current) return
     setVersion(connection.version)
     setDesktop(connection.desktop)
@@ -361,6 +361,28 @@ export default function Workbench() {
         >
           {version ? 'Reconnect' : 'Connect'}
         </button>
+        {!version && (
+          <>
+            <button
+              className="btn"
+              disabled={busy || !runtimeId}
+              onClick={() =>
+                void perform(
+                  'Launching installed Orca and verifying its window…',
+                  () => connect('openOrca'),
+                )
+              }
+            >
+              Launch Orca and connect
+            </button>
+            <p className="text-sm text-ink-muted">
+              Launches the installed Orca desktop with its default profile,
+              including first startup. Orca manages that desktop; Workbench does
+              not stop it on failure or timeout. Connection requires Orca to
+              report an available window.
+            </p>
+          </>
+        )}
         {version && (
           <p className="text-sm">Connected · Orca {version} · local only</p>
         )}
@@ -463,8 +485,10 @@ export default function Workbench() {
               <p className="text-sm text-ink-muted">
                 Activate selects the worktree in Orca’s runtime. A headless
                 runtime has no desktop window; activation alone does not open an
-                editor. Open Orca explicitly requests the installed desktop when
-                supported and verifies its window status.
+                editor. Open Orca launches the installed desktop with its
+                default profile and verifies its window status before
+                activation. Orca manages the desktop; it can remain open after
+                failure or timeout.
               </p>
               <button
                 className="btn btn-primary"

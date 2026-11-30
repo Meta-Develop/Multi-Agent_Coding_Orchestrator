@@ -495,7 +495,7 @@ impl Service {
                 Kind::Agent | Kind::Reference => {
                     return Ok(DailyResult {
                         outcome: "workspaceHandoff",
-                        desktop: self.desktop_status().unwrap_or_default(),
+                        desktop: self.desktop_status_after_action()?,
                         opened: None,
                         skipped: None,
                     })
@@ -580,7 +580,7 @@ impl Service {
         };
         Ok(DailyResult {
             outcome,
-            desktop: self.desktop_status().unwrap_or_default(),
+            desktop: self.desktop_status_after_action()?,
             opened,
             skipped,
         })
