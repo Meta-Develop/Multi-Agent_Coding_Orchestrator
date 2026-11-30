@@ -7,9 +7,9 @@ use std::{
     os::windows::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle},
-        process::{CommandExt, ExitStatusExt},
+        process::ExitStatusExt,
     },
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus},
     ptr,
 };
 use windows_sys::Win32::{
@@ -47,8 +47,14 @@ impl Drop for Handle {
 pub(super) struct OwnedChild {
     process: Handle,
     pub(super) stdout: Option<File>,
+    #[cfg(test)]
+    id: u32,
 }
 impl OwnedChild {
+    #[cfg(test)]
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match unsafe { WaitForSingleObject(self.process.0, 0) } {
             WAIT_TIMEOUT => Ok(None),
@@ -117,73 +123,20 @@ impl Job {
         let writer = inheritable(write.0)?;
         let null = OpenOptions::new().read(true).write(true).open("NUL")?;
         let null = inheritable(null.as_raw_handle().cast())?;
-        let handles = [writer.0, null.0];
-        let jobs = [self.handle.0];
-        let mut attributes = Attributes::new(2)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
-        let mut startup = STARTUPINFOEXW::default();
-        startup.StartupInfo.cb = size_of_val(&startup) as u32;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = null.0;
-        startup.StartupInfo.hStdOutput = writer.0;
-        startup.StartupInfo.hStdError = null.0;
-        startup.lpAttributeList = attributes.raw();
-        let program = wide(command.get_program())?;
-        let mut argv = quote(command.get_program())?;
-        for argument in command.get_args() {
-            argv.push(b' ' as u16);
-            argv.extend(quote(argument)?);
-        }
-        argv.push(0);
-        // Commands are built privately with an explicit, cleared environment.
-        // Do not re-import PATH, Node/Electron flags, profile or launch overrides.
-        let mut environment = Vec::new();
-        for (key, value) in command.get_envs() {
-            if let Some(value) = value {
-                environment.extend(wide(key)?.into_iter().filter(|c| *c != 0));
-                environment.push(b'=' as u16);
-                environment.extend(wide(value)?);
-            }
-        }
-        environment.push(0);
-        if environment.len() == 1 {
-            environment.push(0);
-        }
-        let directory = command
-            .get_current_dir()
-            .map(|p| wide(p.as_os_str()))
-            .transpose()?;
-        let mut info = PROCESS_INFORMATION::default();
-        if unsafe {
-            CreateProcessW(
-                program.as_ptr(),
-                argv.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                CREATE_NO_WINDOW
-                    | CREATE_NEW_PROCESS_GROUP
-                    | CREATE_UNICODE_ENVIRONMENT
-                    | EXTENDED_STARTUPINFO_PRESENT,
-                environment.as_ptr().cast(),
-                directory.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
-                &startup.StartupInfo,
-                &mut info,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let process = Handle(info.hProcess);
-        drop(Handle(info.hThread));
-        // Transfer just the pipe's read handle to the same-thread bounded reader.
+        let mut child = create_child(
+            command,
+            writer.0,
+            null.0,
+            Some(self.handle.0),
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+        )?;
+        // The parent must retain no writer while reading through EOF.
+        drop(writer);
+        drop(write);
         let stdout = unsafe { File::from_raw_handle(read.0.cast()) };
         std::mem::forget(read);
-        Ok(OwnedChild {
-            process,
-            stdout: Some(stdout),
-        })
+        child.stdout = Some(stdout);
+        Ok(child)
     }
 
     pub(super) fn terminate(&self) -> io::Result<()> {
@@ -214,16 +167,98 @@ impl Job {
     }
 }
 
+// Both creation paths restrict inheritance. Stdio::null on std::Command alone
+// still inherits other inheritable handles, including a concurrent CLI writer.
+fn create_child(
+    command: &Command,
+    writer: HANDLE,
+    null: HANDLE,
+    job: Option<HANDLE>,
+    flags: u32,
+) -> io::Result<OwnedChild> {
+    let handles = [writer, null];
+    let jobs = [job.unwrap_or(ptr::null_mut())];
+    let mut attributes = Attributes::new(if job.is_some() { 2 } else { 1 })?;
+    attributes.set(
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        &handles[..if writer == null { 1 } else { 2 }],
+    )?;
+    if job.is_some() {
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+    }
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of_val(&startup) as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = null;
+    startup.StartupInfo.hStdOutput = writer;
+    startup.StartupInfo.hStdError = null;
+    startup.lpAttributeList = attributes.raw();
+    let program = wide(command.get_program())?;
+    let mut argv = quote(command.get_program())?;
+    for argument in command.get_args() {
+        argv.push(b' ' as u16);
+        argv.extend(quote(argument)?);
+    }
+    argv.push(0);
+    // Commands are built privately with an explicit, cleared environment.
+    // Do not re-import PATH, Node/Electron flags, profile or launch overrides.
+    let mut environment = Vec::new();
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            environment.extend(wide(key)?.into_iter().filter(|c| *c != 0));
+            environment.push(b'=' as u16);
+            environment.extend(wide(value)?);
+        }
+    }
+    environment.push(0);
+    if environment.len() == 1 {
+        environment.push(0);
+    }
+    let directory = command
+        .get_current_dir()
+        .map(|p| wide(p.as_os_str()))
+        .transpose()?;
+    let mut info = PROCESS_INFORMATION::default();
+    if unsafe {
+        CreateProcessW(
+            program.as_ptr(),
+            argv.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            flags | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment.as_ptr().cast(),
+            directory.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let process = Handle(info.hProcess);
+    drop(Handle(info.hThread));
+    Ok(OwnedChild {
+        process,
+        stdout: None,
+        #[cfg(test)]
+        id: info.dwProcessId,
+    })
+}
+
 // Separate from CLI jobs: ordinary first-party desktop launch, no custom
 // arguments, inherited pipes or claims about the desktop's process tree.
 // Production supplies only the verified installation-paired Orca.exe command.
-pub(super) fn launch_desktop(command: &mut Command) -> io::Result<Child> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
-        .spawn()
+pub(super) fn launch_desktop(command: &mut Command) -> io::Result<OwnedChild> {
+    let null = OpenOptions::new().read(true).write(true).open("NUL")?;
+    let null = inheritable(null.as_raw_handle().cast())?;
+    create_child(
+        command,
+        null.0,
+        null.0,
+        None,
+        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
+    )
 }
 
 fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
@@ -297,7 +332,7 @@ impl Attributes {
     fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.0.as_mut_ptr().cast()
     }
-    fn set<T>(&mut self, key: u32, value: &T) -> io::Result<()> {
+    fn set<T: ?Sized>(&mut self, key: u32, value: &T) -> io::Result<()> {
         if unsafe {
             UpdateProcThreadAttribute(
                 self.raw(),
