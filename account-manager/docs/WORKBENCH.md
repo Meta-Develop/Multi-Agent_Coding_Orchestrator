@@ -155,15 +155,44 @@ since libuv's detached spawn does not request job breakaway. The native Windows
 launcher also starts an interpreter child. Cleanup first kills/reaps only our
 launcher, then takes a process snapshot and adopts its remaining direct CLI
 child into the invocation job before terminating it. Snapshot parent PIDs are
-only discovery hints. Before adoption, `GetProcessId`, `GetProcessTimes`, and
-`ProcessBasicInformation` must agree through the same retained candidate handle:
-its parent must be our launcher and its creation time must be strictly later
-than the launcher's recorded creation time. The still-open launcher handle must
-also match its recorded PID and creation time. This rejects an older orphan
-whose parent PID was recycled before our launcher started, as well as a recycled
-snapshot PID belonging to another parent. Missing identities, equal creation
-times, or native query failures grant no authority; cleanup verification fails
-with the timeout warning.
+only discovery hints. Before adoption, `GetProcessId`, `ProcessSequenceNumber`
+and `ProcessBasicInformation` must agree through the same retained candidate
+handle: its parent must be our launcher and its kernel sequence must be strictly
+greater than the launcher's recorded sequence. The still-open launcher handle
+must also match its recorded PID and sequence. That handle pins the launcher PID
+through cleanup, while the sequence rejects older orphans carrying a parent PID
+recycled before this launch. UTC creation timestamps are not used: after clock
+rollback an older orphan can have a later timestamp than our launcher, and a new
+child can have an earlier timestamp. Parent PID and wall-clock ordering cannot
+prove ownership.
+
+The handle query uses `NtQueryInformationProcess`, information class 92, an
+eight-byte `ULONGLONG`, on Windows supporting `ProcessSequenceNumber` (Windows
+10 RS4 / 1803 onward). This is an internal native API, not a Win32 compatibility
+guarantee. The primary implementation references are System Informer's
+[query definition](https://github.com/winsiderss/phnt/blob/master/ntpsapi.h)
+and [kernel sequence definition](https://github.com/winsiderss/phnt/blob/master/ntexapi.h),
+which describes a unique, monotonically increasing number assigned at process
+creation; its [parent validation](https://github.com/winsiderss/systeminformer/blob/master/SystemInformer/proctree.c)
+also uses sequence ordering. Microsoft's newer
+[system process query](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation)
+documents sequence identity for PID reuse detection, but uniqueness alone is
+not the ordering guarantee used here. We do not use that system-wide NT query.
+Native qualification must verify sequence ordering and stability with the
+child-only fixture below on supported target builds.
+
+Open requires a successful, complete, nonzero sequence query before resuming
+its suspended launcher. An unsupported query fails before any breakaway child
+can run. Ordinary commands do not require sequence queries and retain their
+default job containment. During cleanup, unavailable identities, equal
+sequences, inconsistent handles or native query failures grant no authority;
+cleanup verification fails with the timeout warning. A proven older candidate
+or a different parent is unrelated and left alone. Discovery takes one snapshot,
+checks the shared two-second monotonic cleanup deadline on every entry, and
+does not retry after an incomplete collection once the owned job is emptied.
+Already adopted children are terminated even if a later candidate cannot be
+verified. Retained stdout handles are disposed on cleanup without an IO worker
+or an EOF wait.
 Adoption uses that verified handle without reopening the PID, and the job owns
 the interpreter until termination and empty-job polling complete. The GUI is a
 child of that interpreter and is never adopted. That intended new
@@ -190,14 +219,25 @@ Open. The sentinel has no fixed lifetime and is killed/reaped by its own guard.
 Readiness files are published by atomic rename. Fake descendants and the GUI
 wait for their private fixture stop signal or directory removal, so their
 lifetime cannot expire during a slow suite. Test guards release them on failure.
-Portable identity predicates cover an older candidate retaining a recycled
-parent PID, equal/unknown creation times, launcher PID reuse, mismatched handles,
-and unavailable identities. The Windows-only
+Portable identity predicates cover wall-clock rollback in both directions,
+equal UTC timestamps, an older candidate retaining a recycled parent PID,
+equal/zero/missing sequences, launcher PID reuse, mismatched handles, and
+unsupported, incomplete or failed native query results. The Windows-only
 `windows_open_cleans_owned_interpreter_and_preserves_detached_gui` fixture keeps
 its interpreter alive after launcher success or failure, and also exercises
-timeout and injected read failure. It retains native handles before permitting
-launcher exit, verifies interpreter termination and GUI-surrogate survival, then
-releases the GUI through private fixture IPC. Windows test builds exclude both
+timeout, inherited-pipe timeout and injected read failure. It retains native
+handles before permitting launcher exit, independently checks the fixture's
+published parent/child topology against strictly increasing native sequences,
+checks sequence stability after termination, verifies interpreter termination
+and GUI-surrogate survival, then releases the GUI through private fixture IPC.
+`windows_open_never_adopts_candidates_with_unproven_sequence_evidence` injects
+unavailable/equal/mismatched and older-orphan evidence on fixture-only handles:
+unproven candidates survive and unresolved cleanup reports an error, including
+after a successful launcher exit. A late query failure also verifies disposal
+of an already adopted interpreter while preserving the GUI.
+Repeated-cleanup coverage ensures that disposal retains an unresolved result
+without another discovery pass, including from `Drop`.
+Windows test builds exclude both
 process and thread enumeration; candidate discovery accepts only private fixture
 PIDs. Post-cleanup Windows assertions wait on retained handles, never reopen PIDs.
 No regression test calls Orca or reads real account/session data.

@@ -1,5 +1,8 @@
 //! Native handles bind every ownership decision to a particular process lifetime.
-use super::{owns_interpreter, InterpreterIdentity, ProcessIdentity};
+use super::{
+    interpreter_ownership, process_sequence_identity, InterpreterIdentity, InterpreterOwnership,
+    ProcessIdentity,
+};
 use std::{
     io,
     mem::size_of,
@@ -8,9 +11,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-    },
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
@@ -20,10 +21,9 @@ use windows_sys::Win32::{
             JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
         Threading::{
-            GetProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject,
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            GetProcessId, OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_BASIC_INFORMATION,
+            PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
     },
 };
@@ -54,7 +54,11 @@ pub(super) struct Job {
     // published by their private launcher/interpreter fixture.
     #[cfg(test)]
     pub(super) candidate_source: Option<Box<dyn Fn() -> io::Result<Vec<u32>>>>,
+    #[cfg(test)]
+    pub(super) candidate_identity: Option<CandidateIdentitySource>,
 }
+#[cfg(test)]
+type CandidateIdentitySource = Box<dyn Fn(HANDLE) -> io::Result<InterpreterIdentity>>;
 impl Job {
     pub(super) fn prepare(command: &mut Command, explicit_open: bool) -> io::Result<Self> {
         // Prevent descendants escaping between spawn and job assignment.
@@ -69,6 +73,8 @@ impl Job {
             launcher: None,
             #[cfg(test)]
             candidate_source: None,
+            #[cfg(test)]
+            candidate_identity: None,
         };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -96,11 +102,16 @@ impl Job {
 
     pub(super) fn attach_and_resume(&mut self, child: &Child) -> io::Result<()> {
         let process = child.as_raw_handle().cast();
-        let identity = process_identity(process)?;
-        if identity.pid != child.id() {
-            return Err(io::Error::other("launcher handle identity mismatch"));
+        if self.explicit_open {
+            // Require the sequence query before allowing any breakaway child.
+            // Unsupported hosts fail while our direct child is still suspended;
+            // ordinary commands only require their default job containment.
+            let identity = process_identity(process)?;
+            if identity.pid != child.id() {
+                return Err(io::Error::other("launcher handle identity mismatch"));
+            }
+            self.launcher = Some(identity);
         }
-        self.launcher = Some(identity);
         if unsafe { AssignProcessToJobObject(self.handle.0, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -138,6 +149,14 @@ impl Job {
         if !self.explicit_open {
             return Ok(());
         }
+        let collected = self.collect_candidates(launcher, deadline);
+        // Even incomplete discovery must dispose of already adopted children.
+        // Unproven candidates remain outside the job and are never targeted.
+        let terminated = self.terminate();
+        collected.and(terminated)
+    }
+
+    fn collect_candidates(&self, launcher: &Child, deadline: std::time::Instant) -> io::Result<()> {
         let expected = self
             .launcher
             .ok_or_else(|| io::Error::other("missing launcher identity"))?;
@@ -176,14 +195,19 @@ impl Job {
                 };
             }
             let process = Handle(raw);
+            #[cfg(not(test))]
             let identity = interpreter_identity(process.0)?;
-            if identity.parent_pid == expected.pid && identity.process.created == expected.created {
-                // Equal timestamps cannot prove creation order. Leave the
-                // process untouched and do not claim verified cleanup.
-                return Err(io::Error::other("ambiguous interpreter creation time"));
-            }
-            if !owns_interpreter(expected, Some(launcher_identity), pid, Some(identity)) {
-                return Ok(());
+            #[cfg(test)]
+            let identity = match &self.candidate_identity {
+                Some(query) => query(process.0)?,
+                None => interpreter_identity(process.0)?,
+            };
+            match interpreter_ownership(expected, Some(launcher_identity), pid, Some(identity)) {
+                InterpreterOwnership::Unrelated => return Ok(()),
+                InterpreterOwnership::Unresolved => {
+                    return Err(io::Error::other("unresolved interpreter ownership"));
+                }
+                InterpreterOwnership::Owned => {}
             }
             if running(process.0)? {
                 // Adopt only the proven NEW direct CLI child, through the
@@ -197,8 +221,7 @@ impl Job {
                 }
             }
             Ok(())
-        })?;
-        self.terminate()
+        })
     }
 
     #[cfg(not(test))]
@@ -275,37 +298,44 @@ impl Job {
     }
 }
 
-fn process_identity(process: HANDLE) -> io::Result<ProcessIdentity> {
+pub(super) fn process_identity(process: HANDLE) -> io::Result<ProcessIdentity> {
     let pid = unsafe { GetProcessId(process) };
     if pid == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut created = FILETIME::default();
-    let mut exited = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if created == 0 {
-        return Err(io::Error::other("unavailable process creation time"));
-    }
-    Ok(ProcessIdentity { pid, created })
+    // ProcessSequenceNumber (92), ULONGLONG, Windows 10 RS4 and later.
+    // phnt's ntpsapi.h defines the handle query; its ntexapi.h documents the
+    // kernel sequence as unique and monotonically increasing at creation.
+    // See WORKBENCH.md for sources and the child-only native qualification.
+    // Do not fall back to UTC GetProcessTimes or parent PID on any failure.
+    let mut sequence = 0u64;
+    let mut returned = 0;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            92,
+            ptr::from_mut(&mut sequence).cast(),
+            size_of::<u64>() as u32,
+            &mut returned,
+        )
+    };
+    process_sequence_identity(pid, status, returned, sequence)
 }
 
-fn interpreter_identity(process: HANDLE) -> io::Result<InterpreterIdentity> {
+pub(super) fn interpreter_identity(process: HANDLE) -> io::Result<InterpreterIdentity> {
     let identity = process_identity(process)?;
     let mut info = PROCESS_BASIC_INFORMATION::default();
+    let mut returned = 0;
     if unsafe {
         NtQueryInformationProcess(
             process,
             0,
             ptr::from_mut(&mut info).cast(),
             size_of::<PROCESS_BASIC_INFORMATION>() as u32,
-            ptr::null_mut(),
+            &mut returned,
         )
-    } < 0
+    } != 0
+        || returned != size_of::<PROCESS_BASIC_INFORMATION>() as u32
     {
         return Err(io::Error::other("cannot verify owned interpreter parent"));
     }

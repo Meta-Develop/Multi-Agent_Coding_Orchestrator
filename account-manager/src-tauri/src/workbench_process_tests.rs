@@ -1,92 +1,97 @@
 use super::*;
 use std::{fs, io::Write, path::PathBuf};
 
-fn identity(pid: u32, created: u64) -> ProcessIdentity {
-    ProcessIdentity { pid, created }
+fn identity(pid: u32, sequence: u64) -> ProcessIdentity {
+    ProcessIdentity { pid, sequence }
 }
 
-fn interpreter(pid: u32, parent_pid: u32, created: u64) -> InterpreterIdentity {
+fn interpreter(pid: u32, parent_pid: u32, sequence: u64) -> InterpreterIdentity {
     InterpreterIdentity {
-        process: identity(pid, created),
+        process: identity(pid, sequence),
         parent_pid,
     }
 }
 
 #[test]
-fn interpreter_identity_requires_creation_after_this_launcher() {
+fn process_sequence_query_requires_complete_success_without_fallback() {
+    assert_eq!(
+        process_sequence_identity(40, 0, 8, 200).unwrap(),
+        identity(40, 200)
+    );
+    for (pid, status, returned, sequence) in [
+        (0, 0, 8, 200),
+        (40, -1, 8, 200), // unsupported class / denied / other NT failure
+        (40, 1, 8, 200),  // unexpected informational status
+        (40, 0, 0, 200),
+        (40, 0, 4, 200),
+        (40, 0, 16, 200),
+        (40, 0, 8, 0),
+    ] {
+        assert!(process_sequence_identity(pid, status, returned, sequence).is_err());
+    }
+}
+
+#[test]
+fn interpreter_ownership_uses_kernel_order_across_wall_clock_rollback() {
     let launcher = identity(40, 200);
-    for (created, expected) in [(100, false), (200, false), (201, true)] {
+    // An older orphan can have a LATER UTC creation time after clock rollback.
+    // A true new child can have an EARLIER (or equal) UTC creation time.
+    // These wall-clock samples are deliberately excluded from authority.
+    for (launcher_utc, candidate_utc, sequence, expected) in [
+        (100, 300, 100, InterpreterOwnership::Unrelated),
+        (300, 100, 201, InterpreterOwnership::Owned),
+        (300, 300, 201, InterpreterOwnership::Owned),
+        (100, 300, 200, InterpreterOwnership::Unresolved),
+        (300, 100, 0, InterpreterOwnership::Unresolved),
+    ] {
         assert_eq!(
-            owns_interpreter(
+            interpreter_ownership(
                 launcher,
                 Some(launcher),
                 41,
-                Some(interpreter(41, 40, created))
+                Some(interpreter(41, 40, sequence))
             ),
             expected,
-            "older orphan with recycled parent PID / ambiguous time / new child: {created}"
+            "UTC launcher={launcher_utc}, candidate={candidate_utc}, sequence={sequence}"
         );
     }
 }
 
 #[test]
-fn interpreter_identity_rejects_reusable_pids_and_handle_mismatches() {
+fn interpreter_ownership_rejects_reusable_pids_and_handle_mismatches() {
     let launcher = identity(40, 200);
     let child = interpreter(41, 40, 300);
-    assert!(!owns_interpreter(
-        launcher,
-        Some(identity(40, 100)),
-        41,
-        Some(child)
-    ));
-    assert!(!owns_interpreter(
-        launcher,
-        Some(identity(39, 200)),
-        41,
-        Some(child)
-    ));
-    assert!(!owns_interpreter(launcher, Some(launcher), 42, Some(child)));
-    assert!(!owns_interpreter(
-        launcher,
-        Some(launcher),
-        41,
-        Some(interpreter(41, 39, 300))
-    ));
-    assert!(!owns_interpreter(
-        launcher,
-        Some(launcher),
-        40,
-        Some(interpreter(40, 40, 300))
-    ));
+    for (launcher_handle, pid, candidate) in [
+        (Some(identity(40, 100)), 41, Some(child)),
+        (Some(identity(39, 200)), 41, Some(child)),
+        (Some(launcher), 42, Some(child)),
+        (Some(launcher), 40, Some(interpreter(40, 40, 300))),
+        (None, 41, Some(child)),
+        (Some(launcher), 41, None),
+        (Some(launcher), 0, Some(interpreter(0, 40, 300))),
+        (Some(launcher), 41, Some(interpreter(41, 40, 0))),
+        (Some(launcher), 41, Some(interpreter(41, 39, 200))),
+    ] {
+        assert_eq!(
+            interpreter_ownership(launcher, launcher_handle, pid, candidate),
+            InterpreterOwnership::Unresolved,
+        );
+    }
+    assert_eq!(
+        interpreter_ownership(launcher, Some(launcher), 41, Some(interpreter(41, 39, 300))),
+        InterpreterOwnership::Unrelated,
+    );
 }
 
 #[test]
-fn interpreter_identity_fails_closed_when_handles_or_times_are_unavailable() {
-    let launcher = identity(40, 200);
+fn interpreter_ownership_fails_closed_when_launcher_identity_is_unavailable() {
     let child = interpreter(41, 40, 300);
-    assert!(!owns_interpreter(launcher, None, 41, Some(child)));
-    assert!(!owns_interpreter(launcher, Some(launcher), 41, None));
-    let unknown = identity(40, 0);
-    assert!(!owns_interpreter(unknown, Some(unknown), 41, Some(child)));
-    assert!(!owns_interpreter(
-        launcher,
-        Some(launcher),
-        41,
-        Some(interpreter(41, 40, 0))
-    ));
-    let unknown = identity(0, 200);
-    assert!(!owns_interpreter(
-        unknown,
-        Some(unknown),
-        41,
-        Some(interpreter(41, 0, 300))
-    ));
-    assert!(!owns_interpreter(
-        launcher,
-        Some(launcher),
-        0,
-        Some(interpreter(0, 40, 300))
-    ));
+    for unknown in [identity(40, 0), identity(0, 200)] {
+        assert_eq!(
+            interpreter_ownership(unknown, Some(unknown), 41, Some(child)),
+            InterpreterOwnership::Unresolved,
+        );
+    }
 }
 
 fn fixture_command(mode: &str, directory: &Path) -> Command {
@@ -149,7 +154,7 @@ fn native_fixture() {
             &directory,
         )
         .stdin(Stdio::null())
-        .stdout(if owned_mode.is_some() {
+        .stdout(if owned_mode.is_some() && owned_mode != Some("inherited") {
             Stdio::null()
         } else {
             Stdio::inherit()
@@ -171,7 +176,7 @@ fn native_fixture() {
                 thread::sleep(POLL);
             }
             match outcome {
-                "success" => std::process::exit(0),
+                "success" | "inherited" => std::process::exit(0),
                 "failed" => std::process::exit(7),
                 "timeout" | "read-error" => {}
                 _ => panic!("unknown owned fixture mode"),
@@ -416,16 +421,28 @@ struct FixtureProcess(std::os::windows::io::OwnedHandle);
 impl FixtureProcess {
     fn open(pid: u32) -> Self {
         use std::os::windows::io::FromRawHandle;
-        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
         // Only fixture-published PIDs. Retain the handle before the launcher
         // proceeds; future assertions never reopen a potentially reused PID.
-        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
         assert!(
             !raw.is_null(),
             "open fixture handle: {}",
             io::Error::last_os_error()
         );
         Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(raw.cast()) })
+    }
+
+    fn identity(&self) -> ProcessIdentity {
+        use std::os::windows::io::AsRawHandle;
+        windows::process_identity(self.0.as_raw_handle().cast()).unwrap()
+    }
+
+    fn interpreter(&self) -> InterpreterIdentity {
+        use std::os::windows::io::AsRawHandle;
+        windows::interpreter_identity(self.0.as_raw_handle().cast()).unwrap()
     }
 
     fn running(&self) -> bool {
@@ -453,8 +470,10 @@ impl FixtureProcess {
 #[cfg(windows)]
 #[test]
 fn windows_open_cleans_owned_interpreter_and_preserves_detached_gui() {
+    use std::os::windows::io::AsRawHandle;
     for (mode, expected) in [
         ("launcher-owned-success", None),
+        ("launcher-owned-inherited", Some("timeout")),
         ("launcher-owned-timeout", Some("timeout")),
         ("launcher-owned-failed", Some("cliFailed")),
         ("launcher-owned-read-error", Some("cliFailed")),
@@ -462,6 +481,7 @@ fn windows_open_cleans_owned_interpreter_and_preserves_detached_gui() {
         let directory = tempfile::tempdir().unwrap();
         let stop = StopFixture::new(directory.path());
         let owned = owned_open_fixture(mode, directory.path());
+        let launcher = windows::process_identity(owned.child.as_raw_handle().cast()).unwrap();
         let mut handles = None;
         let start = Instant::now();
         let result = finish_invocation(owned, start + Duration::from_secs(3), |stdout, buffer| {
@@ -476,7 +496,14 @@ fn windows_open_cleans_owned_interpreter_and_preserves_detached_gui() {
                 let helper = FixtureProcess::open(interpreter);
                 let gui = FixtureProcess::open(descendant(directory.path()));
                 assert!(helper.running() && gui.running());
-                handles = Some((helper, gui));
+                // Qualify native sequence ordering and parent evidence against
+                // independent fixture IPC while all exact handles are live.
+                let helper_identity = helper.interpreter();
+                assert_eq!(helper_identity.parent_pid, launcher.pid);
+                assert!(helper_identity.process.sequence > launcher.sequence);
+                assert_eq!(gui.interpreter().parent_pid, helper_identity.process.pid);
+                assert!(gui.identity().sequence > helper_identity.process.sequence);
+                handles = Some((helper, gui, helper_identity.process));
                 publish(directory.path(), "observed", "observed");
             }
             if handles.is_some() && mode.ends_with("read-error") {
@@ -494,10 +521,89 @@ fn windows_open_cleans_owned_interpreter_and_preserves_detached_gui() {
             start.elapsed() < Duration::from_secs(7),
             "bounded Open: {mode}"
         );
-        let (helper, gui) = handles.expect("fixture handles captured before launcher exit");
+        let (helper, gui, helper_identity) =
+            handles.expect("fixture handles captured before launcher exit");
         helper.assert_stopped();
+        assert_eq!(helper.identity(), helper_identity, "identity survives exit");
         assert!(gui.running(), "detached GUI surrogate must survive: {mode}");
         drop(stop); // Only private fixture IPC releases the GUI.
+        gui.assert_stopped();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_open_never_adopts_candidates_with_unproven_sequence_evidence() {
+    use std::os::windows::io::AsRawHandle;
+    for fault in [
+        "missing",
+        "equal",
+        "wrong-handle",
+        "older-orphan",
+        "after-adoption",
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let stop = StopFixture::new(directory.path());
+        let mut owned = owned_open_fixture("launcher-owned-success", directory.path());
+        let launcher = windows::process_identity(owned.child.as_raw_handle().cast()).unwrap();
+        // Only private fixture handles are queried. Inject data faults after a
+        // native query to exercise the actual adoption/termination boundary.
+        owned.job.candidate_identity = Some(Box::new(move |handle| {
+            let mut candidate = windows::interpreter_identity(handle)?;
+            if fault == "after-adoption" && candidate.parent_pid != launcher.pid {
+                return Err(io::Error::other("later candidate query unavailable"));
+            }
+            if candidate.parent_pid == launcher.pid {
+                match fault {
+                    "missing" => return Err(io::Error::other("sequence query unavailable")),
+                    "equal" => candidate.process.sequence = launcher.sequence,
+                    "wrong-handle" => candidate.process.pid = launcher.pid,
+                    "older-orphan" => candidate.process.sequence = launcher.sequence - 1,
+                    "after-adoption" => {}
+                    _ => unreachable!(),
+                }
+            }
+            Ok(candidate)
+        }));
+        let mut handles = None;
+        let start = Instant::now();
+        let result = finish_invocation(owned, start + Duration::from_secs(3), |stdout, buffer| {
+            if handles.is_none()
+                && directory.path().join("ready").exists()
+                && directory.path().join("interpreter").exists()
+            {
+                let pid = fs::read_to_string(directory.path().join("interpreter"))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                handles = Some((
+                    FixtureProcess::open(pid),
+                    FixtureProcess::open(descendant(directory.path())),
+                ));
+                publish(directory.path(), "observed", "observed");
+            }
+            read_ready(stdout, buffer)
+        });
+        if fault == "older-orphan" {
+            assert!(result.is_ok(), "proven older process is unrelated");
+        } else {
+            let failure = result.unwrap_err();
+            assert_eq!(failure.code, "timeout");
+            assert!(failure.message.contains("cleanup could not be verified"));
+        }
+        assert!(start.elapsed() < Duration::from_secs(7));
+        let (helper, gui) = handles.expect("fixture handles captured before launcher exit");
+        if fault == "after-adoption" {
+            helper.assert_stopped();
+        } else {
+            assert!(
+                helper.running(),
+                "unproven interpreter was targeted: {fault}"
+            );
+        }
+        assert!(gui.running(), "GUI was targeted: {fault}");
+        drop(stop);
+        helper.assert_stopped();
         gui.assert_stopped();
     }
 }
@@ -519,6 +625,43 @@ fn nonblocking_pipe_is_cancellable_without_waiting_for_writer() {
     ));
     owned.cleanup().unwrap();
     drop(stdout);
+    assert!(owned.child.try_wait().unwrap().is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_unresolved_cleanup_keeps_failure_without_repeating_discovery() {
+    use std::{cell::Cell, rc::Rc};
+    let directory = tempfile::tempdir().unwrap();
+    let _stop = StopFixture::new(directory.path());
+    let mut command = fixture_command("hold", directory.path());
+    command.stdout(Stdio::piped());
+    let mut owned = OwnedInvocation::spawn(&mut command, &Operation::OpenOrca).unwrap();
+    let discoveries = Rc::new(Cell::new(0));
+    let observed = Rc::clone(&discoveries);
+    owned.job.candidate_source = Some(Box::new(move || {
+        observed.set(observed.get() + 1);
+        Err(io::Error::other("controlled fixture discovery failure"))
+    }));
+    assert!(owned.cleanup().is_err());
+    assert!(owned.child.stdout.is_none());
+    assert!(owned.child.try_wait().unwrap().is_some());
+    assert!(owned.job.empty().unwrap());
+    assert!(owned.cleanup().is_err(), "disposal is not verified cleanup");
+    drop(owned);
+    assert_eq!(discoveries.get(), 1, "no Drop or caller discovery retry");
+}
+
+#[test]
+fn cleanup_disposes_stdout_retained_on_child_without_a_reader() {
+    let directory = tempfile::tempdir().unwrap();
+    let _stop = StopFixture::new(directory.path());
+    let mut command = fixture_command("hold", directory.path());
+    command.stdout(Stdio::piped());
+    let mut owned = OwnedInvocation::spawn(&mut command, &Operation::Status).unwrap();
+    assert!(owned.child.stdout.is_some());
+    owned.cleanup().unwrap();
+    assert!(owned.child.stdout.is_none());
     assert!(owned.child.try_wait().unwrap().is_some());
 }
 
