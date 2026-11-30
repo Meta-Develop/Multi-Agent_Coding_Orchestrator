@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke as nativeInvoke } from '@tauri-apps/api/core'
 import type {
   OrcaRuntime,
   WorkbenchConnection,
@@ -21,6 +21,44 @@ import type {
   RouteRule,
   SelectedAccountBinding,
 } from '@/types'
+
+export type AccountAuthorityState = {
+  state: 'ready' | 'setup-required' | 'invalid-configuration' | 'unavailable'
+  message: string
+}
+
+export type AccountAuthorityError = Error & {
+  code: 'account-authority-unavailable'
+  state: Exclude<AccountAuthorityState['state'], 'ready'>
+}
+
+// Keep typed native availability errors useful in existing String(error) UI.
+async function invoke<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  try {
+    return await (args === undefined
+      ? nativeInvoke<T>(command)
+      : nativeInvoke<T>(command, args))
+  } catch (cause) {
+    if (
+      typeof cause === 'object' &&
+      cause !== null &&
+      'code' in cause &&
+      cause.code === 'account-authority-unavailable' &&
+      'message' in cause &&
+      typeof cause.message === 'string'
+    ) {
+      throw Object.assign(new Error(cause.message), cause)
+    }
+    throw cause
+  }
+}
+
+export function accountAuthorityState(): Promise<AccountAuthorityState> {
+  return invoke<AccountAuthorityState>('account_authority_state')
+}
 
 /**
  * Typed wrappers around the Tauri command surface.

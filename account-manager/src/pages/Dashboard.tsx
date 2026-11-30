@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import { accountDisplayName } from '@/components/AccountActions'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
 import PageHeader from '@/components/PageHeader'
@@ -11,6 +12,7 @@ import type {
 
 /** Per-account quota rows in list and grid views (`FR-5`, `NFR-8`). */
 export default function Dashboard() {
+  const [retryVersion, setRetryVersion] = useState(0)
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [listings, setListings] = useState<ProviderAccountList[]>([])
   const [summaryError, setSummaryError] = useState<string | null>(null)
@@ -22,6 +24,9 @@ export default function Dashboard() {
 
   useEffect(() => {
     let cancelled = false
+    setSummaryLoading(true)
+    setQuotaLoading(true)
+    setQuotaError(null)
 
     Promise.allSettled([
       Promise.resolve().then(listProviders),
@@ -62,7 +67,7 @@ export default function Dashboard() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [retryVersion])
 
   const rows = accountQuotaRows(providers, listings)
   const statusNotes = adapterStatusNotes(providers, listings, quota)
@@ -72,6 +77,9 @@ export default function Dashboard() {
       <PageHeader
         title="Dashboard"
         description="Each account shows remaining quota and reset time when a snapshot exists. Otherwise the row stays and says so."
+      />
+      <AccountAuthorityNotice
+        onRetry={() => setRetryVersion((value) => value + 1)}
       />
       {summaryLoading && (
         <p className="text-sm text-ink-muted" role="status">

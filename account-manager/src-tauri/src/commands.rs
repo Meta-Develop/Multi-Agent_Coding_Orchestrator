@@ -37,7 +37,6 @@ mod login_commands;
 mod observe_commands;
 
 use authority_client::{account_authority, select_launch_account, AccountAuthority};
-use login_commands::build_managed_login_service;
 use tauri::Manager;
 
 /// Providers whose `list_accounts` inspects only an API key, not OAuth.
@@ -64,6 +63,14 @@ struct RouteRulesValidationError {
     category: &'static str,
 }
 
+/// Read-only retry of managed authority discovery and identity validation.
+#[tauri::command]
+pub async fn account_authority_state() -> authority_client::AuthorityState {
+    tauri::async_runtime::spawn_blocking(authority_client::account_authority_state)
+        .await
+        .expect("account authority state worker")
+}
+
 /// Every adapter compiled into this build, with live detection state.
 #[tauri::command]
 pub fn list_providers() -> Vec<ProviderDescriptor> {
@@ -79,8 +86,10 @@ pub fn list_providers() -> Vec<ProviderDescriptor> {
 /// unimplemented adapter is reported on that provider and does not fail the
 /// call, so one unfinished or broken adapter cannot blank the UI.
 #[tauri::command]
-pub fn list_accounts(provider_id: Option<String>) -> Vec<ProviderAccountList> {
-    collect_account_listings(provider_id.as_deref())
+pub async fn list_accounts(provider_id: Option<String>) -> Vec<ProviderAccountList> {
+    tauri::async_runtime::spawn_blocking(move || collect_account_listings(provider_id.as_deref()))
+        .await
+        .expect("list accounts worker")
 }
 
 fn collect_account_listings(provider_id: Option<&str>) -> Vec<ProviderAccountList> {
@@ -222,6 +231,11 @@ fn is_api_key_only_listing(provider_id: &str) -> bool {
 
 fn account_list_error(error: &Error) -> AccountListError {
     match error {
+        Error::AccountAuthorityUnavailable { .. } => AccountListError {
+            kind: AccountListErrorKind::AccountAuthorityUnavailable,
+            path: None,
+            message: error.to_string(),
+        },
         Error::ConfigRead { reason, .. } => AccountListError {
             kind: AccountListErrorKind::ConfigRead,
             path: path_from_reason(reason),
@@ -321,7 +335,13 @@ fn add_account_with_authority(
 /// Account ids are per-provider. The caller must name the adapter; scanning
 /// every adapter for an id is both wasteful and ambiguous.
 #[tauri::command]
-pub fn activate_account(provider_id: String, account_id: String) -> Result<()> {
+pub async fn activate_account(provider_id: String, account_id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || activate_account_blocking(provider_id, account_id))
+        .await
+        .expect("activate_account worker")
+}
+
+fn activate_account_blocking(provider_id: String, account_id: String) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
     activate_account_with_authority(adapter.as_ref(), &authority, &account_id)
@@ -346,7 +366,13 @@ fn activate_account_with_authority(
 /// Forget a stored account. Core-managed deletion clears selection first,
 /// deletes credential-store material when present, and retains vendor homes.
 #[tauri::command]
-pub fn delete_account(provider_id: String, account_id: String) -> Result<()> {
+pub async fn delete_account(provider_id: String, account_id: String) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || delete_account_blocking(provider_id, account_id))
+        .await
+        .expect("delete_account worker")
+}
+
+fn delete_account_blocking(provider_id: String, account_id: String) -> Result<()> {
     let adapter = adapter_for(&provider_id)?;
     let authority = account_authority()?;
     delete_account_with_authority(&provider_id, &account_id, adapter.as_ref(), &authority)
@@ -378,29 +404,38 @@ fn delete_account_with_authority(
 /// declares the command; core resolves any credential only at spawn time and
 /// returns non-secret process metadata.
 #[tauri::command]
-pub fn launch_provider(
+pub async fn launch_provider(
     provider_id: String,
     service: tauri::State<'_, ManagedLaunchService>,
 ) -> Result<DesktopLaunch> {
-    service.start(adapter_for(&provider_id)?.as_ref())
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.start(adapter_for(&provider_id)?.as_ref()))
+        .await
+        .expect("launch_provider worker")
 }
 
 /// Refresh only a launch reference issued by this desktop process.
 #[tauri::command]
-pub fn launch_status(
+pub async fn launch_status(
     handle: OperationHandle,
     service: tauri::State<'_, ManagedLaunchService>,
 ) -> Result<LaunchOperationStatus> {
-    service.status(&handle, false)
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.status(&handle, false))
+        .await
+        .expect("launch_status worker")
 }
 
 /// Request cancellation; only the authority can confirm the child's exit.
 #[tauri::command]
-pub fn launch_cancel(
+pub async fn launch_cancel(
     handle: OperationHandle,
     service: tauri::State<'_, ManagedLaunchService>,
 ) -> Result<LaunchOperationStatus> {
-    service.status(&handle, true)
+    let service = service.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.status(&handle, true))
+        .await
+        .expect("launch_cancel worker")
 }
 
 /// One honest quota result for every registered provider.
@@ -409,7 +444,13 @@ pub fn launch_cancel(
 /// stay scoped to their provider. Snapshots are validated before IPC so an
 /// adapter contract violation can never become a visible number (FR-5, NFR-8).
 #[tauri::command]
-pub fn list_quota() -> Vec<ProviderQuotaList> {
+pub async fn list_quota() -> Vec<ProviderQuotaList> {
+    tauri::async_runtime::spawn_blocking(collect_quota_listings)
+        .await
+        .expect("list quota worker")
+}
+
+fn collect_quota_listings() -> Vec<ProviderQuotaList> {
     let authority = account_authority();
     providers::registry()
         .iter()
@@ -504,6 +545,11 @@ fn failed_quota_listing(provider_id: &str, error: QuotaListError) -> ProviderQuo
 
 fn quota_list_error(error: &Error) -> QuotaListError {
     match error {
+        Error::AccountAuthorityUnavailable { .. } => QuotaListError {
+            kind: QuotaListErrorKind::AccountAuthorityUnavailable,
+            path: None,
+            message: error.to_string(),
+        },
         Error::ConfigRead { reason, .. } => QuotaListError {
             kind: QuotaListErrorKind::ConfigRead,
             path: path_from_reason(reason),
@@ -675,6 +721,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
         workbench_commands::workbench_projects,
         workbench_commands::workbench_worktrees,
         workbench_commands::workbench_enter,
+        account_authority_state,
         list_providers,
         list_accounts,
         add_account,
@@ -698,18 +745,23 @@ pub fn invoke_handler<R: tauri::Runtime>(
     ]
 }
 
+/// Install app-owned states without discovering account authority or connecting a runtime.
+/// The mock-runtime smoke uses this same setup to guard independent first-run navigation.
+pub fn manage_native_states<R: tauri::Runtime>(app: &tauri::App<R>) {
+    app.manage(crate::workbench::WorkbenchState::default());
+    app.manage(crate::orca_accounts::OrcaAccountsState::default());
+    app.manage(crate::session_routes::SessionState::default());
+    app.manage(ManagedLaunchService::lazy());
+    app.manage(login_commands::build_lazy_managed_login_service());
+}
+
 /// Start the desktop application. Tauri remains confined to this IPC module.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            app.manage(crate::workbench::WorkbenchState::default());
-            app.manage(crate::orca_accounts::OrcaAccountsState::default());
-            app.manage(crate::session_routes::SessionState::default());
-            app.manage(ManagedLaunchService::new(account_authority()?));
-            let login = build_managed_login_service(account_authority()?);
-            app.manage(login);
+            manage_native_states(app);
             Ok(())
         })
         .invoke_handler(invoke_handler())
@@ -721,6 +773,31 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::model::{Account, AuthKind, QuotaSource, StoredAccountMaterial};
+
+    #[test]
+    fn unavailable_authority_listings_preserve_typed_actionable_failures() {
+        for state in ["setup-required", "invalid-configuration", "unavailable"] {
+            let error = authority_client::unavailable(state, "managed authority not ready");
+            let listing = listing_from_result("codex-cli", Err(error));
+            assert!(listing.accounts.is_empty());
+            let json = serde_json::to_value(listing).unwrap();
+            assert_eq!(
+                json["outcome"]["error"]["kind"],
+                "account-authority-unavailable"
+            );
+            assert!(json["outcome"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Settings"));
+            let error = authority_client::unavailable(state, "managed authority not ready");
+            let quota = failed_quota_listing("codex-cli", quota_list_error(&error));
+            assert!(quota.snapshots.is_empty());
+            assert_eq!(
+                serde_json::to_value(quota).unwrap()["outcome"]["error"]["kind"],
+                "account-authority-unavailable"
+            );
+        }
+    }
 
     fn remote_record(state: StoredAccountState) -> StoredAccountMetadata {
         StoredAccountMetadata {

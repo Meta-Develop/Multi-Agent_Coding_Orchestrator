@@ -1335,6 +1335,10 @@ fn closed_core_message(error: &Error) -> (ErrorCode, String) {
             ErrorCode::StaleAccount,
             "account incarnation does not match".to_string(),
         ),
+        Error::AccountAuthorityUnavailable { .. } => (
+            ErrorCode::Unavailable,
+            "account authority is unavailable".to_string(),
+        ),
         Error::AccountAuthorityBusy { .. } => {
             (ErrorCode::Busy, "account authority is busy".to_string())
         }

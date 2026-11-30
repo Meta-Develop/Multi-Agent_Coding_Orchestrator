@@ -8,6 +8,31 @@ mod tests {
     use tauri::Manager;
 
     #[test]
+    fn production_setup_keeps_independent_native_states_without_authority() {
+        // The production state setup must stay inert: no account discovery,
+        // credential files, Orca command, WSL guest, SSH connection or GUI.
+        let app = mock_builder()
+            .setup(|app| {
+                coding_agent_manager_desktop_lib::commands::manage_native_states(app);
+                Ok(())
+            })
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        assert!(app
+            .try_state::<coding_agent_manager_desktop_lib::workbench::WorkbenchState>()
+            .is_some());
+        assert!(app
+            .try_state::<coding_agent_manager_desktop_lib::orca_accounts::OrcaAccountsState>()
+            .is_some());
+        assert!(app
+            .try_state::<coding_agent_manager_desktop_lib::session_routes::SessionState>()
+            .is_some());
+        assert!(app
+            .try_state::<coding_agent_manager_desktop_lib::launch_client::ManagedLaunchService>()
+            .is_some());
+    }
+
+    #[test]
     fn production_handler_reaches_native_validation_and_retains_existing_commands() {
         // No production setup: no credentials, CLI discovery, SSH, or account state.
         let app = mock_builder()

@@ -5,94 +5,32 @@ use std::sync::Arc;
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::account_authority::{GeminiLoginPort, LoginPort};
+use crate::account_authority::GeminiLoginPort;
 use crate::error::{Error, Result};
-use crate::login::{
-    LoginAccountBinding, LoginBrowserMode, LoginHandle, LoginService, LoginStartRequest,
-    LoginState, LoginStatus,
-};
+use crate::login::{LoginAccountBinding, LoginHandle, LoginService, LoginStartRequest, LoginState};
 use crate::model::{AuthKind, ProviderCapability};
 use crate::providers::claude_code::ClaudeCodeAdapter;
 use crate::providers::gemini_cli::GeminiCliAdapter;
 
 use super::authority_client::AccountAuthority;
-use super::authority_client::AuthorityClient;
+use crate::login_client::{LoginBackend, ManagedLoginService};
 
 pub(crate) use crate::login_ipc::LoginIpcStatus;
 
-fn in_process_status(service: &dyn LoginPort, status: LoginStatus) -> Result<LoginIpcStatus> {
-    let authorization = service.authorization(&status.handle, &status.binding)?;
-    Ok(LoginIpcStatus {
-        status,
-        authorization,
+pub(crate) fn build_lazy_managed_login_service() -> ManagedLoginService {
+    ManagedLoginService::with_loader(|| {
+        Ok(login_backend(crate::authority_client::account_authority()?))
     })
 }
 
-#[derive(Clone)]
-enum LoginBackend {
-    InProcess(Arc<dyn LoginPort>),
-    Remote(AuthorityClient),
-}
-
-/// One app-owned login service for the desktop process lifetime.
-#[derive(Clone)]
-pub struct ManagedLoginService {
-    backend: LoginBackend,
-}
-
-impl ManagedLoginService {
-    fn new(backend: LoginBackend) -> Self {
-        Self { backend }
-    }
-
-    fn start(&self, request: LoginStartRequest) -> Result<LoginIpcStatus> {
-        match &self.backend {
-            LoginBackend::InProcess(service) => {
-                let mode = if matches!(
-                    request.provider_id.as_str(),
-                    "gemini-cli" | "codex-cli" | "grok-cli" | "cursor"
-                ) {
-                    LoginBrowserMode::CallerManaged
-                } else {
-                    LoginBrowserMode::Automatic
-                };
-                let status = service.start_with_browser_mode(request, mode)?;
-                in_process_status(service.as_ref(), status)
-            }
-            LoginBackend::Remote(client) => client.login_start(request),
-        }
-    }
-
-    fn status(
-        &self,
-        handle: &LoginHandle,
-        binding: &LoginAccountBinding,
-    ) -> Result<LoginIpcStatus> {
-        match &self.backend {
-            LoginBackend::InProcess(service) => {
-                in_process_status(service.as_ref(), service.status(handle, binding)?)
-            }
-            LoginBackend::Remote(client) => client.login_status(handle, binding),
-        }
-    }
-
-    fn cancel(
-        &self,
-        handle: &LoginHandle,
-        binding: &LoginAccountBinding,
-    ) -> Result<LoginIpcStatus> {
-        match &self.backend {
-            LoginBackend::InProcess(service) => {
-                in_process_status(service.as_ref(), service.cancel(handle, binding)?)
-            }
-            LoginBackend::Remote(client) => client.login_cancel(handle, binding),
-        }
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn build_managed_login_service(authority: AccountAuthority) -> ManagedLoginService {
+    ManagedLoginService::new(login_backend(authority))
+}
+
+fn login_backend(authority: AccountAuthority) -> LoginBackend {
     let runtime = tauri::async_runtime::handle().inner().clone();
-    let backend = match authority {
+    match authority {
         AccountAuthority::InProcess(registry) => {
             LoginBackend::InProcess(Arc::new(GeminiLoginPort::new(
                 LoginService::new(registry, runtime),
@@ -101,8 +39,7 @@ pub(crate) fn build_managed_login_service(authority: AccountAuthority) -> Manage
             )))
         }
         AccountAuthority::Remote(client) => LoginBackend::Remote(client),
-    };
-    ManagedLoginService::new(backend)
+    }
 }
 
 /// Refuse unsupported login attempts before registry or vendor-home work.
@@ -158,37 +95,49 @@ pub(crate) async fn login_start(
 }
 
 #[tauri::command]
-pub(crate) fn login_status(
+pub(crate) async fn login_status(
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<LoginIpcStatus> {
-    state.status(&handle, &binding)
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.status(&handle, &binding))
+        .await
+        .expect("login_status worker")
 }
 
 #[tauri::command]
-pub(crate) fn login_cancel(
+pub(crate) async fn login_cancel(
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<LoginIpcStatus> {
-    state.cancel(&handle, &binding)
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.cancel(&handle, &binding))
+        .await
+        .expect("login_cancel worker")
 }
 
 /// The owner clicks an action for a live login, never supplies an arbitrary URL.
 #[tauri::command]
-pub(crate) fn login_open_authorization<R: tauri::Runtime>(
+pub(crate) async fn login_open_authorization<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
 ) -> Result<()> {
-    let view = state.status(&handle, &binding)?;
-    let url = current_authorization_url(&view, &handle, &binding)?;
+    let provider_id = binding.provider_id.clone();
+    let service = state.inner().clone();
+    let url = tauri::async_runtime::spawn_blocking(move || {
+        let view = service.status(&handle, &binding)?;
+        current_authorization_url(&view, &handle, &binding)
+    })
+    .await
+    .expect("login authorization worker")?;
     app.opener()
         .open_url(url, None::<&str>)
         .map_err(|_| Error::ConfigRead {
-            provider: binding.provider_id,
+            provider: provider_id,
             reason: "the owner browser could not be opened".to_string(),
         })
 }
@@ -227,7 +176,8 @@ fn current_authorization_url(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::login::{LoginAuthorization, LoginState, LoginStatus};
+    use crate::account_authority::LoginPort;
+    use crate::login::{LoginAuthorization, LoginBrowserMode, LoginState, LoginStatus};
     use crate::paths;
     use crate::providers::StoredAccountRegistry;
 
