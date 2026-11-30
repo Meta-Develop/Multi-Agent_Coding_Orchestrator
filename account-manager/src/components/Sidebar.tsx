@@ -1,7 +1,7 @@
 import { NavLink } from 'react-router-dom'
 
 const NAV = [
-  { to: '/', label: 'Dashboard', end: true, glyph: 'dashboard' },
+  { to: '/', label: 'Overview', end: true, glyph: 'dashboard' },
   { to: '/workbench', label: 'Workbench', end: false, glyph: 'workbench' },
   { to: '/sessions', label: 'Sessions', end: false, glyph: 'sessions' },
   { to: '/accounts', label: 'Accounts', end: false, glyph: 'accounts' },
@@ -15,18 +15,17 @@ export default function Sidebar() {
   return (
     <nav
       aria-label="Primary"
-      className="flex w-56 shrink-0 flex-col border-r border-border-subtle bg-surface-raised"
+      className="flex shrink-0 flex-col border-b border-border-subtle bg-surface-raised md:w-48 md:border-r md:border-b-0"
     >
       <div className="flex items-start gap-2.5 border-b border-border-subtle px-4 py-4">
         <AppMark />
         <div>
           <p className="text-sm leading-5 font-semibold tracking-tight">
-            Coding Agent Manager
+            MACO Workbench
           </p>
-          <p className="mt-0.5 text-xs text-ink-muted">v0.1.0 — pre-alpha</p>
         </div>
       </div>
-      <ul className="space-y-0.5 p-3">
+      <ul className="flex gap-1 overflow-x-auto p-3 md:block md:space-y-0.5">
         {NAV.map((item) => (
           <li key={item.to}>
             <NavLink
@@ -34,7 +33,7 @@ export default function Sidebar() {
               end={item.end}
               className={({ isActive }) =>
                 [
-                  'relative flex items-center gap-2.5 rounded-md py-2 pr-3 pl-3 text-sm',
+                  'relative flex items-center gap-2.5 whitespace-nowrap rounded-md py-2 pr-3 pl-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
                   isActive
                     ? 'bg-surface font-medium text-ink'
                     : 'text-ink-muted hover:bg-ink/5 hover:text-ink',

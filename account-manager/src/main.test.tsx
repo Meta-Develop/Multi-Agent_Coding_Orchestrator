@@ -1,5 +1,5 @@
 import { createRoot, type Root } from 'react-dom/client'
-import { act, screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
@@ -64,6 +64,12 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     ).toBeVisible()
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('session_routes'))
     const user = userEvent.setup()
+    expect(screen.getByText('MACO Workbench')).toBeVisible()
+    await user.tab()
+    expect(screen.getByRole('link', { name: 'Skip to content' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('main')).toHaveFocus()
+    expect(window.location.hash).toBe('#/sessions')
     for (const [label, path, heading] of [
       ['Workbench', 'workbench', 'Workbench'],
       ['Accounts', 'accounts', 'Accounts'],
@@ -71,10 +77,15 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
       ['Relay', 'relay', 'Relay'],
       ['Router', 'router', 'Router'],
       ['Settings', 'settings', 'Settings'],
-      ['Dashboard', '', 'Dashboard'],
+      ['Overview', '', 'Overview'],
       ['Sessions', 'sessions', 'Sessions'],
     ] as const) {
-      await user.click(screen.getByRole('link', { name: label }))
+      await user.click(
+        within(screen.getByRole('navigation', { name: 'Primary' })).getByRole(
+          'link',
+          { name: label },
+        ),
+      )
       expect(
         await screen.findByRole(
           'heading',

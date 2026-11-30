@@ -58,7 +58,7 @@ describe('first-run account authority recovery', () => {
         message: `Account authority ${state}: configure the genuine managed authority in Settings.`,
       })
       expect(
-        await screen.findByRole('heading', { name: 'Dashboard' }),
+        await screen.findByRole('heading', { name: 'Overview' }),
       ).toBeVisible()
       expect(
         await screen.findByText(
@@ -82,7 +82,7 @@ describe('first-run account authority recovery', () => {
           /configure the genuine managed authority in Settings/,
         ),
       ).toBeVisible()
-      await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+      await user.click(screen.getByRole('link', { name: 'Overview' }))
       await screen.findByText(
         /configure the genuine managed authority in Settings/,
       )

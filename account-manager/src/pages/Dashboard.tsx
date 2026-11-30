@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { OverviewContext } from '@/App'
+import { rememberedRun, runOutcome } from '@/lib/sessions'
 import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import { accountDisplayName } from '@/components/AccountActions'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
@@ -75,12 +78,27 @@ export default function Dashboard() {
   return (
     <>
       <PageHeader
-        title="Dashboard"
-        description="Each account shows remaining quota and reset time when a snapshot exists. Otherwise the row stays and says so."
+        compact
+        title="Overview"
+        description="Workspace, account quota and the last observed session."
       />
-      <AccountAuthorityNotice
-        onRetry={() => setRetryVersion((value) => value + 1)}
-      />
+      <div className="mb-5 flex flex-wrap gap-2">
+        <Link className="btn" to="/accounts">
+          Open Accounts
+        </Link>
+        <Link className="btn" to="/workbench">
+          Open Workbench
+        </Link>
+        <button
+          type="button"
+          className="btn"
+          disabled={summaryLoading || quotaLoading}
+          onClick={() => setRetryVersion((value) => value + 1)}
+        >
+          Refresh account summary
+        </button>
+      </div>
+      <WorkOverview />
       {summaryLoading && (
         <p className="text-sm text-ink-muted" role="status">
           Loading summary…
@@ -102,7 +120,10 @@ export default function Dashboard() {
         </ul>
       )}
       {!summaryLoading && providers.length === 0 && (
-        <p className="text-sm text-ink-muted">No providers were returned.</p>
+        <p className="notice mb-4">
+          No providers were returned. Retry the account summary or open Accounts
+          to check setup.
+        </p>
       )}
 
       <section className="mt-2" aria-labelledby="quota-heading">
@@ -115,7 +136,8 @@ export default function Dashboard() {
               Account quota
             </h2>
             <p className="mt-1 text-sm text-ink-muted">
-              Remaining quota is derived only from sourced utilization.
+              Provider selections below are independent of the workspace and
+              session. Quota is a recorded observation, not a live balance.
             </p>
           </div>
           <div
@@ -145,7 +167,8 @@ export default function Dashboard() {
         )}
         {!summaryLoading && providers.length > 0 && rows.length === 0 && (
           <p className="mt-4 text-sm text-ink-muted">
-            No accounts are listed, so there is no quota row to show.
+            No accounts are listed. Open Accounts to add or inspect an account,
+            then refresh this summary.
           </p>
         )}
         {!summaryLoading && rows.length > 0 && (
@@ -168,6 +191,7 @@ export default function Dashboard() {
                     accountId={row.accountId}
                     displayName={row.displayName}
                     isSelectedForLaunch={row.isSelectedForLaunch}
+                    isActive={row.isActive}
                     planLabel={result?.planLabel ?? null}
                     snapshots={snapshotsFor(result, row.accountId)}
                     result={result}
@@ -181,7 +205,197 @@ export default function Dashboard() {
           </ul>
         )}
       </section>
+      <div className="mt-5">
+        <AccountAuthorityNotice
+          onRetry={() => setRetryVersion((value) => value + 1)}
+        />
+      </div>
     </>
+  )
+}
+
+function WorkOverview() {
+  const { workspace, session, evidence } = useContext(OverviewContext)
+  const [saved] = useState(() => {
+    try {
+      return { run: rememberedRun(), failed: false }
+    } catch {
+      return { run: null, failed: true }
+    }
+  })
+  const offeredRun = session?.run.run_id ?? saved.run
+  const boundEvidence =
+    session &&
+    evidence &&
+    evidence.runId === session.run.run_id &&
+    evidence.attempt === session.run.attempt &&
+    evidence.nativeRunId === (session.run.native_run_id ?? null)
+      ? evidence
+      : null
+  const questions = boundEvidence?.questions
+  const eligible =
+    questions?.run_id === session?.run.run_id && questions?.available
+      ? questions.questions?.filter(
+          (question) => question.native_run_id === session?.run.native_run_id,
+        )
+      : undefined
+  return (
+    <div className="mb-5 grid min-w-0 gap-4 lg:grid-cols-2">
+      <section
+        className="panel min-w-0 p-4"
+        aria-labelledby="workspace-heading"
+      >
+        <h2 id="workspace-heading" className="font-semibold">
+          Selected workspace
+        </h2>
+        {workspace ? (
+          <dl className="mt-3 space-y-2 text-sm">
+            <div>
+              <dt className="text-ink-muted">Project</dt>
+              <dd>{workspace.project.name}</dd>
+            </div>
+            <div>
+              <dt className="text-ink-muted">Worktree</dt>
+              <dd>
+                {workspace.tree.name} ·{' '}
+                {workspace.tree.branch ?? 'Detached HEAD'}
+              </dd>
+              <dd className="fs-path">{workspace.tree.path}</dd>
+            </div>
+          </dl>
+        ) : (
+          <p className="mt-3 text-sm text-ink-muted">
+            No workspace selected in this window. Open Workbench, connect to
+            local Orca, and choose a project and worktree.
+          </p>
+        )}
+        {workspace && (
+          <p className="mt-3 text-xs text-ink-muted">
+            Last selected in Workbench. Runtime activation is a separate action.
+          </p>
+        )}
+        <Link
+          className="mt-3 inline-block text-sm text-accent underline"
+          to="/workbench"
+        >
+          Choose workspace in Workbench
+        </Link>
+      </section>
+      <section className="panel min-w-0 p-4" aria-labelledby="session-heading">
+        <h2 id="session-heading" className="font-semibold">
+          Session progress
+        </h2>
+        {session ? (
+          <>
+            <p className="mt-3 break-all font-mono text-xs">
+              {session.run.run_id}
+            </p>
+            <p className="mt-2 text-sm font-medium">
+              {runOutcome(session.run)}
+            </p>
+            <p className="mt-2 text-sm">
+              Attempt {session.run.attempt} ·{' '}
+              {session.run.maco.lifecycle ?? session.run.state}. Assignment
+              progress is not reported.
+            </p>
+            <p className="mt-2 text-xs text-ink-muted">
+              {session.route} ·{' '}
+              {session.run.freshness === 'saved_snapshot'
+                ? 'Saved service snapshot'
+                : session.run.freshness === 'refreshed'
+                  ? 'Refreshed by service'
+                  : 'Service freshness unknown'}
+              . Last read in this window:{' '}
+              <time dateTime={session.observedAt}>
+                {new Date(session.observedAt).toLocaleString()}
+              </time>
+              .{' '}
+              {session.disconnected
+                ? 'Connection unavailable; reconnect to update.'
+                : 'Not refreshed on this page; open this run to update.'}
+            </p>
+            {session.run.observed_at != null && (
+              <p className="mt-2 text-xs text-ink-muted">
+                Execution observed by service:{' '}
+                <time
+                  dateTime={new Date(
+                    session.run.observed_at * 1000,
+                  ).toISOString()}
+                >
+                  {new Date(session.run.observed_at * 1000).toLocaleString()}
+                </time>
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="mt-3 text-sm text-ink-muted">
+            {offeredRun
+              ? 'A run ID is saved; current progress has not been observed in this window.'
+              : 'No session observed in this window. Open Sessions and connect a prepared route to inspect or start work.'}
+          </p>
+        )}
+        <div className="mt-3 border-t border-border-subtle pt-3 text-sm">
+          <h3 className="font-medium">Outstanding questions</h3>
+          {eligible && eligible.length > 0 ? (
+            <ul className="mt-1 space-y-1">
+              {eligible.map((question) => (
+                <li
+                  className="break-words whitespace-pre-wrap"
+                  key={question.question_id}
+                >
+                  {question.prompt}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-1 text-ink-muted">
+              {eligible
+                ? 'No eligible planning clarification reported for this attempt. Native agent questions remain unknown.'
+                : 'Unknown — load planning questions in this run’s Sessions view.'}
+            </p>
+          )}
+          <h3 className="mt-3 font-medium">Validation</h3>
+          {boundEvidence?.preview ? (
+            <p className="mt-1 break-words">
+              Assignment {boundEvidence.preview.assignment_id}: candidate{' '}
+              {boundEvidence.preview.candidate_validation_status}; native{' '}
+              {boundEvidence.preview.native_validation_status ?? 'not reported'}
+              .
+            </p>
+          ) : (
+            <p className="mt-1 text-ink-muted">
+              Not reported — load an assignment preview in Sessions. Service
+              completion does not establish validation.
+            </p>
+          )}
+          {boundEvidence && (
+            <p className="mt-2 text-xs text-ink-muted">
+              Latest evidence read:{' '}
+              <time dateTime={boundEvidence.observedAt}>
+                {new Date(boundEvidence.observedAt).toLocaleString()}
+              </time>
+              . Recheck before acting.
+            </p>
+          )}
+        </div>
+        {saved.failed && (
+          <p className="notice notice-danger mt-3" role="alert">
+            Saved run selection could not be read. Restore app storage and open
+            Sessions for recovery.
+          </p>
+        )}
+        <Link
+          className="mt-3 inline-block break-all text-sm text-accent underline"
+          to={
+            offeredRun
+              ? `/sessions?run=${encodeURIComponent(offeredRun)}`
+              : '/sessions'
+          }
+        >
+          {offeredRun ? `Open run ${offeredRun}` : 'Open Sessions'}
+        </Link>
+      </section>
+    </div>
   )
 }
 
@@ -216,6 +430,7 @@ type AccountQuotaRow = {
   accountId: string
   displayName: string
   isSelectedForLaunch: boolean
+  isActive: boolean
 }
 
 function accountQuotaRows(
@@ -233,6 +448,7 @@ function accountQuotaRows(
         accountId: account.id,
         displayName: accountDisplayName(account),
         isSelectedForLaunch: account.isSelectedForLaunch,
+        isActive: account.isActive,
       })
     }
   }
@@ -257,13 +473,12 @@ function adapterStatusNotes(
     const name = providerName(providers, listing.providerId)
     switch (listing.outcome.kind) {
       case 'failed':
-        notes.push(`${name}: looking failed — ${listing.outcome.error.message}`)
+        notes.push(
+          `${name}: account listing failed — ${listing.outcome.error.message}`,
+        )
         break
       case 'listed-with-error':
         notes.push(`${name}: ${listing.outcome.error.message}`)
-        break
-      case 'not-implemented':
-        notes.push(`${name}: this adapter cannot list accounts yet.`)
         break
       default:
         break

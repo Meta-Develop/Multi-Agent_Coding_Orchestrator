@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { OverviewContext } from '@/App'
 import {
   actionSubmitted,
   readAction,
@@ -36,6 +37,7 @@ export default function SessionsActions({
   perform,
   accept,
 }: Props) {
+  const { setEvidence } = useContext(OverviewContext)
   const [questions, setQuestions] = useState<PlanningQuestions | null>(null)
   const [assignment, setAssignment] = useState('')
   const [preview, setPreview] = useState<CandidatePreview | null>(null)
@@ -113,11 +115,46 @@ export default function SessionsActions({
       const response = await send(request)
       if (epoch.current !== current) return
       show(response)
+      const readAt = new Date().toISOString()
+      setEvidence((previous) => ({
+        ...(previous?.runId === run.run_id &&
+        previous.attempt === run.attempt &&
+        previous.nativeRunId === (run.native_run_id ?? null)
+          ? previous
+          : {}),
+        runId: run.run_id,
+        attempt: run.attempt,
+        nativeRunId: run.native_run_id ?? null,
+        observedAt: readAt,
+        ...(request.command === 'questions'
+          ? {
+              questions:
+                response.questions?.run_id === run.run_id
+                  ? response.questions
+                  : null,
+            }
+          : {}),
+        ...(request.command === 'preview'
+          ? {
+              preview:
+                response.preview?.run_id === run.run_id
+                  ? {
+                      assignment_id: response.preview.assignment_id,
+                      candidate_validation_status:
+                        response.preview.candidate_validation_status,
+                      native_validation_status:
+                        response.preview.native_validation_status ?? null,
+                    }
+                  : null,
+            }
+          : {}),
+      }))
       announce()
     })
   }
   function mutate(request: MutationRequest, identity: string) {
     if (blocked || submitted(identity)) return
+    setEvidence(null)
     const current = epoch.current
     void perform(async () => {
       try {

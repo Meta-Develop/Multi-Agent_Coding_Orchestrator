@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react'
+import { useInRouterContext, useLocation } from 'react-router-dom'
+import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import SessionsActions from './SessionsActions'
 import {
@@ -46,10 +55,32 @@ function restore() {
 }
 
 export default function Sessions() {
+  return useInRouterContext() ? <RoutedSessions /> : <SessionsPage />
+}
+
+function RoutedSessions() {
+  const location = useLocation()
+  return (
+    <SessionsPage
+      key={location.search}
+      offeredRun={new URLSearchParams(location.search).get('run')}
+    />
+  )
+}
+
+function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
+  const { setSession, setEvidence } = useContext(OverviewContext)
   const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
   const [route, setRoute] = useState('')
   const [connected, setConnected] = useState(false)
-  const [saved] = useState(restore)
+  const [saved] = useState(() => {
+    const restored = restore()
+    const offered = offeredRun
+    return {
+      ...restored,
+      selected: offered && RUN_ID.test(offered) ? offered : restored.selected,
+    }
+  })
   const [pending, setPending] = useState(saved.pending)
   const [selected, setSelected] = useState(saved.selected ?? '')
   const selectedRef = useRef(saved.selected ?? '')
@@ -217,7 +248,10 @@ export default function Sessions() {
       const response = await send({ command: 'list' })
       if (!alive.current) return
       accept(response, true)
-      if (selected) accept(await send({ command: 'status', run_id: selected }))
+      if (selected) {
+        accept(await send({ command: 'status', run_id: selected }))
+        if (offeredRun === selected) select(selected)
+      }
     })
   }
 
@@ -325,6 +359,28 @@ export default function Sessions() {
     })
   }
   const chosen = runs.find((run) => run.run_id === selected)
+  const routeLabel = routes?.routes.find(
+    (choice) => choice.route.handle === route,
+  )?.label
+  useEffect(() => {
+    if (chosen && observedAt && routeLabel) {
+      setSession({
+        run: chosen,
+        route: routeLabel,
+        observedAt,
+        disconnected: !connected || !!error,
+      })
+      setEvidence(null)
+    }
+  }, [
+    chosen,
+    observedAt,
+    routeLabel,
+    connected,
+    error,
+    setSession,
+    setEvidence,
+  ])
   const unresolvedAction = (() => {
     try {
       return readAction()?.resolved === false

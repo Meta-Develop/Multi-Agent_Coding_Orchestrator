@@ -3,6 +3,12 @@ import { MemoryRouter } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Dashboard from '@/pages/Dashboard'
+import {
+  OverviewContext,
+  type OverviewEvidence,
+  type OverviewSession,
+} from '@/App'
+import { invoke } from '@tauri-apps/api/core'
 import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
 import type {
   Account,
@@ -24,6 +30,7 @@ vi.mock('@/lib/tauri', () => ({
 describe('Dashboard quota visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     vi.mocked(listProviders).mockResolvedValue(PROVIDERS)
     vi.mocked(listAccounts).mockResolvedValue(
       PROVIDERS.map((item) => listing(item)),
@@ -91,7 +98,9 @@ describe('Dashboard quota visibility', () => {
     const resetsAt = '2026-08-20T15:00:00Z'
     vi.mocked(listProviders).mockResolvedValue([provider])
     vi.mocked(listAccounts).mockResolvedValue([
-      listing(provider, [account(provider, { id: 'work', label: 'Work' })]),
+      listing(provider, [
+        account(provider, { id: 'work', label: 'Work', isActive: true }),
+      ]),
     ])
     vi.mocked(listQuota).mockResolvedValue([
       {
@@ -118,6 +127,7 @@ describe('Dashboard quota visibility', () => {
       name: 'Work quota',
     })
     expect(within(card).getByText('Work')).toBeVisible()
+    expect(within(card).getByText('Tool reports active')).toBeVisible()
     expect(within(card).getByText(provider.displayName)).toBeVisible()
     expect(within(card).getByText('75% remaining')).toBeVisible()
     expect(within(card).getByRole('progressbar')).toHaveAttribute(
@@ -126,6 +136,12 @@ describe('Dashboard quota visibility', () => {
     )
     expect(within(card).getByText('Pro')).toBeVisible()
     expect(within(card).getByText('5 hours')).toBeVisible()
+    expect(within(card).getByTitle(capturedAt)).toHaveAttribute(
+      'dateTime',
+      capturedAt,
+    )
+    expect(within(card).getByText(/Source: local-file/)).toBeVisible()
+    expect(within(card).getByText(/Reset has passed/)).toBeVisible()
     expect(within(card).getByTitle(resetsAt)).toHaveAttribute(
       'dateTime',
       resetsAt,
@@ -330,6 +346,142 @@ describe('Dashboard quota visibility', () => {
     expect(within(card).getByRole('alert')).toHaveTextContent(
       'Quota collection failed: Error: quota command unavailable',
     )
+  })
+
+  it('provides concrete first-use actions without connecting or probing accounts', async () => {
+    vi.mocked(listAccounts).mockResolvedValue([])
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    expect(screen.getByRole('heading', { name: 'Overview' })).toBeVisible()
+    expect(
+      screen.getByText(/No workspace selected in this window/),
+    ).toBeVisible()
+    expect(screen.getByText(/No session observed in this window/)).toBeVisible()
+    expect(screen.getByText(/Unknown — load planning questions/)).toBeVisible()
+    expect(
+      screen.getByText(/Not reported — load an assignment preview/),
+    ).toBeVisible()
+    expect(
+      await screen.findByText(/No accounts are listed. Open Accounts/),
+    ).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Open Accounts' })).toHaveAttribute(
+      'href',
+      '/accounts',
+    )
+    expect(
+      screen.getByRole('link', { name: 'Open Workbench' }),
+    ).toHaveAttribute('href', '/workbench')
+    expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
+      'href',
+      '/sessions',
+    )
+    expect(invoke).not.toHaveBeenCalled()
+    expect(listQuota).toHaveBeenCalledTimes(1)
+  })
+
+  it('offers the remembered run without inventing current progress', async () => {
+    const id = 'wb-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    localStorage.setItem('maco.sessions.v1.selected', id)
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    expect(
+      screen.getByRole('link', { name: `Open run ${id}` }),
+    ).toHaveAttribute('href', `/sessions?run=${id}`)
+    expect(
+      screen.getByText(/current progress has not been observed/),
+    ).toBeVisible()
+    expect(screen.queryByText(/Running —/)).not.toBeInTheDocument()
+    await screen.findByRole('list', { name: 'Quota grid' })
+  })
+
+  it('shows only reported evidence bound to the displayed native attempt', async () => {
+    const runId = 'wb-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+    const nativeId = 'wb-cccccccccccccccccccccccccccccccc'
+    const session: OverviewSession = {
+      route: 'Remote SSH · operator',
+      observedAt: '2026-11-30T06:00:00Z',
+      disconnected: true,
+      run: {
+        run_id: runId,
+        native_run_id: nativeId,
+        kind: 'task',
+        attempt: 2,
+        state: 'running',
+        terminal: false,
+        freshness: 'saved_snapshot',
+        maco: { available: false },
+      },
+    }
+    const evidence: OverviewEvidence = {
+      runId,
+      nativeRunId: nativeId,
+      attempt: 2,
+      observedAt: '2026-11-30T05:59:00Z',
+      questions: {
+        run_id: runId,
+        available: true,
+        native_agent_questions_available: false,
+        questions: [
+          {
+            question_id: 'q1',
+            kind: 'planning_clarification',
+            native_run_id: nativeId,
+            observations: [],
+            prompt: 'Which verification target?',
+          },
+        ],
+      },
+      preview: {
+        assignment_id: 'primary',
+        candidate_validation_status: 'pending',
+        native_validation_status: 'failed',
+      },
+    }
+    const value = {
+      workspace: {
+        project: { handle: 'p', name: 'MACO', path: 'C:/code/maco' },
+        tree: {
+          handle: 't',
+          name: 'Daily work',
+          path: 'C:/code/maco/daily',
+          branch: 'daily',
+        },
+      },
+      session,
+      evidence,
+      setWorkspace: vi.fn(),
+      setSession: vi.fn(),
+      setEvidence: vi.fn(),
+    }
+    const view = render(
+      <MemoryRouter>
+        <OverviewContext.Provider value={value}>
+          <Dashboard />
+        </OverviewContext.Provider>
+      </MemoryRouter>,
+    )
+    expect(screen.getByText('Daily work · daily')).toBeVisible()
+    expect(screen.getByText('C:/code/maco/daily')).toBeVisible()
+    expect(screen.getByText('Which verification target?')).toBeVisible()
+    expect(screen.getByText(/candidate pending; native failed/)).toBeVisible()
+    expect(screen.getByText(/Saved service snapshot/)).toHaveTextContent(
+      'Connection unavailable',
+    )
+    expect(
+      screen.getByRole('link', { name: `Open run ${runId}` }),
+    ).toHaveAttribute('href', `/sessions?run=${runId}`)
+    view.rerender(
+      <MemoryRouter>
+        <OverviewContext.Provider
+          value={{ ...value, evidence: { ...evidence, attempt: 1 } }}
+        >
+          <Dashboard />
+        </OverviewContext.Provider>
+      </MemoryRouter>,
+    )
+    expect(
+      screen.queryByText('Which verification target?'),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText(/candidate pending/)).not.toBeInTheDocument()
+    await screen.findByRole('list', { name: 'Quota grid' })
   })
 })
 

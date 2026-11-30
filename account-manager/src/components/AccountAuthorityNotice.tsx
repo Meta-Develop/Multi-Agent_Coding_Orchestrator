@@ -71,7 +71,7 @@ export default function AccountAuthorityNotice({
       )}
       {state?.state !== 'ready' && (
         <p className="mt-2 text-sm">
-          Dashboard, Workbench, Settings and independent pages remain available.
+          Overview, Workbench, Settings and independent pages remain available.
           Ask the operator to configure or restore the genuine authority
           connection. Windows requires the installed private
           authority-connection.json. Account operations remain unavailable until
