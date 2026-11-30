@@ -324,13 +324,24 @@ mod tests {
             &parent.audit_reports[0]
         ));
         let lens = default_supervisor_review_lenses().remove(0);
+        // Derive the request's content identity through the real digest builder.
+        let output_report = serde_json::to_string(&parent).unwrap();
+        let request = build_review_lens_request(
+            &lens,
+            ReviewLensRequestSources {
+                child_transcript: "bounded test transcript",
+                diff: "bounded test diff",
+                output_report: &output_report,
+            },
+        )
+        .unwrap();
         let coverage = ReviewLensCoverage {
             worker_ids: vec!["worker".into()],
             paths: vec!["README.md".into()],
         };
         let verdict = ReviewLensVerdict::for_lens(
             &lens,
-            format!("sha256:{}", "a".repeat(64)),
+            request.request_binding,
             ReviewLensVerdictStatus::Reject,
             coverage.clone(),
             vec![(
