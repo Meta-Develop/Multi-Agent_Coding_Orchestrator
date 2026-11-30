@@ -132,20 +132,49 @@ and has no inherited stdin. It survives client disconnect/logout while the
 existing lingering user manager remains available. No automatic restart or
 worker reexecution is authorized. Host reboot persistence is not provided.
 
-The owner-private registry is locked, atomically replaced, and fsynced **before**
-submission. Repeating a `request_id` returns its run; using that ID for different
-input returns `idempotency_conflict`. Identical task/issue/review starts deduplicate
+The owner-private index and attempt reservation are locked, atomically replaced,
+and fsynced **before** submission. Repeating a `request_id` returns its run; using
+that ID for different input returns `idempotency_conflict`. Identical
+task/issue/review starts deduplicate
 even with different request IDs. There is intentionally no generic fresh-rerun
 command. A retry preserves the MACO run ID but has a separately identified systemd
 attempt. Repeating its request ID never submits that attempt again.
 
-Registry locks cover only bounded local reads/merges/writes; list takes a shared
-lock and performs no subprocess calls. Lifecycle operations serialize per run,
-and identical starts serialize by payload fingerprint. Slow commands for one run
-do not hold the registry lock or block another run's cancellation. Updates merge
-against the latest registry so concurrent runs retain their facts and request
-bindings. Lock acquisition has a five-second deadline (`state_busy`); no command
-is automatically retried. Inspect the run after an error before another action.
+`registry.json` is a capped 16 MiB index of run identities and request bindings.
+Mutable execution facts and snapshots live in `<run_id>.attempt-N.json` (at most
+16 KiB each), selected by `<run_id>.head.json` (at most 1 KiB). Each file is
+atomically replaced and file/directory fsynced. The attempt file is durable before
+its head pointer is published; both are durable before submission. Prior attempt
+files remain available as history. A new request binding must also fit durably in
+the index before any dispatch. Capacity checks precede writes and dispatch.
+An unchanged request binding never rewrites the index.
+
+Old registries work without a bulk migration or additional index capacity. Their
+original run records, snapshots, and attempt histories remain in the index;
+bounded attempt files override current execution facts as each run is observed.
+Even an exactly full legacy index can acquire durable terminal/stop facts and
+submission outcomes. List reads the current attempt snapshot when present and
+falls back to the legacy record otherwise. Keep the entire state directory,
+including index, head pointers, and attempt files; deleting selected files or
+using an older adapter against this layout is unsupported.
+
+Registry locks cover only bounded local reads/merges/writes. List takes a shared
+registry lock to read the index, then shared per-run locks to read snapshots; it
+performs no subprocess calls. Lifecycle operations serialize per run, and identical
+starts serialize by payload fingerprint. Systemd observation and its durable
+attempt revision are captured under the run lock. **All optional native status
+queries run after releasing run, launch, and registry locks**, allowing a concurrent
+cancel of the same run to verify and stop it. Enrichment reacquires the run lock,
+reloads state, and publishes only if both the attempt identity and saved revision
+still match. A concurrent observation, cancellation, or retry supersedes the
+query; the response returns the newer saved snapshot with
+`enrichment_discarded:"observation_changed"`. A late query cannot overwrite a
+confirmed stop or a new attempt. Native evidence required to admit retry/re-audit
+remains serialized with that operation; it is separate from optional enrichment.
+Updates to request bindings merge against the latest index, while execution
+updates touch only their own attempt file. Lock acquisition has a five-second
+deadline (`state_busy`); no command is automatically retried. Inspect the run
+after an error before another action.
 
 A client timeout/crash can occur after submission but before acknowledgement.
 Reconnection reconciles the predetermined unit's random description nonce,
@@ -167,9 +196,34 @@ final report; it does not replace the service exit status for the complete
 follow-up cascade. A missing, failed, timed-out, oversized, or invalid MACO status
 query is reported as unavailable. Execution observations are saved before this
 optional query; cancellation verifies and stops the unit before querying MACO.
-Once observed, terminal systemd facts remain durable after unit garbage
-collection. If the manager/reboot loses an unobserved terminal result, the
-adapter reports `unknown`, never guessed success.
+Successfully persisted terminal systemd facts remain durable after unit garbage
+collection. If the manager/reboot loses an unobserved or unsaved terminal result,
+the adapter reports `unknown`, never guessed success.
+
+Cancellation performs no persistence between its final unit identity check and
+the stop. A full index or failed optional write cannot prevent a verified stop.
+The returned `stop_confirmed:true` means systemd confirmed the stop, even when
+saving its result fails. Such a response remains `ok:true` and includes, for
+example, `persistence:{saved:false,stage:"execution",error:"disk_full",
+execution_saved:false}`. Treat this as an observed stop without a durability
+guarantee; a later client may see `unknown` if the unit was garbage-collected.
+Optional enrichment is skipped after an execution/outcome persistence failure.
+If only enrichment persistence or its merge fails, `stage` is `"enrichment"`
+and `execution_saved:true` confirms that the preceding execution facts were
+already fsynced. Storage errors distinguish `disk_full`, `quota_exceeded`,
+`io_error`, `state_limit`, and other bounded refusal/resource codes. No raw OS
+diagnostic is returned.
+
+A reservation failure returns `ok:false`, `error.run_id`, and
+`error.persistence` with `stage:"reservation"`; no submission was attempted.
+A failure to persist the submission client's outcome returns the run ID and
+`submission_exit_code` in the result with `persistence.stage:"dispatch_outcome"`;
+the durable reservation still prevents replay. That outcome is saved before
+querying systemd, so a manager failure cannot erase a recorded dispatch result.
+An ordinary index-capacity refusal occurs before advancing the current attempt.
+An I/O failure/crash between individual durable writes can leave a reservation
+without dispatch; reconnection remains conservative and never automatically
+replays it.
 
 Cancellation confirms the unit stopped, not a successful task or a rollback.
 It does not delete worktrees, reports, or another session's units. An interrupted
@@ -191,14 +245,26 @@ status; no compatibility fallback fabricates a review.
 ## Verification
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.tests.test_workbench_session -v
+TMPDIR=/dev/shm PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.tests.test_workbench_session -v
+TMPDIR=/tmp PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+  scripts.tests.test_workbench_session.ServiceTests.test_current_registry_full_after_reservation_retains_dispatch_and_terminal_facts \
+  scripts.tests.test_workbench_session.ServiceTests.test_legacy_full_index_without_snapshot_still_allows_verified_cancel_and_reconnect
 ```
 
 These integration regressions exercise the entry point, durable real filesystem
-state, concurrent list/status/cancel clients, argv construction, dispatch
-uncertainty, terminal facts saved before status timeout/unit GC, and identity
-refusals with an **in-process** systemd/Git/MACO fixture. Separate tests launch
-only local Python children to verify streaming output caps, deadlines, and reaping.
+state, blocked same-run status versus cancel/retry, stale enrichment rejection,
+exactly full current/legacy indexes after reservation, legacy attempt history,
+dispatch outcomes before manager failure, persistence error reporting, concurrent
+list/status/cancel clients, argv construction, dispatch uncertainty, terminal
+facts saved before status timeout/unit GC, and identity refusals with an
+**in-process** systemd/Git/MACO fixture. Fsync is never mocked, including in the
+full functional suite on Linux tmpfs (`/dev/shm`). Run and report the disk pass
+separately, after verifying `/tmp` is disk-backed (for example, `df -T /tmp`).
+Tests inject selected write failures to check diagnostics and dispatch safety;
+all successful writes still execute the real file and directory fsyncs. The
+sequential disk checks avoid the concurrency tests' short fixture deadlines on
+hosts with slow fsync. Separate tests launch only local Python children to verify
+streaming output caps, deadlines, and reaping.
 They do not launch agent/model CLIs, access credentials or the network, install
 anything, or touch real sessions. Live systemd/lingering/cgroup admission and a
 provider-backed MACO run require independent operator validation on a prepared

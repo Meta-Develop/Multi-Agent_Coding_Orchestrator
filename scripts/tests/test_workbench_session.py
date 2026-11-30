@@ -3,6 +3,7 @@
 No systemd units, agent CLIs, accounts, network, or other sessions are touched.
 """
 import concurrent.futures
+import errno
 import importlib.util
 import io
 import json
@@ -135,8 +136,47 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(code, 0, response)
         return response["result"]
 
-    def db(self):
-        return json.loads((self.state / "registry.json").read_text())
+    def db(self, raw=False):
+        db = json.loads((self.state / "registry.json").read_text())
+        if not raw:
+            for run_id, run in db["runs"].items():
+                head = self.state / (run_id + ".head.json")
+                if head.exists():
+                    number = json.loads(head.read_text())["attempt"]
+                    saved = json.loads((self.state / (run_id + ".attempt-%d.json" % number)).read_text())
+                    run.update(attempts=[saved["attempt"]], attempt_number=number,
+                               snapshot=saved["snapshot"])
+        return db
+
+    def write_legacy(self, db):
+        for pattern in ("*.head.json", "*.attempt-*.json"):
+            for path in self.state.glob(pattern):
+                path.unlink()
+        for run in db["runs"].values():
+            run.pop("attempt_number", None)
+        (self.state / "registry.json").write_text(SESSION.canonical(db))
+
+    def fill_registry(self, legacy=False):
+        data = self.db(raw=not legacy)
+        if legacy:
+            self.write_legacy(data)
+        data["capacity_padding"] = ""
+        data["capacity_padding"] = "x" * (SESSION.MAX_STATE - len(SESSION.canonical(data).encode()))
+        store = SESSION.Store(str(self.state))
+        try:
+            store.write("registry.json", data)
+        finally:
+            store.close()
+        raw = (self.state / "registry.json").read_bytes()
+        self.assertEqual(len(raw), SESSION.MAX_STATE)
+        return raw
+
+    def assert_bounded_files(self):
+        for path in self.state.glob("*.json"):
+            cap = (SESSION.MAX_ATTEMPT if ".attempt-" in path.name else
+                   SESSION.MAX_HEAD if path.name.endswith(".head.json") else SESSION.MAX_STATE)
+            self.assertLessEqual(path.stat().st_size, cap, path.name)
+        self.assertFalse(list(self.state.glob(".new-*")))
 
     def test_reconnect_and_duplicate_starts_never_launch_second_attempt(self):
         first = self.start()
@@ -428,6 +468,301 @@ class ServiceTests(unittest.TestCase):
         code, response = self.request("cancel", run_id="wb-" + "0" * 32)
         self.assertEqual(response["error"]["code"], "unknown_run")
 
+    def test_blocked_same_run_status_does_not_starve_cancel_or_restore_running_snapshot(self):
+        run = self.start()
+        entered, release = threading.Event(), threading.Event()
+
+        def invoke(argv, timeout=30):
+            if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
+                    and threading.current_thread().name == "blocked-status"):
+                entered.set()
+                self.assertTrue(release.wait(10))
+                return 0, json.dumps({"run_id": run["run_id"], "lifecycle": "active"})
+            return self.host.invoke(argv, timeout)
+
+        def status():
+            threading.current_thread().name = "blocked-status"
+            return self.request("status", run_id=run["run_id"])
+
+        with patch.object(SESSION, "invoke", invoke), patch.object(SESSION, "LOCK_TIMEOUT", 0.2):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(status)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    code, cancelled = pool.submit(self.request, "cancel", run_id=run["run_id"]).result(timeout=3)
+                    self.assertEqual(code, 0, cancelled)
+                    self.assertTrue(cancelled["result"]["stop_confirmed"])
+                    self.assertFalse(pending.done())
+                    self.assertEqual(self.db()["runs"][run["run_id"]]["snapshot"]["state"], "stopped")
+                finally:
+                    release.set()
+                code, observed = pending.result(timeout=3)
+        self.assertEqual(code, 0, observed)
+        self.assertEqual(observed["result"]["state"], "stopped")
+        self.assertEqual(observed["result"]["enrichment_discarded"], "observation_changed")
+        self.assertNotEqual(observed["result"]["maco"].get("lifecycle"), "active")
+        self.assertEqual(self.db()["runs"][run["run_id"]]["snapshot"]["state"], "stopped")
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_blocked_status_enrichment_cannot_overwrite_new_retry_generation(self):
+        run = self.start()
+        self.host.units[run["unit"]].update(ActiveState="failed", SubState="failed")
+        self.host.statuses[run["run_id"]] = {"lifecycle": "resumable"}
+        entered, release = threading.Event(), threading.Event()
+
+        def invoke(argv, timeout=30):
+            if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
+                    and threading.current_thread().name == "old-generation"):
+                entered.set()
+                self.assertTrue(release.wait(10))
+                return 0, json.dumps({"run_id": run["run_id"], "lifecycle": "finalized"})
+            return self.host.invoke(argv, timeout)
+
+        def status():
+            threading.current_thread().name = "old-generation"
+            return self.request("status", run_id=run["run_id"])
+
+        with patch.object(SESSION, "invoke", invoke):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                pending = pool.submit(status)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    code, retried = pool.submit(self.request, "retry", run_id=run["run_id"],
+                                                request_id="retry").result(timeout=3)
+                    self.assertEqual(code, 0, retried)
+                    self.assertEqual(retried["result"]["attempt"], 2)
+                finally:
+                    release.set()
+                code, observed = pending.result(timeout=3)
+        self.assertEqual(code, 0, observed)
+        self.assertEqual(observed["result"]["attempt"], 2)
+        self.assertEqual(observed["result"]["state"], "running")
+        self.assertEqual(observed["result"]["enrichment_discarded"], "observation_changed")
+        saved = self.db()["runs"][run["run_id"]]
+        self.assertEqual(saved["attempt_number"], 2)
+        self.assertNotEqual(saved["snapshot"]["maco"].get("lifecycle"), "finalized")
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def check_capacity_after_reservation(self, legacy):
+        full_index = []
+
+        def invoke(argv, timeout=30):
+            if argv[0] == SESSION.SYSTEMD_RUN:
+                full_index.append(self.fill_registry(legacy=legacy))
+            return self.host.invoke(argv, timeout)
+
+        with patch.object(SESSION, "invoke", invoke):
+            run = self.start()
+        self.assertEqual(run["submission_exit_code"], 0)
+        self.assertNotIn("persistence", run)
+        self.assertEqual(self.db()["runs"][run["run_id"]]["attempts"][-1]["submission_exit_code"], 0)
+        self.host.units[run["unit"]].update(
+            ActiveState="failed", SubState="failed", ExecMainCode="1", ExecMainStatus="19")
+        code, response = self.request("status", run_id=run["run_id"])
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response["result"]["exec_main_status"], "19")
+        self.assertNotIn("persistence", response["result"])
+        self.host.units.clear()
+        self.assertEqual(self.start()["state"], "failed")
+        # Neither a new task nor a new retry can launch without reserving its ID.
+        code, response = self.request("start", request_id="new", task="new task")
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["persistence"]["error"], "state_limit")
+        self.host.statuses[run["run_id"]] = {"lifecycle": "resumable"}
+        code, response = self.request("retry", run_id=run["run_id"], request_id="retry")
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["persistence"]["stage"], "reservation")
+        self.assertEqual(self.start()["attempt"], 1)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assertEqual((self.state / "registry.json").read_bytes(), full_index[0])
+        self.assert_bounded_files()
+
+    def test_current_registry_full_after_reservation_retains_dispatch_and_terminal_facts(self):
+        self.check_capacity_after_reservation(legacy=False)
+
+    def test_legacy_registry_full_after_reservation_retains_dispatch_and_terminal_facts(self):
+        self.check_capacity_after_reservation(legacy=True)
+
+    def check_cancel_full_index(self, legacy):
+        run = self.start()
+        if legacy:
+            data = self.db()
+            data["runs"][run["run_id"]].pop("snapshot")
+            self.write_legacy(data)
+        full_index = self.fill_registry()
+        code, response = self.request("cancel", run_id=run["run_id"])
+        self.assertEqual(code, 0, response)
+        self.assertTrue(response["result"]["stop_confirmed"])
+        self.assertNotIn("persistence", response["result"])
+        self.assertEqual(self.request("status", run_id=run["run_id"])[1]["result"]["state"], "stopped")
+        self.assertEqual(self.start()["state"], "stopped")
+        self.assertEqual(self.request("list")[1]["result"]["runs"][0]["state"], "stopped")
+        self.assertEqual((self.state / "registry.json").read_bytes(), full_index)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assert_bounded_files()
+
+    def test_current_full_index_still_allows_verified_cancel_and_reconnect(self):
+        self.check_cancel_full_index(legacy=False)
+
+    def test_legacy_full_index_without_snapshot_still_allows_verified_cancel_and_reconnect(self):
+        self.check_cancel_full_index(legacy=True)
+
+    def test_full_legacy_index_preserves_multiple_attempts_and_terminal_history(self):
+        run = self.start()
+        data = self.db()
+        legacy = data["runs"][run["run_id"]]
+        previous = json.loads(json.dumps(legacy["attempts"][-1]))
+        previous["last_terminal"] = {"state": "failed", "terminal": True, "exec_main_status": "31"}
+        legacy["attempts"].insert(0, previous)
+        current_unit = run["unit"].replace("-1.service", "-2.service")
+        legacy["attempts"][-1]["unit"] = current_unit
+        legacy.pop("snapshot")
+        self.host.units[current_unit] = self.host.units.pop(run["unit"])
+        self.write_legacy(data)
+        full_index = self.fill_registry()
+        code, response = self.request("cancel", run_id=run["run_id"])
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response["result"]["attempt"], 2)
+        self.assertTrue(response["result"]["stop_confirmed"])
+        self.assertNotIn("persistence", response["result"])
+        self.assertEqual((self.state / "registry.json").read_bytes(), full_index)
+        history = self.db(raw=True)["runs"][run["run_id"]]["attempts"]
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["last_terminal"]["exec_main_status"], "31")
+        self.assertEqual(self.start()["attempt"], 2)
+        self.assertEqual(len(self.host.submissions), 1)
+        self.assert_bounded_files()
+
+    def test_retry_outcome_at_full_index_preserves_previous_attempt_history(self):
+        run = self.start()
+        self.host.units[run["unit"]].update(ActiveState="failed", SubState="failed", ExecMainStatus="23")
+        self.host.statuses[run["run_id"]] = {"lifecycle": "resumable"}
+        full_index = []
+
+        def invoke(argv, timeout=30):
+            if argv[0] == SESSION.SYSTEMD_RUN:
+                full_index.append(self.fill_registry())
+            return self.host.invoke(argv, timeout)
+
+        with patch.object(SESSION, "invoke", invoke):
+            code, response = self.request("retry", run_id=run["run_id"], request_id="retry")
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response["result"]["attempt"], 2)
+        self.assertEqual(response["result"]["submission_exit_code"], 0)
+        first = json.loads((self.state / (run["run_id"] + ".attempt-1.json")).read_text())
+        self.assertEqual(first["attempt"]["last_terminal"]["exec_main_status"], "23")
+        self.assertEqual(self.request("retry", run_id=run["run_id"], request_id="retry")[0], 0)
+        self.assertEqual(len(self.host.submissions), 2)
+        self.assertEqual((self.state / "registry.json").read_bytes(), full_index[0])
+        self.assert_bounded_files()
+
+    def test_cancel_reports_disk_full_after_verified_stop_without_optional_query(self):
+        run = self.start()
+        write = SESSION.Store.write
+        self.host.calls.clear()
+
+        def full(store, name, value, limit=SESSION.MAX_STATE):
+            if ".attempt-" in name:
+                self.assertNotIn(run["unit"], self.host.units, "persistence preceded stop")
+                raise OSError(errno.ENOSPC, "fixture disk full")
+            return write(store, name, value, limit)
+
+        with patch.object(SESSION.Store, "write", full):
+            code, response = self.request("cancel", run_id=run["run_id"])
+        self.assertEqual(code, 0, response)
+        result = response["result"]
+        self.assertTrue(result["stop_confirmed"])
+        self.assertEqual(result["persistence"], {"saved": False, "stage": "execution",
+                                                "error": "disk_full", "execution_saved": False})
+        self.assertFalse(any(a[0] == str(self.maco) for a in self.host.calls))
+        self.assertEqual(self.start()["state"], "unknown")  # No durable stop fact: never guess.
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_cancel_optional_merge_full_reports_failure_and_retains_durable_stop(self):
+        run = self.start()
+        write = SESSION.Store.write
+        queried = threading.Event()
+
+        def invoke(argv, timeout=30):
+            if argv[:3] == [str(self.maco), "supervise", "status"]:
+                queried.set()
+            return self.host.invoke(argv, timeout)
+
+        def full(store, name, value, limit=SESSION.MAX_STATE):
+            if queried.is_set() and ".attempt-" in name:
+                raise SESSION.Refusal("state_limit", "fixture full")
+            return write(store, name, value, limit)
+
+        with patch.object(SESSION, "invoke", invoke), patch.object(SESSION.Store, "write", full):
+            code, response = self.request("cancel", run_id=run["run_id"])
+        self.assertEqual(code, 0, response)
+        self.assertTrue(response["result"]["stop_confirmed"])
+        self.assertEqual(response["result"]["persistence"], {"saved": False, "stage": "enrichment",
+                                                            "error": "state_limit", "execution_saved": True})
+        self.assertEqual(self.request("status", run_id=run["run_id"])[1]["result"]["state"], "stopped")
+
+    def test_dispatch_outcome_is_durable_before_failing_manager_query_at_full_index(self):
+        def invoke(argv, timeout=30):
+            if argv[0] == SESSION.SYSTEMD_RUN:
+                self.fill_registry()
+            if argv[0] == SESSION.SYSTEMCTL and "--no-pager" in argv:
+                raise SESSION.Refusal("manager_unavailable", "fixture unavailable")
+            return self.host.invoke(argv, timeout)
+
+        with patch.object(SESSION, "invoke", invoke):
+            code, response = self.request("start", request_id="start-1", task="Fix parser")
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["code"], "manager_unavailable")
+        run_id = response["error"]["run_id"]
+        self.assertEqual(self.db()["runs"][run_id]["attempts"][-1]["submission_exit_code"], 0)
+        self.assertEqual(self.start()["run_id"], run_id)
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_failed_dispatch_outcome_persistence_reports_run_and_never_resubmits(self):
+        submitted = threading.Event()
+        write = SESSION.Store.write
+
+        def invoke(argv, timeout=30):
+            result = self.host.invoke(argv, timeout)
+            if argv[0] == SESSION.SYSTEMD_RUN:
+                submitted.set()
+            return result
+
+        def full(store, name, value, limit=SESSION.MAX_STATE):
+            if submitted.is_set() and ".attempt-" in name:
+                raise OSError(errno.ENOSPC, "fixture disk full")
+            return write(store, name, value, limit)
+
+        with patch.object(SESSION, "invoke", invoke), patch.object(SESSION.Store, "write", full):
+            code, response = self.request("start", request_id="start-1", task="Fix parser")
+        self.assertEqual(code, 0, response)
+        result = response["result"]
+        self.assertEqual(result["submission_exit_code"], 0)
+        self.assertEqual(result["persistence"], {"saved": False, "stage": "dispatch_outcome",
+                                                "error": "disk_full", "execution_saved": False})
+        self.assertNotIn("submission_exit_code", self.db()["runs"][result["run_id"]]["attempts"][-1])
+        self.assertEqual(self.start()["run_id"], result["run_id"])
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_reservation_write_failure_prevents_dispatch_and_reports_precise_failure(self):
+        write = SESSION.Store.write
+
+        def full(store, name, value, limit=SESSION.MAX_STATE):
+            if ".attempt-" in name:
+                raise OSError(errno.ENOSPC, "fixture disk full")
+            return write(store, name, value, limit)
+
+        with patch.object(SESSION.Store, "write", full):
+            code, response = self.request("start", request_id="start-1", task="Fix parser")
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["persistence"]["error"], "disk_full")
+        self.assertEqual(response["error"]["persistence"]["stage"], "reservation")
+        self.assertFalse(self.host.submissions)
+        self.assertFalse(self.db()["runs"])
+        self.start()
+        self.start()
+        self.assertEqual(len(self.host.submissions), 1)
+
     def test_stale_unit_invocation_and_description_are_never_stopped(self):
         run = self.start()
         props = self.host.units[run["unit"]]
@@ -529,7 +864,7 @@ class ServiceTests(unittest.TestCase):
         run = self.start()
         data = self.db()
         data["runs"][run["run_id"]]["attempts"][-1]["boot_id"] = "old-boot"
-        (self.state / "registry.json").write_text(json.dumps(data))
+        self.write_legacy(data)
         code, response = self.request("status", run_id=run["run_id"])
         self.assertEqual(code, 0)
         self.assertEqual(response["result"]["state"], "unknown")

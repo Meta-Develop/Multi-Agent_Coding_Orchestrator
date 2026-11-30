@@ -24,6 +24,8 @@ import uuid
 VERSION = 1
 MAX_BYTES = 1024 * 1024
 MAX_STATE = 16 * MAX_BYTES
+MAX_ATTEMPT = 16 * 1024
+MAX_HEAD = 1024
 MAX_LIST = 100
 LOCK_TIMEOUT = 5
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -265,24 +267,24 @@ class Store:
         finally:
             os.close(fd)
 
-    def read(self, name):
+    def read(self, name, limit=MAX_STATE):
         try:
             fd = self.open(name, os.O_RDONLY)
         except FileNotFoundError:
             return None
         try:
-            require(os.fstat(fd).st_size <= MAX_STATE, "state_limit", "State file is too large.")
+            require(os.fstat(fd).st_size <= limit, "state_limit", "State file is too large.")
             with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
-                return decode(stream.read(MAX_STATE + 1))
+                return decode(stream.read(limit + 1))
         finally:
             os.close(fd)
 
-    def write(self, name, value):
+    def write(self, name, value, limit=MAX_STATE):
         # Validate the existing target before replace; never overwrite a symlink.
-        existing = self.read(name)
+        existing = self.read(name, limit)
         del existing
         raw = canonical(value).encode()
-        require(len(raw) <= MAX_STATE, "state_limit", "State registry is full.")
+        require(len(raw) <= limit, "state_limit", "State file capacity exceeded.")
         tmp = ".new-" + uuid.uuid4().hex
         fd = self.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         try:
@@ -349,6 +351,7 @@ class Service:
                     "unsafe_file", "Installed MACO and reviewed config must be outside the target worktree.")
         self.store = Store(args.state_dir)
         self.run_id = None
+        self.revision = None
         self.request_updates = {}
 
     def read_registry(self, snapshots=False):
@@ -370,6 +373,44 @@ class Service:
             self.db = self.read_registry()
             if self.store.read("registry.json") is None:
                 self.store.write("registry.json", self.db)
+        self.revision = None
+        if self.run_id in self.db["runs"]:
+            run, self.revision = self.read_run(self.db["runs"][self.run_id])
+            self.db["runs"][self.run_id] = run
+
+    def read_run(self, baseline):
+        """Overlay bounded mutable facts; the index retains all legacy history."""
+        run_id = baseline["run_id"]
+        head = self.store.read(run_id + ".head.json", MAX_HEAD)
+        if head is None:
+            return baseline, None
+        number = head["attempt"]
+        require(type(number) is int and 1 <= number <= 2147483647,
+                "unsafe_state", "Invalid attempt generation.")
+        saved = self.store.read(run_id + ".attempt-%d.json" % number, MAX_ATTEMPT)
+        require(saved is not None and saved["run_id"] == run_id and saved["number"] == number,
+                "unsafe_state", "Missing or mismatched attempt state.")
+        run = dict(baseline, attempts=[saved["attempt"]], attempt_number=number,
+                   snapshot=saved["snapshot"])
+        return run, saved["revision"]
+
+    @staticmethod
+    def attempt_number(run):
+        return run.get("attempt_number", len(run["attempts"]))
+
+    def save_run(self, run):
+        number = self.attempt_number(run)
+        revision = uuid.uuid4().hex
+        self.store.write(run["run_id"] + ".attempt-%d.json" % number,
+                         {"run_id": run["run_id"], "number": number,
+                          "revision": revision, "attempt": run["attempts"][-1],
+                          "snapshot": run["snapshot"]}, MAX_ATTEMPT)
+        head_name = run["run_id"] + ".head.json"
+        head = {"attempt": number}
+        if self.store.read(head_name, MAX_HEAD) != head:
+            # Publish a generation only after its complete reservation is durable.
+            self.store.write(head_name, head, MAX_HEAD)
+        self.revision = revision
 
     def remember(self, key, fingerprint, run_id):
         value = {"fingerprint": fingerprint, "run_id": run_id}
@@ -377,17 +418,29 @@ class Service:
         self.request_updates[key] = value
 
     def save(self):
-        # The run lock protects this run. Merge into the latest registry so a
-        # slow command cannot overwrite another run's cancellation or request.
+        # Existing attempt facts never grow/rewrite the capped global index.
+        # The caller holds this run's lock. Old attempt files remain intact.
+        run = self.db["runs"][self.run_id]
+        if not self.request_updates:
+            self.save_run(run)
+            return
         with self.store.lock():
             latest = self.read_registry()
             for key, value in self.request_updates.items():
                 require(latest["requests"].get(key) in (None, value), "idempotency_conflict",
                         "request_id was already used for different input.")
-            if self.run_id is not None:
-                latest["runs"][self.run_id] = self.db["runs"][self.run_id]
+            changed = self.run_id not in latest["runs"] or any(
+                latest["requests"].get(key) != value for key, value in self.request_updates.items())
+            if self.run_id not in latest["runs"]:
+                latest["runs"][self.run_id] = run
             latest["requests"].update(self.request_updates)
-            self.store.write("registry.json", latest)
+            if changed:
+                require(len(canonical(latest).encode()) <= MAX_STATE, "state_limit",
+                        "State registry is full; no submission was attempted.")
+            self.save_run(run)
+            if changed:
+                self.store.write("registry.json", latest)
+            latest["runs"][self.run_id] = run
             self.db = latest
             self.request_updates.clear()
 
@@ -405,7 +458,9 @@ class Service:
         page = []
         page_bytes = 2  # JSON array brackets; snapshots have a 512 KiB budget.
         for run_id in ids[:limit]:
-            run = db["runs"][run_id]
+            # Do not hold the registry lock while reading individual snapshots.
+            with self.store.lock(run_id + ".lock", shared=True):
+                run, _ = self.read_run(db["runs"][run_id])
             snapshot = run.get("snapshot") or self.base_result(run)
             item = dict(snapshot, freshness="saved_snapshot")
             # Also bound bytes, including registries written by older versions.
@@ -432,46 +487,48 @@ class Service:
         self.binding["repository"] = repository(self.args.repo, self.args.github_repo)
         if command == "start":
             fields(request, {"request_id", "task", "issue"})
-            return self.start(request)
+            return self.enrich(self.start(request))
         fields(request, {"run_id", "request_id", "assignment_id"} if command == "review"
                else {"run_id", "request_id"} if command == "retry"
                else {"run_id", "text"} if command == "correction" else {"run_id"})
         run_id = request.get("run_id")
         require(isinstance(run_id, str) and RUN_ID.fullmatch(run_id), "invalid_run_id", "Invalid run ID.")
+        self.run_id = run_id
         with self.store.lock(run_id + ".lock"):
             self.load()
             require(run_id in self.db["runs"], "unknown_run", "Run is not owned by this service state domain.")
-            self.run_id = run_id
             run = self.db["runs"][run_id]
             if command == "status":
-                return self.observe(run)
-            if command == "correction":
+                status = self.observe(run)
+            elif command == "correction":
                 raise Refusal("unsupported", CAPABILITIES["correction"])
-            if command == "review":
+            elif command == "review":
                 assignment = request.get("assignment_id")
                 require(isinstance(assignment, str) and TOKEN.fullmatch(assignment),
                         "invalid_assignment", "An exact source assignment ID is required.")
-                return self.launch(request, {"kind": "review", "source_run_id": run_id,
-                                             "assignment_id": assignment})
-            if command == "retry":
-                return self.retry(request, run)
-            # Optional MACO enrichment must happen after the verified stop.
-            status = self.observe(run, enrich=False)
-            if status["state"] == "running":
+                status = self.launch(request, {"kind": "review", "source_run_id": run_id,
+                                              "assignment_id": assignment})
+            elif command == "retry":
+                status = self.retry(request, run)
+            else:
+                # Persistence is deliberately after stop: full storage cannot
+                # prevent cancellation of an already authenticated unit.
                 attempt = run["attempts"][-1]
                 props = self.unit(attempt)
-                require(props is not None, "uncertain_unit",
-                        "Unit disappeared before cancellation; no stop was sent.")
-                # No registry lock or disk I/O between identity recheck and stop.
                 status = self.record_observation(run, props, persist=False)
                 if status["state"] == "running":
+                    props = self.unit(attempt)
+                    require(props is not None, "uncertain_unit",
+                            "Unit disappeared before cancellation; no stop was sent.")
+                    status = self.record_observation(run, props, persist=False)
+                if status["state"] == "running":
+                    # No registry lock or disk I/O between identity recheck and stop.
                     code, _ = invoke([SYSTEMCTL, "--user", "stop", "--", attempt["unit"]], timeout=45)
                     require(code == 0, "cancel_failed", "systemd did not confirm stopping this run's unit.")
                     attempt["stop_confirmed"] = True
-                    status = self.record_observation(run, None)
-                else:
-                    self.save()
-            return self.enrich(run, status)
+                    status = self.record_observation(run, None, persist=False)
+                self.persist_result(status, "execution")
+        return self.enrich(status)
 
     def start(self, request):
         require(("task" in request) != ("issue" in request), "invalid_request",
@@ -516,8 +573,8 @@ class Service:
                 if run["fingerprint"] == fingerprint), None)
             run_id = existing or "wb-" + uuid.uuid4().hex
             with self.store.lock(run_id + ".lock"):
-                self.load()
                 self.run_id = run_id
+                self.load()
                 if existing:
                     self.remember(key, fingerprint, run_id)
                     self.save()
@@ -559,13 +616,22 @@ class Service:
         checked([SYSTEMCTL, "--user", "show", "--property=Version"])
 
     def submit(self, run, argv):
-        attempt = {"unit": "maco-workbench-" + run["run_id"][3:] + "-" + str(len(run["attempts"]) + 1) + ".service",
+        number = self.attempt_number(run) + 1
+        attempt = {"unit": "maco-workbench-" + run["run_id"][3:] + "-" + str(number) + ".service",
                    "description": "MACO workbench " + uuid.uuid4().hex,
                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                    "invocation_id": None, "phase": "dispatch_uncertain", "stop_confirmed": False}
         run["attempts"].append(attempt)
+        run["attempt_number"] = number
         run["snapshot"] = self.base_result(run)
-        self.save()  # durable before side effects: never automatically resubmit
+        try:
+            self.save()  # durable before side effects: never automatically resubmit
+        except (Refusal, OSError) as error:
+            failure = error if isinstance(error, Refusal) else Refusal(
+                "persistence_failed", "Durable dispatch reservation failed; no submission was attempted.")
+            failure.run_id = run["run_id"]
+            failure.persistence = self.persistence_failure(error, "reservation")
+            raise failure from None
         argv = [SYSTEMD_RUN, "--user", "--quiet", "--unit=" + attempt["unit"],
                 "--description=" + attempt["description"], "--service-type=exec",
                 "--property=Delegate=yes", "--property=RemainAfterExit=yes",
@@ -575,13 +641,18 @@ class Service:
                 "--working-directory=" + self.args.repo, "--", self.args.maco] + argv
         try:
             code, _ = invoke(argv, timeout=45)
+            attempt["submission_exit_code"] = code
+            # Even a nonzero exit can follow a successful D-Bus submission.
+            # Record the client outcome before another manager query can fail.
+            result = self.base_result(run)
+            run["snapshot"] = dict(result)
+            self.persist_result(result, "dispatch_outcome")
+            if "persistence" in result:
+                return result
+            return self.observe(run)
         except Refusal as error:
             error.run_id = run["run_id"]
             raise
-        attempt["submission_exit_code"] = code
-        # Even a nonzero client exit can follow a successful D-Bus submission.
-        self.save()
-        return self.observe(run)
 
     def unit(self, attempt):
         if Path("/proc/sys/kernel/random/boot_id").read_text().strip() != attempt["boot_id"]:
@@ -633,7 +704,7 @@ class Service:
     def base_result(self, run):
         attempt = run["attempts"][-1]
         result = {"run_id": run["run_id"], "kind": run["kind"], "unit": attempt["unit"],
-                  "attempt": len(run["attempts"]), "state": "unknown", "terminal": False}
+                  "attempt": self.attempt_number(run), "state": "unknown", "terminal": False}
         # Older registries may have durable terminal facts without a snapshot.
         if attempt.get("last_terminal"):
             result.update(attempt["last_terminal"])
@@ -647,16 +718,15 @@ class Service:
                       maco={"available": False, "error": "not_queried"})
         return result
 
-    def observe(self, run, enrich=True):
+    def observe(self, run):
         attempt = run["attempts"][-1]
         props = self.unit(attempt)
-        result = self.record_observation(run, props)
-        return self.enrich(run, result) if enrich else result
+        return self.record_observation(run, props)
 
     def record_observation(self, run, props, persist=True):
         attempt = run["attempts"][-1]
         result = {"run_id": run["run_id"], "kind": run["kind"], "unit": attempt["unit"],
-                  "attempt": len(run["attempts"]), "state": "unknown", "terminal": False}
+                  "attempt": self.attempt_number(run), "state": "unknown", "terminal": False}
         if props:
             # Only bounded manager facts are projected into saved/client status.
             for name in ("ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus"):
@@ -691,14 +761,47 @@ class Service:
         # Persist real terminal/stop facts before optional MACO work can time out,
         # fail, or be interrupted after the manager garbage-collects the unit.
         if persist:
-            self.save()
+            self.persist_result(result, "execution")
         return result
 
-    def enrich(self, run, result):
-        result["maco"] = self.maco_status(run["run_id"])
-        result["maco_observed_at"] = time.time()
-        run["snapshot"] = dict(result)
-        self.save()
+    def persist_result(self, result, stage):
+        try:
+            self.save()
+        except (Refusal, OSError) as error:
+            result["persistence"] = self.persistence_failure(error, stage)
+
+    @staticmethod
+    def persistence_failure(error, stage):
+        code = error.code if isinstance(error, Refusal) else {
+            errno.ENOSPC: "disk_full", errno.EDQUOT: "quota_exceeded",
+            errno.EIO: "io_error"}.get(error.errno, "os_resource_error")
+        return {"saved": False, "stage": stage, "error": code,
+                "execution_saved": stage == "enrichment"}
+
+    def enrich(self, result):
+        if "persistence" in result:
+            return result
+        run_id, revision = result["run_id"], self.revision
+        # No run, launch, or registry lock is held during optional native work.
+        maco = self.maco_status(run_id)
+        observed_at = time.time()
+        try:
+            with self.store.lock(run_id + ".lock"):
+                self.run_id = run_id
+                self.load()
+                run = self.db["runs"][run_id]
+                if (self.revision != revision or self.attempt_number(run) != result["attempt"]
+                        or run["attempts"][-1]["unit"] != result["unit"]):
+                    # Another observation, stop, or retry superseded this query.
+                    # Return its facts without publishing stale enrichment.
+                    return dict(run["snapshot"], freshness="saved_snapshot",
+                                enrichment_discarded="observation_changed")
+                result.update(maco=maco, maco_observed_at=observed_at)
+                run["snapshot"] = dict(result)
+                self.persist_result(result, "enrichment")
+        except (Refusal, OSError) as error:
+            # Optional merge/read/lock failures cannot hide a verified stop.
+            result["persistence"] = self.persistence_failure(error, "enrichment")
         return result
 
     def retry(self, request, run):
@@ -707,7 +810,9 @@ class Service:
         if old:
             return self.observe(run)
         status = self.observe(run)
-        require(status["terminal"] and status["maco"].get("lifecycle") == "resumable",
+        # This query is required admission evidence, not optional enrichment.
+        source = self.maco_status(run["run_id"]) if status["terminal"] else {}
+        require(status["terminal"] and source.get("lifecycle") == "resumable",
                 "retry_unavailable", "Only terminal runs with a MACO resumable finalization checkpoint can retry.")
         self.preflight()
         self.remember(key, fingerprint, run["run_id"])
@@ -738,6 +843,8 @@ def main(argv=None, stdin=None, stdout=None):
                     "capabilities": CAPABILITIES}
         if hasattr(error, "run_id"):
             response["error"]["run_id"] = error.run_id
+        if hasattr(error, "persistence"):
+            response["error"]["persistence"] = error.persistence
         code = 1
     except json.JSONDecodeError:
         response = {"version": VERSION, "ok": False, "error": {
