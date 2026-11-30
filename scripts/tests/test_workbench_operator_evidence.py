@@ -1,0 +1,415 @@
+"""Native wire and owner-state fixtures; no models, services or network writes."""
+import copy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts.tests import test_workbench_session as sessions
+from scripts.tests import test_workbench_actions as action_tests
+from scripts.tests import test_workbench_questions as question_tests
+from scripts.tests.test_workbench_issues import document
+
+S = sessions.SESSION
+
+
+def evidence():
+    # OperatorEvidence's real serde wire shape (src/supervise/operator_evidence.rs).
+    return {"version": 1, "progress": {"source": "authenticated_checkpoint", "assignments": [
+        {"assignment_id": "worker-1", "checkpoint_state": "uncertain", "report_status": None}]},
+        "independent_review": [], "truncated": False}
+
+
+def denial(run_id, cause="integrity_failure"):
+    return {"version": 1, "denial_id": "a" * 64, "correction_correlation_id": run_id,
+            "reason": {"family": "resume_checkpoint", "denial": cause},
+            "context": {"owner": run_id, "source": "authenticated_checkpoint", "paths": []},
+            "retryability": "not_retryable", "route": "planner_parent",
+            "next_safe_operation": "inspect_authenticated_checkpoint"}
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux operator tests")
+class OperatorTests(unittest.TestCase):
+    setUp = sessions.ServiceTests.setUp
+    request = sessions.ServiceTests.request
+    start = sessions.ServiceTests.start
+    db = sessions.ServiceTests.db
+    prepare = action_tests.ActionTests.prepare
+    calls = action_tests.ActionTests.calls
+
+    def live(self):
+        self.prepare()
+        self.host.statuses[self.run["run_id"]] = {"lifecycle": "active", "final_report_exists": False,
+                                                 "operator_evidence": evidence()}
+        return self.status()
+
+    def status(self):
+        code, response = self.request("status", run_id=self.run["run_id"])
+        self.assertEqual(code, 0, response)
+        return response["result"]
+
+    def correct(self, target, **changes):
+        fields = dict(run_id=self.run["run_id"], assignment_id="worker-1", request_id="correct", text="Fix scope",
+                      target=target)
+        fields.update(changes)
+        return self.request("correction", **fields)
+
+    def test_terminal_without_final_retains_native_refusal_progress_and_no_review(self):
+        self.prepare()
+        native = self.host.statuses[self.run["run_id"]] = {
+            "lifecycle": "interrupted", "final_report_exists": False,
+            "resume_gate_denial": denial(self.run["run_id"]), "operator_evidence": evidence(),
+            "goal": "SECRET", "logs": ["SECRET"], "credentials": "SECRET"}
+        self.host.units[self.run["unit"]].update(ActiveState="failed", SubState="failed")
+        result = self.status()
+        self.assertTrue(result["terminal"])
+        self.assertEqual(result["maco"]["resume_gate_denial"]["reason"], native["resume_gate_denial"]["reason"])
+        self.assertEqual(result["maco"]["supported_next_action"], "inspect_authenticated_checkpoint")
+        self.assertEqual(result["maco"]["operator_evidence"], evidence())
+        self.assertFalse(result["correction"]["available"])
+        self.assertEqual(result["correction"]["assignments"], [])
+        self.assertIsNone(result["maco"]["source_report_success"])
+        before = len(self.host.submissions)
+        self.assertEqual(self.request("retry", run_id=self.run["run_id"], request_id="retry")[0], 1)
+        self.assertEqual(len(self.host.submissions), before)
+        self.host.units[self.run["unit"]].update(ActiveState="active", SubState="exited",
+                                                Result="success", ExecMainStatus="0")
+        exited = self.status()
+        self.assertEqual(exited["state"], "exited")
+        self.assertIsNone(exited["maco"]["source_report_success"])
+        self.assertEqual(exited["maco"]["operator_evidence"]["independent_review"], [])
+        self.assertFalse(exited["correction"]["available"])
+
+    def test_active_targets_are_bounded_current_and_never_echo_argv_or_process_identity(self):
+        self.live()
+        self.agents.extend([
+            dict(self.agents[0], run_id="foreign", task_id="foreign"),
+            dict(self.agents[0], task_id="stale", identity="stale"),
+            dict(self.agents[0], task_id="unsupported", role="auditor"),
+            dict(self.agents[0], task_id="unverified", process_start_time=None)])
+        result = self.status()
+        rows = {r["assignment_id"]: r for r in result["correction"]["assignments"]}
+        self.assertNotIn("foreign", rows)
+        self.assertTrue(rows["worker-1"]["eligible"])
+        for assignment in ("stale", "unsupported", "unverified"):
+            self.assertFalse(rows[assignment]["eligible"])
+        self.assertNotIn("argv", json.dumps(result))
+        self.assertNotIn("process_start_time", json.dumps(result))
+        self.assertEqual(result["correction_target"]["attempt"], 1)
+        self.assertEqual(result["correction_target"]["snapshot_generation"], result["snapshot_generation"])
+        self.assertNotEqual(result["snapshot_generation"], self.status()["snapshot_generation"])
+
+    def test_missing_and_changed_bindings_refuse_before_dispatch(self):
+        initial = self.live()["correction_target"]
+        self.assertEqual(self.correct(None)[1]["error"]["code"], "stale_correction_target")
+        for field, value in (("run_id", "wb-" + "f" * 32), ("native_run_id", "wb-" + "f" * 32),
+                             ("attempt", 2), ("issue_sha256", "c" * 64), ("snapshot_generation", "sg-" + "d" * 64)):
+            with self.subTest(field=field):
+                self.assertEqual(self.correct(dict(initial, **{field: value}))[0], 1)
+        self.agents[0]["process_start_time"] = "replacement"
+        self.assertEqual(self.correct(initial)[1]["error"]["code"], "stale_correction_target")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_older_snapshot_is_stale_even_when_native_facts_are_unchanged(self):
+        initial = self.live()["correction_target"]
+        refreshed = self.status()["correction_target"]
+        self.assertNotEqual(initial["snapshot_generation"], refreshed["snapshot_generation"])
+        self.assertEqual(self.correct(initial)[1]["error"]["code"], "stale_correction_target")
+        self.assertFalse(self.calls("steer", "submit"))
+        self.assertEqual(self.correct(refreshed)[0], 0)
+
+    def test_eligible_delivery_requires_authoritative_ack_and_replay_never_redispatches(self):
+        target = self.live()["correction_target"]
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "delivered")
+        self.assertFalse(reply["result"]["steered"])
+        # A foreign action/actor is not the receipt for this correction.
+        self.evidence.append(dict(self.evidence[-1], actor_id="foreign", event="ack", outcome="acknowledged", steered=True))
+        self.assertFalse(self.correct(target)[1]["result"]["steered"])
+        self.evidence.append(dict(self.evidence[0], event="ack", outcome="acknowledged", steered=True))
+        self.assertTrue(self.correct(target)[1]["result"]["steered"])
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_native_refusal_stays_refused_even_after_eligible_target_and_synchronous_ack(self):
+        target = self.live()["correction_target"]
+        original = self.host.respond
+        def respond(argv):
+            response = original(argv)
+            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+                self.evidence.append(dict(self.evidence[-1], event="refuse", outcome="refused", steered=False))
+                response.returncode = 1
+            return response
+        self.host.respond = respond
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "refused")
+        self.assertFalse(reply["result"]["steered"])
+        self.assertEqual(self.correct(target)[1]["result"]["outcome"], "refused")
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_receipt_replay_keeps_original_attempt_after_native_attempt_changes(self):
+        target = self.live()["correction_target"]
+        self.assertEqual(self.correct(target)[0], 0)
+        path = self.state / (self.run["run_id"] + ".attempt-1.json")
+        saved = json.loads(path.read_text())
+        saved["attempt"]["native_run_id"] = "wb-" + "f" * 32
+        store = S.Store(str(self.state))
+        try:
+            store.write(path.name, saved, S.MAX_ATTEMPT)
+        finally:
+            store.close()
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["native_run_id"], target["native_run_id"])
+        self.assertEqual(reply["result"]["target"], target)
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_full_bounded_evidence_persists_and_reconnects(self):
+        self.prepare()
+        value = evidence()
+        value["progress"]["source"] = "authenticated_final_report"
+        value["progress"]["assignments"] = [
+            {"assignment_id": "w" + str(i) + "a" * 120, "checkpoint_state": None,
+             "report_status": "succeeded"} for i in range(64)]
+        value["independent_review"] = [
+            {"assignment_id": row["assignment_id"], "auditor_id": "r" + str(i) + "a" * 120,
+             "qualified": False, "status": "succeeded", "outcome": None, "rejection_kind": None}
+            for i, row in enumerate(value["progress"]["assignments"])]
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        result = self.status()
+        self.assertNotIn("persistence", result)
+        saved = self.db()["runs"][self.run["run_id"]]["snapshot"]
+        self.assertEqual(saved["maco"]["operator_evidence"], value)
+        self.assertGreater(len(json.dumps(saved)), 16 * 1024)
+        self.assertLess(len(json.dumps(saved)), S.MAX_ATTEMPT)
+        self.host.statuses[self.run["run_id"]] = {"lifecycle": "active", "final_report_exists": False}
+        self.agents = [dict(self.agents[0], task_id="w" + str(i) + "a" * 120, pid=1000+i) for i in range(64)]
+        result = self.status()
+        self.assertNotIn("persistence", result)
+        self.assertEqual(len(result["correction"]["assignments"]), 64)
+
+    def test_ineligible_duplicate_and_native_terminal_targets_never_dispatch(self):
+        self.live()
+        self.agents.append(copy.deepcopy(self.agents[0]))
+        target = self.status()["correction_target"]
+        self.assertEqual(self.correct(target)[1]["error"]["code"], "steering_unavailable")
+        self.agents.pop()
+        target = self.status()["correction_target"]
+        self.host.statuses[self.run["run_id"]]["lifecycle"] = "interrupted"
+        self.assertEqual(self.correct(target)[1]["error"]["code"], "stale_correction_target")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_foreign_final_and_unsupported_projection_have_no_indicators(self):
+        self.prepare()
+        self.final["run_id"] = "wb-" + "f" * 32
+        result = self.status()
+        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["correction"]["available"])
+        self.final["run_id"] = self.run["run_id"]
+        result = self.status()
+        self.assertIsNone(result["maco"]["operator_evidence"])
+        # The adapter does not reconstruct independent acceptance from raw bits.
+        self.assertNotIn("independent_review", result["maco"])
+
+    def test_malformed_native_projection_preserves_terminal_execution_without_indicators(self):
+        self.prepare()
+        self.host.units[self.run["unit"]].update(ActiveState="failed", SubState="failed")
+        value = evidence()
+        value["progress"]["assignments"] = [None]
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        result = self.status()
+        self.assertTrue(result["terminal"])
+        self.assertFalse(result["maco"]["available"])
+        self.assertFalse(result["correction"]["available"])
+
+    def test_fake_runtime_has_no_task_success_or_qualified_review_indicator(self):
+        self.prepare()
+        self.final["runtime"] = "fake"
+        value = evidence()
+        value["independent_review"] = [{"assignment_id": "worker-1", "auditor_id": "fake-audit",
+            "qualified": False, "status": "succeeded", "outcome": None, "rejection_kind": None}]
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        result = self.status()
+        self.assertIsNone(result["maco"]["source_report_success"])
+        self.assertFalse(result["maco"]["operator_evidence"]["independent_review"][0]["qualified"])
+        value["independent_review"][0].update(qualified=True, outcome="accept")
+        self.assertFalse(self.status()["maco"]["available"])
+
+    def test_review_wire_is_projected_as_recorded_status_without_approval(self):
+        self.prepare()
+        value = evidence()
+        value["progress"] = {"source": "authenticated_final_report", "assignments": [
+            {"assignment_id": "worker-1", "checkpoint_state": None, "report_status": "succeeded"}]}
+        value["independent_review"] = [
+            {"assignment_id": "worker-1", "auditor_id": "worker-1-review-auditor",
+             "qualified": True, "status": "succeeded", "outcome": "reject", "rejection_kind": "evidence_quality", "logs": "SECRET"},
+            {"assignment_id": "worker-1", "auditor_id": "unqualified", "qualified": False,
+             "status": "succeeded", "rejection_kind": None}]
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        projected = self.status()["maco"]["operator_evidence"]["independent_review"]
+        self.assertTrue(projected[0]["qualified"])
+        self.assertEqual(projected[0]["status"], "succeeded")
+        self.assertEqual(projected[0]["outcome"], "reject")
+        self.assertFalse(projected[1]["qualified"])
+        self.assertNotIn("accepted", json.dumps(projected))
+        self.assertNotIn("logs", projected[0])
+
+    def test_observation_race_before_reservation_refuses(self):
+        target = self.live()["correction_target"]
+        original = S.Service.correction_targets
+        def raced(service, run, observation, maco):
+            value = original(service, run, observation, maco)
+            path = self.state / (run["run_id"] + ".attempt-1.json")
+            saved = json.loads(path.read_text())
+            saved["revision"] = "new-observation"
+            store = S.Store(str(self.state))
+            try:
+                store.write(path.name, saved, S.MAX_ATTEMPT)
+            finally:
+                store.close()
+            return value
+        with patch.object(S.Service, "correction_targets", raced):
+            self.assertEqual(self.correct(target)[1]["error"]["code"], "stale_correction_target")
+        self.assertFalse(self.calls("steer", "submit"))
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux operator tests")
+class ScopedIntakeTests(unittest.TestCase):
+    setUp = sessions.ServiceTests.setUp
+    request = sessions.ServiceTests.request
+    start = sessions.ServiceTests.start
+    db = sessions.ServiceTests.db
+    prepare = question_tests.QuestionTests.prepare
+    verified_plan = question_tests.QuestionTests.verified_plan
+
+    def test_free_goal_bytes_preserved_exactly(self):
+        task = ("Update `README.md`: append one final line that reads exactly `Verified.`. "
+                "Do not change any other file.\n\t")
+        run = self.start(task=task)
+        self.assertEqual((self.state / (run["run_id"] + ".goal")).read_bytes(), task.encode())
+
+    def scoped_fixture(self):
+        self.prepare()
+        self.host.submissions.clear()
+        self.task = ("Update `src/lib.rs`: append one final line that reads exactly "
+                     "`Verified.`. Do not change any other file.")
+        self.scope = {"confirmed": True, "paths": ["src/lib.rs"], "verification_target": "src/lib.rs", "task": self.task}
+        self.plan = self.verified_plan(self.scope["paths"], task=self.task, direct=True)
+        value = S.ISSUES.snapshot(json.dumps(document()).encode(), "example/project", 43)
+        lookup = patch.object(S.ISSUES, "lookup", return_value=value)
+        lookup.start()
+        self.addCleanup(lookup.stop)
+        return value
+
+    def submit_issue(self, **changes):
+        fields = dict(request_id="scoped", issue={"owner": "Example", "repo": "Project", "number": 43}, scope=self.scope)
+        fields.update(changes)
+        return self.request("start", **fields)
+
+    def test_ordinary_scoped_issue_uses_exact_goal_intact_verified_plan_frozen_provenance(self):
+        issue = self.scoped_fixture()
+        # QuestionTests' submission hook is specific to its second-attempt fixture.
+        # Clear that hook after retaining the native planner/git responders.
+        original = self.host.respond
+        def respond(argv):
+            if argv[0] == S.SYSTEMD_RUN and "--scope" not in argv:
+                return sessions.Host.respond(self.host, argv)
+            return original(argv)
+        self.host.respond = respond
+        code, response = self.submit_issue()
+        self.assertEqual(code, 0, response)
+        run_id = response["result"]["run_id"]
+        run = self.db()["runs"][run_id]
+        self.assertEqual(run["issue_snapshot"], issue)
+        self.assertEqual(response["result"]["issue"]["sha256"], issue["sha256"])
+        self.assertEqual(self.planner_goal_bytes[-1], self.task.encode())
+        self.assertEqual((self.state / (run_id + ".goal")).read_bytes(), self.task.encode())
+        self.assertEqual(json.loads((self.state / (run_id + ".plan.json")).read_text()), self.plan)
+        argv = self.host.submissions[-1]
+        self.assertNotIn("--from-goal", argv)
+        self.assertIn(str(self.state / (run_id + ".plan.json")), argv)
+        self.assertNotIn("task", response["result"])
+        with patch.object(S.ISSUES, "lookup", side_effect=AssertionError("frozen issue must not be refetched")):
+            code, replay = self.submit_issue(request_id="scoped-reconnect")
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(replay["result"]["run_id"], run_id)
+        self.assertEqual(self.db()["runs"][run_id]["issue_snapshot"], issue)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_unqualified_scoped_plan_refuses_without_dispatch(self):
+        self.scoped_fixture()
+        del self.plan["assignments"][0]["notes"]
+        code, reply = self.submit_issue()
+        self.assertEqual(code, 1, reply)
+        self.assertEqual(reply["error"]["code"], "planning_verification_missing")
+        self.assertFalse(self.host.submissions)
+
+    def test_repository_change_during_scoped_planning_refuses_before_submit(self):
+        self.scoped_fixture()
+        self.on_plan = lambda: setattr(self, "dirty", " M src/lib.rs\n")
+        code, reply = self.submit_issue()
+        self.assertEqual(code, 1, reply)
+        self.assertEqual(reply["error"]["code"], "changed_repository")
+        self.assertFalse(self.host.submissions)
+
+
+@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MACO"), "optional existing native deterministic planner")
+class NativeIntakeTests(unittest.TestCase):
+    run_cli = action_tests.RealCliTests.run_cli
+    git = action_tests.RealCliTests.git
+
+    def setUp(self):
+        # The deterministic planner needs Git inventory, not a MACO runtime,
+        # account configuration or initialized authenticated run-artifact store.
+        owner = tempfile.TemporaryDirectory(prefix="workbench-intake-")
+        self.addCleanup(owner.cleanup)
+        self.base = Path(owner.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.maco = str(Path(os.environ["WORKBENCH_TEST_MACO"]).resolve())
+        self.env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                    "TMPDIR": str(self.base)}
+        self.git("init", "--initial-branch=workbench/intake")
+        (self.repo / "unit.txt").write_text("old\n")
+        self.git("add", "unit.txt")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
+                 "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                 "commit", "-m", "fixture")
+
+    def test_exact_free_goal_has_native_single_file_verification(self):
+        help_text = self.run_cli([self.maco, "supervise", "--help"]).stdout.decode()
+        self.assertIn("plan", help_text)
+        task = ("Update `unit.txt`: append one final line that reads exactly "
+                "`Verified.`. Do not change any other file.")
+        # Exercise ordinary free-task intake, with only the service boundary
+        # replaced. The native planner then consumes its real persisted bytes.
+        service = S.Service.__new__(S.Service)
+        from types import SimpleNamespace
+        service.args = SimpleNamespace(repo=str(self.repo), machine_global_config="unused",
+                                       machine_global_runtime_root_id="unused")
+        # Match the administrator UID mapping used by the existing service
+        # fixtures in managed sandboxes. Production ownership checks are intact.
+        with patch.object(S, "ADMIN_UID", os.stat("/").st_uid):
+            service.store = S.Store(str(self.base / "owner-state"))
+        self.addCleanup(service.store.close)
+        service.db = {"runs": {}}
+        service.preflight = lambda: None
+        service.remember = lambda *args: None
+        service.submit = lambda run, argv: argv
+        run_id = "wb-" + "1" * 32
+        argv = service.launch_new({"kind": "task", "task": task}, "key", "fp", run_id)
+        goal = argv[argv.index("--from-goal") + 1]
+        self.assertEqual(Path(goal).read_bytes(), task.encode())
+        planned = self.run_cli([self.maco, "supervise", "plan", "--from-goal", goal,
+                                "--repo", str(self.repo), "--json"])
+        self.assertEqual(planned.returncode, 0, planned.stderr.decode(errors="replace")[:1000])
+        plan = json.loads(planned.stdout)
+        questions = S.QUESTIONS.Questions(service, S.ACTIONS)
+        questions.validate_plan(plan, {"confirmed": True, "task": task,
+            "paths": ["unit.txt"], "verification_target": "unit.txt"})
