@@ -948,7 +948,9 @@ fn bounded_status_runtime_root_honors_tmpdir_when_shared_tmp_is_enabled() {
     assert_eq!(
         root.path(),
         tmpdir
-            .join(shared_bounded_status_runtime_root_name())
+            .join(shared_bounded_status_runtime_root_name(
+                &fs::canonicalize(&repo_path).unwrap()
+            ))
             .as_path()
     );
 }
@@ -1073,7 +1075,9 @@ fn bounded_status_runtime_root_test_default_stays_isolated_from_shared_tmp() {
     assert!(
         !root
             .path()
-            .ends_with(shared_bounded_status_runtime_root_name()),
+            .ends_with(shared_bounded_status_runtime_root_name(
+                &fs::canonicalize(&repo_path).unwrap()
+            )),
         "test default used the shared per-user tmp root {}",
         root.path().display()
     );
