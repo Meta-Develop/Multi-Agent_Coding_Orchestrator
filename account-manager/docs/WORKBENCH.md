@@ -265,7 +265,7 @@ The first-run regressions also cover deferred discovery, absent/malformed
 Windows records, unreachable then configured authority, refused identity
 replacement, typed IPC/listing errors, and retained pending starts and handles.
 See `authority_recovery_tests.rs`, `authority_client.rs`,
-`launch_client_remote_tests.rs`, `login_commands.rs`, and
+`launch_client_remote_tests.rs`, `login_client.rs`, and
 `src/pages/AuthorityRecovery.test.tsx`.
 
 ```sh

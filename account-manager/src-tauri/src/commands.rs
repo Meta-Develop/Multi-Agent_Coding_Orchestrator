@@ -709,7 +709,7 @@ pub fn run() {
         .setup(|app| {
             app.manage(crate::workbench::WorkbenchState::default());
             app.manage(ManagedLaunchService::lazy());
-            app.manage(login_commands::ManagedLoginService::lazy());
+            app.manage(login_commands::build_lazy_managed_login_service());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
