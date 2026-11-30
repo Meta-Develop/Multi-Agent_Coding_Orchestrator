@@ -368,7 +368,7 @@ mod tests {
         );
         assert_eq!(
             profile.writable_artifact_roots(),
-            &[environment_root.clone()]
+            std::slice::from_ref(&environment_root)
         );
         assert!(profile.visible_read_only_roots().contains(&control));
         assert!(profile
