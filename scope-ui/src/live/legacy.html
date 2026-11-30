@@ -292,6 +292,15 @@
         <div id="runSummary" class="summary">0 events</div>
       </section>
 
+      <section class="selection-panel" aria-label="Observed run">
+        <p id="selectionSummary" aria-live="polite">All projects · All families · All runs</p>
+        <p id="runLocation" hidden></p>
+        <p id="routeStatus" role="status">Read-only observer. Use your existing authenticated private route on a phone.</p>
+        <div class="inline-actions">
+          <a id="exactRunLink" hidden>Return to this exact run</a>
+          <button id="refreshProjects" type="button">Refresh runs</button>
+        </div>
+      </section>
       <section class="workspace" aria-label="Run visualization">
         <div class="tree-panel">
           <div class="panel-heading">
@@ -305,7 +314,7 @@
               <strong>No run selected</strong>
               <span>Choose a project and run to load its normalized events.</span>
             </div>
-            <ol id="treeSummary" class="sr-only" aria-live="polite"></ol>
+            <ol id="treeSummary" class="sr-only" aria-label="Session status" aria-live="polite"></ol>
             <ol id="edgeSummary" class="sr-only" aria-live="polite" aria-label="Graph relationships"></ol>
           </div>
           <div class="timeline" aria-label="Live timeline controls">
@@ -388,6 +397,11 @@
           project: document.getElementById("projectSelect"),
           family: document.getElementById("familySelect"),
           run: document.getElementById("runSelect"),
+          selection: document.getElementById("selectionSummary"),
+          runLocation: document.getElementById("runLocation"),
+          routeStatus: document.getElementById("routeStatus"),
+          exactRun: document.getElementById("exactRunLink"),
+          refresh: document.getElementById("refreshProjects"),
           summary: document.getElementById("runSummary"),
           connection: document.getElementById("connection"),
           status: document.getElementById("statusMessage"),
@@ -413,6 +427,8 @@
         var initialView = ["session", "repository", "combined"].includes(initialParams.get("view")) ?
           initialParams.get("view") : "session";
         var state = {
+          discovering: false,
+          discovered: false,
           projects: [],
           mode: initialMode,
           view: initialView,
@@ -1113,7 +1129,8 @@
             var item = document.createElement("li");
             var parentNode = node.parent ? layout.nodes.get(node.parent) : null;
             item.dataset.viewGroup = node.groupKey || "combined";
-            item.textContent = node.label + ", " + node.role + ", " + node.status +
+            item.dataset.status = node.groupNode ? "group" : node.status;
+            item.textContent = node.groupNode ? node.label + ", projection group" : node.label + ", " + node.role + ", " + node.status +
               (node.parent ? ", parent " + (parentNode ? parentNode.label : "unknown") : "") +
               ", depth " + node.depth + ", column " + node.column +
               (node.groupNode ? ", view group " + node.groupKey : "") +
@@ -1256,10 +1273,36 @@
           elements.liveEdge.hidden = state.mode !== "live" || !state.live;
           elements.play.textContent = state.playing ? "⏸ Pause" : "▶ Play";
           var timestamp = state.cursor > 0 && state.events[state.cursor - 1] ? state.events[state.cursor - 1].ts : "start";
+          updateSelection();
           elements.clock.textContent = "event " + state.cursor + " / " + count + " · " + timestamp;
           elements.summary.textContent = count + " event" + (count === 1 ? "" : "s") +
             (state.mode === "archive" ? " · archive replay" : "") +
             (state.live ? (state.mode === "live" ? " · LIVE edge" : " · archive edge") : " · history");
+        }
+
+        function updateSelection() {
+          elements.selection.textContent = (state.selectedProject || "All projects") + " · " +
+            (state.selectedFamily || "All families") + " · " + (state.selectedRun || "All runs");
+          var exact = Boolean(state.selectedProject && state.selectedFamily && state.selectedRun);
+          var found = exact && state.projects.some(function (project) {
+            return String(project.id) === state.selectedProject && (project.runs || []).some(function (run) {
+              return run.family === state.selectedFamily && run.run === state.selectedRun;
+            });
+          });
+          elements.runLocation.hidden = !found;
+          elements.runLocation.textContent = found ? "Repository on observer host: " +
+            state.projects.find(function (project) { return String(project.id) === state.selectedProject; }).path : "";
+          elements.exactRun.hidden = !found;
+          elements.exactRun.removeAttribute("href");
+          if (found) {
+            var params = new URLSearchParams({repo: state.selectedProject, family: state.selectedFamily, run: state.selectedRun});
+            elements.exactRun.href = "?" + params.toString() + "#/live";
+          }
+          elements.routeStatus.textContent = !state.discovered ?
+            "Run inventory unavailable. Refresh after your existing private access route is restored." :
+            exact && !found ? "Selected run is unavailable in this observer. Filters are preserved; no other run was substituted." :
+            found ? "Exact run selected · read-only. This link returns to Scope; it does not resume execution." :
+            "Observing multiple runs. Choose a project, family and run for an exact return link.";
         }
 
         function stopPlayback() {
@@ -1372,6 +1415,7 @@
           stopPlayback();
           replaceEvents([]);
           updateLocation();
+          updateControls();
           connectStream();
         }
 
@@ -1385,13 +1429,19 @@
           var streamUrl = "/api/stream" + (params.toString() ? "?" + params.toString() : "");
           var source = new EventSource(streamUrl);
           state.source = source;
+          setConnection("CONNECTING", "loading");
           source.onopen = function () {
+            if (state.source !== source) return;
+            elements.status.textContent = "Read-only stream connected · connection does not imply run progress";
             setConnection(state.mode === "archive" ? "ARCHIVE BUFFERING" : "LIVE STREAM", state.mode === "archive" ? "loading" : "live");
           };
           source.onerror = function () {
+            if (state.source !== source) return;
             setConnection(state.mode === "archive" ? "ARCHIVE RECONNECTING" : "RECONNECTING", "error");
+            elements.status.textContent = "Stream disconnected · displayed events may be stale. Retrying the existing route.";
           };
           source.onmessage = function (message) {
+            if (state.source !== source) return;
             try {
               var event = JSON.parse(message.data);
               if (state.selectedProject && event.repo !== state.selectedProject) return;
@@ -1412,12 +1462,17 @@
         }
 
         async function discover() {
+          if (state.discovering) return;
+          state.discovering = true;
+          elements.refresh.disabled = true;
           showError("");
           try {
             var response = await fetch("/api/projects", { cache: "no-store" });
             if (!response.ok) throw new Error("projects request returned HTTP " + response.status);
             var snapshot = await response.json();
-            state.projects = Array.isArray(snapshot.projects) ? snapshot.projects : [];
+            if (!snapshot || !Array.isArray(snapshot.projects)) throw new Error("invalid project inventory");
+            state.projects = snapshot.projects;
+            state.discovered = true;
             populateProjects();
             connectStream();
             if (!state.projects.length) {
@@ -1425,13 +1480,22 @@
               elements.status.textContent = "No watched repositories were discovered";
             }
           } catch (error) {
+            state.discovered = false;
+            if (state.source) state.source.close();
+            state.source = null;
             state.projects = [];
             populateProjects();
             setConnection("API ERROR", "error");
             showError("Could not discover projects: " + error.message);
-            elements.status.textContent = "Project discovery failed";
+            elements.status.textContent = "Project discovery failed · displayed events may be stale";
+          } finally {
+            state.discovering = false;
+            elements.refresh.disabled = false;
+            updateSelection();
           }
         }
+
+        elements.refresh.addEventListener("click", discover);
 
         elements.project.addEventListener("change", function () {
           state.selectedProject = elements.project.value;
