@@ -2363,9 +2363,7 @@
     },
     "scope": {
       "confirmed": true,
-      "paths": [
-        "src/lib.rs"
-      ],
+      "paths": ["src/lib.rs"],
       "verification_target": "src/lib.rs",
       "task": "Update `src/lib.rs`: append one final line that reads exactly `Verified.`. Do not change any other file."
     }
