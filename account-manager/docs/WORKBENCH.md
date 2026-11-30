@@ -13,13 +13,16 @@ activate a worktree or open the desktop automatically.
 
 This unit supports the native Windows desktop with the current user's existing
 Orca **1.4.282** installation at
-`%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`. The inspected installation for this hardening pass
-was `C:\Users\rikuu\AppData\Local\Programs\orca\resources`. The native executable
+`%LOCALAPPDATA%\Programs\orca\resources\bin\orca.exe`. The native executable
 is used directly, without a shell, PATH lookup, `orca.cmd`, Node, or `index.js`.
 Other platforms, installation layouts, and versions produce an unavailable or
 unsupported state. This unit does not install Orca or register/create worktrees.
 Start Orca independently before connecting. A running headless server remains
 usable for selection, but has no desktop window.
+
+Provider account management remains on **Accounts**; persistent Linux runs use
+**[Sessions](SESSIONS.md)**. These routes retain separate native state. Workbench
+discovery and connection do not depend on native provider account authority.
 
 ## Verified CLI contract
 

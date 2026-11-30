@@ -656,6 +656,48 @@ pub async fn relay_status() -> Result<RelayStatus> {
     relay::relay_status().await
 }
 
+/// The production generated handler is shared with the desktop IPC integration test.
+/// Keep every command registered here so tests exercise the desktop dispatch table.
+pub fn invoke_handler<R: tauri::Runtime>(
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        orca_accounts_commands::orca_accounts_runtimes,
+        orca_accounts_commands::orca_accounts_list,
+        orca_accounts_commands::orca_accounts_select,
+        orca_accounts_commands::orca_accounts_open_sign_in,
+        orca_accounts_commands::orca_accounts_invalidate,
+        orca_accounts_commands::orca_accounts_review_removal,
+        orca_accounts_commands::orca_accounts_remove,
+        crate::session_client::session_request,
+        crate::session_routes::session_routes,
+        workbench_commands::workbench_runtimes,
+        workbench_commands::workbench_connect,
+        workbench_commands::workbench_projects,
+        workbench_commands::workbench_worktrees,
+        workbench_commands::workbench_enter,
+        list_providers,
+        list_accounts,
+        add_account,
+        activate_account,
+        delete_account,
+        launch_provider,
+        launch_status,
+        launch_cancel,
+        list_quota,
+        list_route_rules,
+        replace_route_rules,
+        start_relay,
+        stop_relay,
+        relay_status,
+        login_commands::login_start,
+        login_commands::login_status,
+        login_commands::login_cancel,
+        login_commands::login_open_authorization,
+        observe_commands::observe_account,
+        observe_commands::selected_account_binding,
+    ]
+}
+
 /// Start the desktop application. Tauri remains confined to this IPC module.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -664,45 +706,13 @@ pub fn run() {
         .setup(|app| {
             app.manage(crate::workbench::WorkbenchState::default());
             app.manage(crate::orca_accounts::OrcaAccountsState::default());
+            app.manage(crate::session_routes::SessionState::default());
             app.manage(ManagedLaunchService::new(account_authority()?));
             let login = build_managed_login_service(account_authority()?);
             app.manage(login);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            orca_accounts_commands::orca_accounts_runtimes,
-            orca_accounts_commands::orca_accounts_list,
-            orca_accounts_commands::orca_accounts_select,
-            orca_accounts_commands::orca_accounts_open_sign_in,
-            orca_accounts_commands::orca_accounts_invalidate,
-            orca_accounts_commands::orca_accounts_review_removal,
-            orca_accounts_commands::orca_accounts_remove,
-            workbench_commands::workbench_runtimes,
-            workbench_commands::workbench_connect,
-            workbench_commands::workbench_projects,
-            workbench_commands::workbench_worktrees,
-            workbench_commands::workbench_enter,
-            list_providers,
-            list_accounts,
-            add_account,
-            activate_account,
-            delete_account,
-            launch_provider,
-            launch_status,
-            launch_cancel,
-            list_quota,
-            list_route_rules,
-            replace_route_rules,
-            start_relay,
-            stop_relay,
-            relay_status,
-            login_commands::login_start,
-            login_commands::login_status,
-            login_commands::login_cancel,
-            login_commands::login_open_authorization,
-            observe_commands::observe_account,
-            observe_commands::selected_account_binding,
-        ])
+        .invoke_handler(invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running Coding Agent Manager");
 }
