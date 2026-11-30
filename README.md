@@ -379,6 +379,30 @@ registered child processes across runtimes. Review and merge authority are uncha
 
 ## Roadmap
 
+The product target is an everyday agent development environment with Orca's
+desktop, remote and mobile workflows, plus MACO's role selection, path claims
+and exact-candidate review. Compatibility with Orca's protocols is optional.
+
+| Priority | Deliverable | Release evidence |
+| --- | --- | --- |
+| P0 | Submit one issue from Windows to a persistent server run. Show progress, questions, account selection, stop/retry, diff feedback, validation and guarded apply. | Disconnect the client, reconnect from another device to the same run, answer a question, request a revision, and apply the exact reviewed and tested candidate. Record the outcome on a real issue without manual SSH or state repair. |
+| P1 | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision. |
+| P2 | Improve allocation and integration on the same work. | Compare matched tasks from identical commits with the same eligible models and budget. Report human interventions per accepted change, completion rate, quality, elapsed time, cost and failures. |
+
+**P0 delivery order.** Start with provider accounts, selection and quota in
+the existing desktop app. Connect task submission and resumable run status
+next, followed by questions, stop/retry and exact-candidate review. The server
+owns attempts and worktrees across disconnects. The first supported route
+needs one qualified runtime on one server. The account screen is one slice of
+P0; the real-issue exercise above is the release gate.
+
+Reuse compatible upstream components where they fit, pin the source revision
+and retain its notices. MACO owns run lifecycle, account authority, worktrees
+and acceptance. The [account manager roadmap](account-manager/docs/ROADMAP.md)
+tracks provider-specific work.
+
+### Runtime foundations and limitations
+
 The current capabilities are listed above. `maco agent run` remains a local
 `fake`-only runner in an isolated managed worktree; real CLI runtimes use
 `maco supervise run` under the documented host-capability and role gates.

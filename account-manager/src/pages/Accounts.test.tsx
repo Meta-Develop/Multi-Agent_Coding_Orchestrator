@@ -18,9 +18,64 @@ import type {
   LoginStatus,
   ProviderAccountList,
   ProviderDescriptor,
+  ProviderQuotaList,
 } from '@/types'
 
 describe('Accounts page', () => {
+  it('opens a provider from its quota card and binds each gauge to its account', async () => {
+    const user = userEvent.setup()
+    const snapshot = {
+      accountId: 'work',
+      model: null,
+      utilization: 0.205,
+      windowLabel: '5 hours',
+      resetsAt: null,
+      capturedAt: '2026-11-30T00:00:00Z',
+      source: 'api' as const,
+    }
+    stubInvoke({
+      providers: [provider(), claudeProviderDescriptor()],
+      listings: [
+        listing('codex-cli', {
+          accounts: [account({ id: 'work' }), account({ id: 'other' })],
+        }),
+        listing('claude-code', {
+          accounts: [account({ id: 'work', providerId: 'claude-code' })],
+        }),
+      ],
+      quota: [
+        {
+          providerId: 'codex-cli',
+          planLabel: null,
+          outcome: { kind: 'available' },
+          snapshots: [
+            { ...snapshot, utilization: 0 },
+            snapshot,
+            { ...snapshot, utilization: 1.2 },
+          ],
+        },
+      ],
+    })
+    renderApp('/')
+    const cards = await screen.findAllByRole('link', {
+      name: 'Manage Codex CLI accounts',
+    })
+    await user.click(cards[0])
+    const row = await screen.findByRole('row', { name: /work/ })
+    expect(within(row).getByText('79%')).toBeVisible()
+    expect(within(row).getByText('5 hours')).toBeVisible()
+    expect(
+      within(screen.getByRole('row', { name: /other/ })).getByText('Unknown'),
+    ).toBeVisible()
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Provider' }),
+      'claude-code',
+    )
+    const otherProvider = screen.getByRole('region', { name: 'Claude Code' })
+    expect(within(otherProvider).getByText('Unknown')).toBeVisible()
+    expect(screen.queryByRole('heading', { name: 'Codex CLI' })).toBeNull()
+  })
+
   it('shows no Add, Switch, or Delete when the provider advertises nothing', async () => {
     stubInvoke({
       providers: [
@@ -1427,6 +1482,7 @@ function renderApp(path = '/accounts') {
 }
 
 function stubInvoke(options: {
+  quota?: ProviderQuotaList[]
   providers?: ProviderDescriptor[]
   listings?: ProviderAccountList[] | (() => ProviderAccountList[])
   add?: (
@@ -1467,6 +1523,8 @@ function stubInvoke(options: {
       binding?: LoginAccountBinding
     }
     switch (command) {
+      case 'list_quota':
+        return options.quota ?? []
       case 'list_providers':
         return providers
       case 'list_accounts':
