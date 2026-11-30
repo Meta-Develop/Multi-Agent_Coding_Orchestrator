@@ -8,6 +8,7 @@ import { test } from "node:test";
 
 import {
   collectAttemptOutcomes,
+  collectRunOutcomes,
   mergeInvocations,
   parseArtifact,
   parseExternalTranscript,
@@ -1070,6 +1071,47 @@ test("CLI records an error when supervisor-final.json cannot be inspected", (t) 
   assert.equal(doc.collection.errors.length, 1);
   assert.equal(doc.collection.errors[0].path, join(root, "run-f/reports/supervisor-final.json"));
   assert.match(doc.collection.errors[0].reason, /unreadable file: /);
+});
+
+for (const missing of ["reports directory", "supervisor-final.json"]) {
+  test(`CLI quietly omits an optional missing ${missing}`, (t) => {
+    const root = tempDir(t);
+    writeRunTree(root, "run-missing", null, [
+      invocation({ optimization_run_id: "run-missing", invocation_id: "inv-missing" }),
+    ]);
+    if (missing === "supervisor-final.json") mkdirSync(join(root, "run-missing", "reports"));
+    const outFile = join(root, "usage.json");
+    const result = spawnSync(process.execPath, [script, "--out", outFile, root], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const doc = JSON.parse(readFileSync(outFile, "utf8"));
+    assert.equal(doc.collection.files_scanned, 1);
+    assert.equal(doc.invocations.length, 1);
+    assert.deepEqual(doc.collection.run_outcomes, []);
+    assert.deepEqual(doc.collection.run_outcome_conflicts, []);
+    assert.deepEqual(doc.collection.errors, []);
+  });
+}
+
+test("collectRunOutcomes refuses linked ancestors even when foreign evidence exists or is missing", (t) => {
+  const root = tempDir(t);
+  const foreign = tempDir(t);
+  writeRunTree(root, "run-linked", null, [invocation()]);
+  writeArtifact(foreign, "switch-cost/live-evidence.json", { schema_version: 1, invocations: [invocation()] });
+  writeArtifact(foreign, "reports/supervisor-final.json", { run_id: "run-linked", accepted: true });
+  symlinkSync(join(foreign, "reports"), join(root, "run-linked", "reports"), directoryLinkType);
+  symlinkSync(foreign, join(root, "linked-run"), directoryLinkType);
+  const files = [
+    join(root, "run-linked", "switch-cost", "live-evidence.json"),
+    join(root, "linked-run", "switch-cost", "live-evidence.json"),
+  ];
+  for (const missing of [false, true]) {
+    if (missing) rmSync(join(foreign, "reports"), { recursive: true });
+    const errors = [];
+    assert.deepEqual(collectRunOutcomes(files, errors), { run_outcomes: [], run_outcome_conflicts: [] });
+    assert.deepEqual(errors, []);
+  }
 });
 
 test("renderSvg draws the four sections with role category shares", () => {

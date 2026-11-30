@@ -67,7 +67,7 @@ function resolveRoot(rootInput) {
     try {
       stat = lstatSync(next);
     } catch (err) {
-      return { ok: false, code: "unreadable", message: err.message };
+      return { ok: false, code: "unreadable", errorCode: err.code, message: err.message };
     }
     if (stat.isSymbolicLink()) return { ok: false, code: "symlink" };
     if (!stat.isDirectory()) return { ok: false, code: "notdir" };
@@ -225,6 +225,17 @@ export function collectRunOutcomes(files, errors) {
   const groups = new Map();
   for (const file of files) {
     const path = join(dirname(dirname(resolve(file))), "reports", "supervisor-final.json");
+    // Windows can report ENOENT for a child of an ordinary file. Inspect each
+    // ancestor first so only genuinely missing paths are optional, and never
+    // traverse a symlink to collect another run's evidence.
+    const parent = resolveRoot(dirname(path));
+    if (!parent.ok) {
+      if (parent.code === "unreadable" && parent.errorCode === "ENOENT") continue;
+      if (parent.code === "notdir" || parent.code === "unreadable") {
+        errors.push({ path, reason: `unreadable file: ${parent.message ?? "not a directory"}` });
+      }
+      continue;
+    }
     let stat;
     try {
       stat = lstatSync(path);
