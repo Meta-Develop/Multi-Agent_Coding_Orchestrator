@@ -15,9 +15,14 @@ import {
   type SessionRequest,
   type SessionRun,
   type SessionResponse,
+  type SessionBinding,
 } from '@/lib/sessions'
 
 const ID = 'wb-0123456789abcdef0123456789abcdef'
+const BINDING: SessionBinding = {
+  route: { kind: 'ssh' },
+  service_id: 's-' + 'a'.repeat(64),
+}
 const OTHER = 'wb-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const run: SessionRun = {
   run_id: ID,
@@ -37,7 +42,7 @@ const capabilities = {
   publication: false,
 }
 function reply(runs: SessionRun[] = []): SessionResponse {
-  return { runs, capabilities }
+  return { runs, capabilities, binding: BINDING }
 }
 function requests(): SessionRequest[] {
   return vi
@@ -64,7 +69,20 @@ function mockTransport(
   vi.mocked(invoke).mockImplementation((name, args) =>
     name === 'session_routes'
       ? Promise.resolve(discovery)
-      : implementation(name, args),
+      : implementation(name, args).then((response) => {
+          const value = response as SessionResponse
+          const handle = (args as { route?: { handle: string } }).route?.handle
+          return {
+            ...value,
+            binding: {
+              ...BINDING,
+              route:
+                handle === 'fixture-wsl-route'
+                  ? { kind: 'wsl', distribution: 'Test Guest' }
+                  : { kind: 'ssh' },
+            },
+          }
+        }),
   )
 }
 async function ready() {
@@ -96,7 +114,13 @@ describe('Sessions operator workflow', () => {
       if (name === 'session_routes')
         return { ...discovery, selected: { handle: 'fixture-wsl-route' } }
       const request = (args as { request: SessionRequest }).request
-      return reply(request.command === 'list' ? [] : [run])
+      return {
+        ...reply(request.command === 'list' ? [] : [run]),
+        binding: {
+          ...BINDING,
+          route: { kind: 'wsl', distribution: 'Test Guest' },
+        },
+      }
     })
     render(
       <StrictMode>
@@ -124,6 +148,9 @@ describe('Sessions operator workflow', () => {
         expect(args).toEqual({
           request: expect.any(Object),
           route: { handle: 'fixture-wsl-route' },
+          ...('binding' in (args as object)
+            ? { binding: expect.any(Object) }
+            : {}),
         })
         expect(args).not.toHaveProperty('distribution')
         expect(args).not.toHaveProperty('executable')
@@ -241,7 +268,7 @@ describe('Sessions operator workflow', () => {
     await screen.findByText('Connected')
     expect(screen.getByRole('textbox', { name: /^Task/ })).toBeEnabled()
     expect(requests()).toEqual([
-      { command: 'list' },
+      { command: 'list', limit: 100 },
       { command: 'status', run_id: ID },
     ])
   })
@@ -340,6 +367,268 @@ describe('Sessions operator workflow', () => {
     expect(readPending()).toBeNull()
   })
 
+  it('retains an uncertain start and refuses to replay through another WSL route or service', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'start')
+        throw { code: 'timeout', message: 'Uncertain', ambiguous: true }
+      return reply()
+    })
+    mount()
+    await ready()
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Preserve original domain',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByRole('alert')
+    const saved = localStorage.getItem('maco.sessions.v1.pending')
+    expect(JSON.parse(saved!).binding).toEqual(BINDING)
+    expect(screen.getByText(/Original route:/)).toHaveTextContent(
+      'Remote SSH · maco-workbench',
+    )
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      'fixture-wsl-route',
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await screen.findByText('Connected')
+    expect(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    ).toBeDisabled()
+    vi.mocked(invoke).mockImplementation(async (name) =>
+      name === 'session_routes'
+        ? discovery
+        : {
+            ...reply(),
+            binding: { ...BINDING, service_id: 's-' + 'b'.repeat(64) },
+          },
+    )
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await screen.findByText('Connected')
+    expect(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByText(/This connection does not match the pending request/),
+    ).toBeVisible()
+    expect(requests().filter((r) => r.command === 'start')).toHaveLength(1)
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(saved)
+  })
+
+  it('fails closed for a legacy unbound pending start without replacing its saved payload', async () => {
+    const legacy = JSON.stringify({
+      command: 'start',
+      request_id: 'legacy',
+      task: 'May already exist',
+    })
+    localStorage.setItem('maco.sessions.v1.pending', legacy)
+    mount()
+    await ready()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'do not discard an uncertain request',
+    )
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Reconnect pending start' }),
+    ).not.toBeInTheDocument()
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(legacy)
+    expect(requests().some((r) => r.command === 'start')).toBe(false)
+  })
+
+  it.each([
+    'terminal',
+    'attempt',
+    'capability',
+    'connection',
+    'refusal',
+  ] as const)(
+    'invalidates cancellation confirmation on a %s refresh',
+    async (change) => {
+      const user = userEvent.setup()
+      localStorage.setItem('maco.sessions.v1.selected', ID)
+      let refresh = false
+      mockTransport(async () => {
+        if (refresh && change === 'connection')
+          throw { code: 'timeout', message: 'Offline', ambiguous: true }
+        if (refresh && change === 'refusal')
+          throw {
+            code: 'unknown_run',
+            message: 'This run is not owned by this service.',
+            ambiguous: false,
+          }
+        return {
+          ...reply([
+            {
+              ...run,
+              ...(refresh && change === 'terminal'
+                ? { terminal: true, state: 'exited' as const }
+                : {}),
+              ...(refresh && change === 'attempt'
+                ? { attempt: 2, native_run_id: OTHER }
+                : {}),
+            },
+          ]),
+          capabilities: {
+            ...capabilities,
+            cancel: !(refresh && change === 'capability'),
+          },
+        }
+      })
+      mount()
+      await ready()
+      await user.click(screen.getByRole('button', { name: 'Cancel session' }))
+      expect(screen.getByRole('alertdialog')).toBeVisible()
+      refresh = true
+      await user.click(screen.getByRole('button', { name: 'Refresh sessions' }))
+      await waitFor(() =>
+        expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument(),
+      )
+      expect(requests().some((r) => r.command === 'cancel')).toBe(false)
+      if (change === 'attempt') {
+        await user.click(screen.getByRole('button', { name: 'Cancel session' }))
+        expect(screen.getByRole('alertdialog')).toBeVisible()
+        await user.selectOptions(
+          screen.getByRole('combobox', { name: 'Session route' }),
+          'fixture-wsl-route',
+        )
+        expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+      } else
+        expect(
+          screen.getByRole('button', { name: 'Cancel session' }),
+        ).toBeDisabled()
+    },
+  )
+
+  it('keeps typed partial service persistence and a completed start when preference storage is refused', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      return request.command === 'list'
+        ? reply()
+        : {
+            ...reply([
+              {
+                ...run,
+                persistence: {
+                  saved: false,
+                  stage: 'enrichment',
+                  error: 'disk_full',
+                  execution_saved: true,
+                },
+              },
+            ]),
+            route_preference_saved: false,
+          }
+    })
+    mount()
+    await ready()
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Keep partial execution facts',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByText(/Service persistence incomplete at enrichment/)
+    expect(
+      screen.getByText(/Service persistence incomplete at enrichment/),
+    ).toHaveTextContent(/Execution saved: yes/i)
+    expect(
+      screen.getByText(/route preference could not be saved/),
+    ).toBeVisible()
+    expect(readPending()).toBeNull()
+    expect(
+      screen.getByText('Running — task completion is unconfirmed'),
+    ).toBeVisible()
+  })
+
+  it('renders a typed service reservation refusal and preserves recovery data', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'start')
+        throw {
+          code: 'persistence_failed',
+          message: 'No submission was attempted.',
+          ambiguous: false,
+          persistence: {
+            saved: false,
+            stage: 'reservation',
+            error: 'disk_full',
+            execution_saved: false,
+          },
+        }
+      return reply()
+    })
+    mount()
+    await ready()
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Keep reservation refusal',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('reservation: disk_full')
+    expect(alert).toHaveTextContent('No submission was attempted')
+    expect(readPending()).not.toBeNull()
+  })
+
+  it('passes the actual cursor and limit through GUI IPC and appends the second page', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'list' && request.after)
+        return { ...reply([{ ...run, run_id: OTHER }]), next_after: null }
+      return { ...reply([run]), next_after: ID }
+    })
+    mount()
+    await ready()
+    await user.click(screen.getByRole('button', { name: 'Load more sessions' }))
+    await waitFor(() =>
+      expect(requests().at(-1)).toEqual({
+        command: 'list',
+        after: ID,
+        limit: 100,
+      }),
+    )
+    expect(
+      screen.getByRole('button', { name: new RegExp(OTHER) }),
+    ).toBeVisible()
+    expect(screen.getByRole('button', { name: new RegExp(ID) })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Load more sessions' }),
+    ).not.toBeInTheDocument()
+    expect(vi.mocked(invoke).mock.calls.at(-1)?.[1]).toMatchObject({
+      binding: BINDING,
+    })
+  })
+
+  it('bounds session pagination to ten pages per refresh', async () => {
+    const user = userEvent.setup()
+    let page = 0
+    mockTransport(async () => {
+      page += 1
+      const id = 'wb-' + page.toString(16).padStart(32, '0')
+      return { ...reply([{ ...run, run_id: id }]), next_after: id }
+    })
+    mount()
+    await ready()
+    for (let i = 1; i < 10; i += 1) {
+      await user.click(
+        screen.getByRole('button', { name: 'Load more sessions' }),
+      )
+    }
+    expect(
+      screen.getByRole('button', { name: 'Load more sessions' }),
+    ).toBeDisabled()
+    expect(requests().filter((r) => r.command === 'list')).toHaveLength(10)
+    expect(screen.getByText(/Session page limit reached/)).toBeVisible()
+  })
+
   it('starts a structured issue and validates its scope fields without accepting a URL', async () => {
     const user = userEvent.setup()
     mount()
@@ -391,7 +680,7 @@ describe('Sessions operator workflow', () => {
     await ready()
     await screen.findByText('Running — task completion is unconfirmed')
     expect(requests()).toEqual([
-      { command: 'list' },
+      { command: 'list', limit: 100 },
       { command: 'status', run_id: ID },
     ])
     await user.click(screen.getByRole('button', { name: 'Refresh sessions' }))

@@ -41,8 +41,9 @@ exact name and system executable path, then executes only:
 ```
 
 There is no shell or additional guest command. Distribution names, paths, and
-execution selection stay in native state; the renderer receives display labels
-and opaque handles, and sends only the handle plus a typed session request.
+execution selection stay in native state; the renderer receives display labels,
+opaque handles, and a non-secret verified binding. It sends the handle, binding,
+and typed request; binding fields only compare identity and cannot select an executable.
 Unknown handles, old callers without a handle, removed distributions, and changed
 executables are refused before execution. Rediscovery drops removed choices.
 The non-secret selected identity is remembered natively in app data after a
@@ -54,7 +55,11 @@ device. To observe the same logical run through WSL and SSH, both must target th
 same Linux operator account, repository, wrapper configuration, and persistent
 state directory. Connect the route, then use **Reconnect run** with the existing
 run ID. Recover an uncertain start using **Reconnect pending start** and its
-original request ID and payload; never redirect it to a different installation.
+original request ID and payload on the original route. The saved request also pins
+its native route identity and the service's opaque `s-<64 lowercase hex>` state-domain
+identity. A different WSL distribution, SSH route, replacement configuration, or
+state domain cannot receive that replay. Legacy pending starts without a verified
+binding stay preserved and block submission; investigate them with operator tools.
 Changing routes clears displayed observations and capabilities and requires another
 explicit connection. It does not cancel a run or replace a pending start.
 
@@ -119,7 +124,9 @@ The renderer uses `session_routes` for read-only discovery and `session_request`
 with a native-issued route handle and this request allowlist:
 
 - `start`: stable `request_id` and exactly one task or `{owner, repo, number}` issue.
-- `list`: no fields.
+- `list`: optional `after` run ID and integer `limit` from 1 to 100. The native
+  response preserves `next_after`; **Load more sessions** appends at most ten pages
+  per refresh (at most 1000 runs). Reconnect a specific run by ID beyond that bound.
 - `status`, `cancel`, and `questions`: a validated `wb-<32 lowercase hex>` run ID.
 - `preview`: run ID and exact source assignment ID.
 - `answer`: run ID, exact `pq-<64 lowercase hex>` question ID, request ID, and
@@ -137,8 +144,13 @@ These contracts were read using `git show` at the exact producer head, including
 `scripts/workbench-session.py`, `scripts/tests/test_workbench_session.py`,
 `test_workbench_actions.py`, `test_workbench_questions.py`,
 `test_workbench_issues.py`, and `docs/WORKBENCH_SESSIONS.md`. Unknown capability
-strings remain disabled. Source files and producer policy are unchanged by this
-GUI assignment.
+strings remain disabled. The route-binding extension checks `expected_service_id` before service admission
+or idempotency lookup. Each successful envelope includes `service_id`, derived from
+a durable private state nonce, operator/installation/configuration bindings, and
+repository/state-directory identities. Native IPC takes a separate typed `binding`
+for all operations after initial list; it compares the route locally and inserts
+the expected identity into the wire request. Older services cannot authorize new
+desktop starts. All advanced producer action bindings and policies remain intact.
 
 Unknown commands/fields, invalid IDs, invalid issues, oversized tasks, and mixed
 task/issue starts are refused natively before spawning a session transport. Tasks contain
@@ -389,3 +401,29 @@ and provider-backed MACO execution require separate validation on a prepared ope
   before running tests. The extended production `session_ipc.rs` test is present
   but not claimed as executed. Full desktop build/registration and live
   Windows/WSL/SSH qualification remain outstanding.
+
+### Route repair validation and semantics
+
+A cancellation confirmation is scoped to the current run object (including attempt),
+route, and connection generation. Starting any request or refresh invalidates it;
+terminal status, changed attempt, lost connection, changed route, or removed cancel
+capability requires a new eligible confirmation. Dispatch rechecks those conditions.
+
+The session transport performs duplex pipe IO without pipe threads. Unix uses
+nonblocking owned descriptors; Windows uses nonblocking stdin and reads no more
+than the available stdout/stderr byte count. Deadlines close local pipe handles and
+terminate/reap only the exact transport child, including when descendants retain
+pipe ends. IO reserves cleanup time within the same request deadline.
+No process-name/PID-group sweep, WSL shutdown, or remote service stop
+is used for transport cleanup. The concurrency slot remains held through cleanup;
+an exceptional unconfirmed reap retains exact child custody and its slot.
+
+Service `persistence` remains typed on both run results and error envelopes. A route
+preference-save failure is a separate `route_preference_saved:false` warning; it
+cannot erase a service acknowledgement, run observation, or partial persistence.
+The real two-page v1 envelopes in `src/lib/sessions.pages.fixture.json` are generated
+by `scripts.tests.test_workbench_session_route_binding` with controlled host calls.
+Regenerate them using `SESSION_ROUTE_PAGES_FIXTURE=account-manager/src/lib/sessions.pages.fixture.json
+python3 -m unittest scripts.tests.test_workbench_session_route_binding` from the repo
+root. These protocol fixtures use real private state with fsync stubbed; storage
+crash durability belongs to the producer's independent persistence tests.

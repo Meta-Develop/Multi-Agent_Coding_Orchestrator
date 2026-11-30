@@ -22,13 +22,13 @@ const MAX_LIST: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Identity {
+pub enum Identity {
     Ssh,
     Wsl { distribution: String },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Execution {
-    identity: Identity,
+    pub(crate) identity: Identity,
     executable: PathBuf,
 }
 impl Execution {
@@ -54,6 +54,18 @@ impl Execution {
         }
     }
 }
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBinding {
+    pub route: Identity,
+    pub service_id: String,
+}
+impl SessionBinding {
+    pub(crate) fn valid(&self) -> bool {
+        crate::session_client::service_id(&self.service_id)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteHandle {
@@ -354,6 +366,82 @@ pub async fn session_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn actual_exchange_checks_original_route_and_keeps_service_result_on_preference_refusal() {
+        use crate::session_client::{exchange, SessionRequest};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let executable = temp.path().join("client");
+        let marker = temp.path().join("requests");
+        let id = "wb-0123456789abcdef0123456789abcdef";
+        let service = format!("s-{}", "a".repeat(64));
+        let body = serde_json::json!({"version":1,"ok":true,"service_id":service,"capabilities":{},
+            "result":{"run_id":id,"kind":"task","attempt":1,"state":"running","terminal":false,
+                "maco":{"available":false}, "persistence":{"saved":false,"stage":"enrichment","error":"disk_full","execution_saved":true}}});
+        std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nr=json.load(sys.stdin)\nopen({:?},'a').write(json.dumps(r)+'\\n')\nbody=json.loads({:?})\nif r['command']=='list': body['result']={{'runs':[],'next_after':None}}\nelse: assert r['expected_service_id']==body['service_id']\nprint(json.dumps(body))\n", marker.to_str().unwrap(), body.to_string())).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let discovery = Arc::new(FakeDiscovery(Mutex::new(vec![
+            Execution {
+                identity: Identity::Ssh,
+                executable: executable.clone(),
+            },
+            Execution {
+                identity: Identity::Wsl {
+                    distribution: "Different Guest".into(),
+                },
+                executable,
+            },
+        ])));
+        // A regular file used as a parent reliably refuses preference writes.
+        let blocker = temp.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let state = SessionState::new(discovery, Some(blocker.join("preference")));
+        let routes = state.discover().unwrap();
+        let route = Some(routes.routes[0].route.clone());
+        let list = exchange(
+            SessionRequest::List {
+                after: None,
+                limit: Some(1),
+            },
+            route.clone(),
+            None,
+            &state,
+        )
+        .unwrap();
+        let binding = list.binding.unwrap();
+        let request = || SessionRequest::Start {
+            request_id: "uncertain".into(),
+            task: Some("exact goal".into()),
+            issue: None,
+        };
+        let result = exchange(request(), route.clone(), Some(binding.clone()), &state).unwrap();
+        assert!(!result.route_preference_saved);
+        assert_eq!(result.runs[0].run_id, id);
+        assert!(result.runs[0].persistence.is_some());
+        let before = std::fs::read(&marker).unwrap();
+        assert_eq!(
+            exchange(
+                request(),
+                Some(routes.routes[1].route.clone()),
+                Some(binding),
+                &state
+            )
+            .unwrap_err()
+            .code,
+            "route_mismatch"
+        );
+        assert_eq!(
+            exchange(request(), route, None, &state).unwrap_err().code,
+            "unbound_request"
+        );
+        assert_eq!(
+            std::fs::read(marker).unwrap(),
+            before,
+            "no client spawned for an unbound or different route replay"
+        );
+    }
+
     #[test]
     fn quiet_list_encoding_is_strict_and_preserves_exact_names() {
         let text = "Guest-Test\r\n研究 Linux (Test); $literal\r\n";

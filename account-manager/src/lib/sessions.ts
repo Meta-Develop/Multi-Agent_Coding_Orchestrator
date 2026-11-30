@@ -6,7 +6,7 @@ export type StartRequest = { command: 'start'; request_id: string } & (
 )
 export type SessionRequest =
   | StartRequest
-  | { command: 'list' }
+  | { command: 'list'; after?: string; limit?: number }
   | { command: 'status' | 'cancel'; run_id: string }
   | { command: 'questions'; run_id: string }
   | { command: 'preview'; run_id: string; assignment_id: string }
@@ -153,18 +153,53 @@ export interface Capabilities {
   preview?: boolean
   apply?: boolean
 }
+export type SessionBinding = {
+  route: { kind: 'ssh' } | { kind: 'wsl'; distribution: string }
+  service_id: string
+}
+export function validSessionBinding(value: unknown): value is SessionBinding {
+  if (!value || typeof value !== 'object') return false
+  const b = value as SessionBinding
+  return (
+    typeof b.service_id === 'string' &&
+    /^s-[a-f0-9]{64}$/.test(b.service_id) &&
+    !!b.route &&
+    (b.route.kind === 'ssh' ||
+      (b.route.kind === 'wsl' &&
+        typeof b.route.distribution === 'string' &&
+        b.route.distribution.length > 0 &&
+        b.route.distribution.length <= 256))
+  )
+}
+export function sameSessionBinding(
+  a: SessionBinding | null,
+  b: SessionBinding | null,
+): boolean {
+  return (
+    !!a &&
+    !!b &&
+    a.service_id === b.service_id &&
+    a.route.kind === b.route.kind &&
+    (a.route.kind === 'ssh' ||
+      (b.route.kind === 'wsl' && a.route.distribution === b.route.distribution))
+  )
+}
 export interface SessionResponse {
   runs: SessionRun[]
   capabilities: Capabilities
   questions?: PlanningQuestions | null
   preview?: CandidatePreview | null
   action?: ActionOutcome | null
+  next_after?: string | null
+  binding?: SessionBinding | null
+  route_preference_saved?: boolean
 }
 export interface SessionError {
   code: string
   message: string
   ambiguous: boolean
   run_id?: string | null
+  persistence?: SessionRun['persistence']
 }
 export interface RouteHandle {
   handle: string
@@ -181,8 +216,13 @@ export function discoverSessionRoutes(): Promise<RouteDiscovery> {
 export function sessionRequest(
   request: SessionRequest,
   route: RouteHandle,
+  binding?: SessionBinding | null,
 ): Promise<SessionResponse> {
-  return invoke<SessionResponse>('session_request', { request, route })
+  return invoke<SessionResponse>('session_request', {
+    request,
+    route,
+    ...(binding ? { binding } : {}),
+  })
 }
 
 const PENDING = 'maco.sessions.v1.pending'
@@ -216,6 +256,8 @@ export function readPending(): StartRequest | null {
   if (typeof value !== 'object' || value === null)
     throw new Error('invalid pending request')
   const p = value as Record<string, unknown>
+  if (!validSessionBinding(p.binding))
+    throw new Error('unbound pending request')
   if (
     p.command !== 'start' ||
     typeof p.request_id !== 'string' ||
@@ -244,8 +286,20 @@ export function readPending(): StartRequest | null {
   throw new Error('invalid pending request')
 }
 /** Persist BEFORE invoking native IPC; do not rotate this key on any failure. */
-export function savePending(request: StartRequest): void {
-  localStorage.setItem(PENDING, JSON.stringify(request))
+export function pendingBinding(): SessionBinding | null {
+  const raw = localStorage.getItem(PENDING)
+  if (raw === null) return null
+  const value = JSON.parse(raw) as { binding?: unknown }
+  if (!validSessionBinding(value.binding))
+    throw new Error('unbound pending request')
+  return value.binding
+}
+export function savePending(
+  request: StartRequest,
+  binding: SessionBinding,
+): void {
+  if (!validSessionBinding(binding)) throw new Error('unbound pending request')
+  localStorage.setItem(PENDING, JSON.stringify({ ...request, binding }))
 }
 export function acknowledgeStart(runId: string): void {
   rememberRun(runId)
