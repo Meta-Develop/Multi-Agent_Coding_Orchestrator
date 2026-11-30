@@ -228,6 +228,10 @@ export function sessionRequest(
 export interface SetupRequest {
   repo: string
   github_repo: string
+  maco?: string
+  validation_policy?: string
+  apply_branch?: string
+  inbox_project_root?: string
   confirm?: string
 }
 export interface SetupResult {
@@ -235,6 +239,9 @@ export interface SetupResult {
   repo: string
   github_repo: string
   maco: string
+  validation_policy?: string | null
+  apply_branch?: string | null
+  inbox_project_root?: string | null
   user_entry: string
   config: string
   data: string
