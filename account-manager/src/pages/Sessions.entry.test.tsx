@@ -1,7 +1,7 @@
 import { createRoot, type Root } from 'react-dom/client'
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import fixture from '@/lib/sessions.fixture.json'
 import type {
@@ -67,6 +67,11 @@ async function connect() {
     expect(screen.queryByText('Contacting workbench…')).not.toBeInTheDocument(),
   )
 }
+// Compile the daily Workbench route before timing navigation assertions. This
+// imports the real component without rendering it or issuing runtime requests.
+beforeAll(async () => {
+  await import('@/pages/Workbench')
+}, 120000)
 beforeEach(() => {
   vi.resetModules()
   localStorage.clear()
