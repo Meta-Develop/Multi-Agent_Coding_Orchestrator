@@ -327,18 +327,24 @@ mod tests {
 
     #[test]
     fn mapped_unavailable_preserves_state_without_private_context() {
+        let private_dir = "gemini-unavailable-private-context-7f3a";
+        let private_file = "authority-connection-gemini-7f3a.json";
+        let private_token = "FAKE-gemini-unavailable-token-7f3a";
+        let reason = format!(r"failed D:\{private_dir}\{private_file} with {private_token}");
         for state in ["setup-required", "invalid-configuration", "unavailable"] {
             let error = map_cam_error(CamError::AccountAuthorityUnavailable {
                 state,
-                reason: r"failed D:\private\authority-connection.json with FAKE-token".into(),
+                reason: reason.clone(),
             });
-            assert_eq!(
-                error.to_string(),
-                format!("Coding Agent Manager account authority is unavailable ({state})")
-            );
-            for feedback in [format!("{error:#}"), format!("{error:?}")] {
-                assert!(feedback.contains(state));
-                for private in ["D:", "private", "authority-connection.json", "FAKE-token"] {
+            let expected =
+                format!("Coding Agent Manager account authority is unavailable ({state})");
+            let display = error.to_string();
+            let alternate_display = format!("{error:#}");
+            assert_eq!(display, expected);
+            assert_eq!(alternate_display, expected);
+            for feedback in [display, alternate_display, format!("{error:?}")] {
+                assert!(feedback.starts_with(&expected), "{feedback}");
+                for private in [reason.as_str(), private_dir, private_file, private_token] {
                     assert!(!feedback.contains(private), "{feedback}");
                 }
             }
