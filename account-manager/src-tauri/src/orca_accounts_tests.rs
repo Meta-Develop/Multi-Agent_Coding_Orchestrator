@@ -53,6 +53,7 @@ fn service(steps: Vec<(CliOperation, Result<Vec<u8>>)>) -> Service {
         }],
         retained: vec![],
         sequence: 0,
+        pending_removal: None,
     }
 }
 struct RejectSignIn;
@@ -204,6 +205,9 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "orca_accounts_commands::orca_accounts_list",
         "orca_accounts_commands::orca_accounts_select",
         "orca_accounts_commands::orca_accounts_open_sign_in",
+        "orca_accounts_commands::orca_accounts_invalidate",
+        "orca_accounts_commands::orca_accounts_review_removal",
+        "orca_accounts_commands::orca_accounts_remove",
         "workbench_commands::workbench_runtimes",
         "workbench_commands::workbench_connect",
         "workbench_commands::workbench_projects",
@@ -738,4 +742,366 @@ fn antigravity_current_login_drift_requires_refresh_before_reapply() {
         service.select(&listing.choices[0].handle).err().unwrap(),
         stale()
     );
+}
+
+fn remove(provider: Provider, id: &str) -> CliOperation {
+    CliOperation::Accounts(Operation::Remove(provider, id.into()))
+}
+fn removal_block(provider: Provider, selected: Option<&str>) -> Value {
+    let mut value = block(selected);
+    value["accounts"][0]["createdAt"] = json!(1);
+    value["accounts"][1]["createdAt"] = json!(2);
+    // Similar names must never become a label/email selector.
+    value["accounts"][1]["displayName"] = json!("Work");
+    if provider == Provider::Antigravity {
+        value["activeAccountId"] = json!("private-id-2");
+        value["selectedAccountId"] = json!(selected);
+    }
+    value
+}
+fn removal_bytes(provider: Provider, value: Value) -> Result<Vec<u8>> {
+    if matches!(provider, Provider::Opencode | Provider::Devin) {
+        bytes(json!({provider.argument():value}))
+    } else {
+        bytes(value)
+    }
+}
+fn review_steps(provider: Provider, before: &Value) -> Vec<(CliOperation, Result<Vec<u8>>)> {
+    vec![
+        version(),
+        (list(provider), removal_bytes(provider, before.clone())),
+        version(),
+        (list(provider), removal_bytes(provider, before.clone())),
+    ]
+}
+#[test]
+fn removal_uses_exact_native_identity_for_all_providers_and_leaves_empty_selection() {
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Opencode,
+        Provider::Devin,
+        Provider::Antigravity,
+    ] {
+        let mut before = removal_block(provider, Some("private-id-1"));
+        before["accounts"][0]["needsSignIn"] = json!(true);
+        let mut after = before.clone();
+        after["accounts"].as_array_mut().unwrap().remove(0);
+        after["activeAccountIdsByRuntime"]["host"] = Value::Null;
+        if provider == Provider::Antigravity {
+            after["selectedAccountId"] = Value::Null;
+        } else {
+            after["activeAccountId"] = Value::Null;
+        }
+        let mut steps = review_steps(provider, &before);
+        steps.extend([
+            version(),
+            (list(provider), removal_bytes(provider, before)),
+            (remove(provider, "private-id-1"), bytes(json!({}))),
+            (list(provider), removal_bytes(provider, after)),
+        ]);
+        let mut service = service(steps);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let target = listing.choices.iter().find(|c| !c.is_system).unwrap();
+        let review = service.review_removal(&target.handle).unwrap();
+        assert_eq!(review.target.label, "Work");
+        assert_eq!(review.position, 1);
+        assert_eq!(review.runtime_label, "Fixture");
+        let projected = serde_json::to_string(&review).unwrap();
+        assert!(!projected.contains("private-id"));
+        assert!(!projected.contains("FIXTURE-SECRET"));
+        let listing = service
+            .remove(&review.confirmation_handle, "fixture-runtime", provider)
+            .unwrap();
+        assert!(listing.selected_handle.is_none());
+        assert_eq!(listing.choices.iter().filter(|c| !c.is_system).count(), 1);
+        assert_eq!(
+            service
+                .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                .err()
+                .unwrap(),
+            stale()
+        );
+        assert_eq!(
+            Operation::Remove(provider, "native-fixture-id".into()).args(),
+            [
+                "account",
+                "rm",
+                "--agent",
+                provider.argument(),
+                "--account",
+                "native-fixture-id",
+                "--json"
+            ]
+        );
+    }
+}
+#[test]
+fn removal_refuses_system_wsl_and_current_agy_even_when_not_selected() {
+    let provider = Provider::Claude;
+    let before = block(None);
+    let mut system = service(vec![version(), (list(provider), bytes(before))]);
+    let listing = system.list("fixture-runtime", provider).unwrap();
+    assert_eq!(
+        system
+            .review_removal(&listing.choices[0].handle)
+            .err()
+            .unwrap(),
+        stale()
+    );
+    for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+        let mut before = removal_block(provider, None);
+        if provider == Provider::Antigravity {
+            before["activeAccountId"] = json!("private-id-1");
+        } else {
+            let field = if provider == Provider::Claude {
+                "managedAuthRuntime"
+            } else {
+                "managedHomeRuntime"
+            };
+            before["accounts"][0][field] = json!("wsl");
+            before["accounts"][0]["wslDistro"] = json!("FixtureUbuntu");
+        }
+        let mut service = service(review_steps(provider, &before));
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let target = listing.choices.iter().find(|c| !c.is_system).unwrap();
+        assert_eq!(
+            service.review_removal(&target.handle).err().unwrap(),
+            stale()
+        );
+    }
+}
+#[test]
+fn removal_rejects_wrong_runtime_provider_unknown_or_reused_token() {
+    for mode in 0..4 {
+        let provider = Provider::Claude;
+        let before = removal_block(provider, None);
+        let mut service = service(review_steps(provider, &before));
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let review = service.review_removal(&listing.choices[1].handle).unwrap();
+        let token = if mode == 0 {
+            "private-id-1"
+        } else {
+            &review.confirmation_handle
+        };
+        let runtime = if mode == 1 {
+            "other-runtime"
+        } else {
+            "fixture-runtime"
+        };
+        let p = if mode == 2 { Provider::Codex } else { provider };
+        if mode == 3 {
+            service.invalidate();
+        }
+        assert_eq!(service.remove(token, runtime, p).err().unwrap(), stale());
+        assert_eq!(
+            service
+                .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                .err()
+                .unwrap(),
+            stale()
+        );
+    }
+}
+#[test]
+fn removal_revalidates_reused_identity_scope_label_selection_and_current_login() {
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        for stage in [0, 1] {
+            for change in 0..7 {
+                let before = removal_block(provider, None);
+                let mut changed = before.clone();
+                match change {
+                    0 => changed["accounts"][0]["createdAt"] = json!(100),
+                    1 => changed["accounts"][0]["subject"] = json!("reused-identity"),
+                    2 => changed["accounts"][0]["displayName"] = json!("Work "),
+                    3 if provider == Provider::Claude => {
+                        changed["accounts"][0]["managedAuthRuntime"] = json!("wsl")
+                    }
+                    3 => changed["activeAccountId"] = json!("private-id-1"),
+                    4 if provider == Provider::Claude => {
+                        changed["activeAccountIdsByRuntime"]["host"] = json!("private-id-1")
+                    }
+                    4 => changed["selectedAccountId"] = json!("private-id-1"),
+                    5 => changed["accounts"][0]["organizationUuid"] = json!("different-org"),
+                    _ => changed["accounts"][0]["lastAuthenticatedAt"] = json!(999),
+                }
+                let mut steps = if stage == 0 {
+                    vec![
+                        version(),
+                        (list(provider), removal_bytes(provider, before)),
+                        version(),
+                        (list(provider), removal_bytes(provider, changed)),
+                    ]
+                } else {
+                    let mut steps = review_steps(provider, &before);
+                    steps.extend([
+                        version(),
+                        (list(provider), removal_bytes(provider, changed)),
+                    ]);
+                    steps
+                };
+                let mut service = service(std::mem::take(&mut steps));
+                let listing = service.list("fixture-runtime", provider).unwrap();
+                let handle = &listing
+                    .choices
+                    .iter()
+                    .find(|c| !c.is_system)
+                    .unwrap()
+                    .handle;
+                if stage == 0 {
+                    assert_eq!(service.review_removal(handle).err().unwrap(), stale());
+                } else {
+                    let review = service.review_removal(handle).unwrap();
+                    assert_eq!(
+                        service
+                            .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                            .err()
+                            .unwrap(),
+                        stale()
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
+fn uncertain_removal_never_replays_and_does_not_leak_upstream_errors() {
+    for failure in ["timeout", "cliFailed", "invalidResponse", "readback"] {
+        let provider = Provider::Devin;
+        let before = removal_block(provider, None);
+        let mut steps = review_steps(provider, &before);
+        steps.extend([
+            version(),
+            (list(provider), removal_bytes(provider, before.clone())),
+        ]);
+        if failure == "readback" {
+            steps.extend([
+                (remove(provider, "private-id-1"), bytes(json!({}))),
+                (list(provider), removal_bytes(provider, before)),
+            ]);
+        } else {
+            steps.push((
+                remove(provider, "private-id-1"),
+                Err(workbench::error(
+                    failure,
+                    "FIXTURE-SECRET private-id-1 C:/private/fixture",
+                )),
+            ));
+        }
+        let mut service = service(steps);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let review = service.review_removal(&listing.choices[1].handle).unwrap();
+        let error = service
+            .remove(&review.confirmation_handle, "fixture-runtime", provider)
+            .err()
+            .unwrap();
+        assert_eq!(error, removal_uncertain());
+        let projected = serde_json::to_string(&error).unwrap();
+        assert!(!projected.contains("FIXTURE-SECRET"));
+        assert!(!projected.contains("private-id-1"));
+        assert_eq!(
+            service
+                .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                .err()
+                .unwrap(),
+            stale()
+        );
+    }
+}
+#[test]
+fn refresh_other_provider_and_version_change_invalidate_removal() {
+    let provider = Provider::Codex;
+    for mode in 0..3 {
+        let before = removal_block(provider, None);
+        let mut steps = review_steps(provider, &before);
+        match mode {
+            0 => steps.extend([
+                version(),
+                (
+                    list(Provider::Devin),
+                    removal_bytes(Provider::Devin, block(None)),
+                ),
+            ]),
+            1 => steps.push((CliOperation::Version, Ok(b"1.4.283\n".to_vec()))),
+            _ => {}
+        }
+        let mut service = service(steps);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let review = service.review_removal(&listing.choices[1].handle).unwrap();
+        if mode == 0 {
+            service.list("fixture-runtime", Provider::Devin).unwrap();
+        }
+        if mode == 2 {
+            service.invalidate();
+        }
+        assert!(service
+            .remove(&review.confirmation_handle, "fixture-runtime", provider)
+            .is_err());
+        assert_eq!(
+            service
+                .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                .err()
+                .unwrap(),
+            stale()
+        );
+    }
+}
+
+#[test]
+fn removal_readback_refuses_target_reuse_or_unrelated_profile_and_login_changes() {
+    for mode in 0..4 {
+        let provider = if mode == 3 {
+            Provider::Antigravity
+        } else {
+            Provider::Claude
+        };
+        let before = removal_block(provider, None);
+        let mut after = before.clone();
+        after["accounts"].as_array_mut().unwrap().remove(0);
+        match mode {
+            0 => after["accounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"private-id-1","displayName":"Reused","createdAt":999})),
+            1 => after["accounts"][0]["displayName"] = json!("Unrelated account changed"),
+            2 => {
+                after["accounts"][0]["managedAuthRuntime"] = json!("wsl");
+                after["activeAccountIdsByRuntime"]["wsl"] = json!({"__default__":"private-id-2"});
+            }
+            _ => {
+                after["activeAccountId"] = Value::Null;
+                after["currentAccount"] = json!({"email":"other@example.invalid","subject":"other-identity","authMethod":"fixture","identityKnown":true});
+            }
+        }
+        let mut steps = review_steps(provider, &before);
+        steps.extend([
+            version(),
+            (list(provider), removal_bytes(provider, before)),
+            (remove(provider, "private-id-1"), bytes(json!({}))),
+            (list(provider), removal_bytes(provider, after)),
+        ]);
+        let mut service = service(steps);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        let target = listing.choices.iter().find(|c| !c.is_system).unwrap();
+        let review = service.review_removal(&target.handle).unwrap();
+        assert_eq!(
+            service
+                .remove(&review.confirmation_handle, "fixture-runtime", provider)
+                .err()
+                .unwrap(),
+            removal_uncertain()
+        );
+        assert!(service.retained.is_empty());
+    }
+}
+#[test]
+fn unread_or_unidentified_agy_login_cannot_authorize_removal() {
+    for current in [json!({"unread":true}), json!({"identityKnown":false})] {
+        let provider = Provider::Antigravity;
+        let mut before = removal_block(provider, None);
+        before["currentAccount"] = current;
+        let mut service = service(review_steps(provider, &before));
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        assert!(service.review_removal(&listing.choices[0].handle).is_err());
+    }
 }

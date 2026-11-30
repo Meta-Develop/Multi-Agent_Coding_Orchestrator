@@ -1,6 +1,6 @@
 //! Fixed account IPC; all CLI calls run on the blocking pool under one mutex.
 use crate::{
-    orca_accounts::{Listing, OrcaAccountsState, Provider, Service, SignInOpened},
+    orca_accounts::{Listing, OrcaAccountsState, Provider, RemovalReview, Service, SignInOpened},
     workbench::{error, RuntimeChoice, WorkbenchError},
 };
 
@@ -49,6 +49,41 @@ pub async fn orca_accounts_select(
 ) -> Result<Listing, WorkbenchError> {
     perform(state.inner().clone(), move |service| {
         service.select(&account_handle)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn orca_accounts_invalidate(
+    state: tauri::State<'_, OrcaAccountsState>,
+) -> Result<(), WorkbenchError> {
+    perform(state.inner().clone(), |service| {
+        service.invalidate();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn orca_accounts_review_removal(
+    state: tauri::State<'_, OrcaAccountsState>,
+    account_handle: String,
+) -> Result<RemovalReview, WorkbenchError> {
+    perform(state.inner().clone(), move |service| {
+        service.review_removal(&account_handle)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn orca_accounts_remove(
+    state: tauri::State<'_, OrcaAccountsState>,
+    confirmation_handle: String,
+    runtime_id: String,
+    provider: Provider,
+) -> Result<Listing, WorkbenchError> {
+    perform(state.inner().clone(), move |service| {
+        service.remove(&confirmation_handle, &runtime_id, provider)
     })
     .await
 }

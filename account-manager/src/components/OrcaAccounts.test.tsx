@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { invoke } from '@tauri-apps/api/core'
 import { describe, expect, it, vi } from 'vitest'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useNavigate } from 'react-router-dom'
 import OrcaAccounts from '@/components/OrcaAccounts'
 import Accounts from '@/pages/Accounts'
 import { AccountMutationProvider } from '@/lib/accountMutation'
@@ -53,6 +53,7 @@ function listing(
 }
 function stub(overrides: Record<string, (...args: unknown[]) => unknown> = {}) {
   const responses: Record<string, (...args: unknown[]) => unknown> = {
+    orca_accounts_invalidate: () => undefined,
     orca_accounts_runtimes: () => [runtime],
     orca_accounts_list: (args) =>
       listing((args as { provider: OrcaProvider }).provider),
@@ -303,7 +304,7 @@ describe('Local Orca accounts', () => {
     ).toBeDisabled()
     expect(
       screen.getByRole('option', { name: /Expired fixture/ }),
-    ).toBeDisabled()
+    ).toBeEnabled()
   })
   it('clears pending confirmation on refresh and provider changes without automatic switches', async () => {
     stub()
@@ -649,4 +650,373 @@ describe('Local Orca accounts', () => {
       screen.queryByLabelText('Claude account for Orca'),
     ).not.toBeInTheDocument()
   })
+})
+
+function removalReview(provider: OrcaProvider = 'claude') {
+  return {
+    confirmationHandle: 'single-use-removal-fixture',
+    provider,
+    runtimeId: runtime.id,
+    runtimeLabel: runtime.label,
+    target: {
+      ...listing(provider).choices.find((c) => !c.isSystem)!,
+      handle: 'managed-handle',
+    },
+    position: 1,
+  }
+}
+async function requestRemoval(provider: OrcaProvider = 'claude') {
+  const user = await load()
+  if (provider !== 'claude') {
+    await user.selectOptions(screen.getByLabelText('Orca provider'), provider)
+    await user.click(screen.getByRole('button', { name: 'List Orca accounts' }))
+  }
+  const name = {
+    claude: 'Claude',
+    codex: 'Codex',
+    opencode: 'OpenCode',
+    devin: 'Devin',
+    antigravity: 'Antigravity',
+  }[provider]
+  await user.selectOptions(
+    await screen.findByLabelText(`${name} account for Orca`),
+    'managed-handle',
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Review removal of saved profile' }),
+  )
+  return user
+}
+describe('Saved Orca profile removal with fake accounts only', () => {
+  it.each(['claude', 'codex', 'opencode', 'devin', 'antigravity'] as const)(
+    'reviews exact %s target and removes only after explicit confirmation',
+    async (provider) => {
+      stub({
+        orca_accounts_review_removal: () => removalReview(provider),
+        orca_accounts_remove: () => ({
+          provider,
+          choices: [],
+          selectedHandle: null,
+        }),
+      })
+      render(<OrcaAccounts />)
+      const user = await requestRemoval(provider)
+      const confirm = await screen.findByRole('group', {
+        name: 'Confirm saved Orca profile removal',
+      })
+      expect(confirm).toHaveTextContent(runtime.label)
+      expect(confirm).toHaveTextContent('Windows host · Managed 1: Work')
+      expect(confirm).toHaveTextContent('fixture@example.invalid · Team')
+      expect(confirm).toHaveTextContent('System credentials')
+      expect(confirm).toHaveTextContent('never stops agents')
+      expect(
+        confirm.textContent?.includes(
+          'conversation data in this profile is also deleted and lost',
+        ),
+      ).toBe(provider === 'opencode' || provider === 'devin')
+      expect(invoke).toHaveBeenCalledWith('orca_accounts_review_removal', {
+        accountHandle: 'managed-handle',
+      })
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([command]) => command === 'orca_accounts_remove'),
+      ).toBe(false)
+      expect(
+        screen.getByRole('button', { name: 'Remove this saved Orca profile' }),
+      ).toBeDisabled()
+      await user.click(
+        screen.getByRole('checkbox', {
+          name: 'I checked in Orca that no running agent uses this profile.',
+        }),
+      )
+      await user.dblClick(
+        screen.getByRole('button', { name: 'Remove this saved Orca profile' }),
+      )
+      expect(invoke).toHaveBeenCalledWith('orca_accounts_remove', {
+        confirmationHandle: 'single-use-removal-fixture',
+        runtimeId: runtime.id,
+        provider,
+      })
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(([c]) => c === 'orca_accounts_remove'),
+      ).toHaveLength(1)
+      expect(
+        await screen.findByText(/Orca confirmed removal/),
+      ).toHaveTextContent(
+        'does not confirm removal of any credentials outside that Orca profile',
+      )
+      expect(screen.getByText(/No saved account selected/)).toBeInTheDocument()
+    },
+  )
+  it.each(['cancel', 'refresh', 'provider', 'runtime', 'navigation'] as const)(
+    'invalidates review on %s without removal',
+    async (change) => {
+      stub({
+        orca_accounts_runtimes: () => [
+          runtime,
+          { id: 'second-runtime', label: 'Other fixture runtime' },
+        ],
+        orca_accounts_review_removal: () => removalReview(),
+      })
+      const view = render(<OrcaAccounts />)
+      const user = await requestRemoval()
+      await screen.findByRole('group', {
+        name: 'Confirm saved Orca profile removal',
+      })
+      if (change === 'cancel')
+        await user.click(
+          screen.getByRole('button', { name: 'Cancel Orca removal' }),
+        )
+      if (change === 'refresh')
+        await user.click(
+          screen.getByRole('button', { name: 'Refresh Orca accounts' }),
+        )
+      if (change === 'provider')
+        await user.selectOptions(
+          screen.getByLabelText('Orca provider'),
+          'codex',
+        )
+      if (change === 'runtime')
+        await user.selectOptions(
+          screen.getByLabelText('Local Orca installation'),
+          'second-runtime',
+        )
+      if (change === 'navigation') view.unmount()
+      expect(
+        screen.queryByRole('group', {
+          name: 'Confirm saved Orca profile removal',
+        }),
+      ).not.toBeInTheDocument()
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([c]) => c === 'orca_accounts_remove'),
+      ).toBe(false)
+      if (change !== 'refresh')
+        expect(invoke).toHaveBeenCalledWith('orca_accounts_invalidate')
+    },
+  )
+  it('protects system and current agy login, separately from saved selection', async () => {
+    const agy = listing('antigravity', 'expired-handle')
+    agy.choices[0]!.isCurrentLogin = true
+    stub({
+      orca_accounts_list: (args) =>
+        (args as { provider: string }).provider === 'antigravity'
+          ? agy
+          : listing(),
+    })
+    render(<OrcaAccounts />)
+    const user = await load()
+    expect(
+      screen.getByRole('button', { name: 'Review removal of saved profile' }),
+    ).toBeDisabled()
+    await user.selectOptions(
+      screen.getByLabelText('Orca provider'),
+      'antigravity',
+    )
+    await user.click(screen.getByRole('button', { name: 'List Orca accounts' }))
+    await user.selectOptions(
+      await screen.findByLabelText('Antigravity account for Orca'),
+      'managed-handle',
+    )
+    expect(
+      screen.getByRole('button', { name: 'Review removal of saved profile' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByText(/current agy login is protected/),
+    ).toBeInTheDocument()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.some(([c]) => c === 'orca_accounts_review_removal'),
+    ).toBe(false)
+  })
+  it.each(['provider', 'runtimeId', 'label'] as const)(
+    'refuses a review with a mismatched %s',
+    async (field) => {
+      const review = removalReview()
+      if (field === 'provider') review.provider = 'codex'
+      if (field === 'runtimeId') review.runtimeId = 'wrong-runtime'
+      if (field === 'label') review.target.label = 'Other similar fixture'
+      stub({ orca_accounts_review_removal: () => review })
+      render(<OrcaAccounts />)
+      await requestRemoval()
+      await screen.findByRole('alert')
+      expect(
+        screen.queryByRole('button', {
+          name: 'Remove this saved Orca profile',
+        }),
+      ).not.toBeInTheDocument()
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([c]) => c === 'orca_accounts_remove'),
+      ).toBe(false)
+    },
+  )
+  it('keeps similar labels distinct through their opaque handles and exact details', async () => {
+    const before = listing()
+    before.choices[2] = {
+      ...before.choices[1]!,
+      handle: 'similar-handle',
+      detail: 'fixture@example.invalid · Other Team',
+    }
+    stub({
+      orca_accounts_list: () => before,
+      orca_accounts_review_removal: () => ({
+        ...removalReview(),
+        position: 2,
+        target: before.choices[2],
+      }),
+    })
+    render(<OrcaAccounts />)
+    const user = await load()
+    await user.selectOptions(
+      screen.getByLabelText('Claude account for Orca'),
+      'similar-handle',
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Review removal of saved profile' }),
+    )
+    expect(
+      await screen.findByRole('group', {
+        name: 'Confirm saved Orca profile removal',
+      }),
+    ).toHaveTextContent(
+      'Managed 2: Work · fixture@example.invalid · Other Team',
+    )
+    expect(invoke).toHaveBeenCalledWith('orca_accounts_review_removal', {
+      accountHandle: 'similar-handle',
+    })
+  })
+  it('does not replay uncertain removals or display upstream credential output', async () => {
+    stub({
+      orca_accounts_review_removal: () => removalReview(),
+      orca_accounts_remove: () => {
+        throw {
+          code: 'removalUncertain',
+          message: 'FIXTURE-SECRET C:/private/fixture',
+        }
+      },
+    })
+    render(<OrcaAccounts />)
+    const user = await requestRemoval()
+    await user.click(
+      await screen.findByRole('checkbox', {
+        name: 'I checked in Orca that no running agent uses this profile.',
+      }),
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Remove this saved Orca profile' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'may have taken effect',
+    )
+    expect(screen.queryByText(/FIXTURE-SECRET/)).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Remove this saved Orca profile' }),
+    ).not.toBeInTheDocument()
+    await user.click(
+      screen.getByRole('button', { name: 'Refresh Orca accounts' }),
+    )
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([c]) => c === 'orca_accounts_remove'),
+    ).toHaveLength(1)
+    expect(
+      screen.queryByRole('group', {
+        name: 'Confirm saved Orca profile removal',
+      }),
+    ).not.toBeInTheDocument()
+  })
+  it('discards a review that resolves after leaving Accounts', async () => {
+    let resolve!: (value: ReturnType<typeof removalReview>) => void
+    stub({
+      orca_accounts_review_removal: () =>
+        new Promise((done) => {
+          resolve = done
+        }),
+    })
+    const view = render(<OrcaAccounts />)
+    await requestRemoval()
+    view.unmount()
+    await act(async () => resolve(removalReview()))
+    expect(
+      vi.mocked(invoke).mock.calls.some(([c]) => c === 'orca_accounts_remove'),
+    ).toBe(false)
+    expect(invoke).toHaveBeenCalledWith('orca_accounts_invalidate')
+  })
+})
+
+function NavigateAccountFilter() {
+  const navigate = useNavigate()
+  return (
+    <button onClick={() => navigate('?provider=codex')}>
+      Change Accounts route
+    </button>
+  )
+}
+it('invalidates an Orca removal review on query-only Accounts navigation', async () => {
+  stub({
+    list_providers: () => [],
+    list_accounts: () => [],
+    list_quota: () => [],
+    orca_accounts_review_removal: () => removalReview(),
+  })
+  render(
+    <MemoryRouter initialEntries={['/accounts?provider=claude']}>
+      <AccountMutationProvider>
+        <Accounts />
+        <NavigateAccountFilter />
+      </AccountMutationProvider>
+    </MemoryRouter>,
+  )
+  const user = await requestRemoval()
+  await screen.findByRole('group', {
+    name: 'Confirm saved Orca profile removal',
+  })
+  await user.click(
+    screen.getByRole('button', { name: 'Change Accounts route' }),
+  )
+  expect(
+    screen.queryByRole('group', { name: 'Confirm saved Orca profile removal' }),
+  ).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Find local Orca' }),
+  ).toBeInTheDocument()
+  expect(invoke).toHaveBeenCalledWith('orca_accounts_invalidate')
+  expect(
+    vi.mocked(invoke).mock.calls.some(([c]) => c === 'orca_accounts_remove'),
+  ).toBe(false)
+})
+it('reviews an expired saved profile without selecting it for launches', async () => {
+  stub({
+    orca_accounts_review_removal: () => ({
+      ...removalReview(),
+      target: listing().choices[2],
+      position: 2,
+    }),
+  })
+  render(<OrcaAccounts />)
+  const user = await load()
+  await user.selectOptions(
+    screen.getByLabelText('Claude account for Orca'),
+    'expired-handle',
+  )
+  expect(screen.getByRole('button', { name: 'Select for Orca' })).toBeDisabled()
+  await user.click(
+    screen.getByRole('button', { name: 'Review removal of saved profile' }),
+  )
+  expect(
+    await screen.findByRole('group', {
+      name: 'Confirm saved Orca profile removal',
+    }),
+  ).toHaveTextContent('Managed 2: Expired fixture')
+  expect(
+    vi.mocked(invoke).mock.calls.some(([c]) => c === 'orca_accounts_select'),
+  ).toBe(false)
 })
