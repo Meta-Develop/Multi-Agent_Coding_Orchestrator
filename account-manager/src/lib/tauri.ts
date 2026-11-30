@@ -25,6 +25,7 @@ import type {
 export type AccountAuthorityState = {
   state: 'ready' | 'setup-required' | 'invalid-configuration' | 'unavailable'
   message: string
+  checkGeneration: number
 }
 
 export type AccountAuthorityError = Error & {

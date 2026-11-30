@@ -1317,8 +1317,11 @@ mod tests {
 
     #[test]
     fn activate_account_unknown_provider_is_unknown_provider() {
-        let error = activate_account("not-a-provider".into(), "acct-work".into())
-            .expect_err("unknown provider");
+        let error = tauri::async_runtime::block_on(activate_account(
+            "not-a-provider".into(),
+            "acct-work".into(),
+        ))
+        .expect_err("unknown provider");
         assert!(matches!(
             error,
             Error::UnknownProvider(ref id) if id == "not-a-provider"
@@ -1327,8 +1330,11 @@ mod tests {
 
     #[test]
     fn delete_account_unknown_provider_is_unknown_provider() {
-        let error = delete_account("not-a-provider".into(), "acct-work".into())
-            .expect_err("unknown provider");
+        let error = tauri::async_runtime::block_on(delete_account(
+            "not-a-provider".into(),
+            "acct-work".into(),
+        ))
+        .expect_err("unknown provider");
         assert!(matches!(
             error,
             Error::UnknownProvider(ref id) if id == "not-a-provider"

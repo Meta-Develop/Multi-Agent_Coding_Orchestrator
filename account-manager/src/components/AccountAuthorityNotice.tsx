@@ -8,6 +8,7 @@ export default function AccountAuthorityNotice({
 }) {
   const [state, setState] = useState<AccountAuthorityState | null>(null)
   const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -17,12 +18,7 @@ export default function AccountAuthorityNotice({
           if (active) setState(value)
         },
         () => {
-          if (active)
-            setState({
-              state: 'unavailable',
-              message:
-                'Account authority state could not be checked. Configure the genuine managed authority, then retry.',
-            })
+          if (active) setFailed(true)
         },
       )
       .finally(() => {
@@ -35,14 +31,11 @@ export default function AccountAuthorityNotice({
 
   async function retry() {
     setLoading(true)
+    setFailed(false)
     try {
       setState(await accountAuthorityState())
     } catch {
-      setState({
-        state: 'unavailable',
-        message:
-          'Account authority state could not be checked. Configure the genuine managed authority, then retry.',
-      })
+      setFailed(true)
     } finally {
       setLoading(false)
       onRetry?.()
@@ -58,15 +51,31 @@ export default function AccountAuthorityNotice({
         Account authority
       </h2>
       <p className="mt-2 text-sm" role="status">
-        {loading ? 'Checking account authority…' : state?.message}
+        {loading
+          ? 'Checking account authority…'
+          : failed
+            ? 'Account authority state could not be checked. Configure the genuine managed authority, then retry.'
+            : state?.message}
       </p>
+      {state && (
+        <p className="mt-2 text-sm" role="status" aria-atomic="true">
+          {`Last completed check ${state.checkGeneration}: ${
+            {
+              ready: 'Ready',
+              'setup-required': 'Setup required',
+              'invalid-configuration': 'Invalid configuration',
+              unavailable: 'Unavailable',
+            }[state.state]
+          }.`}
+        </p>
+      )}
       {state?.state !== 'ready' && (
         <p className="mt-2 text-sm">
           Dashboard, Workbench, Settings and independent pages remain available.
-          Ask the operator to configure or restore the genuine authority connection.
-          Windows requires the installed private authority-connection.json.
-          Account operations remain
-          unavailable until it is reachable and validated.
+          Ask the operator to configure or restore the genuine authority
+          connection. Windows requires the installed private
+          authority-connection.json. Account operations remain unavailable until
+          it is reachable and validated.
         </p>
       )}
       <button
