@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -78,11 +79,16 @@ def write(path, value):
 def git(repo, *args):
     # Disable configured fsmonitor hooks, replacement objects and lazy-fetch
     # transports: inspection must stay local and bind the actual commit objects.
+    env = os.environ.copy()
+    # This whitelist overrides even protocol.<name>.allow=always. The generic
+    # protocol.allow setting alone can be overridden by repository config.
+    # Keep the whitelist for Git versions predating GIT_NO_LAZY_FETCH as well.
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
     return subprocess.run(["git", "--no-optional-locks", "--no-replace-objects",
                            "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
                            "-C", str(repo), *args],
                           check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=30).stdout
+                          timeout=30, env=env).stdout
 
 
 def commit_tree(repo, commit):
@@ -202,6 +208,9 @@ def fixture_marker(value):
     if isinstance(value, dict):
         if value.get("evidence_kind") == "fixture" or value.get("real_provider_executed") is False:
             return True
+        notice = value.get("evidence_notice")
+        if isinstance(notice, str) and notice.strip().lower() in ("fixture only", "fixture-only"):
+            return True
         return any(fixture_marker(item) for item in value.values())
     if isinstance(value, list):
         return any(fixture_marker(item) for item in value)
@@ -271,30 +280,41 @@ def validate_run(run, plan, plan_path, directory, repo):
         nonempty(identity["eligibility_reason"])
         for key in ("model_basis", "effort_basis"):
             require(identity[key] in ("requested", "provider_reported"), "invalid identity basis")
-    started, finished = timestamp(execution["started_at"]), timestamp(execution["finished_at"])
-    require(captured <= started <= finished, "invalid capture/start/finish ordering")
-    if run["evidence_kind"] == "real":
-        require(finished <= datetime.now(timezone.utc), "real execution cannot finish in the future")
-    number(execution["elapsed_seconds"])
-    require(abs((finished - started).total_seconds() - execution["elapsed_seconds"]) <= 0.001,
-            "elapsed must equal actual end-to-end timestamp difference")
-    for key in ("dispatches", "tokens"):
-        integer(execution[key])
     require(execution["status"] in ("completed", "failed", "timeout", "cancelled"), "invalid status")
     reasons = execution["failure_reasons"]
     require(isinstance(reasons, list), "failure_reasons must be a list")
     for reason in reasons:
         nonempty(reason)
     require(execution["status"] == "completed" or reasons, "unsuccessful run needs failure reasons")
+    unknown = [key for key in ("started_at", "finished_at", "elapsed_seconds", "dispatches", "tokens")
+               if execution[key] is None]
+    require(not unknown or execution["status"] != "completed",
+            "completed run requires known timing and usage")
+    started = timestamp(execution["started_at"]) if execution["started_at"] is not None else None
+    finished = timestamp(execution["finished_at"]) if execution["finished_at"] is not None else None
+    require(all(at is None or captured <= at for at in (started, finished))
+            and (started is None or finished is None or started <= finished),
+            "invalid capture/start/finish ordering")
+    if run["evidence_kind"] == "real" and finished is not None:
+        require(finished <= datetime.now(timezone.utc), "real execution cannot finish in the future")
+    if execution["elapsed_seconds"] is not None:
+        number(execution["elapsed_seconds"])
+        if started is not None and finished is not None:
+            require(abs((finished - started).total_seconds() - execution["elapsed_seconds"]) <= 0.001,
+                    "elapsed must equal actual end-to-end timestamp difference")
+    for key in ("dispatches", "tokens"):
+        if execution[key] is not None:
+            integer(execution[key])
     interventions = run["interventions"]
     fields(interventions, "complete events")
     require(interventions["complete"] is True and isinstance(interventions["events"], list),
             "complete human intervention log required (explicit empty list allowed)")
-    previous = started
+    previous = started if started is not None else captured
     for event in interventions["events"]:
         fields(event, "at kind reason")
         at = timestamp(event["at"])
-        require(previous <= at <= finished, "interventions must be chronological within the run window")
+        require(previous <= at and (finished is None or at <= finished),
+                "interventions must be chronological within the run window")
         previous = at
         nonempty(event["kind"])
         nonempty(event["reason"])
@@ -353,9 +373,11 @@ def validate_run(run, plan, plan_path, directory, repo):
         nonempty(cost["reason"])
         amount = None
     failures = list(reasons)
+    if unknown:
+        failures.append("unknown execution fields: " + ", ".join(unknown))
     for actual, limit in ((execution["elapsed_seconds"], "wall_time_seconds"),
                           (execution["dispatches"], "max_dispatches"), (execution["tokens"], "max_tokens")):
-        if actual > plan["limits"][limit]:
+        if actual is not None and actual > plan["limits"][limit]:
             failures.append(f"exceeded {limit}")
     ceiling = plan["limits"]["max_cost_usd"]
     if ceiling is not None and (amount is None or amount > ceiling):
@@ -365,7 +387,11 @@ def validate_run(run, plan, plan_path, directory, repo):
     if review["verdict"] != "accepted":
         failures.append("independent review " + review["verdict"])
     accepted = execution["status"] == "completed" and not failures
-    return {"status": execution["status"], "accepted": accepted,
+    return {"status": "unverifiable" if unknown else execution["status"], "accepted": accepted,
+            **({"reported_status": execution["status"], "reported_failure_reasons": reasons}
+               if unknown else {}),
+            "started_at": execution["started_at"], "finished_at": execution["finished_at"],
+            "dispatches": execution["dispatches"], "tokens": execution["tokens"],
             "elapsed_seconds": execution["elapsed_seconds"], "cost_usd": amount,
             "cost": cost, "human_interventions": len(interventions["events"]),
             "validation": validation, "review": review, "failure_reasons": failures,
@@ -430,6 +456,8 @@ def report(plan, plan_path, records, repo):
             require(isinstance(run, dict), "run must be an object")
             require(all(run.get(field) == value for field, value in ctx.items()), "record/run context mismatch")
             cell = validate_run(run, plan, plan_path, path.parent, repo)
+            if cell["status"] == "unverifiable":
+                rejected.append({"record": str(record_path), "reason": "; ".join(cell["failure_reasons"])})
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
             cell = {"status": "unverifiable", "accepted": False, "failure_reasons": [str(error)]}
             if isinstance(run, dict) and isinstance(run.get("execution"), dict):
@@ -457,6 +485,14 @@ def report(plan, plan_path, records, repo):
                 pair_reason = "arms must use separate starting checkouts"
             else:
                 pair_reason = None if matched else "missing or unverifiable arm"
+            if matched:
+                first, second = (arms[arm] for arm in plan["arm_order"])
+                if timestamp(first["started_at"]) > timestamp(second["started_at"]):
+                    matched = False
+                    pair_reason = "execution order differs from registered arm_order"
+                elif timestamp(first["finished_at"]) > timestamp(second["started_at"]):
+                    matched = False
+                    pair_reason = "arm executions overlap; serial execution required"
             comparable += int(matched)
             rows.append({"task_id": task["id"], "repetition": repetition, "matched": matched,
                          "pair_rejection_reason": pair_reason, "arms": arms})
