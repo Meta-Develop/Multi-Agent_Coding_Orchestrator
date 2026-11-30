@@ -57,7 +57,106 @@ test('normal shipped Scope entry uses only the read-only API and preserves exact
   assert.match(e.nodes.get('statusMessage').textContent, /stale/);
   stream.onopen();
   assert.equal(e.nodes.get('connection').dataset.state, 'live');
-  assert.doesNotMatch(e.nodes.get('statusMessage').textContent, /stale/);
+  assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*stale.*Refresh runs/);
+});
+
+function emit(stream, status, id = '1', identity = {}) {
+  stream.onmessage({lastEventId:id,data:JSON.stringify({repo:'repo / 日本',family:'o2',run:'durable & exact',node:'worker',role:'worker',kind:'status',ts:'2026-11-30T00:00:00Z',payload:{status},...identity})});
+}
+const statuses = e => e.nodes.get('treeSummary').children.filter(n=>n.dataset.status!=='group');
+
+test('explicit refresh replaces process-local IDs, graph and replay cursor after restart', async () => {
+  const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
+  const old = e.streams[0]; old.onopen();
+  emit(old, 'running');
+  emit(old, 'blocked'); // An ID is still deduplicated within the same connection.
+  assert.equal(statuses(e)[0].dataset.status, 'running');
+  await e.nodes.get('replayButton').dispatchEvent({type:'click'});
+  assert.equal(e.nodes.get('scrubber').value, '0');
+  await e.nodes.get('refreshProjects').dispatchEvent({type:'click'});
+  assert.equal(old.closed, true);
+  assert.equal(statuses(e).length, 0);
+  assert.match(e.nodes.get('statusMessage').textContent, /waiting for recorded events/);
+  const fresh = e.streams.at(-1); fresh.onopen();
+  assert.equal(fresh.url, old.url);
+  emit(fresh, 'blocked'); // Restarted process reuses id 1 for new status.
+  assert.equal(statuses(e)[0].dataset.status, 'blocked');
+  assert.equal(e.nodes.get('scrubber').value, '1');
+  assert.equal(e.nodes.get('scrubber').max, '1');
+  assert.doesNotMatch(e.nodes.get('statusMessage').textContent, /Partial|stale/);
+  old.onopen(); old.onerror(); emit(old, 'accepted', '2');
+  assert.equal(statuses(e)[0].dataset.status, 'blocked');
+  assert.equal(e.nodes.get('connection').dataset.state, 'live');
+  // Discovery failure keeps the last recorded status visibly stale until recovery.
+  e.api.ok = false;
+  await e.nodes.get('refreshProjects').dispatchEvent({type:'click'});
+  assert.equal(statuses(e)[0].dataset.status, 'blocked');
+  assert.match(e.nodes.get('statusMessage').textContent, /stale/);
+  e.api.ok = true;
+  await e.nodes.get('refreshProjects').dispatchEvent({type:'click'});
+  e.streams.at(-1).onopen(); emit(e.streams.at(-1), 'accepted');
+  assert.equal(statuses(e)[0].dataset.status, 'accepted');
+});
+
+test('automatic reconnect accepts reused IDs and keeps live/archive partial-history feedback', async () => {
+  for (const search of ['', '?mode=archive']) {
+    const e = await entry(search), stream = e.streams[0]; stream.onopen();
+    emit(stream, 'running'); stream.onerror();
+    assert.equal(e.nodes.get('connection').dataset.state, 'error');
+    assert.match(e.nodes.get('statusMessage').textContent, /stale.*Retrying/);
+    stream.onopen();
+    assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*stale/);
+    emit(stream, 'blocked');
+    assert.equal(statuses(e)[0].dataset.status, 'blocked');
+    assert.match(e.nodes.get('statusMessage').textContent, /Partial history.*stale/);
+    assert.equal(e.nodes.get('connection').textContent, search ? 'ARCHIVE REPLAY' : 'LIVE STREAM');
+    assert.equal(stream.url, search ? '/api/stream?since=0' : '/api/stream');
+  }
+});
+
+test('every status row carries exact identity despite shared session and worker IDs in all projections', async () => {
+  const e = await entry(), stream = e.streams[0]; stream.onopen();
+  const identities = [
+    {repo:'repo / 日本',family:'o2',run:'durable & exact'},
+    {repo:'second <repo>',family:'o2',run:'durable & exact'},
+    {repo:'repo / 日本',family:'consult',run:'durable & exact'},
+    {repo:'repo / 日本',family:'o2',run:'another / run'},
+  ];
+  identities.forEach((identity, i) => {
+    emit(stream, 'running', String(2*i+1), {...identity,node:'shared-session',role:'root'});
+    emit(stream, i%2 ? 'blocked' : 'running', String(2*i+2), {...identity,parent:'shared-session'});
+  });
+  for (const view of ['session', 'repository', 'combined']) {
+    e.nodes.get('viewSelect').value = view;
+    await e.nodes.get('viewSelect').dispatchEvent({type:'change'});
+    const rows = statuses(e);
+    assert.equal(rows.length, identities.length*2);
+    for (const identity of identities) {
+      const label = `repository ${JSON.stringify(identity.repo)}, family ${JSON.stringify(identity.family)}, run ${JSON.stringify(identity.run)}`;
+      assert.equal(rows.filter(row=>row.textContent.includes(label)).length, 2);
+    }
+  }
+  assert.equal(e.nodes.get('exactRunLink').hidden, true);
+  assert.equal(e.streams.length, 1);
+});
+
+test('stream history and ID cache stay bounded while replay and live edge remain usable', async () => {
+  const e = await entry(), stream = e.streams[0]; stream.onopen();
+  for (let i = 1; i <= 2000; i++) emit(stream, 'running', String(i));
+  e.nodes.get('scrubber').value = '1';
+  await e.nodes.get('scrubber').dispatchEvent({type:'input'});
+  emit(stream, 'blocked', '2001');
+  assert.equal(e.nodes.get('scrubber').max, '2000');
+  assert.equal(e.nodes.get('scrubber').value, '0');
+  assert.match(e.nodes.get('statusMessage').textContent, /Partial history/);
+  await e.nodes.get('jumpToLive').dispatchEvent({type:'click'});
+  assert.equal(statuses(e)[0].dataset.status, 'blocked');
+  assert.equal(e.nodes.get('scrubber').value, '2000');
+  emit(stream, 'accepted', '2001');
+  assert.equal(statuses(e)[0].dataset.status, 'blocked');
+  emit(stream, 'accepted', '1'); // The oldest cached ID was evicted with the bound.
+  assert.equal(statuses(e)[0].dataset.status, 'accepted');
+  assert.equal(e.nodes.get('scrubber').max, '2000');
 });
 
 test('exact link opens a fresh entry with the same project, family and run', async () => {
