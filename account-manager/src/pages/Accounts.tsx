@@ -16,6 +16,7 @@ import AddAccountForm from '@/components/AddAccountForm'
 import InitialMark from '@/components/InitialMark'
 import LaunchOperations from '@/components/LaunchOperations'
 import NotImplemented from '@/components/NotImplemented'
+import OrcaAccounts from '@/components/OrcaAccounts'
 import PageHeader from '@/components/PageHeader'
 import SelectedAccountObservation from '@/components/SelectedAccountObservation'
 import {
@@ -143,6 +144,7 @@ export default function Accounts() {
         description="Every account this application can see, grouped by provider. Some adapters switch the tool itself; launch-selected adapters change only which account this application uses for a child process it launches."
       />
       <LaunchOperations />
+      <OrcaAccounts />
       {loading && (
         <p className="text-sm text-ink-muted" role="status">
           Loading accounts…

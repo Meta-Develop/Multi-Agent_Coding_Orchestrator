@@ -46,14 +46,14 @@ pub struct RuntimeChoice {
 }
 
 #[derive(Clone)]
-struct Runtime {
-    choice: RuntimeChoice,
-    executable: PathBuf,
+pub(crate) struct Runtime {
+    pub(crate) choice: RuntimeChoice,
+    pub(crate) executable: PathBuf,
 }
 
 // The webview selects an opaque installation ID, never an executable, remote
 // environment, user-data profile, argument vector, URL, or command string.
-fn installed_runtimes() -> Vec<Runtime> {
+pub(crate) fn installed_runtimes() -> Vec<Runtime> {
     #[cfg(windows)]
     {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
@@ -190,16 +190,18 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 // Private, typed operations are the entire execution vocabulary.
 #[derive(Debug, PartialEq, Eq)]
-enum Operation {
+pub(crate) enum Operation {
     Version,
     Projects,
     Worktrees(String),
     Enter(String),
+    Accounts(crate::orca_accounts::Operation),
 }
 impl Operation {
     fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = match self {
             Self::Version => return vec!["--version".into()],
+            Self::Accounts(operation) => return operation.args(),
             Self::Projects => vec!["repo".into(), "list".into()],
             Self::Worktrees(path) => vec![
                 "worktree".into(),
@@ -218,10 +220,10 @@ impl Operation {
         args
     }
 }
-trait Cli: Send {
+pub(crate) trait Cli: Send {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>>;
 }
-struct NativeCli;
+pub(crate) struct NativeCli;
 impl Cli for NativeCli {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>> {
         let mut command = Command::new(executable);

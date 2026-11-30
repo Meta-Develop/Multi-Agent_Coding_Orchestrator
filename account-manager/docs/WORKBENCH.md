@@ -118,3 +118,107 @@ launcher returns a WSL `UtilBindVsockAnyPort` socket error. Live listing, native
 Windows desktop compilation/UI, and opening an actual worktree therefore require
 independent Windows validation by the parent. No activation or owner application
 state changes were performed during implementation verification.
+
+## Local Orca provider accounts in Accounts
+
+The independent **Local Orca provider accounts** section in `#/accounts` is
+separate from MACO's account registry and launch selection, native provider
+usage, and the Orca app subscription. Discovery and listing require explicit
+clicks. Choose a provider, list its accounts, select a system or managed choice,
+and confirm **Select for Orca**. Refresh clears the staged confirmation.
+
+Claude, Codex, OpenCode, and Devin offer **System default**, the provider's own
+sign-in outside Orca. Managed accounts belong to Orca. Selection alone does not
+establish authentication, quota, or model access. Accounts marked `needsSignIn`
+require official sign-in before selection. Antigravity has no system option;
+its saved selection and current native login are distinct. Selecting Antigravity
+can change its native login. Existing session behavior remains owned by Orca.
+
+### Installed account contract
+
+Read-only inspection used the installed 1.4.282 program resources mounted at
+`/mnt/c/Users/testuser/AppData/Local/Programs/orca/resources`. No user credentials,
+account profiles, vaults, or session stores were read.
+
+Sources under `app.asar.unpacked/out/`:
+
+| Source | Verified account contract |
+| --- | --- |
+| `cli/specs/account.js`, `cli/discovery/help.js` | Official account list/select/add help. Account commands reject `--environment` and remote pairing flags. |
+| `cli/accounts/account-selection.js` | Targeted Claude/Codex/Antigravity lists return provider blocks. Select resolves exact IDs before email/label aliases; this adapter supplies exact retained IDs only. |
+| `cli/accounts/data-account-commands.js` | OpenCode/Devin list returns the containing provider snapshot; select returns a single block. Missing host capabilities produce errors. |
+| `cli/accounts/account-list-format.js` | Claude/Codex host selection is distinct from WSL slots. Antigravity has no system default and can have different selected/current accounts. |
+| `shared/agent-accounts/managed-account-display-names.js`, `shared/agent-accounts/codex-account-display-label.js` | Display names, emails, and workspace labels are display metadata; emails/names can be ambiguous. |
+| `cli/accounts/account.js`, `cli/accounts/windows-console-input.js` | Official add requires interactive provider authentication in a terminal. Codex uses device authorization; OpenCode uses an integration/method picker; Devin uses a manual token flow. Antigravity add is through Orca Settings. |
+
+Additional native execution vocabulary:
+
+```text
+orca.exe --version
+orca.exe account list --agent <fixed-provider> --json
+orca.exe account select --agent <retained-provider> --account <retained-id|system> --json
+```
+
+`orca_accounts.rs` reuses trusted executable discovery and the bounded runner
+from `workbench.rs`: native Windows user installation, no shell/PATH lookup,
+cleared environment with explicit OS location variables only, closed stdin,
+discarded stderr, 2 MiB output cap, 20-second subprocess deadline, and exact
+version gating. Account lists are capped at 2,000 managed rows per provider.
+The IPC entrypoints are `orca_accounts_runtimes`, `orca_accounts_list`
+(`runtimeId`, fixed `provider`), and `orca_accounts_select` (`accountHandle`).
+
+Only opaque handles and projected display/selection metadata reach the webview.
+Raw IDs, WSL maps, system-account identities, auth material, usage, profile paths,
+raw output, and upstream errors are not returned or logged. Refresh and runtime
+rediscovery invalidate handles. Each selection attempt consumes the provider's
+handles, including failures. Native code re-lists and checks retained account
+metadata and host selection before selecting, then re-lists to confirm. Changed
+inventories fail closed. Timeouts and unconfirmed results require explicit
+refresh, never automatic retries. Orca offers no atomic compare-and-select, so a
+change between recheck and select remains an upstream race; readback reports the
+observed result.
+
+The **Official Orca sign-in** disclosure supplies the supported provider's exact
+fixed `orca account add --agent ...` command and Orca Settings → AI Provider
+Accounts guidance. It does not claim to launch sign-in. The bounded GUI runner
+cannot safely drive an interactive console, so there is no add/login IPC.
+Antigravity has no CLI add command. Complete sign-in outside MACO and refresh
+to observe changes. Codes, keys, tokens, authorization URLs, terminal output,
+and login answers never pass through the webview. No account deletion or
+arbitrary command endpoint is exposed.
+
+Native `account list --help`, `account select --help`, and `account add --help`
+were attempted using the trusted installed executable. WSL rejected each before
+CLI execution with `UtilBindVsockAnyPort: socket failed`. Contract verification
+therefore uses installed official help specifications and handlers; native help
+execution and live Windows UI remain unverified.
+
+### Account validation
+
+Fixture validation passed: 18 native account/Workbench tests in an isolated
+harness, all 102 frontend tests, frontend typechecking and production build,
+and lint of touched frontend files. Existing cached dependencies were used.
+No live account list, switch, add, removal, provider agent, or login was run.
+
+`src-tauri/src/orca_accounts_tests.rs` injects an in-process fake CLI. It checks
+fixed arguments without `--environment`, provider-specific shapes, system and
+host/WSL selection, Antigravity selected/current state, metadata projection,
+version gating, stale/changed/expired accounts, malformed/duplicate/oversized
+results, handle invalidation, failure redaction, and readback confirmation.
+`src/components/OrcaAccounts.test.tsx` mocks Tauri IPC, including embedding when
+MACO listing fails, explicit discovery, loading/error/empty states, confirmation,
+cancellation, refresh/provider changes, duplicate-action prevention, and official
+sign-in instructions without launching login.
+
+```sh
+cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked orca_accounts
+cd account-manager
+npm test -- src/components/OrcaAccounts.test.tsx src/pages/Accounts.test.tsx src/pages/Workbench.test.tsx
+npm run typecheck
+```
+
+Desktop activation still requires adding the account state and these three
+commands to the existing registry in `src-tauri/src/commands.rs`. That narrow
+registration patch is prepared separately pending permission to extend the
+requested write scope. The frontend and native adapters are not connected until
+that registration is applied.
