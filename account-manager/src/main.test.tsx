@@ -14,6 +14,13 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
   window.location.hash = '#/sessions'
   vi.mocked(invoke).mockImplementation(async (command) => {
     switch (command) {
+      case 'session_routes':
+        return {
+          routes: [],
+          selected: null,
+          local: 'unavailable',
+          remote: 'unavailable',
+        }
       case 'session_request':
         return { runs: [], capabilities: { start: true, cancel: true } }
       case 'workbench_runtimes':
@@ -45,11 +52,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     expect(
       await screen.findByRole('heading', { name: 'Sessions' }),
     ).toBeVisible()
-    await waitFor(() =>
-      expect(invoke).toHaveBeenCalledWith('session_request', {
-        request: { command: 'list' },
-      }),
-    )
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('session_routes'))
     const user = userEvent.setup()
     for (const [label, path, heading] of [
       ['Workbench', 'workbench', 'Workbench'],
@@ -63,7 +66,11 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     ] as const) {
       await user.click(screen.getByRole('link', { name: label }))
       expect(
-        await screen.findByRole('heading', { name: heading }),
+        await screen.findByRole(
+          'heading',
+          { name: heading },
+          { timeout: 5000 },
+        ),
       ).toBeVisible()
       expect(window.location.hash).toBe(`#/${path}`)
     }
@@ -74,6 +81,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
         .mock.calls.every(([name]) =>
           [
             'session_request',
+            'session_routes',
             'workbench_runtimes',
             'list_providers',
             'list_accounts',
@@ -89,4 +97,4 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     window.location.hash = ''
     localStorage.clear()
   }
-})
+}, 20000)

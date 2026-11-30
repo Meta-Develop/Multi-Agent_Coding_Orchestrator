@@ -1,4 +1,4 @@
-//! Fixed, bounded OS-SSH transport for the operator workbench v1 protocol.
+//! Fixed, bounded OS-SSH / explicit WSL transport for the operator workbench v1 protocol.
 //! No endpoint, executable, argv, environment, or shell text comes from IPC.
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -13,7 +13,8 @@ const MAX_INPUT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(45);
-const SSH_ARGS: &[&str] = &[
+pub(crate) const SESSION_PROGRAM: &str = "maco-workbench-session";
+pub(crate) const SSH_ARGS: &[&str] = &[
     "-T",
     "-o",
     "BatchMode=yes",
@@ -30,7 +31,7 @@ const SSH_ARGS: &[&str] = &[
     "-o",
     "PermitLocalCommand=no",
     "maco-workbench",
-    "maco-workbench-session",
+    SESSION_PROGRAM,
 ];
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -68,7 +69,7 @@ pub struct SessionError {
     pub ambiguous: bool,
     pub run_id: Option<String>,
 }
-fn failure(code: &str, message: &str, ambiguous: bool) -> SessionError {
+pub(crate) fn failure(code: &str, message: &str, ambiguous: bool) -> SessionError {
     SessionError {
         code: code.into(),
         message: message.into(),
@@ -284,12 +285,12 @@ fn decode(
         let message = match error.code.as_str() {
             "stale_identity" => "The installed configuration or repository identity changed. Resolve existing runs with the operator tools.",
             "stale_unit" | "uncertain_unit" => "The service could not verify the run unit identity; operator investigation is required.",
-            "persistence_unavailable" => "The remote operator needs an existing lingering systemd user manager.",
+            "persistence_unavailable" => "The Linux operator needs an existing lingering systemd user manager.",
             "repository_mismatch" => "The issue does not match the operator's configured repository.",
             "idempotency_conflict" => "This request ID is already bound to different input. Preserve the original request and investigate.",
             "unknown_run" => "This run is not owned by the configured service state domain.",
             "command_timeout" | "submission_timeout" => "The remote command timed out. Reconnect using the same request ID; do not submit a replacement.",
-            "operator_required" => "The alias must use a non-root Linux operator installation.",
+            "operator_required" => "The selected workbench must use a non-root Linux operator installation.",
             _ => "The workbench refused the operation. Check the approved installation and configuration with operator tools.",
         };
         // Error codes are projected from an allowlist, never raw messages/diagnostics.
@@ -362,7 +363,7 @@ fn decode(
     })
 }
 
-fn ssh_program() -> Result<std::path::PathBuf, SessionError> {
+pub(crate) fn ssh_program() -> Result<std::path::PathBuf, SessionError> {
     #[cfg(windows)]
     {
         // Fixed OS installation; neither PATH nor a renderer path selects a program.
@@ -378,7 +379,7 @@ fn ssh_program() -> Result<std::path::PathBuf, SessionError> {
         Ok(std::path::PathBuf::from("/usr/bin/ssh"))
     }
 }
-fn read_capped(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_capped(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     pipe.by_ref()
         .take((limit + 1) as u64)
@@ -394,8 +395,49 @@ impl Drop for Slot {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
 }
-fn exchange(request: SessionRequest) -> Result<SessionResponse, SessionError> {
+fn exchange(
+    request: SessionRequest,
+    route: Option<crate::session_routes::RouteHandle>,
+    state: &crate::session_routes::SessionState,
+) -> Result<SessionResponse, SessionError> {
     let bytes = request.encode()?;
+    let execution = state.resolve(route.as_ref())?;
+    let is_ssh = execution.is_ssh();
+    let captured = capture(execution.command(), bytes, DEADLINE)?;
+    if !is_ssh && captured.exit != Some(0) && captured.exit != Some(1) {
+        return Err(failure("workbench_unavailable", "The selected WSL workbench is unavailable or not configured. Check the existing operator installation; reconnect using the same request.", true));
+    }
+    let response = decode(&captured.stdout, captured.exit, &request)?;
+    state.remember(route.as_ref().expect("resolved route"))?;
+    Ok(response)
+}
+
+#[derive(Debug)]
+pub(crate) struct Captured {
+    pub stdout: Vec<u8>,
+    pub exit: Option<i32>,
+}
+
+// Only this private function is injected with local fixture commands in tests.
+#[cfg(test)]
+fn communicate(
+    command: Command,
+    bytes: Vec<u8>,
+    request: &SessionRequest,
+    timeout: Duration,
+) -> Result<SessionResponse, SessionError> {
+    let captured = capture(command, bytes, timeout)?;
+    decode(&captured.stdout, captured.exit, request)
+}
+
+pub(crate) fn capture(
+    mut command: Command,
+    bytes: Vec<u8>,
+    timeout: Duration,
+) -> Result<Captured, SessionError> {
+    if bytes.len() > MAX_INPUT {
+        return Err(invalid());
+    }
     if ACTIVE
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             (n < 4).then_some(n + 1)
@@ -409,31 +451,19 @@ fn exchange(request: SessionRequest) -> Result<SessionResponse, SessionError> {
         ));
     }
     let _slot = Slot;
-    let mut command = Command::new(ssh_program()?);
-    command.args(SSH_ARGS);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    communicate(command, bytes, &request, DEADLINE)
-}
-
-// Only this private function is injected with local fixture commands in tests.
-fn communicate(
-    mut command: Command,
-    bytes: Vec<u8>,
-    request: &SessionRequest,
-    timeout: Duration,
-) -> Result<SessionResponse, SessionError> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|_| {
         failure(
-            "ssh_unavailable",
-            "Could not start the installed OS SSH binary. Check operator setup.",
+            "transport_unavailable",
+            "Could not start the installed system transport. Check operator setup.",
             false,
         )
     })?;
@@ -460,27 +490,26 @@ fn communicate(
     let result = loop {
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok((kind, Ok(bytes))) => { received += 1; if kind == 1 { output = Some(bytes); } },
-            Ok((_, Err(_))) => break Err(failure("transport_io", "SSH IO failed or exceeded its limit. The operation may have been dispatched; reconnect with the same request.", true)),
+            Ok((_, Err(_))) => break Err(failure("transport_io", "Workbench IO failed or exceeded its limit. The operation may have been dispatched; reconnect with the same request.", true)),
             Err(mpsc::RecvTimeoutError::Timeout) => {},
             Err(mpsc::RecvTimeoutError::Disconnected) if received < 3 => break Err(bad_response()),
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
         match child.try_wait() {
             Ok(Some(status)) if received == 3 => {
-                break decode(
-                    output.as_deref().unwrap_or_default(),
-                    status.code(),
-                    request,
-                )
+                break Ok(Captured {
+                    stdout: output.unwrap_or_default(),
+                    exit: status.code(),
+                });
             }
             Err(_) => break Err(bad_response()),
             _ => {}
         }
         if Instant::now() >= deadline {
-            break Err(failure("timeout", "SSH timed out. The operation may have been dispatched; reconnect with the same request ID.", true));
+            break Err(failure("timeout", "Workbench transport timed out. The operation may have been dispatched; reconnect with the same request ID.", true));
         }
     };
-    // Terminating this SSH client never cancels the persistent remote run.
+    // Terminating this transport client never cancels the persistent Linux run.
     let _ = child.kill();
     let _ = child.wait();
     result
@@ -488,8 +517,13 @@ fn communicate(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn session_request(request: SessionRequest) -> Result<SessionResponse, SessionError> {
-    tauri::async_runtime::spawn_blocking(move || exchange(request))
+pub async fn session_request(
+    request: SessionRequest,
+    route: Option<crate::session_routes::RouteHandle>,
+    state: tauri::State<'_, crate::session_routes::SessionState>,
+) -> Result<SessionResponse, SessionError> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || exchange(request, route, &state))
         .await
         .map_err(|_| {
             failure(

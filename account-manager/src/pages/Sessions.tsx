@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import PageHeader from '@/components/PageHeader'
 import {
   acknowledgeStart,
+  discoverSessionRoutes,
   readPending,
   rememberedRun,
   rememberRun,
@@ -13,6 +14,7 @@ import {
   validTask,
   RUN_ID,
   type Capabilities,
+  type RouteDiscovery,
   type SessionError,
   type SessionResponse,
   type SessionRun,
@@ -33,6 +35,9 @@ function restore() {
 }
 
 export default function Sessions() {
+  const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
+  const [route, setRoute] = useState('')
+  const [connected, setConnected] = useState(false)
   const [saved] = useState(restore)
   const [pending, setPending] = useState(saved.pending)
   const [selected, setSelected] = useState(saved.selected ?? '')
@@ -67,38 +72,56 @@ export default function Sessions() {
     setObservedAt(new Date().toISOString())
   }, [])
 
-  // Reopening observes the remote registry and last selected run. Never starts or
-  // cancels from an effect (including React StrictMode's repeated effects).
+  // Discovery only lists registered choices. Even a remembered WSL route must
+  // be explicitly connected; mounting never executes in a distribution.
   useEffect(() => {
     alive.current = true
     let cancelled = false
-    setBusy(true)
-    locked.current = true
-    void (async () => {
-      try {
-        const response = await sessionRequest({ command: 'list' })
-        if (!cancelled) accept(response, true)
-        if (saved.selected) {
-          const status = await sessionRequest({
-            command: 'status',
-            run_id: saved.selected,
-          })
-          if (!cancelled) accept(status)
-        }
-      } catch (cause) {
-        if (!cancelled) setError(sessionError(cause))
-      } finally {
+    void discoverSessionRoutes()
+      .then((result) => {
         if (!cancelled) {
-          setBusy(false)
-          locked.current = false
+          setRoutes(result)
+          setRoute(
+            result.routes.some(
+              (choice) => choice.route.handle === result.selected?.handle,
+            )
+              ? result.selected!.handle
+              : '',
+          )
         }
-      }
-    })()
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) setError(sessionError(cause))
+      })
     return () => {
       cancelled = true
       alive.current = false
     }
-  }, [accept, saved.selected])
+  }, [])
+
+  async function send(request: Parameters<typeof sessionRequest>[0]) {
+    if (
+      !route ||
+      !routes?.routes.some((choice) => choice.route.handle === route)
+    )
+      throw {
+        code: 'route_unavailable',
+        message: 'Choose an available session route.',
+        ambiguous: false,
+      }
+    return sessionRequest(request, { handle: route })
+  }
+  async function connect() {
+    await perform(async () => {
+      setConnected(false)
+      setCapabilities(null)
+      const response = await send({ command: 'list' })
+      if (!alive.current) return
+      accept(response, true)
+      setConnected(true)
+      if (selected) accept(await send({ command: 'status', run_id: selected }))
+    })
+  }
 
   async function perform(action: () => Promise<void>) {
     if (locked.current) return
@@ -108,7 +131,29 @@ export default function Sessions() {
     try {
       await action()
     } catch (cause) {
-      if (alive.current) setError(sessionError(cause))
+      if (alive.current) {
+        const failure = sessionError(cause)
+        setError(failure)
+        // A refused operation (for example a run ID in another state domain)
+        // does not erase an already verified connection.
+        if (
+          [
+            'stale_route',
+            'route_unavailable',
+            'invalid_response',
+            'transport_unavailable',
+            'ssh_unavailable',
+            'ssh_failed',
+            'workbench_unavailable',
+            'transport_io',
+            'timeout',
+            'transport_failed',
+          ].includes(failure.code)
+        ) {
+          setConnected(false)
+          setCapabilities(null)
+        }
+      }
     } finally {
       if (alive.current) {
         locked.current = false
@@ -129,7 +174,7 @@ export default function Sessions() {
   }
   async function submit(request: StartRequest) {
     // Native errors and transport uncertainty retain exactly the same payload/key.
-    const response = await sessionRequest(request)
+    const response = await send(request)
     if (!alive.current) return
     accept(response)
     const run = response.runs[0]
@@ -147,7 +192,14 @@ export default function Sessions() {
   }
   function start(event: FormEvent) {
     event.preventDefault()
-    if (pending || storageError || !capabilities?.start || !inputValid) return
+    if (
+      pending ||
+      storageError ||
+      !connected ||
+      !capabilities?.start ||
+      !inputValid
+    )
+      return
     void perform(async () => {
       const request: StartRequest =
         mode === 'task'
@@ -181,11 +233,118 @@ export default function Sessions() {
         title="Sessions"
         description="Start and observe persistent MACO work on the operator workbench. Reconnect after closing this window; remote runs continue independently."
       />
-      <p className="notice mb-4">
-        Connection: <strong>maco-workbench</strong>. The operator configures the
-        repository and trusted MACO installation. Issue contents must be
-        resolved by MACO.
-      </p>
+      <section className="panel mb-4 p-5" aria-label="Session connection">
+        <label className="block text-sm">
+          Session route
+          <select
+            className="field mt-1"
+            value={route}
+            disabled={busy}
+            onChange={(event) => {
+              setRoute(event.target.value)
+              setConnected(false)
+              setCapabilities(null)
+              setRuns([])
+              setObservedAt(null)
+              setConfirmCancel(null)
+              setError(null)
+            }}
+          >
+            <option value="">Choose a route</option>
+            {routes?.routes.map((choice) => (
+              <option key={choice.route.handle} value={choice.route.handle}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="mt-3 flex gap-2">
+          <button
+            className="btn btn-primary"
+            disabled={busy || !route}
+            onClick={() => void connect()}
+          >
+            Connect route
+          </button>
+          <button
+            className="btn"
+            disabled={busy}
+            onClick={() =>
+              void perform(async () => {
+                setConnected(false)
+                setCapabilities(null)
+                setRuns([])
+                setObservedAt(null)
+                setRoute('')
+                const result = await discoverSessionRoutes()
+                if (alive.current) {
+                  setRoutes(result)
+                  setRoute(
+                    result.routes.some(
+                      (choice) =>
+                        choice.route.handle === result.selected?.handle,
+                    )
+                      ? result.selected!.handle
+                      : '',
+                  )
+                }
+              })
+            }
+          >
+            Discover routes
+          </button>
+        </div>
+        <p className="mt-3 text-sm" role="status">
+          {connected
+            ? 'Connected'
+            : error
+              ? 'Unavailable or not configured — check setup and reconnect.'
+              : 'Not connected — choose a route and connect.'}
+        </p>
+        {routes && (
+          <p className="mt-2 text-sm">
+            Local WSL: {routes.local.replace('_', ' ')}. Remote SSH:{' '}
+            {routes.remote.replace('_', ' ')}. Availability does not verify a
+            workbench installation.
+          </p>
+        )}
+        <p className="mt-2 text-sm">
+          Connecting may start the selected WSL distribution. The operator must
+          already have prepared its Linux workbench. For recovery through
+          another route, choose the same operator installation, repository, and
+          state directory.
+        </p>
+        <p className="mt-2 text-sm">
+          Setup:{' '}
+          <a
+            className="underline"
+            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/account-manager/docs/SESSIONS.md"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Sessions setup
+          </a>
+          ,{' '}
+          <a
+            className="underline"
+            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/docs/PACKAGING.md"
+            target="_blank"
+            rel="noreferrer"
+          >
+            installation
+          </a>{' '}
+          and{' '}
+          <a
+            className="underline"
+            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/docs/OPERATOR_QUICKSTART.md"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Linux operator prerequisites
+          </a>
+          .
+        </p>
+      </section>
       {storageError && (
         <p className="notice notice-danger mb-4" role="alert">
           {storageError}
@@ -211,9 +370,7 @@ export default function Sessions() {
                 if (id) {
                   select(id)
                   void perform(async () =>
-                    accept(
-                      await sessionRequest({ command: 'status', run_id: id }),
-                    ),
+                    accept(await send({ command: 'status', run_id: id })),
                   )
                 }
               }}
@@ -238,7 +395,7 @@ export default function Sessions() {
           </p>
           <button
             className="btn mt-3"
-            disabled={busy || !!storageError}
+            disabled={busy || !connected || !!storageError}
             onClick={() => void perform(() => submit(pending))}
           >
             Reconnect pending start
@@ -253,7 +410,7 @@ export default function Sessions() {
             </h2>
             <form className="mt-4 space-y-4" onSubmit={start}>
               <fieldset
-                disabled={busy || !!pending || !!storageError}
+                disabled={busy || !connected || !!pending || !!storageError}
                 className="space-y-4"
               >
                 <label className="block text-sm">
@@ -327,7 +484,7 @@ export default function Sessions() {
                 )}
                 <button
                   className="btn btn-primary"
-                  disabled={!inputValid || !capabilities?.start}
+                  disabled={!connected || !inputValid || !capabilities?.start}
                   type="submit"
                 >
                   Start session
@@ -392,23 +549,12 @@ export default function Sessions() {
         <section className="panel p-5" aria-labelledby="remote-sessions">
           <div className="flex items-center justify-between gap-3">
             <h2 id="remote-sessions" className="text-lg font-semibold">
-              Remote sessions
+              Workbench sessions
             </h2>
             <button
               className="btn"
-              disabled={busy}
-              onClick={() =>
-                void perform(async () => {
-                  accept(await sessionRequest({ command: 'list' }), true)
-                  if (selected)
-                    accept(
-                      await sessionRequest({
-                        command: 'status',
-                        run_id: selected,
-                      }),
-                    )
-                })
-              }
+              disabled={busy || !route}
+              onClick={() => void connect()}
             >
               Refresh sessions
             </button>
@@ -426,10 +572,10 @@ export default function Sessions() {
             className="mt-4 flex items-end gap-2"
             onSubmit={(e) => {
               e.preventDefault()
-              if (RUN_ID.test(reconnectId)) {
+              if (connected && RUN_ID.test(reconnectId)) {
                 const id = reconnectId
                 void perform(async () => {
-                  const response = await sessionRequest({
+                  const response = await send({
                     command: 'status',
                     run_id: id,
                   })
@@ -452,7 +598,7 @@ export default function Sessions() {
             </label>
             <button
               className="btn"
-              disabled={busy || !RUN_ID.test(reconnectId)}
+              disabled={busy || !connected || !RUN_ID.test(reconnectId)}
             >
               Reconnect run
             </button>
@@ -461,7 +607,9 @@ export default function Sessions() {
             <p className="notice notice-empty mt-4">
               {error
                 ? 'Sessions could not be loaded.'
-                : 'No sessions in this configured state domain.'}
+                : !connected
+                  ? 'Connect a prepared workbench to load sessions.'
+                  : 'No sessions in this configured state domain.'}
             </p>
           )}
           <ul className="mt-4 space-y-2" aria-label="Sessions">
@@ -470,12 +618,12 @@ export default function Sessions() {
                 <button
                   className="btn w-full flex-wrap justify-between gap-2 text-left"
                   aria-pressed={run.run_id === selected}
-                  disabled={busy}
+                  disabled={busy || !connected}
                   onClick={() => {
                     select(run.run_id)
                     void perform(async () =>
                       accept(
-                        await sessionRequest({
+                        await send({
                           command: 'status',
                           run_id: run.run_id,
                         }),
@@ -587,7 +735,7 @@ export default function Sessions() {
                         setConfirmCancel(null)
                         void perform(async () =>
                           accept(
-                            await sessionRequest({
+                            await send({
                               command: 'cancel',
                               run_id: id,
                             }),
@@ -611,6 +759,7 @@ export default function Sessions() {
                   className="btn btn-danger mt-4"
                   disabled={
                     busy ||
+                    !connected ||
                     chosen.terminal ||
                     !capabilities?.cancel ||
                     chosen.state !== 'running'

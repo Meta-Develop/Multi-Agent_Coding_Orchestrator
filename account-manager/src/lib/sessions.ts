@@ -51,10 +51,23 @@ export interface SessionError {
   ambiguous: boolean
   run_id?: string | null
 }
+export interface RouteHandle {
+  handle: string
+}
+export interface RouteDiscovery {
+  routes: { route: RouteHandle; label: string }[]
+  selected: RouteHandle | null
+  local: 'available' | 'unavailable' | 'not_configured'
+  remote: 'available' | 'unavailable' | 'not_configured'
+}
+export function discoverSessionRoutes(): Promise<RouteDiscovery> {
+  return invoke<RouteDiscovery>('session_routes')
+}
 export function sessionRequest(
   request: SessionRequest,
+  route: RouteHandle,
 ): Promise<SessionResponse> {
-  return invoke<SessionResponse>('session_request', { request })
+  return invoke<SessionResponse>('session_request', { request, route })
 }
 
 const PENDING = 'maco.sessions.v1.pending'

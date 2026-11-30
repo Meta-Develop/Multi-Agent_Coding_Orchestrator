@@ -1,11 +1,67 @@
 # Operator Sessions
 
 The MACO Workbench desktop **Sessions** route (`#/sessions`) controls a prepared,
-persistent MACO workbench over the installed OS SSH client. Existing account,
+persistent MACO workbench through an explicitly selected local WSL route on Windows
+or the installed OS SSH client for cross-device reconnection. Existing account,
 provider, relay, router, settings, and Orca Workbench (`#/workbench`) routes remain
 available. Sessions does not
 select an account, handle credentials, install MACO, modify SSH/system settings,
 open a public listener, or publish changes.
+
+## Choosing and connecting a route
+
+Open **Sessions**, choose **Session route**, then **Connect route**. **Discover
+routes** refreshes availability without connecting. A fresh install has no route
+selected. A previously connected route is offered again only if native discovery
+still resolves it; reopening never connects, starts a guest, or submits a request.
+**Connected** means a valid session-protocol response was received. An available
+transport alone does not establish that the wrapper, Linux persistence, SSH alias,
+or authentication is configured. Unavailable / not configured feedback links to
+this guide, [installation and packaging](../../docs/PACKAGING.md), and the existing
+[Linux operator quickstart](../../docs/OPERATOR_QUICKSTART.md).
+
+On Windows, **Local WSL** choices come only from the system `wsl.exe --list
+--quiet` registered-distribution listing. No online catalog, default guest,
+registry guessing, account-service guest, or hardcoded distribution is selected.
+The quiet listing is locale independent; native parsing accepts strict UTF-16
+(including Windows UTF-16LE without a BOM) and UTF-8. A failed, oversized,
+malformed, duplicate, or decorated listing is refused. No guest command runs during
+discovery, including for stopped distributions. No install, login, systemd/linger,
+SSH configuration, or provider selection occurs.
+
+Explicitly connecting may start the chosen distribution. It must **already**
+contain the supported non-root Linux operator installation, systemd user manager,
+and the fixed `maco-workbench-session` wrapper described below. WSL uses its
+existing default Linux user; the app does not pick a user or run a login shell.
+Native code re-lists registered names before each request, verifies the retained
+exact name and system executable path, then executes only:
+
+```text
+<Windows system directory>/wsl.exe --distribution <exact registered name> --exec maco-workbench-session
+```
+
+There is no shell or additional guest command. Distribution names, paths, and
+execution selection stay in native state; the renderer receives display labels
+and opaque handles, and sends only the handle plus a typed session request.
+Unknown handles, old callers without a handle, removed distributions, and changed
+executables are refused before execution. Rediscovery drops removed choices.
+The non-secret selected identity is remembered natively in app data after a
+successful exchange, and is matched against fresh discovery on reopening. It
+cannot override the fixed executable, wrapper, or arguments.
+
+**Remote SSH** remains available on Windows and Unix for reconnecting from another
+device. To observe the same logical run through WSL and SSH, both must target the
+same Linux operator account, repository, wrapper configuration, and persistent
+state directory. Connect the route, then use **Reconnect run** with the existing
+run ID. Recover an uncertain start using **Reconnect pending start** and its
+original request ID and payload; never redirect it to a different installation.
+Changing routes clears displayed observations and capabilities and requires another
+explicit connection. It does not cancel a run or replace a pending start.
+
+WSL CLI contract: Microsoft's [basic WSL commands](https://learn.microsoft.com/en-us/windows/wsl/basic-commands)
+documents quiet installed-distribution listing and explicit distribution selection.
+Microsoft's [WSL CLI help](https://github.com/microsoft/WSL/blob/master/localization/strings/en-US/Resources.resw)
+documents `--exec` for execution without the default Linux shell.
 
 ## Operator preparation
 
@@ -21,11 +77,13 @@ that operator account. Host keys must already be verified in the operator's SSH
 configuration; noninteractive authentication must already work. The app never
 reads/copies credentials or supplies passwords. On Unix it invokes `/usr/bin/ssh`;
 on Windows it invokes the OS `System32/OpenSSH/ssh.exe` under `SystemRoot`, not a
-renderer-supplied executable or PATH lookup. Windows connects directly using OS
-OpenSSH; no WSL command or renderer transport configuration is accepted.
+renderer-supplied executable or PATH lookup. The remote route uses OS OpenSSH;
+the local route uses the trusted system WSL path resolver already used by the account transport. Neither accepts renderer
+transport configuration.
 
-The remote account's trusted PATH must resolve **`maco-workbench-session`** to an
-operator-reviewed wrapper. This fixed program accepts no desktop arguments and
+Both routes require the existing noninteractive trusted Linux PATH to resolve
+**`maco-workbench-session`** to an operator-reviewed wrapper (for example in
+`/usr/local/bin`). This fixed program accepts no desktop arguments and
 executes the installed v1 adapter with **fixed approved configuration**, for
 example (paths are examples for an already prepared installation):
 
@@ -49,23 +107,23 @@ persistent state directory pins UID, repository, installation, and config
 identity. Keep the same alias, wrapper config, and state domain when reconnecting.
 Do not replace them or delete the registry to bypass an uncertain dispatch.
 
-Reference specification used for this implementation:
-`docs/WORKBENCH_SESSIONS.md` in the assigned run-service worktree
-(`/home/testuser/repos/github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/.worktrees/orca-run-service-primary`).
-It describes all host prerequisites, filesystem custody rules, and service-side
-admission and identity checks. This page is not an instruction for the app to
-install software or configure a user's host.
+See the existing [packaging guide](../../docs/PACKAGING.md),
+[operator quickstart](../../docs/OPERATOR_QUICKSTART.md), and
+[MACO integration notes](MACO_INTEGRATION.md) for installation and supported Linux
+runtime prerequisites. The wrapper and its fixed approved configuration must be
+installed independently by the operator. This screen does not prepare a host.
 
 ## Transport boundary
 
-The renderer has one typed IPC command, `session_request`, with an allowlist:
+The renderer uses `session_routes` for read-only discovery and `session_request`
+with a native-issued route handle and this request allowlist:
 
 - `start`: stable `request_id` and exactly one task or `{owner, repo, number}` issue.
 - `list`: no fields.
 - `status` and `cancel`: a validated `wb-<32 lowercase hex>` run ID.
 
 Unknown commands/fields, invalid IDs, invalid issues, oversized tasks, and mixed
-task/issue starts are refused natively before spawning SSH. Tasks contain
+task/issue starts are refused natively before spawning a session transport. Tasks contain
 1–65536 UTF-8 bytes of goal data; they never become executable argv. Issue
 numbers are integers from 1 through 2147483647. The remote adapter checks the
 issue against both configured scope and Git origin. Neither the app nor adapter
@@ -79,9 +137,11 @@ renderer URLs, SSH flags, shell commands, model/runtime choices, paths, or remot
 program arguments cross this boundary. The existing OS SSH config is trusted
 operator configuration; the desktop does not read or change it.
 
-Each exchange has a 45-second overall deadline, 1 MiB stdin/stdout ceilings, and
+Both routes share the same tested one-request JSON pipe transport. WSL discovery
+uses a 5-second deadline and accepts at most 64 KiB of names (256 entries).
+Each session exchange has a 45-second overall deadline, 1 MiB stdin/stdout ceilings, and
 a 64 KiB stderr ceiling, with at most four concurrent native exchanges. On timeout
-or IO failure the app kills/reaps its SSH child, **not the persistent remote run**.
+or IO failure the app kills/reaps its transport child, **not the persistent Linux run**.
 There is no automatic reconnect loop, cancellation, retry, or fresh launch.
 Raw SSH stderr, arbitrary service error messages, task/config bytes, and raw
 MACO reports are never returned to the renderer. Native code returns a typed,
@@ -102,8 +162,8 @@ the start. Malformed/unavailable recovery storage blocks new starts.
 After timeout, disconnect, refusal, or uncertain acknowledgement, **Reconnect
 pending start** resends exactly that request. It never generates a replacement
 key. New starts and edits are disabled while this request is pending. Reopening
-loads this recovery record and observes the remote list and last selected run;
-it never automatically sends a start. Once a start returns a run, the app saves
+loads this recovery record and last selected run. Explicitly connecting observes
+the list and saved run; reopening never automatically sends a request. Once a start returns a run, the app saves
 that run ID and removes the pending payload. Storage failure during acknowledgement
 retains the original record for investigation/recovery. Do not clear app storage
 or use a second client to bypass an unresolved start. The server's durable request
@@ -152,24 +212,27 @@ cd account-manager
 npm run typecheck
 npm run build
 npm test
-cargo test --manifest-path src-tauri/Cargo.toml --no-default-features session_client
-cargo check --manifest-path src-tauri/Cargo.toml --all-targets
-cargo test --manifest-path src-tauri/src/ipc-tests/Cargo.toml
-cargo build --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin coding-agent-manager
+cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features session_
+cargo check --locked --manifest-path src-tauri/Cargo.toml --all-targets
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p coding-agent-manager-desktop
+cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin coding-agent-manager
 ```
 
 Frontend tests use mocked Tauri IPC and in-memory browser storage. Native tests
-exercise request validation, fixed SSH arguments, bounded IO, protocol refusals,
-identity checks, and safe output projection using local fixtures. They do not
+exercise route validation, unavailable environments, exact WSL arguments, strict
+UTF-16/UTF-8 discovery, request validation, fixed SSH arguments, bounded IO,
+protocol refusals, identity checks, and safe output projection using local fixtures. They do not
 connect to SSH, launch agents/models, access credentials, or change system settings.
 Unix pipe fixtures require `/usr/bin/python3` and use only its standard library.
-The isolated `src-tauri/src/ipc-tests` harness enables Tauri's mock runtime without
-changing production dependencies. It invokes the same generated handler returned
-by `commands::invoke_handler` and installed by `commands::run`, verifies native
+The normal `src-tauri/tests/session_ipc.rs` integration test enables Tauri's mock
+runtime through a narrow dev-only `tauri/test` dependency feature. The existing
+desktop `cargo test --locked` path runs it using the reviewed desktop lockfile
+(cookie 0.18.3); there is no second manifest or lockfile. It invokes the same
+generated handler returned by `commands::invoke_handler` and installed by `commands::run`, verifies native
 validation and argument deserialization, and checks existing command registrations
 with missing arguments/state so they cannot switch accounts or launch anything.
 Transport fixtures assert the exact JSON stdin for task, issue, status, and cancel,
 including native `version: 1` insertion. The frontend entry-point test boots the
 actual `main.tsx` hash router and navigates all routes with mocked read-only IPC.
-Live SSH, desktop webview behavior, lingering/systemd admission, and provider-backed
-MACO execution require separate validation on a prepared operator installation.
+Live Windows/WSL, SSH, desktop webview behavior, lingering/systemd admission,
+and provider-backed MACO execution require separate validation on a prepared operator installation.
