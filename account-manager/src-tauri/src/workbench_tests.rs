@@ -28,6 +28,14 @@ impl Cli for FakeCli {
 fn json(value: serde_json::Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&value).unwrap())
 }
+fn status(window: Option<&str>) -> Result<Vec<u8>> {
+    json(serde_json::json!({"id":"local-status","ok":true,"result":{
+        "target":{"kind":"local"},
+        "app":{"running":true,"pid":1234,"desktopWindowStatus":window},
+        "runtime":{"state":"ready","reachable":true,"runtimeId":"private-runtime"},
+        "graph":{"state":"ready"}
+    }}))
+}
 fn repos() -> Result<Vec<u8>> {
     json(serde_json::json!({"result":{"repos":[{
         "id":"repo-1", "displayName":"Project", "path":PATH,
@@ -56,6 +64,7 @@ fn service(extra: Vec<(Operation, Result<Vec<u8>>)>) -> Service {
     let mut steps = vec![
         (Operation::Version, Ok(b"1.4.282\r\n".to_vec())),
         (Operation::Projects, repos()),
+        (Operation::Status, status(Some("available"))),
     ];
     steps.extend(extra);
     with_steps(steps)
@@ -90,9 +99,10 @@ fn connects_lists_and_enters_only_the_retained_local_instance() {
         (
             Operation::Enter(format!("wt2:local:{IDENTITY}")),
             json(
-                serde_json::json!({"result":{"worktreeId":"repo-1::C:/code/tree"},"token":"FAKE-PRIVATE-PAYLOAD"}),
+                serde_json::json!({"result":{"worktreeId":"repo-1::C:/code/tree","activated":true},"token":"FAKE-PRIVATE-PAYLOAD"}),
             ),
         ),
+        (Operation::Status, status(Some("available"))),
     ]);
     let connected = service.connect("installed").unwrap();
     assert_eq!(connected.projects.len(), 1);
@@ -265,4 +275,355 @@ fn rejects_duplicate_project_paths_and_refuses_failed_connection() {
     assert!(service.connect("installed").is_err());
     assert!(service.connected.is_none());
     assert!(service.trees.is_empty());
+}
+
+// Contract fixtures transcribed from the pinned installed 1.4.282 sources:
+// execution-host.js:isRepoOnCatalogHost / normalizeHostPart, the Git porcelain
+// parser, runtime/status/status.js, and the native graph's worktree activation.
+#[test]
+fn installed_repo_owner_contract_filters_remote_drive_duplicates_before_deduplication() {
+    let mut rows = vec![];
+    for (host, connection) in [
+        (None, None),
+        (Some(" local \t"), Some(" \u{feff}")),
+        (Some("\u{feff}local\u{a0}"), None),
+        (Some(" \t"), Some("")),
+        (Some(""), None),
+        (None, Some("\u{2000}")),
+    ] {
+        let index = rows.len();
+        rows.push(
+            serde_json::json!({"id":format!("local-{index}"),"displayName":"Local",
+            "path":format!("C:/local/{index}"), "executionHostId":host,"connectionId":connection}),
+        );
+    }
+    // These deliberately duplicate a local Windows path. None may poison its
+    // listing or be offered for local worktree queries, regardless of order.
+    for (host, connection) in [
+        (Some("ssh:win"), None),
+        (Some("runtime:windows"), None),
+        (None, Some("legacy-win")),
+        (Some("local"), Some("stale-connection")),
+        (Some("unknown-owner"), None),
+        (Some("\u{85}"), None),
+        (None, Some("\u{85}")),
+    ] {
+        rows.insert(
+            0,
+            serde_json::json!({"id":"remote","displayName":"Remote",
+            "path":"c:\\LOCAL\\0", "executionHostId":host,"connectionId":connection}),
+        );
+    }
+    let mut service = with_steps(vec![
+        (Operation::Version, Ok(b"1.4.282\n".to_vec())),
+        (
+            Operation::Projects,
+            json(serde_json::json!({"result":{"repos":rows}})),
+        ),
+        (Operation::Status, status(Some("openable"))),
+        (Operation::Worktrees("C:/local/0".into()), trees(vec![])),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    assert_eq!(connection.projects.len(), 6);
+    assert!(connection.projects.iter().all(|p| p.name == "Local"));
+    assert!(service
+        .worktrees(&connection.projects[0].handle)
+        .unwrap()
+        .is_empty());
+}
+
+fn detached_tree() -> serde_json::Value {
+    let mut detached = tree("detached-instance", "local");
+    detached["id"] = "repo-1::C:/code/detached".into();
+    detached["path"] = "C:/code/detached".into();
+    detached["displayName"] = "Detached".into();
+    detached["branch"] = "".into();
+    detached
+}
+fn activated(id: &str) -> Result<Vec<u8>> {
+    json(serde_json::json!({"id":"request","ok":true,"result":{
+        "repoId":"repo-1","worktreeId":id,"activated":true,"sleepingAgentWake":null
+    },"_meta":{"runtimeId":"private-runtime"}}))
+}
+
+#[test]
+fn detached_head_preserves_every_local_worktree_on_listing_and_revalidation() {
+    for selected in 0..2 {
+        let rows = vec![tree(IDENTITY, "local"), detached_tree()];
+        let chosen = &rows[selected];
+        let mut service = service(vec![
+            (list_op(), trees(rows.clone())),
+            (list_op(), trees(rows.clone())),
+            (
+                Operation::Enter(chosen["identity"]["key"].as_str().unwrap().into()),
+                activated(chosen["id"].as_str().unwrap()),
+            ),
+            (Operation::Status, status(Some("openable"))),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert_eq!(worktrees[0].branch.as_deref(), Some("fix/login"));
+        assert_eq!(worktrees[1].branch, None);
+        assert_eq!(service.trees[1].1.branch, None);
+        let result = service.enter(&worktrees[selected].handle).unwrap();
+        assert!(result.activated);
+        assert_eq!(result.desktop.window, DesktopWindow::Openable);
+        assert_eq!(service.trees.len(), 2);
+    }
+}
+
+#[test]
+fn nonempty_invalid_branch_still_fails_instead_of_silently_losing_rows() {
+    let mut bad = detached_tree();
+    bad["branch"] = "bad\nbranch".into();
+    let mut service = service(vec![(list_op(), trees(vec![tree(IDENTITY, "local"), bad]))]);
+    let connection = service.connect("installed").unwrap();
+    assert_eq!(
+        service
+            .worktrees(&connection.projects[0].handle)
+            .err()
+            .unwrap(),
+        invalid()
+    );
+    assert!(service.trees.is_empty());
+}
+
+#[test]
+fn installed_status_contract_never_equates_a_running_process_with_a_desktop() {
+    for (window, expected) in [
+        (Some("available"), DesktopWindow::Available),
+        (Some("openable"), DesktopWindow::Openable),
+        (Some("blocked"), DesktopWindow::Blocked),
+        (Some("initializing"), DesktopWindow::Initializing),
+        (None, DesktopWindow::Unknown),
+        (Some("future-status"), DesktopWindow::Unknown),
+    ] {
+        let projected =
+            DesktopStatus::from(decode::<NativeStatus>(&status(window).unwrap()).unwrap());
+        assert_eq!(projected.window, expected);
+        let encoded = serde_json::to_string(&projected).unwrap();
+        assert!(!encoded.contains("private-runtime"));
+        assert!(!encoded.contains("1234"));
+    }
+    let inconsistent = serde_json::json!({"result":{"app":{"running":false,"desktopWindowStatus":"available"},"runtime":{"reachable":true}}});
+    assert_eq!(
+        DesktopStatus::from(decode::<NativeStatus>(&json(inconsistent).unwrap()).unwrap()).window,
+        DesktopWindow::Unknown
+    );
+}
+
+#[test]
+fn activation_reports_headless_blocked_unknown_and_desktop_without_opening_automatically() {
+    for window in [Some("openable"), Some("blocked"), Some("available"), None] {
+        let mut service = service(vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (
+                Operation::Enter(format!("wt2:local:{IDENTITY}")),
+                activated("repo-1::C:/code/tree"),
+            ),
+            (Operation::Status, status(window)),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+        let result = service.enter(&worktrees[0].handle).unwrap();
+        assert!(result.activated);
+        assert_eq!(
+            result.desktop.window == DesktopWindow::Available,
+            window == Some("available")
+        );
+    }
+}
+
+#[test]
+fn status_failure_after_activation_preserves_success_without_claiming_a_window() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (
+            Operation::Enter(format!("wt2:local:{IDENTITY}")),
+            activated("repo-1::C:/code/tree"),
+        ),
+        (Operation::Status, Err(invalid())),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+    let result = service.enter(&worktrees[0].handle).unwrap();
+    assert!(result.activated);
+    assert_eq!(result.desktop, DesktopStatus::default());
+}
+
+#[test]
+fn open_orca_is_explicit_and_verifies_window_then_revalidates_before_handoff() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (Operation::OpenOrca, status(Some("available"))),
+        (Operation::Status, status(Some("available"))),
+        (
+            list_op(),
+            trees(vec![tree(IDENTITY, "local"), detached_tree()]),
+        ),
+        (
+            Operation::Enter(format!("wt2:local:{IDENTITY}")),
+            activated("repo-1::C:/code/tree"),
+        ),
+        (Operation::Status, status(Some("available"))),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+    let result = service
+        .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+        .unwrap();
+    assert!(result.activated);
+    assert_eq!(result.desktop.window, DesktopWindow::Available);
+    assert_eq!(
+        Operation::Status.args(),
+        ["status", "--environment", "local", "--json"]
+    );
+    assert_eq!(
+        Operation::OpenOrca.args(),
+        ["open", "--environment", "local", "--json"]
+    );
+}
+
+#[test]
+fn open_orca_refuses_blocked_or_unverified_hosts_and_never_stops_servers() {
+    for window in [Some("blocked"), Some("initializing"), None] {
+        let mut service = service(vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (Operation::Status, status(window)),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+        let result = service
+            .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+            .unwrap_err();
+        assert_eq!(
+            result.code,
+            if window == Some("blocked") {
+                "desktopBlocked"
+            } else {
+                "desktopUnavailable"
+            }
+        );
+    }
+}
+
+#[test]
+fn open_orca_requires_both_open_response_and_fresh_status_to_prove_a_window() {
+    for (opened, verified) in [("openable", "available"), ("available", "blocked")] {
+        let mut service = service(vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (Operation::Status, status(Some("openable"))),
+            (Operation::OpenOrca, status(Some(opened))),
+            (Operation::Status, status(Some(verified))),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+        assert_eq!(
+            service
+                .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+                .unwrap_err()
+                .code,
+            if verified == "blocked" {
+                "desktopBlocked"
+            } else {
+                "desktopUnavailable"
+            }
+        );
+    }
+}
+
+#[test]
+fn activation_requires_positive_acknowledgment_and_retained_worktree_id() {
+    for result in [
+        serde_json::json!({"worktreeId":"repo-1::C:/code/tree","activated":false}),
+        serde_json::json!({"worktreeId":"repo-1::C:/code/tree"}),
+        serde_json::json!({"worktreeId":"different","activated":true}),
+    ] {
+        let mut service = service(vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (
+                Operation::Enter(format!("wt2:local:{IDENTITY}")),
+                json(serde_json::json!({"result":result})),
+            ),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+        assert_eq!(service.enter(&worktrees[0].handle).unwrap_err(), invalid());
+    }
+}
+
+#[test]
+fn desktop_open_does_not_retarget_a_worktree_recreated_during_graph_handoff() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (Operation::OpenOrca, status(Some("available"))),
+        (Operation::Status, status(Some("available"))),
+        (list_op(), trees(vec![tree("replacement", "local")])),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+    assert_eq!(
+        service
+            .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+            .unwrap_err(),
+        stale()
+    );
+    assert!(service.trees.is_empty());
+}
+
+#[test]
+fn window_lost_after_open_and_activation_is_reported_as_headless() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (Operation::OpenOrca, status(Some("available"))),
+        (Operation::Status, status(Some("available"))),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (
+            Operation::Enter(format!("wt2:local:{IDENTITY}")),
+            activated("repo-1::C:/code/tree"),
+        ),
+        (Operation::Status, status(Some("openable"))),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+    let result = service
+        .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+        .unwrap();
+    assert!(result.activated);
+    assert_eq!(result.desktop.window, DesktopWindow::Openable);
+}
+
+#[test]
+fn failed_open_is_classified_as_blocked_only_from_fresh_official_status() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (
+            Operation::OpenOrca,
+            Err(error("cliFailed", "Orca could not complete the request.")),
+        ),
+        (Operation::Status, status(Some("blocked"))),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let worktrees = service.worktrees(&connection.projects[0].handle).unwrap();
+    assert_eq!(
+        service
+            .enter_action(&worktrees[0].handle, EnterAction::OpenOrca)
+            .unwrap_err()
+            .code,
+        "desktopBlocked"
+    );
 }

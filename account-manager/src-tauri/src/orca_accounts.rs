@@ -3,7 +3,7 @@ use crate::workbench::{self, Cli, NativeCli, Runtime, RuntimeChoice, WorkbenchEr
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -75,6 +75,8 @@ pub struct AccountChoice {
     pub is_system: bool,
     pub needs_sign_in: bool,
     pub is_current_login: bool,
+    pub scope_label: String,
+    pub unavailable_reason: Option<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,12 +95,54 @@ struct Row {
     workspace_label: Option<String>,
     #[serde(default)]
     needs_sign_in: bool,
+    managed_auth_runtime: Option<String>,
+    managed_home_runtime: Option<String>,
+    wsl_distro: Option<String>,
+}
+impl Row {
+    fn scope(&self, provider: Provider) -> Result<Scope> {
+        // Installed Settings qD: Claude uses managedAuthRuntime; Codex uses
+        // managedHomeRuntime. Missing/null legacy runtime means host.
+        let runtime = match provider {
+            Provider::Claude => self.managed_auth_runtime.as_deref(),
+            Provider::Codex => self.managed_home_runtime.as_deref(),
+            _ => None,
+        };
+        match (runtime.unwrap_or("host"), self.wsl_distro.as_deref()) {
+            ("host", None) => Ok(Scope::Host),
+            ("wsl", None) => Ok(Scope::Wsl(None)),
+            ("wsl", Some(distro)) if text_ok(distro) && distro.trim() == distro => {
+                Ok(Scope::Wsl(Some(distro.to_owned())))
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Scope {
+    Host,
+    Wsl(Option<String>),
+}
+impl Scope {
+    fn label(&self) -> String {
+        match self {
+            Self::Host => "Windows host".into(),
+            Self::Wsl(Some(distro)) => format!("WSL · {distro}"),
+            Self::Wsl(None) => "WSL · default distro".into(),
+        }
+    }
+}
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct RuntimeSelections {
+    host: Option<String>,
+    wsl: BTreeMap<String, Option<String>>,
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Snapshot {
     rows: Vec<Row>,
     selected: Option<String>,
     current: Option<String>,
+    runtime_selections: Option<RuntimeSelections>,
 }
 struct Retained {
     provider: Provider,
@@ -165,6 +209,7 @@ fn decode(bytes: &[u8], provider: Provider) -> Result<Snapshot> {
     }
     let mut ids = HashSet::new();
     for row in &rows {
+        row.scope(provider)?;
         if !text_ok(&row.id)
             || row.id.starts_with('-')
             || row.id.trim() != row.id
@@ -188,23 +233,63 @@ fn decode(bytes: &[u8], provider: Provider) -> Result<Snapshot> {
         }
     }
     let current = id_at(block, "activeAccountId")?;
-    let selected = if provider == Provider::Antigravity {
-        id_at(block, "selectedAccountId")?.or_else(|| current.clone())
-    } else if matches!(provider, Provider::Claude | Provider::Codex) {
+    let runtime_selections = if matches!(provider, Provider::Claude | Provider::Codex) {
         match block.get("activeAccountIdsByRuntime") {
-            Some(value) if !value.is_null() => id_at(value, "host")?,
-            _ => current.clone(),
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                id_at(value, "host")?;
+                let slots: RuntimeSelections =
+                    serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+                if slots.wsl.len() > ROW_LIMIT {
+                    return Err(invalid());
+                }
+                for (distro, id) in &slots.wsl {
+                    if !text_ok(distro) || distro.trim() != distro {
+                        return Err(invalid());
+                    }
+                    if let Some(id) = id {
+                        let scope = Scope::Wsl(if distro == "__default__" {
+                            None
+                        } else {
+                            Some(distro.clone())
+                        });
+                        if !rows
+                            .iter()
+                            .any(|r| r.id == *id && r.scope(provider) == Ok(scope.clone()))
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                }
+                Some(slots)
+            }
         }
+    } else {
+        None
+    };
+    let selected = if provider == Provider::Antigravity {
+        id_at(block, "selectedAccountId")?
+    } else if matches!(provider, Provider::Claude | Provider::Codex) {
+        runtime_selections
+            .as_ref()
+            .map_or_else(|| current.clone(), |slots| slots.host.clone())
     } else {
         current.clone()
     };
-    if selected.as_ref().is_some_and(|id| !ids.contains(id)) {
+    if current.as_ref().is_some_and(|id| !ids.contains(id))
+        || selected.as_ref().is_some_and(|id| {
+            !rows
+                .iter()
+                .any(|r| r.id == *id && r.scope(provider) == Ok(Scope::Host))
+        })
+    {
         return Err(invalid());
     }
     Ok(Snapshot {
         rows,
         selected,
         current,
+        runtime_selections,
     })
 }
 
@@ -265,9 +350,13 @@ impl Service {
                 is_system: true,
                 needs_sign_in: false,
                 is_current_login: false,
+                scope_label: Scope::Host.label(),
+                unavailable_reason: None,
             });
         }
         for (index, row) in snapshot.rows.iter().enumerate() {
+            // decode has validated every row's exact runtime/distro ownership.
+            let scope = row.scope(provider).expect("validated account scope");
             let handle = self.handle();
             if snapshot.selected.as_ref() == Some(&row.id) {
                 selected_handle = Some(handle.clone());
@@ -300,6 +389,10 @@ impl Service {
                 needs_sign_in: row.needs_sign_in,
                 is_current_login: provider == Provider::Antigravity
                     && snapshot.current.as_ref() == Some(&row.id),
+                scope_label: scope.label(),
+                unavailable_reason: (scope != Scope::Host).then(|| {
+                    "Out of scope: select this distro account in Orca Settings → AI Provider Accounts. Orca 1.4.282 has no explicit distro selector in this Windows CLI.".into()
+                }),
             });
         }
         self.retained.push(Retained {
@@ -372,6 +465,18 @@ impl Service {
             .ok_or_else(stale)?
             .1
             .clone();
+        // The Windows CLI runs from its drive-path binary directory with a
+        // cleared environment. No WSL bridge/cwd inference is allowed. In this
+        // installed version only host selection is supported here.
+        if id.as_ref().is_some_and(|id| {
+            !retained
+                .snapshot
+                .rows
+                .iter()
+                .any(|r| r.id == *id && r.scope(retained.provider) == Ok(Scope::Host))
+        }) {
+            return Err(stale());
+        }
         let fresh = self.snapshot(&retained.executable, retained.provider)?;
         if fresh != retained.snapshot
             || id
@@ -390,7 +495,17 @@ impl Service {
         )?;
         result(&bytes)?;
         let after = self.snapshot(&retained.executable, retained.provider)?;
-        if after.selected != id {
+        if after.selected != id
+            || (retained.provider == Provider::Antigravity && after.current != id)
+            || id.as_ref().is_some_and(|id| {
+                !after
+                    .rows
+                    .iter()
+                    .any(|r| r.id == *id && r.scope(retained.provider) == Ok(Scope::Host))
+            })
+            || after.runtime_selections.as_ref().map(|s| &s.wsl)
+                != fresh.runtime_selections.as_ref().map(|s| &s.wsl)
+        {
             return Err(workbench::error(
                 "selectionUnconfirmed",
                 "Orca selection could not be confirmed. Refresh accounts before retrying.",

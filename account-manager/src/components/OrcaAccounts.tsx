@@ -171,8 +171,21 @@ export default function OrcaAccounts() {
     setChoiceHandle('')
     const next = await orcaAccountsSelect(handle)
     if (!mounted.current) return
+    if (
+      provider === 'antigravity' &&
+      !next.choices.find((row) => row.handle === next.selectedHandle)
+        ?.isCurrentLogin
+    ) {
+      throw Object.assign(new Error('Unconfirmed Antigravity readback'), {
+        code: 'selectionUnconfirmed',
+      })
+    }
     accept(next)
-    setNotice('Selection confirmed for future local Orca launches.')
+    setNotice(
+      provider === 'antigravity'
+        ? 'Saved Orca selection and current Antigravity login confirmed.'
+        : 'Selection confirmed for future local Orca launches.',
+    )
   }
   async function openSignIn() {
     clearSelection(false)
@@ -193,9 +206,14 @@ export default function OrcaAccounts() {
     (row) => row.handle === listing.selectedHandle,
   )
   const providerName = orcaProviders.find((p) => p.id === provider)?.label
+  const reapply =
+    provider === 'antigravity' &&
+    choice?.handle === listing?.selectedHandle &&
+    !choice?.isCurrentLogin
 
   return (
     <section
+      role="group"
       className="account-window my-8 space-y-4 rounded border border-border-subtle bg-surface-raised p-5"
       aria-labelledby={`${id}-heading`}
       aria-busy={busy}
@@ -291,6 +309,16 @@ export default function OrcaAccounts() {
                 {selected?.label ?? 'No saved selection known'}
                 {selected?.detail && ` · ${selected.detail}`}
               </p>
+              {provider === 'antigravity' &&
+                selected &&
+                !selected.isCurrentLogin && (
+                  <p className="text-sm text-ink-muted">
+                    The current Antigravity login differs from the saved Orca
+                    selection. Explicitly reapply the saved account to change
+                    the native login. Launching does not confirm or restore this
+                    selection here.
+                  </p>
+                )}
               {!listing.choices.some((row) => !row.isSystem) && (
                 <p className="text-sm text-ink-muted">
                   No managed {providerName} accounts saved in Orca.{' '}
@@ -322,12 +350,18 @@ export default function OrcaAccounts() {
                       <option
                         key={row.handle}
                         value={row.handle}
-                        disabled={row.needsSignIn}
+                        disabled={
+                          row.needsSignIn || row.unavailableReason !== null
+                        }
                       >
                         {row.isSystem
                           ? row.label
                           : `Managed ${index + (listing.choices[0]?.isSystem ? 0 : 1)}: ${row.label}`}
                         {row.detail ? ` · ${row.detail}` : ''}
+                        {` · ${row.scopeLabel}`}
+                        {row.unavailableReason
+                          ? ` · ${row.unavailableReason}`
+                          : ''}
                         {row.handle === listing.selectedHandle
                           ? ' · Selected for Orca'
                           : ''}
@@ -340,11 +374,21 @@ export default function OrcaAccounts() {
                   </select>
                   <p className="text-sm text-ink-muted">
                     {provider === 'antigravity'
-                      ? 'Antigravity has no system default. Its current native login may differ from the saved selection until launch.'
+                      ? 'Antigravity has no system default. Its current native login and saved selection are checked separately; launching is not a selection confirmation.'
                       : 'System default uses the provider’s own sign-in outside Orca.'}{' '}
                     Managed accounts use sign-ins saved by Orca. Selection does
                     not verify credentials, quota, or model access.
                   </p>
+                  {listing.choices.some(
+                    (row) => row.unavailableReason !== null,
+                  ) && (
+                    <p className="text-sm text-ink-muted">
+                      WSL accounts are out of scope for this Windows CLI. Use
+                      Orca Settings → AI Provider Accounts to select the exact
+                      distro. Supported Windows host accounts remain available
+                      here.
+                    </p>
+                  )}
                   {listing.choices.some((row) => row.needsSignIn) && (
                     <p className="text-sm text-ink-muted">
                       Some managed accounts need sign-in again in Orca Settings
@@ -359,13 +403,16 @@ export default function OrcaAccounts() {
                       pending !== null ||
                       !choice ||
                       choice.needsSignIn ||
-                      choice.handle === listing.selectedHandle
+                      choice.unavailableReason !== null ||
+                      (choice.handle === listing.selectedHandle && !reapply)
                     }
                     onClick={() => {
                       if (choice) setPending(choice)
                     }}
                   >
-                    Select for Orca
+                    {reapply
+                      ? 'Reapply saved Antigravity account'
+                      : 'Select for Orca'}
                   </button>
                 </>
               )}
@@ -383,9 +430,9 @@ export default function OrcaAccounts() {
               }
             >
               Select {pending.label}
-              {pending.detail && ` · ${pending.detail}`} for future local Orca{' '}
-              {providerName} launches on this computer? MACO’s own launch
-              selection is separate.{' '}
+              {pending.detail && ` · ${pending.detail}`} · {pending.scopeLabel}{' '}
+              for future local Orca {providerName} launches on this computer?
+              MACO’s own launch selection is separate.{' '}
               {provider === 'antigravity'
                 ? 'Orca will also change Antigravity’s native login.'
                 : 'This does not change the provider’s own sign-in outside Orca.'}

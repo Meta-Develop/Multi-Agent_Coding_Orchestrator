@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import Workbench from '@/pages/Workbench'
 
+const desktop = { running: true, reachable: true, window: 'available' }
 const runtime = { id: 'windows-user-install', label: 'Installed Orca' }
 const project = { handle: 'project-opaque', name: 'MACO', path: 'C:/code/maco' }
 const tree = {
@@ -18,10 +19,14 @@ const tree = {
 function stub(overrides: Record<string, () => unknown> = {}) {
   const responses: Record<string, () => unknown> = {
     workbench_runtimes: () => [runtime],
-    workbench_connect: () => ({ version: '1.4.282', projects: [project] }),
+    workbench_connect: () => ({
+      version: '1.4.282',
+      projects: [project],
+      desktop,
+    }),
     workbench_projects: () => [project],
     workbench_worktrees: () => [tree],
-    workbench_enter: () => undefined,
+    workbench_enter: () => ({ activated: true, desktop }),
     ...overrides,
   }
   vi.mocked(invoke).mockImplementation(async (command) => {
@@ -79,14 +84,12 @@ describe('Workbench', () => {
       'workbench_enter',
       expect.anything(),
     )
-    await user.click(
-      screen.getByRole('button', { name: 'Open session in Orca' }),
-    )
+    await user.click(screen.getByRole('button', { name: 'Activate worktree' }))
     expect(invoke).toHaveBeenCalledWith('workbench_enter', {
       worktreeHandle: tree.handle,
     })
     expect(
-      await screen.findByText(/Opened Daily controls in Orca/),
+      await screen.findByText(/Activated Daily controls in Orca’s runtime/),
     ).toBeVisible()
     expect(
       screen.getByText(/MACO retains run admission and publication ownership/),
@@ -100,7 +103,9 @@ describe('Workbench', () => {
       await screen.findByText(/No supported local Orca installation found/),
     ).toBeVisible()
     expect(screen.getByRole('button', { name: 'Connect' })).toBeDisabled()
-    stub({ workbench_connect: () => ({ version: '1.4.282', projects: [] }) })
+    stub({
+      workbench_connect: () => ({ version: '1.4.282', projects: [], desktop }),
+    })
     await userEvent.click(screen.getByRole('button', { name: 'Check again' }))
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Connect' })).toBeEnabled(),
@@ -133,13 +138,13 @@ describe('Workbench', () => {
 
   it('disables duplicate actions while opening and requires refresh after stale selection', async () => {
     let rejectOpen: (cause: unknown) => void = () => undefined
-    const open = new Promise<void>((_, reject) => {
+    const open = new Promise<unknown>((_, reject) => {
       rejectOpen = reject
     })
     stub({ workbench_enter: () => open })
     render(<Workbench />)
     const user = await selectTree()
-    const button = screen.getByRole('button', { name: 'Open session in Orca' })
+    const button = screen.getByRole('button', { name: 'Activate worktree' })
     await user.dblClick(button)
     expect(button).toBeDisabled()
     expect(screen.getByLabelText('Project')).toBeDisabled()
@@ -199,7 +204,232 @@ describe('Workbench', () => {
       await screen.findByText(/No selectable local worktrees loaded/),
     ).toBeVisible()
     expect(
-      screen.getByRole('button', { name: 'Open session in Orca' }),
+      screen.getByRole('button', { name: 'Activate worktree' }),
     ).toBeDisabled()
+  })
+
+  it('keeps detached and branched worktrees selectable without auto-activation', async () => {
+    stub({
+      workbench_worktrees: () => [
+        tree,
+        {
+          ...tree,
+          handle: 'detached',
+          name: 'Detached sibling',
+          branch: null,
+          path: 'C:/code/detached',
+        },
+      ],
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    expect(
+      screen.getByRole('option', { name: /Daily controls · daily/ }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('option', { name: /Detached sibling · Detached HEAD/ }),
+    ).toBeInTheDocument()
+    await user.selectOptions(
+      screen.getByLabelText('Worktree session'),
+      'detached',
+    )
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.some(([command]) => command === 'workbench_enter'),
+    ).toBe(false)
+    await user.click(screen.getByRole('button', { name: 'Activate worktree' }))
+    expect(invoke).toHaveBeenCalledWith('workbench_enter', {
+      worktreeHandle: 'detached',
+    })
+  })
+
+  it('reports headless activation without claiming a desktop or automatically opening Orca', async () => {
+    const headless = { ...desktop, window: 'openable' }
+    stub({
+      workbench_connect: () => ({
+        version: '1.4.282',
+        projects: [project],
+        desktop: headless,
+      }),
+      workbench_enter: () => ({ activated: true, desktop: headless }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    expect(screen.getByRole('button', { name: 'Open Orca' })).toBeEnabled()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.some(([command]) => command === 'workbench_enter'),
+    ).toBe(false)
+    await user.click(screen.getByRole('button', { name: 'Activate worktree' }))
+    expect(
+      await screen.findByText(
+        /Activated Daily controls.*running headlessly with no desktop window/,
+      ),
+    ).toBeVisible()
+    expect(
+      screen.queryByText(/Opened Daily|desktop window available/),
+    ).not.toBeInTheDocument()
+    expect(invoke).toHaveBeenCalledWith('workbench_enter', {
+      worktreeHandle: tree.handle,
+    })
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_enter'),
+    ).toHaveLength(1)
+  })
+
+  it('offers deliberate Open Orca and reports only the verified desktop status', async () => {
+    stub({
+      workbench_connect: () => ({
+        version: '1.4.282',
+        projects: [project],
+        desktop: { ...desktop, window: 'openable' },
+      }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    await user.click(screen.getByRole('button', { name: 'Open Orca' }))
+    expect(invoke).toHaveBeenCalledWith('workbench_enter', {
+      worktreeHandle: tree.handle,
+      action: 'openOrca',
+    })
+    expect(
+      await screen.findByText(
+        /Activated Daily controls.*desktop window available/,
+      ),
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Open Orca' }),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText(/Opened Daily/)).not.toBeInTheDocument()
+  })
+
+  it('distinguishes blocked desktop activation from headless openable mode', async () => {
+    const blocked = { ...desktop, window: 'blocked' }
+    stub({
+      workbench_connect: () => ({
+        version: '1.4.282',
+        projects: [project],
+        desktop: blocked,
+      }),
+      workbench_enter: () => ({ activated: true, desktop: blocked }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    expect(
+      screen.getByText(/running headlessly; desktop activation is blocked/),
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Open Orca' }),
+    ).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Activate worktree' }))
+    expect(
+      await screen.findByText(
+        /Activated Daily controls.*desktop activation is blocked/,
+      ),
+    ).toBeVisible()
+    expect(
+      screen.queryByText(/desktop window available|Opened Daily/),
+    ).not.toBeInTheDocument()
+  })
+
+  it.each(['unknown', 'initializing'])(
+    'does not offer Open Orca for %s desktop status',
+    async (window) => {
+      stub({
+        workbench_connect: () => ({
+          version: '1.4.282',
+          projects: [project],
+          desktop: { ...desktop, window },
+        }),
+        workbench_enter: () => ({
+          activated: true,
+          desktop: { ...desktop, window },
+        }),
+      })
+      render(<Workbench />)
+      const user = await selectTree()
+      expect(
+        screen.queryByRole('button', { name: 'Open Orca' }),
+      ).not.toBeInTheDocument()
+      await user.click(
+        screen.getByRole('button', { name: 'Activate worktree' }),
+      )
+      expect(
+        await screen.findByText(
+          new RegExp(
+            'Activated Daily controls.*' +
+              (window === 'unknown'
+                ? 'availability is unknown'
+                : 'activation is initializing'),
+          ),
+        ),
+      ).toBeVisible()
+      expect(
+        screen.queryByText(/Opened Daily|desktop window available/),
+      ).not.toBeInTheDocument()
+    },
+  )
+
+  it('does not claim a handoff when Open Orca cannot verify a window and redacts native errors', async () => {
+    stub({
+      workbench_connect: () => ({
+        version: '1.4.282',
+        projects: [project],
+        desktop: { ...desktop, window: 'openable' },
+      }),
+      workbench_enter: () =>
+        Promise.reject({
+          code: 'desktopUnavailable',
+          message: 'FAKE-SECRET-PAYLOAD',
+        }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    await user.click(screen.getByRole('button', { name: 'Open Orca' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'No Orca desktop window was verified',
+    )
+    expect(
+      screen.queryByText(/FAKE-SECRET|Opened Daily|Activated Daily/),
+    ).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Open Orca' })).toBeDisabled()
+  })
+
+  it('disables duplicate Open Orca actions while waiting for native verification', async () => {
+    let finish: (value: unknown) => void = () => undefined
+    const request = new Promise<unknown>((resolve) => {
+      finish = resolve
+    })
+    stub({
+      workbench_connect: () => ({
+        version: '1.4.282',
+        projects: [project],
+        desktop: { ...desktop, window: 'openable' },
+      }),
+      workbench_enter: () => request,
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    const button = screen.getByRole('button', { name: 'Open Orca' })
+    await user.dblClick(button)
+    expect(button).toBeDisabled()
+    expect(
+      screen.getByRole('button', { name: 'Activate worktree' }),
+    ).toBeDisabled()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_enter'),
+    ).toHaveLength(1)
+    await act(async () => finish({ activated: true, desktop }))
+    expect(
+      await screen.findByText(
+        /Activated Daily controls.*desktop window available/,
+      ),
+    ).toBeVisible()
   })
 })
