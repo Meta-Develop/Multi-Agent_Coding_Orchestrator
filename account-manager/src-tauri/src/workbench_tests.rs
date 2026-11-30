@@ -698,8 +698,9 @@ impl Cli for CatalogCli {
                 assert_eq!(self.tree_queries, 2);
                 activated("repo-1::C:/code/tree")
             }
-            Operation::OpenOrca => panic!("no desktop launch expected"),
-            _ => panic!("no daily operation expected in catalog fixture"),
+            // This catalog-only fake must also compile with other supported
+            // operation families, while refusing every unexpected request.
+            unexpected => panic!("unexpected operation in catalog fixture: {unexpected:?}"),
         }
     }
 }
@@ -793,3 +794,28 @@ fn canonical_stored_drive_path_can_reuse_id_without_retargeting() {
 
 #[path = "workbench_daily_tests.rs"]
 mod daily_tests;
+
+#[test]
+fn catalog_fixture_rejects_every_unexpected_operation() {
+    for operation in [
+        Operation::OpenOrca,
+        Operation::DailyList(daily::Kind::Terminal, "fixture".into()),
+        Operation::DailyCreate(DailyAction::CreateTerminal, "fixture".into()),
+        Operation::TerminalSwitch("fixture".into()),
+        Operation::TabSwitch("fixture".into(), "page".into()),
+    ] {
+        let mut cli = CatalogCli {
+            rows: catalog_rows(),
+            checks: 0,
+            tree_queries: 0,
+            activations: 0,
+            change_on_check: None,
+        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cli.run(Path::new("fixture"), operation)
+        }))
+        .expect_err("catalog-only fake must reject unexpected operations");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.starts_with("unexpected operation in catalog fixture:"));
+    }
+}

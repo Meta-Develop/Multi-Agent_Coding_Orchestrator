@@ -94,6 +94,8 @@ fn interpreter_ownership_fails_closed_when_launcher_identity_is_unavailable() {
     }
 }
 
+const FIXTURE_STARTUP: Duration = Duration::from_secs(15);
+
 fn fixture_command(mode: &str, directory: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap().canonicalize().unwrap());
     command
@@ -105,6 +107,26 @@ fn fixture_command(mode: &str, directory: &Path) -> Command {
         .env("WORKBENCH_FIXTURE_MODE", mode)
         .env("WORKBENCH_FIXTURE_DIRECTORY", directory);
     command
+}
+
+fn spawn_fixture(mode: &str, directory: &Path, operation: &Operation) -> OwnedInvocation {
+    let mut command = fixture_command(mode, directory);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    OwnedInvocation::spawn(&mut command, operation).unwrap()
+}
+
+fn wait_for_fixture(directory: &Path, names: &[&str]) {
+    let deadline = Instant::now() + FIXTURE_STARTUP;
+    while !names.iter().all(|name| directory.join(name).exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "fixture readiness deadline: {names:?}"
+        );
+        thread::sleep(POLL);
+    }
 }
 
 fn publish(directory: &Path, name: &str, value: &str) {
@@ -164,17 +186,10 @@ fn native_fixture() {
         .unwrap();
         publish(&directory, "interpreter", &child.id().to_string());
         if let Some(outcome) = owned_mode {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !directory.join("ready").exists() {
-                assert!(Instant::now() < deadline, "interpreter readiness deadline");
-                thread::sleep(POLL);
-            }
+            wait_for_fixture(&directory, &["ready"]);
             // Our parent test opens and retains the fixture handles before
             // allowing this launcher to exit. No PID-only liveness assertions.
-            while !directory.join("observed").exists() {
-                assert!(Instant::now() < deadline, "fixture handle capture deadline");
-                thread::sleep(POLL);
-            }
+            wait_for_fixture(&directory, &["observed"]);
             match outcome {
                 "success" | "inherited" => std::process::exit(0),
                 "failed" => std::process::exit(7),
@@ -225,21 +240,13 @@ fn native_fixture() {
         descendant.stdout(Stdio::inherit());
     }
     let _child = descendant.spawn().unwrap();
-    let ready = Instant::now() + Duration::from_secs(5);
-    while !directory.join("descendant").exists() {
-        assert!(Instant::now() < ready, "fixture readiness deadline");
-        thread::sleep(POLL);
-    }
+    wait_for_fixture(&directory, &["descendant"]);
     publish(&directory, "ready", "ready");
     #[cfg(windows)]
     if !mode.starts_with("gui") {
         // Keep the fixture alive until its test retains a native handle.
         // Assertions after cleanup must not reopen a reusable fixture PID.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !directory.join("observed").exists() {
-            assert!(Instant::now() < deadline, "fixture handle capture deadline");
-            thread::sleep(POLL);
-        }
+        wait_for_fixture(&directory, &["observed"]);
     }
     if mode == "overflow" {
         std::io::stdout()
@@ -318,32 +325,28 @@ fn timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants()
     ] {
         let directory = tempfile::tempdir().unwrap();
         let _stop = StopFixture::new(directory.path());
+        let mut owned = spawn_fixture(mode, directory.path(), &Operation::Status);
+        wait_for_fixture(directory.path(), &["ready"]);
+        #[cfg(windows)]
+        let helper = FixtureProcess::open(descendant(directory.path()));
+        #[cfg(windows)]
+        publish(directory.path(), "observed", "observed");
+        if mode == "inherited" {
+            // Prove the direct child has exited while its descendant still
+            // holds stdout, before deterministically expiring the IO deadline.
+            let deadline = Instant::now() + FIXTURE_STARTUP;
+            while owned.exited().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "fixture parent exit deadline");
+                thread::sleep(POLL);
+            }
+        }
         let start = Instant::now();
-        #[cfg(not(windows))]
-        let result = invoke(
-            fixture_command(mode, directory.path()),
-            &Operation::Status,
-            Duration::from_secs(2),
-        );
-        #[cfg(windows)]
-        let mut helper = None;
-        #[cfg(windows)]
-        let result = invoke_with_reader(
-            fixture_command(mode, directory.path()),
-            &Operation::Status,
-            Duration::from_secs(2),
-            |stdout, buffer| {
-                if helper.is_none() && directory.path().join("ready").exists() {
-                    helper = Some(FixtureProcess::open(descendant(directory.path())));
-                    publish(directory.path(), "observed", "observed");
-                }
-                read_ready(stdout, buffer)
-            },
-        );
-        assert!(
-            directory.path().join("ready").exists(),
-            "fixture must spawn before deadline: {mode}"
-        );
+        let budget = if expected == Some("timeout") {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(2)
+        };
+        let result = finish_invocation(owned, start + budget, read_ready);
         assert_eq!(
             result.as_ref().err().map(|failure| failure.code),
             expected,
@@ -356,9 +359,7 @@ fn timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants()
         #[cfg(not(windows))]
         assert_gone(descendant(directory.path()));
         #[cfg(windows)]
-        helper
-            .expect("fixture handle captured before exit")
-            .assert_stopped();
+        helper.assert_stopped();
         assert!(
             external.0.try_wait().unwrap().is_none(),
             "unrelated process was targeted"
@@ -376,11 +377,14 @@ fn explicit_open_preserves_only_the_intentionally_detached_gui_lifecycle() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let _stop = StopFixture::new(directory.path());
-        let result = invoke(
-            fixture_command(mode, directory.path()),
-            &Operation::OpenOrca,
-            Duration::from_secs(2),
-        );
+        let owned = spawn_fixture(mode, directory.path(), &Operation::OpenOrca);
+        wait_for_fixture(directory.path(), &["ready"]);
+        let budget = if expected == Some("timeout") {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(2)
+        };
+        let result = finish_invocation(owned, Instant::now() + budget, read_ready);
         assert_eq!(result.as_ref().err().map(|failure| failure.code), expected);
         let pid = descendant(directory.path());
         assert!(
@@ -394,12 +398,7 @@ fn explicit_open_preserves_only_the_intentionally_detached_gui_lifecycle() {
 
 #[cfg(windows)]
 fn owned_open_fixture(mode: &str, directory: &Path) -> OwnedInvocation {
-    let mut command = fixture_command(mode, directory);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut owned = OwnedInvocation::spawn(&mut command, &Operation::OpenOrca).unwrap();
+    let mut owned = spawn_fixture(mode, directory, &Operation::OpenOrca);
     let directory = directory.to_path_buf();
     owned.job.candidate_source = Some(Box::new(move || {
         let pid = fs::read_to_string(directory.join("interpreter"))?
@@ -669,32 +668,20 @@ fn cleanup_disposes_stdout_retained_on_child_without_a_reader() {
 fn read_error_cleans_the_same_owned_tree_as_timeout() {
     let directory = tempfile::tempdir().unwrap();
     let _stop = StopFixture::new(directory.path());
+    let owned = spawn_fixture("timeout", directory.path(), &Operation::Status);
+    wait_for_fixture(directory.path(), &["ready"]);
     #[cfg(windows)]
-    let mut helper = None;
-    let result = invoke_with_reader(
-        fixture_command("timeout", directory.path()),
-        &Operation::Status,
-        Duration::from_secs(2),
-        |_, _| {
-            if directory.path().join("ready").exists() {
-                #[cfg(windows)]
-                {
-                    helper = Some(FixtureProcess::open(descendant(directory.path())));
-                    publish(directory.path(), "observed", "observed");
-                }
-                Err(io::Error::other("deterministic fixture IO failure"))
-            } else {
-                Ok(None)
-            }
-        },
-    );
+    let helper = FixtureProcess::open(descendant(directory.path()));
+    #[cfg(windows)]
+    publish(directory.path(), "observed", "observed");
+    let result = finish_invocation(owned, Instant::now() + Duration::from_secs(2), |_, _| {
+        Err(io::Error::other("deterministic fixture IO failure"))
+    });
     assert_eq!(result.unwrap_err().code, "cliFailed");
     #[cfg(not(windows))]
     assert_gone(descendant(directory.path()));
     #[cfg(windows)]
-    helper
-        .expect("fixture handle captured before exit")
-        .assert_stopped();
+    helper.assert_stopped();
 }
 
 #[test]

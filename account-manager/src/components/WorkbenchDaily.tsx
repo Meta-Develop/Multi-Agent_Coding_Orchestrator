@@ -1,3 +1,4 @@
+import type { Ref } from 'react'
 import type {
   WorkbenchDaily,
   WorkbenchDailyAction,
@@ -19,6 +20,7 @@ interface Props {
   snapshot: WorkbenchDaily | null
   desktop: WorkbenchDesktopStatus | null
   busy: boolean
+  refreshButtonRef: Ref<HTMLButtonElement>
   refresh: () => void
   action: (action: WorkbenchDailyAction, surface?: string) => void
   handoff: (destination: keyof typeof handoffs) => void
@@ -28,6 +30,7 @@ export default function WorkbenchDailyControls({
   snapshot,
   desktop,
   busy,
+  refreshButtonRef,
   refresh,
   action,
   handoff,
@@ -44,7 +47,12 @@ export default function WorkbenchDailyControls({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-semibold">Daily controls</h2>
-        <button className="btn" disabled={busy} onClick={refresh}>
+        <button
+          ref={refreshButtonRef}
+          className="btn"
+          disabled={busy}
+          onClick={refresh}
+        >
           Refresh activity
         </button>
       </div>

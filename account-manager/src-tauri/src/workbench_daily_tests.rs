@@ -285,7 +285,7 @@ fn headless_blocked_and_closed_surfaces_never_claim_a_view() {
             )
             .unwrap_err()
             .code,
-        "staleSelection"
+        "staleSurface"
     );
 }
 
@@ -308,6 +308,143 @@ fn sleeping_agent_terminal_cannot_be_woken_by_a_return_control() {
             .daily_action(&handle, DailyAction::ReturnSurface, surface)
             .unwrap_err()
             .code,
-        "staleSelection"
+        "staleSurface"
     );
+}
+
+#[test]
+fn stale_surface_before_or_after_desktop_gate_preserves_worktree_and_other_handles() {
+    for kind in [Kind::Terminal, Kind::Browser] {
+        for after_gate in [false, true] {
+            for replacement in [false, true] {
+                let changed = || {
+                    if kind == Kind::Terminal {
+                        if replacement {
+                            let mut row = terminal();
+                            row["incarnationId"] = value!("new-incarnation");
+                            terminals(vec![row])
+                        } else {
+                            json(value!({"result":{"terminals":[]}}))
+                        }
+                    } else if replacement {
+                        json(
+                            value!({"result":{"tabs":[{"worktreeId":TREE,"browserPageId":"replacement-page","title":"Replacement","active":true}]}}),
+                        )
+                    } else {
+                        json(value!({"result":{"tabs":[]}}))
+                    }
+                };
+                let mut steps = inventory_steps();
+                steps.push((list_op(), trees(vec![tree(IDENTITY, "local")])));
+                if after_gate {
+                    steps.push((
+                        list(kind),
+                        if kind == Kind::Terminal {
+                            terminals(vec![terminal()])
+                        } else {
+                            tabs()
+                        },
+                    ));
+                    steps.extend(desktop_steps());
+                }
+                steps.push((list(kind), changed()));
+                let mut refreshed = inventory_steps();
+                refreshed[if kind == Kind::Terminal { 2 } else { 4 }].1 = changed();
+                steps.extend(refreshed);
+                let mut service = setup(steps);
+                let handle = connect_tree(&mut service);
+                let before = serde_json::to_value(service.daily(&handle).unwrap()).unwrap();
+                let section = if kind == Kind::Terminal {
+                    "terminals"
+                } else {
+                    "tabs"
+                };
+                let surface = before[section]["rows"][0]["handle"].as_str();
+                let failure = service
+                    .daily_action(&handle, DailyAction::ReturnSurface, surface)
+                    .unwrap_err();
+                assert_eq!(failure.code, "staleSurface");
+                let after = serde_json::to_value(service.daily(&handle).unwrap()).unwrap();
+                assert_eq!(
+                    before["agents"], after["agents"],
+                    "unaffected focus keys survive"
+                );
+                if replacement {
+                    assert_ne!(
+                        before[section]["rows"][0]["handle"],
+                        after[section]["rows"][0]["handle"]
+                    );
+                } else {
+                    assert!(after[section]["rows"].as_array().unwrap().is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn deleted_or_replaced_worktree_remains_stale_selection_before_or_after_gate() {
+    for after_gate in [false, true] {
+        for replacement in [false, true] {
+            let changed = || {
+                trees(if replacement {
+                    vec![tree("replacement", "local")]
+                } else {
+                    vec![]
+                })
+            };
+            let mut steps = inventory_steps();
+            if after_gate {
+                steps.extend([
+                    (list_op(), trees(vec![tree(IDENTITY, "local")])),
+                    (list(Kind::Browser), tabs()),
+                ]);
+                let mut gate = desktop_steps();
+                gate.last_mut().unwrap().1 = changed();
+                steps.extend(gate);
+            } else {
+                steps.push((list_op(), changed()));
+            }
+            let mut service = setup(steps);
+            let handle = connect_tree(&mut service);
+            let snapshot = serde_json::to_value(service.daily(&handle).unwrap()).unwrap();
+            let failure = service
+                .daily_action(
+                    &handle,
+                    DailyAction::ReturnSurface,
+                    snapshot["tabs"]["rows"][0]["handle"].as_str(),
+                )
+                .unwrap_err();
+            assert_eq!(failure.code, "staleSelection");
+        }
+    }
+}
+
+#[test]
+fn disconnected_terminal_cannot_be_returned_to_even_with_unchanged_binding() {
+    for after_gate in [false, true] {
+        let mut steps = inventory_steps();
+        steps.push((list_op(), trees(vec![tree(IDENTITY, "local")])));
+        if after_gate {
+            steps.push((list(Kind::Terminal), terminals(vec![terminal()])));
+            steps.extend(desktop_steps());
+        }
+        let mut disconnected = terminal();
+        disconnected["connected"] = value!(false);
+        steps.push((list(Kind::Terminal), terminals(vec![disconnected])));
+        let mut service = setup(steps);
+        let handle = connect_tree(&mut service);
+        let snapshot = serde_json::to_value(service.daily(&handle).unwrap()).unwrap();
+        assert_eq!(
+            service
+                .daily_action(
+                    &handle,
+                    DailyAction::ReturnSurface,
+                    snapshot["terminals"]["rows"][0]["handle"].as_str()
+                )
+                .unwrap_err()
+                .code,
+            "staleSurface"
+        );
+    }
 }

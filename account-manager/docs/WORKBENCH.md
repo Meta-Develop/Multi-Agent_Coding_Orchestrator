@@ -128,6 +128,14 @@ It refuses deleted, recreated, moved, duplicated or reassigned selections.
 Detached HEAD's empty branch normalizes to absent. Remote and folder workspaces
 remain excluded. Surface returns re-list their scoped inventory before and after
 desktop activation, and never substitute the current active tab.
+If a terminal or browser page closes, loses its live process, or changes its
+retained binding, the adapter returns `staleSurface`. Workbench refreshes activity
+without clearing the valid project/worktree selection or retrying navigation.
+Unchanged rows keep their focus keys; if the focused row disappears, keyboard
+focus returns to **Refresh activity**. A deleted or replaced worktree still
+returns `staleSelection` and requires a fresh worktree selection. If the activity
+refresh fails, its error is shown and an explicit refresh remains available;
+if it discovers a stale worktree, that selection is cleared.
 
 IPC entry points are `workbench_runtimes`, `workbench_connect`,
 `workbench_projects`, `workbench_worktrees`, `workbench_enter`,
@@ -215,7 +223,12 @@ regressions remain. Frontend tests cover counts/statuses, guarded controls,
 background acknowledgment and the production `main.tsx` hash route/sidebar;
 keyboard activation retains worktree selection and row focus through refresh.
 
-Open. The sentinel has no fixed lifetime and is killed/reaped by its own guard.
+The catalog-only fake rejects every unexpected operation, including operation
+families integrated by other supported desktop features. Its rejecting fallback
+does not require provider/account types in the daily-only sources.
+
+Native process tests launch only this test executable and its owned helpers.
+The sentinel has no fixed lifetime and is killed/reaped by its own guard.
 Readiness files are published by atomic rename. Fake descendants and the GUI
 wait for their private fixture stop signal or directory removal, so their
 lifetime cannot expire during a slow suite. Test guards release them on failure.
@@ -241,6 +254,11 @@ Windows test builds exclude both
 process and thread enumeration; candidate discovery accepts only private fixture
 PIDs. Post-cleanup Windows assertions wait on retained handles, never reopen PIDs.
 No regression test calls Orca or reads real account/session data.
+Fixture startup has a separate bounded readiness handshake. Timeout cases pass
+an already-expired execution deadline only after descendants are ready and, on
+Windows, their native handles are retained. The inherited-pipe case also waits
+for the direct child to exit. Read failures are injected after readiness. These
+paths do not depend on helpers starting within the short execution/IO budget.
 
 ```sh
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench

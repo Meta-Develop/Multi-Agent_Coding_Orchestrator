@@ -25,6 +25,8 @@ const errors: Record<WorkbenchErrorCode, string> = {
   invalidResponse: 'Orca returned unsupported metadata. Refresh or reconnect.',
   staleSelection:
     'This selection is no longer current. Refresh and select it again.',
+  staleSurface:
+    'This surface is no longer current. Activity has been refreshed; choose a surface again.',
   unavailable:
     'The installed native Orca CLI is unavailable. Start Orca and reconnect.',
   timeout:
@@ -89,10 +91,12 @@ export default function Workbench() {
   const inFlight = useRef(false)
   const alive = useRef(true)
   const focusAfter = useRef<HTMLElement | null>(null)
+  const activityRefresh = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     if (pending !== null) return
-    const target = focusAfter.current
+    const previous = focusAfter.current
+    const target = previous?.isConnected ? previous : activityRefresh.current
     focusAfter.current = null
     if (
       target?.isConnected &&
@@ -213,6 +217,7 @@ export default function Workbench() {
       setDaily(snapshot)
       setDesktop(snapshot.desktop)
     } catch (cause) {
+      if (!alive.current) return
       setDaily(null)
       if (
         typeof cause === 'object' &&
@@ -230,6 +235,7 @@ export default function Workbench() {
     try {
       result = await workbenchDailyAction(treeHandle, action, surface)
     } catch (cause) {
+      if (!alive.current) return
       if (
         typeof cause === 'object' &&
         cause !== null &&
@@ -237,6 +243,13 @@ export default function Workbench() {
         cause.code === 'staleSelection'
       )
         clearTrees()
+      else if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'staleSurface'
+      )
+        await refreshDaily()
       throw cause
     }
     if (!alive.current) return
@@ -479,6 +492,7 @@ export default function Workbench() {
                 )}
               {treeHandle && (
                 <DailyControls
+                  refreshButtonRef={activityRefresh}
                   snapshot={daily}
                   desktop={desktop}
                   busy={busy}
