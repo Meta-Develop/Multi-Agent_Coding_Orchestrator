@@ -6,6 +6,7 @@ const IDENTITY: &str = "retained-instance";
 
 struct FakeCli {
     steps: VecDeque<(Operation, Result<Vec<u8>>)>,
+    catalog: Option<Vec<u8>>,
 }
 impl Drop for FakeCli {
     fn drop(&mut self) {
@@ -20,8 +21,21 @@ impl Drop for FakeCli {
 impl Cli for FakeCli {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>> {
         assert_eq!(executable, Path::new("installed-native-orca.exe"));
+        // Fresh catalog checks return the current fixture catalog unless a
+        // test explicitly schedules a changed catalog/error.
+        if operation == Operation::Projects
+            && self
+                .steps
+                .front()
+                .is_none_or(|(op, _)| *op != Operation::Projects)
+        {
+            return Ok(self.catalog.clone().expect("catalog was listed"));
+        }
         let (expected, result) = self.steps.pop_front().expect("no unexpected CLI request");
         assert_eq!(operation, expected);
+        if operation == Operation::Projects {
+            self.catalog = result.as_ref().ok().cloned();
+        }
         result
     }
 }
@@ -58,7 +72,7 @@ fn trees(rows: Vec<serde_json::Value>) -> Result<Vec<u8>> {
     json(serde_json::json!({"result":{"worktrees":rows}}))
 }
 fn list_op() -> Operation {
-    Operation::Worktrees(PATH.into())
+    Operation::Worktrees("repo-1".into())
 }
 fn service(extra: Vec<(Operation, Result<Vec<u8>>)>) -> Service {
     let mut steps = vec![
@@ -73,6 +87,7 @@ fn with_steps(steps: Vec<(Operation, Result<Vec<u8>>)>) -> Service {
     Service {
         cli: Box::new(FakeCli {
             steps: steps.into(),
+            catalog: None,
         }),
         runtimes: vec![Runtime {
             choice: RuntimeChoice {
@@ -164,7 +179,7 @@ fn commands_have_exact_local_arguments_and_no_shell_interpretation() {
             "worktree",
             "list",
             "--repo",
-            &format!("path:{PATH}"),
+            "id:repo-1",
             "--environment",
             "local",
             "--json"
@@ -321,7 +336,7 @@ fn installed_repo_owner_contract_filters_remote_drive_duplicates_before_deduplic
             json(serde_json::json!({"result":{"repos":rows}})),
         ),
         (Operation::Status, status(Some("openable"))),
-        (Operation::Worktrees("C:/local/0".into()), trees(vec![])),
+        (Operation::Worktrees("local-0".into()), trees(vec![])),
     ]);
     let connection = service.connect("installed").unwrap();
     assert_eq!(connection.projects.len(), 6);
@@ -626,4 +641,150 @@ fn failed_open_is_classified_as_blocked_only_from_fresh_official_status() {
             .code,
         "desktopBlocked"
     );
+}
+
+// Model native repo resolution BEFORE host filtering. A path matching two
+// registrations is ambiguous even when Workbench offers only the local one.
+struct CatalogCli {
+    rows: Vec<serde_json::Value>,
+    checks: usize,
+    tree_queries: usize,
+    activations: usize,
+    change_on_check: Option<(usize, Vec<serde_json::Value>)>,
+}
+impl Cli for CatalogCli {
+    fn run(&mut self, _: &Path, operation: Operation) -> Result<Vec<u8>> {
+        match operation {
+            Operation::Version => Ok(b"1.4.282\n".to_vec()),
+            Operation::Status => status(Some("available")),
+            Operation::Projects => {
+                self.checks += 1;
+                if let Some((check, rows)) = &self.change_on_check {
+                    if *check == self.checks {
+                        self.rows = rows.clone();
+                    }
+                }
+                json(serde_json::json!({"result":{"repos":self.rows}}))
+            }
+            Operation::Worktrees(_) => {
+                self.tree_queries += 1;
+                let args = operation.args();
+                let selector = &args[3];
+                let matches: Vec<_> = self
+                    .rows
+                    .iter()
+                    .filter(|row| {
+                        if let Some(id) = selector.strip_prefix("id:") {
+                            row["id"] == id
+                        } else if let Some(path) = selector.strip_prefix("path:") {
+                            canonical_repo_path(row["path"].as_str().unwrap())
+                                == canonical_repo_path(path)
+                        } else {
+                            false
+                        }
+                    })
+                    .collect();
+                if matches.len() != 1 {
+                    return Err(error("cliFailed", "Ambiguous native repo selector."));
+                }
+                assert_eq!(selector, "id:repo-1");
+                assert_eq!(matches[0]["executionHostId"], "local");
+                trees(vec![tree(IDENTITY, "local")])
+            }
+            Operation::Enter(_) => {
+                self.activations += 1;
+                assert_eq!(self.checks, 3, "revalidate before listing AND activation");
+                assert_eq!(self.tree_queries, 2);
+                activated("repo-1::C:/code/tree")
+            }
+            Operation::OpenOrca => panic!("no desktop launch expected"),
+        }
+    }
+}
+fn catalog_rows() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"id":"remote-repo","path":PATH,"displayName":"Remote","executionHostId":"ssh:win"}),
+        serde_json::json!({"id":"repo-1","path":PATH,"displayName":"Local","executionHostId":"local"}),
+    ]
+}
+fn catalog_service(
+    rows: Vec<serde_json::Value>,
+    change: Option<(usize, Vec<serde_json::Value>)>,
+) -> Service {
+    let mut service = with_steps(vec![]);
+    service.cli = Box::new(CatalogCli {
+        rows,
+        checks: 0,
+        tree_queries: 0,
+        activations: 0,
+        change_on_check: change,
+    });
+    service
+}
+#[test]
+fn identical_local_remote_paths_use_official_id_through_listing_and_activation() {
+    for reversed in [false, true] {
+        let mut rows = catalog_rows();
+        if reversed {
+            rows.reverse();
+        }
+        let mut service = catalog_service(rows, None);
+        let connected = service.connect("installed").unwrap();
+        assert_eq!(connected.projects.len(), 1);
+        let project = &connected.projects[0];
+        for selector in ["id:repo-1", "repo-1", "path:C:/code/tree", "remote-repo"] {
+            assert_eq!(service.worktrees(selector).err().unwrap(), stale());
+            assert_eq!(service.enter(selector).err().unwrap(), stale());
+        }
+        let trees = service.worktrees(&project.handle).unwrap();
+        assert!(!serde_json::to_string(&trees).unwrap().contains(IDENTITY));
+        service.enter(&trees[0].handle).unwrap();
+    }
+}
+#[test]
+fn changed_repo_id_owner_path_or_duplicate_id_prevents_native_reuse() {
+    let original = catalog_rows();
+    let mut changed = Vec::new();
+    changed.push(vec![original[0].clone()]); // local deleted
+    let mut new_id = original.clone();
+    new_id[1]["id"] = "recreated-same-path".into();
+    changed.push(new_id);
+    for (key, value) in [
+        ("executionHostId", "ssh:moved"),
+        ("connectionId", "remote-connection"),
+        ("hostId", "ssh:legacy"),
+        ("path", "C:/different/project"),
+        ("kind", "folder"),
+    ] {
+        let mut rows = original.clone();
+        rows[1][key] = value.into();
+        changed.push(rows);
+    }
+    let mut duplicate = original.clone();
+    duplicate[0]["id"] = "repo-1".into();
+    changed.push(duplicate);
+    for rows in changed {
+        for at in [2, 3] {
+            let mut service = catalog_service(original.clone(), Some((at, rows.clone())));
+            let connected = service.connect("installed").unwrap();
+            let handle = &connected.projects[0].handle;
+            if at == 2 {
+                assert_eq!(service.worktrees(handle).err().unwrap(), stale());
+            } else {
+                let trees = service.worktrees(handle).unwrap();
+                assert_eq!(service.enter(&trees[0].handle).err().unwrap(), stale());
+            }
+            assert!(service.trees.is_empty());
+        }
+    }
+}
+#[test]
+fn canonical_stored_drive_path_can_reuse_id_without_retargeting() {
+    let original = catalog_rows();
+    let mut normalized = original.clone();
+    normalized[1]["path"] = "c:/code//PROJECT WITH SPACES/".into();
+    let mut service = catalog_service(original, Some((2, normalized)));
+    let connected = service.connect("installed").unwrap();
+    let trees = service.worktrees(&connected.projects[0].handle).unwrap();
+    service.enter(&trees[0].handle).unwrap();
 }
