@@ -5,6 +5,7 @@ not MACO's cryptography. Optional real CLI checks use only a disposable reposito
 """
 import copy
 import concurrent.futures
+import errno
 import json
 import os
 from pathlib import Path
@@ -414,6 +415,116 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("merge", "apply")), 1)
         receipt = json.loads((self.state / result["receipt"]).read_text())
         self.assertEqual(receipt["preview"]["candidate"]["validation_binding"], self.binding)
+
+    def check_unstarted_preflight_recovery(self, failure, lock_change=None):
+        self.prepare()
+        preview = self.preview()
+        lock = self.gitdir / "HEAD.lock"
+        scopes_before = [a for a in self.host.calls if a[0] == SESSION.SYSTEMD_RUN and "--scope" in a]
+        failed = []
+
+        def invoke(argv, timeout=30):
+            at_manager = argv == [SESSION.SYSTEMCTL, "--user", "show", "--property=Version"]
+            at_linger = argv[0] == SESSION.LOGINCTL
+            if (at_manager if failure == "manager" else at_linger):
+                self.assertTrue(lock.exists())
+                action = next(iter(self.db()["actions"].values()))
+                self.assertEqual(action["state"], "dispatch_uncertain")
+                self.assertEqual(action["preview_id"], preview["preview_id"])
+                self.fsync.assert_called()
+                failed.append(action)
+                if lock_change:
+                    lock.unlink()
+                    if lock_change == "replace":
+                        lock.write_text("replacement owner")
+                if failure == "timeout":
+                    raise SESSION.Refusal("command_timeout", "SECRET preflight diagnostic")
+                if failure == "os_error":
+                    raise OSError(errno.EMFILE, "SECRET private OS diagnostic")
+                if failure == "interrupted":
+                    raise KeyboardInterrupt("SECRET interrupted preflight")
+                return (1, "PRIVATE PROVIDER diagnostic") if failure == "manager" else (0, "no")
+            return self.host.invoke(argv, timeout)
+
+        with patch.object(SESSION, "invoke", invoke), patch.object(
+                SESSION.Service, "action_mutate", side_effect=AssertionError("scope must not start")) as spawn:
+            code, response = self.apply(preview)
+            spawn.assert_not_called()
+        self.assertEqual(code, 1, response)
+        self.assertEqual(len(failed), 1)
+        action = next(iter(self.db()["actions"].values()))
+        self.assertEqual(action["state"], "not_started")
+        self.assertFalse(action["applied"])
+        self.assertEqual(action["attempt_id"], failed[0]["attempt_id"])
+        self.assertEqual(response["error"]["code"], "command_not_started")
+        self.assertEqual(response["error"]["stage"], "preflight")
+        self.assertLess(len(json.dumps(response["error"])), 512)
+        self.assertFalse(self.calls("merge", "apply"))
+        self.assertEqual(self.primary, "old")
+        self.assertEqual([a for a in self.host.calls if a[0] == SESSION.SYSTEMD_RUN and "--scope" in a], scopes_before)
+        if lock_change == "replace":
+            self.assertEqual(lock.read_text(), "replacement owner")
+            self.assertEqual(self.apply(preview)[1]["error"]["code"], "head_locked")
+            lock.unlink()  # the fixture owner releases its replacement
+        else:
+            self.assertFalse(lock.exists())
+        recovered = self.apply(preview, request_id="preflight-recovery")[1]["result"]
+        self.assertTrue(recovered["applied"])
+        self.assertNotEqual(recovered["attempt_id"], action["attempt_id"])
+        self.assertEqual(self.apply(preview)[1]["result"], recovered)
+        self.assertEqual(len(self.calls("merge", "apply")), 1)
+        self.assertFalse(lock.exists())
+        receipt = json.loads((self.state / recovered["receipt"]).read_text())
+        self.assertEqual(receipt["preview"]["candidate"]["validation_binding"], self.binding)
+
+    def test_apply_preflight_linger_refusal_is_unstarted_and_recoverable(self):
+        self.check_unstarted_preflight_recovery("linger")
+
+    def test_apply_preflight_manager_refusal_is_unstarted_and_recoverable(self):
+        self.check_unstarted_preflight_recovery("manager")
+
+    def test_apply_preflight_timeout_is_unstarted_and_recoverable(self):
+        self.check_unstarted_preflight_recovery("timeout")
+
+    def test_apply_preflight_os_failure_is_unstarted_and_recoverable(self):
+        self.check_unstarted_preflight_recovery("os_error")
+
+    def test_apply_preflight_interruption_is_unstarted_and_recoverable(self):
+        self.check_unstarted_preflight_recovery("interrupted")
+
+    def test_apply_preflight_failure_preserves_replacement_lock(self):
+        self.check_unstarted_preflight_recovery("linger", lock_change="replace")
+
+    def test_apply_preflight_failure_tolerates_removed_owned_lock(self):
+        self.check_unstarted_preflight_recovery("linger", lock_change="remove")
+
+    def test_unstarted_outcome_write_failure_releases_lock_but_preserves_durable_uncertainty(self):
+        self.prepare()
+        preview = self.preview()
+        write = SESSION.Store.write
+        self.host.linger = "no"
+
+        def fail_unstarted(store, name, value, limit=SESSION.MAX_STATE):
+            if (name.endswith(".metadata.json")
+                    and any(a.get("state") == "not_started" for a in value.get("actions", {}).values())):
+                raise OSError(errno.ENOSPC, "SECRET disk diagnostic")
+            return write(store, name, value, limit)
+
+        with patch.object(SESSION.Store, "write", fail_unstarted):
+            code, response = self.apply(preview)
+        self.assertEqual(code, 1, response)
+        self.assertEqual(response["error"]["code"], "command_not_started")
+        self.assertEqual(response["error"]["stage"], "preflight")
+        self.assertEqual(response["error"]["persistence"], {
+            "saved": False, "stage": "not_started", "error": "disk_full", "execution_saved": False})
+        self.assertFalse((self.gitdir / "HEAD.lock").exists())
+        self.assertEqual(next(iter(self.db()["actions"].values()))["state"], "dispatch_uncertain")
+        self.host.linger = "yes"
+        replay = self.apply(preview, request_id="after-write-failure")[1]["result"]
+        self.assertEqual(replay["state"], "dispatch_uncertain")
+        self.assertNotIn("applied", replay)
+        self.assertFalse(self.calls("merge", "apply"))
+        self.assertEqual(self.primary, "old")
 
     def test_spawn_failure_preserves_replacement_lock(self):
         self.prepare()
