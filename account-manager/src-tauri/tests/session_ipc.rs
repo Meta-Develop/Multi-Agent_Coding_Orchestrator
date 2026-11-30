@@ -139,6 +139,34 @@ mod tests {
         }
         app.manage(coding_agent_manager_desktop_lib::session_routes::SessionState::default());
 
+        let observation = format!("ci-{}", "a".repeat(64));
+        let binding = json!({"route":{"kind":"ssh"},"service_id":format!("s-{}", "a".repeat(64))});
+        for action in [
+            json!({"command":"scan"}),
+            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":binding}),
+        ] {
+            let error = call(
+                "workbench_inbox_workflow",
+                json!({"projectHandle":"expired","route":{"handle":"unknown"},"action":action}),
+            )
+            .unwrap_err();
+            assert_eq!(error["code"], "stale_project", "{error}");
+        }
+        for action in [
+            json!({"command":"revision","observation_id":observation,"request_id":observation}),
+            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":null}),
+            json!({"command":"revision","observation_id":observation,"request_id":observation,"binding":binding,"run_id":"arbitrary"}),
+            json!({"command":"scan","program":"anything"}),
+            json!({"command":"exec","args":["anything"]}),
+        ] {
+            let error = call(
+                "workbench_inbox_workflow",
+                json!({"projectHandle":"expired","route":{"handle":"unknown"},"action":action}),
+            )
+            .unwrap_err();
+            assert!(error.as_str().unwrap().contains("invalid args"), "{error}");
+        }
+
         // These reach the async native function, then fail BEFORE spawning SSH.
         for request in [
             json!({"command":"start","request_id":"stable","task":" "}),
@@ -158,6 +186,8 @@ mod tests {
             serde_json::from_str(include_str!("../../src/lib/sessions.fixture.json")).unwrap();
         let id = &fixture["status"]["result"]["run_id"];
         for request in [
+            json!({"command":"inbox_scan","project_path":"/repo"}),
+            json!({"command":"inbox_revision","project_path":"/repo","observation_id":observation,"request_id":observation}),
             json!({"command":"questions","run_id":id}),
             json!({"command":"preview","run_id":id,"assignment_id":"worker-1"}),
             json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"correct-1","text":"Goal data"}),
@@ -200,6 +230,8 @@ mod tests {
             json!({"request":{"command":"list"},"route":{"handle":"x","program":"other"}}),
             json!({"request":{"command":"list"},"route":{"handle":"x","distribution":"Guest-Test"}}),
             json!({"request":{"command":"exec","args":["anything"]}}),
+            json!({"request":{"command":"inbox_scan","project_path":"/repo","run_id":"arbitrary"}}),
+            json!({"request":{"command":"inbox_revision","project_path":"/repo","observation_id":observation,"request_id":observation,"command_text":"anything"}}),
             json!({"request":{"command":"list","host":"elsewhere"}}),
             json!({"request":{"command":"list","version":1}}),
             json!({"request":{"command":"start","request_id":"stable",

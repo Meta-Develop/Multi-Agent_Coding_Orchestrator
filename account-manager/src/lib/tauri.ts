@@ -274,7 +274,13 @@ export function workbenchInbox(
   return invoke<WorkbenchProjectInbox>('workbench_inbox', { projectHandle })
 }
 
-import type { RouteHandle, SessionResponse, SessionRun } from './sessions'
+import { validSessionBinding } from './sessions'
+import type {
+  RouteHandle,
+  SessionBinding,
+  SessionResponse,
+  SessionRun,
+} from './sessions'
 
 export interface FailedCI {
   pr: number
@@ -308,7 +314,12 @@ export function inboxWorkflow(
   route: RouteHandle,
   action:
     | { command: 'scan' }
-    | { command: 'revision'; observation_id: string; request_id: string },
+    | {
+        command: 'revision'
+        observation_id: string
+        request_id: string
+        binding: SessionBinding
+      },
 ): Promise<InboxResponse> {
   return invoke('workbench_inbox_workflow', { projectHandle, route, action })
 }
@@ -336,6 +347,12 @@ export function ciReason(reason: string): string {
     stale_project: 'Project registration changed. Refresh Workbench.',
     stale_identity:
       'Service repository, root mapping or trusted configuration changed. Operator setup must be reconciled.',
+    unbound_request:
+      'Original service identity unavailable. Preserve the request and investigate with operator tools.',
+    service_mismatch:
+      'Service identity changed. Reconnect to the original verified service before reconciling.',
+    route_mismatch:
+      'Reconnect to the original verified route and service before reconciling.',
     source_unavailable:
       'Authenticated source assignment evidence is unavailable.',
     native_unavailable: 'Required native source or Inbox query failed.',
@@ -352,21 +369,41 @@ export function ciReason(reason: string): string {
 function journalKey(observation: InboxObservation): string {
   return `maco.inbox.revision.v1:${observation.repository}:${observation.project_path}`
 }
+export interface PendingInboxRevision {
+  observation_id: string
+  binding: SessionBinding
+}
 export function rememberInboxRevision(
   observation: InboxObservation,
   id: string,
+  binding: SessionBinding,
 ): void {
-  if (!/^ci-[a-f0-9]{64}$/.test(id))
+  if (!/^ci-[a-f0-9]{64}$/.test(id) || !validSessionBinding(binding))
     throw new Error('Invalid revision identity')
-  localStorage.setItem(journalKey(observation), id)
+  localStorage.setItem(
+    journalKey(observation),
+    JSON.stringify({ observation_id: id, binding }),
+  )
 }
 export function rememberedInboxRevision(
   observation: InboxObservation,
-): string | null {
-  const id = localStorage.getItem(journalKey(observation))
-  if (id !== null && !/^ci-[a-f0-9]{64}$/.test(id))
-    throw new Error('Invalid revision journal')
-  return id
+): PendingInboxRevision | null {
+  const raw = localStorage.getItem(journalKey(observation))
+  if (raw === null) return null
+  // Legacy IDs have no verified domain and cannot authorize a replay.
+  let value: PendingInboxRevision
+  try {
+    value = JSON.parse(raw) as PendingInboxRevision
+  } catch {
+    throw { code: 'unbound_request' }
+  }
+  if (
+    !value ||
+    !/^ci-[a-f0-9]{64}$/.test(value.observation_id) ||
+    !validSessionBinding(value.binding)
+  )
+    throw { code: 'unbound_request' }
+  return value
 }
 
 export function forgetInboxRevision(observation: InboxObservation): void {
