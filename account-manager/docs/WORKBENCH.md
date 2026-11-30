@@ -152,7 +152,12 @@ The process runner uses closed stdin, discarded stderr, a cleared environment
 with explicit OS-location variables, a 2 MiB output limit, a 2,000-row limit,
 a 20-second execution/IO deadline, and a separate two-second cleanup deadline.
 Each listing has its own deadline. Unix uses an owned process group and retains
-the unreaped leader until cleanup. Windows creates a private unnamed
+the unreaped leader until cleanup. On macOS, signaling a zombie-only group can
+return `EPERM`. Cleanup reaps the exact owned root, then accepts that result only
+if a non-destructive signal-zero probe reports the group absent (`ESRCH`). A
+remaining group or any other error stays an unverified cleanup failure. No
+destructive group signal is sent after releasing the leader's PID. Windows
+creates a private unnamed
 kill-on-close job with **no breakaway permission for any CLI operation**.
 `CreateProcessW` uses `STARTUPINFOEXW` with `PROC_THREAD_ATTRIBUTE_JOB_LIST` to
 admit the newly created root at creation, before it executes. An explicit
@@ -201,6 +206,8 @@ selected worktree) perform a first-party operator handoff:
    PATHEXT and COMSPEC) so the ordinary desktop can find installed tools; CLI
    invocations retain their stricter location-only environment. Node/Electron,
    profile and Orca launch overrides remain excluded. The desktop
+   uses an explicit creation handle list containing only the null stream handle,
+   preventing accidental inheritance of another invocation's pipe writer. It
    is outside the CLI invocation jobs; its creation handle is closed without a
    wait or termination. Workbench does not claim ownership or cleanup of its tree.
 4. Poll fixed, normally contained `status --environment local --json` commands
@@ -245,20 +252,36 @@ does not require provider/account types in the daily-only sources.
 
 Native process tests launch only this test executable and purpose-built helpers.
 No test calls installed Orca, opens real accounts, launches agents or publishes.
-The independent sentinel has no fixed lifetime and is killed/reaped by its own
-guard. Atomic readiness files and a separate 15-second fixture startup handshake
-ensure slow host startup is excluded from runtime deadlines. Timeout cases pass
-an already-expired deadline only after helpers are ready; inherited-pipe cases
-also verify the direct child has exited first. Windows tests retain fixture
-handles before releasing the launcher. No global process/thread sweep runs,
+The independent sentinel has no fixed lifetime and is released through private
+stop IPC, with a bounded exact-child kill/reap fallback in its guard. The desktop
+stand-in also stops through private IPC and reaps its own child. Atomic readiness
+files and a separate 15-second fixture startup handshake exclude slow fixture
+startup from test IO deadlines. Fixture libtest children explicitly use one test
+thread. Runtime and inherited-writer timeout cases consume a positive 150 ms
+budget after readiness; success, failure and overflow retain their two-second
+IO budgets. Inherited-writer cases also verify the root exited first. These
+fixture budgets do not change production's 20-second per-operation deadline,
+shared desktop-readiness deadline, or separate two-second cleanup limit.
+Windows tests retain fixture handles before releasing the launcher and restrict
+parent-side fixture handle inheritance, including the independent sentinel.
+No global process/thread sweep runs,
 even in tests; fixture-only PIDs are supplied through private IPC and never used
 as production ownership evidence.
 
 Targeted tests in `workbench_process_tests.rs` cover:
 
+- `ready_child_output_reaches_eof_and_cleanup_reaps_a_zombie_only_group`:
+  real ready children with no descendants and with 128 KiB of output, exercising
+  kernel EOF, reads across pipe capacity, buffered tail preservation, and the
+  macOS zombie-only-group cleanup regression.
+- `macos_group_permission_failure_is_not_accepted_while_group_exists`:
+  a retained live fixture group cannot turn `EPERM` into verified cleanup.
+- `eof_while_the_owned_child_is_running_still_observes_the_execution_deadline`:
+  kernel EOF alone cannot turn a still-running child into a successful operation.
 - `timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants`:
   ordinary containment and an independent ready sentinel across all exit paths,
-  including the prior Windows/macOS inherited-pipe and runtime timeout cases.
+  including Windows/macOS inherited-pipe and runtime timeouts. On Windows this
+  also covers a hidden inherited writer despite a descendant's null stdout.
 - `read_error_cleans_the_same_owned_tree_as_timeout` and
   `nonblocking_pipe_is_cancellable_without_waiting_for_writer`: same-thread IO,
   bounded read failure, and retained-pipe disposal.
@@ -267,6 +290,14 @@ Targeted tests in `workbench_process_tests.rs` cover:
   creation handle before readiness; successful startup; survival and fresh IPC
   responses after CLI success, failure, timeout, inherited pipe, overflow and
   injected read failure; release only through private fixture IPC.
+- `unix_independent_desktop_survives_initial_startup_and_all_cli_outcomes`:
+  the same outcome checks on macOS/Linux, with a separate inert desktop fixture
+  that reaps its own child after private stop IPC. The detached-launcher Unix
+  regression separately retains the zombie-only CLI group case.
+- `windows_desktop_does_not_inherit_an_unrelated_pipe_writer`:
+  a real inheritable pipe reaches kernel EOF while the independently launched
+  desktop fixture is still alive. This reproduces the former broad-inheritance
+  production launch without relying on a concurrent-spawn race.
 - `windows_cli_job_contains_even_detached_descendants_without_adoption`:
   kernel containment of a launcher/interpreter/detached-descendant stand-in,
   including an accidentally routed Open, with no adoption mechanism.
@@ -276,6 +307,23 @@ Targeted tests in `workbench_process_tests.rs` cover:
   and `desktop_launch_requires_a_canonical_installation_paired_gui`: native
   status interpretation, startup retries, blocked/expired probes, typed failures,
   fixed installation pairing and redirected GUI rejection.
+- `desktop_readiness_retries_share_one_positive_budget`: repeated startup
+  failures consume the same readiness deadline without resetting it per probe.
+
+Hosted run [46372584250](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/actions/runs/46372584250)
+tested `be01a190` through its merge ref. Windows's ready success fixtures exhausted
+their IO budget because Rust's default child creation inherited the original
+stdout writer even when the descendant used null stdout. The success fixture now
+clears inheritance on its own stdout handle before spawning that descendant;
+explicit inherited-writer fixtures keep the behavior and must time out. The
+parent reader still requires EOF and never treats a successful root exit as EOF.
+Production desktop creation also restricts inheritance so an independent GUI
+cannot accidentally retain a CLI writer. macOS's detached-GUI success reached
+cleanup and hit the zombie-only-group `EPERM` case, rather than exhausting IO.
+See Rust's [Windows process implementation at the pinned toolchain](https://github.com/rust-lang/rust/blob/1.94.1/library/std/src/sys/process/windows.rs)
+and Apple's [group-signal implementation](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c)
+(`killpg1`). Neither defect is addressed by extending deadlines or dropping EOF
+and cleanup verification.
 
 Adapter tests separately cover cold startup before catalog access, version and
 blocked gates, launch/status/activation ordering, stale worktree replacement,

@@ -382,6 +382,9 @@ impl OwnedInvocation {
                     thread::sleep(POLL);
                     continue;
                 }
+                #[cfg(target_os = "macos")]
+                return verify_group_termination(termination, self.child.id());
+                #[cfg(not(target_os = "macos"))]
                 return termination;
             }
             if Instant::now() >= deadline {
@@ -390,6 +393,24 @@ impl OwnedInvocation {
             thread::sleep(POLL);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_group_termination(termination: io::Result<()>, group: u32) -> io::Result<()> {
+    // XNU's killpg1 filters out zombies, returning EPERM for a group containing
+    // only our unreaped leader. After reaping that exact child, ESRCH on a
+    // signal-zero probe establishes that the group disappeared. Never ignore
+    // EPERM while a group remains, and never send another destructive signal
+    // once the leader's PID is no longer pinned. A recycled group is a failure.
+    if termination
+        .as_ref()
+        .is_err_and(|failure| failure.raw_os_error() == Some(libc::EPERM))
+        && unsafe { libc::kill(-(group as i32), 0) } == -1
+        && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Ok(());
+    }
+    termination
 }
 impl Drop for OwnedInvocation {
     fn drop(&mut self) {

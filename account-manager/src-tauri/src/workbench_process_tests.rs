@@ -2,6 +2,9 @@ use super::*;
 use std::{fs, io::Write, path::PathBuf};
 
 const FIXTURE_STARTUP: Duration = Duration::from_secs(15);
+const FIXTURE_IO: Duration = Duration::from_secs(2);
+const FIXTURE_TIMEOUT: Duration = Duration::from_millis(150);
+const FIXTURE_BYTES: usize = 128 * 1024;
 
 fn fixture_command(mode: &str, directory: &Path) -> Command {
     let mut command = native_command(&std::env::current_exe().unwrap().canonicalize().unwrap());
@@ -10,6 +13,7 @@ fn fixture_command(mode: &str, directory: &Path) -> Command {
             "--exact",
             "workbench::process::tests::native_fixture",
             "--nocapture",
+            "--test-threads=1",
         ])
         .env("WORKBENCH_FIXTURE_MODE", mode)
         .env("WORKBENCH_FIXTURE_DIRECTORY", directory);
@@ -89,10 +93,9 @@ fn native_fixture() {
     }
     if mode == "unrelated" {
         publish(&directory, "sentinel-ready", "ready");
-        // The runner's deadline, not a fixture lifetime, determines completion.
-        loop {
-            thread::park();
-        }
+        // No fixed fixture lifetime; only this test's private IPC releases it.
+        fixture_pause(&directory, true);
+        return;
     }
     if mode == "desktop-start" {
         publish(&directory, "starting", "starting");
@@ -102,6 +105,38 @@ fn native_fixture() {
         publish(&directory, "descendant", &std::process::id().to_string());
         fixture_pause(&directory, true);
         return;
+    }
+    if matches!(mode.as_str(), "empty" | "bytes") {
+        publish(&directory, "ready", "ready");
+        wait_for_fixture(&directory, &["observed"]);
+        if mode == "bytes" {
+            std::io::stdout()
+                .write_all(&vec![b'x'; FIXTURE_BYTES])
+                .unwrap();
+            std::io::stdout().flush().unwrap();
+        }
+        // No libtest epilogue: the payload's last byte is the pipe's last byte.
+        std::process::exit(0);
+    }
+    if mode == "eof-running" {
+        std::io::stdout().flush().unwrap();
+        #[cfg(unix)]
+        assert_eq!(unsafe { libc::close(libc::STDOUT_FILENO) }, 0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(
+                        std::io::stdout().as_raw_handle().cast(),
+                    )
+                },
+                0
+            );
+        }
+        publish(&directory, "ready", "ready");
+        fixture_pause(&directory, false);
+        std::process::exit(0);
     }
     let mut descendant = fixture_command("hold", &directory);
     descendant.stdin(Stdio::null()).stderr(Stdio::null());
@@ -126,16 +161,33 @@ fn native_fixture() {
             use std::os::windows::process::CommandExt;
             descendant.creation_flags(0x08000208); // detached + new group, like libuv
         }
-    } else if mode == "success" {
+    } else if matches!(mode.as_str(), "success" | "hidden-writer") {
         descendant.stdout(Stdio::null());
     } else {
         descendant.stdout(Stdio::inherit());
     }
-    let _child = descendant.spawn().unwrap();
+    #[cfg(windows)]
+    if mode == "success" || mode.starts_with("gui") || mode == "desktop-start" {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        // Rust's broad handle inheritance can copy the original stdout writer
+        // even with Stdio::null. Only this inert child changes its own handle;
+        // the inherited/hidden-writer cases deliberately keep the writer open.
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    std::io::stdout().as_raw_handle().cast(),
+                    HANDLE_FLAG_INHERIT,
+                    0,
+                )
+            },
+            0
+        );
+    }
+    let mut child = descendant.spawn().unwrap();
     wait_for_fixture(&directory, &["descendant"]);
     publish(&directory, "ready", "ready");
-    #[cfg(windows)]
-    if !mode.starts_with("gui") && mode != "desktop-start" {
+    if mode != "desktop-start" {
         // Keep the fixture alive until its test retains a native handle.
         // Assertions after cleanup must not reopen a reusable fixture PID.
         wait_for_fixture(&directory, &["observed"]);
@@ -149,10 +201,18 @@ fn native_fixture() {
     if mode == "failed" {
         std::process::exit(7);
     }
-    if matches!(mode.as_str(), "inherited" | "success" | "gui-success") {
+    if matches!(
+        mode.as_str(),
+        "inherited" | "hidden-writer" | "success" | "gui-success"
+    ) {
         return;
     }
     fixture_pause(&directory, false);
+    // The independent desktop fixture releases and reaps its exact child via
+    // private stop IPC. This never grants production ownership of a GUI tree.
+    if mode == "desktop-start" {
+        assert!(child.wait().unwrap().success());
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -187,13 +247,23 @@ fn assert_gone(pid: u32) {
     assert!(!alive(pid), "owned descendant {pid} survived cleanup");
 }
 
-struct Sentinel(std::process::Child);
+struct Sentinel {
+    child: Child,
+    directory: PathBuf,
+}
 impl Drop for Sentinel {
     fn drop(&mut self) {
-        let _ = self.0.kill();
+        let _ = fs::write(self.directory.join("stop"), "stop");
+        let polite = Instant::now() + Duration::from_millis(500);
         let deadline = Instant::now() + CLEANUP;
-        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < polite {
             thread::sleep(POLL);
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                thread::sleep(POLL);
+            }
         }
     }
 }
@@ -202,16 +272,23 @@ impl Drop for Sentinel {
 fn timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants() {
     // An independent invocation remains alive throughout every cleanup.
     let unrelated = tempfile::tempdir().unwrap();
-    let mut external = Sentinel(
-        fixture_command("unrelated", unrelated.path())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut command = fixture_command("unrelated", unrelated.path());
+    // Keep parent-side fixture creation restricted too: a broad std::Command
+    // spawn could retain another concurrently tested invocation's writer.
+    #[cfg(windows)]
+    let child = windows::launch_desktop(&mut command).unwrap();
+    #[cfg(not(windows))]
+    let child = command.stdout(Stdio::null()).spawn().unwrap();
+    let mut external = Sentinel {
+        child,
+        directory: unrelated.path().to_path_buf(),
+    };
     wait_for_fixture(unrelated.path(), &["sentinel-ready"]);
     for (mode, expected) in [
         ("timeout", Some("timeout")),
         ("inherited", Some("timeout")),
+        #[cfg(windows)]
+        ("hidden-writer", Some("timeout")),
         ("overflow", Some("invalidResponse")),
         ("failed", Some("cliFailed")),
         ("success", None),
@@ -222,29 +299,28 @@ fn timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants()
         wait_for_fixture(directory.path(), &["ready"]);
         #[cfg(windows)]
         let helper = FixtureProcess::open(descendant(directory.path()));
-        #[cfg(windows)]
         publish(directory.path(), "observed", "observed");
-        if mode == "inherited" {
-            // Prove the direct child has exited while its descendant still
-            // holds stdout, before deterministically expiring the IO deadline.
-            let deadline = Instant::now() + FIXTURE_STARTUP;
-            while owned.exited().unwrap().is_none() {
-                assert!(Instant::now() < deadline, "fixture parent exit deadline");
-                thread::sleep(POLL);
-            }
+        if matches!(mode, "inherited" | "hidden-writer" | "success" | "failed") {
+            // Exit is independent of EOF: inherited writers stay open for a
+            // real positive IO budget after the root has already exited.
+            wait_for_exit(&mut owned);
         }
         let start = Instant::now();
         let budget = if expected == Some("timeout") {
-            Duration::ZERO
+            FIXTURE_TIMEOUT
         } else {
-            Duration::from_secs(2)
+            FIXTURE_IO
         };
         let result = finish_invocation(owned, start + budget, read_ready);
         assert_eq!(
             result.as_ref().err().map(|failure| failure.code),
             expected,
-            "{mode}"
+            "{mode}: {:?}",
+            result.as_ref().err()
         );
+        if expected == Some("timeout") {
+            assert!(start.elapsed() >= budget, "positive IO deadline: {mode}");
+        }
         assert!(
             start.elapsed() < Duration::from_secs(6),
             "bounded invocation: {mode}"
@@ -254,11 +330,80 @@ fn timeout_inherited_pipe_overflow_failure_and_success_clean_owned_descendants()
         #[cfg(windows)]
         helper.assert_stopped();
         assert!(
-            external.0.try_wait().unwrap().is_none(),
+            external.child.try_wait().unwrap().is_none(),
             "unrelated process was targeted"
         );
     }
     drop(external);
+}
+
+#[test]
+fn ready_child_output_reaches_eof_and_cleanup_reaps_a_zombie_only_group() {
+    for mode in ["empty", "bytes"] {
+        let directory = tempfile::tempdir().unwrap();
+        let _stop = StopFixture::new(directory.path());
+        let mut owned = spawn_fixture(mode, directory.path(), &Operation::Status);
+        wait_for_fixture(directory.path(), &["ready"]);
+        publish(directory.path(), "observed", "observed");
+        if mode == "empty" {
+            // On macOS this guarantees the old cleanup encounters a group
+            // consisting solely of its unreaped leader (kill returns EPERM).
+            wait_for_exit(&mut owned);
+        }
+        let mut eof = false;
+        let start = Instant::now();
+        let result = finish_invocation(owned, start + FIXTURE_IO, |stdout, buffer| {
+            let result = read_ready(stdout, buffer)?;
+            eof |= result == Some(0);
+            Ok(result)
+        });
+        let bytes = result.unwrap_or_else(|failure| panic!("{mode}: {failure:?}"));
+        assert!(eof, "success requires real EOF: {mode}");
+        if mode == "bytes" {
+            // More than a kernel pipe buffer: writes require concurrent reads,
+            // and buffered tail bytes must survive successful parent exit.
+            assert!(bytes.ends_with(&vec![b'x'; FIXTURE_BYTES]));
+        }
+        assert!(start.elapsed() < FIXTURE_IO + CLEANUP);
+    }
+}
+
+#[test]
+fn eof_while_the_owned_child_is_running_still_observes_the_execution_deadline() {
+    let directory = tempfile::tempdir().unwrap();
+    let _stop = StopFixture::new(directory.path());
+    let mut owned = spawn_fixture("eof-running", directory.path(), &Operation::Status);
+    wait_for_fixture(directory.path(), &["ready"]);
+    assert!(owned.exited().unwrap().is_none());
+    let mut eof = false;
+    let start = Instant::now();
+    let failure = finish_invocation(owned, start + FIXTURE_TIMEOUT, |stdout, buffer| {
+        let result = read_ready(stdout, buffer)?;
+        eof |= result == Some(0);
+        Ok(result)
+    })
+    .unwrap_err();
+    assert!(eof, "real EOF precedes exit in this fixture");
+    assert_eq!(failure.code, "timeout");
+    assert!(start.elapsed() >= FIXTURE_TIMEOUT);
+    assert!(start.elapsed() < FIXTURE_TIMEOUT + CLEANUP);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_group_permission_failure_is_not_accepted_while_group_exists() {
+    let directory = tempfile::tempdir().unwrap();
+    let _stop = StopFixture::new(directory.path());
+    let mut owned = spawn_fixture("hold", directory.path(), &Operation::Status);
+    wait_for_fixture(directory.path(), &["descendant"]);
+    let failure = verify_group_termination(
+        Err(io::Error::from_raw_os_error(libc::EPERM)),
+        owned.child.id(),
+    )
+    .unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(libc::EPERM));
+    assert!(owned.exited().unwrap().is_none());
+    owned.cleanup().unwrap();
 }
 
 #[cfg(unix)]
@@ -270,15 +415,23 @@ fn explicit_open_preserves_only_the_intentionally_detached_gui_lifecycle() {
     ] {
         let directory = tempfile::tempdir().unwrap();
         let _stop = StopFixture::new(directory.path());
-        let owned = spawn_fixture(mode, directory.path(), &Operation::OpenOrca);
+        let mut owned = spawn_fixture(mode, directory.path(), &Operation::OpenOrca);
         wait_for_fixture(directory.path(), &["ready"]);
+        publish(directory.path(), "observed", "observed");
+        if expected.is_none() {
+            wait_for_exit(&mut owned);
+        }
         let budget = if expected == Some("timeout") {
-            Duration::ZERO
+            FIXTURE_TIMEOUT
         } else {
-            Duration::from_secs(2)
+            FIXTURE_IO
         };
         let result = finish_invocation(owned, Instant::now() + budget, read_ready);
-        assert_eq!(result.as_ref().err().map(|failure| failure.code), expected);
+        assert_eq!(
+            result.as_ref().err().map(|failure| failure.code),
+            expected,
+            "{mode}: {result:?}"
+        );
         let pid = descendant(directory.path());
         assert!(
             alive(pid),
@@ -332,6 +485,62 @@ impl FixtureProcess {
 
 #[cfg(windows)]
 #[test]
+fn windows_desktop_does_not_inherit_an_unrelated_pipe_writer() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT},
+        System::Pipes::CreatePipe,
+    };
+    let mut reader = std::ptr::null_mut();
+    let mut writer = std::ptr::null_mut();
+    assert_ne!(
+        unsafe { CreatePipe(&mut reader, &mut writer, std::ptr::null(), 0) },
+        0
+    );
+    let mut reader = unsafe { fs::File::from_raw_handle(reader.cast()) };
+    let writer = unsafe { fs::File::from_raw_handle(writer.cast()) };
+    assert_ne!(
+        unsafe {
+            SetHandleInformation(
+                writer.as_raw_handle().cast(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        },
+        0
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let stop = StopFixture::new(directory.path());
+    let created = windows::launch_desktop(&mut fixture_command("hold", directory.path())).unwrap();
+    let desktop = FixtureProcess::open(created.id());
+    drop(created);
+    wait_for_fixture(directory.path(), &["descendant"]);
+    drop(writer);
+    // The old Stdio::null launch leaves this unrelated pipe writer open in the
+    // live desktop. A real kernel EOF, rather than a mocked reader, proves it
+    // is excluded by the production creation handle list.
+    let deadline = Instant::now() + FIXTURE_IO;
+    let mut buffer = [0; 1];
+    loop {
+        match read_ready(&mut reader, &mut buffer).unwrap() {
+            Some(0) => break,
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "desktop inherited a foreign writer"
+                );
+                thread::sleep(POLL);
+            }
+            Some(_) => panic!("unexpected pipe output"),
+        }
+    }
+    assert!(desktop.running());
+    drop(stop);
+    desktop.assert_stopped();
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_operator_desktop_survives_initial_startup_and_all_cli_outcomes() {
     let desktop = tempfile::tempdir().unwrap();
     let stop = StopFixture::new(desktop.path());
@@ -348,6 +557,60 @@ fn windows_operator_desktop_survives_initial_startup_and_all_cli_outcomes() {
     publish(desktop.path(), "start", "start");
     wait_for_fixture(desktop.path(), &["ready"]);
     let desktop_child = FixtureProcess::open(descendant(desktop.path()));
+    check_cli_outcomes(|mode| {
+        assert!(
+            gui.running() && desktop_child.running(),
+            "desktop survived {mode}"
+        );
+        ping_fixture(desktop.path(), mode);
+    });
+    drop(stop);
+    gui.assert_stopped();
+    desktop_child.assert_stopped();
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_independent_desktop_survives_initial_startup_and_all_cli_outcomes() {
+    use std::os::unix::process::CommandExt;
+    let directory = tempfile::tempdir().unwrap();
+    let mut desktop = Sentinel {
+        child: fixture_command("desktop-start", directory.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+        directory: directory.path().to_path_buf(),
+    };
+    wait_for_fixture(directory.path(), &["starting"]);
+    assert!(desktop.child.try_wait().unwrap().is_none());
+    publish(directory.path(), "start", "start");
+    wait_for_fixture(directory.path(), &["ready"]);
+    let desktop_child = descendant(directory.path());
+    check_cli_outcomes(|mode| {
+        assert!(
+            desktop.child.try_wait().unwrap().is_none(),
+            "desktop survived {mode}"
+        );
+        assert!(alive(desktop_child), "desktop child survived {mode}");
+        ping_fixture(directory.path(), mode);
+    });
+    publish(directory.path(), "stop", "stop");
+    let deadline = Instant::now() + CLEANUP;
+    loop {
+        if let Some(status) = desktop.child.try_wait().unwrap() {
+            assert!(status.success(), "desktop fixture reaped its exact child");
+            break;
+        }
+        assert!(Instant::now() < deadline, "desktop fixture stop deadline");
+        thread::sleep(POLL);
+    }
+    assert_gone(desktop_child);
+}
+
+fn check_cli_outcomes(mut desktop_survived: impl FnMut(&str)) {
     for (mode, expected) in [
         ("success", None),
         ("failed", Some("cliFailed")),
@@ -368,16 +631,17 @@ fn windows_operator_desktop_survives_initial_startup_and_all_cli_outcomes() {
             &Operation::Status,
         );
         wait_for_fixture(directory.path(), &["ready"]);
+        #[cfg(windows)]
         let helper = FixtureProcess::open(descendant(directory.path()));
         publish(directory.path(), "observed", "observed");
-        if mode == "inherited" {
+        if matches!(mode, "inherited" | "success" | "failed") {
             wait_for_exit(&mut owned);
         }
         let start = Instant::now();
         let budget = if expected == Some("timeout") {
-            Duration::ZERO
+            FIXTURE_TIMEOUT
         } else {
-            CLEANUP
+            FIXTURE_IO
         };
         let result = finish_invocation(owned, start + budget, |stdout, buffer| {
             if mode == "read-error" {
@@ -386,31 +650,34 @@ fn windows_operator_desktop_survives_initial_startup_and_all_cli_outcomes() {
                 read_ready(stdout, buffer)
             }
         });
-        assert_eq!(result.as_ref().err().map(|e| e.code), expected, "{mode}");
-        assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
-        helper.assert_stopped();
-        assert!(
-            gui.running() && desktop_child.running(),
-            "desktop survived {mode}"
+        assert_eq!(
+            result.as_ref().err().map(|e| e.code),
+            expected,
+            "{mode}: {:?}",
+            result.as_ref().err()
         );
-        // Continued activity after cleanup, beyond a process-liveness claim.
-        publish(desktop.path(), "ping", mode);
-        let deadline = Instant::now() + FIXTURE_STARTUP;
-        while fs::read_to_string(desktop.path().join("pong"))
-            .ok()
-            .as_deref()
-            != Some(mode)
-        {
-            assert!(Instant::now() < deadline, "desktop responsiveness: {mode}");
-            thread::sleep(POLL);
+        if expected == Some("timeout") {
+            assert!(start.elapsed() >= budget, "positive IO deadline: {mode}");
         }
+        assert!(start.elapsed() < Duration::from_secs(6), "{mode}");
+        #[cfg(windows)]
+        helper.assert_stopped();
+        #[cfg(unix)]
+        assert_gone(descendant(directory.path()));
+        desktop_survived(mode);
     }
-    drop(stop);
-    gui.assert_stopped();
-    desktop_child.assert_stopped();
 }
 
-#[cfg(windows)]
+fn ping_fixture(directory: &Path, value: &str) {
+    // Continued activity after cleanup, beyond a process-liveness claim.
+    publish(directory, "ping", value);
+    let deadline = Instant::now() + FIXTURE_STARTUP;
+    while fs::read_to_string(directory.join("pong")).ok().as_deref() != Some(value) {
+        assert!(Instant::now() < deadline, "desktop responsiveness: {value}");
+        thread::sleep(POLL);
+    }
+}
+
 fn wait_for_exit(owned: &mut OwnedInvocation) {
     let deadline = Instant::now() + FIXTURE_STARTUP;
     while owned.exited().unwrap().is_none() {
@@ -428,8 +695,11 @@ fn windows_cli_job_contains_even_detached_descendants_without_adoption() {
         let owned = spawn_fixture("launcher-gui-timeout", directory.path(), &operation);
         wait_for_fixture(directory.path(), &["ready"]);
         let detached = FixtureProcess::open(descendant(directory.path()));
-        let result = finish_invocation(owned, Instant::now(), read_ready);
+        publish(directory.path(), "observed", "observed");
+        let start = Instant::now();
+        let result = finish_invocation(owned, start + FIXTURE_TIMEOUT, read_ready);
         assert_eq!(result.unwrap_err().code, "timeout");
+        assert!(start.elapsed() >= FIXTURE_TIMEOUT);
         detached.assert_stopped();
     }
 }
@@ -505,7 +775,6 @@ fn read_error_cleans_the_same_owned_tree_as_timeout() {
     wait_for_fixture(directory.path(), &["ready"]);
     #[cfg(windows)]
     let helper = FixtureProcess::open(descendant(directory.path()));
-    #[cfg(windows)]
     publish(directory.path(), "observed", "observed");
     let result = finish_invocation(owned, Instant::now() + Duration::from_secs(2), |_, _| {
         Err(io::Error::other("deterministic fixture IO failure"))
@@ -579,6 +848,28 @@ fn desktop_status_probe_requires_real_available_status_and_preserves_cleanup_tim
         .code,
         "desktopBlocked"
     );
+}
+
+#[test]
+fn desktop_readiness_retries_share_one_positive_budget() {
+    let budget = Duration::from_millis(250);
+    let start = Instant::now();
+    let mut previous = budget;
+    let mut probes = 0;
+    let failure = await_desktop(start + budget, |remaining| {
+        assert!(!remaining.is_zero() && remaining <= previous);
+        if probes > 0 {
+            assert!(remaining < previous);
+        }
+        previous = remaining;
+        probes += 1;
+        Err(error("cliFailed", "inert fixture still initializing"))
+    })
+    .unwrap_err();
+    assert_eq!(failure.code, "timeout");
+    assert!(probes > 0);
+    assert!(start.elapsed() >= budget);
+    assert!(start.elapsed() < budget + CLEANUP);
 }
 
 #[test]
