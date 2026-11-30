@@ -8,6 +8,12 @@ on:
     paths-ignore:
       - maco-coordination.json
   workflow_dispatch:
+    inputs:
+      windows_preview:
+        description: Build a portable Windows Workbench preview artifact (unsigned executable)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -149,6 +155,110 @@ jobs:
       - name: Test desktop shell
         if: matrix.mode == 'desktop'
         run: cargo test --locked --manifest-path "${DESKTOP_MANIFEST}" -p coding-agent-manager-desktop
+
+  windows-preview:
+    name: Windows Workbench preview
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.windows_preview &&
+      github.repository == 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+    needs: required-account-manager-gate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install repository Rust toolchain
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+      - name: Cache Windows desktop dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: windows-workbench-preview-x86_64-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Require cache to preserve checked-out source and lockfiles
+        run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+      - name: Install locked frontend dependencies
+        working-directory: account-manager
+        run: npm ci
+      - name: Build production frontend
+        working-directory: account-manager
+        run: npm run build
+      - name: Build portable Windows desktop with embedded frontend
+        # Direct Cargo build avoids installers and signing. The manifest's
+        # custom-protocol feature enables desktop and tauri/custom-protocol;
+        # generate_context! embeds the already-built ../dist, not devUrl.
+        run: >-
+          cargo build --locked --release --manifest-path "$env:DESKTOP_MANIFEST"
+          --bin coding-agent-manager --features custom-protocol
+          --target x86_64-pc-windows-msvc
+          --target-dir account-manager/src-tauri/target
+      - name: Stage executable and provenance
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commit -cne $env:GITHUB_SHA) { throw 'Source commit does not match workflow commit' }
+          git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Desktop executable is missing' }
+          if ((Get-Item -LiteralPath $exe).Length -eq 0) { throw 'Desktop executable is empty' }
+          $stage = Join-Path $env:RUNNER_TEMP 'maco-workbench-windows-preview'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $stage
+          Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          $binary = Join-Path $stage 'coding-agent-manager.exe'
+          $manifest = [ordered]@{
+            schema = 1
+            source_commit = $commit
+            source_url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$commit"
+            target = 'x86_64-pc-windows-msvc'
+            frontend = 'embedded-production'
+            unsigned = $true
+            executable = [ordered]@{
+              path = 'coding-agent-manager.exe'
+              sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+              bytes = (Get-Item -LiteralPath $binary).Length
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'preview.json') -Encoding utf8NoBOM
+          $files = @('coding-agent-manager.exe', 'LICENSE', 'NOTICE', 'preview.json')
+          $sums = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $sums | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS') -Encoding ascii
+      - name: Upload portable Windows preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maco-workbench-windows-x86_64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/maco-workbench-windows-preview/coding-agent-manager.exe
+            ${{ runner.temp }}/maco-workbench-windows-preview/LICENSE
+            ${{ runner.temp }}/maco-workbench-windows-preview/NOTICE
+            ${{ runner.temp }}/maco-workbench-windows-preview/preview.json
+            ${{ runner.temp }}/maco-workbench-windows-preview/SHA256SUMS
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
 
   required-account-manager-gate:
     name: Required account manager CI gate

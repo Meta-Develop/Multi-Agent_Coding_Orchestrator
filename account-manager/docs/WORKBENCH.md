@@ -88,6 +88,115 @@ opening a session grants neither. There is no agent launch, arbitrary executable
 selection, terminal command endpoint, remote program authority, credential export,
 deployment, listener, or publication command in this unit.
 
+## Portable Windows GUI preview
+
+The **Account Manager CI** workflow (`.github/workflows/account-manager.yml`)
+can produce an unsigned Windows x64 preview without compiling on the operator's
+machine. In the first-party `Meta-Develop/Multi-Agent_Coding_Orchestrator`
+repository, open **Actions → Account Manager CI → Run workflow**, select a
+reviewed branch/ref containing this workflow, enable **windows_preview**, and run.
+The input defaults to **false**. Pushes, PRs, and manual runs without the opt-in
+keep their existing checks and do not build or upload the preview. Forks cannot
+run the preview job. The workflow must be available on the default branch before
+GitHub offers manual dispatch.
+
+Alternatively, from PowerShell with an already authenticated GitHub CLI, dispatch
+a reviewed branch (change `main` if needed):
+
+```powershell
+$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$ref = 'main'
+gh workflow run account-manager.yml --repo $repo --ref $ref -f windows_preview=true
+if ($LASTEXITCODE -ne 0) { throw 'Dispatch failed' }
+gh run list --repo $repo --workflow account-manager.yml --event workflow_dispatch --branch $ref --limit 5
+```
+
+Select the run you just dispatched by its ref, commit, and time; its URL also
+contains the run ID. The **Windows Workbench preview** job waits for the existing
+**Required account manager CI gate**. After it succeeds, the run's **Artifacts**
+contains `maco-workbench-windows-x86_64-<full-source-commit>`, retained for seven
+days. Download and extract it, or use the following PowerShell commands. GitHub
+CLI authentication is for dispatch/download only; the preview job has only
+`contents: read`, receives no operator account data or added secrets, and does
+not launch the GUI or Orca.
+
+```powershell
+$repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+$runId = Read-Host 'Run ID from the dispatched workflow URL'
+gh run watch $runId --repo $repo --exit-status
+if ($LASTEXITCODE -ne 0) { throw 'Workflow did not succeed' }
+$sha = (gh run view $runId --repo $repo --json headSha --jq '.headSha').Trim()
+if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot read source commit' }
+$artifact = "maco-workbench-windows-x86_64-$sha"
+$out = Join-Path $PWD $artifact
+gh run download $runId --repo $repo --name $artifact --dir $out
+if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+Set-Location $out
+```
+
+The artifact contains exactly `coding-agent-manager.exe`, `LICENSE`, `NOTICE`,
+`preview.json`, and `SHA256SUMS`. The JSON records the source commit/link, target,
+embedded production frontend, unsigned status, executable size, and executable
+SHA256. `SHA256SUMS` covers the executable, license, notice, and JSON. In the
+extracted directory, verify before launching (for a browser download, set `$sha`
+to the full commit shown on the workflow run):
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$preview = Get-Content -LiteralPath .\preview.json -Raw | ConvertFrom-Json
+if ($preview.source_commit -cne $sha) { throw 'Source commit mismatch' }
+$expected = @('coding-agent-manager.exe', 'LICENSE', 'NOTICE', 'preview.json')
+$lines = @(Get-Content -LiteralPath .\SHA256SUMS)
+if ($lines.Count -ne $expected.Count) { throw 'Unexpected checksum manifest' }
+for ($i = 0; $i -lt $expected.Count; $i++) {
+  $name = $expected[$i]
+  $entry = [regex]::Match($lines[$i], '^([0-9a-f]{64})  ' + [regex]::Escape($name) + '$')
+  if (!$entry.Success) {
+    throw "Invalid checksum entry: $name"
+  }
+  $digest = $entry.Groups[1].Value
+  if ((Get-FileHash -LiteralPath $name -Algorithm SHA256).Hash.ToLowerInvariant() -cne $digest) {
+    throw "Checksum mismatch: $name"
+  }
+}
+if ((Get-FileHash -LiteralPath .\coding-agent-manager.exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preview.executable.sha256) {
+  throw 'Executable does not match preview.json'
+}
+Start-Process -FilePath .\coding-agent-manager.exe
+```
+
+Use Windows x64 with the Microsoft Edge WebView2 runtime and the MSVC runtime
+available. This is a portable executable, with no installer or bundled runtime;
+it embeds `dist` and needs no Node, Rust, development server, or frontend files on
+the operator's machine. It is unsigned, so Windows may show an unknown-publisher
+warning. The checksums detect corruption; compare the commit with the trusted
+workflow run as well. The normal desktop may write its application data; portable
+here means no installation step, not a separate data sandbox.
+
+Start the supported existing Orca installation independently. In the preview,
+open **Workbench**, select the local runtime, click **Connect**, choose a
+registered project and an existing local worktree, then click **Open session in
+Orca**. No account setup in MACO is required for this handoff. Missing or
+unsupported Orca produces the unavailable/unsupported state described above.
+Opening is an operator action; CI performs no live connection or activation.
+
+The preview builds on `windows-latest` with the repository's pinned Rust
+toolchain and Node version, `npm ci`, `npm run build`, and:
+
+```powershell
+cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin coding-agent-manager --features custom-protocol --target x86_64-pc-windows-msvc --target-dir account-manager/src-tauri/target
+```
+
+The desktop manifest is an independent Cargo workspace with its own lockfile.
+Its `custom-protocol` feature includes `desktop` and `tauri/custom-protocol`,
+embedding the production frontend from `account-manager/dist`. The output is
+`account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe`.
+Direct Cargo compilation does not run Tauri's `beforeBuildCommand`, so the
+workflow explicitly builds the frontend first. It does not invoke the installer
+bundler, change signing, install global CLI tools, create releases, or publish
+beyond this workflow artifact. Only the five named files are uploaded; no source
+tree, caches, credentials, logs, or Orca installation are packaged.
+
 ## Validation
 
 Focused native tests in `src-tauri/src/workbench_tests.rs` inject an in-process
