@@ -372,7 +372,7 @@ impl WireCapabilities {
 #[serde(untagged)]
 enum WireResult {
     Inbox(InboxObservation),
-    InboxRevision(InboxRevision),
+    InboxRevision(Box<InboxRevision>),
     Run(Box<SessionRun>),
     Questions(PlanningQuestions),
     Preview(Box<CandidatePreview>),
@@ -597,7 +597,7 @@ fn decode(
             && value.state == "submitted_unconfirmed" =>
         {
             let runs = vec![value.run.clone()];
-            inbox_revision = Some(value);
+            inbox_revision = Some(*value);
             runs
         }
         (SessionRequest::Questions { run_id: id }, Some(WireResult::Questions(value)))
