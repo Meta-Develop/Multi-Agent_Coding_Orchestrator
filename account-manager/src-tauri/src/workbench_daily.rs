@@ -2,6 +2,13 @@
 use super::*;
 use serde_json::Value;
 
+fn stale_surface() -> WorkbenchError {
+    error(
+        "staleSurface",
+        "This surface is no longer current. Refresh activity and choose it again.",
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Kind {
@@ -434,18 +441,19 @@ impl Service {
                 .iter()
                 .find(|row| row.worktree == handle && Some(row.dto.handle.as_str()) == surface)
                 .cloned()
-                .ok_or_else(stale)?;
+                .ok_or_else(stale_surface)?;
             if !retained.dto.can_return {
-                return Err(stale());
+                return Err(stale_surface());
             }
             // Re-list before navigation so a closed/reassigned tab is never
             // replaced by an index or the runtime's current active surface.
             let (rows, _) = self.inventory(handle, &tree, retained.kind)?;
-            if !rows
-                .iter()
-                .any(|row| row.native == retained.native && row.binding == retained.binding)
-            {
-                return Err(stale());
+            if !rows.iter().any(|row| {
+                row.native == retained.native
+                    && row.binding == retained.binding
+                    && row.dto.can_return
+            }) {
+                return Err(stale_surface());
             }
             Some(retained)
         } else {
@@ -467,11 +475,12 @@ impl Service {
             self.selected_tree(handle)?;
             if let Some(row) = selected.as_ref() {
                 let (rows, _) = self.inventory(handle, &tree, row.kind)?;
-                if !rows
-                    .iter()
-                    .any(|current| current.native == row.native && current.binding == row.binding)
-                {
-                    return Err(stale());
+                if !rows.iter().any(|current| {
+                    current.native == row.native
+                        && current.binding == row.binding
+                        && current.dto.can_return
+                }) {
+                    return Err(stale_surface());
                 }
             }
         }
@@ -486,7 +495,7 @@ impl Service {
                 Kind::Agent | Kind::Reference => {
                     return Ok(DailyResult {
                         outcome: "workspaceHandoff",
-                        desktop: self.desktop_status().unwrap_or_default(),
+                        desktop: self.desktop_status_after_action()?,
                         opened: None,
                         skipped: None,
                     })
@@ -571,7 +580,7 @@ impl Service {
         };
         Ok(DailyResult {
             outcome,
-            desktop: self.desktop_status().unwrap_or_default(),
+            desktop: self.desktop_status_after_action()?,
             opened,
             skipped,
         })

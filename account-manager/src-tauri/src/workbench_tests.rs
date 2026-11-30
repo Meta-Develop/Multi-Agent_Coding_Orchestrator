@@ -582,10 +582,6 @@ fn open_orca_is_explicit_and_verifies_window_then_revalidates_before_handoff() {
         Operation::Status.args(),
         ["status", "--environment", "local", "--json"]
     );
-    assert_eq!(
-        Operation::OpenOrca.args(),
-        ["open", "--environment", "local", "--json"]
-    );
 }
 
 #[test]
@@ -781,8 +777,9 @@ impl Cli for CatalogCli {
                 assert_eq!(self.tree_queries, 2);
                 activated("repo-1::C:/code/tree")
             }
-            Operation::OpenOrca => panic!("no desktop launch expected"),
-            _ => panic!("unexpected operation in catalog fixture: {operation:?}"),
+            // This catalog-only fake must also compile with other supported
+            // operation families, while refusing every unexpected request.
+            unexpected => panic!("unexpected operation in catalog fixture: {unexpected:?}"),
         }
     }
 }
@@ -879,3 +876,145 @@ mod daily_tests;
 
 #[path = "workbench_inbox_tests.rs"]
 mod inbox_tests;
+
+#[test]
+fn catalog_fixture_rejects_every_unexpected_operation() {
+    for operation in [
+        Operation::OpenOrca,
+        Operation::DailyList(daily::Kind::Terminal, "fixture".into()),
+        Operation::DailyCreate(DailyAction::CreateTerminal, "fixture".into()),
+        Operation::TerminalSwitch("fixture".into()),
+        Operation::TabSwitch("fixture".into(), "page".into()),
+    ] {
+        let mut cli = CatalogCli {
+            rows: catalog_rows(),
+            checks: 0,
+            tree_queries: 0,
+            activations: 0,
+            change_on_check: None,
+        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cli.run(Path::new("fixture"), operation)
+        }))
+        .expect_err("catalog-only fake must reject unexpected operations");
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.starts_with("unexpected operation in catalog fixture:"));
+    }
+}
+
+#[test]
+fn explicit_operator_launch_can_start_before_connecting_or_listing_projects() {
+    let mut service = with_steps(vec![
+        (Operation::Version, Ok(b"1.4.282\n".to_vec())),
+        (
+            Operation::Status,
+            json(serde_json::json!({"result": {
+                "app": {"running": false}, "runtime": {"reachable": false}
+            }})),
+        ),
+        (Operation::OpenOrca, status(Some("available"))),
+        (Operation::Status, status(Some("available"))),
+        (Operation::Projects, repos()),
+        (Operation::Status, status(Some("available"))),
+    ]);
+    let connection = service
+        .connect_action("installed", EnterAction::OpenOrca)
+        .unwrap();
+    assert_eq!(connection.desktop.window, DesktopWindow::Available);
+    assert_eq!(connection.projects.len(), 1);
+    assert!(
+        service.trees.is_empty(),
+        "startup does not activate an arbitrary worktree"
+    );
+}
+
+#[test]
+fn operator_launch_never_bypasses_version_or_blocked_window_gates() {
+    let mut wrong_version = with_steps(vec![(Operation::Version, Ok(b"1.0.0\n".to_vec()))]);
+    assert_eq!(
+        wrong_version
+            .connect_action("installed", EnterAction::OpenOrca)
+            .err()
+            .unwrap()
+            .code,
+        "unsupportedVersion"
+    );
+    let mut blocked = with_steps(vec![
+        (Operation::Version, Ok(b"1.4.282\n".to_vec())),
+        (Operation::Status, status(Some("blocked"))),
+    ]);
+    assert_eq!(
+        blocked
+            .connect_action("installed", EnterAction::OpenOrca)
+            .err()
+            .unwrap()
+            .code,
+        "desktopBlocked"
+    );
+}
+
+#[test]
+fn open_cleanup_timeout_is_preserved_without_retry_or_status_reclassification() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (
+            Operation::OpenOrca,
+            Err(error("timeout", "cleanup could not be verified")),
+        ),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let trees = service.worktrees(&connection.projects[0].handle).unwrap();
+    let failure = service
+        .enter_action(&trees[0].handle, EnterAction::OpenOrca)
+        .unwrap_err();
+    assert_eq!(failure, error("timeout", "cleanup could not be verified"));
+}
+
+#[test]
+fn post_activation_status_never_hides_unverified_cleanup() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (
+            Operation::Enter(format!("wt2:local:{IDENTITY}")),
+            activated("repo-1::C:/code/tree"),
+        ),
+        (
+            Operation::Status,
+            Err(error("timeout", "cleanup could not be verified")),
+        ),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let trees = service.worktrees(&connection.projects[0].handle).unwrap();
+    assert_eq!(
+        service.enter(&trees[0].handle).unwrap_err(),
+        error("timeout", "cleanup could not be verified")
+    );
+}
+
+#[test]
+fn failed_open_does_not_hide_timeout_from_its_classification_probe() {
+    let mut service = service(vec![
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (list_op(), trees(vec![tree(IDENTITY, "local")])),
+        (Operation::Status, status(Some("openable"))),
+        (
+            Operation::OpenOrca,
+            Err(error("cliFailed", "launch failed")),
+        ),
+        (
+            Operation::Status,
+            Err(error("timeout", "cleanup could not be verified")),
+        ),
+    ]);
+    let connection = service.connect("installed").unwrap();
+    let trees = service.worktrees(&connection.projects[0].handle).unwrap();
+    assert_eq!(
+        service
+            .enter_action(&trees[0].handle, EnterAction::OpenOrca)
+            .unwrap_err(),
+        error("timeout", "cleanup could not be verified")
+    );
+}

@@ -205,6 +205,158 @@ describe('Workbench', () => {
     ).toBe(false)
   })
 
+  it.each(['terminals', 'tabs'] as const)(
+    'refreshes stale %s without clearing selection, repeating actions, or losing keyboard focus',
+    async (section) => {
+      let listings = 0
+      const removed = {
+        handle: 'removed-surface',
+        label: 'Closed surface',
+        state: 'open',
+        active: true,
+        target: section === 'terminals' ? 'terminal' : 'browser',
+        canReturn: true,
+      }
+      const stable = {
+        ...removed,
+        handle: 'stable-surface',
+        label: 'Stable surface',
+      }
+      const snapshot = () => ({
+        desktop,
+        structuredChat: true,
+        terminalProgress: true,
+        terminals: { rows: [], error: null },
+        agents: { rows: [], error: null },
+        tabs: { rows: [], error: null },
+        references: { rows: [], error: null },
+        [section]: {
+          rows: ++listings === 1 ? [removed, stable] : [stable],
+          error: null,
+        },
+      })
+      stub({
+        workbench_daily: snapshot,
+        workbench_daily_action: () =>
+          Promise.reject({ code: 'staleSurface', message: 'FAKE-SECRET' }),
+      })
+      render(<Workbench />)
+      const user = await selectTree()
+      const stableButton = screen.getByRole('button', {
+        name: 'Return to Stable surface',
+      })
+      screen.getByRole('button', { name: 'Return to Closed surface' }).focus()
+      await user.keyboard('{Enter}')
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'surface is no longer current',
+      )
+      expect(
+        screen.queryByRole('button', { name: 'Return to Closed surface' }),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.getByRole('button', { name: 'Return to Stable surface' }),
+      ).toBe(stableButton)
+      expect(
+        screen.getByRole('button', { name: 'Refresh activity' }),
+      ).toHaveFocus()
+      expect(screen.getByLabelText('Project')).toHaveValue(project.handle)
+      expect(screen.getByLabelText('Worktree session')).toHaveValue(tree.handle)
+      expect(listings).toBe(2)
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(
+            ([command]) => command === 'workbench_daily_action',
+          ),
+      ).toHaveLength(1)
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([command]) => command === 'workbench_enter'),
+      ).toBe(false)
+      expect(document.body.innerHTML).not.toContain('FAKE-SECRET')
+    },
+  )
+
+  it.each(['action', 'refresh'])(
+    'clears a stale worktree reported by the %s instead of treating it as a closed surface',
+    async (failureAt) => {
+      let listings = 0
+      stub({
+        workbench_daily: () => {
+          if (++listings > 1) return Promise.reject({ code: 'staleSelection' })
+          return {
+            desktop,
+            structuredChat: true,
+            terminalProgress: true,
+            terminals: { rows: [], error: null },
+            agents: { rows: [], error: null },
+            tabs: { rows: [], error: null },
+            references: { rows: [], error: null },
+          }
+        },
+        workbench_daily_action: () =>
+          Promise.reject({
+            code: failureAt === 'action' ? 'staleSelection' : 'staleSurface',
+          }),
+      })
+      render(<Workbench />)
+      const user = await selectTree()
+      await user.click(screen.getByRole('button', { name: 'New terminal' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'selection is no longer current',
+      )
+      expect(screen.getByLabelText('Worktree session')).toHaveValue('')
+      expect(
+        screen.queryByRole('region', { name: 'Daily developer controls' }),
+      ).not.toBeInTheDocument()
+      expect(listings).toBe(failureAt === 'action' ? 1 : 2)
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.filter(
+            ([command]) => command === 'workbench_daily_action',
+          ),
+      ).toHaveLength(1)
+    },
+  )
+
+  it('keeps selection when stale-surface inventory refresh fails and permits an explicit refresh', async () => {
+    let listings = 0
+    stub({
+      workbench_daily: () => {
+        if (++listings === 2)
+          return Promise.reject({ code: 'cliFailed', message: 'FAKE-SECRET' })
+        return {
+          desktop,
+          structuredChat: true,
+          terminalProgress: true,
+          terminals: { rows: [], error: null },
+          agents: { rows: [], error: null },
+          tabs: { rows: [], error: null },
+          references: { rows: [], error: null },
+        }
+      },
+      workbench_daily_action: () => Promise.reject({ code: 'staleSurface' }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    await user.click(screen.getByRole('button', { name: 'New terminal' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'could not complete the request',
+    )
+    expect(screen.getByLabelText('Worktree session')).toHaveValue(tree.handle)
+    expect(
+      screen.getByText('Activity not loaded. Refresh activity to retry.'),
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Refresh activity' }))
+    expect(
+      await screen.findByRole('heading', { name: 'Terminals · 0' }),
+    ).toBeVisible()
+    expect(listings).toBe(3)
+    expect(document.body.innerHTML).not.toContain('FAKE-SECRET')
+  })
+
   it('is navigable through the normal sidebar and invokes only typed handles', async () => {
     stub({
       list_providers: () => [],
@@ -660,5 +812,74 @@ describe('Workbench', () => {
         /Activated Daily controls.*desktop window available/,
       ),
     ).toBeVisible()
+  })
+})
+
+describe('operator desktop startup', () => {
+  it('launches the selected installation explicitly before connecting and exposes desktop lifetime limits', async () => {
+    stub()
+    render(<Workbench />)
+    const user = userEvent.setup()
+    const launch = await screen.findByRole('button', {
+      name: 'Launch Orca and connect',
+    })
+    await waitFor(() => expect(launch).toBeEnabled())
+    expect(
+      screen.getByText(/Workbench does not stop it on failure or timeout/),
+    ).toBeVisible()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_connect',
+      expect.anything(),
+    )
+    await user.click(launch)
+    expect(invoke).toHaveBeenCalledWith('workbench_connect', {
+      runtimeId: runtime.id,
+      action: 'openOrca',
+    })
+    expect(await screen.findByText(/Connected · Orca 1.4.282/)).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Launch Orca and connect' }),
+    ).not.toBeInTheDocument()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_enter',
+      expect.anything(),
+    )
+  })
+
+  it('prevents duplicate startup and preserves actionable, redacted timeout feedback', async () => {
+    let rejectLaunch!: (cause: unknown) => void
+    stub({
+      workbench_connect: () =>
+        new Promise((_, reject) => {
+          rejectLaunch = reject
+        }),
+    })
+    render(<Workbench />)
+    const user = userEvent.setup()
+    const launch = await screen.findByRole('button', {
+      name: 'Launch Orca and connect',
+    })
+    await waitFor(() => expect(launch).toBeEnabled())
+    await user.click(launch)
+    expect(launch).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Connect' })).toBeDisabled()
+    await user.click(launch)
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_connect'),
+    ).toHaveLength(1)
+    await act(async () => {
+      rejectLaunch({ code: 'timeout', message: 'PRIVATE-OUTPUT' })
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /cleanup could not be verified.*desktop may remain open/,
+    )
+    expect(screen.queryByText(/PRIVATE-OUTPUT/)).not.toBeInTheDocument()
+    expect(launch).toBeEnabled()
+    expect(invoke).not.toHaveBeenCalledWith(
+      'workbench_enter',
+      expect.anything(),
+    )
   })
 })

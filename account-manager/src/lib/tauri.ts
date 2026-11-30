@@ -240,8 +240,12 @@ export function workbenchManagement(
 
 export function workbenchConnect(
   runtimeId: string,
+  action?: 'openOrca',
 ): Promise<WorkbenchConnection> {
-  return invoke<WorkbenchConnection>('workbench_connect', { runtimeId })
+  return invoke<WorkbenchConnection>('workbench_connect', {
+    runtimeId,
+    ...(action ? { action } : {}),
+  })
 }
 
 export function workbenchProjects(): Promise<WorkbenchProject[]> {

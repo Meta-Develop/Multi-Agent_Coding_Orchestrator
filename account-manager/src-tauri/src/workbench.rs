@@ -372,7 +372,7 @@ impl Operation {
             Self::Version => return vec!["--version".into()],
             Self::Accounts(operation) => return operation.args(),
             Self::Status => vec!["status".into()],
-            Self::OpenOrca => vec!["open".into()],
+            Self::OpenOrca => unreachable!("operator desktop handoff has no CLI argv"),
             Self::Projects => vec!["repo".into(), "list".into()],
             Self::Worktrees(id) => vec![
                 "worktree".into(),
@@ -454,6 +454,9 @@ impl Service {
         self.cli.run(executable, operation)
     }
     pub fn connect(&mut self, runtime_id: &str) -> Result<Connection> {
+        self.connect_action(runtime_id, EnterAction::Activate)
+    }
+    pub fn connect_action(&mut self, runtime_id: &str, action: EnterAction) -> Result<Connection> {
         self.connected = None;
         self.projects.clear();
         self.trees.clear();
@@ -475,6 +478,9 @@ impl Service {
         }
         self.connected = Some(executable);
         let result = (|| {
+            if action == EnterAction::OpenOrca {
+                self.open_desktop(true)?;
+            }
             let projects = self.projects()?;
             let desktop = self.desktop_status()?;
             Ok(Connection {
@@ -489,9 +495,60 @@ impl Service {
         }
         result
     }
+    fn open_desktop(&mut self, allow_cold_start: bool) -> Result<bool> {
+        let status = self.desktop_status()?;
+        match status.window {
+            DesktopWindow::Available => return Ok(false),
+            DesktopWindow::Blocked => return Err(desktop_blocked()),
+            DesktopWindow::Openable if status.running && status.reachable => {},
+            _ if allow_cold_start && !status.running => {},
+            _ => return Err(error("desktopUnavailable", "This runtime cannot verify a desktop opening action. Open Orca manually and reconnect.")),
+        }
+        // Explicit operator action: launch the fixed installed GUI normally.
+        // It owns its lifecycle. No CLI Open, forced profile or server stop.
+        let opened: NativeStatus = match self.call(Operation::OpenOrca) {
+            Ok(bytes) => decode(&bytes)?,
+            Err(failure) => {
+                // In particular, never replace an unverified-cleanup timeout
+                // with a blocked-window classification from a later probe.
+                if failure.code != "timeout" {
+                    match self.desktop_status() {
+                        Ok(status) if status.window == DesktopWindow::Blocked => {
+                            return Err(desktop_blocked())
+                        }
+                        Err(probe_failure) if probe_failure.code == "timeout" => {
+                            return Err(probe_failure)
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(failure);
+            }
+        };
+        let verified = self.desktop_status()?;
+        if verified.window == DesktopWindow::Blocked {
+            return Err(desktop_blocked());
+        }
+        if DesktopStatus::from(opened).window != DesktopWindow::Available
+            || verified.window != DesktopWindow::Available
+        {
+            return Err(error(
+                "desktopUnavailable",
+                "No Orca desktop window was verified. Check Orca before retrying.",
+            ));
+        }
+        Ok(true)
+    }
     fn desktop_status(&mut self) -> Result<DesktopStatus> {
         let status: NativeStatus = decode(&self.call(Operation::Status)?)?;
         Ok(status.into())
+    }
+    fn desktop_status_after_action(&mut self) -> Result<DesktopStatus> {
+        match self.desktop_status() {
+            Ok(status) => Ok(status),
+            Err(failure) if failure.code == "timeout" => Err(failure),
+            Err(_) => Ok(DesktopStatus::default()),
+        }
     }
     fn read_repos(&mut self) -> Result<Vec<RepoRow>> {
         let rows: Repos = decode(&self.call(Operation::Projects)?)?;
@@ -629,47 +686,14 @@ impl Service {
             self.surfaces.clear();
             return Err(stale());
         }
-        if action == EnterAction::OpenOrca {
-            let status = self.desktop_status()?;
-            match status.window {
-                DesktopWindow::Available => {}
-                DesktopWindow::Openable if status.running && status.reachable => {
-                    // Explicit user action only; never stop, replace, or force a
-                    // server. Orca owns opening its ordinary desktop/profile.
-                    let opened: NativeStatus = match self.call(Operation::OpenOrca) {
-                        Ok(bytes) => decode(&bytes)?,
-                        Err(failure) => {
-                            // The activation gate can become blocked after the
-                            // preflight. Classify it by official fresh status,
-                            // never by arbitrary stderr or an inferred PID.
-                            if self.desktop_status().is_ok_and(|status| {
-                                status.window == DesktopWindow::Blocked
-                            }) {
-                                return Err(desktop_blocked());
-                            }
-                            return Err(failure);
-                        }
-                    };
-                    let verified = self.desktop_status()?;
-                    if verified.window == DesktopWindow::Blocked {
-                        return Err(desktop_blocked());
-                    }
-                    if DesktopStatus::from(opened).window != DesktopWindow::Available
-                        || verified.window != DesktopWindow::Available
-                    {
-                        return Err(error("desktopUnavailable", "No Orca desktop window was verified. Check Orca before retrying."));
-                    }
-                    // Opening can move graph ownership; revalidate the instance.
-                    if !self.read_trees(&repo)?.iter().any(|row| {
-                        row.id == tree.id && row.identity == tree.identity && row.path == tree.path
-                    }) {
-                        self.trees.clear();
-        self.surfaces.clear();
-                        return Err(stale());
-                    }
-                }
-                DesktopWindow::Blocked => return Err(desktop_blocked()),
-                _ => return Err(error("desktopUnavailable", "This runtime cannot verify a desktop opening action. Open Orca manually and reconnect.")),
+        if action == EnterAction::OpenOrca && self.open_desktop(false)? {
+            // Launching may move graph ownership. Revalidate before activation.
+            if !self.read_trees(&repo)?.iter().any(|row| {
+                row.id == tree.id && row.identity == tree.identity && row.path == tree.path
+            }) {
+                self.trees.clear();
+                self.surfaces.clear();
+                return Err(stale());
             }
         }
         let identity = tree.identity.ok_or_else(invalid)?;
@@ -677,9 +701,9 @@ impl Service {
         if !activated.activated || activated.worktree_id != tree.id {
             return Err(invalid());
         }
-        // Selection succeeded even when status subsequently fails. Do not turn
-        // that into an error that invites another activation or imply a window.
-        let desktop = self.desktop_status().unwrap_or_default();
+        // Selection already succeeded. Unavailable status cannot imply a window;
+        // an execution/cleanup timeout must remain visible even after activation.
+        let desktop = self.desktop_status_after_action()?;
         Ok(Handoff {
             activated: true,
             desktop,
