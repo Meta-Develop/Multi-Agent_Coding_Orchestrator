@@ -8,6 +8,7 @@ fn nix_store_path_helper(name: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn program_visibility_sandbox(workspace_root: &Path) -> ResolvedSystemdSandbox {
     ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: workspace_root.to_path_buf(),
@@ -887,6 +888,7 @@ fn private_channel_unknown_target_never_claims_exit() {
         error: None,
     };
     let mut session = ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -948,6 +950,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     };
     // This exercises the peer guard directly, not launched-child containment.
     let session = |peer_binding| ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -2262,6 +2265,7 @@ fn protected_alias_scan_skips_read_only_roots_without_a_writable_surface() {
     // This absent root is a fail-if-traversed sentinel for an irrelevant large read-only tree.
     let irrelevant_read_only_root = temp.path().join("irrelevant-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),
@@ -2298,6 +2302,7 @@ fn protected_alias_scan_skips_disjoint_read_only_roots_when_writable_files_are_s
     // such as a whole repository mounted only so Git can read the worktree.
     let disjoint_read_only_root = temp.path().join("disjoint-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),
@@ -2346,6 +2351,7 @@ fn protected_alias_scan_ignores_special_entries_but_preserves_writable_checks() 
     let protected_file = protected_root.join("policy.md");
     fs::write(&protected_file, "policy\n").expect("protected file");
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: writable_root.clone(),
@@ -3235,6 +3241,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
     let exception = policy_root.join("docs/worker.md");
     let incoming = PathBuf::from("/run/maco/incoming");
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: workspace.clone(),
@@ -3295,6 +3302,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
 #[test]
 fn ordinary_external_codex_exact_path_properties_reject_drift() {
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: PathBuf::from("/worktree"),
@@ -4603,6 +4611,7 @@ fn isolated_root_property_requires_exact_single_read_only_root() {
 #[test]
 fn isolated_root_property_and_required_inaccessible_report_fail_closed() {
     let mut sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::CursorProviderlessOfflineUds,
         workspace_root: PathBuf::from("/view"),
@@ -4649,6 +4658,11 @@ fn isolated_root_property_and_required_inaccessible_report_fail_closed() {
         assert!(verify_isolated_host_view_property(&sandbox, &drift).is_err());
     }
     sandbox.kind = SideEffectConfinementProfileKind::StrictOfflineWorkspace;
+    verify_isolated_host_view_property(&sandbox, &properties)
+        .expect("strict isolated view uses the same verified empty root");
+    let mut strict_drift = properties.clone();
+    strict_drift.insert("ProtectSystem".into(), "strict".into());
+    assert!(verify_isolated_host_view_property(&sandbox, &strict_drift).is_err());
     sandbox.isolated_host_view = false;
     let ordinary = BTreeMap::from([
         ("ProtectSystem".to_string(), "strict".to_string()),
@@ -4734,6 +4748,7 @@ fn gemini_private_root_is_fresh_owned_exact_and_lifetime_bound_for_both_profiles
         assert_eq!(root_path.parent(), Some(runtime.path()));
 
         let mut sandbox = ResolvedSystemdSandbox {
+            public_system_aliases: Vec::new(),
             read_only_input_snapshots: Vec::new(),
             kind,
             workspace_root: PathBuf::from("/candidate"),
@@ -4970,6 +4985,7 @@ fn sandbox_scan_rejects_fifo_and_external_hardlink_alias() {
     // SAFETY: fifo_name is a valid NUL-terminated path and mode has no invalid bits.
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),

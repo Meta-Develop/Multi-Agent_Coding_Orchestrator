@@ -1,0 +1,685 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workbench operator evidence v1 components",
+  "$comment": "Component schema: reference a $defs entry. Runtime also checks UTF-8 byte limits, canonical path components, tracked files, target equality, and authenticated native evidence. This root validates the native evidence object.",
+  "$ref": "#/$defs/OperatorEvidence",
+  "$defs": {
+    "CorrectionTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "native_run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "issue_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshot_generation": {
+          "type": "string",
+          "pattern": "^sg-[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "run_id",
+        "native_run_id",
+        "attempt",
+        "issue_sha256",
+        "snapshot_generation"
+      ]
+    },
+    "OperatorEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "progress": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "source": {
+                      "const": "authenticated_checkpoint"
+                    },
+                    "assignments": {
+                      "type": "array",
+                      "maxItems": 64,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "assignment_id": {
+                            "$ref": "#/$defs/NativeEvidenceIdentifier"
+                          },
+                          "checkpoint_state": {
+                            "enum": [
+                              "completed",
+                              "pending",
+                              "uncertain"
+                            ]
+                          },
+                          "report_status": {
+                            "type": "null"
+                          }
+                        },
+                        "required": [
+                          "assignment_id",
+                          "checkpoint_state",
+                          "report_status"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "assignments"
+                  ]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "source": {
+                      "const": "authenticated_final_report"
+                    },
+                    "assignments": {
+                      "type": "array",
+                      "maxItems": 64,
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "assignment_id": {
+                            "$ref": "#/$defs/NativeEvidenceIdentifier"
+                          },
+                          "checkpoint_state": {
+                            "type": "null"
+                          },
+                          "report_status": {
+                            "anyOf": [
+                              {
+                                "enum": [
+                                  "pending",
+                                  "succeeded",
+                                  "failed",
+                                  "rejected",
+                                  "missing"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "assignment_id",
+                          "checkpoint_state",
+                          "report_status"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "source",
+                    "assignments"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "independent_review": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "assignment_id": {
+                "$ref": "#/$defs/NativeEvidenceIdentifier"
+              },
+              "auditor_id": {
+                "$ref": "#/$defs/NativeEvidenceIdentifier"
+              },
+              "qualified": {
+                "type": "boolean"
+              },
+              "status": {
+                "enum": [
+                  "pending",
+                  "succeeded",
+                  "failed",
+                  "rejected",
+                  "missing"
+                ]
+              },
+              "rejection_kind": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "implementation_defect",
+                      "evidence_quality"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outcome": {
+                "enum": [
+                  null,
+                  "accept",
+                  "reject",
+                  "procedural_failure"
+                ]
+              }
+            },
+            "required": [
+              "assignment_id",
+              "auditor_id",
+              "qualified",
+              "status",
+              "rejection_kind",
+              "outcome"
+            ],
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "qualified": {
+                      "const": true
+                    }
+                  }
+                },
+                "then": {
+                  "properties": {
+                    "outcome": {
+                      "enum": [
+                        "accept",
+                        "reject"
+                      ]
+                    }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "outcome": {
+                      "enum": [
+                        null,
+                        "procedural_failure"
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "progress",
+        "independent_review",
+        "truncated"
+      ]
+    },
+    "CheckpointDenial": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "denial_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "retryability": {
+              "const": "not_retryable"
+            },
+            "reason": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "family": {
+                  "const": "resume_checkpoint"
+                },
+                "denial": {
+                  "enum": [
+                    "integrity_failure",
+                    "unsupported_lifecycle"
+                  ]
+                }
+              },
+              "required": [
+                "family",
+                "denial"
+              ]
+            },
+            "next_safe_operation": {
+              "const": "inspect_authenticated_checkpoint"
+            }
+          },
+          "required": [
+            "version",
+            "denial_id",
+            "retryability",
+            "reason",
+            "next_safe_operation"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "denial_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "retryability": {
+              "const": "not_retryable"
+            },
+            "reason": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "family": {
+                  "const": "external_side_effect"
+                },
+                "state": {
+                  "const": "ambiguous"
+                }
+              },
+              "required": [
+                "family",
+                "state"
+              ]
+            },
+            "next_safe_operation": {
+              "const": "reconcile_external_side_effect"
+            }
+          },
+          "required": [
+            "version",
+            "denial_id",
+            "retryability",
+            "reason",
+            "next_safe_operation"
+          ]
+        }
+      ]
+    },
+    "CorrectionAvailability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "reason": {
+          "enum": [
+            "native_live_registry",
+            "no_verified_live_native_target"
+          ]
+        },
+        "assignments": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "assignment_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+              },
+              "eligible": {
+                "type": "boolean"
+              },
+              "reason": {
+                "enum": [
+                  "eligible_to_request_native_steering",
+                  "unsupported_runtime_or_role",
+                  "unverified_or_ambiguous_identity"
+                ]
+              },
+              "identity_sha256": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "assignment_id",
+              "eligible",
+              "reason",
+              "identity_sha256"
+            ]
+          }
+        }
+      },
+      "required": [
+        "available",
+        "reason",
+        "assignments"
+      ]
+    },
+    "OperatorStatusFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "snapshot_generation": {
+          "type": "string",
+          "pattern": "^sg-[0-9a-f]{64}$"
+        },
+        "correction_target": {
+          "$ref": "#/$defs/CorrectionTarget"
+        },
+        "correction": {
+          "$ref": "#/$defs/CorrectionAvailability"
+        }
+      },
+      "required": [],
+      "dependentRequired": {
+        "snapshot_generation": [
+          "correction_target",
+          "correction"
+        ],
+        "correction_target": [
+          "snapshot_generation",
+          "correction"
+        ],
+        "correction": [
+          "snapshot_generation",
+          "correction_target"
+        ]
+      }
+    },
+    "NativeOperatorFields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "resume_gate_denial": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckpointDenial"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "supported_next_action": {
+          "enum": [
+            "wait_for_native_status",
+            "resume_finalization",
+            "inspect_authenticated_checkpoint",
+            "reconcile_external_side_effect",
+            "inspect_final_report"
+          ]
+        },
+        "operator_evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperatorEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "resume_gate_denial",
+        "supported_next_action",
+        "operator_evidence"
+      ]
+    },
+    "CorrectionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "command": {
+          "enum": [
+            "correction",
+            "answer"
+          ]
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "target": {
+          "$ref": "#/$defs/CorrectionTarget"
+        }
+      },
+      "required": [
+        "version",
+        "command",
+        "run_id",
+        "assignment_id",
+        "request_id",
+        "text",
+        "target"
+      ]
+    },
+    "IssueScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "confirmed": {
+          "const": true
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 1024,
+            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./-]*$"
+          }
+        },
+        "verification_target": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "check": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "operator_policy_command"
+            },
+            "command_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "kind",
+            "command_sha256"
+          ]
+        }
+      },
+      "required": [
+        "confirmed",
+        "paths",
+        "verification_target",
+        "task"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "check"
+            ]
+          },
+          "then": {
+            "properties": {
+              "paths": {
+                "maxItems": 3
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CorrectionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "native_run_id": {
+          "type": "string",
+          "pattern": "^wb-[0-9a-f]{32}$"
+        },
+        "assignment_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "action_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "target": {
+          "$ref": "#/$defs/CorrectionTarget"
+        },
+        "state": {
+          "enum": [
+            "dispatch_uncertain",
+            "observed"
+          ]
+        },
+        "command_exit_code": {
+          "type": "integer"
+        },
+        "evidence_available": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "pending",
+            "delivered",
+            "acknowledged",
+            "refused",
+            "timed_out",
+            "lost_child",
+            "unknown"
+          ]
+        },
+        "steered": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "run_id",
+        "native_run_id",
+        "assignment_id",
+        "action_id",
+        "target",
+        "state",
+        "evidence_available",
+        "outcome",
+        "steered"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "steered": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "evidence_available": {
+                "const": true
+              },
+              "outcome": {
+                "const": "acknowledged"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "NativeEvidenceIdentifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,512}$",
+      "not": {
+        "enum": [
+          ".",
+          ".."
+        ]
+      }
+    }
+  }
+}
