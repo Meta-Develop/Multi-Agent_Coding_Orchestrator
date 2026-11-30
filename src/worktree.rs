@@ -183,10 +183,10 @@ const MAX_WORKTREE_GC_PROC_FDS: usize = 4096;
 const MAX_WORKTREE_GC_IDENTITY_ANCESTORS: usize = 128;
 #[cfg(target_os = "linux")]
 const WORKTREE_GC_PROC_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-// The total budget starts after the in-process status serializer is acquired.
+// The total budget starts after the per-worktree process serializer is acquired.
 // Queueing behind another caller in this process is not subprocess or private
 // runtime work, so it must not spend the bounded Git execution budget. Once a
-// caller is admitted, the deadline covers the global runtime lock, startup
+// caller is admitted, the deadline covers the runtime lock, startup
 // scavenging, repository/index capture, private Git setup, and Git commands.
 // Final resumable cleanup gets a separate WORKTREE_STATUS_SCAVENGE_LIMITS
 // budget while the lock stays held, even when the main deadline expires. Thus
@@ -202,7 +202,7 @@ pub const O2_LAUNCH_WORKTREE_MAX_COUNT: usize = 10;
 pub const O2_LAUNCH_ARTIFACT_KEEP_COUNT: usize = 10;
 pub const O2_LAUNCH_UNFINALIZED_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-static BOUNDED_STATUS_PROCESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+static BOUNDED_STATUS_PROCESS_LOCK: std::sync::OnceLock<BoundedStatusProcessLocks> =
     std::sync::OnceLock::new();
 
 pub(crate) enum ManagedSnapshotSpec {}

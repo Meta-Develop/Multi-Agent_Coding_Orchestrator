@@ -1316,6 +1316,8 @@ fn external_codex_writable_file_identity(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceSandboxConfig {
+    #[cfg(target_os = "linux")]
+    public_system_aliases: Vec<public_system_paths::VerifiedUsrMergeAlias>,
     workspace_root: PathBuf,
     workspace_access: WorkspaceAccess,
     visible_read_only_roots: Vec<PathBuf>,
@@ -1337,6 +1339,8 @@ struct WorkspaceSandboxConfig {
 impl WorkspaceSandboxConfig {
     fn new(workspace_root: impl Into<PathBuf>, workspace_access: WorkspaceAccess) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            public_system_aliases: Vec::new(),
             workspace_root: workspace_root.into(),
             workspace_access,
             visible_read_only_roots: Vec::new(),
@@ -1482,6 +1486,22 @@ pub struct StrictOfflineWorkspaceProfile {
 }
 
 impl StrictOfflineWorkspaceProfile {
+    /// First-party public OS inputs only. Alias destinations are fixed, verified
+    /// usr-merge pairs, never caller-supplied paths or general symlink mounts.
+    pub(crate) fn with_public_system_directories(self) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            public_system_paths::configure(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "public system view requires Linux",
+            ))
+        }
+    }
+
     pub fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
@@ -1547,6 +1567,16 @@ impl StrictOfflineWorkspaceProfile {
     #[cfg(test)]
     pub(crate) const fn isolated_host_view(&self) -> bool {
         self.config.isolated_host_view
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn workspace_access(&self) -> WorkspaceAccess {
+        self.config.workspace_access
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writable_artifact_roots(&self) -> &[PathBuf] {
+        &self.config.writable_artifact_roots
     }
 }
 
@@ -5654,6 +5684,8 @@ impl PreparedTee {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod public_system_paths;
 include!("process_runner/part2.rs");
 include!("process_runner/part3.rs");
 

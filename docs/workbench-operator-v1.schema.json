@@ -546,6 +546,23 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "check": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "operator_policy_command"
+            },
+            "command_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "kind",
+            "command_sha256"
+          ]
         }
       },
       "required": [
@@ -553,6 +570,22 @@
         "paths",
         "verification_target",
         "task"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "check"
+            ]
+          },
+          "then": {
+            "properties": {
+              "paths": {
+                "maxItems": 3
+              }
+            }
+          }
+        }
       ]
     },
     "CorrectionReceipt": {

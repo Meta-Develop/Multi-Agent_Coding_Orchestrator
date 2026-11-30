@@ -1270,6 +1270,7 @@ fn cleanup_process_tree_backend(
 
 #[cfg(target_os = "linux")]
 struct ResolvedSystemdSandbox {
+    public_system_aliases: Vec<public_system_paths::VerifiedUsrMergeAlias>,
     read_only_input_snapshots: Vec<input_snapshot::MountedInputSnapshot>,
     kind: SideEffectConfinementProfileKind,
     workspace_root: PathBuf,
@@ -1702,6 +1703,9 @@ impl ResolvedSystemdSandbox {
         }
         for binding in &self.gemini_online_read_only_file_bindings {
             binding.verify_source()?;
+        }
+        for alias in &self.public_system_aliases {
+            alias.verify()?;
         }
         for identity in &self.path_identities {
             let metadata = fs::symlink_metadata(&identity.path)?;
@@ -2837,6 +2841,31 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
             ));
         }
     }
+    let public_system_aliases = config.public_system_aliases.clone();
+    for alias in &public_system_aliases {
+        alias.verify()?;
+        if spec.side_effects.kind() != SideEffectConfinementProfileKind::StrictOfflineWorkspace
+            || !config.isolated_host_view
+            || !visible_read_only_roots.contains(&alias.source)
+            || hidden_roots
+                .iter()
+                .any(|p| alias.target.starts_with(p) || p.starts_with(&alias.target))
+            || std::iter::once(&workspace_root)
+                .chain(visible_read_write_roots.iter())
+                .chain(visible_read_write_files.iter())
+                .chain(writable_artifact_roots.iter())
+                .any(|p| {
+                    alias.target.starts_with(p)
+                        || p.starts_with(&alias.target)
+                        || alias.source.starts_with(p)
+                        || p.starts_with(&alias.source)
+                })
+        {
+            return Err(std::io::Error::other(
+                "public system alias conflicts with sandbox boundaries",
+            ));
+        }
+    }
     let mut identity_paths = vec![workspace_root.clone(), current_dir.clone()];
     identity_paths.extend(visible_read_only_roots.iter().cloned());
     identity_paths.extend(visible_read_only_files.iter().cloned());
@@ -2869,6 +2898,16 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         optional_hidden_roots: &optional_hidden_roots,
         isolated_host_view: config.isolated_host_view,
     })?;
+    for alias in &public_system_aliases {
+        let identity = capture_sandbox_path_identity(&alias.source)?;
+        mount_checks.push(SandboxMountCheck {
+            path: alias.target.clone(),
+            device: identity.device,
+            inode: identity.inode,
+            access: SandboxMountAccess::ReadOnly,
+            optional: false,
+        });
+    }
     for binding in &gemini_online_read_only_file_bindings {
         mount_checks.push(SandboxMountCheck {
             path: binding.target.clone(),
@@ -2925,6 +2964,7 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         (check.device, check.inode) = snapshot.identity()?;
     }
     let sandbox = ResolvedSystemdSandbox {
+        public_system_aliases,
         read_only_input_snapshots,
         kind: spec.side_effects.kind(),
         workspace_root,
@@ -3413,7 +3453,11 @@ fn apply_systemd_sandbox_properties(
     // Both its effective properties and the actual tmpfs root are verified before release.
     command.arg(
         if sandbox.isolated_host_view
-            && sandbox.kind == SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+            && matches!(
+                sandbox.kind,
+                SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                    | SideEffectConfinementProfileKind::StrictOfflineWorkspace
+            )
         {
             "--property=ProtectSystem=no"
         } else {
@@ -3569,6 +3613,19 @@ fn apply_systemd_sandbox_properties(
         });
     }
 
+    for alias in &sandbox.public_system_aliases {
+        command
+            .arg(systemd_path_binding_property(
+                "BindReadOnlyPaths=",
+                &alias.source,
+                &alias.target,
+            ))
+            .arg(systemd_path_property(
+                "ReadOnlyPaths=",
+                &alias.target,
+                false,
+            ));
+    }
     for root in &sandbox.visible_read_only_roots {
         command
             .arg(systemd_path_property("BindReadOnlyPaths=", root, false))
@@ -3797,6 +3854,19 @@ fn verify_systemd_sandbox_properties(
             )?;
         }
     }
+    for alias in &sandbox.public_system_aliases {
+        require_property_path_binding(
+            "BindReadOnlyPaths",
+            property_value(properties, "BindReadOnlyPaths")?,
+            &alias.source,
+            &alias.target,
+        )?;
+        require_property_path(
+            "ReadOnlyPaths",
+            property_value(properties, "ReadOnlyPaths")?,
+            &alias.target,
+        )?;
+    }
     for root in &sandbox.visible_read_only_roots {
         require_property_path(
             "BindReadOnlyPaths",
@@ -3914,6 +3984,12 @@ fn verify_exact_systemd_path_properties(
             .iter()
             .map(|binding| binding.target.clone()),
     );
+    read_only.extend(
+        sandbox
+            .public_system_aliases
+            .iter()
+            .map(|a| a.target.clone()),
+    );
     read_only.extend(sandbox.exact_writable_file_parents());
     let mut read_only_bindings = sandbox
         .visible_read_only_roots
@@ -3933,6 +4009,12 @@ fn verify_exact_systemd_path_properties(
             .gemini_online_read_only_file_bindings
             .iter()
             .map(|binding| (binding.source.clone(), binding.target.clone())),
+    );
+    read_only_bindings.extend(
+        sandbox
+            .public_system_aliases
+            .iter()
+            .map(|a| (a.source.clone(), a.target.clone())),
     );
     let mut read_write = sandbox
         .visible_read_write_roots
@@ -4005,8 +4087,11 @@ fn verify_isolated_host_view_property(
         |value| {
             value
                 == if sandbox.isolated_host_view
-                    && sandbox.kind
-                        == SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                    && matches!(
+                        sandbox.kind,
+                        SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                            | SideEffectConfinementProfileKind::StrictOfflineWorkspace
+                    )
                 {
                     "no"
                 } else {
