@@ -375,9 +375,18 @@ describe('Sessions operator workflow', () => {
     expect(
       within(dialog).getByText(/Cancellation does not undo side effects/),
     ).toBeVisible()
-    await user.click(
+    expect(
       within(dialog).getByRole('button', { name: 'Keep running' }),
+    ).toHaveFocus()
+    await user.keyboard('{Escape}')
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Cancel session' }),
+      ).toHaveFocus(),
     )
+    expect(requests().some((r) => r.command === 'cancel')).toBe(false)
+    await user.click(screen.getByRole('button', { name: 'Cancel session' }))
+    await user.click(screen.getByRole('button', { name: 'Keep running' }))
     expect(requests().some((r) => r.command === 'cancel')).toBe(false)
     await user.click(screen.getByRole('button', { name: 'Cancel session' }))
     await user.click(

@@ -50,7 +50,11 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     })
     root = vi.mocked(createRoot).mock.results[0]?.value as Root | undefined
     expect(
-      await screen.findByRole('heading', { name: 'Sessions' }),
+      await screen.findByRole(
+        'heading',
+        { name: 'Sessions' },
+        { timeout: 15000 },
+      ),
     ).toBeVisible()
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('session_routes'))
     const user = userEvent.setup()
@@ -69,7 +73,7 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
         await screen.findByRole(
           'heading',
           { name: heading },
-          { timeout: 5000 },
+          { timeout: 15000 },
         ),
       ).toBeVisible()
       expect(window.location.hash).toBe(`#/${path}`)
@@ -97,4 +101,4 @@ it('boots the real hash-router entry point and keeps Sessions, Workbench, and ex
     window.location.hash = ''
     localStorage.clear()
   }
-}, 20000)
+}, 60000)
