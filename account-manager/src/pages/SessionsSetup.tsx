@@ -20,6 +20,12 @@ export default function SessionsSetup({
 }) {
   const [repo, setRepo] = useState('')
   const [scope, setScope] = useState('')
+  const [options, setOptions] = useState({
+    maco: '',
+    validation_policy: '',
+    apply_branch: '',
+    inbox_project_root: '',
+  })
   const [preview, setPreview] = useState<SetupResult | null>(null)
   const [prepared, setPrepared] = useState(false)
   const alive = useRef(true)
@@ -30,7 +36,19 @@ export default function SessionsSetup({
     }
   }, [])
   const valid =
-    repo.startsWith('/') && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope)
+    repo.startsWith('/') &&
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope) &&
+    (!options.maco || options.maco.startsWith('/')) &&
+    (!options.validation_policy || options.validation_policy.startsWith('/')) &&
+    (!options.apply_branch ||
+      /^workbench\/[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(
+        options.apply_branch,
+      )) &&
+    (!options.inbox_project_root ||
+      /^[A-Za-z]:[\\/]/.test(options.inbox_project_root))
+  const selectedOptions = Object.fromEntries(
+    Object.entries(options).filter(([, value]) => value !== ''),
+  )
   return (
     <section
       className="mt-4 border-t border-border-subtle pt-4"
@@ -51,7 +69,7 @@ export default function SessionsSetup({
           setPrepared(false)
           void perform(async () => {
             const result = await setupSessionProject(
-              { repo, github_repo: scope },
+              { repo, github_repo: scope, ...selectedOptions },
               route,
             )
             if (alive.current) setPreview(result)
@@ -86,6 +104,56 @@ export default function SessionsSetup({
             }}
           />
         </label>
+        <p className="mt-3 text-sm">
+          Optional choices require your explicit review. Leave them empty to use
+          existing bindings or defaults. Inbox mapping and apply are disabled
+          for a new binding unless selected. The validation policy must already
+          be trusted and outside this repository; setup never runs its commands.
+          Use a physical installed MACO path if fixed locations are symlinks;
+          setup does not install or relink executables.
+        </p>
+        {(
+          [
+            [
+              'maco',
+              'Installed MACO executable (optional)',
+              '/nix/store/.../bin/maco',
+            ],
+            [
+              'validation_policy',
+              'Trusted validation policy path (optional)',
+              '/home/operator/policies/validation.json',
+            ],
+            [
+              'apply_branch',
+              'Authorized apply target (optional)',
+              'workbench/integration',
+            ],
+            [
+              'inbox_project_root',
+              'Windows Inbox repository coordinate (optional)',
+              'C:\\Projects\\Project',
+            ],
+          ] as const
+        ).map(([key, name, placeholder]) => (
+          <label key={key} className="mt-3 block text-sm">
+            {name}
+            <input
+              className="field mt-1"
+              value={options[key]}
+              disabled={disabled}
+              placeholder={placeholder}
+              onChange={(event) => {
+                setOptions((current) => ({
+                  ...current,
+                  [key]: event.target.value,
+                }))
+                setPreview(null)
+                setPrepared(false)
+              }}
+            />
+          </label>
+        ))}
         <button className="btn mt-3" disabled={disabled || !valid}>
           Preview project setup
         </button>
@@ -105,6 +173,12 @@ export default function SessionsSetup({
                 ['Repository', preview.repo],
                 ['GitHub scope', preview.github_repo],
                 ['Installed MACO', preview.maco],
+                ['Validation policy', preview.validation_policy ?? 'Disabled'],
+                ['Authorized apply target', preview.apply_branch ?? 'Disabled'],
+                [
+                  'Windows Inbox repository coordinate',
+                  preview.inbox_project_root ?? 'Disabled',
+                ],
                 ['Persistent entry', preview.user_entry],
                 ['Configuration', preview.config],
                 ['Session data', preview.data],
@@ -126,7 +200,21 @@ export default function SessionsSetup({
               if (disabled) return
               void perform(async () => {
                 const result = await setupSessionProject(
-                  { repo, github_repo: scope, confirm: preview.preview_id },
+                  {
+                    repo: preview.repo,
+                    github_repo: preview.github_repo,
+                    maco: preview.maco,
+                    ...(preview.validation_policy != null && {
+                      validation_policy: preview.validation_policy,
+                    }),
+                    ...(preview.apply_branch != null && {
+                      apply_branch: preview.apply_branch,
+                    }),
+                    ...(preview.inbox_project_root != null && {
+                      inbox_project_root: preview.inbox_project_root,
+                    }),
+                    confirm: preview.preview_id,
+                  },
                   route,
                 )
                 if (!alive.current) return

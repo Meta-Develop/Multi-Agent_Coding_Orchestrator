@@ -631,12 +631,23 @@ print(json.dumps(body))
         let state = SessionState::new(discovery.clone(), Some(temp.path().join("route.json")));
         let choices = state.discover().unwrap();
         let route = choices.routes[0].route.clone();
+        let policy = temp.path().join("validation.json");
+        std::fs::write(&policy, br#"{"version":1,"commands":["false"]}"#).unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut request = SetupRequest {
             repo: repo.to_str().unwrap().into(),
             github_repo: "Example/Project".into(),
             confirm: None,
+            maco: Some(maco.to_str().unwrap().into()),
+            validation_policy: Some(policy.to_str().unwrap().into()),
+            apply_branch: Some("workbench/integration".into()),
+            inbox_project_root: Some(r"C:\Projects\Project".into()),
         };
         let preview = setup(request.clone(), route.clone(), &state).unwrap();
+        assert_eq!(preview.maco, request.maco.clone().unwrap());
+        assert_eq!(preview.validation_policy, request.validation_policy);
+        assert_eq!(preview.apply_branch, request.apply_branch);
+        assert_eq!(preview.inbox_project_root, request.inbox_project_root);
         let prepared_root = home.join(".local/share/maco/workbench");
         assert!(!prepared_root.exists(), "preview must not install");
         assert!(

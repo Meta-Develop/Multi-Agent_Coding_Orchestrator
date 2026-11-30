@@ -13,9 +13,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 import zipfile
+import zipimport
 
 
 SCRIPTS = Path(__file__).absolute().parents[1]
@@ -66,6 +68,16 @@ else:
         self.maco.chmod(0o700)
         self.bundle = self.base / "maco-workbench.pyz"
         PACKAGE.build(self.bundle)
+        # Exercise the built artifact's actual merged Service and entry, rather
+        # than a substitute Service or a hand-maintained argument namespace.
+        importer = zipimport.zipimporter(str(self.bundle))
+        packaged_service = types.ModuleType("workbench_session")
+        exec(importer.get_code("workbench_session"), packaged_service.__dict__)
+        self.start_patch(patch.dict(sys.modules, {"workbench_session": packaged_service}))
+        packaged_prepare = types.ModuleType("packaged_prepare")
+        exec(importer.get_code("__main__"), packaged_prepare.__dict__)
+        self.start_patch(patch.object(sys.modules[__name__], "SERVICE", packaged_service))
+        self.start_patch(patch.object(sys.modules[__name__], "PREPARE", packaged_prepare))
         self.args = ["prepare", "--repo", str(self.repo), "--github-repo", "Example/Project", "--maco", str(self.maco)]
         self.calls = []
         self.linger = "yes"
@@ -121,6 +133,176 @@ else:
         response = self.request(argv)
         self.assertFalse(response["ok"], response)
         self.assertEqual(response["error"]["code"], code, response)
+
+    def gui(self, request):
+        raw, provenance = PACKAGE.bundle(PACKAGE.sources())
+        output = io.StringIO()
+        code = PREPARE.gui_main(request, raw, provenance, output)
+        response = json.loads(output.getvalue())
+        self.assertEqual(code == 0, response["ok"], response)
+        return response
+
+    def policy(self):
+        policy = self.base / "validation.json"
+        # Would leave a marker if any setup path executed validation.
+        policy.write_text(json.dumps({"version": 1, "commands": ["touch " + str(self.base / "RAN")]}))
+        policy.chmod(0o600)
+        return policy
+
+    def archive_list(self, service_id):
+        # Execute the unchanged installed zipapp in a fresh isolated Python.
+        # Substitute passwd home and the sandbox's remapped administrator UID.
+        # Service construction, parser, dispatch and all archive bytes are real.
+        harness = """import os,pwd,runpy,sys,types,zipimport
+entry, home = sys.argv[1:]
+pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=home)
+service = types.ModuleType('workbench_session')
+exec(zipimport.zipimporter(entry).get_code('workbench_session'), service.__dict__)
+service.ADMIN_UID = os.stat('/').st_uid
+sys.modules['workbench_session'] = service
+sys.argv = [entry]
+runpy.run_path(entry, run_name='__main__')
+"""
+        result = subprocess.run(["/usr/bin/python3", "-I", "-c", harness,
+            str(self.root / PREPARE.ENTRY), str(self.user_home)],
+            input=json.dumps({"version": 1, "command": "list", "expected_service_id": service_id}),
+            capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        response = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 0, (response, result.stderr))
+        self.assertEqual(response["service_id"], service_id)
+        self.assertEqual(response["result"]["runs"], [])
+        return response
+
+    def test_explicit_choices_preview_confirm_and_archive_reconnect_have_identical_scopes(self):
+        policy = self.policy()
+        # A fixed-location symlink remains refused; the explicitly selected
+        # physical executable is never resolved, installed or relinked.
+        fixed = self.user_home / ".local/bin/maco"
+        fixed.parent.mkdir(parents=True)
+        fixed.symlink_to(self.maco)
+        request = {"repo": str(self.repo), "github_repo": "Example/Project"}
+        self.assertEqual(self.gui(request)["error"]["code"], "symlink_refused")
+        request.update(maco=str(self.maco), validation_policy=str(policy),
+                       apply_branch="workbench/integration", inbox_project_root=r"C:\Projects\Project")
+        before_home, before_repo = snapshot(self.user_home), snapshot(self.repo)
+        preview = self.gui(request)
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(snapshot(self.user_home), before_home)
+        self.assertEqual(snapshot(self.repo), before_repo)
+        for key in ("maco", "validation_policy", "apply_branch", "inbox_project_root"):
+            self.assertEqual(preview["result"][key], request[key])
+        request["confirm"] = preview["result"]["preview_id"]
+        confirmed = self.gui(request)
+        self.assertTrue(confirmed["ok"], confirmed)
+        before = snapshot(self.root)
+        self.archive_list(confirmed["result"]["service_id"])
+        # Empty optional inputs on reconnect retain the already reviewed domain.
+        reconnect = self.gui({"repo": str(self.repo), "github_repo": "Example/Project"})
+        self.assertTrue(reconnect["ok"], reconnect)
+        self.assertEqual(reconnect["result"]["preview_id"], request["confirm"])
+        repeated = self.gui(request)
+        self.assertEqual(repeated["result"]["service_id"], confirmed["result"]["service_id"])
+        self.assertFalse(repeated["result"]["writes"])
+        saved = SERVICE.decode(PREPARE.read_private(self.root / PREPARE.SETTINGS))
+        args = PREPARE.service_args(saved)
+        self.assertEqual(args.inbox_project_root, request["inbox_project_root"])
+        self.assertEqual(args.validation_policy, str(policy))
+        self.assertEqual(args.apply_branch, request["apply_branch"])
+        for name, value in (("apply_branch", "workbench/other"),
+                            ("inbox_project_root", r"D:\Other")):
+            changed = {**request, name: value}
+            self.assertEqual(self.gui(changed)["error"]["code"], "already_bound")
+        self.assertEqual(snapshot(self.root), before)
+        self.assertFalse((self.base / "RAN").exists())
+
+    def test_policy_drift_between_preview_confirm_and_after_binding_fails_closed(self):
+        policy = self.policy()
+        self.args += ["--validation-policy", str(policy)]
+        preview = self.request()["result"]["preview_id"]
+        original = policy.read_bytes()
+        policy.write_bytes(original + b"\n")
+        self.error("stale_preview", self.args + ["--confirm", preview])
+        self.assertFalse(self.root.exists())
+        policy.write_bytes(original)
+        self.prepared()
+        before = snapshot(self.root)
+        policy.write_bytes(original + b"\n")
+        self.error("stale_identity", [])
+        self.assertEqual(snapshot(self.root), before)
+        policy.write_bytes(original)
+        replaced = self.base / "replaced.json"
+        replaced.write_bytes(original)
+        replaced.chmod(0o600)
+        replaced.replace(policy)
+        self.error("stale_identity", [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_previous_binding_without_optional_fields_keeps_default_service_identity(self):
+        old_sources = PACKAGE.sources()
+        old_sources["workbench-prepare.py"] += b"\n# Previously published package revision.\n"
+        old_raw, _ = PACKAGE.bundle(old_sources)
+        self.bundle.write_bytes(old_raw)
+        self.prepared()
+        saved = SERVICE.decode(PREPARE.read_private(self.root / PREPARE.SETTINGS))
+        for name in ("validation_policy", "apply_branch", "inbox_project_root"):
+            self.assertNotIn(name, saved["binding"])
+            self.assertIsNone(getattr(PREPARE.service_args(saved), name))
+        listed = self.request([], '{"version":1,"command":"list"}')
+        before = snapshot(self.root)
+        self.archive_list(listed["service_id"])
+        preview = self.gui({"repo": str(self.repo), "github_repo": "Example/Project"})
+        self.assertTrue(preview["ok"], preview)
+        self.assertIsNone(preview["result"]["inbox_project_root"])
+        repeated = self.gui({"repo": str(self.repo), "github_repo": "Example/Project",
+                             "confirm": preview["result"]["preview_id"]})
+        self.assertTrue(repeated["ok"], repeated)
+        self.assertFalse(repeated["result"]["writes"])
+        self.assertEqual(repeated["result"]["service_id"], listed["service_id"])
+        self.assertEqual((self.root / PREPARE.ENTRY).read_bytes(), old_raw)
+        # Adding authorization to a previous binding requires reconciliation,
+        # never an in-place adoption, even when the policy is valid.
+        policy = self.policy()
+        self.error("already_bound", self.args + ["--validation-policy", str(policy)])
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_optional_inputs_require_physical_trusted_outside_paths_and_exact_scopes(self):
+        policy = self.policy()
+        for flag, value in (("--apply-branch", "main"), ("--inbox-project-root", "relative"),
+                            ("--inbox-project-root", r"C:\Projects\..\Other"),
+                            ("--validation-policy", str(policy) + "/.")):
+            self.assertFalse(self.request(self.args + [flag, value])["ok"])
+        project_policy = self.repo / "policy.json"
+        project_policy.write_bytes(policy.read_bytes())
+        self.error("project_path_refused", self.args + ["--validation-policy", str(project_policy)])
+        policy.chmod(0o666)
+        self.error("unsafe_file", self.args + ["--validation-policy", str(policy)])
+        policy.chmod(0o600)
+        link = self.base / "policy-link.json"
+        link.symlink_to(policy)
+        self.error("symlink_refused", self.args + ["--validation-policy", str(link)])
+        self.assertFalse(self.root.exists())
+
+    def test_gui_explicit_executable_refuses_unsafe_paths_and_probes_live_help(self):
+        request = {"repo": str(self.repo), "github_repo": "Example/Project", "maco": str(self.maco)}
+        for value, code in (("relative/maco", "unsafe_path"),
+                            (str(self.maco) + "/", "unsafe_path")):
+            self.assertEqual(self.gui({**request, "maco": value})["error"]["code"], code)
+        in_project = self.repo / "maco"
+        in_project.write_bytes(self.maco.read_bytes())
+        in_project.chmod(0o700)
+        self.assertEqual(self.gui({**request, "maco": str(in_project)})["error"]["code"], "project_path_refused")
+        self.maco.chmod(0o777)
+        self.assertEqual(self.gui(request)["error"]["code"], "unsafe_file")
+        self.maco.chmod(0o700)
+        linked_dir = self.base / "linked"
+        linked_dir.symlink_to(self.base, target_is_directory=True)
+        self.assertEqual(self.gui({**request, "maco": str(linked_dir / "maco")})["error"]["code"], "unsafe_path")
+        self.maco.write_text("#!/bin/sh\nprintf 'unsupported old help\\n'\n")
+        self.calls.clear()
+        self.assertEqual(self.gui(request)["error"]["code"], "native_unsupported")
+        self.assertIn([str(self.maco), "--help"], self.calls)
+        self.assertFalse(self.root.exists())
 
     def test_real_dry_setup_confirmation_duplicate_and_readonly_list(self):
         before_home, before_repo = snapshot(self.user_home), snapshot(self.repo)

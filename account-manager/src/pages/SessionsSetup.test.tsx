@@ -3,7 +3,11 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import Sessions from './Sessions'
-import { savePending, type SetupResult } from '@/lib/sessions'
+import {
+  savePending,
+  type SetupRequest,
+  type SetupResult,
+} from '@/lib/sessions'
 
 const route = { handle: 'installed-wsl' }
 const binding = {
@@ -26,9 +30,11 @@ const preview: SetupResult = {
   binding: null,
 }
 let wrong = false
+let selected: Partial<SetupResult> = {}
 beforeEach(() => {
   localStorage.clear()
   wrong = false
+  selected = {}
   vi.mocked(invoke).mockReset()
   vi.mocked(invoke).mockImplementation(async (name, args) => {
     if (name === 'session_routes')
@@ -46,7 +52,7 @@ beforeEach(() => {
         remote: 'unavailable',
       }
     if (name === 'session_setup') {
-      const request = (args as { request: { confirm?: string } }).request
+      const request = (args as { request: SetupRequest }).request
       if (wrong)
         throw {
           code: 'repository_mismatch',
@@ -54,8 +60,8 @@ beforeEach(() => {
           ambiguous: false,
         }
       return request.confirm
-        ? { ...preview, prepared: true, writes: true, binding }
-        : preview
+        ? { ...preview, ...selected, prepared: true, writes: true, binding }
+        : { ...preview, ...selected }
     }
     if (name === 'session_request')
       return {
@@ -161,6 +167,88 @@ it('requires another preview after project edits or route changes, and refuses m
   expect(screen.getByLabelText('Existing Linux repository path')).toHaveValue(
     '',
   )
+})
+it('reviews explicit installed executable and authorization scopes and confirms those exact choices', async () => {
+  selected = {
+    maco: '/nix/store/existing/bin/maco',
+    validation_policy: '/home/operator/policies/validation.json',
+    apply_branch: 'workbench/integration',
+    inbox_project_root: 'C:\\Projects\\Project',
+  }
+  render(<Sessions />)
+  const user = await fill()
+  for (const [label, key] of [
+    ['Installed MACO executable (optional)', 'maco'],
+    ['Trusted validation policy path (optional)', 'validation_policy'],
+    ['Authorized apply target (optional)', 'apply_branch'],
+    ['Windows Inbox repository coordinate (optional)', 'inbox_project_root'],
+  ] as const) {
+    await user.type(screen.getByLabelText(label), selected[key]!)
+  }
+  await user.click(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  )
+  await screen.findByRole('region', { name: 'Project setup preview' })
+  expect(invoke).toHaveBeenLastCalledWith('session_setup', {
+    route,
+    request: {
+      repo: preview.repo,
+      github_repo: preview.github_repo,
+      ...selected,
+    },
+  })
+  for (const value of Object.values(selected))
+    expect(screen.getByText(value as string)).toBeInTheDocument()
+  await user.click(
+    screen.getByRole('button', { name: 'Confirm project setup' }),
+  )
+  await screen.findByText(
+    'Project prepared; sessions loaded from its verified service.',
+  )
+  expect(invoke).toHaveBeenCalledWith('session_setup', {
+    route,
+    request: {
+      repo: preview.repo,
+      github_repo: preview.github_repo,
+      ...selected,
+      confirm: preview.preview_id,
+    },
+  })
+  await user.type(
+    screen.getByLabelText('Authorized apply target (optional)'),
+    'changed',
+  )
+  expect(
+    screen.queryByRole('button', { name: 'Confirm project setup' }),
+  ).not.toBeInTheDocument()
+})
+it('shows previous optional bindings in preview and carries them into confirmation', async () => {
+  selected = {
+    apply_branch: 'workbench/previous',
+    inbox_project_root: 'D:\\Old Project',
+  }
+  render(<Sessions />)
+  const user = await fill()
+  await user.click(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  )
+  await screen.findByText('workbench/previous')
+  await user.click(
+    screen.getByRole('button', { name: 'Confirm project setup' }),
+  )
+  await screen.findByText(
+    'Project prepared; sessions loaded from its verified service.',
+  )
+  expect(invoke).toHaveBeenCalledWith('session_setup', {
+    route,
+    request: {
+      repo: preview.repo,
+      github_repo: preview.github_repo,
+      maco: preview.maco,
+      ...selected,
+      confirm: preview.preview_id,
+    },
+  })
 })
 it('preserves unresolved start recovery and prevents setup from changing its installation', async () => {
   savePending(

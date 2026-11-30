@@ -99,8 +99,8 @@ def optional_private(path):
         return None
 
 
-def package_bytes():
-    path = service.safe_path(sys.argv[0])
+def package_bytes(path=None):
+    path = service.safe_path(sys.argv[0] if path is None else path)
     service.identity(path)
     with open(path, "rb") as stream:
         raw = stream.read(service.MAX_BYTES + 1)
@@ -268,6 +268,48 @@ def config_selection(args, root, repo):
             "runtime": selected["path"], "state_root": value["state_root"], "directories": directories}
 
 
+def optional_selection(args, repo):
+    """Read explicit operator choices; validation commands are never run here."""
+    selected = {}
+    if args.apply_branch is not None:
+        require(re.fullmatch(r"workbench/[A-Za-z0-9][A-Za-z0-9_-]{0,99}", args.apply_branch),
+                "invalid_config", "Apply target must be an explicit workbench/<token> branch.")
+        selected["apply_branch"] = args.apply_branch
+    if args.inbox_project_root is not None:
+        coordinate = args.inbox_project_root
+        require(re.fullmatch(r"[A-Za-z]:[\\/][A-Za-z0-9_ .\\/-]{1,4093}", coordinate)
+                and all(p not in ("", ".", "..") for p in re.split(r"[\\/]", coordinate[3:])),
+                "invalid_config", "Select an exact absolute Windows Inbox repository coordinate.")
+        selected["inbox_project_root"] = coordinate
+    if args.validation_policy is not None:
+        path = outside(args.validation_policy, repo)
+        pin = service.identity(path)
+        parent = service.directory(path.parent, trusted=True)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(service.MAX_BYTES + 1)
+        require(len(raw) <= service.MAX_BYTES and hashlib.sha256(raw).hexdigest() == pin["sha256"],
+                "invalid_config", "Validation policy changed or exceeded its limit.")
+        policy = service.decode(raw)
+        require(isinstance(policy, dict) and set(policy) == {"version", "commands"}
+                and type(policy["version"]) is int and policy["version"] == 1
+                and isinstance(policy["commands"], list) and 0 < len(policy["commands"]) <= 8
+                and all(isinstance(c, str) and c.strip() and "\0" not in c and len(c.encode()) <= 4096
+                        for c in policy["commands"]),
+                "invalid_config", "Validation policy requires version 1 and 1 to 8 known commands.")
+        selected["validation_policy"] = pin
+    return selected
+
+
+def verify_policy(binding, code):
+    if "validation_policy" in binding:
+        require(service.identity(binding["validation_policy"]["path"]) == binding["validation_policy"],
+                code, "Selected validation policy identity changed; preserve the existing binding.")
+
+
 def inspect(args, package=None):
     operator()
     scope = service.validate_scope(args.github_repo).casefold()
@@ -286,6 +328,7 @@ def inspect(args, package=None):
     desired = {"version": 1, "uid": os.getuid(), "repository": repository,
                "maco": maco_pin, "config": selection, "root": str(root),
                "package_sha256": hashlib.sha256(raw).hexdigest(), "provenance": provenance}
+    desired.update(optional_selection(args, repo))
     # The token binds verification results, including actual installed tool IDs.
     # It deliberately excludes whether our own files already exist, so repeating
     # the exact successful confirmation is idempotent.
@@ -294,6 +337,7 @@ def inspect(args, package=None):
         current = optional_private(root / SETTINGS)
         if current is not None:
             saved = service.decode(current)
+            verify_policy(saved["binding"], "stale_identity")
             require(saved["binding"] == desired, "already_bound",
                     "This Linux user already has a different prepared binding. Preserve and reconcile its state explicitly.")
             verify_prepared(root, saved)
@@ -359,6 +403,7 @@ def verify_prepared(root, saved):
     require(type(binding["version"]) is int and binding["version"] == 1
             and binding["uid"] == os.getuid() and binding["root"] == str(root),
             "stale_identity", "Prepared operator or location changed.")
+    verify_policy(binding, "stale_identity")
     for name, facts in saved["directories"].items():
         require(name in ("state", "claims", "runtime")
                 and check_directory(root / name, private=True) == facts,
@@ -394,6 +439,7 @@ def verify_prepared(root, saved):
 def confirm(binding, raw):
     root = Path(binding["root"])
     repo = binding["repository"]
+    verify_policy(binding, "stale_preview")
     require(service.repository_facts(repo["path"], repo["github_repo"], repo["gitdir"]) == repo
             and service.identity(binding["maco"]["path"], executable=True) == binding["maco"],
             "stale_preview", "Selected repository or installed MACO changed before confirmation.")
@@ -427,6 +473,8 @@ def confirm(binding, raw):
             # uses the verified repo binding and creates no registry/domain.
             instance = service.Service(service_args(saved))
             try:
+                require(instance.binding.get("validation_policy") == binding.get("validation_policy"),
+                        "stale_preview", "Validation policy changed before service initialization.")
                 instance.binding["repository"] = binding["repository"]
                 instance.load()
                 instance.service_identity()
@@ -440,11 +488,17 @@ def confirm(binding, raw):
 
 def service_args(saved):
     binding = saved["binding"]
-    return argparse.Namespace(repo=binding["repository"]["path"],
-        github_repo=binding["repository"]["github_repo"], maco=binding["maco"]["path"],
-        state_dir=str(Path(binding["root"]) / "state"), machine_global_config=binding["config"]["path"],
-        machine_global_runtime_root_id=binding["config"]["root_id"],
-        validation_policy=None, apply_branch=None)
+    argv = ["--repo", binding["repository"]["path"],
+            "--github-repo", binding["repository"]["github_repo"], "--maco", binding["maco"]["path"],
+            "--state-dir", str(Path(binding["root"]) / "state"),
+            "--machine-global-config", binding["config"]["path"],
+            "--machine-global-runtime-root-id", binding["config"]["root_id"]]
+    for name in ("validation_policy", "apply_branch", "inbox_project_root"):
+        if name in binding:
+            value = binding[name]["path"] if name == "validation_policy" else binding[name]
+            argv += ["--" + name.replace("_", "-"), value]
+    # Use the actual merged Service parser, including defaults for optional args.
+    return service.parser().parse_args(argv)
 
 
 def serve(stdin, stdout):
@@ -470,25 +524,35 @@ def gui_main(request, raw, provenance, stdout=None):
     stdout = stdout or sys.stdout
     try:
         operator()
-        require(set(request) <= {"repo", "github_repo", "confirm"}
-                and all(isinstance(request.get(k), str) for k in ("repo", "github_repo")),
-                "invalid_setup", "Only an existing project and exact GitHub scope are accepted.")
+        choices = ("maco", "validation_policy", "apply_branch", "inbox_project_root")
+        require(set(request) <= {"repo", "github_repo", "confirm", *choices}
+                and all(isinstance(request.get(k), str) for k in ("repo", "github_repo"))
+                and all(request.get(k) is None or isinstance(request[k], str) for k in choices),
+                "invalid_setup", "Select an existing project, exact GitHub scope and optional explicit installed inputs.")
         root = home() / RELATIVE_ROOT
         prior = optional_private(root / SETTINGS)
         argv = ["prepare", "--repo", request["repo"], "--github-repo", request["github_repo"]]
         if prior is not None:
-            binding = service.decode(prior)["binding"]
-            maco = binding["maco"]["path"]
+            saved = service.decode(prior)
+            verify_prepared(root, saved)
+            binding = saved["binding"]
+            # Reconnect a previously published package without upgrading or
+            # replacing it with this application's newly embedded entry bytes.
+            _, raw, provenance = package_bytes(root / ENTRY)
+            maco = request.get("maco") if request.get("maco") is not None else binding["maco"]["path"]
             selection = binding["config"]
             if "generated" not in selection:
                 argv += ["--machine-global-config", selection["path"],
                          "--machine-global-runtime-root-id", selection["root_id"]]
         else:
-            candidates = [home() / ".local/bin/maco", Path("/usr/local/bin/maco"), Path("/usr/bin/maco")]
-            installed = [p for p in candidates if os.path.lexists(p)]
-            require(bool(installed), "installed_maco_required",
-                    "MACO must already be installed at a supported fixed location.")
-            maco = str(installed[0])
+            binding = {}
+            maco = request.get("maco")
+            if maco is None:
+                candidates = [home() / ".local/bin/maco", Path("/usr/local/bin/maco"), Path("/usr/bin/maco")]
+                installed = [p for p in candidates if os.path.lexists(p)]
+                require(bool(installed), "installed_maco_required",
+                        "Select an existing absolute physical executable named maco, such as /nix/store/.../bin/maco. Setup does not install, relink or search PATH.")
+                maco = str(installed[0])
             config = home() / ".config/maco/machine-global.json"
             if os.path.lexists(config):
                 value = service.decode(read_private(config))
@@ -497,6 +561,12 @@ def gui_main(request, raw, provenance, stdout=None):
                 argv += ["--machine-global-config", str(config),
                          "--machine-global-runtime-root-id", value["roots"][0]["id"]]
         argv += ["--maco", maco]
+        for name in choices[1:]:
+            value = request.get(name)
+            if value is None and name in binding:
+                value = binding[name]["path"] if name == "validation_policy" else binding[name]
+            if value is not None:
+                argv += ["--" + name.replace("_", "-"), value]
         if request.get("confirm") is not None:
             require(isinstance(request["confirm"], str), "invalid_setup", "Invalid preview identity.")
             argv += ["--confirm", request["confirm"]]
@@ -522,6 +592,9 @@ def main(argv=None, stdin=None, stdout=None, package=None):
             prepare.add_argument("--" + name, required=True)
         prepare.add_argument("--machine-global-config")
         prepare.add_argument("--machine-global-runtime-root-id")
+        prepare.add_argument("--validation-policy", help="Existing trusted JSON validation policy outside the repository; never executed during setup")
+        prepare.add_argument("--apply-branch", help="Explicit authorized workbench/<token> integration target")
+        prepare.add_argument("--inbox-project-root", help="Explicit absolute Windows Inbox repository coordinate; disabled by default")
         prepare.add_argument("--confirm", help="Exact preview_id from a previous read-only prepare")
         args = parser.parse_args(argv)
         binding, token, raw = inspect(args, package)
@@ -531,6 +604,8 @@ def main(argv=None, stdin=None, stdout=None, package=None):
                   "config": binding["config"]["path"], "data": binding["root"],
                   "runtime": binding["config"]["runtime"],
                   "claims": binding["config"]["state_root"], "writes": False}
+        result.update(validation_policy=binding.get("validation_policy", {}).get("path"),
+                      apply_branch=binding.get("apply_branch"), inbox_project_root=binding.get("inbox_project_root"))
         if args.confirm is not None:
             require(args.confirm == token, "stale_preview", "Verification changed or confirmation does not match this exact preview.")
             result.update(writes=confirm(binding, raw), prepared=True)
