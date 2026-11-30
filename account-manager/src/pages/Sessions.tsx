@@ -10,6 +10,7 @@ import { useInRouterContext, useLocation } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import SessionsActions from './SessionsActions'
+import SessionsEvidence from './SessionsEvidence'
 import SessionsSetup from './SessionsSetup'
 import {
   taskTemplate,
@@ -36,6 +37,7 @@ import {
   sessionError,
   sessionRequest,
   validIssue,
+  validAnswer,
   validTask,
   RUN_ID,
   type Capabilities,
@@ -146,6 +148,20 @@ function SessionsPage({
   const [owner, setOwner] = useState('')
   const [repo, setRepo] = useState('')
   const [number, setNumber] = useState('')
+  const [scopedIssue, setScopedIssue] = useState(false)
+  const [scopePaths, setScopePaths] = useState('')
+  const [verificationTarget, setVerificationTarget] = useState('')
+  const [scopeTask, setScopeTask] = useState('')
+  const [scopeConfirmed, setScopeConfirmed] = useState(false)
+  const issueScope = {
+    confirmed: true as const,
+    paths: scopePaths
+      .split('\n')
+      .map((p) => p.trim())
+      .filter(Boolean),
+    verification_target: verificationTarget,
+    task: scopeTask,
+  }
   const [reconnectId, setReconnectId] = useState('')
   const [confirmCancel, setConfirmCancel] = useState<{
     run: SessionRun
@@ -443,6 +459,7 @@ function SessionsPage({
               command: 'start',
               request_id: crypto.randomUUID(),
               issue: { owner, repo, number: Number(number) },
+              ...(scopedIssue ? { scope: issueScope } : {}),
             }
       try {
         if (!verifiedBinding.current) throw new Error('unverified service')
@@ -491,7 +508,10 @@ function SessionsPage({
   })()
   const inputValid = (() => {
     if (mode === 'issue')
-      return validIssue({ owner, repo, number: Number(number) })
+      return (
+        validIssue({ owner, repo, number: Number(number) }) &&
+        (!scopedIssue || (scopeConfirmed && validAnswer(issueScope)))
+      )
     try {
       return validTask(templateTask(template, task))
     } catch {
@@ -716,6 +736,15 @@ function SessionsPage({
         <section className="notice notice-warn mb-6" aria-label="Pending start">
           <h2 className="font-semibold">Start acknowledgement pending</h2>
           <p className="break-all text-sm">Request ID: {pending.request_id}</p>
+          {'scope' in pending && pending.scope && (
+            <p className="text-sm whitespace-pre-wrap break-words">
+              Scoped issue task: {pending.scope.task}
+              <br />
+              Paths: {pending.scope.paths.join(', ')}
+              <br />
+              Verification target: {pending.scope.verification_target}
+            </p>
+          )}
           {pendingRoute && (
             <p className="text-sm">
               Original route:{' '}
@@ -864,6 +893,7 @@ function SessionsPage({
                     onChange={(e) => {
                       const source = e.target.value as 'task' | 'issue'
                       setMode(source)
+                      setScopeConfirmed(false)
                       if (template?.source !== source) setTemplateId('')
                     }}
                   >
@@ -893,7 +923,10 @@ function SessionsPage({
                       <input
                         className="field mt-1"
                         value={owner}
-                        onChange={(e) => setOwner(e.target.value)}
+                        onChange={(e) => {
+                          setOwner(e.target.value)
+                          setScopeConfirmed(false)
+                        }}
                         maxLength={39}
                         required
                       />
@@ -903,7 +936,10 @@ function SessionsPage({
                       <input
                         className="field mt-1"
                         value={repo}
-                        onChange={(e) => setRepo(e.target.value)}
+                        onChange={(e) => {
+                          setRepo(e.target.value)
+                          setScopeConfirmed(false)
+                        }}
                         maxLength={100}
                         required
                       />
@@ -917,10 +953,82 @@ function SessionsPage({
                         max="2147483647"
                         step="1"
                         value={number}
-                        onChange={(e) => setNumber(e.target.value)}
+                        onChange={(e) => {
+                          setNumber(e.target.value)
+                          setScopeConfirmed(false)
+                        }}
                         required
                       />
                     </label>
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={scopedIssue}
+                        onChange={(e) => {
+                          setScopedIssue(e.target.checked)
+                          setScopeConfirmed(false)
+                        }}
+                      />
+                      Provide explicit scope and task for this issue
+                    </label>
+                    {scopedIssue && (
+                      <div className="space-y-3">
+                        <label className="block text-sm">
+                          Issue implementation task
+                          <textarea
+                            className="field mt-1"
+                            value={scopeTask}
+                            onChange={(e) => {
+                              setScopeTask(e.target.value)
+                              setScopeConfirmed(false)
+                            }}
+                          />
+                        </label>
+                        <label className="block text-sm">
+                          Issue tracked paths (one per line, 1–16)
+                          <textarea
+                            className="field mt-1"
+                            value={scopePaths}
+                            onChange={(e) => {
+                              setScopePaths(e.target.value)
+                              setScopeConfirmed(false)
+                            }}
+                          />
+                        </label>
+                        <label className="block text-sm">
+                          Issue verification target
+                          <input
+                            className="field mt-1"
+                            value={verificationTarget}
+                            onChange={(e) => {
+                              setVerificationTarget(e.target.value)
+                              setScopeConfirmed(false)
+                            }}
+                          />
+                        </label>
+                        <p className="text-xs">
+                          Confirm existing tracked files and a verification
+                          target among them. The service authors a native plan
+                          from the exact task (up to 4096 UTF-8 bytes), checks
+                          the clean repository and verification contracts, and
+                          uses normal admission and independent review.
+                          Unsupported servers may refuse. Scope and task are
+                          saved locally with the original request for recovery;
+                          omit secrets.
+                        </p>
+                        <label className="flex items-start gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={scopeConfirmed}
+                            onChange={(e) =>
+                              setScopeConfirmed(e.target.checked)
+                            }
+                          />
+                          Confirm this issue task, paths and verification target
+                          for normal native admission.
+                        </label>
+                      </div>
+                    )}
                     <p className="text-xs text-ink-muted">
                       Must match the operator-configured repository. The service
                       fetches a bounded public GitHub snapshot and pins its
@@ -968,7 +1076,7 @@ function SessionsPage({
                   <dt className="inline font-medium">Live correction: </dt>
                   <dd className="inline">
                     {capabilities.correction
-                      ? 'Native support; eligible target discovery unavailable'
+                      ? 'Native support; refreshed eligible process evidence required'
                       : 'Unavailable'}
                   </dd>
                 </div>
@@ -1173,10 +1281,7 @@ function SessionsPage({
                   Refresh current status before acting.
                 </p>
               )}
-              <p className="mt-2 text-sm">
-                Progress: {chosen.state}. Assignment progress is not exposed by
-                this service.
-              </p>
+              <SessionsEvidence run={chosen} />
               {chosen.issue && (
                 <p className="mt-2 break-all text-sm">
                   Verified public GitHub snapshot:{' '}
@@ -1204,14 +1309,16 @@ function SessionsPage({
                   . Preserve this run and investigate before another submission.
                 </p>
               )}
-              {chosen.terminal && chosen.maco.final_report_exists !== true && (
-                <p className="notice notice-warn mt-2">
-                  Service ended without an authenticated final report.
-                  Checkpoint denial reason is unavailable in this service
-                  projection. Investigate authenticated native status with
-                  operator tools; never resume an unverifiable checkpoint.
-                </p>
-              )}
+              {chosen.terminal &&
+                chosen.maco.final_report_exists !== true &&
+                !chosen.maco.resume_gate_denial && (
+                  <p className="notice notice-warn mt-2">
+                    Service ended without an authenticated final report.
+                    Checkpoint denial reason is unavailable in this service
+                    projection. Investigate authenticated native status with
+                    operator tools; never resume an unverifiable checkpoint.
+                  </p>
+                )}
               <dl className="mt-3 space-y-2 text-sm">
                 <div>
                   <dt className="inline font-medium">Work: </dt>
@@ -1252,11 +1359,13 @@ function SessionsPage({
                 <div>
                   <dt className="inline font-medium">Source final report: </dt>
                   <dd className="inline">
-                    {chosen.maco.source_report_success === true
-                      ? 'Success'
-                      : chosen.maco.source_report_success === false
-                        ? 'Failed'
-                        : 'Unavailable'}{' '}
+                    {chosen.maco.runtime === 'fake'
+                      ? 'Simulated — task success unavailable'
+                      : chosen.maco.source_report_success === true
+                        ? 'Success'
+                        : chosen.maco.source_report_success === false
+                          ? 'Failed'
+                          : 'Unavailable'}{' '}
                     — source report only; follow-up cascade may differ.
                   </dd>
                 </div>
@@ -1398,6 +1507,7 @@ function SessionsPage({
                   key={`${route}:${chosen.run_id}`}
                   run={chosen}
                   capabilities={capabilities}
+                  binding={verifiedBinding.current}
                   disabled={
                     busy ||
                     !connected ||

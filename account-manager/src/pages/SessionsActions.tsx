@@ -2,6 +2,11 @@ import { useContext, useEffect, useRef, useState } from 'react'
 import { OverviewContext } from '@/App'
 import {
   actionSubmitted,
+  correctionSettled,
+  sameSessionBinding,
+  validCorrectionTarget,
+  validTask,
+  type SessionBinding,
   readAction,
   sessionError,
   resolveAction,
@@ -21,6 +26,7 @@ import {
 type Props = {
   run: SessionRun
   capabilities: Capabilities
+  binding: SessionBinding | null
   disabled: boolean
   observation: string | null
   send: (request: SessionRequest) => Promise<SessionResponse>
@@ -31,6 +37,7 @@ type Props = {
 export default function SessionsActions({
   run,
   capabilities,
+  binding,
   disabled,
   observation,
   send,
@@ -40,6 +47,9 @@ export default function SessionsActions({
   const { setEvidence } = useContext(OverviewContext)
   const [questions, setQuestions] = useState<PlanningQuestions | null>(null)
   const [assignment, setAssignment] = useState('')
+  const [correctionAssignment, setCorrectionAssignment] = useState('')
+  const [correctionText, setCorrectionText] = useState('')
+  const [correctionConfirmed, setCorrectionConfirmed] = useState(false)
   const [preview, setPreview] = useState<CandidatePreview | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const [answerConfirmed, setAnswerConfirmed] = useState(false)
@@ -62,13 +72,22 @@ export default function SessionsActions({
   useEffect(() => {
     epoch.current += 1
     setConfirmed(false)
+    setCorrectionConfirmed(false)
+    setCorrectionAssignment('')
+    setOutcome(null)
     setPreview(null)
     setQuestions(null)
     setAnswerConfirmed(false)
     return () => {
       epoch.current += 1
     }
-  }, [run.run_id, run.attempt, run.native_run_id, observation])
+  }, [
+    run.run_id,
+    run.attempt,
+    run.native_run_id,
+    run.snapshot_generation,
+    observation,
+  ])
   useEffect(() => {
     if (resultVersion) resultFocus.current?.focus()
   }, [resultVersion])
@@ -76,6 +95,44 @@ export default function SessionsActions({
   const unresolved =
     journal.error || (journal.action && !journal.action.resolved)
   const blocked = disabled || !!unresolved || run.freshness === 'saved_snapshot'
+  const correctionTarget = run.correction_target
+  const eligibleCorrection = run.correction?.assignments.find(
+    (a) =>
+      a.assignment_id === correctionAssignment &&
+      a.eligible &&
+      !!a.identity_sha256,
+  )
+  const correctionIdentity = correctionTarget
+    ? `correction:${correctionTarget.snapshot_generation}:${correctionAssignment}`
+    : ''
+  const canCorrect =
+    !blocked &&
+    !submitted(correctionIdentity) &&
+    capabilities.correction &&
+    !!binding &&
+    run.freshness === 'refreshed' &&
+    run.state === 'running' &&
+    !run.terminal &&
+    run.maco.available &&
+    run.maco.lifecycle === 'active' &&
+    run.correction?.available &&
+    !!eligibleCorrection &&
+    !!correctionTarget &&
+    validCorrectionTarget(correctionTarget) &&
+    correctionTarget.snapshot_generation === run.snapshot_generation &&
+    correctionTarget.run_id === run.run_id &&
+    correctionTarget.native_run_id === run.native_run_id &&
+    correctionTarget.attempt === run.attempt &&
+    correctionTarget.issue_sha256 === (run.issue?.sha256 ?? null) &&
+    validTask(correctionText) &&
+    new TextEncoder().encode(correctionText).length <= 4096
+  const recovery = journal.action?.correction
+  const canReconcile =
+    !disabled &&
+    !!recovery &&
+    !journal.action?.resolved &&
+    recovery.request.run_id === run.run_id &&
+    sameSessionBinding(recovery.binding, binding)
   const assignmentValid = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(assignment)
   const question = questions?.questions?.find(
     (q) => q.native_run_id === run.native_run_id,
@@ -158,7 +215,7 @@ export default function SessionsActions({
     const current = epoch.current
     void perform(async () => {
       try {
-        saveAction(request, scopedIdentity(identity))
+        saveAction(request, scopedIdentity(identity), binding)
       } catch {
         setJournal({ action: null, error: true })
         throw {
@@ -171,6 +228,7 @@ export default function SessionsActions({
       setJournal({ action: readAction(), error: false })
       consumed.current.add(identity)
       setConfirmed(false)
+      setCorrectionConfirmed(false)
       let response: SessionResponse
       try {
         response = await send(request)
@@ -181,7 +239,12 @@ export default function SessionsActions({
         throw cause
       }
       // Never clear an unresolved journal from an uncertain service receipt.
-      if (response.action?.state !== 'dispatch_uncertain') resolveAction()
+      if (
+        request.command === 'correction'
+          ? correctionSettled(response.action)
+          : response.action?.state !== 'dispatch_uncertain'
+      )
+        resolveAction()
       if (epoch.current !== current) return
       setJournal({ action: readAction(), error: false })
       if (response.action) setOutcome(response.action)
@@ -189,6 +252,26 @@ export default function SessionsActions({
         setReviewRun(response.runs[0]?.run_id ?? null)
       else if (response.runs.length) accept(response)
       announce()
+    })
+  }
+  function reconcileCorrection() {
+    if (!canReconcile || !recovery) return
+    // Explicit reconciliation only: exact stored ID, text, target and service.
+    const current = epoch.current
+    void perform(async () => {
+      try {
+        const response = await send(recovery.request)
+        if (correctionSettled(response.action)) resolveAction()
+        if (epoch.current !== current) return
+        setOutcome(response.action ?? null)
+        setJournal({ action: readAction(), error: false })
+        announce()
+      } catch (cause) {
+        if (!sessionError(cause).ambiguous) resolveAction()
+        if (epoch.current === current)
+          setJournal({ action: readAction(), error: false })
+        throw cause
+      }
     })
   }
   const canApply =
@@ -205,6 +288,7 @@ export default function SessionsActions({
     run.terminal &&
     run.maco.available &&
     run.maco.lifecycle === 'resumable' &&
+    !run.maco.resume_gate_denial &&
     !!run.native_run_id
   return (
     <section
@@ -228,25 +312,55 @@ export default function SessionsActions({
           <p className="break-all text-sm">
             {journal.action.command} request {journal.action.request_id}:{' '}
             {journal.action.resolved
-              ? 'receipt observed'
-              : 'result uncertain — investigate with operator tools; reconnect only reads status and does not replay this submission'}
+              ? 'result recorded'
+              : journal.action.correction
+                ? 'native acceptance unconfirmed — reconcile the saved correction to read its evidence'
+                : 'result uncertain — investigate with operator tools; reconnect only reads status and does not replay this submission'}
             .
           </p>
         )}
         {outcome && (
           <p className="text-sm">
-            {outcome.state === 'dispatch_uncertain'
-              ? 'Dispatch uncertain; do not resubmit.'
-              : outcome.applied === true
-                ? 'Applied — native receipt matches the reviewed preview and candidate validation passed.'
-                : outcome.steered === true
-                  ? 'Correction acknowledged by native evidence.'
+            {outcome.steered === true &&
+            outcome.evidence_available === true &&
+            outcome.outcome === 'acknowledged'
+              ? 'Correction acknowledged by native evidence.'
+              : outcome.state === 'dispatch_uncertain'
+                ? `Dispatch bookkeeping uncertain; native outcome: ${outcome.outcome ?? 'unknown'}. Reconcile the original request.`
+                : outcome.applied === true
+                  ? 'Applied — native receipt matches the reviewed preview and candidate validation passed.'
                   : `Service outcome: ${outcome.native_status ?? outcome.outcome ?? outcome.state}; application unconfirmed.`}{' '}
+            {outcome.state === 'dispatch_uncertain' &&
+              outcome.steered === true &&
+              'Dispatch bookkeeping remains uncertain.'}{' '}
             {outcome.review_binding_status &&
               `Preview binding: ${outcome.review_binding_status}.`}{' '}
             {outcome.candidate_validation_status &&
               `Candidate validation: ${outcome.candidate_validation_status}.`}
           </p>
+        )}
+        {recovery && !journal.action?.resolved && (
+          <div className="space-y-2 text-sm">
+            <p className="break-all">
+              Saved correction: {recovery.request.assignment_id}, native attempt{' '}
+              {recovery.request.target.native_run_id}, generation{' '}
+              {recovery.request.target.snapshot_generation}. The exact
+              correction text is saved locally for recovery; omit secrets.
+            </p>
+            <button
+              className="btn"
+              disabled={!canReconcile}
+              onClick={reconcileCorrection}
+            >
+              Reconcile saved correction
+            </button>
+            {!canReconcile && (
+              <p>
+                Reconnect the original route, service and logical run to
+                reconcile this request.
+              </p>
+            )}
+          </div>
         )}
         {reviewRun && (
           <p className="break-all text-sm">
@@ -376,21 +490,107 @@ export default function SessionsActions({
       <div>
         <h4 className="font-semibold">Live correction</h4>
         <p className="text-sm">
-          {capabilities.correction
-            ? 'The service supports exact live Grok ACP Workers, but does not expose eligible assignment targets. Correction is unavailable in this client until authenticated target discovery is supported.'
-            : 'The connected service does not support correction.'}
+          {!capabilities.correction
+            ? 'The connected service does not support correction.'
+            : !run.correction_target || !run.correction
+              ? 'Eligible target discovery is unsupported or unavailable on this server. Refresh status; correction remains disabled.'
+              : run.freshness !== 'refreshed'
+                ? 'Saved observations cannot authorize correction. Refresh current status.'
+                : 'Select a verified eligible live Worker. Native steering rechecks process generation and may refuse.'}
         </p>
-        <button className="btn mt-2" disabled>
+        {run.correction &&
+          !run.correction.assignments.some((a) => a.eligible) && (
+            <p className="text-sm mt-2">
+              No currently eligible assignment. Refresh status after a supported
+              live Worker is registered.
+            </p>
+          )}
+        <label className="block text-sm mt-2">
+          Correction assignment
+          <select
+            className="field mt-1"
+            value={correctionAssignment}
+            disabled={blocked}
+            onChange={(e) => {
+              setCorrectionAssignment(e.target.value)
+              setCorrectionConfirmed(false)
+            }}
+          >
+            <option value="">Select an eligible assignment</option>
+            {run.correction?.assignments.map((a) => (
+              <option
+                key={a.assignment_id}
+                value={a.assignment_id}
+                disabled={!a.eligible}
+              >
+                {a.assignment_id} — {a.reason.replaceAll('_', ' ')}
+              </option>
+            ))}
+          </select>
+        </label>
+        {eligibleCorrection && correctionTarget && (
+          <p className="break-all text-xs mt-2">
+            Observed process fingerprint: {eligibleCorrection.identity_sha256}.
+            Native attempt {correctionTarget.native_run_id}; attempt{' '}
+            {correctionTarget.attempt}; snapshot{' '}
+            {correctionTarget.snapshot_generation}. Refreshing status
+            invalidates this selection.
+          </p>
+        )}
+        <label className="block text-sm mt-2">
+          Correction text
+          <textarea
+            className="field mt-1"
+            value={correctionText}
+            disabled={blocked}
+            onChange={(e) => {
+              setCorrectionText(e.target.value)
+              setCorrectionConfirmed(false)
+            }}
+          />
+        </label>
+        <p className="text-xs">
+          Up to 4096 UTF-8 bytes. The exact request is saved locally before
+          submission for recovery; omit secrets.
+        </p>
+        <label className="flex items-start gap-2 text-sm mt-2">
+          <input
+            type="checkbox"
+            disabled={!canCorrect}
+            checked={correctionConfirmed}
+            onChange={(e) => setCorrectionConfirmed(e.target.checked)}
+          />
+          Confirm correction to{' '}
+          {correctionAssignment || 'the selected assignment'} at the observed
+          process and snapshot generation.
+        </label>
+        <button
+          className="btn mt-2"
+          disabled={!canCorrect || !correctionConfirmed}
+          onClick={() => {
+            if (canCorrect && correctionConfirmed && correctionTarget)
+              mutate(
+                {
+                  command: 'correction',
+                  run_id: run.run_id,
+                  assignment_id: correctionAssignment,
+                  request_id: crypto.randomUUID(),
+                  text: correctionText,
+                  target: { ...correctionTarget },
+                },
+                correctionIdentity,
+              )
+          }}
+        >
           Send correction to selected assignment
         </button>
       </div>
       <div className="space-y-3">
         <h4 className="font-semibold">Candidate and review</h4>
         <p className="text-sm">
-          Assignment discovery and independent review status are not exposed by
-          this service. Obtain an exact source assignment ID from authenticated
-          operator tools. Worker acceptance and GitHub CI alone do not authorize
-          application.
+          Use an exact source assignment from authenticated progress or operator
+          tools. Independent lens decisions below are historical evidence.
+          Native review and candidate validation still guard application.
         </p>
         <label className="block text-sm">
           Source assignment ID
@@ -475,7 +675,8 @@ export default function SessionsActions({
               Source matches candidate:{' '}
               {preview.source_matches_candidate ? 'yes' : 'no'}. Source report
               eligible: {preview.source_review_eligible ? 'yes' : 'no'}.
-              Independent review: unavailable in service projection.
+              Independent review decisions are shown separately from candidate
+              validation.
             </p>
             <p className="text-sm">
               Candidate validation: {preview.candidate_validation_status}.
