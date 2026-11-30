@@ -456,8 +456,8 @@ runs/state domains and unknown IDs are refused. Already-answered conflicting
 input returns `already_answered`; reusing a request ID for different input returns
 `idempotency_conflict`.
 
-The adapter probes only help before using the native planning commands. It writes
-the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
+The adapter probes only help before using the native planning commands. When
+`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
 --from-goal GOAL --repo REPO --json`, and retains that native authored JSON intact.
 Paths and the verification target remain separate confirmation checks; no scope
 or gate suffix is appended to the task. Every authored assignment must stay
@@ -465,7 +465,8 @@ within the confirmed paths and the complete set must match exactly. Each Worker
 must carry a native typed existing-file verification contract binding its exact
 file, identity, phase, role/category and task hash, including the matching planning
 assignment for paired plans. A verified Worker must cover the verification target.
-Path membership alone supplies no verification evidence; unsupported or missing
+The named-check form below uses a separate bounded code/test contract. Path
+membership alone supplies no verification evidence; unsupported or missing
 contracts are refused with `planning_verification_missing`, without automatic
 replanning. For example, the supported literal goal is:
 
@@ -671,3 +672,9 @@ check native authored-plan shape. It never submits an answer or starts a worker.
 A real question/answer replay, live resident correction acknowledgement and
 provider-backed run require independent operator validation on the installed host.
 Do not infer those results from controlled adapter fixtures.
+
+For ordinary code/test changes, the optional typed scope/answer `check` selects
+an existing private operator policy command by SHA-256, with at most three
+tracked files. See [the bounded code/test contract](WORKBENCH_OPERATOR_V1.md)
+for the supported adapters, native typed request and exact candidate receipts.
+This path does not reinterpret a code fix as the literal append operation.

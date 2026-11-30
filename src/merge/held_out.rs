@@ -41,6 +41,18 @@ pub(crate) fn run(
     deadline: Instant,
     cancellation: &ProcessCancellation,
 ) -> CommandObservation {
+    run_check(preview, argv, deadline, cancellation, false)
+}
+
+/// The bounded Cargo adapter must observe at least one passing libtest test.
+/// A successful Cargo invocation that selected zero tests is not a check pass.
+pub(crate) fn run_check(
+    preview: &MergeApplyPreview,
+    argv: &[String],
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+    require_libtest_result: bool,
+) -> CommandObservation {
     let started = Instant::now();
     let result = (|| -> Result<CommandObservation> {
         let (program, args) = argv.split_first().context("validation argv is empty")?;
@@ -81,6 +93,16 @@ pub(crate) fn run(
                     &output,
                     SideEffectConfinementProfileKind::StrictOfflineWorkspace,
                 );
+                let test_executed = !require_libtest_result
+                    || (!output.stdout.is_truncated()
+                        && String::from_utf8_lossy(output.stdout.as_bytes())
+                            .lines()
+                            .any(|line| {
+                                line.strip_prefix("test result: ok. ")
+                                    .and_then(|rest| rest.split_once(" passed;"))
+                                    .and_then(|(count, _)| count.parse::<u64>().ok())
+                                    .is_some_and(|count| count > 0)
+                            }));
                 let completed = verified.is_ok()
                     && !output.timed_out
                     && !cancellation.is_cancelled()
@@ -91,6 +113,8 @@ pub(crate) fn run(
                 CommandObservation {
                     status: if !completed {
                         CommandObservationStatus::Unknown
+                    } else if !test_executed {
+                        CommandObservationStatus::Failed
                     } else if output.status.is_some_and(|status| status.success()) {
                         CommandObservationStatus::Passed
                     } else {

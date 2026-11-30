@@ -118,6 +118,9 @@ struct RequestedPreclaimDirective {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RequestedPreclaimVerificationContract {
+    BoundedCodeChange {
+        contract: bounded_change::Contract,
+    },
     DirectExplicitNewFileCreation {
         assigned_path: String,
         execution_assignment: RequestedPreclaimAssignmentBinding,
@@ -344,6 +347,9 @@ impl PreclaimRunEvidence {
         requested_assignments: &[OrchestratorAssignment],
         metadata: &AssignmentMetadata,
     ) -> Result<()> {
+        if let Some(contract) = bounded_change::declaration(assignment)? {
+            bounded_change::validate(repo, requested_assignments, &contract)?;
+        }
         if !self.has_authored_checks(&assignment.id)
             && !metadata
                 .authored_independent_checks
@@ -648,6 +654,24 @@ fn deterministic_verification_path(
     risk_report: Option<&SemanticRiskReport>,
     authored_check_admission: Option<&super::authored_check_admission::AuthoredCheckAdmission<'_>>,
 ) -> ViabilityFinding {
+    // Explicit code checks cannot fall through to filename/test-module heuristics.
+    match bounded_change::declaration(assignment) {
+        Ok(Some(contract)) => {
+            return if repo_map.zip(risk_report).is_some_and(|(map, risk)| {
+                risk.errors.is_empty()
+                    && risk_is_bound_to_assignment(risk, &assignment.assigned_paths)
+                    && unique_requested_assignment(requested_assignments, &assignment.id)
+                        == Some(assignment)
+                    && bounded_change::validate(&map.root, requested_assignments, &contract).is_ok()
+            }) {
+                ViabilityFinding::Yes
+            } else {
+                ViabilityFinding::Unknown
+            }
+        }
+        Err(_) => return ViabilityFinding::Unknown,
+        Ok(None) => {}
+    }
     if authored_check_admission.is_some_and(|admission| admission.matches(assignment)) {
         return ViabilityFinding::Yes;
     }
@@ -1167,6 +1191,7 @@ pub(in crate::supervise) fn assignment_requires_file_change(
         return false;
     };
     let (path, binding) = match contract {
+        RequestedPreclaimVerificationContract::BoundedCodeChange { .. } => return true,
         RequestedPreclaimVerificationContract::DirectExplicitNewFileCreation {
             assigned_path,
             execution_assignment,
