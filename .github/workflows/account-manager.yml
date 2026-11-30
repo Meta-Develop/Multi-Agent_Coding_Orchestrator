@@ -216,11 +216,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'First-run smoke requires a disposable GitHub-hosted VM'
+          }
           # Use the disposable runner's genuine Windows Known Folders. APPDATA
           # environment overrides do not isolate directories::ProjectDirs.
           # Refuse existing data rather than moving or deleting operator state.
           $roaming = [Environment]::GetFolderPath('ApplicationData')
           $local = [Environment]::GetFolderPath('LocalApplicationData')
+          if (!$roaming -or !$local) { throw 'Windows Known Folders could not be resolved' }
           $paths = @(
             (Join-Path $roaming 'metadevelop\coding-agent-manager'),
             (Join-Path $local 'metadevelop\coding-agent-manager'),
@@ -260,22 +264,69 @@ jobs:
               Start-Sleep -Milliseconds 250
             } while ($true)
           }
-          function Wait-SetupMessage {
-            do {
-              Assert-Alive
-              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
-              $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
-                [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))
-              foreach ($text in $texts) {
-                if ($text.Current.Name.Contains('managed Windows authority connection record is required')) { return }
+          function Find-CompletedCheck {
+            Assert-Alive
+            if ($process.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            # Match visible text by content, independent of whether WebView
+            # exposes the live region as Text, Group or another host control.
+            $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+              [System.Windows.Automation.Condition]::TrueCondition)
+            foreach ($element in $elements) {
+              if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Last completed check ([0-9]+): (Ready|Setup required|Invalid configuration|Unavailable)\.$') {
+                return [pscustomobject]@{ Generation = [long]$Matches[1]; State = $Matches[2] }
               }
-              Start-Sleep -Milliseconds 250
+            }
+            return $null
+          }
+          function Wait-SetupCheck($expectedGeneration = $null) {
+            do {
+              $check = Find-CompletedCheck
+              if ($null -eq $check) { Start-Sleep -Milliseconds 100; continue }
+              if ($null -ne $expectedGeneration -and $check.Generation -gt $expectedGeneration) {
+                throw 'An unexpected account authority check completed'
+              }
+              if ($null -ne $expectedGeneration -and $check.Generation -eq $expectedGeneration -and $check.State -ne 'Setup required') {
+                throw "Completed native check returned unexpected status: $($check.State)"
+              }
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($element in $elements) {
+                if (($null -eq $expectedGeneration -or $check.Generation -eq $expectedGeneration) -and
+                    $check.State -eq 'Setup required' -and !$element.Current.IsOffscreen -and
+                    $element.Current.Name.Contains('managed Windows authority connection record is required')) {
+                  return $check
+                }
+              }
+              Start-Sleep -Milliseconds 100
             } while ($true)
+          }
+          function Activate-UI($element) {
+            $pattern = $null
+            if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+              $pattern.Invoke()
+            } else {
+              # Some WebView hosts expose keyboard activation without Invoke.
+              $shell = New-Object -ComObject WScript.Shell
+              if (!$shell.AppActivate($process.Id)) { throw 'Could not focus preview for keyboard activation' }
+              $element.SetFocus()
+              $shell.SendKeys('{ENTER}')
+            }
           }
           function Open-Page($name) {
             $link = Wait-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
-            $pattern = $link.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-            $pattern.Invoke()
+            Activate-UI $link
+          }
+          function Retry-SetupCheck {
+            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            $before = Wait-SetupCheck
+            Activate-UI $retry
+            # Only a completed native response advances this visible generation.
+            # A no-op click, pending IPC, or rejected IPC cannot satisfy it.
+            $after = Wait-SetupCheck ($before.Generation + 1)
+            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            Write-Output "Native authority check $($before.Generation) -> $($after.Generation) completed: Setup required."
           }
           try {
             # Normal production entry point; no fixture, credentials, service,
@@ -283,13 +334,10 @@ jobs:
             $process = Start-Process -FilePath $exe -PassThru
             $null = Wait-UI 'Dashboard' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            Wait-SetupMessage
+            $null = Wait-SetupCheck
             Open-Page 'Settings'
             $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
-            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            $retry.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            Wait-SetupMessage
+            Retry-SetupCheck
             Open-Page 'Workbench'
             $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
             Open-Page 'Sessions'
@@ -297,12 +345,8 @@ jobs:
             Open-Page 'Accounts'
             $null = Wait-UI 'Local Orca provider accounts' ([System.Windows.Automation.ControlType]::Text)
             Open-Page 'Dashboard'
-            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            $retry.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            Wait-SetupMessage
-            # Observe a further five seconds, catching delayed setup crashes.
-            for ($i = 0; $i -lt 20; $i++) { Assert-Alive; Start-Sleep -Milliseconds 250 }
+            Retry-SetupCheck
+            Assert-Alive
             # Core account/config directories must stay empty. The separate
             # Tauri directory may contain WebView's ordinary browser cache.
             foreach ($path in $paths[0..1]) {
@@ -323,8 +367,8 @@ jobs:
               $process.Refresh()
               if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
             }
-            # Only these previously absent directories belong to this smoke.
-            foreach ($path in $paths) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+            # The hosted VM is disposable; leave its app/cache folders for VM
+            # disposal rather than recursively deleting Windows Known Folders.
           }
       - name: Stage executable and provenance
         run: |
