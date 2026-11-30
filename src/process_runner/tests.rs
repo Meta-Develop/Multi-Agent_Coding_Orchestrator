@@ -887,6 +887,7 @@ fn private_channel_unknown_target_never_claims_exit() {
         error: None,
     };
     let mut session = ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -948,6 +949,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     };
     // This exercises the peer guard directly, not launched-child containment.
     let session = |peer_binding| ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),

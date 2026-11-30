@@ -338,6 +338,17 @@ coordinators, ambiguous/missing targets, and unavailable native evidence are
 refused. The native submit facility resolves and authorizes the target again;
 the adapter never uses steering to bypass a review or merge gate.
 
+The private native request carries the checked PID, full process start token,
+and launch timestamp as `action.expected_process`. Native authorization uses
+the exact current registry record. The Grok bridge binds its transport to the
+record captured at child registration, then holds the registry lock through
+each steering cancel and corrective prompt write, including the final prompt
+after draining the preceding turn. Missing, stale, ambiguous, or replaced
+identities fail closed. These reads do not prune historical registry or journal
+records. A predecessor cannot consume or finalize a successor's corrections.
+The helper passes `--require-process-generation`; older binaries reject this
+flag before submission instead of silently ignoring an unfamiliar JSON field.
+
 The helper creates an owner-private typed request, fixes the actor to the
 operator UID, generates the native action ID, and sets a 60-second deadline
 (native maximum: 300 seconds). It records dispatch uncertainty before submitting.
@@ -348,6 +359,14 @@ reported as applied steering. A successful submit response alone is insufficient
 Identical corrections/answers deduplicate even with different request IDs;
 reconnection queries evidence without resubmitting or extending the deadline.
 No `steer sweep`, listener, model invocation, or arbitrary HITL decision is added.
+
+Descriptive progress and review IDs use the native lifecycle consumer's
+512-byte ASCII bound, independently of steering's 128-byte target bound.
+Native review generation appends `-review-auditor-lens-{index}` (up to index 63),
+so a legal auditor ID may exceed 128 bytes. Unsupported evidence ID rows are
+omitted with `truncated:true`; authenticated lifecycle, checkpoint denial,
+remaining progress/reviews, and source-result facts remain available. A recorded
+qualified acceptance still grants no checkpoint, retry, steering, or merge authority.
 Evidence lacks question text and tool-call IDs, so native running-agent questions
 and formal question decisions remain explicitly unavailable. The CLI's
 `SuperviseSubcommand` and steering commands expose no run-specific pending

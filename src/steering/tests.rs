@@ -65,6 +65,7 @@ fn operator_inject(
             agent_id: "operator".to_string(),
         },
         action: SteeringAction::InjectCorrectiveInput {
+            expected_process: None,
             message: "stop editing src/cli.rs".to_string(),
         },
         deadline_unix_ms: now + 30_000,
@@ -359,6 +360,271 @@ impl Drop for CancellationChild {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn process_request(
+    path: &std::path::Path,
+    now: u64,
+) -> (SteeringRequest, SteeringProcessGeneration) {
+    let row = crate::agent_lifecycle::AgentRegistry::open(path)
+        .unwrap()
+        .inspect()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.process.run_id == "run-1")
+        .unwrap();
+    let generation = SteeringProcessGeneration::from_process(&row.process);
+    let mut request = operator_inject("run-1", "task-1", "act-process", now);
+    request.action = SteeringAction::InjectCorrectiveInput {
+        message: "bounded process correction".into(),
+        expected_process: Some(generation.clone()),
+    };
+    (request, generation)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn correction_generation_is_signed_and_missing_or_replaced_targets_refuse_before_delivery() {
+    for missing in [false, true] {
+        let (_temp, path) = repo();
+        let plane = SteeringPlane::open(&path).unwrap();
+        plane
+            .register_assignment(worker_binding("run-1", "task-1"))
+            .unwrap();
+        let _fixture_child = CancellationChild::registered(&path, "run-1");
+        let registry = crate::agent_lifecycle::AgentRegistry::open(&path).unwrap();
+        let now = plane.current_unix_ms().unwrap();
+        let (request, generation) = process_request(&path, now);
+        let mut signed = plane.sign(&request).unwrap();
+        if let SteeringAction::InjectCorrectiveInput {
+            expected_process: Some(process),
+            ..
+        } = &mut signed.request.action
+        {
+            process.launch_timestamp_ms += 1;
+        }
+        assert_eq!(
+            plane.submit_signed(signed, now).unwrap().refused(),
+            Some(SteeringRefusal::Unauthenticated)
+        );
+        registry
+            .unregister(generation.pid, &generation.process_start_time)
+            .unwrap();
+        let _replacement = (!missing).then(|| CancellationChild::registered(&path, "run-1"));
+        let before = std::fs::read(registry.registry_path()).unwrap();
+        let decision = plane.submit(request.clone(), now).unwrap();
+        assert_eq!(
+            decision.refused(),
+            Some(SteeringRefusal::ProcessGenerationChanged)
+        );
+        assert!(!decision.ack().steered);
+        assert_eq!(std::fs::read(registry.registry_path()).unwrap(), before);
+        let records = plane.evidence("run-1").unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row.event.as_str())
+                .collect::<Vec<_>>(),
+            ["bind", "submit", "refuse"]
+        );
+        assert_eq!(
+            SteeringPlane::open(&path)
+                .unwrap()
+                .submit(request, now)
+                .unwrap()
+                .refused(),
+            decision.refused()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn correction_final_write_rechecks_generation_and_retains_stale_history() {
+    for change in [
+        "replacement",
+        "missing",
+        "stale",
+        "transport_missing",
+        "transport_replaced",
+    ] {
+        let (_temp, path) = repo();
+        let plane = SteeringPlane::open(&path).unwrap();
+        plane
+            .register_assignment(worker_binding("run-1", "task-1"))
+            .unwrap();
+        let _fixture_child = CancellationChild::registered(&path, "run-1");
+        let registry = crate::agent_lifecycle::AgentRegistry::open(&path).unwrap();
+        let now = plane.current_unix_ms().unwrap();
+        let (request, generation) = process_request(&path, now);
+        assert_eq!(
+            plane.submit(request, now).unwrap().ack().outcome,
+            SteeringOutcome::Delivered
+        );
+        // Polling the mailbox is not the final delivery authority.
+        assert_eq!(
+            plane.inbox("run-1", "task-1").unwrap()[0].expected_process,
+            Some(generation.clone())
+        );
+        let mut replacement = None;
+        match change {
+            "replacement" | "missing" => {
+                registry
+                    .unregister(generation.pid, &generation.process_start_time)
+                    .unwrap();
+                if change == "replacement" {
+                    replacement = Some(CancellationChild::registered(&path, "run-1"));
+                }
+            }
+            "stale" => {
+                let mut state: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(registry.registry_path()).unwrap())
+                        .unwrap();
+                state["processes"][0]["process_start_time"] =
+                    json!(format!("{}0", generation.process_start_time));
+                std::fs::write(
+                    registry.registry_path(),
+                    serde_json::to_vec(&state).unwrap(),
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+        let registry_before = std::fs::read(registry.registry_path()).unwrap();
+        let mut transport = generation.clone();
+        if change == "transport_replaced" {
+            transport.launch_timestamp_ms += 1;
+        }
+        let mut writes = 0;
+        let result = plane
+            .with_process_delivery(
+                "run-1",
+                "task-1",
+                "act-process",
+                (change != "transport_missing").then_some(&transport),
+                || {
+                    writes += 1;
+                },
+            )
+            .unwrap();
+        assert!(result.is_none(), "{change}");
+        assert_eq!(writes, 0, "{change}");
+        assert_eq!(
+            std::fs::read(registry.registry_path()).unwrap(),
+            registry_before
+        );
+        let records = SteeringPlane::open(&path)
+            .unwrap()
+            .evidence("run-1")
+            .unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row.event.as_str())
+                .collect::<Vec<_>>(),
+            ["bind", "submit", "deliver", "refuse"]
+        );
+        let ack = plane
+            .acknowledge("run-1", "task-1", "act-process", now)
+            .unwrap();
+        assert_eq!(ack.outcome, SteeringOutcome::Refused);
+        assert!(!ack.steered);
+        drop(replacement);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn correction_registry_lock_spans_the_transport_write_and_ack_requires_current_generation() {
+    use std::sync::mpsc;
+    let (_temp, path) = repo();
+    let plane = SteeringPlane::open(&path).unwrap();
+    let _fixture_child = CancellationChild::registered(&path, "run-1");
+    let registry = crate::agent_lifecycle::AgentRegistry::open(&path).unwrap();
+    let now = plane.current_unix_ms().unwrap();
+    let (request, generation) = process_request(&path, now);
+    assert_eq!(
+        plane.submit(request, now).unwrap().ack().outcome,
+        SteeringOutcome::Delivered
+    );
+    let (started_tx, started_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut remover = None;
+    let mut writes = 0;
+    plane
+        .with_process_delivery("run-1", "task-1", "act-process", Some(&generation), || {
+            let registry = registry.clone();
+            let generation = generation.clone();
+            remover = Some(thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                registry
+                    .unregister(generation.pid, &generation.process_start_time)
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            }));
+            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
+            writes += 1; // actual transport-write fixture, while removal is fenced
+        })
+        .unwrap()
+        .expect("authorized write");
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    remover.unwrap().join().unwrap();
+    assert_eq!(writes, 1);
+    assert_eq!(
+        plane.evidence("run-1").unwrap().last().unwrap().outcome,
+        SteeringOutcome::Delivered
+    );
+    assert_eq!(
+        plane
+            .acknowledge("run-1", "task-1", "act-process", now)
+            .unwrap()
+            .outcome,
+        SteeringOutcome::Refused
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn old_mailbox_history_cannot_authorize_native_process_delivery() {
+    let (_temp, path) = repo();
+    let plane = SteeringPlane::open(&path).unwrap();
+    plane
+        .register_assignment(worker_binding("run-1", "task-1"))
+        .unwrap();
+    let now = plane.current_unix_ms().unwrap();
+    let legacy = operator_inject("run-1", "task-1", "act-legacy", now);
+    assert!(serde_json::to_value(&legacy).unwrap()["action"]
+        .get("expected_process")
+        .is_none());
+    assert_eq!(
+        plane.submit(legacy, now).unwrap().ack().outcome,
+        SteeringOutcome::Delivered
+    );
+    let _fixture_child = CancellationChild::registered(&path, "run-1");
+    let (_, generation) = process_request(&path, now);
+    let reopened = SteeringPlane::open(&path).unwrap();
+    assert!(reopened
+        .with_process_delivery(
+            "run-1",
+            "task-1",
+            "act-legacy",
+            Some(&generation),
+            || panic!("legacy authority")
+        )
+        .unwrap()
+        .is_none());
+    let unbound = operator_inject("run-1", "task-1", "act-unbound", now);
+    assert_eq!(
+        reopened.submit(unbound, now).unwrap().refused(),
+        Some(SteeringRefusal::ProcessGenerationChanged)
+    );
+    let records = reopened.evidence("run-1").unwrap();
+    assert!(records
+        .iter()
+        .any(|row| row.action_id == "act-legacy" && row.event == "deliver"));
+    assert!(records.iter().all(|row| !row.steered));
 }
 
 #[cfg(unix)]
@@ -919,6 +1185,7 @@ fn duplicate_action_id_with_a_different_payload_is_refused() {
     );
     let mut second = first;
     second.action = SteeringAction::InjectCorrectiveInput {
+        expected_process: None,
         message: "a different correction".to_string(),
     };
     let decision = plane.submit(second, now).expect("second");

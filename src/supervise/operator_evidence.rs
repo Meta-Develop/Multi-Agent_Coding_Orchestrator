@@ -232,6 +232,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn generated_auditor_ids_use_native_producer_and_consumer_boundaries() {
+        // Shared with the Python decoder fixtures. Do not guess a larger token
+        // bound: exercise the actual producer and native lifecycle consumer.
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../fixtures/operator-evidence/auditor-id-bounds.json"
+        ))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        git2::Repository::init(temp.path()).unwrap();
+        for case in fixtures.as_array().unwrap() {
+            let parent_id = "w".repeat(case["assignment_bytes"].as_u64().unwrap() as usize);
+            assert_eq!(normalize_agent_id(&parent_id).unwrap(), parent_id);
+            let assignment: OrchestratorAssignment = serde_json::from_value(json!({
+                "id": parent_id, "phase": "execution", "role": "worker"
+            }))
+            .unwrap();
+            let id =
+                review_lens_auditor_id(&assignment, case["lens_index"].as_u64().unwrap() as usize);
+            assert_eq!(id.len(), case["auditor_bytes"].as_u64().unwrap() as usize);
+            assert_eq!(
+                crate::agent_lifecycle::AgentLaunchMetadata::new(
+                    temp.path(),
+                    "auditor",
+                    "operator-fixture",
+                    &id,
+                )
+                .is_ok(),
+                case["native_consumer_accepts"].as_bool().unwrap()
+            );
+
+            let report: SupervisorFinalReport = serde_json::from_value(json!({
+                "version": 1, "run_id": "operator-fixture", "role": "supervisor", "repo": ".",
+                "plan_file": "plan.json", "run_dir": ".maco/runs/operator-fixture", "runtime": "codex",
+                "publishable": false, "success": false, "accepted": false, "rejected": true,
+                "status": "failed", "remaining_risk": "bounded", "next_safe_action": "inspect",
+                "assignment_traceability": [{"assignment_id": assignment.id, "depth": 1, "flattened_index": 0}],
+                "orchestrator_reports": [{"id": assignment.id, "role": "worker", "accepted": false,
+                    "rejected": true, "status": "rejected", "audit_reports": [{"id": id,
+                        "role": "auditor", "accepted": false, "rejected": true, "status": "rejected"}]}]
+            })).unwrap();
+            let projected = project(Some(&report), None);
+            assert_eq!(projected.independent_review[0].auditor_id, id);
+            assert_eq!(
+                projected.progress.unwrap().assignments[0].assignment_id,
+                assignment.id
+            );
+        }
+    }
+
+    #[test]
     fn missing_authenticated_sources_have_no_indicators() {
         let value = serde_json::to_value(project(None, None)).unwrap();
         assert_eq!(
@@ -274,13 +324,24 @@ mod tests {
             &parent.audit_reports[0]
         ));
         let lens = default_supervisor_review_lenses().remove(0);
+        // Derive the request's content identity through the real digest builder.
+        let output_report = serde_json::to_string(&parent).unwrap();
+        let request = build_review_lens_request(
+            &lens,
+            ReviewLensRequestSources {
+                child_transcript: "bounded test transcript",
+                diff: "bounded test diff",
+                output_report: &output_report,
+            },
+        )
+        .unwrap();
         let coverage = ReviewLensCoverage {
             worker_ids: vec!["worker".into()],
             paths: vec!["README.md".into()],
         };
         let verdict = ReviewLensVerdict::for_lens(
             &lens,
-            format!("sha256:{}", "a".repeat(64)),
+            request.request_binding,
             ReviewLensVerdictStatus::Reject,
             coverage.clone(),
             vec![(

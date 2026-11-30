@@ -102,6 +102,102 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(result["correction_target"]["snapshot_generation"], result["snapshot_generation"])
         self.assertNotEqual(result["snapshot_generation"], self.status()["snapshot_generation"])
 
+    def test_live_long_auditor_id_preserves_worker_status_and_correction(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        assignment = "w" * 107
+        auditor_id = assignment + "-review-auditor-lens-0"
+        self.assertEqual(len(auditor_id), 129)
+        # A real mixed-role registry row, with Auditor authority rather than
+        # Worker authority copied onto an Auditor role.
+        auditor = {"run_id": self.run["run_id"], "task_id": auditor_id, "role": "auditor",
+                   "launch_authority": {"category": "read_only_review_auditor", "probe_only": False},
+                   "argv": ["/opt/bin/codex", "exec", "--model", "gpt-6.1-sol",
+                            "-c", 'model_reasoning_effort="xhigh"', "--sandbox", "read-only"],
+                   "repo": str(self.repo), "pid": 2345, "process_start_time": "6789",
+                   "launch_timestamp_ms": 2000}
+        self.agents.insert(0, auditor)
+        self.agents.append(dict(worker, task_id="w" * 128, pid=3456))
+        value = evidence()
+        value["progress"]["assignments"].append({
+            "assignment_id": assignment, "checkpoint_state": "pending", "report_status": None})
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        result = self.status()
+        self.assertEqual(result["state"], "running")
+        self.assertTrue(result["maco"]["available"])
+        self.assertEqual(result["maco"]["lifecycle"], "active")
+        self.assertEqual(result["maco"]["operator_evidence"], value)
+        self.assertTrue(result["correction"]["available"])
+        rows = {row["assignment_id"]: row for row in result["correction"]["assignments"]}
+        self.assertEqual(set(rows), {"worker-1", "w" * 128})
+        self.assertTrue(all(row["eligible"] for row in rows.values()))
+        target = result["correction_target"]
+        self.assertEqual(self.correct(target, assignment_id=auditor_id, request_id="auditor")[1]["error"]["code"],
+                         "invalid_assignment")
+        self.assertFalse(self.calls("steer", "submit"))
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["assignment_id"], "worker-1")
+        self.assertEqual(reply["result"]["outcome"], "delivered")
+        calls = self.calls("steer", "submit")
+        self.assertEqual(len(calls), 1)
+        native = json.loads(Path(calls[0][3]).read_text())
+        self.assertEqual(native["action"]["expected_process"], {
+            key: worker[key] for key in ("pid", "process_start_time", "launch_timestamp_ms")})
+
+    def test_corrupt_and_mixed_authority_rows_remain_ineligible_individually(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        invalid = [dict(worker, launch_authority=authority) for authority in (
+            None, [], "worker", {}, {"category": "read_only_review_auditor", "probe_only": False},
+            {"category": "non_delegating_terminal_worker", "probe_only": True})]
+        invalid.append(dict(worker, role="auditor"))
+        invalid.append(dict(worker, argv=["/opt/bin/grok", "--version"]))
+        self.agents.extend(dict(row, task_id="unsupported-" + str(i), pid=2000+i)
+                           for i, row in enumerate(invalid))
+        result = self.status()
+        self.assertTrue(result["correction"]["available"])
+        rows = {row["assignment_id"]: row for row in result["correction"]["assignments"]}
+        self.assertTrue(rows["worker-1"]["eligible"])
+        for i in range(len(invalid)):
+            with self.subTest(row=i):
+                assignment = "unsupported-" + str(i)
+                self.assertFalse(rows[assignment]["eligible"])
+                self.assertEqual(rows[assignment]["reason"], "unsupported_runtime_or_role")
+                code, reply = self.correct(result["correction_target"], assignment_id=assignment,
+                                           request_id="unsupported-" + str(i))
+                self.assertEqual(code, 1, reply)
+                self.assertEqual(reply["error"]["code"], "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_ineligible_duplicate_still_makes_worker_identity_ambiguous(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        for changes in ({"role": "auditor"}, {"launch_authority": None}, {"argv": []}):
+            with self.subTest(changes=changes):
+                self.agents = [worker, dict(worker, **changes)]
+                result = self.status()
+                self.assertEqual(result["correction"]["assignments"], [{
+                    "assignment_id": "worker-1", "eligible": False,
+                    "reason": "unverified_or_ambiguous_identity", "identity_sha256": None}])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_invalid_worker_identity_still_fails_closed(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        for changes in ({"task_id": None}, {"task_id": "w" * 129}, {"task_id": "a/b"},
+                        {"task_id": None, "role": None}):
+            with self.subTest(changes=changes):
+                self.agents = [worker, dict(worker, **changes, pid=2345)]
+                result = self.status()
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
     def test_missing_and_changed_bindings_refuse_before_dispatch(self):
         initial = self.live()["correction_target"]
         self.assertEqual(self.correct(None)[1]["error"]["code"], "stale_correction_target")
@@ -134,6 +230,108 @@ class OperatorTests(unittest.TestCase):
         self.evidence.append(dict(self.evidence[0], event="ack", outcome="acknowledged", steered=True))
         self.assertTrue(self.correct(target)[1]["result"]["steered"])
         self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_native_request_keeps_generation_after_recheck_and_reservation(self):
+        target = self.live()["correction_target"]
+        generation = {key: self.agents[0][key] for key in (
+            "pid", "process_start_time", "launch_timestamp_ms")}
+        original = self.host.respond
+
+        def respond(argv):
+            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+                # This interval was previously uncovered: Workbench has already
+                # rechecked and durably reserved, but native dispatch is pending.
+                self.assertTrue(any(row["state"] == "dispatch_uncertain" for row in self.db()["actions"].values()))
+                self.agents[0]["process_start_time"] = "replacement-after-reservation"
+                native = json.loads(Path(argv[3]).read_text())
+                self.assertIn("--require-process-generation", argv)
+                self.assertEqual(native["action"]["expected_process"], generation)
+                result = original(argv)
+                # Model the native generation guard, never a provider receipt.
+                self.evidence.append(dict(self.evidence[-1], event="refuse", outcome="refused", steered=False))
+                result.returncode = 1
+                return result
+            return original(argv)
+
+        self.host.respond = respond
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "refused")
+        self.assertFalse(reply["result"]["steered"])
+        self.assertNotIn("process_start_time", json.dumps(reply))
+        self.assertEqual(self.correct(target)[1]["result"], reply["result"])
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_older_native_binary_cannot_ignore_generation_and_fabricate_receipt(self):
+        target = self.live()["correction_target"]
+        original = self.host.respond
+
+        def respond(argv):
+            if argv[0] == str(self.maco) and argv[1:3] == ["steer", "submit"]:
+                self.assertIn("--require-process-generation", argv)
+                # Older clap rejects the flag before reading/submitting JSON.
+                return action_tests.subprocess.CompletedProcess(argv, 2, b"")
+            return original(argv)
+
+        self.host.respond = respond
+        self.assertEqual(self.correct(target)[1]["error"]["code"], "native_unavailable")
+        code, replay = self.correct(target)
+        self.assertEqual(code, 0, replay)
+        self.assertEqual(replay["result"]["outcome"], "unknown")
+        self.assertFalse(replay["result"]["steered"])
+        self.assertFalse(replay["result"]["evidence_available"])
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+
+    def test_generated_auditor_ids_follow_native_consumer_bound_and_preserve_status(self):
+        self.prepare()
+        cases = json.loads((Path(__file__).resolve().parents[2] /
+                           "fixtures/operator-evidence/auditor-id-bounds.json").read_text())
+        for case in cases:
+            with self.subTest(case=case):
+                assignment = "w" * case["assignment_bytes"]
+                auditor = assignment + "-review-auditor-lens-" + str(case["lens_index"])
+                self.assertEqual(len(auditor), case["auditor_bytes"])
+                value = evidence()
+                value["progress"] = {"source": "authenticated_final_report", "assignments": [
+                    {"assignment_id": assignment, "checkpoint_state": None, "report_status": "succeeded"}]}
+                row = {"assignment_id": assignment, "auditor_id": auditor, "qualified": True,
+                       "status": "succeeded", "outcome": "accept", "rejection_kind": None}
+                value["independent_review"] = [row]
+                self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+                # Independently accepted review is descriptive; source failure
+                # and native lifecycle remain authoritative.
+                self.final.update(success=False, accepted=False, rejected=True, status="failed")
+                result = self.status()
+                self.assertTrue(result["maco"]["available"])
+                self.assertEqual(result["maco"]["lifecycle"], "finalized")
+                self.assertIs(result["maco"]["source_report_success"], False)
+                projected = result["maco"]["operator_evidence"]
+                self.assertEqual(projected["independent_review"], [row] if case["native_consumer_accepts"] else [])
+                self.assertEqual(projected["progress"]["assignments"],
+                                 value["progress"]["assignments"] if len(assignment) <= 512 else [])
+                self.assertEqual(projected["truncated"], not case["native_consumer_accepts"])
+                self.assertNotIn("persistence", result)
+
+    def test_unsupported_evidence_ids_preserve_denial_and_other_rows(self):
+        self.prepare()
+        value = evidence()
+        valid = {"assignment_id": "worker-1", "auditor_id": "_native-auditor",
+                 "qualified": True, "status": "succeeded", "outcome": "accept", "rejection_kind": None}
+        value["independent_review"] = [valid] + [dict(valid, auditor_id=bad) for bad in (
+            ".", "..", "a/b", "a b", "雪", "a" * 513, None)]
+        self.host.statuses[self.run["run_id"]] = {"lifecycle": "interrupted", "final_report_exists": False,
+            "resume_gate_denial": denial(self.run["run_id"]), "operator_evidence": value}
+        result = self.status()
+        self.assertTrue(result["maco"]["available"])
+        self.assertEqual(result["maco"]["lifecycle"], "interrupted")
+        self.assertEqual(result["maco"]["resume_gate_denial"]["reason"]["denial"], "integrity_failure")
+        self.assertEqual(result["maco"]["supported_next_action"], "inspect_authenticated_checkpoint")
+        projected = result["maco"]["operator_evidence"]
+        self.assertEqual(projected["progress"], evidence()["progress"])
+        self.assertEqual(projected["independent_review"], [valid])
+        self.assertTrue(projected["truncated"])
+        self.assertFalse(result["correction"]["available"])
+        self.assertIsNone(result["maco"]["source_report_success"])
 
     def test_native_refusal_stays_refused_even_after_eligible_target_and_synchronous_ack(self):
         target = self.live()["correction_target"]
@@ -174,10 +372,10 @@ class OperatorTests(unittest.TestCase):
         value = evidence()
         value["progress"]["source"] = "authenticated_final_report"
         value["progress"]["assignments"] = [
-            {"assignment_id": "w" + str(i) + "a" * 120, "checkpoint_state": None,
+            {"assignment_id": "w" + str(i) + "a" * (488 - len(str(i))), "checkpoint_state": None,
              "report_status": "succeeded"} for i in range(64)]
         value["independent_review"] = [
-            {"assignment_id": row["assignment_id"], "auditor_id": "r" + str(i) + "a" * 120,
+            {"assignment_id": row["assignment_id"], "auditor_id": row["assignment_id"] + "-review-auditor-lens-" + str(i),
              "qualified": False, "status": "succeeded", "outcome": None, "rejection_kind": None}
             for i, row in enumerate(value["progress"]["assignments"])]
         self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
@@ -262,8 +460,8 @@ class OperatorTests(unittest.TestCase):
     def test_observation_race_before_reservation_refuses(self):
         target = self.live()["correction_target"]
         original = S.Service.correction_targets
-        def raced(service, run, observation, maco):
-            value = original(service, run, observation, maco)
+        def raced(service, run, observation, maco, processes=None):
+            value = original(service, run, observation, maco, processes)
             path = self.state / (run["run_id"] + ".attempt-1.json")
             saved = json.loads(path.read_text())
             saved["revision"] = "new-observation"
