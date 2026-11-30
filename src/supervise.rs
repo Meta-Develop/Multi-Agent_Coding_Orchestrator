@@ -262,6 +262,7 @@ pub use assignment_shape::{
 };
 mod assignment_executor;
 pub mod authored_checks;
+mod bounded_change;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
 pub mod remote_execution;
@@ -299,6 +300,7 @@ pub(crate) use follow_up_lease::{
 };
 
 mod repository;
+pub(crate) use repository::repository_dirty_paths;
 use repository::*;
 
 mod decision_shadow;
@@ -472,6 +474,7 @@ use acceptance::*;
 use researcher::*;
 
 mod helper_inventory;
+mod operator_evidence;
 mod reporting;
 mod target_containment;
 #[cfg(all(test, target_os = "linux"))]
@@ -2157,6 +2160,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
+    bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
@@ -3641,6 +3645,7 @@ pub struct SupervisorStatusReport {
     pub final_report_path: PathBuf,
     pub final_report_exists: bool,
     pub lifecycle: SupervisorRunLifecycle,
+    pub operator_evidence: operator_evidence::OperatorEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_gate_denial: Option<GateDenial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

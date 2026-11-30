@@ -147,6 +147,11 @@ fn validate_run_budget_pre_dispatch(
     options: &SupervisorRunOptions,
     verified_execution: bool,
 ) -> Result<()> {
+    if loaded.plan_metadata.bounded_code_change.is_some()
+        && options.runtime == SupervisorRuntime::Fake
+    {
+        bail!("bounded code change requires verified execution; fake runtime is unsupported");
+    }
     super::plan_validation::validate_effective_run_budget_reservations(
         &loaded.plan,
         &loaded.plan_metadata.run_budget,
@@ -266,7 +271,13 @@ pub(super) fn supervisor_plan_and_consultant_from_task_file(
     let repo = discover_repo_root(repo.as_ref())?;
     let task_file = task_file.as_ref();
     let task = read_supervisor_input(task_file, "task file")?;
-    if serde_json::from_str::<Value>(&task).is_ok() {
+    if let Ok(value) = serde_json::from_str::<Value>(&task) {
+        if value.get("kind").and_then(Value::as_str) == Some("bounded_code_change") {
+            return bounded_change::author(
+                &repo,
+                serde_json::from_value(value).context("invalid bounded code change request")?,
+            );
+        }
         return parse_supervisor_plan_with_consultant_in_repo(&task, Some(&repo))
             .with_context(|| format!("failed to parse supervisor plan {}", task_file.display()));
     }
@@ -429,7 +440,7 @@ fn goal_spec_proposal_admits_task_routing_assessment(
         })
 }
 
-fn supervisor_plan_and_consultant_from_goal_spec_proposal(
+pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
     goal: &str,
     spec: &str,
     task_file: Option<PathBuf>,
@@ -706,6 +717,7 @@ fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         assignments,
     };
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3501,6 +3513,7 @@ fn supervisor_plan_and_consultant_from_provider_session(
         assignments,
     };
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -4444,6 +4457,14 @@ pub(super) fn parse_supervisor_plan_with_consultant_in_repo(
     validate_task_routing_assessment_binding(&plan, &plan_metadata)?;
     let assignment_metadata = assignment_metadata_from_plan_value(&value, &plan)?;
     validate_authored_check_metadata(&plan, &assignment_metadata)?;
+    bounded_change::validate_plan(repo, &plan, plan_metadata.bounded_code_change.as_ref())?;
+    if plan_metadata.bounded_code_change.is_some()
+        && (plan_metadata.execution_target.is_some()
+            || plan_metadata.evidence_only_reaudit.is_some()
+            || plan_metadata.generated_follow_up.is_some())
+    {
+        bail!("bounded code change requires an ordinary isolated route; primary execution, re-audit and generated follow-ups are unsupported");
+    }
     validate_consultant_plan(&consultant)?;
     Ok(LoadedSupervisorPlan {
         plan,
@@ -4670,6 +4691,11 @@ fn supervisor_plan_metadata_from_value(
         .and_then(Value::as_array)
         .context("supervisor plan assignments must be an array")?;
     let mut metadata = SupervisorPlanMetadata {
+        bounded_code_change: value
+            .get("bounded_code_change")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .context("invalid bounded code change contract")?,
         objective_profile,
         spec_fragment_ids,
         run_budget,
@@ -5377,6 +5403,12 @@ pub(super) fn supervisor_plan_value(
     let object = value
         .as_object_mut()
         .context("normalized supervisor plan did not serialize to an object")?;
+    if let Some(contract) = &plan_metadata.bounded_code_change {
+        object.insert(
+            "bounded_code_change".into(),
+            serde_json::to_value(contract)?,
+        );
+    }
     if let Some(objective_profile) = &plan_metadata.objective_profile {
         object.insert(
             "objective_profile".to_string(),
@@ -6960,6 +6992,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
     let mut fragments_by_assignment = BTreeMap::new();
     fragments_by_assignment.insert(assignment_id.clone(), fragments.clone());
     let plan_metadata = SupervisorPlanMetadata {
+        bounded_code_change: source_loaded.plan_metadata.bounded_code_change.clone(),
         operator_pricing: source_loaded.plan_metadata.operator_pricing.clone(),
         objective_profile: source_loaded.plan_metadata.objective_profile,
         resolved_objective_profile: source_report
@@ -7493,10 +7526,27 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
     let run_dir = run_dir(&repo, &run_id);
     let final_report_path = supervisor_final_report_path(&run_dir);
     let final_report = read_finalized_supervisor_report(&repo, &run_id, &run_dir)?;
+    if final_report
+        .as_ref()
+        .is_some_and(|report| report.run_id != run_id)
+    {
+        bail!("authenticated status final report has a foreign run identity");
+    }
+    // The read-only authenticated checkpoint is also the sole source of
+    // unfinished progress. Active/integrity-refused journals expose no rows.
+    let checkpoint = if final_report.is_none() {
+        Some(read_supervisor_checkpoint(&repo, &run_id))
+    } else {
+        None
+    };
+    let operator_evidence = operator_evidence::project(
+        final_report.as_ref(),
+        checkpoint.as_ref().and_then(|value| value.as_ref().ok()),
+    );
     let (lifecycle, resume_gate_denial) = if final_report.is_some() {
         (SupervisorRunLifecycle::Finalized, None)
     } else {
-        match read_supervisor_checkpoint(&repo, &run_id) {
+        match checkpoint.expect("unfinished status reads checkpoint") {
             Ok(snapshot) if !snapshot.uncertain_assignments.is_empty() => {
                 let denial = GateDenial::new(
                     run_id.as_str(),
@@ -7557,6 +7607,7 @@ pub fn supervisor_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<Superv
         final_report_exists: final_report.is_some(),
         lifecycle,
         resume_gate_denial,
+        operator_evidence,
         last_heartbeat: heartbeats.last().cloned(),
         heartbeat_count: heartbeats.len(),
         operator_summary_exists: crate::run_ops::operator_summary_exists(&run_dir),

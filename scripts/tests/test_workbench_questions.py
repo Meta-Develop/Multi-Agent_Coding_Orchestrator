@@ -87,20 +87,32 @@ class QuestionTests(unittest.TestCase):
             if argv[0] == str(self.maco):
                 if argv[1:] == ["--help"]:
                     return result("Commands:\n  supervise  runs\n")
+                if argv[1:] == ["supervise", "plan", "--help"]:
+                    return result("typed bounded_code_change request" if getattr(self, "bounded_support", False) else "ordinary goals only")
                 if argv[1:] == ["supervise", "--help"]:
                     return result("Commands:\n  plan  plan\n  run  run\n  status  status\n")
                 if argv[1:3] == ["supervise", "plan"]:
                     self.plan_calls += 1
                     # Native plan accepts --from-goal/--repo/--json, never run-id,
                     # machine-global binding or an operator-supplied command.
-                    self.assertEqual(argv[3], "--from-goal")
-                    self.assertEqual(argv[5:], ["--repo", str(self.repo), "--json"])
-                    self.assertTrue(Path(argv[4]).is_file())
-                    self.planner_goal_bytes.append(Path(argv[4]).read_bytes())
+                    if getattr(self, "bounded_code", False):
+                        self.assertEqual(argv[4:], ["--repo", str(self.repo), "--json"])
+                        typed = json.loads(Path(argv[3]).read_bytes())
+                        self.assertEqual(typed, {"kind": "bounded_code_change", "version": 1,
+                            **{k: self.answer_data[k] for k in ("paths", "verification_target", "task")},
+                            "command_sha256": self.answer_data["check"]["command_sha256"],
+                            "validation_policy": str(self.policy)})
+                        self.planner_goal_bytes.append(typed["task"].encode())
+                    else:
+                        self.assertEqual(argv[3], "--from-goal")
+                        self.assertEqual(argv[5:], ["--repo", str(self.repo), "--json"])
+                        self.assertTrue(Path(argv[4]).is_file())
+                        self.planner_goal_bytes.append(Path(argv[4]).read_bytes())
                     if self.on_plan:
                         self.on_plan()
                     return result(self.plan, 1 if self.plan_failure else 0)
-            if argv[0] == SESSION.SYSTEMD_RUN and "--scope" not in argv and len(self.host.submissions) == 1:
+            if (argv[0] == SESSION.SYSTEMD_RUN and "--scope" not in argv and len(self.host.submissions) == 1
+                    and not getattr(self, "bounded_scoped_start", False)):
                 db = self.db()
                 run = db["runs"][self.run["run_id"]]
                 self.assertEqual(len(run["attempts"]), 2)
@@ -898,6 +910,118 @@ class NativeCommandShapeTests(unittest.TestCase):
         plan = help_text("supervise", "plan")
         for flag in ("--from-goal", "--repo", "--json"):
             self.assertIn(flag, plan)
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.getuid() != 0, "non-root Linux operator tests")
+class BoundedCodeQuestionTests(unittest.TestCase):
+    setUp = session_tests.ServiceTests.setUp
+    request = session_tests.ServiceTests.request
+    start = session_tests.ServiceTests.start
+    db = session_tests.ServiceTests.db
+    await_phase = session_tests.ServiceTests.await_phase
+    verified_plan = QuestionTests.verified_plan
+    question = QuestionTests.question
+
+    def prepare_code(self):
+        self.policy = self.base / "validation-policy.json"
+        self.command = "/usr/bin/python3 -I -B tests/test_parser.py"
+        self.policy.write_text(json.dumps({"version": 1, "commands": [self.command]}))
+        self.policy.chmod(0o600)
+        self.argv += ["--validation-policy", str(self.policy)]
+        QuestionTests.prepare(self, limited="yes", verification="unknown")
+        self.bounded_code = self.bounded_support = True
+        self.answer_data["check"] = {"kind": "operator_policy_command",
+            "command_sha256": hashlib.sha256(self.command.encode()).hexdigest()}
+        worker = {"id": "bounded-code-change", "phase": "execution", "role": "worker",
+                  "role_category": "non_delegating_terminal_worker", "assigned_paths": self.answer_data["paths"],
+                  "task": self.answer_data["task"], "worker_assignments": []}
+        binding = {**{k: worker[k] for k in ("id", "phase", "role", "role_category")},
+                   "task_sha256": hashlib.sha256(worker["task"].encode()).hexdigest()}
+        self.contract = {"paths": self.answer_data["paths"], "verification_target": self.answer_data["verification_target"],
+                         "base_head": self.head, "base_tree": self.head, "validation_policy": str(self.policy),
+                         "policy_sha256": hashlib.sha256(self.policy.read_bytes()).hexdigest(),
+                         "command_sha256": self.answer_data["check"]["command_sha256"],
+                         "argv": [str(Path("/usr/bin/python3").resolve()), "-I", "-B", "tests/test_parser.py"],
+                         "executable_sha256": "a" * 64, "execution_assignment": binding, "planning_assignment": None}
+        worker["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": {
+            "kind": "bounded_code_change", "contract": self.contract}})
+        self.plan = {"version": 1, "assignments": [worker], "review_lenses": [{"id": "parent-acceptance"}],
+                     "bounded_code_change": self.contract}
+        return self.question()
+
+    def submit_answer(self, question, **extra):
+        return self.request("answer", run_id=self.run["run_id"], question_id=question["question_id"],
+                            request_id="bounded-answer", answer=self.answer_data, **extra)
+
+    def test_bounded_code_answer_dispatches_exact_typed_plan_and_duplicate_does_not_dispatch(self):
+        question = self.prepare_code()
+        code, response = self.submit_answer(question)
+        self.assertEqual(code, 0, response)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(self.planner_goal_bytes, [self.answer_data["task"].encode()])
+        submissions = len(self.host.submissions)
+        code, duplicate = self.submit_answer(question)
+        self.assertEqual(code, 0, duplicate)
+        self.assertEqual(len(self.host.submissions), submissions)
+        self.assertEqual(self.plan_calls, 1)
+        self.assertEqual(duplicate["result"]["attempt"], response["result"]["attempt"])
+
+    def test_bounded_scoped_issue_start_uses_exact_task_and_frozen_snapshot(self):
+        from scripts.tests.test_workbench_issues import document
+        self.prepare_code()
+        self.bounded_scoped_start = True
+        snapshot = SESSION.ISSUES.snapshot(json.dumps(document()).encode(), "example/project", 43)
+        before = self.plan_calls
+        with patch.object(SESSION.ISSUES, "lookup", return_value=snapshot) as lookup:
+            code, response = self.request("start", request_id="bounded-scoped-start",
+                issue={"owner": "Example", "repo": "Project", "number": 43}, scope=self.answer_data)
+        self.assertEqual(code, 0, response)
+        lookup.assert_called_once_with("example/project", 43)
+        self.assertEqual(self.plan_calls, before + 1)
+        run = self.db()["runs"][response["result"]["run_id"]]
+        self.assertEqual(run["issue_snapshot"], snapshot)
+        self.assertEqual(run["scope"], self.answer_data)
+        self.assertEqual(self.planner_goal_bytes, [self.answer_data["task"].encode()])
+        submitted = self.host.submissions[-1]
+        self.assertNotIn("--from-goal", submitted)
+        self.assertNotIn("--runtime", submitted)
+
+    def test_bounded_code_missing_support_refuses_before_planning(self):
+        question = self.prepare_code()
+        self.bounded_support = False
+        code, response = self.submit_answer(question)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(response["error"]["code"], "native_unsupported")
+        self.assertEqual(self.plan_calls, 0)
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_bounded_code_mismatched_command_role_base_paths_and_missing_contract_deny(self):
+        self.prepare_code()
+        service = object.__new__(SESSION.Questions)
+        service.require = SESSION.require
+        service.s = type("Fixture", (), {"args": type("Args", (), {"validation_policy": str(self.policy)})(),
+            "binding": {"validation_policy": {"sha256": self.contract["policy_sha256"]}},
+            "validation_commands": [self.command]})()
+        service.snapshot = lambda: {"head": self.head, "branch": self.branch}
+        service.git = lambda *args: self.head
+        service.validate_code_plan(self.plan, self.answer_data)
+        for mutation in ("command", "argv", "role", "base", "tree", "paths", "target", "missing", "marker", "phase"):
+            plan = copy.deepcopy(self.plan)
+            worker = plan["assignments"][0]
+            contract = json.loads(worker["notes"].split(":", 1)[1])["verification_contract"]["contract"]
+            if mutation == "command": contract["command_sha256"] = "f" * 64
+            elif mutation == "argv": contract["argv"] = ["/bin/true"]
+            elif mutation == "role": worker["role"] = "researcher"
+            elif mutation == "base": contract["base_head"] = "f" * 40
+            elif mutation == "tree": contract["base_tree"] = "f" * 40
+            elif mutation == "paths": worker["assigned_paths"] = ["src/lib.rs"]
+            elif mutation == "target": contract["verification_target"] = "src/lib.rs"
+            elif mutation == "phase": worker["phase"] = "foreign"
+            if mutation == "missing": worker["notes"] = None
+            else: worker["notes"] = "maco-preclaim-v1:" + json.dumps({"verification_contract": {"kind": "bounded_code_change", "contract": contract}})
+            if mutation == "marker": plan.pop("bounded_code_change")
+            with self.subTest(mutation=mutation), self.assertRaises(SESSION.Refusal):
+                service.validate_code_plan(plan, self.answer_data)
 
 
 if __name__ == "__main__":

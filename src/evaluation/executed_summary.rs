@@ -966,6 +966,7 @@ mod tests {
                 argv: vec!["true".to_string()],
                 command_sha256: "1".repeat(64),
                 observation: crate::merge::held_out::CommandObservation {
+                    materialized_tree: None,
                     status: CommandObservationStatus::Passed,
                     exit_code: Some(0),
                     timed_out: false,
