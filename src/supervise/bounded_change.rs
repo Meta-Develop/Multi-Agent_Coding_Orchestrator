@@ -773,7 +773,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture() -> Result<(tempfile::TempDir, PathBuf, Request)> {
-        let temp = tempfile::tempdir()?;
+        // The policy parent must be private even under a permissive host umask.
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo)?;
         let repository = git2::Repository::init(&repo)?;
