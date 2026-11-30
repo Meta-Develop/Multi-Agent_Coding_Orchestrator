@@ -67,9 +67,13 @@ pub async fn workbench_runtimes(
 pub async fn workbench_connect(
     state: tauri::State<'_, WorkbenchState>,
     runtime_id: String,
+    action: Option<EnterAction>,
 ) -> Result<Connection, WorkbenchError> {
     perform(state.inner().clone(), move |service| {
-        service.connect(&runtime_id)
+        match action.unwrap_or_default() {
+            EnterAction::Activate => service.connect(&runtime_id),
+            action => service.connect_action(&runtime_id, action),
+        }
     })
     .await
 }

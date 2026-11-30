@@ -85,6 +85,7 @@ export interface WorkbenchDailyResult {
 export type WorkbenchErrorCode =
   | 'invalidResponse'
   | 'staleSelection'
+  | 'staleSurface'
   | 'unavailable'
   | 'timeout'
   | 'cliFailed'

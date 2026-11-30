@@ -1,91 +1,100 @@
-//! Native handles bind every ownership decision to a particular process lifetime.
-use super::{owns_interpreter, InterpreterIdentity, ProcessIdentity};
+//! Win32 creation handles and kernel job admission are the only authority.
 use std::{
+    ffi::OsStr,
+    fs::{File, OpenOptions},
     io,
     mem::size_of,
-    os::windows::{io::AsRawHandle, process::CommandExt},
-    process::{Child, Command},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle},
+        process::{CommandExt, ExitStatusExt},
+    },
+    process::{Child, Command, ExitStatus, Stdio},
     ptr,
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+            CreateJobObjectW, JobObjectBasicAccountingInformation,
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
             TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
         },
+        Pipes::CreatePipe,
         Threading::{
-            GetProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject,
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-            PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
-            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+            InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
+            WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+            CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
         },
-    },
-};
-
-#[cfg(not(test))]
-use windows_sys::Win32::{
-    Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
-    System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
     },
 };
 
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: handles are owned, non-inheritable, and closed exactly once.
         unsafe {
             CloseHandle(self.0);
         }
     }
 }
+
+pub(super) struct OwnedChild {
+    process: Handle,
+    pub(super) stdout: Option<File>,
+}
+impl OwnedChild {
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        match unsafe { WaitForSingleObject(self.process.0, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(self.process.0, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+    pub(super) fn kill(&mut self) -> io::Result<()> {
+        if self.try_wait()?.is_none() && unsafe { TerminateProcess(self.process.0, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Job {
     handle: Handle,
-    explicit_open: bool,
-    launcher: Option<ProcessIdentity>,
-    // Unit tests must never enumerate host processes. They provide only PIDs
-    // published by their private launcher/interpreter fixture.
     #[cfg(test)]
-    pub(super) candidate_source: Option<Box<dyn Fn() -> io::Result<Vec<u32>>>>,
+    pub(super) fail_verification: bool,
 }
 impl Job {
-    pub(super) fn prepare(command: &mut Command, explicit_open: bool) -> io::Result<Self> {
-        // Prevent descendants escaping between spawn and job assignment.
-        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+    pub(super) fn new() -> io::Result<Self> {
         let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
         let job = Self {
             handle: Handle(raw),
-            explicit_open,
-            launcher: None,
             #[cfg(test)]
-            candidate_source: None,
+            fail_verification: false,
         };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // No breakaway exception, including for an accidentally routed Open.
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if explicit_open {
-            // Pinned 1.4.282 launch.js: open's sole spawn is the intentional
-            // desktop (detached:true, stdio:ignore). libuv's detached spawn does
-            // not request CREATE_BREAKAWAY_FROM_JOB. Let that NEW GUI survive
-            // even when open times out. Never attach/reassign existing Orca.
-            // Other operations have no breakaway permission at all.
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-        }
         if unsafe {
             SetInformationJobObject(
                 raw,
                 JobObjectExtendedLimitInformation,
                 ptr::from_ref(&limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                size_of_val(&limits) as u32,
             )
         } == 0
         {
@@ -94,177 +103,107 @@ impl Job {
         Ok(job)
     }
 
-    pub(super) fn attach_and_resume(&mut self, child: &Child) -> io::Result<()> {
-        let process = child.as_raw_handle().cast();
-        let identity = process_identity(process)?;
-        if identity.pid != child.id() {
-            return Err(io::Error::other("launcher handle identity mismatch"));
-        }
-        self.launcher = Some(identity);
-        if unsafe { AssignProcessToJobObject(self.handle.0, process) } == 0 {
+    pub(super) fn spawn(&self, command: &Command) -> io::Result<OwnedChild> {
+        // Atomically admit the newly created root before it can execute. This
+        // supported Windows 10+ attribute avoids suspended-process NT calls and
+        // avoids the spawn/assign race entirely. No process lookup or adoption.
+        let mut read = ptr::null_mut();
+        let mut write = ptr::null_mut();
+        if unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // Command retains its native process handle but exposes no primary
-        // thread handle. Resume through that owned handle rather than finding
-        // a thread by reusable ID in a host-wide thread snapshot. This child
-        // was created suspended and has never executed user code.
-        if unsafe { NtResumeProcess(process) } < 0 {
-            return Err(io::Error::other("owned launcher resume failed"));
+        let read = Handle(read);
+        let write = Handle(write);
+        let writer = inheritable(write.0)?;
+        let null = OpenOptions::new().read(true).write(true).open("NUL")?;
+        let null = inheritable(null.as_raw_handle().cast())?;
+        let handles = [writer.0, null.0];
+        let jobs = [self.handle.0];
+        let mut attributes = Attributes::new(2)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of_val(&startup) as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = null.0;
+        startup.StartupInfo.hStdOutput = writer.0;
+        startup.StartupInfo.hStdError = null.0;
+        startup.lpAttributeList = attributes.raw();
+        let program = wide(command.get_program())?;
+        let mut argv = quote(command.get_program())?;
+        for argument in command.get_args() {
+            argv.push(b' ' as u16);
+            argv.extend(quote(argument)?);
         }
-        Ok(())
+        argv.push(0);
+        // Commands are built privately with an explicit, cleared environment.
+        // Do not re-import PATH, Node/Electron flags, profile or launch overrides.
+        let mut environment = Vec::new();
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                environment.extend(wide(key)?.into_iter().filter(|c| *c != 0));
+                environment.push(b'=' as u16);
+                environment.extend(wide(value)?);
+            }
+        }
+        environment.push(0);
+        if environment.len() == 1 {
+            environment.push(0);
+        }
+        let directory = command
+            .get_current_dir()
+            .map(|p| wide(p.as_os_str()))
+            .transpose()?;
+        let mut info = PROCESS_INFORMATION::default();
+        if unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                argv.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                CREATE_NO_WINDOW
+                    | CREATE_NEW_PROCESS_GROUP
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT,
+                environment.as_ptr().cast(),
+                directory.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let process = Handle(info.hProcess);
+        drop(Handle(info.hThread));
+        // Transfer just the pipe's read handle to the same-thread bounded reader.
+        let stdout = unsafe { File::from_raw_handle(read.0.cast()) };
+        std::mem::forget(read);
+        Ok(OwnedChild {
+            process,
+            stdout: Some(stdout),
+        })
     }
+
     pub(super) fn terminate(&self) -> io::Result<()> {
-        // Only the unnamed job created for this invocation is targeted.
         if unsafe { TerminateJobObject(self.handle.0, 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
-    pub(super) fn begin_cleanup(&self) -> io::Result<()> {
-        // For Open, stop/reap the launcher first, collect its interpreter into
-        // the still-usable job, then terminate that job. GUI stays outside.
-        if self.explicit_open {
-            Ok(())
-        } else {
-            self.terminate()
-        }
-    }
-
-    pub(super) fn collect_open_interpreter(
-        &self,
-        launcher: &Child,
-        deadline: std::time::Instant,
-    ) -> io::Result<()> {
-        if !self.explicit_open {
-            return Ok(());
-        }
-        let expected = self
-            .launcher
-            .ok_or_else(|| io::Error::other("missing launcher identity"))?;
-        let launcher_identity = process_identity(launcher.as_raw_handle().cast())?;
-        if expected != launcher_identity || expected.pid != launcher.id() {
-            return Err(io::Error::other("launcher handle identity mismatch"));
-        }
-        if running(launcher.as_raw_handle().cast())? {
-            return Err(io::Error::other("launcher has not stopped"));
-        }
-        // Root has stopped and its handle remains open throughout discovery,
-        // adoption, termination and the caller's empty-job polling. No child
-        // can be spawned now and its PID cannot be recycled during cleanup.
-        self.visit_candidates(expected.pid, deadline, |pid| {
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::other("interpreter cleanup deadline"));
-            }
-            let raw = unsafe {
-                OpenProcess(
-                    PROCESS_QUERY_INFORMATION
-                        | PROCESS_SET_QUOTA
-                        | PROCESS_TERMINATE
-                        | PROCESS_SYNCHRONIZE,
-                    0,
-                    pid,
-                )
-            };
-            if raw.is_null() {
-                let failure = io::Error::last_os_error();
-                // A vanished snapshot candidate needs no cleanup. Access or
-                // identity failures never grant authority over a process.
-                return if failure.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                    Ok(())
-                } else {
-                    Err(failure)
-                };
-            }
-            let process = Handle(raw);
-            let identity = interpreter_identity(process.0)?;
-            if identity.parent_pid == expected.pid && identity.process.created == expected.created {
-                // Equal timestamps cannot prove creation order. Leave the
-                // process untouched and do not claim verified cleanup.
-                return Err(io::Error::other("ambiguous interpreter creation time"));
-            }
-            if !owns_interpreter(expected, Some(launcher_identity), pid, Some(identity)) {
-                return Ok(());
-            }
-            if running(process.0)? {
-                // Adopt only the proven NEW direct CLI child, through the
-                // exact same handle used for identity. Never reopen its PID.
-                // The detached GUI is a grandchild and stays outside this job.
-                if unsafe { AssignProcessToJobObject(self.handle.0, process.0) } == 0 {
-                    let failure = io::Error::last_os_error();
-                    if running(process.0)? {
-                        return Err(failure);
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        self.terminate()
-    }
-
-    #[cfg(not(test))]
-    fn visit_candidates(
-        &self,
-        launcher_pid: u32,
-        deadline: std::time::Instant,
-        mut visit: impl FnMut(u32) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if raw == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = Handle(raw);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if unsafe { Process32FirstW(snapshot.0, &mut entry) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        loop {
-            if std::time::Instant::now() >= deadline {
-                return Err(io::Error::other("interpreter discovery deadline"));
-            }
-            if entry.th32ParentProcessID == launcher_pid {
-                visit(entry.th32ProcessID)?;
-            }
-            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            if unsafe { Process32NextW(snapshot.0, &mut entry) } != 0 {
-                continue;
-            }
-            let failure = io::Error::last_os_error();
-            return if failure.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
-                Ok(())
-            } else {
-                Err(failure)
-            };
-        }
-    }
-
-    #[cfg(test)]
-    fn visit_candidates(
-        &self,
-        _: u32,
-        _: std::time::Instant,
-        mut visit: impl FnMut(u32) -> io::Result<()>,
-    ) -> io::Result<()> {
-        let source = self
-            .candidate_source
-            .as_ref()
-            .ok_or_else(|| io::Error::other("test must supply owned candidate PIDs"))?;
-        for pid in source()? {
-            visit(pid)?;
-        }
-        Ok(())
-    }
-
     pub(super) fn empty(&self) -> io::Result<bool> {
+        #[cfg(test)]
+        if self.fail_verification {
+            return Err(io::Error::other("injected job verification failure"));
+        }
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         if unsafe {
             QueryInformationJobObject(
                 self.handle.0,
                 JobObjectBasicAccountingInformation,
                 ptr::from_mut(&mut info).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                size_of_val(&info) as u32,
                 ptr::null_mut(),
             )
         } == 0
@@ -275,70 +214,111 @@ impl Job {
     }
 }
 
-fn process_identity(process: HANDLE) -> io::Result<ProcessIdentity> {
-    let pid = unsafe { GetProcessId(process) };
-    if pid == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut created = FILETIME::default();
-    let mut exited = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-    if created == 0 {
-        return Err(io::Error::other("unavailable process creation time"));
-    }
-    Ok(ProcessIdentity { pid, created })
+// Separate from CLI jobs: ordinary first-party desktop launch, no custom
+// arguments, inherited pipes or claims about the desktop's process tree.
+// Production supplies only the verified installation-paired Orca.exe command.
+pub(super) fn launch_desktop(command: &mut Command) -> io::Result<Child> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+        .spawn()
 }
 
-fn interpreter_identity(process: HANDLE) -> io::Result<InterpreterIdentity> {
-    let identity = process_identity(process)?;
-    let mut info = PROCESS_BASIC_INFORMATION::default();
+fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut value: Vec<u16> = value.encode_wide().collect();
+    if value.contains(&0) {
+        return Err(io::Error::other("embedded NUL"));
+    }
+    value.push(0);
+    Ok(value)
+}
+// Windows CRT argv escaping; no shell is involved. Quote even empty arguments.
+fn quote(value: &OsStr) -> io::Result<Vec<u16>> {
+    let value = wide(value)?;
+    let mut result = vec![b'"' as u16];
+    let mut slashes = 0;
+    for &c in &value[..value.len() - 1] {
+        if c == b'\\' as u16 {
+            slashes += 1;
+            continue;
+        }
+        if c == b'"' as u16 {
+            result.extend(std::iter::repeat_n(b'\\' as u16, 2 * slashes + 1));
+        } else {
+            result.extend(std::iter::repeat_n(b'\\' as u16, slashes));
+        }
+        result.push(c);
+        slashes = 0;
+    }
+    result.extend(std::iter::repeat_n(b'\\' as u16, 2 * slashes));
+    result.push(b'"' as u16);
+    Ok(result)
+}
+fn inheritable(handle: HANDLE) -> io::Result<Handle> {
+    let mut result = ptr::null_mut();
+    let current = unsafe { GetCurrentProcess() };
     if unsafe {
-        NtQueryInformationProcess(
-            process,
+        DuplicateHandle(
+            current,
+            handle,
+            current,
+            &mut result,
             0,
-            ptr::from_mut(&mut info).cast(),
-            size_of::<PROCESS_BASIC_INFORMATION>() as u32,
-            ptr::null_mut(),
+            1,
+            DUPLICATE_SAME_ACCESS,
         )
-    } < 0
+    } == 0
     {
-        return Err(io::Error::other("cannot verify owned interpreter parent"));
+        return Err(io::Error::last_os_error());
     }
-    let parent_pid = u32::try_from(info.InheritedFromUniqueProcessId)
-        .map_err(|_| io::Error::other("invalid interpreter parent"))?;
-    if info.UniqueProcessId != identity.pid as usize {
-        return Err(io::Error::other("interpreter handle identity mismatch"));
-    }
-    Ok(InterpreterIdentity {
-        process: identity,
-        parent_pid,
-    })
+    Ok(Handle(result))
 }
-
-fn running(process: HANDLE) -> io::Result<bool> {
-    // Exit code 259 is also a legal exit status; a handle wait is unambiguous.
-    match unsafe { WaitForSingleObject(process, 0) } {
-        WAIT_TIMEOUT => Ok(true),
-        WAIT_OBJECT_0 => Ok(false),
-        _ => Err(io::Error::last_os_error()),
+struct Attributes(Vec<usize>);
+impl Attributes {
+    fn new(count: u32) -> io::Result<Self> {
+        let mut bytes = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut bytes);
+        }
+        if bytes == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        if unsafe {
+            InitializeProcThreadAttributeList(storage.as_mut_ptr().cast(), count, 0, &mut bytes)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(storage))
+    }
+    fn raw(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.0.as_mut_ptr().cast()
+    }
+    fn set<T>(&mut self, key: u32, value: &T) -> io::Result<()> {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.raw(),
+                0,
+                key as usize,
+                ptr::from_ref(value).cast(),
+                size_of_val(value),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
-
-// These NT calls act only on retained native process handles. No thread-ID
-// lookup, remote memory, command-line query, or resume of a discovered process.
-#[link(name = "ntdll")]
-extern "system" {
-    fn NtResumeProcess(process: HANDLE) -> i32;
-    fn NtQueryInformationProcess(
-        process: HANDLE,
-        class: u32,
-        information: *mut std::ffi::c_void,
-        length: u32,
-        returned: *mut u32,
-    ) -> i32;
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteProcThreadAttributeList(self.raw());
+        }
+    }
 }
