@@ -110,7 +110,7 @@ fn bounded_worktree_records_mode(
     allow_unreadable_directories: bool,
 ) -> Result<BoundedWorktreeRecords> {
     let (_process_lock, deadline, process_queue_wait) =
-        enter_bounded_status_process_scope(timeout)?;
+        enter_bounded_status_process_scope(path, timeout)?;
     let mut timings = crate::process_runner::PhaseTimings::new(
         deadline - timeout, Some(deadline), timeout, process_queue_wait, "runtime_root_setup",
     );
@@ -225,23 +225,57 @@ fn redacted_bounded_status_secondary(error: &anyhow::Error, category: &str) -> S
     }
 }
 
+#[derive(Default)]
+struct BoundedStatusProcessLocks {
+    active: std::sync::Mutex<BTreeSet<PathBuf>>,
+    ready: std::sync::Condvar,
+}
+
+struct BoundedStatusProcessGuard {
+    worktree: PathBuf,
+}
+
+impl Drop for BoundedStatusProcessGuard {
+    fn drop(&mut self) {
+        let locks = BOUNDED_STATUS_PROCESS_LOCK.get_or_init(BoundedStatusProcessLocks::default);
+        let mut active = locks
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        active.remove(&self.worktree);
+        locks.ready.notify_all();
+    }
+}
+
 fn enter_bounded_status_process_scope(
+    path: &Path,
     timeout: Duration,
-) -> Result<(std::sync::MutexGuard<'static, ()>, Instant, Duration)> {
+) -> Result<(BoundedStatusProcessGuard, Instant, Duration)> {
     validate_worktree_status_timeout(timeout)?;
     let queued_at = Instant::now();
-    let process_lock = lock_bounded_status_process();
+    let process_lock = lock_bounded_status_process(path)?;
     let process_queue_wait = queued_at.elapsed();
     let deadline = worktree_status_deadline(timeout)?;
     Ok((process_lock, deadline, process_queue_wait))
 }
 
-fn lock_bounded_status_process() -> std::sync::MutexGuard<'static, ()> {
-    let lock = BOUNDED_STATUS_PROCESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    match lock.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+fn lock_bounded_status_process(path: &Path) -> Result<BoundedStatusProcessGuard> {
+    // This key only schedules callers; RepositoryBindingGuard still establishes
+    // the no-follow security binding before any repository state is consumed.
+    let worktree = fs::canonicalize(path).context("failed to resolve bounded-status worktree")?;
+    let locks = BOUNDED_STATUS_PROCESS_LOCK.get_or_init(BoundedStatusProcessLocks::default);
+    let mut active = locks
+        .active
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    while active.contains(&worktree) {
+        active = locks
+            .ready
+            .wait(active)
+            .unwrap_or_else(|error| error.into_inner());
     }
+    active.insert(worktree.clone());
+    Ok(BoundedStatusProcessGuard { worktree })
 }
 
 #[cfg(test)]
@@ -256,7 +290,7 @@ fn bounded_worktree_is_clean_in_runtime<F>(
 where
     F: FnOnce(&SafeRoot) -> Result<()>,
 {
-    let (_process_lock, deadline, _) = enter_bounded_status_process_scope(timeout)?;
+    let (_process_lock, deadline, _) = enter_bounded_status_process_scope(path, timeout)?;
     bounded_worktree_status_in_runtime_until(
         path,
         max_entries,
@@ -340,7 +374,7 @@ where
     timings.enter("kernel_runtime_lock", worktree_status_now());
     let lock_timeout = remaining_worktree_status_time(
         deadline,
-        "before global bounded-status runtime lock acquisition",
+        "before bounded-status runtime lock acquisition",
     )?
     .min(WORKTREE_STATUS_LOCK_TIMEOUT);
     let status_lock = KernelStateLock::acquire_direct_with_timeout(
@@ -348,7 +382,7 @@ where
         WORKTREE_STATUS_RUNTIME_LOCK,
         lock_timeout,
     )
-    .context("failed to acquire global bounded-status runtime lock")?;
+    .context("failed to acquire bounded-status runtime lock")?;
     ensure_worktree_status_deadline(deadline, "after bounded-status runtime lock acquisition")?;
     status_lock.verify_direct_binding(state_root)?;
     timings.enter("startup_scavenging", worktree_status_now());
@@ -1567,13 +1601,16 @@ impl BoundedStatusRuntimeRootConfig {
                 BOUNDED_STATUS_RUNTIME_ROOT_ENV,
             )?]);
         }
+        let worktree = fs::canonicalize(worktree)
+            .context("failed to resolve bounded-status runtime worktree")?;
+        let worktree = worktree.as_path();
         let mut candidates = Vec::new();
         if self.prefer_shared_tmp {
             if let Some(tmpdir) = &self.tmpdir {
                 if !tmpdir.as_os_str().is_empty() {
                     push_unique_path(
                         &mut candidates,
-                        tmpdir.join(shared_bounded_status_runtime_root_name()),
+                        tmpdir.join(shared_bounded_status_runtime_root_name(worktree)),
                     );
                 }
             }
@@ -1582,7 +1619,7 @@ impl BoundedStatusRuntimeRootConfig {
                     &mut candidates,
                     PathBuf::from(format!(
                         "/tmp/{}",
-                        shared_bounded_status_runtime_root_name()
+                        shared_bounded_status_runtime_root_name(worktree)
                     )),
                 );
             }
@@ -1602,8 +1639,16 @@ fn bounded_status_runtime_user_id() -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn shared_bounded_status_runtime_root_name() -> String {
-    format!("maco-worktree-status-{}", bounded_status_runtime_user_id())
+fn shared_bounded_status_runtime_root_name(worktree: &Path) -> String {
+    // Use a direct sibling, not a child of the legacy per-user root: the
+    // scavenger permits only the stable lock and random runtime directories.
+    // SafeRoot::open_or_create enforces no-follow, current-owner 0700 even
+    // beneath sticky /tmp; the checksum is a namespace, not a security proof.
+    let binding = stable_checksum(worktree.as_os_str().as_bytes());
+    format!(
+        "maco-worktree-status-{}-{binding}",
+        bounded_status_runtime_user_id()
+    )
 }
 
 #[cfg(target_os = "linux")]
