@@ -4,12 +4,21 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::Command,
+    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 
 // Size tests must reach their byte boundary even on a loaded hosted runner.
 // Production deadlines are unchanged; a separate test checks deadline behavior.
 pub(super) const IO_BUDGET: Duration = Duration::from_secs(10);
+
+pub(super) fn lock_capture() -> MutexGuard<'static, ()> {
+    // Parallel libtest fixtures share the production four-request barrier.
+    // Serialize these tests before starting their clocks, without changing
+    // production capacity or counting time waiting for another test as IO.
+    static FIXTURES: Mutex<()> = Mutex::new(());
+    FIXTURES.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 pub(super) fn command(mode: &str, count: usize, directory: &Path) -> Command {
     match std::fs::remove_file(directory.join("pid")) {

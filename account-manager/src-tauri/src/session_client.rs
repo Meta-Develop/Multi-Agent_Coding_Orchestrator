@@ -1363,6 +1363,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn retained_pipe_ends_do_not_leave_workers_or_target_descendants() {
+        let _capture = subprocess_fixture::lock_capture();
         // The forked fixture retains all three ends after its parent exits.
         // It must survive the transport deadline and exit on its own shortly.
         let directory = tempfile::tempdir().unwrap();
@@ -1418,6 +1419,7 @@ mod tests {
         request: SessionRequest,
         timeout: Duration,
     ) -> Result<SessionResponse, SessionError> {
+        let _capture = subprocess_fixture::lock_capture();
         // Local stdlib fixture only: no SSH, agents, credential access, or system changes.
         let mut command = Command::new("/usr/bin/python3");
         command.args(["-I", "-c", script]);
@@ -1459,6 +1461,7 @@ print('private stderr diagnostics', file=sys.stderr)
     #[cfg(unix)]
     #[test]
     fn blocked_writer_and_reader_time_out_and_child_is_reaped() {
+        let _capture = subprocess_fixture::lock_capture();
         let directory = tempfile::tempdir().unwrap();
         let before = Instant::now();
         let error = capture(
@@ -1469,6 +1472,8 @@ print('private stderr diagnostics', file=sys.stderr)
         .unwrap_err();
         assert_eq!(error.code, "timeout");
         assert!(error.ambiguous);
+        // Capture reserves the final quarter of this budget for cleanup.
+        assert!(before.elapsed() >= Duration::from_millis(1500));
         assert!(before.elapsed() < Duration::from_secs(3));
         subprocess_fixture::assert_reaped(directory.path());
     }
@@ -1476,6 +1481,7 @@ print('private stderr diagnostics', file=sys.stderr)
     #[cfg(unix)]
     #[test]
     fn stdout_and_stderr_exact_limits_allow_duplex_progress() {
+        let _capture = subprocess_fixture::lock_capture();
         let directory = tempfile::tempdir().unwrap();
         let prefix = subprocess_fixture::stdout_prefix(directory.path());
         // Emit both full streams before reading a full stdin pipe. Successful
@@ -1496,11 +1502,13 @@ print('private stderr diagnostics', file=sys.stderr)
     #[cfg(unix)]
     #[test]
     fn stdout_and_stderr_overflow_terminate_the_exchange() {
+        let _capture = subprocess_fixture::lock_capture();
         let directory = tempfile::tempdir().unwrap();
         let prefix = subprocess_fixture::stdout_prefix(directory.path());
-        // Job 141754960597 raced /usr/bin/python3 startup and a 1 MiB
-        // transfer against just 1.5s of IO (2s including cleanup). Test the
-        // byte boundary with a native child; deadline coverage stays separate.
+        // The fixture in job 141754960597 put /usr/bin/python3 startup and a
+        // 1 MiB transfer in just 1.5s of IO (2s including cleanup). Isolate
+        // the byte boundary with a native child and a separate size-test
+        // budget; real deadline and reap coverage stays above.
         for (stream, count) in [
             ("stdout", MAX_OUTPUT - prefix.len() + 1),
             ("stderr", MAX_STDERR + 1),
