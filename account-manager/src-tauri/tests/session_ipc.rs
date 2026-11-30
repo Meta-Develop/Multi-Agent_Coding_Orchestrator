@@ -108,6 +108,31 @@ mod tests {
             let error = call("session_request", json!({"request":request})).unwrap_err();
             assert_eq!(error["code"], "invalid_request", "{error}");
         }
+        // New actions use the same production handler and fixed route custody.
+        // Valid schema reaches stale_route; no transport can run without state.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../src/lib/sessions.fixture.json")).unwrap();
+        let id = &fixture["status"]["result"]["run_id"];
+        for request in [
+            json!({"command":"questions","run_id":id}),
+            json!({"command":"preview","run_id":id,"assignment_id":"worker-1"}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"correct-1","text":"Goal data"}),
+            json!({"command":"retry","run_id":id,"request_id":"retry-1"}),
+            json!({"command":"review","run_id":id,"assignment_id":"worker-1","request_id":"review-1"}),
+            json!({"command":"apply","run_id":id,"preview_id":fixture["preview"]["result"]["preview_id"],"request_id":"apply-1"}),
+            fixture["answer_request"].clone(),
+        ] {
+            let error = call("session_request", json!({"request":request})).unwrap_err();
+            assert_eq!(error["code"], "stale_route", "{error}");
+        }
+        for request in [
+            json!({"command":"preview","run_id":id,"assignment_id":"../arbitrary"}),
+            json!({"command":"apply","run_id":id,"preview_id":"unverified","request_id":"x"}),
+            json!({"command":"correction","run_id":id,"assignment_id":"worker-1","request_id":"x","text":"x".repeat(4097)}),
+        ] {
+            let error = call("session_request", json!({"request":request})).unwrap_err();
+            assert_eq!(error["code"], "invalid_request", "{error}");
+        }
         // Valid requests from old or unknown callers must not pick a default route.
         for route in [
             Value::Null,
