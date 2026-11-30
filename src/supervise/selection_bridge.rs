@@ -5336,6 +5336,10 @@ pub(super) mod tests {
     include!("deepseek_selection_tests.rs");
     #[cfg(target_os = "linux")]
     include!("vibe_selection_tests.rs");
+    #[cfg(target_os = "linux")]
+    mod normal_intake {
+        include!("normal_intake_tests.rs");
+    }
     // These tests need the private selection, account and assignment-shape fixtures.
     #[cfg(target_os = "linux")]
     mod vibe_selection {
