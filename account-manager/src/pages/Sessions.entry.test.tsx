@@ -493,7 +493,7 @@ async function configureScopedIssue() {
 
 // Scoped starts must use the common start-recovery implementation. Keep this
 // regression at the entry boundary rather than adding a second recovery path.
-it('requires a fresh scoped start and permits edited scope after a proven original pre-dispatch refusal', async () => {
+it('requires a fresh scoped start and permits edited scope after a proven original pre-reservation refusal', async () => {
   const original = handler
   let attempt = 0
   handler = async (r) => {
@@ -502,15 +502,12 @@ it('requires a fresh scoped start and permits edited scope after a proven origin
     attempt += 1
     if (attempt === 1)
       throw {
-        code: 'persistence_failed',
-        message: 'No submission was attempted.',
+        code: 'issue_lookup_timeout',
+        message:
+          'The service could not verify a bounded public GitHub issue snapshot. Private issues, pull requests, and redirects are unsupported.',
         ambiguous: false,
-        persistence: {
-          saved: false,
-          stage: 'reservation',
-          error: 'disk_full',
-          execution_saved: false,
-        },
+        run_id: null,
+        persistence: null,
       }
     return projected([operatorFixture.scoped_start.result as SessionRun])
   }
@@ -518,7 +515,7 @@ it('requires a fresh scoped start and permits edited scope after a proven origin
   const user = await configureScopedIssue()
   await user.click(screen.getByRole('button', { name: 'Start session' }))
   expect(await screen.findByRole('alert')).toHaveTextContent(
-    'No submission was attempted.',
+    'The service could not verify a bounded public GitHub issue snapshot.',
   )
   const originalRequest = calls().find((r) => r.command === 'start')!
   expect(readPending()).toBeNull()
@@ -566,67 +563,110 @@ it('requires a fresh scoped start and permits edited scope after a proven origin
   expect(starts[1]!.request_id).not.toBe(originalRequest.request_id)
 }, 30000)
 
-it('retains an ambiguous scoped start through reconciliation refusal and reopening until its original request settles', async () => {
-  const original = handler
-  let attempt = 0
-  handler = async (r) => {
-    if (r.command !== 'start') return original(r)
-    expect(readPending()).toEqual(r)
-    attempt += 1
-    if (attempt < 3)
-      throw {
-        code: attempt === 1 ? 'timeout' : 'service_mismatch',
-        message: 'The original submission remains unconfirmed.',
-        ambiguous: attempt === 1,
-      }
-    return projected([operatorFixture.scoped_start.result as SessionRun])
-  }
-  await boot()
-  const user = await configureScopedIssue()
-  await user.dblClick(screen.getByRole('button', { name: 'Start session' }))
-  await screen.findByRole('alert')
-  const request = calls().find((r) => r.command === 'start')!
-  expect(request).toMatchObject({
-    issue: { owner: 'Example', repo: 'Project', number: 43 },
-    scope: {
-      confirmed: true,
-      task: 'Keep exact task bytes.\n\t日本語',
-      paths: ['src/lib.rs'],
-      verification_target: 'src/lib.rs',
+it.each([
+  {
+    code: 'timeout',
+    message:
+      'Workbench transport timed out. The operation may have been dispatched; reconnect with the same request ID.',
+    ambiguous: true,
+    run_id: null,
+    persistence: null,
+  },
+  {
+    code: 'persistence_failed',
+    message:
+      'The service could not save its dispatch reservation. No submission was attempted. Restore service storage before retrying the original request.',
+    ambiguous: false,
+    run_id: ID,
+    persistence: {
+      saved: false,
+      stage: 'reservation',
+      error: 'disk_full',
+      execution_saved: false,
     },
-  })
-  expect(calls().filter((r) => r.command === 'start')).toEqual([request])
-  expect(readPending()).toEqual(request)
-  await user.click(screen.getByRole('button', { name: 'Connect route' }))
-  await waitFor(() =>
-    expect(screen.queryByText('Contacting workbench…')).not.toBeInTheDocument(),
-  )
-  await user.click(
-    screen.getByRole('button', { name: 'Reconnect pending start' }),
-  )
-  expect(await screen.findByRole('alert')).toHaveTextContent('service_mismatch')
-  expect(readPending()).toEqual(request)
-  await reopenSessions(user)
-  expect(readPending()).toEqual(request)
-  expect(calls().filter((r) => r.command === 'start')).toEqual([
-    request,
-    request,
-  ])
-  expect(screen.getByRole('combobox', { name: 'Work source' })).toBeDisabled()
-  expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
-  await user.click(
-    screen.getByRole('button', { name: 'Reconnect pending start' }),
-  )
-  await waitFor(() => expect(readPending()).toBeNull())
-  expect(calls().filter((r) => r.command === 'start')).toEqual([
-    request,
-    request,
-    request,
-  ])
-  expect(
-    screen.queryByRole('button', { name: 'Reconnect pending start' }),
-  ).not.toBeInTheDocument()
-}, 30000)
+  },
+])(
+  'retains the exact scoped start after $code through reconciliation refusal and reopening until its original request settles',
+  async (failure) => {
+    const original = handler
+    let attempt = 0
+    handler = async (r) => {
+      if (r.command !== 'start') return original(r)
+      expect(readPending()).toEqual(r)
+      attempt += 1
+      if (attempt === 1) throw failure
+      if (attempt === 2)
+        throw {
+          code: 'service_mismatch',
+          message:
+            'The selected service no longer matches the verified request domain. Preserve the original request; no action was replayed.',
+          ambiguous: false,
+          run_id: null,
+          persistence: null,
+        }
+      return projected([operatorFixture.scoped_start.result as SessionRun])
+    }
+    await boot()
+    const user = await configureScopedIssue()
+    await user.dblClick(screen.getByRole('button', { name: 'Start session' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(failure.message)
+    const request = calls().find((r) => r.command === 'start')!
+    expect(request).toMatchObject({
+      request_id: expect.any(String),
+      issue: { owner: 'Example', repo: 'Project', number: 43 },
+      scope: {
+        confirmed: true,
+        task: 'Keep exact task bytes.\n\t日本語',
+        paths: ['src/lib.rs'],
+        verification_target: 'src/lib.rs',
+      },
+    })
+    expect(calls().filter((r) => r.command === 'start')).toEqual([request])
+    expect(readPending()).toEqual(request)
+    const pending = localStorage.getItem('maco.sessions.v1.pending')
+    expect(JSON.parse(pending!)).toEqual({ ...request, binding })
+    expect(
+      screen.getByRole('textbox', { name: 'Issue implementation task' }),
+    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await waitFor(() =>
+      expect(
+        screen.queryByText('Contacting workbench…'),
+      ).not.toBeInTheDocument(),
+    )
+    await user.click(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'service_mismatch',
+    )
+    expect(readPending()).toEqual(request)
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    await reopenSessions(user)
+    expect(readPending()).toEqual(request)
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(calls().filter((r) => r.command === 'start')).toEqual([
+      request,
+      request,
+    ])
+    expect(screen.getByRole('combobox', { name: 'Work source' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    await user.click(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    )
+    await waitFor(() => expect(readPending()).toBeNull())
+    expect(calls().filter((r) => r.command === 'start')).toEqual([
+      request,
+      request,
+      request,
+    ])
+    expect(
+      screen.queryByRole('button', { name: 'Reconnect pending start' }),
+    ).not.toBeInTheDocument()
+  },
+  30000,
+)
 
 it('carries actual session evidence to Overview and reconnects the offered run deliberately', async () => {
   const user = userEvent.setup()
