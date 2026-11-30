@@ -453,11 +453,27 @@ input returns `already_answered`; reusing a request ID for different input retur
 `idempotency_conflict`.
 
 The adapter probes only help before using the native planning commands. It writes
-the confirmed bounded task to a private goal file, asks `maco supervise plan
+the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
 --from-goal GOAL --repo REPO --json`, and retains that native authored JSON intact.
-The old broad goal is not appended to it. Every authored assignment must stay
-within the confirmed paths, the complete set must match exactly, and a Worker
-must include the verification target. Oversized scope, environment requirements,
+Paths and the verification target remain separate confirmation checks; no scope
+or gate suffix is appended to the task. Every authored assignment must stay
+within the confirmed paths and the complete set must match exactly. Each Worker
+must carry a native typed existing-file verification contract binding its exact
+file, identity, phase, role/category and task hash, including the matching planning
+assignment for paired plans. A verified Worker must cover the verification target.
+Path membership alone supplies no verification evidence; unsupported or missing
+contracts are refused with `planning_verification_missing`, without automatic
+replanning. For example, the supported literal goal is:
+
+```text
+Update `docs/reconnect.md`: append one final line that reads exactly `Use the saved run ID to read status.`. Do not change any other file.
+```
+
+Confirm `paths:["docs/reconnect.md"]` and `verification_target:"docs/reconnect.md"`
+separately for that goal. Capability reflection reports
+`answer_verification:"native_typed_existing_file_contracts_required"`; it does not
+claim that arbitrary confirmed tasks have a native verification contract.
+Oversized scope, environment requirements,
 licensed breakage, primary-worktree targets and re-audit plans are refused.
 The service then submits `maco supervise run PLAN --repo REPO --run-id NEW_ID
 --machine-global-config CONFIG --machine-global-runtime-root-id ROOT --json`.
@@ -474,7 +490,9 @@ it does not claim worker admission, acceptance, validation or completion. Repeat
 the same answer, including with another request ID, observes that original answer
 attempt without replanning or resubmitting. A missing submission receipt, timeout,
 disconnect, missing native status or lost unit remains uncertain and cannot trigger
-another launch. `status`, `cancel`, actions and safe finalization retry address the
+another launch. A partial dispatch persistence failure remains in the returned
+observation as `persistence.saved:false`; an answer receipt does not prove the
+submission outcome was saved. `status`, `cancel`, actions and safe finalization retry address the
 current precise native attempt; historical answer receipts retain their own
 attempt identity. Keep the same state directory to reconnect.
 
