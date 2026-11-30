@@ -106,6 +106,34 @@ every transport even when repository `protocol.<name>.allow` settings permit it.
 The whitelist also protects older Git versions. Missing objects fail locally;
 no remote helper, credential helper or interactive credential prompt is needed.
 
+Git inspection uses a fixed system Git executable and a fresh, explicit
+environment, following the private Git metadata pattern used by bounded
+worktree inspection. Ambient repository, worktree, index, object-store, config,
+helper, executable-search and prompt variables cannot redirect `--repo`.
+Each command uses private Git metadata, the named repository's objects and refs,
+and a copy of its own HEAD and index. Repository config is read only as inert
+structural metadata, without following includes; operational config and
+repository-supplied helpers are never enabled. System/global config and
+attributes are disabled. Missing evidence keeps its existing unavailable or
+unverifiable meaning; it never becomes a zero observation or an accepted run.
+
+Name the exact checkout root for `snapshot`; parent-repository discovery from a
+subdirectory is intentionally unsupported. Ordinary `.git` directories and normal
+linked worktrees with matching `gitdir`/`commondir` backlinks are supported, as are
+bare object repositories for verification. Inspection currently requires POSIX
+and a system Git at `/run/current-system/sw/bin/git`, `/usr/bin/git` or `/bin/git`.
+Symlinked `.git`, HEAD or object directories, separate Git directories made with
+`--separate-git-dir`, alternate object stores, config includes, split indexes and
+unknown repository extensions (including reftable) are intentionally unsupported
+and fail closed. HEAD must be detached or resolve symbolically within
+`refs/heads/`; worktree-private HEAD refs are unsupported. SHA-1/SHA-256 object
+formats, ordinary packed refs, partial-clone metadata and normal linked-worktree
+extensions are supported; required objects
+must already be local. Repository-specific operational settings such as
+`core.autocrlf`, `core.fileMode` and external attribute files are not imported.
+Use an ordinary checkout that is clean under Git's built-in defaults and the
+checkout's explicit attributes.
+
 Before any task activity, capture the clean starting state for each arm. Use
 absolute paths for your own evidence location and evaluated checkout:
 
@@ -123,8 +151,14 @@ python3 scripts/workbench-evaluation.py template \
 Repeat for Orca and every registered task/repetition. `snapshot` checks actual
 HEAD, commit/tree identity and porcelain status, including untracked and ignored
 files. It refuses assume-unchanged/skip-worktree paths and submodules whose
-nested state it cannot fully observe. Capture before creating caches or runtime
-artifacts in the checkout. Use an idle, quiescent checkout; capture cannot lock
+nested state it cannot fully observe. Built-in attributes such as `text` and
+`eol` remain usable, including for checking unstaged changes. Named `filter`
+attributes on tracked paths are intentionally unsupported: capture refuses them
+before status inspection, so neither clean commands nor long-running process
+filters can execute. Checkout `.gitattributes` and repository `info/attributes`
+are inspected as data. Untracked and ignored files still prevent capture.
+Capture before creating caches or runtime artifacts in the checkout. Use an
+idle, quiescent checkout; capture cannot lock
 out another process editing it. Source instructions come from the same base;
 the tool never edits them. Instruction/config paths and files outside the
 registered exact scope cannot be changed in a retained candidate.
