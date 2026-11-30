@@ -400,7 +400,7 @@ enum WireResult {
     Run(Box<SessionRun>),
     Questions(PlanningQuestions),
     Preview(Box<CandidatePreview>),
-    Action(ActionOutcome),
+    Action(Box<ActionOutcome>),
     List {
         runs: Vec<SessionRun>,
         next_after: Option<String>,
@@ -664,7 +664,7 @@ fn decode(
             && value.preview_id.as_ref() == Some(preview_id)
             && value.valid() =>
         {
-            action = Some(value);
+            action = Some(*value);
             vec![]
         }
         (
@@ -676,7 +676,7 @@ fn decode(
             },
             Some(WireResult::Action(value)),
         ) if &value.run_id == id && value.valid_correction(assignment_id, target) => {
-            action = Some(value);
+            action = Some(*value);
             vec![]
         }
         (
