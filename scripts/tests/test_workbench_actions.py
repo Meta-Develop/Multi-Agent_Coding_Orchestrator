@@ -781,11 +781,34 @@ class InboxRevisionTests(unittest.TestCase):
         # These are protocol fixtures; existing session tests cover real fsync.
         self.fsync.side_effect = lambda _: None
         self.prepare()
-        self.item = {'kind': 'pull_request', 'source_snapshot': {
+        # Native InboxScanReport/InboxItem DTOs (src/inbox.rs), including the
+        # deliberate public_repo_path() marker rather than the invocation root.
+        snapshot = {
             'version': 2, 'provider': 'github', 'repository_host': 'github.com',
-            'repository_selector': 'example/project', 'kind': 'pull_request',
-            'number': 12, 'state': 'OPEN', 'head_oid': 'b' * 40},
-            'pull_request': {'number': 12}}
+            'repository_selector': 'example/project', 'repository_identity': '1' * 64,
+            'kind': 'pull_request', 'number': 12, 'source_key': 'github_pr:12',
+            'updated_at': '2026-11-30T00:00:00Z', 'state': 'OPEN',
+            'head_oid': 'b' * 40, 'base_oid': 'a' * 40,
+            'content_digest': '2' * 64, 'action_revision_digest': '3' * 64}
+        # Native deterministic_digest: stable_checksum(domain + ordered DTO JSON).
+        snapshot['digest'] = 'maco-v1-024dd1094518572e4a5656a63e2a5dda-620'
+        self.item = {'item_id': 'pr-12', 'source_key': 'github_pr:12',
+            'kind': 'pull_request', 'title': 'Repair failed check', 'source_snapshot': snapshot,
+            'pull_request': {'number': 12, 'title': 'Repair failed check', 'labels': [],
+                'updated_at': snapshot['updated_at'], 'head_ref': 'maco/fix', 'base_ref': 'main',
+                'is_draft': False, 'source_trust': 'trusted_target_repository',
+                'head_repository': 'example/project', 'changed_files': ['src/lib.rs'],
+                'checks': [{'name': 'unit', 'status': 'completed', 'conclusion': 'failure', 'summary': 'unit failed'}],
+                'review_feedback': {'requested_changes': False, 'reviewer_logins': [], 'summaries': []},
+                'body_summary': '', 'body_truncated': False},
+            'privacy': {'safe': True, 'reasons': [], 'redactions': {'total_replacements': 0, 'by_label': {}},
+                'body_summary': '', 'body_truncated': False},
+            'duplicate': {'duplicate': False, 'key': 'github_pr:12'}, 'selected': True}
+        self.scan_report = {'version': 1, 'repo': '.', 'action_policy': 'github',
+            'success': True, 'refused': False, 'github_enabled': True,
+            'permission_mode': 'github_read', 'refusals': [], 'candidate_count': 1,
+            'selected_count': 1, 'items': [self.item],
+            'next_action': 'run maco inbox run with a stable run id'}
         self.repo_info = {'id': 99, 'full_name': 'example/project', 'permissions': {'push': True}, 'default_branch': 'main'}
         self.pr = {'number': 12, 'state': 'open', 'merged': False, 'draft': False,
                    'base': {'repo': {'id': 99}}, 'head': {'repo': {'id': 99}, 'sha': 'b' * 40, 'ref': 'maco/fix'}}
@@ -802,8 +825,7 @@ class InboxRevisionTests(unittest.TestCase):
                 return result('Commands:\n  inbox  read\n  supervise  runs\n  merge  gates\n  steer  steer\n  agents  agents\n')
             if argv[0] == str(self.maco) and argv[1:3] == ['inbox', 'scan']:
                 self.assertEqual(argv[3:], ['--github', '--permission', 'github_read', '--repo', str(self.repo), '--json'])
-                return result({'version': 1, 'repo': str(self.repo), 'success': True, 'refused': False,
-                               'github_enabled': True, 'permission_mode': self.scan_permission, 'refusals': [], 'items': [self.item]})
+                return result(dict(self.scan_report, permission_mode=self.scan_permission))
             if argv[0] == '/usr/bin/gh':
                 self.assertEqual(argv[1:7], ['api', '--hostname', 'github.com', '--method', 'GET', argv[-1]])
                 prefix = 'repos/example/project'
@@ -862,6 +884,27 @@ class InboxRevisionTests(unittest.TestCase):
         self.assertFalse(self.calls('merge', 'apply'))
         for argv in self.host.calls:
             self.assertFalse(any('evil.invalid' in a for a in argv))
+
+    def test_native_public_repo_marker_is_exact_and_inventory_shape_is_required(self):
+        self.assertTrue(self.scan()['requestable'])
+        original = copy.deepcopy(self.scan_report)
+        for patch in [
+            {'repo': str(self.repo)}, {'repo': '/unrelated'}, {'repo': './'},
+            {'repo': '../project'}, {'repo': None}, {'version': True},
+            {'refusals': None}, {'candidate_count': 0}, {'candidate_count': True},
+            {'selected_count': 0}, {'items': [None]},
+            {'items': [dict(self.item, source_snapshot=[])]},
+            {'items': [dict(self.item, pull_request=None)]},
+            {'items': [dict(self.item, selected=1)]},
+            {'action_policy': 'fake'}, {'next_action': None},
+        ]:
+            with self.subTest(patch=patch):
+                self.scan_report = dict(original, **patch)
+                code, response = self.request('inbox_scan', project_path=str(self.repo))
+                self.assertEqual(code, 1, response)
+                self.assertEqual(response['error']['code'], 'ci_read_unavailable')
+        self.scan_report = original
+        self.assertEqual(len(self.host.submissions), 1)
 
     def test_revision_service_identity_is_checked_before_any_host_command(self):
         code, scan = self.request('inbox_scan', project_path=str(self.repo))

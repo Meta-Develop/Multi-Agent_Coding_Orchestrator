@@ -846,12 +846,26 @@ class Inbox:
         require(code == 0 and re.search(r"^  inbox\s", help_text, re.MULTILINE),
                 "native_unsupported", "Installed MACO does not advertise Inbox.")
         _, report = self.a.native(["inbox", "scan", "--github", "--permission", "github_read"])
-        require(isinstance(report, dict) and report.get("version") == 1
-                and report.get("repo") == self.s.args.repo and report.get("success") is True
+        # InboxScanReport intentionally redacts the local root to public_repo_path()
+        # (src/inbox/part2.rs). The invocation still uses the exact verified root;
+        # this public marker is not a path to resolve or an alternate binding.
+        require(isinstance(report, dict) and type(report.get("version")) is int and report["version"] == 1
+                and report.get("repo") == "." and report.get("success") is True
                 and report.get("refused") is False and report.get("github_enabled") is True
                 and report.get("permission_mode") == "github_read"
-                and not report.get("refusals") and isinstance(report.get("items"), list)
-                and len(report["items"]) <= 100,
+                and report.get("action_policy") in ("dry_run", "github")
+                and isinstance(report.get("next_action"), str)
+                and report.get("refusals") == [] and isinstance(report.get("items"), list)
+                and len(report["items"]) <= 100
+                and all(isinstance(item, dict) and type(item.get("selected")) is bool
+                        and item.get("kind") in ("issue", "pull_request")
+                        and isinstance(item.get("source_snapshot"), dict)
+                        and isinstance(item.get("issue" if item["kind"] == "issue" else "pull_request"), dict)
+                        for item in report["items"])
+                and type(report.get("candidate_count")) is int
+                and report["candidate_count"] == len(report["items"])
+                and type(report.get("selected_count")) is int
+                and report["selected_count"] == sum(item["selected"] for item in report["items"]),
                 "ci_read_unavailable", "Read-only Inbox permission or inventory is unavailable.")
         return report["items"]
 
@@ -861,7 +875,8 @@ class Inbox:
         number, head = snapshot.get("number"), snapshot.get("head_oid")
         require(snapshot.get("version") == 2 and snapshot.get("provider") == "github"
                 and snapshot.get("repository_host") == "github.com"
-                and snapshot.get("repository_selector", "").casefold() == repo
+                and isinstance(snapshot.get("repository_selector"), str)
+                and snapshot["repository_selector"].casefold() == repo
                 and snapshot.get("kind") == "pull_request" and snapshot.get("state") == "OPEN"
                 and type(number) is int and 0 < number <= 2147483647
                 and isinstance(head, str) and OID.fullmatch(head)
