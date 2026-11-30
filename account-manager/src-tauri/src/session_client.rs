@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 #[path = "session_client_actions.rs"]
 mod actions;
 use actions::*;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc,
-};
-use std::time::{Duration, Instant};
+use std::io::Read;
+#[cfg(all(test, unix))]
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+#[cfg(all(test, unix))]
+use std::time::Instant;
 
 const MAX_INPUT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
@@ -89,7 +89,12 @@ pub enum SessionRequest {
         request_id: String,
         preview_id: String,
     },
-    List {},
+    List {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     Status {
         run_id: String,
     },
@@ -104,6 +109,7 @@ pub struct SessionError {
     pub message: String,
     pub ambiguous: bool,
     pub run_id: Option<String>,
+    pub persistence: Option<Box<Persistence>>,
 }
 pub(crate) fn failure(code: &str, message: &str, ambiguous: bool) -> SessionError {
     SessionError {
@@ -111,6 +117,7 @@ pub(crate) fn failure(code: &str, message: &str, ambiguous: bool) -> SessionErro
         message: message.into(),
         ambiguous,
         run_id: None,
+        persistence: None,
     }
 }
 fn invalid() -> SessionError {
@@ -126,6 +133,9 @@ fn token(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_alphanumeric()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+pub(crate) fn service_id(s: &str) -> bool {
+    hash_id(s, "s-")
 }
 fn run_id(s: &str) -> bool {
     s.len() == 35
@@ -207,7 +217,10 @@ impl SessionRequest {
                 request_id,
                 preview_id,
             } => run_id(id) && token(request_id) && hash_id(preview_id, "p-"),
-            Self::List {} => true,
+            Self::List { after, limit } => {
+                after.as_ref().is_none_or(|id| run_id(id))
+                    && limit.is_none_or(|n| (1..=100).contains(&n))
+            }
             Self::Status { run_id: id } | Self::Cancel { run_id: id } => run_id(id),
         };
         if !valid {
@@ -334,19 +347,24 @@ impl WireCapabilities {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WireResult {
-    Run(SessionRun),
+    Run(Box<SessionRun>),
     Questions(PlanningQuestions),
-    Preview(CandidatePreview),
+    Preview(Box<CandidatePreview>),
     Action(ActionOutcome),
-    List { runs: Vec<SessionRun> },
+    List {
+        runs: Vec<SessionRun>,
+        next_after: Option<String>,
+    },
 }
 #[derive(Deserialize)]
 struct WireError {
     code: String,
     run_id: Option<String>,
+    persistence: Option<Persistence>,
 }
 #[derive(Deserialize)]
 struct WireResponse {
+    service_id: Option<String>,
     version: u32,
     ok: bool,
     result: Option<WireResult>,
@@ -360,6 +378,11 @@ pub struct SessionResponse {
     pub questions: Option<PlanningQuestions>,
     pub preview: Option<CandidatePreview>,
     pub action: Option<ActionOutcome>,
+    pub next_after: Option<String>,
+    pub route_preference_saved: bool,
+    pub binding: Option<crate::session_routes::SessionBinding>,
+    #[serde(skip)]
+    service_id: Option<String>,
 }
 fn bad_response() -> SessionError {
     failure("invalid_response", "The workbench returned an invalid response. Dispatch may be unconfirmed; reconnect using the same request.", true)
@@ -376,6 +399,9 @@ fn decode(
         return Err(bad_response());
     }
     let wire: WireResponse = serde_json::from_slice(bytes).map_err(|_| bad_response())?;
+    if wire.service_id.as_ref().is_some_and(|id| !service_id(id)) {
+        return Err(bad_response());
+    }
     if wire.version != 1 || wire.ok != wire.error.is_none() || wire.ok != wire.result.is_some() {
         return Err(bad_response());
     }
@@ -384,8 +410,10 @@ fn decode(
             return Err(bad_response());
         }
         let message = match error.code.as_str() {
+            "service_mismatch" => "The selected service no longer matches the verified request domain. Preserve the original request; no action was replayed.",
             "stale_identity" => "The installed configuration or repository identity changed. Resolve existing runs with the operator tools.",
             "stale_unit" | "uncertain_unit" => "The service could not verify the run unit identity; operator investigation is required.",
+            "persistence_failed" => "The service could not save its dispatch reservation. No submission was attempted. Restore service storage before retrying the original request.",
             "persistence_unavailable" => "The Linux operator needs an existing lingering systemd user manager.",
             "repository_mismatch" => "The issue does not match the operator's configured repository.",
             "idempotency_conflict" => "This request ID is already bound to different input. Preserve the original request and investigate.",
@@ -404,9 +432,11 @@ fn decode(
         };
         // Error codes are projected from an allowlist, never raw messages/diagnostics.
         let code = match error.code.as_str() {
-            "stale_identity"
+            "service_mismatch"
+            | "stale_identity"
             | "stale_unit"
             | "uncertain_unit"
+            | "persistence_failed"
             | "persistence_unavailable"
             | "repository_mismatch"
             | "idempotency_conflict"
@@ -448,7 +478,9 @@ fn decode(
             message: message.into(),
             ambiguous: !matches!(
                 code.as_str(),
-                "retry_unavailable"
+                "service_mismatch"
+                    | "persistence_failed"
+                    | "retry_unavailable"
                     | "stale_question"
                     | "already_answered"
                     | "invalid_answer"
@@ -477,6 +509,11 @@ fn decode(
                     | "invalid_issue_response"
             ),
             run_id: error.run_id.filter(|id| run_id(id)),
+            persistence: match error.persistence {
+                Some(p) if p.valid() => Some(Box::new(p)),
+                Some(_) => return Err(bad_response()),
+                None => None,
+            },
         });
     }
     if exit != Some(0) {
@@ -485,6 +522,7 @@ fn decode(
     let mut questions = None;
     let mut preview = None;
     let mut action = None;
+    let mut next_after = None;
     let runs = match (request, wire.result) {
         (SessionRequest::Questions { run_id: id }, Some(WireResult::Questions(value)))
             if &value.run_id == id && value.valid() =>
@@ -499,7 +537,7 @@ fn decode(
             },
             Some(WireResult::Preview(value)),
         ) if &value.run_id == id && &value.assignment_id == assignment_id && value.valid() => {
-            preview = Some(value);
+            preview = Some(*value);
             vec![]
         }
         (
@@ -522,7 +560,27 @@ fn decode(
             action = Some(value);
             vec![]
         }
-        (SessionRequest::List {}, Some(WireResult::List { runs })) => runs,
+        (
+            SessionRequest::List { after, limit },
+            Some(WireResult::List {
+                runs,
+                next_after: cursor,
+            }),
+        ) => {
+            if runs.len() > limit.unwrap_or(100) as usize
+                || runs.windows(2).any(|pair| pair[0].run_id >= pair[1].run_id)
+                || runs
+                    .first()
+                    .is_some_and(|run| after.as_ref().is_some_and(|id| &run.run_id <= id))
+                || cursor.as_ref().is_some_and(|id| {
+                    !run_id(id) || runs.last().is_none_or(|run| &run.run_id != id)
+                })
+            {
+                return Err(bad_response());
+            }
+            next_after = cursor;
+            runs
+        }
         (
             SessionRequest::Start { .. }
             | SessionRequest::Status { .. }
@@ -531,7 +589,7 @@ fn decode(
             | SessionRequest::Retry { .. }
             | SessionRequest::Review { .. },
             Some(WireResult::Run(run)),
-        ) => vec![run],
+        ) => vec![*run],
         _ => return Err(bad_response()),
     };
     for run in &runs {
@@ -585,6 +643,10 @@ fn decode(
         preview,
         action,
         capabilities: wire.capabilities.project(),
+        next_after,
+        route_preference_saved: true,
+        binding: None,
+        service_id: wire.service_id,
     })
 }
 
@@ -620,20 +682,53 @@ impl Drop for Slot {
         ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
 }
-fn exchange(
+pub(crate) fn exchange(
     request: SessionRequest,
     route: Option<crate::session_routes::RouteHandle>,
+    binding: Option<crate::session_routes::SessionBinding>,
     state: &crate::session_routes::SessionState,
 ) -> Result<SessionResponse, SessionError> {
-    let bytes = request.encode()?;
+    let mut bytes = request.encode()?;
     let execution = state.resolve(route.as_ref())?;
+    // A raw renderer route handle is not durable recovery authority. Require
+    // the original verified domain on every operation except initial discovery.
+    if !matches!(request, SessionRequest::List { after: None, .. }) && binding.is_none() {
+        return Err(failure("unbound_request", "This request has no verified service binding. Preserve legacy recovery data and investigate with operator tools; do not replay it.", false));
+    }
+    if let Some(expected) = &binding {
+        if !expected.valid() || expected.route != execution.identity {
+            return Err(failure("route_mismatch", "Reconnect the original verified route and service. This request cannot be replayed on another route.", false));
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        value["expected_service_id"] = expected.service_id.clone().into();
+        bytes = serde_json::to_vec(&value).map_err(|_| invalid())?;
+    }
     let is_ssh = execution.is_ssh();
     let captured = capture(execution.command(), bytes, DEADLINE)?;
     if !is_ssh && captured.exit != Some(0) && captured.exit != Some(1) {
         return Err(failure("workbench_unavailable", "The selected WSL workbench is unavailable or not configured. Check the existing operator installation; reconnect using the same request.", true));
     }
-    let response = decode(&captured.stdout, captured.exit, &request)?;
-    state.remember(route.as_ref().expect("resolved route"))?;
+    let mut response = decode(&captured.stdout, captured.exit, &request)?;
+    if let Some(expected) = &binding {
+        if response.service_id.as_ref() != Some(&expected.service_id) {
+            return Err(bad_response());
+        }
+    }
+    response.binding =
+        response
+            .service_id
+            .take()
+            .map(|service_id| crate::session_routes::SessionBinding {
+                route: execution.identity,
+                service_id,
+            });
+    // Old services can still be observed but cannot authorize a new start.
+    if response.binding.is_none() {
+        response.capabilities.start = false;
+    }
+    response.route_preference_saved = state
+        .remember(route.as_ref().expect("resolved route"))
+        .is_ok();
     Ok(response)
 }
 
@@ -644,7 +739,7 @@ pub(crate) struct Captured {
 }
 
 // Only this private function is injected with local fixture commands in tests.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn communicate(
     command: Command,
     bytes: Vec<u8>,
@@ -655,100 +750,20 @@ fn communicate(
     decode(&captured.stdout, captured.exit, request)
 }
 
-pub(crate) fn capture(
-    mut command: Command,
-    bytes: Vec<u8>,
-    timeout: Duration,
-) -> Result<Captured, SessionError> {
-    if bytes.len() > MAX_INPUT {
-        return Err(invalid());
-    }
-    if ACTIVE
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-            (n < 4).then_some(n + 1)
-        })
-        .is_err()
-    {
-        return Err(failure(
-            "busy",
-            "Too many workbench requests. Wait for the current request to finish.",
-            false,
-        ));
-    }
-    let _slot = Slot;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|_| {
-        failure(
-            "transport_unavailable",
-            "Could not start the installed system transport. Check operator setup.",
-            false,
-        )
-    })?;
-    let deadline = Instant::now() + timeout;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let (tx, rx) = mpsc::channel();
-    let writer = tx.clone();
-    std::thread::spawn(move || {
-        let result = stdin.write_all(&bytes).map(|_| Vec::new());
-        drop(stdin);
-        let _ = writer.send((0, result));
-    });
-    let out = tx.clone();
-    std::thread::spawn(move || {
-        let _ = out.send((1, read_capped(stdout, MAX_OUTPUT)));
-    });
-    std::thread::spawn(move || {
-        let _ = tx.send((2, read_capped(stderr, MAX_STDERR)));
-    });
-    let mut output = None;
-    let mut received = 0;
-    let result = loop {
-        match rx.recv_timeout(Duration::from_millis(20)) {
-            Ok((kind, Ok(bytes))) => { received += 1; if kind == 1 { output = Some(bytes); } },
-            Ok((_, Err(_))) => break Err(failure("transport_io", "Workbench IO failed or exceeded its limit. The operation may have been dispatched; reconnect with the same request.", true)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {},
-            Err(mpsc::RecvTimeoutError::Disconnected) if received < 3 => break Err(bad_response()),
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if received == 3 => {
-                break Ok(Captured {
-                    stdout: output.unwrap_or_default(),
-                    exit: status.code(),
-                });
-            }
-            Err(_) => break Err(bad_response()),
-            _ => {}
-        }
-        if Instant::now() >= deadline {
-            break Err(failure("timeout", "Workbench transport timed out. The operation may have been dispatched; reconnect with the same request ID.", true));
-        }
-    };
-    // Terminating this transport client never cancels the persistent Linux run.
-    let _ = child.kill();
-    let _ = child.wait();
-    result
-}
+#[path = "session_process.rs"]
+mod process;
+pub(crate) use process::capture;
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn session_request(
     request: SessionRequest,
     route: Option<crate::session_routes::RouteHandle>,
+    binding: Option<crate::session_routes::SessionBinding>,
     state: tauri::State<'_, crate::session_routes::SessionState>,
 ) -> Result<SessionResponse, SessionError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || exchange(request, route, &state))
+    tauri::async_runtime::spawn_blocking(move || exchange(request, route, binding, &state))
         .await
         .map_err(|_| {
             failure(
@@ -911,13 +926,29 @@ mod tests {
             br#"{"version":1,"ok":true,"result":null,"capabilities":{}}"#,
         ] {
             assert!(!serde_json::to_string(
-                &decode(raw, Some(0), &SessionRequest::List {}).unwrap_err()
+                &decode(
+                    raw,
+                    Some(0),
+                    &SessionRequest::List {
+                        after: None,
+                        limit: None
+                    }
+                )
+                .unwrap_err()
             )
             .unwrap()
             .contains("private"));
         }
         let raw = br#"{"version":1,"ok":false,"error":{"code":"secret","message":"private","run_id":"wb-0123456789abcdef0123456789abcdef"},"capabilities":{}}"#;
-        let error = decode(raw, Some(1), &SessionRequest::List {}).unwrap_err();
+        let error = decode(
+            raw,
+            Some(1),
+            &SessionRequest::List {
+                after: None,
+                limit: None,
+            },
+        )
+        .unwrap_err();
         assert_eq!(error.code, "remote_refused");
         assert!(error.ambiguous);
         assert!(error.run_id.is_some());
@@ -1127,6 +1158,140 @@ mod tests {
     }
 
     #[test]
+    fn captured_real_two_page_v1_service_response_round_trips() {
+        // Generated by the real service main()/listing(), with controlled host
+        // fixtures: scripts.tests.test_workbench_session_route_binding.
+        let pages: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/lib/sessions.pages.fixture.json"))
+                .unwrap();
+        let mut after = None;
+        let mut seen = Vec::new();
+        for name in ["first", "second"] {
+            let request = SessionRequest::List {
+                after,
+                limit: Some(1),
+            };
+            let bytes = serde_json::to_vec(&pages[name]).unwrap();
+            let result = decode(&bytes, Some(0), &request).unwrap();
+            assert_eq!(result.runs.len(), 1);
+            assert_eq!(result.runs[0].freshness.as_deref(), Some("saved_snapshot"));
+            seen.push(result.runs[0].run_id.clone());
+            #[cfg(unix)]
+            {
+                let script = format!(
+                    "import sys,json\nassert json.load(sys.stdin)==json.loads({:?})\nprint({:?})",
+                    String::from_utf8(request.encode().unwrap()).unwrap(),
+                    pages[name].to_string()
+                );
+                let piped = fixture(&script, request, Duration::from_secs(2)).unwrap();
+                assert_eq!(piped.next_after, result.next_after);
+                assert_eq!(piped.runs[0].run_id, result.runs[0].run_id);
+            }
+            after = result.next_after;
+        }
+        assert_ne!(seen[0], seen[1]);
+        assert!(after.is_none());
+    }
+
+    #[test]
+    fn paginated_list_and_partial_persistence_are_typed() {
+        let first_id = "wb-0123456789abcdef0123456789abcdef";
+        let second_id = "wb-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut first = response();
+        let mut run = first["result"].take();
+        run["persistence"] =
+            json!({"saved":false,"stage":"enrichment","error":"disk_full","execution_saved":true});
+        first["result"] = json!({"runs":[run.clone()], "next_after":first_id});
+        let request = SessionRequest::List {
+            after: None,
+            limit: Some(1),
+        };
+        let page = decode(&serde_json::to_vec(&first).unwrap(), Some(0), &request).unwrap();
+        assert_eq!(page.next_after.as_deref(), Some(first_id));
+        assert!(page.runs[0].persistence.is_some());
+        let next = SessionRequest::List {
+            after: page.next_after,
+            limit: Some(1),
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&next.encode().unwrap()).unwrap(),
+            json!({"version":1,"command":"list","after":first_id,"limit":1})
+        );
+        run["run_id"] = json!(second_id);
+        first["result"] = json!({"runs":[run],"next_after":null});
+        let page = decode(&serde_json::to_vec(&first).unwrap(), Some(0), &next).unwrap();
+        assert_eq!(page.runs[0].run_id, second_id);
+        assert!(page.next_after.is_none());
+        first["result"]["next_after"] = json!(first_id);
+        assert!(decode(&serde_json::to_vec(&first).unwrap(), Some(0), &next).is_err());
+        let refusal = json!({"version":1,"ok":false,"capabilities":{},"error":{
+            "code":"persistence_failed","message":"PRIVATE", "persistence":{
+                "saved":false,"stage":"reservation","error":"disk_full","execution_saved":false}}});
+        let error = decode(&serde_json::to_vec(&refusal).unwrap(), Some(1), &request).unwrap_err();
+        assert_eq!(error.code, "persistence_failed");
+        assert!(!error.ambiguous);
+        let safe = serde_json::to_value(&error).unwrap();
+        assert_eq!(safe["persistence"]["stage"], "reservation");
+        assert!(!safe.to_string().contains("PRIVATE"));
+        for request in [
+            SessionRequest::List {
+                after: Some("arbitrary".into()),
+                limit: None,
+            },
+            SessionRequest::List {
+                after: None,
+                limit: Some(0),
+            },
+            SessionRequest::List {
+                after: None,
+                limit: Some(101),
+            },
+        ] {
+            assert!(request.encode().is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_pipe_ends_do_not_leave_workers_or_target_descendants() {
+        // The forked fixture retains all three ends after its parent exits.
+        // It must survive the transport deadline and exit on its own shortly.
+        let directory = tempfile::tempdir().unwrap();
+        let survived = directory.path().join("survived");
+        let script = format!("import os,time\nif os.fork() == 0:\n time.sleep(.4)\n open({:?}, 'w').write('survived')\n os._exit(0)\nos._exit(0)", survived.to_str().unwrap());
+        let mut command = Command::new("/usr/bin/python3");
+        command.args(["-I", "-c", &script]);
+        let before = Instant::now();
+        let error =
+            capture(command, vec![b'x'; MAX_INPUT], Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.code, "timeout");
+        assert!(before.elapsed() < Duration::from_millis(350));
+        while !survived.exists() && before.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            survived.exists(),
+            "only the direct client may be terminated"
+        );
+        // Repeated inherited-pipe deadlines remain bounded by slots, with no
+        // detached readers/writers accumulating behind successful child exits.
+        for _ in 0..5 {
+            let mut command = Command::new("/usr/bin/python3");
+            command.args([
+                "-I",
+                "-c",
+                "import os,time\nif os.fork() == 0: time.sleep(.1)\nos._exit(0)",
+            ]);
+            assert_eq!(
+                capture(command, vec![], Duration::from_millis(60))
+                    .unwrap_err()
+                    .code,
+                "timeout"
+            );
+        }
+    }
+
+    #[test]
     fn bounded_io_and_fixed_ssh() {
         assert!(read_capped(&b"12345"[..], 4).is_err());
         assert_eq!(read_capped(&b"1234"[..], 4).unwrap(), b"1234");
@@ -1161,14 +1326,20 @@ assert request == {'version': 1, 'command': 'list'}
 print(json.dumps({'version': 1, 'ok': True, 'result': {'runs': []}, 'capabilities': {}}))
 print('private stderr diagnostics', file=sys.stderr)
 "#,
-            SessionRequest::List {},
+            SessionRequest::List {
+                after: None,
+                limit: None,
+            },
             Duration::from_secs(2),
         )
         .unwrap();
         assert!(response.runs.is_empty());
         let error = fixture(
             "import sys; sys.stdin.read(); print('private stderr', file=sys.stderr); sys.exit(255)",
-            SessionRequest::List {},
+            SessionRequest::List {
+                after: None,
+                limit: None,
+            },
             Duration::from_secs(2),
         )
         .unwrap_err();
@@ -1202,7 +1373,7 @@ print('private stderr diagnostics', file=sys.stderr)
             "import sys; sys.stdin.read(); sys.stdout.write('x' * (1024*1024+1)); sys.stdout.flush()",
             "import sys; sys.stdin.read(); sys.stderr.write('x' * (64*1024+1)); sys.stderr.flush()",
         ] {
-            let error = fixture(script, SessionRequest::List {}, Duration::from_secs(2)).unwrap_err();
+            let error = fixture(script, SessionRequest::List { after: None, limit: None }, Duration::from_secs(2)).unwrap_err();
             assert_eq!(error.code, "transport_io");
             assert!(error.ambiguous);
         }

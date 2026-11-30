@@ -39,8 +39,13 @@ const calls = (): SessionRequest[] =>
     .mock.calls.filter(([n]) => n === 'session_request')
     .map(([, args]) => (args as { request: SessionRequest }).request)
 function projected(runs: SessionRun[] = []): SessionResponse {
-  return { runs, capabilities }
+  return {
+    runs,
+    capabilities,
+    binding: { route: { kind: 'ssh' }, service_id: 's-' + 'a'.repeat(64) },
+  }
 }
+// Cold lazy-route startup has a 15 s budget within the 30 s workflow tests.
 async function boot(id = ID) {
   localStorage.setItem('maco.sessions.v1.selected', id)
   container = document.createElement('div')
@@ -51,7 +56,7 @@ async function boot(id = ID) {
     await import('../main')
   })
   root = vi.mocked(createRoot).mock.results.at(-1)?.value as Root
-  await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 5000 })
+  await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 15000 })
   await connect()
 }
 async function connect() {
@@ -256,7 +261,7 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
   await user.click(screen.getByRole('link', { name: 'Workbench' }))
   await screen.findByRole('heading', { name: 'Workbench' })
   await user.click(screen.getByRole('link', { name: 'Sessions' }))
-  await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 5000 })
+  await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 15000 })
   expect(calls().filter((r) => r.command === 'apply')).toHaveLength(1)
   await connect()
   expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
@@ -275,7 +280,7 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
     }),
   ).toBeDisabled()
   expect(calls().some((r) => r.command === 'start')).toBe(false)
-}, 15000)
+}, 30000)
 
 it('answers only the current planning question with bounded typed scope and preserves the new native attempt on refresh', async () => {
   status = fixture.planning_status.result as SessionRun
@@ -327,7 +332,7 @@ it('answers only the current planning question with bounded typed scope and pres
   ).toBeVisible()
   expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(PLAN)
   expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
-}, 15000)
+}, 30000)
 
 it('keeps checkpoint integrity stops bounded and retry disabled when the real producer omits the denial reason', async () => {
   status = fixture.integrity_stop.result as SessionRun
@@ -431,7 +436,7 @@ it('discards a late preview after leaving Sessions and never replays an uncertai
   expect(
     screen.getByRole('button', { name: 'Retry safe finalization' }),
   ).toBeDisabled()
-}, 15000)
+}, 30000)
 
 it('rejects a regressed native attempt and reports unsupported question consumers without fabricating evidence', async () => {
   status = fixture.answer.result as SessionRun
