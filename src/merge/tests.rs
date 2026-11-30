@@ -3071,7 +3071,7 @@ fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
     wrong.binding.diff_oid = "0".repeat(40);
     assert!(verify_materialized_candidate(&preview, &wrong).is_err());
     wrong = exact;
-    wrong.repository.snapshot_tree = Oid::zero();
+    wrong.repository.snapshot_tree = Oid::ZERO_SHA1;
     assert!(verify_materialized_candidate(&preview, &wrong).is_err());
     verify_materialized_tree_bytes(&repo, &repo_path, tree_id).expect("exact raw bytes");
     fs::write(repo_path.join("README.md"), "# Smoke\r\n").expect("change raw bytes");

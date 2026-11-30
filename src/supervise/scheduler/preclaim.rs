@@ -119,7 +119,7 @@ struct RequestedPreclaimDirective {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RequestedPreclaimVerificationContract {
     BoundedCodeChange {
-        contract: bounded_change::Contract,
+        contract: Box<bounded_change::Contract>,
     },
     DirectExplicitNewFileCreation {
         assigned_path: String,
