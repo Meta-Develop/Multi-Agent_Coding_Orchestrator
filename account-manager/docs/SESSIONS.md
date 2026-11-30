@@ -168,7 +168,7 @@ installed independently by the operator. This screen does not prepare a host.
 The renderer uses `session_routes` for read-only discovery and `session_request`
 with a native-issued route handle and this request allowlist:
 
-- `start`: stable `request_id` and exactly one task or `{owner, repo, number}` issue.
+- `start`: stable `request_id` and exactly one task or `{owner, repo, number}` issue. Issues may include explicit `{confirmed:true, paths, verification_target, task}` scope using the planning-answer bounds.
 - `list`: optional `after` run ID and integer `limit` from 1 to 100. The native
   response preserves `next_after`; **Load more sessions** appends at most ten pages
   per refresh (at most 1000 runs). Reconnect a specific run by ID beyond that bound.
@@ -178,14 +178,17 @@ with a native-issued route handle and this request allowlist:
   `{confirmed:true, paths, verification_target, task}`. Scope is 1–16 distinct
   canonical tracked files, with an existing verification target among them;
   goal data is 1–4096 UTF-8 bytes. The service authors and verifies the plan.
-- `correction`: run/assignment/request IDs and 1–4096 UTF-8 bytes of text. Native
-  transport is typed, but the GUI does not enable submission without eligible
-  target discovery from the service.
+- `correction`: run/assignment/request IDs, 1–4096 UTF-8 bytes of text, and the
+  exact required `correction_target` copied from refreshed status. Only a selected
+  currently eligible actual assignment can create a new correction.
 - `review`: run/assignment/request IDs for evidence-only re-audit.
 - `retry`: run/request IDs for native safe finalization only.
 - `apply`: run/request IDs and exact `p-<64 lowercase hex>` stored preview ID.
 
-These contracts were read using `git show` at the exact producer head, including
+Operator evidence v1 service, schema and documentation were read using `git show`
+at immutable producer commit `e1110ca4b3c59f5027d0bb85bafa38b4746bed06` in the local
+parent repository. This includes `docs/WORKBENCH_OPERATOR_V1.md`,
+`docs/workbench-operator-v1.schema.json`, `src/supervise/operator_evidence.rs`, and
 `scripts/workbench-session.py`, `scripts/tests/test_workbench_session.py`,
 `test_workbench_actions.py`, `test_workbench_questions.py`,
 `test_workbench_issues.py`, and `docs/WORKBENCH_SESSIONS.md`. Unknown capability
@@ -215,8 +218,9 @@ Only JSON stdin carries request data. Native code adds integer `version: 1`.
 The fixed SSH argv uses `-T`, `BatchMode=yes`, `StrictHostKeyChecking=yes`, a
 10-second connection timeout, bounded keepalives, `ClearAllForwardings=yes`, and
 `PermitLocalCommand=no`, followed by the existing alias and fixed program. No
-renderer URLs, SSH flags, shell commands, model/runtime choices, paths, or remote
-program arguments cross this boundary. The existing OS SSH config is trusted
+renderer URLs, SSH flags, shell commands, model/runtime choices, transport
+executable paths or transport argv are accepted. Scoped repository file paths
+remain typed request data and grant no transport authority. The existing OS SSH config is trusted
 operator configuration; the desktop does not read or change it.
 
 Both routes share the same tested one-request JSON pipe transport. WSL discovery
@@ -305,8 +309,10 @@ only a consistent native apply receipt can establish that it passed.
 **Request evidence-only re-audit** submits a separately identified review run and
 shows that run ID without changing the selected source run. Its submission or
 source report success does not establish independent review or application
-authority. Independent review status is not projected by this producer. The UI
-states this explicitly. GitHub CI alone also does not authorize application.
+authority. Operator evidence v1 displays each recorded qualified lens outcome
+separately from auditor execution status: `succeeded` may still mean `reject`.
+Unqualified rows never establish independent acceptance. GitHub CI alone also
+does not authorize application.
 
 **Validate and apply confirmed preview** requires service capability, an exact
 current eligible complete preview, source/candidate binding, pending trusted
@@ -324,45 +330,84 @@ safe-finalization capability and current terminal status reports an authenticate
 `maco.lifecycle:resumable` checkpoint. The service independently rechecks native
 admission. There is no generic worker rerun or checkpoint-integrity override.
 
-Before every answer/correction/re-audit/retry/apply dispatch, a local bounded
-journal saves the request ID and non-content operation identity. Duplicate
-submissions are disabled, including across navigation/remount; resolved receipts
-are distinguished from uncertain outcomes. Journals contain no goal, correction,
-diff, or issue text. Uncertain outcomes block new workflow submissions and direct the
-operator to authenticated tools for reconciliation. Reconnect only reads
-list/status. It does not replay these actions or invent an acknowledgement.
-Existing explicit pending-start reconciliation retains the original start payload
-and ID and relies on the producer's durable deduplication. There is no timer or
-reconnect-triggered mutation.
+Before every answer/correction/re-audit/retry/apply dispatch, a bounded local
+journal saves the request ID and operation identity. Duplicate submissions are
+disabled across remount. Older operation records retain identity only. Correction
+records additionally save exact text, assignment, target and verified service/route
+binding **before** send so an uncertain request can be reconciled without changing
+its meaning. This is plaintext recovery data; omit secrets. Uncertain actions block
+new workflow submissions. Reopening and reconnecting read status only; there is no
+timer, automatic replay, replacement ID or fallback request form.
 
-### Producer coordination and remaining qualification
+**Send correction to selected assignment** requires a refreshed running native
+attempt, the exact supported capability, verified route/service binding and an
+eligible live registry row with process fingerprint. Confirmation identifies the
+assignment, native attempt, attempt number and snapshot generation. Changing text,
+assignment, status snapshot or attempt invalidates confirmation. Every status
+refresh publishes a new opaque generation, even when process facts are unchanged.
+The GUI does not derive a target from progress IDs, type a guessed assignment,
+expose PID/argv, or create launch authority. Native steering rechecks exact process
+generation and may refuse even after selection.
 
-At the authoritative head above, native `supervisor_status()` in
-`src/supervise/plan_api.rs` returns `interrupted` with the typed
-`resume_checkpoint/integrity_failure` denial when checkpoint authentication
-fails. It returns `resumable` only after successfully reading a checkpoint that
-contains a final report and has no uncertain assignments. The adapter's
-`maco_status()` projects lifecycle, runtime,
-report existence, and source success only. It does **not** project native
-`resume_gate_denial.reason`, assignment progress/eligible steering targets, or
-independent reviewer status. The UI therefore reports a terminal exit without a
-final report as an unqualified stop, explains that the checkpoint reason is
-unavailable, and gives the bounded next action to investigate authenticated
-native status without resuming an unverifiable checkpoint. It does not assert
-`integrity_failure` solely from exit 1. The #1119 observation supplied in the
-intake is not a reusable live authority for other runs.
+A delivered or synchronous zero-exit response leaves acceptance unconfirmed.
+**Reconcile saved correction** explicitly resends the original request, target and
+ID on the original route/service/logical run. It remains pinned to its original
+native attempt even after status advances. This reads that action's evidence under
+the producer's idempotence contract; it does not reinterpret the ID or redispatch.
+Only matching authoritative `steered:true`, `evidence_available:true`,
+`outcome:acknowledged` reports acceptance. Refused/timed-out/lost-child outcomes
+remain failures; unknown, pending and delivered outcomes stay unresolved. A matching native acknowledgment can reconcile dispatch bookkeeping uncertainty; the submit response alone cannot.
+A stale-target refusal requires a refreshed selection and new confirmation for
+any new correction. An old server without discovery keeps correction disabled.
 
-Minimal producer coordination requested for #1128: project the authenticated
-current native attempt's checkpoint denial using bounded typed family/denial
-values and a bounded next-action enum; expose exact eligible assignment IDs with
-native-attempt binding and eligibility facts for correction, plus bounded
-assignment progress and an explicit authenticated independent-review state.
-Do not export raw reports, logs, prompts, credentials, account data, command
-output, or arbitrary diagnostic messages. Supply a reviewed exact commit and
-real-shape tests before adding those consumers. No proposed JSON names are
-assumed by this client, and the producer was not edited here. Until that reviewed
-projection arrives, eligible-target correction, detailed progress, precise
-integrity-stop explanation, and independent-review status remain unavailable.
+### Operator evidence v1 and scoped issue intake
+
+The details preserve older public service fields and distinguish missing evidence
+(unsupported service), explicit null (native evidence unavailable), unavailable
+native status, empty rows, truncated rows and saved observations. Arrays are
+bounded to 64 rows. Descriptive native IDs follow the schema's 512 ASCII-character
+bound, including generated auditor lens IDs; dispatch IDs remain 128-character
+tokens. No clipping or abbreviated ID is used for a mutation. Checkpoint completion
+is durable execution, not acceptance. Final report status, independent role/lens
+outcome, historical command facts and current candidate validation remain separate.
+There is no aggregate progress percentage or inferred review approval.
+
+Typed nonretryable checkpoint denials show their exact bounded reason and safe
+next operation. They disable safe finalization; service exit alone cannot invent
+an integrity denial, final report, review acceptance or task success. Next-operation
+text does not grant execution authority.
+
+For ordinary issue fixes, select **Provide explicit scope and task for this issue**
+and enter 1–16 distinct existing tracked regular files, a verification target among
+those paths, the actual task (1–4096 UTF-8 bytes), and explicit confirmation. Editing
+any input invalidates confirmation. No failed run or planning question is needed.
+The service must verify a clean repository, author a plan from the exact task bytes,
+verify exact file coverage/native existing-file contracts and recheck repository
+state before normal admission and independent review. The frozen issue snapshot
+remains provenance. Pending recovery retains the entire original scope and task
+with the same request ID; unsupported or refusing servers never fall back to an
+unscoped issue. Ordinary unscoped issue and free-task starts remain available.
+
+The producer package embedded in this integrated GUI branch is unchanged. This
+consumer targets the pinned contract on an independently prepared installation;
+producer package integration is separate. No account access, live agent dispatch,
+remote authority, publishing or deployment was performed.
+
+Regenerate the new controlled envelopes with:
+
+```sh
+python3 account-manager/src/lib/sessions.operator.fixture.py /path/to/read-only/parent/repository
+```
+
+The script imports only the pinned producer's controlled Host fixtures in a
+temporary directory and captures service status, list, correction delivery/ack,
+staleness, denial, bounded progress/reviews and ordinary scoped issue start. The
+native contract tests decode these actual envelopes and reject target swaps,
+malformed qualification, oversized arrays/IDs, unknown evidence versions and
+forged steering success. React tests cover confirmation invalidation, exact replay
+after remount/attempt change, route/service mismatch, old servers, UTF-8 limits,
+scoped start and recovery. Historical fixtures remain for older service behavior,
+preview/application, pagination and real app entry regressions.
 
 Regenerate the controlled envelopes without accessing personal data:
 
@@ -428,7 +473,7 @@ actual `main.tsx` hash router and navigates all routes with mocked read-only IPC
 Live Windows/WSL, SSH, desktop webview behavior, lingering/systemd admission,
 and provider-backed MACO execution require separate validation on a prepared operator installation.
 
-### Validation recorded for this GUI change
+### Historical validation before operator evidence v1
 
 - Frontend: `npm test -- --fileParallelism=false --testTimeout=20000` — 136
   tests passed, including 11 Sessions workflows through the real `main.tsx`
@@ -472,3 +517,52 @@ Regenerate them using `SESSION_ROUTE_PAGES_FIXTURE=account-manager/src/lib/sessi
 python3 -m unittest scripts.tests.test_workbench_session_route_binding` from the repo
 root. These protocol fixtures use real private state with fsync stubbed; storage
 crash durability belongs to the producer's independent persistence tests.
+
+### Operator evidence v1 Windows acceptance — OPEN
+
+These checks require a prepared disposable Windows operator installation and have
+not been performed here. Fixture results do not qualify live desktop behavior.
+
+- Verify keyboard focus, long IDs, small-window overflow, denial and per-lens
+  decisions in the production Tauri webview. Confirm missing/null/saved/truncated
+  evidence and fake/unknown runtime never imply task success.
+- Verify existing selected WSL and OS SSH routes, service/repository mismatch,
+  pagination, reconnect, cancelled and unknown runs without changing any account
+  or automatically starting work.
+- With an operator-approved supported live Worker, confirm eligible selection,
+  process replacement and status-refresh staleness, exact native refusal, delivered
+  versus acknowledged evidence, connection loss and manual reconciliation after
+  remount/attempt change. Confirm no duplicate dispatch and original ID/target.
+- Submit an ordinary explicitly scoped issue against a clean disposable repository:
+  inspect exact task/paths/verification, immutable issue provenance, normal native
+  admission and actual independent review. Confirm refusal on unsupported servers,
+  dirty repository, missing verification contract or changed files.
+- Recheck current preview fingerprint, historical facts, guarded validation/apply
+  and existing planning-answer/re-audit features. These require separate explicit
+  operator authorization and are not exercised against real repositories here.
+
+### Operator evidence v1 validation recorded (2026-11-30)
+
+- `npm run build` passed, including both TypeScript configurations and production
+  Vite bundling. `npm run lint`, focused Prettier, Rust formatting and
+  `git diff --check` passed.
+- The immutable-commit Host fixture generator completed with exact task-byte,
+  steering delivery/acknowledgment and no-redispatch assertions. It imports producer
+  sources only via `git show e1110ca4b3c59f5027d0bb85bafa38b4746bed06:path`.
+- Cached native `rustc --test` qualification passed **47 tests**, including all
+  Sessions client/evidence, route, prepared-entry and supporting filesystem tests.
+  The harness compiled the actual current source files plus unmodified core
+  error/filesystem/path helpers against compatible cached serde/JSON/time/libc/
+  tempfile/directories/thiserror libraries. No transport or route implementation
+  was stubbed. This does not qualify the desktop Tauri/webview registration.
+- A normal offline Cargo Sessions test was attempted; its GTK/desktop dependency
+  rebuild was interrupted during memory pressure before test execution. The
+  production mock IPC test is updated but is not claimed as executed.
+- `npm test` was attempted with default forks, then a single worker, then single
+  threads with cached Node 22.23.2 and 22.22.2. Default forks and both threaded runs
+  timed out bootstrapping Vitest 4.1.11 workers before transforming or executing
+  tests; the stalled serial attempt was stopped before test execution. The new nine focused React/
+  recovery tests and ordinary scoped-issue page test are **written and typechecked,
+  not claimed as passed**. Existing app-entry, setup, pagination and legacy tests
+  remain intact; rerunning the frontend suite in a working test environment is
+  outstanding alongside the Windows acceptance above.
