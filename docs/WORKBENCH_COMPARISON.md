@@ -99,7 +99,12 @@ retained candidate commits. For `snapshot`, it is the actual isolated starting
 checkout. For `record`/`report`, it is an evidence verification source, never an
 inferred product execution target. Retain both arms' candidate commits in a
 local object repository before deleting their checkouts. Missing Git objects
-make the corresponding records unverifiable.
+make the corresponding records unverifiable. Inspection never fetches missing
+objects, including in partial clones: `GIT_NO_LAZY_FETCH=1` disables lazy fetch
+on supporting Git versions, and an empty `GIT_ALLOW_PROTOCOL` whitelist denies
+every transport even when repository `protocol.<name>.allow` settings permit it.
+The whitelist also protects older Git versions. Missing objects fail locally;
+no remote helper, credential helper or interactive credential prompt is needed.
 
 Before any task activity, capture the clean starting state for each arm. Use
 absolute paths for your own evidence location and evaluated checkout:
@@ -199,6 +204,16 @@ python3 scripts/workbench-evaluation.py report \
 
 Outputs are JSON; redirects may save reports. Writes refuse existing files.
 `record` accepts well-evidenced failed/timeout/cancelled runs, not just success.
+A failed, timed-out or cancelled attempt may explicitly use JSON `null` for
+unknown `started_at`, `finished_at`, `elapsed_seconds`, `dispatches` or `tokens`.
+Keep a nonempty `failure_reasons` list explaining the terminal failure and lost
+observations. All other bindings, retained source hashes, identity, validation,
+review and intervention requirements still apply; an unfilled template cannot
+be sealed. `record` writes the usual hash-bound index for such an attempt, and
+`report` emits it as `unverifiable`, with `reported_status`,
+`reported_failure_reasons`, the null observations and the unknown-field reason.
+It cannot count as accepted, a verified attempt or a matched pair. A completed
+run must have fully known timing and usage. Unknown values never mean zero.
 A retry belongs in the same cell's full accounting; never overwrite the initial
 record with a success-only record. If an amendment is necessary, retain old
 artifacts and explicitly select the replacement index for analysis; supplying
@@ -209,7 +224,12 @@ It never executes the stored argv. Both arms must have the same plan and evidenc
 kind, clean registered base/tree, pinned eligible selections, limits and
 acceptance bindings, and separate starting checkouts. Duplicate cells, changed
 or missing artifacts, unknown identity, wrong candidates or unmatched inputs
-reject the pair. Failed but verifiable arms can form a matched pair: matching
+reject the pair. Reports retain actual `started_at` and `finished_at` timestamps
+for each validated arm. A pair also requires starts in the frozen `arm_order`
+and the first arm's finish at or before the second arm's start. Reversed order
+or overlapping windows reject matching with an explicit pair reason while
+preserving both cells and their per-arm outcomes.
+Failed but verifiable arms can form a matched pair: matching
 establishes comparable inputs and observations, not successful outcomes.
 
 A change counts as completed only when the execution completed, every test and
@@ -243,8 +263,10 @@ ranking, Pareto frontier, statistical test or superiority decision is emitted.
 
 Fixture experiments require a separately frozen plan with `evidence_kind:
 "fixture"`. Every run, index and starting context must agree. Fixture priced
-values must use `basis: "synthetic"`. Known Rust fake/synthetic JSON evidence is
-rejected as a real source; existing Rust result documents cannot be imported as
+values must use `basis: "synthetic"`. Known Rust fake/synthetic JSON evidence,
+including nested `"evidence_notice": "fixture only"` declarations, is rejected
+as a real source; the same sources remain valid fixture inputs.
+Existing Rust result documents cannot be imported as
 workbench runs. The tool cannot detect a deliberately falsified text log, so
 native evidence review remains mandatory. Fixtures test recorder behavior only;
 never relabel them, pool them with real runs or report them as measured economics.

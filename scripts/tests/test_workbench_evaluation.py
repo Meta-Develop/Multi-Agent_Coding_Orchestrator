@@ -7,10 +7,13 @@ from datetime import timedelta
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workbench-evaluation.py"
@@ -23,7 +26,7 @@ class WorkbenchTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.run(
             ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-             "-c", "core.hooksPath=/dev/null", "-C", str(self.repo), *args],
+             "-c", "core.hooksPath=" + os.devnull, "-C", str(self.repo), *args],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ).stdout.decode().strip()
 
@@ -35,6 +38,16 @@ class WorkbenchTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # No developer Git configuration, credential helpers or credentials are
+        # used by these fixtures. Preserve only process-launch essentials.
+        env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "SystemRoot", "TMPDIR", "TEMP", "TMP")
+               if key in os.environ}
+        env.update(HOME=str(self.root), USERPROFILE=str(self.root),
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_TERMINAL_PROMPT="0")
+        self.env_patch = mock.patch.dict(os.environ, env, clear=True)
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.git("init", "-q")
@@ -77,7 +90,8 @@ class WorkbenchTests(unittest.TestCase):
     def run_document(self, arm="maco", status="completed"):
         run = WB.draft_run(self.plan, self.plan_path, "bounded", arm, 1)
         run["start"] = WB.reference(self.starts[arm])
-        started = WB.timestamp(WB.load(self.starts[arm])["snapshot"]["captured_at"]) + timedelta(seconds=1)
+        started = WB.timestamp(WB.load(self.starts[arm])["snapshot"]["captured_at"]) + timedelta(
+            seconds=1 + self.plan["arm_order"].index(arm) * 20)
         execution = run["execution"]
         execution.update({
             "product_version": "fixture-only", "started_at": started.isoformat().replace("+00:00", "Z"),
@@ -112,6 +126,20 @@ class WorkbenchTests(unittest.TestCase):
     def report(self, *records):
         return WB.report(self.plan, self.plan_path, records, self.repo)
 
+    def cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = WB.main([str(arg) for arg in args])
+        return status, output.getvalue(), errors.getvalue()
+
+    def retime(self, run, started):
+        execution = run["execution"]
+        execution["started_at"] = started.isoformat().replace("+00:00", "Z")
+        execution["finished_at"] = (started + timedelta(seconds=execution["elapsed_seconds"])
+                                    ).isoformat().replace("+00:00", "Z")
+        for event in run["interventions"]["events"]:
+            event["at"] = execution["started_at"]
+
     def test_valid_fixture_pair_has_no_superiority_or_measured_claim(self):
         result = self.report(*(self.record(self.run_document(arm)) for arm in WB.ARMS))
         self.assertEqual(result["matched_pairs"], 1)
@@ -121,6 +149,39 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(result["summaries"]["maco"]["completed_over_attempted"],
                          {"numerator": 1, "denominator": 1})
         self.assertIsNone(result["summaries"]["maco"]["total_cost_usd"])
+
+    def test_pair_requires_registered_order_and_serial_execution(self):
+        for order in (["maco", "orca"], ["orca", "maco"]):
+            self.plan["arm_order"] = order
+            self.save(self.plan_path, self.plan)
+            for arm in WB.ARMS:
+                start = WB.load(self.starts[arm])
+                start["context"] = WB.context(self.plan, self.plan_path, "bounded", arm, 1)
+                self.save(self.starts[arm], start)
+            first = self.run_document(order[0])
+            second = self.run_document(order[1], status="failed")
+            began = WB.timestamp(first["execution"]["started_at"]) + timedelta(seconds=30)
+            self.retime(first, began)
+            # Equality at the boundary is serial; reversed and overlapping
+            # windows remain visible but cannot qualify as a matched pair.
+            for offset, reason in ((10, None), (-20, "registered arm_order"),
+                                   (5, "overlap"), (0, "overlap")):
+                with self.subTest(order=order, offset=offset):
+                    self.retime(second, began + timedelta(seconds=offset))
+                    result = self.report(self.record(first), self.record(second))
+                    pair = result["pairs"][0]
+                    self.assertEqual(pair["matched"], reason is None)
+                    self.assertEqual(result["matched_pairs"], int(reason is None))
+                    if reason:
+                        self.assertIn(reason, pair["pair_rejection_reason"])
+                    else:
+                        self.assertIsNone(pair["pair_rejection_reason"])
+                    for run in (first, second):
+                        cell = pair["arms"][run["product"]]
+                        for key in ("started_at", "finished_at"):
+                            self.assertEqual(cell[key], run["execution"][key])
+                    self.assertEqual(pair["arms"][order[1]]["status"], "failed")
+                    self.assertFalse(pair["arms"][order[1]]["accepted"])
 
     def test_failed_attempt_and_interventions_stay_in_denominator(self):
         self.plan["repetitions"] = 2
@@ -291,6 +352,52 @@ class WorkbenchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixture source"):
             WB.checked_reference(WB.reference(source), self.root, "real")
 
+    def test_repository_fixture_only_notice_cannot_support_real_evidence(self):
+        source = SCRIPT.parents[1] / "tests/fixtures/model_mix_evaluation/supervisor-final-execution-v2.json"
+        ref = WB.reference(source)
+        self.assertEqual(WB.checked_reference(ref, self.root, "fixture"), source)
+        with self.assertRaisesRegex(ValueError, "fixture source"):
+            WB.checked_reference(ref, self.root, "real")
+        for document in ({"evidence_notice": "fixture only"},
+                         {"nested": [{"evidence_notice": "fixture only"}]}):
+            notice = self.save(self.root / "notice.json", document)
+            with self.assertRaisesRegex(ValueError, "fixture source"):
+                WB.checked_reference(WB.reference(notice), self.root, "real")
+        fixture_run = self.run_document()
+        fixture_run["sources"]["execution"] = [ref]
+        fixture_path = self.save(self.root / "notice-fixture-run.json", fixture_run)
+        fixture_index = self.root / "notice-fixture-index.json"
+        status, output, errors = self.cli("record", self.plan_path, fixture_path,
+                                          "--repo", self.repo, "--output", fixture_index)
+        self.assertEqual((status, errors), (0, ""))
+        self.assertEqual(json.loads(output)["context"]["evidence_kind"], "fixture")
+        fixture_report = self.report(fixture_index)
+        self.assertEqual(fixture_report["evidence_kind"], "fixture")
+        self.assertTrue(fixture_report["pairs"][0]["arms"]["maco"]["accepted"])
+        # Real/fixture here are classification inputs to synthetic tests only.
+        self.plan["evidence_kind"] = "real"
+        self.save(self.plan_path, self.plan)
+        start = WB.load(self.starts["maco"])
+        start["context"] = WB.context(self.plan, self.plan_path, "bounded", "maco", 1)
+        start["snapshot"]["captured_at"] = "2000-01-01T00:00:00Z"
+        self.save(self.starts["maco"], start)
+        run = self.run_document()
+        run["sources"]["execution"] = [ref]
+        path = self.save(self.root / "notice-run.json", run)
+        index = self.root / "notice-index.json"
+        status, _, errors = self.cli("record", self.plan_path, path,
+                                     "--repo", self.repo, "--output", index)
+        self.assertEqual(status, 2)
+        self.assertIn("fixture source", errors)
+        self.assertFalse(index.exists())
+        cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+        self.assertEqual(cell["status"], "unverifiable")
+        self.assertIn("fixture source", cell["failure_reasons"][0])
+        ordinary = self.save(self.root / "ordinary.json", {
+            "evidence_notice": "operator observation; execution evidence retained separately"})
+        self.assertEqual(WB.checked_reference(WB.reference(ordinary), self.root, "real"), ordinary)
+        self.assertEqual(WB.checked_reference(WB.reference(ordinary), self.root, "fixture"), ordinary)
+
     def test_strict_json_and_blank_template_refused(self):
         bad = self.root / "bad.json"
         for text in ('{"a": 1, "a": 2}', '{"a": NaN}'):
@@ -327,6 +434,138 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(cell["status"], "unverifiable")
         self.assertEqual(cell["reported_status"], "timeout")
         self.assertEqual(cell["reported_failure_reasons"], ["synthetic timeout"])
+
+    def test_record_report_cli_preserves_unknown_failure_accounting(self):
+        keys = ("started_at", "finished_at", "elapsed_seconds", "dispatches", "tokens")
+        for terminal in ("failed", "timeout", "cancelled"):
+            for unknown in [(key,) for key in keys] + [keys]:
+                with self.subTest(terminal=terminal, unknown=unknown):
+                    run = self.run_document(status=terminal)
+                    reason = "fixture telemetry lost after attempted dispatch: " + ", ".join(unknown)
+                    run["execution"]["failure_reasons"] = [reason]
+                    for key in unknown:
+                        run["execution"][key] = None
+                    path = self.save(self.root / "unknown-run.json", run)
+                    index = self.root / "unknown-index.json"
+                    status, output, errors = self.cli("record", self.plan_path, path,
+                                                      "--repo", self.repo, "--output", index)
+                    self.assertEqual((status, errors), (0, ""))
+                    self.assertEqual(json.loads(output)["record"], WB.reference(path))
+                    status, output, errors = self.cli("report", self.plan_path, index, "--repo", self.repo)
+                    self.assertEqual((status, errors), (1, ""))
+                    report = json.loads(output)
+                    self.assertEqual(report["matched_pairs"], 0)
+                    cell = report["pairs"][0]["arms"]["maco"]
+                    self.assertEqual(cell["status"], "unverifiable")
+                    self.assertEqual(cell["reported_status"], terminal)
+                    self.assertEqual(cell["reported_failure_reasons"], [reason])
+                    self.assertIn(reason, cell["failure_reasons"])
+                    self.assertIn("unknown execution fields: " + ", ".join(unknown), cell["failure_reasons"])
+                    self.assertFalse(cell["accepted"])
+                    for key in unknown:
+                        self.assertIsNone(cell[key])
+                    summary = report["summaries"]["maco"]
+                    self.assertEqual(summary["attempted_verified"], 0)
+                    self.assertEqual(summary["unverifiable"], 1)
+                    self.assertIsNone(summary["total_elapsed_seconds"])
+                    self.assertIsNone(summary["total_cost_usd"])
+                    self.assertEqual(report["pairs"][0]["arms"]["orca"]["status"], "missing")
+                    # Sealing incomplete telemetry still binds the original bytes.
+                    run["execution"]["failure_reasons"] = ["altered"]
+                    self.save(path, run)
+                    changed = self.report(index)["pairs"][0]["arms"]["maco"]
+                    self.assertIn("changed evidence", changed["failure_reasons"][0])
+                    index.unlink()
+
+    def test_unknown_accounting_does_not_bypass_other_record_checks(self):
+        mutations = [
+            lambda r: r["execution"].update(status="completed"),
+            lambda r: r["execution"].update(failure_reasons=[]),
+            lambda r: r["execution"].update(dispatches=-1),
+            lambda r: r["execution"].update(elapsed_seconds="unknown"),
+            lambda r: r["sources"]["execution"].clear(),
+            lambda r: r["execution"]["role_models"]["review"].update(eligible=False),
+        ]
+        for mutate in mutations:
+            run = self.run_document(status="failed")
+            run["execution"]["tokens"] = None
+            mutate(run)
+            path = self.save(self.root / "invalid-run.json", run)
+            index = self.root / "invalid-index.json"
+            status, _, _ = self.cli("record", self.plan_path, path,
+                                    "--repo", self.repo, "--output", index)
+            self.assertEqual(status, 2)
+            self.assertFalse(index.exists())
+
+    def test_git_inspection_forces_offline_environment(self):
+        with mock.patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "https:ssh:file:fixture",
+                                          "GIT_NO_LAZY_FETCH": "0", "GIT_TERMINAL_PROMPT": "1"}):
+            with mock.patch.object(WB.subprocess, "run") as run:
+                WB.git(self.repo, "cat-file", "-p", self.base)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "")
+        self.assertEqual(env["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+
+    @unittest.skipIf(os.name == "nt", "Git helper executable fixture uses a POSIX shebang")
+    def test_partial_clone_missing_objects_never_invoke_transport_or_credentials(self):
+        helpers = self.root / "helpers"
+        helpers.mkdir()
+        marker = self.root / "transport-invoked"
+        helper = helpers / "git-remote-fixture"
+        helper.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                          f"Path({str(marker)!r}).write_text('fixture helper only')\n"
+                          "raise SystemExit(1)\n", encoding="utf-8")
+        helper.chmod(0o755)
+        credential_marker = self.root / "credentials-invoked"
+        credential = helpers / "credential-fixture"
+        credential.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                              f"Path({str(credential_marker)!r}).write_text('fake credentials only')\n"
+                              "raise SystemExit(1)\n", encoding="utf-8")
+        credential.chmod(0o755)
+        # Prove the sentinel works without a Git transport or any connection.
+        subprocess.run([str(helper)], check=False, capture_output=True)
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        self.git("config", "core.repositoryformatversion", "1")
+        self.git("config", "extensions.partialClone", "origin")
+        self.git("config", "remote.origin.promisor", "true")
+        self.git("config", "remote.origin.partialCloneFilter", "blob:none")
+        self.git("config", "remote.origin.url", "fixture::no-server-or-credentials")
+        for protocol in ("fixture", "https", "ssh", "file"):
+            self.git("config", f"protocol.{protocol}.allow", "always")
+        self.git("config", "credential.helper", str(credential))
+        missing = self.repo / ".git/objects" / self.candidate[:2] / self.candidate[2:]
+        missing.unlink()
+        real_run = subprocess.run
+
+        def without_new_git_switch(*args, **kwargs):
+            # Also exercise the transport whitelist as on older Git versions
+            # that do not implement GIT_NO_LAZY_FETCH.
+            kwargs["env"] = {key: value for key, value in kwargs.get("env", os.environ).items()
+                             if key != "GIT_NO_LAZY_FETCH"}
+            return real_run(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, {"PATH": str(helpers) + os.pathsep + os.environ.get("PATH", "")}):
+            for old_git in (False, True):
+                with self.subTest(old_git=old_git):
+                    marker.unlink(missing_ok=True)
+                    credential_marker.unlink(missing_ok=True)
+                    with mock.patch.object(WB.subprocess, "run", side_effect=(
+                            without_new_git_switch if old_git else real_run)):
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            WB.commit_tree(self.repo, self.candidate)
+                        run = self.run_document()
+                        path = self.save(self.root / "missing-object.json", run)
+                        index = self.root / "missing-object-index.json"
+                        status, _, _ = self.cli("record", self.plan_path, path,
+                                                "--repo", self.repo, "--output", index)
+                        self.assertEqual(status, 2)
+                        self.assertFalse(index.exists())
+                        cell = self.report(self.record(run))["pairs"][0]["arms"]["maco"]
+                        self.assertEqual(cell["status"], "unverifiable")
+                    self.assertFalse(marker.exists())
+                    self.assertFalse(credential_marker.exists())
 
     def test_start_refuses_hidden_tracked_changes(self):
         checkout = self.root / "maco"
