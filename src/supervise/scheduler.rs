@@ -10569,7 +10569,23 @@ mod selection_policy_tests {
             crate::external_agent::reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
             plan.task = "Create marker.txt with one line: ready".into();
             plan.assignments = vec![super::terminal_worker_assignment("normal-worker")];
+            plan.assignments[0].role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
             plan.assignments[0].assigned_paths = vec!["marker.txt".into()];
+            plan.assignments[0].task = Some(plan.task.clone());
+            plan.assignments[0].notes = Some(format!(
+                "maco-preclaim-v1:{}",
+                serde_json::json!({"verification_contract": {
+                    "kind": "direct_explicit_new_file_creation",
+                    "assigned_path": "marker.txt",
+                    "execution_assignment": {
+                        "id": "normal-worker",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "task_sha256": crate::artifacts::state_auth::sha256_hex(plan.task.as_bytes()),
+                    }
+                }}),
+            ));
             plan.role_models.clear();
             let _policy =
                 crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
@@ -10584,7 +10600,10 @@ mod selection_policy_tests {
                     None,
                     metadata.task_routing_assessment.as_ref(),
                 )?;
-            metadata.normal_intake_selection = Some(selected.context("qualified normal intake")?);
+            let selected = selected.context("qualified normal intake")?;
+            assert_eq!(selected.account_binding().provider_id, "codex-cli");
+            assert_eq!(selected.account_binding().account_id, "work");
+            metadata.normal_intake_selection = Some(selected);
             let resolution = initialize_supervisor_selection_with_catalog_discovery(
                 &mut plan,
                 &mut metadata,
