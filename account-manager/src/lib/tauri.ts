@@ -1,5 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
 import type {
+  OrcaRuntime,
+  WorkbenchConnection,
+  WorkbenchProject,
+  WorkbenchWorktree,
+} from '@/types/workbench'
+import type {
   AccountObserveRequest,
   AccountObserveResult,
   AuthKind,
@@ -152,4 +158,28 @@ export function loginOpenAuthorization(input: {
   binding: LoginAccountBinding
 }): Promise<void> {
   return invoke<void>('login_open_authorization', input)
+}
+
+export function workbenchRuntimes(): Promise<OrcaRuntime[]> {
+  return invoke<OrcaRuntime[]>('workbench_runtimes')
+}
+
+export function workbenchConnect(
+  runtimeId: string,
+): Promise<WorkbenchConnection> {
+  return invoke<WorkbenchConnection>('workbench_connect', { runtimeId })
+}
+
+export function workbenchProjects(): Promise<WorkbenchProject[]> {
+  return invoke<WorkbenchProject[]>('workbench_projects')
+}
+
+export function workbenchWorktrees(
+  projectHandle: string,
+): Promise<WorkbenchWorktree[]> {
+  return invoke<WorkbenchWorktree[]>('workbench_worktrees', { projectHandle })
+}
+
+export function workbenchEnter(worktreeHandle: string): Promise<void> {
+  return invoke<void>('workbench_enter', { worktreeHandle })
 }
