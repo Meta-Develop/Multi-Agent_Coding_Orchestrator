@@ -42,6 +42,14 @@ called. A `SKIP` is an unavailable capability, not a successful qualification.
 This check does not certify a later target's distinct mounts or ownership;
 every real launch still has to return its own typed evidence.
 
+The companion regression
+`supervise::helper_inventory::tests::kernel_observed_helper_cancellation_and_start_gate_rollback`
+enters the runner's real contained start gate, then cancels or refuses target
+release. It checks the returned typed cleanup evidence and authenticated helper
+inventory. It also requires containment and may report `SKIP`. Neither this
+test nor the exit-status check exercises a failed containment attachment;
+successful rollback after an attached gate does not qualify that separate path.
+
 The supported route is an ordinary Linux host session with the existing
 systemd user manager, cgroup v2 kill/verification controls, trusted root-owned
 fixed containment helpers, and readable kernel process identity. Enter its

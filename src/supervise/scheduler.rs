@@ -10582,16 +10582,21 @@ mod selection_policy_tests {
             let program = repo.parent().unwrap().join("codex");
             fs::write(&program, "#!/bin/sh\nexit 99\n")?;
             fs::set_permissions(&program, fs::Permissions::from_mode(0o555))?;
-            let custom_program = repo.parent().unwrap().join("custom-codex");
-            fs::copy(&program, &custom_program)?;
             struct RestoreExecutable;
             impl Drop for RestoreExecutable {
                 fn drop(&mut self) {
                     crate::external_agent::set_injected_trusted_codex_executable_for_test(None);
                 }
             }
-            crate::external_agent::set_injected_trusted_codex_executable_for_test(Some(program));
+            crate::external_agent::set_injected_trusted_codex_executable_for_test(Some(
+                program.clone(),
+            ));
             let _executable = RestoreExecutable;
+            assert_eq!(
+                independently_verified_supervisor_catalog_codex_executable(&program, &repo)
+                    .map_err(|failure| anyhow!(failure.summary))?,
+                fs::canonicalize(&program)?,
+            );
             crate::external_agent::reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
             plan.task = "Create marker.txt with one line: ready".into();
             plan.assignments = vec![super::terminal_worker_assignment("normal-worker")];
@@ -10616,7 +10621,7 @@ mod selection_policy_tests {
             let _policy =
                 crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
             let (observations, _) =
-                discover_normal_intake_observations(&repo, None, Some(&custom_program))?;
+                discover_normal_intake_observations(&repo, None, Some(&program))?;
             let (selected, _) =
                 super::super::super::selection_bridge::select_normal_account_intake_with_assessment(
                     &plan,
@@ -10632,7 +10637,7 @@ mod selection_policy_tests {
             assert_eq!(selected.account_binding().account_id, "work");
             metadata.normal_intake_selection = Some(selected);
             let mut request = prepared_codex_request(&repo, &catalog, &admission);
-            request.codex_bin = Some(&custom_program);
+            request.codex_bin = Some(&program);
             let resolution = initialize_supervisor_selection_with_catalog_discovery(
                 &mut plan,
                 &mut metadata,
@@ -10643,9 +10648,9 @@ mod selection_policy_tests {
             assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
             // Keep the qualified logical default installed. Revalidation must
             // still refuse a missing override rather than rediscover that default.
-            fs::remove_file(&custom_program)?;
+            let missing_program = repo.parent().unwrap().join("missing-codex");
             let mut request = prepared_codex_request(&repo, &catalog, &admission);
-            request.codex_bin = Some(&custom_program);
+            request.codex_bin = Some(&missing_program);
             let error = initialize_supervisor_selection_with_catalog_discovery(
                 &mut plan,
                 &mut metadata,
@@ -10657,7 +10662,7 @@ mod selection_policy_tests {
             assert!(message.contains("runtime_reasons="), "{message}");
             assert!(message.contains("missing_executable"), "{message}");
             assert!(
-                message.contains(&custom_program.display().to_string()),
+                message.contains(&missing_program.display().to_string()),
                 "{message}"
             );
             assert_eq!(
