@@ -101,3 +101,27 @@ fn stale_project_registration_prevents_reference_and_actor_reads() {
         stale()
     );
 }
+
+#[test]
+fn ci_transport_scope_comes_from_revalidated_native_project_registration() {
+    let mut service = service(vec![(list_op(), trees(vec![tree(IDENTITY, "local")]))]);
+    let connected = service.connect("installed").unwrap();
+    assert_eq!(
+        service
+            .inbox_project_path(&connected.projects[0].handle)
+            .unwrap(),
+        connected.projects[0].path
+    );
+    assert!(service.inbox_project_path("foreign-workspace").is_err());
+}
+
+#[test]
+fn changed_registration_cannot_be_used_for_ci_service_transport() {
+    let mut moved = serde_json::from_slice::<serde_json::Value>(&repos().unwrap()).unwrap();
+    moved["result"]["repos"][0]["path"] = value!("C:/other");
+    let mut service = service(vec![(Operation::Projects, json(moved))]);
+    let connected = service.connect("installed").unwrap();
+    assert!(service
+        .inbox_project_path(&connected.projects[0].handle)
+        .is_err());
+}

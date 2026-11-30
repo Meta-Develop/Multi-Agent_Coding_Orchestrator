@@ -1,3 +1,13 @@
+import { discoverSessionRoutes, runOutcome } from '@/lib/sessions'
+import type { RouteDiscovery } from '@/lib/sessions'
+import {
+  ciReason,
+  inboxWorkflow,
+  rememberInboxRevision,
+  rememberedInboxRevision,
+  forgetInboxRevision,
+} from '@/lib/tauri'
+import type { InboxObservation, InboxRevision } from '@/lib/tauri'
 import { useEffect, useRef, useState } from 'react'
 import { workbenchInbox } from '@/lib/tauri'
 import type { WorkbenchProjectInbox } from '@/types/workbench'
@@ -98,22 +108,288 @@ export default function ProjectInbox({
           </ul>
         </>
       )}
+      <FailedCIInbox projectHandle={projectHandle} disabled={disabled} />
+    </section>
+  )
+}
+
+export function FailedCIInbox({
+  projectHandle,
+  disabled,
+}: {
+  projectHandle: string
+  disabled: boolean
+}) {
+  const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
+  const [route, setRoute] = useState('')
+  const [observation, setObservation] = useState<InboxObservation | null>(null)
+  const [revision, setRevision] = useState<InboxRevision | null>(null)
+  const [submitted, setSubmitted] = useState<string | null>(null)
+  const [refused, setRefused] = useState(false)
+  const [reason, setReason] = useState('')
+  const [pending, setPending] = useState(false)
+  const inFlight = useRef(false)
+  const generation = useRef(0)
+  useEffect(
+    () => () => {
+      generation.current += 1
+    },
+    [projectHandle, route],
+  )
+  async function perform(operation: () => Promise<void>) {
+    if (inFlight.current) return
+    inFlight.current = true
+    setPending(true)
+    try {
+      await operation()
+    } finally {
+      inFlight.current = false
+      setPending(false)
+    }
+  }
+  async function discover() {
+    try {
+      const value = await discoverSessionRoutes()
+      setRoutes(value)
+      setRoute(value.selected?.handle ?? '')
+      setReason(value.routes.length ? '' : 'CI service routes unavailable.')
+    } catch {
+      setReason('CI service route discovery unavailable.')
+    }
+  }
+  async function read() {
+    const expected = generation.current
+    setObservation(null)
+    setReason('')
+    try {
+      const value = await inboxWorkflow(
+        projectHandle,
+        { handle: route },
+        { command: 'scan' },
+      )
+      if (expected !== generation.current) return
+      if (value.inbox) setSubmitted(rememberedInboxRevision(value.inbox))
+      setObservation(value.inbox ?? null)
+      if (!value.inbox) setReason('Verified CI observation unavailable.')
+    } catch (error) {
+      if (expected === generation.current) setReason(ciReason(code(error)))
+    }
+  }
+  async function request(observationId: string) {
+    const expected = generation.current
+    // Deterministic identity survives remount and lost responses. The backend
+    // durably deduplicates before dispatch; clicks only reconcile that identity.
+    setReason('')
+    try {
+      if (!observation) throw new Error('Missing workspace observation')
+      rememberInboxRevision(observation, observationId)
+      setSubmitted(observationId)
+      setRefused(false)
+      const value = await inboxWorkflow(
+        projectHandle,
+        { handle: route },
+        {
+          command: 'revision',
+          observation_id: observationId,
+          request_id: observationId,
+        },
+      )
+      if (expected !== generation.current) return
+      if (value.inbox_revision) setRevision(value.inbox_revision)
+      else
+        setReason(
+          'Revision dispatch unconfirmed. Reconcile the original request.',
+        )
+    } catch (error) {
+      if (expected === generation.current) {
+        const failure = code(error)
+        setReason(ciReason(failure))
+        setRefused(
+          failure.startsWith('ci_') ||
+            ['repository_mismatch', 'stale_project', 'stale_identity'].includes(
+              failure,
+            ),
+        )
+      }
+    }
+  }
+  return (
+    <div className="space-y-3" aria-label="Failed CI revision">
       <p>
-        Workflow checks and MACO intake are unavailable in this connection.
-        Linear remains link only.
+        Read failed CI through the operator’s authenticated MACO service. Linear
+        remains link only.
       </p>
       <button
         className="btn"
-        disabled
-        title="Requires fresh failed-check evidence and exact MACO ownership"
+        disabled={disabled || pending || submitted !== null}
+        onClick={() => void perform(discover)}
       >
-        Prepare revision
+        Find CI service routes
       </button>
+      {routes && (
+        <>
+          <label>
+            CI service route
+            <select
+              aria-label="CI service route"
+              value={route}
+              disabled={pending || submitted !== null}
+              onChange={(e) => {
+                setRoute(e.target.value)
+                setObservation(null)
+                setRevision(null)
+                setReason('')
+              }}
+            >
+              <option value="">Choose a route</option>
+              {routes.routes.map((r) => (
+                <option key={r.route.handle} value={r.route.handle}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            className="btn"
+            disabled={disabled || pending || !route}
+            onClick={() => void perform(read)}
+          >
+            Refresh CI checks
+          </button>
+        </>
+      )}
+      {pending && <p role="status">Reading CI service…</p>}
+      {reason && <p role="alert">{reason}</p>}
+      {!observation && (
+        <>
+          <p>No verified failed check is bound to an owning run.</p>
+          <button
+            className="btn"
+            disabled
+            title="Read verified failed checks first"
+          >
+            Prepare revision
+          </button>
+        </>
+      )}
+      {observation && (
+        <>
+          <p>
+            {observation.repository} · {observation.project_path}
+          </p>
+          {!observation.items.length && (
+            <p>No PRs in the read-only Inbox scan.</p>
+          )}
+          <ul>
+            {observation.items.map((item) => (
+              <li key={item.pr}>
+                <p>
+                  PR #{item.pr}
+                  {item.head_sha && (
+                    <>
+                      {' '}
+                      · head <code>{item.head_sha}</code>
+                    </>
+                  )}
+                </p>
+                {item.checks?.map((check) => (
+                  <p key={check.id}>
+                    Check #{check.id}: {check.conclusion}
+                  </p>
+                ))}
+                {item.requestable ? (
+                  <p>
+                    Source {item.run_id} · native {item.native_run_id} · attempt{' '}
+                    {item.attempt} · assignment {item.assignment_id}
+                  </p>
+                ) : (
+                  <p>{ciReason(item.reason)}</p>
+                )}
+                <button
+                  className="btn"
+                  disabled={
+                    disabled ||
+                    pending ||
+                    !item.requestable ||
+                    !item.observation_id ||
+                    (!!submitted && submitted !== item.observation_id)
+                  }
+                  onClick={() =>
+                    item.observation_id &&
+                    void perform(() => request(item.observation_id!))
+                  }
+                >
+                  {submitted === item.observation_id
+                    ? 'Reconcile revision request'
+                    : 'Request revision'}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {submitted &&
+        observation &&
+        !observation.items.some((i) => i.observation_id === submitted) && (
+          <button
+            className="btn"
+            disabled={disabled || pending || !route}
+            onClick={() => void perform(() => request(submitted))}
+          >
+            Reconcile original revision request
+          </button>
+        )}
+      {submitted && refused && (
+        <p role="status">Request refused; no new admission was dispatched.</p>
+      )}
+      {submitted && !revision && !refused && (
+        <p role="status">
+          Revision request outcome unconfirmed. Reconcile the original request.
+        </p>
+      )}
+      {(revision || refused) && observation && (
+        <button
+          className="btn"
+          disabled={pending}
+          onClick={() => {
+            forgetInboxRevision(observation)
+            setSubmitted(null)
+            setRevision(null)
+            setRefused(false)
+          }}
+        >
+          Clear displayed request
+        </button>
+      )}
+      {revision && (
+        <div role="status">
+          <p>
+            Revision submitted, acceptance unconfirmed · {revision.run.run_id}
+          </p>
+          <p>
+            {runOutcome(revision.run)} · attempt {revision.run.attempt} · native{' '}
+            {revision.run.native_run_id ?? 'unconfirmed'}
+          </p>
+          <p>MACO lifecycle: {revision.run.maco.lifecycle ?? 'unavailable'}</p>
+          <p>
+            Inspect this run in Sessions for candidate preview, exact validation
+            and evidence-only review.
+          </p>
+        </div>
+      )}
       <p>
-        No verified failed check is bound to an owning run. A prepared request
-        is separate from a confirmed worker revision; correction and review
-        retain their existing MACO authority.
+        A submitted service request is separate from an accepted or reviewed
+        revision. Normal admission, correction, validation and review gates
+        retain their authority.
       </p>
-    </section>
+    </div>
   )
+}
+function code(error: unknown): string {
+  return typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+    ? error.code
+    : 'unavailable'
 }

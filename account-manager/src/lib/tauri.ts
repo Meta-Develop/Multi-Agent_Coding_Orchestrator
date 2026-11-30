@@ -273,3 +273,102 @@ export function workbenchInbox(
 ): Promise<WorkbenchProjectInbox> {
   return invoke<WorkbenchProjectInbox>('workbench_inbox', { projectHandle })
 }
+
+import type { RouteHandle, SessionResponse, SessionRun } from './sessions'
+
+export interface FailedCI {
+  pr: number
+  requestable: boolean
+  reason: string
+  head_sha?: string
+  checks?: { id: number; conclusion: string }[]
+  observation_id?: string
+  run_id?: string
+  native_run_id?: string
+  attempt?: number
+  assignment_id?: string
+}
+export interface InboxObservation {
+  project_path: string
+  repository: string
+  items: FailedCI[]
+}
+export interface InboxRevision {
+  project_path: string
+  observation_id: string
+  state: 'submitted_unconfirmed'
+  run: SessionRun
+}
+export type InboxResponse = SessionResponse & {
+  inbox?: InboxObservation | null
+  inbox_revision?: InboxRevision | null
+}
+export function inboxWorkflow(
+  projectHandle: string,
+  route: RouteHandle,
+  action:
+    | { command: 'scan' }
+    | { command: 'revision'; observation_id: string; request_id: string },
+): Promise<InboxResponse> {
+  return invoke('workbench_inbox_workflow', { projectHandle, route, action })
+}
+export function ciReason(reason: string): string {
+  const reasons: Record<string, string> = {
+    ci_read_unavailable:
+      'Authenticated read or complete check inventory unavailable.',
+    ci_identity_mismatch: 'Repository, PR or check SHA could not be verified.',
+    ci_permission_denied:
+      'Backend repository permission does not allow revision intake.',
+    ci_stale_head:
+      'PR head changed, closed or belongs to a fork. Refresh checks.',
+    ci_stale_owner: 'Owning source run or attempt changed. Refresh checks.',
+    ci_protected_ref:
+      'Head branch is protected, default, stale or protection is unverified.',
+    ci_no_failure: 'No completed failed check at this head.',
+    ci_ownership_unavailable:
+      'No unique eligible immutable MACO source assignment.',
+    ci_unknown_observation:
+      'Observation is absent or belongs to another workspace.',
+    repository_mismatch:
+      'Selected project is not the exact service repository root.',
+    native_unsupported:
+      'Installed MACO does not support the required Inbox contract.',
+    stale_project: 'Project registration changed. Refresh Workbench.',
+    stale_identity:
+      'Service repository, root mapping or trusted configuration changed. Operator setup must be reconciled.',
+    source_unavailable:
+      'Authenticated source assignment evidence is unavailable.',
+    native_unavailable: 'Required native source or Inbox query failed.',
+    state_busy: 'Service state is busy. Reconcile the original request.',
+    command_timeout:
+      'The service exchange timed out. Reconcile the original request.',
+  }
+  return (
+    reasons[reason] ??
+    'CI service unavailable or dispatch unconfirmed. Reconcile using the original request.'
+  )
+}
+
+function journalKey(observation: InboxObservation): string {
+  return `maco.inbox.revision.v1:${observation.repository}:${observation.project_path}`
+}
+export function rememberInboxRevision(
+  observation: InboxObservation,
+  id: string,
+): void {
+  if (!/^ci-[a-f0-9]{64}$/.test(id))
+    throw new Error('Invalid revision identity')
+  localStorage.setItem(journalKey(observation), id)
+}
+export function rememberedInboxRevision(
+  observation: InboxObservation,
+): string | null {
+  const id = localStorage.getItem(journalKey(observation))
+  if (id !== null && !/^ci-[a-f0-9]{64}$/.test(id))
+    throw new Error('Invalid revision journal')
+  return id
+}
+
+export function forgetInboxRevision(observation: InboxObservation): void {
+  localStorage.removeItem(journalKey(observation))
+}

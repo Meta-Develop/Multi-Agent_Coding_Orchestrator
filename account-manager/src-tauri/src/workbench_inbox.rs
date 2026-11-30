@@ -177,6 +177,17 @@ fn actors(value: &Value, tree: &TreeRow) -> Result<ActorCounts> {
     Ok(counts)
 }
 impl Service {
+    pub fn inbox_project_path(&mut self, handle: &str) -> Result<String> {
+        let repo = self
+            .projects
+            .iter()
+            .find(|(p, _)| p.handle == handle)
+            .map(|(_, row)| row.clone())
+            .ok_or_else(stale)?;
+        self.read_trees(&repo)?; // Revalidate retained native registration before transport.
+        Ok(repo.path)
+    }
+
     pub fn project_inbox(&mut self, handle: &str) -> Result<ProjectInbox> {
         let repo = self
             .projects
