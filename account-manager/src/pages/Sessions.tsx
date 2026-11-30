@@ -381,7 +381,11 @@ function SessionsPage({
       )
     }
   }
-  async function submit(request: StartRequest, binding: SessionBinding | null) {
+  async function submit(
+    request: StartRequest,
+    binding: SessionBinding | null,
+    recovering = false,
+  ) {
     if (!binding || !sameSessionBinding(binding, verifiedBinding.current))
       throw {
         code: 'route_mismatch',
@@ -389,7 +393,9 @@ function SessionsPage({
           'Reconnect the original verified route and service before recovering this request.',
         ambiguous: false,
       }
-    // Native errors and transport uncertainty retain exactly the same payload/key.
+    // Keep the exact payload/key unless the producer definitively refused input
+    // before launch_new reserved a run. In particular, persistence_failed can
+    // carry a reservation/run ID even though the native client marks it definite.
     let response: SessionResponse
     try {
       response = await send(request, binding)
@@ -399,6 +405,44 @@ function SessionsPage({
       // while retaining the exact pending request; never substitute a recipe.
       if (alive.current && failure.run_id && RUN_ID.test(failure.run_id))
         select(failure.run_id)
+      if (
+        !failure.ambiguous &&
+        !failure.run_id &&
+        !failure.persistence &&
+        // repository() also uses repository_mismatch before looking up old
+        // reservations. It cannot release a previously uncertain request.
+        ((!recovering && failure.code === 'repository_mismatch') ||
+          [
+            'invalid_task',
+            'invalid_issue',
+            'issue_content_unavailable',
+            'issue_lookup_timeout',
+            'issue_too_large',
+            'issue_identity_mismatch',
+            'issue_is_pull_request',
+            'issue_redirect_refused',
+            'invalid_issue_response',
+          ].includes(failure.code))
+      ) {
+        try {
+          // Remove only this request after its definitive pre-reservation refusal.
+          // A failed storage update must continue to block replacement work.
+          if (
+            readPending()?.request_id !== request.request_id ||
+            !sameSessionBinding(pendingBinding(), binding)
+          )
+            throw new Error('pending request changed')
+          localStorage.removeItem('maco.sessions.v1.pending')
+          if (alive.current) {
+            setPending(null)
+            setPendingRoute(null)
+          }
+        } catch {
+          setStorageError(
+            'The refused request could not be released from recovery storage. Restore app storage before starting.',
+          )
+        }
+      }
       throw cause
     }
     if (!alive.current) return
@@ -744,7 +788,9 @@ function SessionsPage({
               !!storageError ||
               !sameSessionBinding(pendingRoute, verifiedBinding.current)
             }
-            onClick={() => void perform(() => submit(pending, pendingRoute))}
+            onClick={() =>
+              void perform(() => submit(pending, pendingRoute, true))
+            }
           >
             Reconnect pending start
           </button>
@@ -1398,10 +1444,10 @@ function SessionsPage({
                   key={`${route}:${chosen.run_id}`}
                   run={chosen}
                   capabilities={capabilities}
+                  error={error}
                   disabled={
                     busy ||
                     !connected ||
-                    !!error ||
                     !!storageError ||
                     !!pending ||
                     chosen.enrichment_discarded === 'observation_changed' ||

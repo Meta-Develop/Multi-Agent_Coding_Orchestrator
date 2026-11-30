@@ -282,7 +282,7 @@ jobs:
               Start-Sleep -Milliseconds 250
             } while ($true)
           }
-          function Find-CompletedCheck {
+          function Find-CompletedCheck($overview = $false) {
             Assert-Alive
             if ($process.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
@@ -290,22 +290,38 @@ jobs:
             # exposes the live region as Text, Group or another host control.
             $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
               [System.Windows.Automation.Condition]::TrueCondition)
+            $pattern = if ($overview) { '^Last completed check ([0-9]+): (ready|setup-required|invalid-configuration|unavailable)\.$' }
+              else { '^Last completed check ([0-9]+): (Ready|Setup required|Invalid configuration|Unavailable)\.$' }
+            $visibleText = @()
             foreach ($element in $elements) {
-              if (!$element.Current.IsOffscreen -and $element.Current.Name -match '^Last completed check ([0-9]+): (Ready|Setup required|Invalid configuration|Unavailable)\.$') {
+              if (!$element.Current.IsOffscreen -and $element.Current.Name -cmatch $pattern) {
                 return [pscustomobject]@{ Generation = [long]$Matches[1]; State = $Matches[2] }
               }
+              if (!$element.Current.IsOffscreen -and
+                  $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
+                $visibleText += $element.Current.Name
+              }
+            }
+            # Overview interpolates the generation and state as separate React
+            # text nodes. Require the same complete receipt after joining them.
+            $content = [regex]::Replace(($visibleText -join ' '), '\s+', ' ')
+            $content = $content -replace '\s+([.,:])', '$1'
+            $receipt = '(?:^|\s)' + $pattern.Substring(1, $pattern.Length - 2) + '(?=\s|$)'
+            if ($content -cmatch $receipt) {
+              return [pscustomobject]@{ Generation = [long]$Matches[1]; State = $Matches[2] }
             }
             return $null
           }
-          function Wait-SetupCheck($expectedGeneration = $null) {
+          function Wait-SetupCheck($expectedGeneration = $null, $overview = $false) {
             $script:waitingFor = "completed Setup required check $expectedGeneration"
             do {
-              $check = Find-CompletedCheck
+              $check = Find-CompletedCheck $overview
               if ($null -eq $check) { Start-Sleep -Milliseconds 100; continue }
               if ($null -ne $expectedGeneration -and $check.Generation -gt $expectedGeneration) {
                 throw 'An unexpected account authority check completed'
               }
-              if ($null -ne $expectedGeneration -and $check.Generation -eq $expectedGeneration -and $check.State -ne 'Setup required') {
+              $expectedState = if ($overview) { 'setup-required' } else { 'Setup required' }
+              if (($null -eq $expectedGeneration -or $check.Generation -eq $expectedGeneration) -and $check.State -cne $expectedState) {
                 throw "Completed native check returned unexpected status: $($check.State)"
               }
               $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
@@ -313,7 +329,7 @@ jobs:
                 [System.Windows.Automation.Condition]::TrueCondition)
               foreach ($element in $elements) {
                 if (($null -eq $expectedGeneration -or $check.Generation -eq $expectedGeneration) -and
-                    $check.State -eq 'Setup required' -and !$element.Current.IsOffscreen -and
+                    $check.State -ceq $expectedState -and !$element.Current.IsOffscreen -and
                     $element.Current.Name.Contains('managed Windows authority connection record is required')) {
                   return $check
                 }
@@ -398,7 +414,7 @@ jobs:
               Start-Sleep -Milliseconds 100
             } while ($true)
           }
-          function Check-Overview {
+          function Check-Overview($expectedGeneration = $null) {
             Wait-Page 'Overview'
             $null = Wait-UI 'Selected workspace' ([System.Windows.Automation.ControlType]::Text)
             $null = Wait-UI 'Session progress' ([System.Windows.Automation.ControlType]::Text)
@@ -407,7 +423,10 @@ jobs:
             # present in the real WebView tree, with no synthetic account rows.
             $null = Wait-UI 'Account quota' ([System.Windows.Automation.ControlType]::Text) $true $true
             $null = Wait-UI 'Provider selections below are independent of the workspace and session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
-            $null = Wait-UI 'No accounts are listed. Open Accounts to add or inspect an account, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Account availability is unverified. Open Accounts to inspect provider results, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $details = Wait-UI 'Account authority technical details' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $details
+            $check = Wait-SetupCheck $expectedGeneration $true
             foreach ($view in @('List', 'Grid')) {
               $button = Wait-UI $view ([System.Windows.Automation.ControlType]::Button)
               Activate-UI $button
@@ -418,16 +437,18 @@ jobs:
                 [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
                 [System.Windows.Automation.ControlType]::ProgressBar))
             if ($bars.Count -ne 0) { throw 'Empty first run must not fabricate numeric quota' }
+            return $check
           }
-          function Retry-SetupCheck {
+          function Retry-SetupCheck($overview = $false) {
             $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            $before = Wait-SetupCheck
+            $before = Wait-SetupCheck $null $overview
             Activate-UI $retry
             # Only a completed native response advances this visible generation.
             # A no-op click, pending IPC, or rejected IPC cannot satisfy it.
-            $after = Wait-SetupCheck ($before.Generation + 1)
+            $after = Wait-SetupCheck ($before.Generation + 1) $overview
             $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            Write-Output "Native authority check $($before.Generation) -> $($after.Generation) completed: Setup required."
+            Write-Host "Native authority check $($before.Generation) -> $($after.Generation) completed: Setup required."
+            return $after
           }
           try {
             # Normal production entry point; no fixture, credentials, service,
@@ -436,13 +457,14 @@ jobs:
             Wait-Page 'Overview'
             $process.Refresh()
             if ($process.MainWindowTitle -cne 'MACO Workbench') { throw 'Unexpected production window title' }
-            Check-Overview
-            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
-            $null = Wait-SetupCheck
+            $initial = Check-Overview
             Open-Page 'Settings'
             $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
-            Retry-SetupCheck
+            $settings = Wait-SetupCheck ($initial.Generation + 1)
+            $retried = Retry-SetupCheck
+            if ($retried.Generation -ne ($settings.Generation + 1)) { throw 'Settings retry did not complete exactly one native check' }
             Open-Page 'Overview'
+            $returned = Check-Overview ($retried.Generation + 1)
             Open-NextPage 'Overview' 'Workbench'
             $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
             Wait-Text '^No supported local Orca installation found\. This unit supports Orca 1\.4\.282'
@@ -478,8 +500,9 @@ jobs:
               Wait-FocusedLink $previous
             }
             Send-UIKeys '{ENTER}'
-            Check-Overview
-            Retry-SetupCheck
+            $later = Check-Overview
+            if ($later.Generation -le $returned.Generation) { throw 'Returning Overview did not complete a fresh native check' }
+            $null = Retry-SetupCheck $true
             # Protected idle user: allow delayed work to settle without starting
             # a service, signing in, selecting/removing accounts or launching.
             $idleUntil = [DateTime]::UtcNow.AddSeconds(5)
