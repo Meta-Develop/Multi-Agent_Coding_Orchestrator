@@ -1,5 +1,6 @@
 use super::*;
 use crate::supervise::scheduler::normal_intake_observations;
+use coding_agent_manager_lib::account_authority::ModelAccessOutcome;
 use std::os::unix::fs::PermissionsExt;
 
 struct DeviceFixture {
