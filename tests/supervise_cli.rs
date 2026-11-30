@@ -1900,7 +1900,24 @@ fn run_intake_failure_stderr(args: &[&str], absent_executable: &Path) -> Result<
 
 #[cfg(target_os = "linux")]
 #[test]
-fn normal_intake_cli_executable_precedence_refuses_untrusted_or_missing_codex() -> Result<()> {
+fn normal_intake_cli_codex_override_refuses_untrusted_identity() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(0)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_intake_cli_runtime_bin_overrides_missing_codex_with_untrusted_identity() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(1)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_intake_cli_missing_runtime_bin_overrides_untrusted_codex_with_path() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(2)
+}
+
+#[cfg(target_os = "linux")]
+fn normal_intake_cli_executable_precedence_case(case_index: usize) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = TempDir::new()?;
@@ -1917,7 +1934,7 @@ fn normal_intake_cli_executable_precedence_refuses_untrusted_or_missing_codex() 
         "CAM authority socket path `{}` failed ancestry checks",
         socket.display()
     );
-    for (index, flags, expected_reason, expected_path) in [
+    let cases = [
         (
             0,
             vec!["--codex-bin", path_str(&executable)?],
@@ -1946,60 +1963,63 @@ fn normal_intake_cli_executable_precedence_refuses_untrusted_or_missing_codex() 
             "missing_executable",
             &missing,
         ),
-    ] {
-        let run_id = format!("intake-binding-{index}");
-        // Both automatic entrypoints must refuse the effective executable before account access.
-        let goal_source = if index == 1 {
-            ["--from-goal", path_str(&goal)?]
-        } else {
-            ["--literal-goal", "Update README.md without touching Rust."]
-        };
-        let mut args = vec![
-            "supervise",
-            "run",
-            goal_source[0],
-            goal_source[1],
-            "--repo",
-            path_str(&repo)?,
-            "--run-id",
-            &run_id,
-            "--cam-authority-socket",
-            path_str(&socket)?,
-            "--json",
-        ];
-        args.extend(flags);
-        let stderr = run_intake_failure_stderr(&args, &missing)?;
-        assert!(!stderr.contains(&authority_refusal), "{stderr}");
-        let reasons = serde_json::Deserializer::from_str(
-            stderr
-                .split_once("runtime_reasons=")
-                .context("structured runtime reasons")?
-                .1
-                .trim(),
-        )
-        .into_iter::<Value>()
-        .next()
-        .context("structured runtime reasons JSON")??;
-        let codex = reasons
-            .as_array()
+    ];
+    let (index, flags, expected_reason, expected_path) = cases
+        .into_iter()
+        .nth(case_index)
+        .context("executable precedence fixture case")?;
+    let run_id = format!("intake-binding-{index}");
+    // Both automatic entrypoints must refuse the effective executable before account access.
+    let goal_source = if index == 1 {
+        ["--from-goal", path_str(&goal)?]
+    } else {
+        ["--literal-goal", "Update README.md without touching Rust."]
+    };
+    let mut args = vec![
+        "supervise",
+        "run",
+        goal_source[0],
+        goal_source[1],
+        "--repo",
+        path_str(&repo)?,
+        "--run-id",
+        &run_id,
+        "--cam-authority-socket",
+        path_str(&socket)?,
+        "--json",
+    ];
+    args.extend(flags);
+    let stderr = run_intake_failure_stderr(&args, &missing)?;
+    assert!(!stderr.contains(&authority_refusal), "{stderr}");
+    let reasons = serde_json::Deserializer::from_str(
+        stderr
+            .split_once("runtime_reasons=")
+            .context("structured runtime reasons")?
+            .1
+            .trim(),
+    )
+    .into_iter::<Value>()
+    .next()
+    .context("structured runtime reasons JSON")??;
+    let codex = reasons
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["runtime"] == "codex")
+        .context("Codex refusal")?;
+    assert_eq!(codex["reason"], expected_reason);
+    assert!(
+        codex["detail"]
+            .as_str()
             .unwrap()
-            .iter()
-            .find(|reason| reason["runtime"] == "codex")
-            .context("Codex refusal")?;
-        assert_eq!(codex["reason"], expected_reason);
-        assert!(
-            codex["detail"]
-                .as_str()
-                .unwrap()
-                .contains(path_str(expected_path)?),
-            "{stderr}"
-        );
-        assert!(!repo.join(".maco/o2/runs").join(run_id).exists());
-        assert!(
-            !marker.exists(),
-            "screening refusal must precede executable launch"
-        );
-    }
+            .contains(path_str(expected_path)?),
+        "{stderr}"
+    );
+    assert!(!repo.join(".maco/o2/runs").join(run_id).exists());
+    assert!(
+        !marker.exists(),
+        "screening refusal must precede executable launch"
+    );
     Ok(())
 }
 
