@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
+import './Workbench.css'
 import PageHeader from '@/components/PageHeader'
+import DailyControls, { handoffs } from '@/components/WorkbenchDaily'
 import {
   workbenchConnect,
+  workbenchDaily,
+  workbenchDailyAction,
   workbenchEnter,
   workbenchProjects,
   workbenchRuntimes,
@@ -9,6 +13,8 @@ import {
 } from '@/lib/tauri'
 import type {
   OrcaRuntime,
+  WorkbenchDaily,
+  WorkbenchDailyAction,
   WorkbenchDesktopStatus,
   WorkbenchErrorCode,
   WorkbenchProject,
@@ -76,11 +82,26 @@ export default function Workbench() {
   const [projectHandle, setProjectHandle] = useState('')
   const [trees, setTrees] = useState<WorkbenchWorktree[]>([])
   const [treeHandle, setTreeHandle] = useState('')
+  const [daily, setDaily] = useState<WorkbenchDaily | null>(null)
   const [pending, setPending] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const inFlight = useRef(false)
   const alive = useRef(true)
+  const focusAfter = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (pending !== null) return
+    const target = focusAfter.current
+    focusAfter.current = null
+    if (
+      target?.isConnected &&
+      (document.activeElement === document.body ||
+        document.activeElement === target)
+    ) {
+      target.focus({ preventScroll: true })
+    }
+  }, [pending])
 
   useEffect(() => {
     alive.current = true
@@ -111,6 +132,7 @@ export default function Workbench() {
   }, [discovery])
 
   function clearTrees() {
+    setDaily(null)
     setTrees([])
     setTreeHandle('')
   }
@@ -118,6 +140,10 @@ export default function Workbench() {
   async function perform(label: string, action: () => Promise<void>) {
     if (inFlight.current) return
     inFlight.current = true
+    focusAfter.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
     setPending(label)
     setError(null)
     setNotice(null)
@@ -180,9 +206,76 @@ export default function Workbench() {
     }
   }
 
+  async function refreshDaily(handle = treeHandle) {
+    try {
+      const snapshot = await workbenchDaily(handle)
+      if (!alive.current) return
+      setDaily(snapshot)
+      setDesktop(snapshot.desktop)
+    } catch (cause) {
+      setDaily(null)
+      if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'staleSelection'
+      )
+        clearTrees()
+      throw cause
+    }
+  }
+
+  async function dailyAction(action: WorkbenchDailyAction, surface?: string) {
+    let result
+    try {
+      result = await workbenchDailyAction(treeHandle, action, surface)
+    } catch (cause) {
+      if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'staleSelection'
+      )
+        clearTrees()
+      throw cause
+    }
+    if (!alive.current) return
+    setDesktop(result.desktop)
+    const outcomes = {
+      terminalTabCreated:
+        'Terminal created as an Orca tab; focus was not requested.',
+      terminalBackgroundCreated:
+        'Background terminal created. No visible tab was confirmed; refresh activity or check Orca.',
+      terminalCreated:
+        'Terminal created. Its visible surface is unverified; check Orca before retrying.',
+      browserRequested:
+        'Browser tab request acknowledged. Continue in Orca; foreground visibility is not independently verified.',
+      terminalRequested:
+        'Terminal switch acknowledged. Continue in Orca; foreground visibility is not independently verified.',
+      filesRequested: `${result.opened ?? 0} changed file targets opened; ${result.skipped ?? 0} skipped. Continue in Orca.`,
+      navigationSkipped:
+        'Orca skipped or superseded the navigation. Check the selected tab in Orca.',
+      workspaceHandoff:
+        'Workspace handoff acknowledged. Select this chat or linked reference in Orca; no direct CLI tab switch is available.',
+    }
+    setNotice(`${outcomes[result.outcome]} ${desktopMessage(result.desktop)}`)
+    await refreshDaily()
+  }
+
+  async function handoff(destination: keyof typeof handoffs) {
+    const result = await workbenchEnter(treeHandle, 'openOrca')
+    if (!alive.current) return
+    setDesktop(result.desktop)
+    setNotice(
+      result.activated && result.desktop.window === 'available'
+        ? `Workspace handoff verified. ${handoffs[destination]}`
+        : `Workspace activation acknowledged; destination panel is unverified. ${desktopMessage(result.desktop)}`,
+    )
+  }
+
   const busy = loading || pending !== null
   return (
-    <>
+    <div className="workbench-page">
       <PageHeader
         title="Workbench"
         description="Choose a registered local project and activate its existing worktree in Orca."
@@ -262,10 +355,10 @@ export default function Workbench() {
       </section>
       {version && (
         <section
-          className="space-y-4"
+          className="min-w-0 space-y-4"
           aria-label="Local projects and worktrees"
         >
-          <div className="flex gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <h2 className="text-lg font-semibold">Projects</h2>
             <button
               className="btn"
@@ -305,7 +398,7 @@ export default function Workbench() {
           </select>
           {projectHandle && (
             <>
-              <div className="flex gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-lg font-semibold">Worktrees</h2>
                 <button
                   className="btn"
@@ -334,8 +427,14 @@ export default function Workbench() {
                 disabled={busy || trees.length === 0}
                 value={treeHandle}
                 onChange={(event) => {
-                  setTreeHandle(event.target.value)
+                  const handle = event.target.value
+                  setTreeHandle(handle)
+                  setDaily(null)
                   setNotice(null)
+                  if (handle)
+                    void perform('Loading activity…', () =>
+                      refreshDaily(handle),
+                    )
                 }}
               >
                 <option value="">Select a worktree</option>
@@ -378,10 +477,30 @@ export default function Workbench() {
                     Open Orca
                   </button>
                 )}
+              {treeHandle && (
+                <DailyControls
+                  snapshot={daily}
+                  desktop={desktop}
+                  busy={busy}
+                  refresh={() =>
+                    void perform('Refreshing activity…', () => refreshDaily())
+                  }
+                  action={(action, surface) =>
+                    void perform('Updating Orca surface…', () =>
+                      dailyAction(action, surface),
+                    )
+                  }
+                  handoff={(destination) =>
+                    void perform('Verifying desktop handoff…', () =>
+                      handoff(destination),
+                    )
+                  }
+                />
+              )}
             </>
           )}
         </section>
       )}
-    </>
+    </div>
   )
 }
