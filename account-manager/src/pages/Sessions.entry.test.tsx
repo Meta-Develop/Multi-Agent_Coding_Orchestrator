@@ -1,7 +1,8 @@
 import { createRoot, type Root } from 'react-dom/client'
+import { createHashRouter } from 'react-router-dom'
 import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import fixture from '@/lib/sessions.fixture.json'
 import type {
@@ -9,11 +10,22 @@ import type {
   SessionRequest,
   SessionResponse,
   SessionRun,
+  SessionBinding,
 } from '@/lib/sessions'
 
 vi.mock('react-dom/client', async (original) => {
   const module = await original<typeof import('react-dom/client')>()
-  return { ...module, createRoot: vi.fn(module.createRoot) }
+  return {
+    ...module,
+    createRoot: vi.fn((...args: Parameters<typeof module.createRoot>) => {
+      root = module.createRoot(...args)
+      return root
+    }),
+  }
+})
+vi.mock('react-router-dom', async (original) => {
+  const module = await original<typeof import('react-router-dom')>()
+  return { ...module, createHashRouter: vi.fn(module.createHashRouter) }
 })
 const capabilities: Capabilities = {
   start: true,
@@ -32,6 +44,7 @@ const PLAN = fixture.planning_status.result.run_id
 let root: Root | undefined
 let container: HTMLDivElement
 let status: SessionRun
+let binding: SessionBinding
 let handler: (request: SessionRequest) => Promise<SessionResponse>
 const calls = (): SessionRequest[] =>
   vi
@@ -42,24 +55,41 @@ function projected(runs: SessionRun[] = []): SessionResponse {
   return {
     runs,
     capabilities,
-    binding: { route: { kind: 'ssh' }, service_id: 's-' + 'a'.repeat(64) },
+    binding,
+    next_after: null,
+    route_preference_saved: true,
   }
 }
-// Cold lazy-route startup has a 15 s budget within the 30 s workflow tests.
+// Render the production hash entry with its existing cold lazy-route budget.
 async function boot(id = ID) {
   localStorage.setItem('maco.sessions.v1.selected', id)
   container = document.createElement('div')
   container.id = 'root'
   document.body.append(container)
-  window.location.hash = '#/sessions'
+  window.history.replaceState(null, '', '#/sessions')
   await act(async () => {
     await import('../main')
   })
-  root = vi.mocked(createRoot).mock.results.at(-1)?.value as Root
-  await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 15000 })
+  await within(container).findByRole(
+    'heading',
+    { name: 'Sessions' },
+    { timeout: 15000 },
+  )
+  expect(createRoot).toHaveBeenCalledExactlyOnceWith(container)
+  expect(createHashRouter).toHaveBeenCalledTimes(1)
+  expect(window.location.hash).toBe('#/sessions')
+  expect(calls()).toEqual([])
   await connect()
 }
 async function connect() {
+  const before = calls().length
+  const source =
+    status.run_id === PLAN
+      ? fixture.planning_status
+      : status.run_id === fixture.issue_status.result.run_id
+        ? fixture.issue_status
+        : fixture.status
+  binding = { route: { kind: 'ssh' }, service_id: source.service_id }
   const user = userEvent.setup()
   await screen.findByRole('option', { name: 'Remote fixture' })
   await user.selectOptions(
@@ -67,21 +97,47 @@ async function connect() {
     'fixture',
   )
   await user.click(screen.getByRole('button', { name: 'Connect route' }))
-  await screen.findByRole('article', { name: 'Session details' })
+  const details = await screen.findByRole('article', {
+    name: 'Session details',
+  })
   await waitFor(() =>
     expect(screen.queryByText('Contacting workbench…')).not.toBeInTheDocument(),
   )
+  expect(details).toHaveTextContent(status.run_id)
+  expect(calls().slice(before)).toEqual([
+    { command: 'list', limit: 100 },
+    { command: 'status', run_id: status.run_id },
+  ])
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === 'session_request')
+      .slice(-2),
+  ).toEqual([
+    [
+      'session_request',
+      {
+        request: { command: 'list', limit: 100 },
+        route: { handle: 'fixture' },
+      },
+    ],
+    [
+      'session_request',
+      {
+        request: { command: 'status', run_id: status.run_id },
+        route: { handle: 'fixture' },
+        binding,
+      },
+    ],
+  ])
 }
-// Compile the daily Workbench route before timing navigation assertions. This
-// imports the real component without rendering it or issuing runtime requests.
-beforeAll(async () => {
-  await import('@/pages/Workbench')
-}, 120000)
 beforeEach(() => {
   vi.resetModules()
   localStorage.clear()
   vi.mocked(createRoot).mockClear()
+  vi.mocked(createHashRouter).mockClear()
   status = fixture.status.result as SessionRun
+  binding = { route: { kind: 'ssh' }, service_id: fixture.status.service_id }
   handler = async (request) => {
     if (request.command === 'list')
       return projected([{ ...status, freshness: 'saved_snapshot' }])
@@ -115,8 +171,20 @@ beforeEach(() => {
         local: 'unavailable',
         remote: 'available',
       }
-    if (command === 'session_request')
-      return handler((args as { request: SessionRequest }).request)
+    if (command === 'session_request') {
+      const {
+        request,
+        route,
+        binding: expected,
+      } = args as {
+        request: SessionRequest
+        route: { handle: string }
+        binding?: SessionBinding
+      }
+      expect(route).toEqual({ handle: 'fixture' })
+      expect(expected).toEqual(request.command === 'list' ? undefined : binding)
+      return handler(request)
+    }
     if (command === 'workbench_runtimes') return []
     if (['list_providers', 'list_accounts', 'list_quota'].includes(command))
       return []
@@ -130,36 +198,23 @@ beforeEach(() => {
   })
 })
 afterEach(async () => {
-  await act(async () => root?.unmount())
-  container?.remove()
-  root = undefined
-  window.location.hash = ''
-  localStorage.clear()
+  try {
+    await act(async () => root?.unmount())
+  } finally {
+    // Unmounting RouterProvider leaves the data router's history listener alive.
+    // Dispose every router, including one created by an entry that failed to boot.
+    for (const result of vi.mocked(createHashRouter).mock.results)
+      if (result.type === 'return') result.value.dispose()
+    container?.remove()
+    root = undefined
+    window.history.replaceState(null, '', '/')
+    localStorage.clear()
+  }
 })
 
 it('carries actual session evidence to Overview and reconnects the offered run deliberately', async () => {
-  const original = handler
-  handler = async (request) =>
-    request.command === 'questions'
-      ? {
-          ...projected(),
-          questions: {
-            ...fixture.questions.result,
-            run_id: ID,
-            questions: fixture.questions.result.questions.map((question) => ({
-              ...question,
-              kind: 'planning_clarification' as const,
-              native_run_id: ID,
-            })),
-          },
-        }
-      : original(request)
   const user = userEvent.setup()
   await boot()
-  await user.click(
-    screen.getByRole('button', { name: 'Load next planning question' }),
-  )
-  await screen.findByText(fixture.questions.result.questions[0]!.prompt)
   await user.type(
     screen.getByRole('textbox', { name: 'Source assignment ID' }),
     'worker-1',
@@ -169,8 +224,8 @@ it('carries actual session evidence to Overview and reconnects the offered run d
   await user.click(screen.getByRole('link', { name: 'Overview' }))
   await screen.findByRole('heading', { name: 'Overview' })
   expect(
-    screen.getByText(fixture.questions.result.questions[0]!.prompt),
-  ).toBeVisible()
+    screen.queryByText(fixture.questions.result.questions[0]!.prompt),
+  ).not.toBeInTheDocument()
   expect(screen.getByText(/candidate pending; native skipped/)).toBeVisible()
   expect(screen.getByText(/Remote fixture/)).toHaveTextContent(
     'Not refreshed on this page',
@@ -199,7 +254,8 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
     screen.getByRole('textbox', { name: 'Source assignment ID' }),
     'worker-1',
   )
-  await user.click(screen.getByRole('button', { name: 'Preview candidate' }))
+  screen.getByRole('button', { name: 'Preview candidate' }).focus()
+  await user.keyboard('{Enter}')
   const preview = await screen.findByLabelText('Candidate preview')
   expect(
     within(preview).getByText(fixture.preview.result.preview_id),
@@ -213,7 +269,8 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
     name: 'Validate and apply confirmed preview',
   })
   expect(apply).toBeDisabled()
-  await user.click(screen.getByRole('checkbox', { name: /^I reviewed/ }))
+  screen.getByRole('checkbox', { name: /^I reviewed/ }).focus()
+  await user.keyboard(' ')
   expect(apply).toBeEnabled()
   await user.type(
     screen.getByRole('textbox', { name: 'Source assignment ID' }),
@@ -293,6 +350,28 @@ it('answers only the current planning question with bounded typed scope and pres
   expect(screen.getByLabelText('Planning evidence')).toHaveTextContent(
     "pre-claim viability parked 'plan-1'",
   )
+  // Read the captured planning evidence from its own run and service. A
+  // candidate preview from the successful source run cannot stand in for it.
+  await user.click(screen.getByRole('link', { name: 'Overview' }))
+  await screen.findByRole('heading', { name: 'Overview' })
+  expect(
+    screen.getByText(fixture.questions.result.questions[0]!.prompt),
+  ).toBeVisible()
+  expect(
+    screen.queryByText(/candidate pending; native skipped/),
+  ).not.toBeInTheDocument()
+  expect(screen.getByText(/Remote fixture/)).toHaveTextContent(
+    'Not refreshed on this page',
+  )
+  const before = calls().length
+  await user.click(screen.getByRole('link', { name: `Open run ${PLAN}` }))
+  await screen.findByRole('heading', { name: 'Sessions' })
+  expect(calls()).toHaveLength(before)
+  await connect()
+  await user.click(
+    screen.getByRole('button', { name: 'Load next planning question' }),
+  )
+  await screen.findByLabelText('Planning evidence')
   await user.type(
     screen.getByRole('textbox', { name: 'Bounded task' }),
     fixture.answer_request.answer.task,
@@ -323,7 +402,7 @@ it('answers only the current planning question with bounded typed scope and pres
   expect(fixture.answer.result.native_run_id).not.toBe(PLAN)
   await user.click(screen.getByRole('button', { name: 'Refresh sessions' }))
   await waitFor(() =>
-    expect(calls().filter((r) => r.command === 'status')).toHaveLength(2),
+    expect(calls().filter((r) => r.command === 'status')).toHaveLength(3),
   )
   expect(
     screen.getByText(
@@ -351,14 +430,7 @@ it('keeps checkpoint integrity stops bounded and retry disabled when the real pr
 })
 
 it('allows safe finalization only for explicit resumable status and shows a genuine refusal without replay', async () => {
-  status = {
-    ...fixture.integrity_stop.result,
-    maco: {
-      available: true,
-      lifecycle: 'resumable',
-      final_report_exists: false,
-    },
-  } as SessionRun
+  status = fixture.resumable_status.result as SessionRun
   const original = handler
   handler = async (r) => {
     if (r.command === 'retry')

@@ -148,6 +148,7 @@ describe('Sessions operator workflow', () => {
     expect(invoke).toHaveBeenLastCalledWith('session_request', {
       request: starts[0],
       route: ROUTE,
+      binding: BINDING,
     })
     expect(
       screen.getByRole('article', { name: 'Session details' }),
@@ -216,8 +217,26 @@ describe('Sessions operator workflow', () => {
     await user.click(screen.getByRole('button', { name: 'Connect route' }))
     await screen.findByRole('article', { name: 'Session details' })
     expect(requests()).toEqual([
-      { command: 'list' },
+      { command: 'list', limit: 100 },
       { command: 'status', run_id: ID },
+    ])
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([name]) => name === 'session_request'),
+    ).toEqual([
+      [
+        'session_request',
+        { request: { command: 'list', limit: 100 }, route: ROUTE },
+      ],
+      [
+        'session_request',
+        {
+          request: { command: 'status', run_id: ID },
+          route: ROUTE,
+          binding: BINDING,
+        },
+      ],
     ])
     expect(requests()).not.toContainEqual({ command: 'status', run_id: OTHER })
     expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
