@@ -147,6 +147,33 @@ lifecycle exception. Raw CLI errors, envelopes, output previews, prompts, replie
 credentials and pairing material never cross IPC. MACO retains run admission
 and publication ownership.
 
+Explicit Open has a deliberate GUI lifecycle exception. Installed 1.4.282
+`cli/runtime/launch.js` launches only the intended desktop with `detached: true`,
+`stdio: 'ignore'`, and `unref()`. Unix leaves that new session outside the CLI
+group. Windows enables silent child breakaway only for this fixed Open command,
+since libuv's detached spawn does not request job breakaway. The native Windows
+launcher also starts an interpreter child. Cleanup first kills/reaps only our
+launcher, then takes a process snapshot and adopts its remaining direct CLI
+child into the invocation job before terminating it. Snapshot parent PIDs are
+only discovery hints. Before adoption, `GetProcessId`, `GetProcessTimes`, and
+`ProcessBasicInformation` must agree through the same retained candidate handle:
+its parent must be our launcher and its creation time must be strictly later
+than the launcher's recorded creation time. The still-open launcher handle must
+also match its recorded PID and creation time. This rejects an older orphan
+whose parent PID was recycled before our launcher started, as well as a recycled
+snapshot PID belonging to another parent. Missing identities, equal creation
+times, or native query failures grant no authority; cleanup verification fails
+with the timeout warning.
+Adoption uses that verified handle without reopening the PID, and the job owns
+the interpreter until termination and empty-job polling complete. The GUI is a
+child of that interpreter and is never adopted. That intended new
+GUI can survive Open success or failure, including timeout; all other commands
+have no job breakaway permission. This exception relies on the pinned Open
+spawn contract and must be reviewed before supporting another Orca version.
+The ownership and breakaway rules follow Microsoft's
+[job-object contract](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+and [process-ID lifetime](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-process_information).
+
 ## Regression replay
 
 `workbench_daily_tests.rs` uses source-derived realistic metadata with sentinel
@@ -158,6 +185,22 @@ and blocked desktop refusal. Existing ownership, activation and process lifetime
 regressions remain. Frontend tests cover counts/statuses, guarded controls,
 background acknowledgment and the production `main.tsx` hash route/sidebar;
 keyboard activation retains worktree selection and row focus through refresh.
+
+Open. The sentinel has no fixed lifetime and is killed/reaped by its own guard.
+Readiness files are published by atomic rename. Fake descendants and the GUI
+wait for their private fixture stop signal or directory removal, so their
+lifetime cannot expire during a slow suite. Test guards release them on failure.
+Portable identity predicates cover an older candidate retaining a recycled
+parent PID, equal/unknown creation times, launcher PID reuse, mismatched handles,
+and unavailable identities. The Windows-only
+`windows_open_cleans_owned_interpreter_and_preserves_detached_gui` fixture keeps
+its interpreter alive after launcher success or failure, and also exercises
+timeout and injected read failure. It retains native handles before permitting
+launcher exit, verifies interpreter termination and GUI-surrogate survival, then
+releases the GUI through private fixture IPC. Windows test builds exclude both
+process and thread enumeration; candidate discovery accepts only private fixture
+PIDs. Post-cleanup Windows assertions wait on retained handles, never reopen PIDs.
+No regression test calls Orca or reads real account/session data.
 
 ```sh
 cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench
