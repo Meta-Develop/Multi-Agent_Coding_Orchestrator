@@ -6,6 +6,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "workbench_inbox.rs"]
+mod inbox;
+pub use inbox::ProjectInbox;
+
 #[path = "workbench_daily.rs"]
 mod daily;
 #[path = "workbench_process.rs"]

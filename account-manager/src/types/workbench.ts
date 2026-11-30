@@ -87,3 +87,18 @@ export type WorkbenchErrorCode =
   | 'unsupportedVersion'
   | 'desktopBlocked'
   | 'desktopUnavailable'
+
+export interface WorkbenchProjectInbox {
+  links: {
+    worktree: string
+    provider: 'github' | 'linear'
+    kind: 'issue' | 'pull request'
+    label: string
+    url: string
+    state: 'linkOnly'
+  }[]
+  linksUnavailable: number
+  actors: { working: number; blocked: number; waiting: number; done: number }
+  actorsUnavailable: number
+  worktrees: number
+}

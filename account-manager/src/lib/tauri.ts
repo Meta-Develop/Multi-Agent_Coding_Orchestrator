@@ -7,6 +7,7 @@ import type {
   WorkbenchConnection,
   WorkbenchHandoff,
   WorkbenchProject,
+  WorkbenchProjectInbox,
   WorkbenchWorktree,
 } from '@/types/workbench'
 
@@ -249,4 +250,10 @@ export function workbenchEnter(
     worktreeHandle,
     ...(action ? { action } : {}),
   })
+}
+
+export function workbenchInbox(
+  projectHandle: string,
+): Promise<WorkbenchProjectInbox> {
+  return invoke<WorkbenchProjectInbox>('workbench_inbox', { projectHandle })
 }

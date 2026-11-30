@@ -793,3 +793,6 @@ fn canonical_stored_drive_path_can_reuse_id_without_retargeting() {
 
 #[path = "workbench_daily_tests.rs"]
 mod daily_tests;
+
+#[path = "workbench_inbox_tests.rs"]
+mod inbox_tests;
