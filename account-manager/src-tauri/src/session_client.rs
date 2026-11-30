@@ -49,6 +49,14 @@ pub struct Issue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionRequest {
+    InboxScan {
+        project_path: String,
+    },
+    InboxRevision {
+        project_path: String,
+        observation_id: String,
+        request_id: String,
+    },
     Start {
         request_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +173,22 @@ fn valid_issue(issue: &Issue) -> bool {
 impl SessionRequest {
     fn encode(&self) -> Result<Vec<u8>, SessionError> {
         let valid = match self {
+            Self::InboxScan { project_path } => {
+                !project_path.is_empty()
+                    && project_path.len() <= 4096
+                    && !project_path.chars().any(char::is_control)
+            }
+            Self::InboxRevision {
+                project_path,
+                observation_id,
+                request_id,
+            } => {
+                !project_path.is_empty()
+                    && project_path.len() <= 4096
+                    && !project_path.chars().any(char::is_control)
+                    && hash_id(observation_id, "ci-")
+                    && token(request_id)
+            }
             Self::Start {
                 request_id,
                 task,
@@ -347,6 +371,8 @@ impl WireCapabilities {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WireResult {
+    Inbox(InboxObservation),
+    InboxRevision(InboxRevision),
     Run(Box<SessionRun>),
     Questions(PlanningQuestions),
     Preview(Box<CandidatePreview>),
@@ -374,6 +400,8 @@ struct WireResponse {
 #[derive(Debug, Serialize)]
 pub struct SessionResponse {
     pub runs: Vec<SessionRun>,
+    pub inbox: Option<InboxObservation>,
+    pub inbox_revision: Option<InboxRevision>,
     pub capabilities: Capabilities,
     pub questions: Option<PlanningQuestions>,
     pub preview: Option<CandidatePreview>,
@@ -411,6 +439,10 @@ fn decode(
         }
         let message = match error.code.as_str() {
             "service_mismatch" => "The selected service no longer matches the verified request domain. Preserve the original request; no action was replayed.",
+            "ci_stale_head" | "ci_stale_owner" => "The PR head, failed checks, or immutable owning attempt changed. Refresh Inbox and inspect the new evidence.",
+            "ci_protected_ref" => "The PR head is protected, default, stale, or its protection could not be verified.",
+            "ci_permission_denied" => "Backend repository permission does not allow revision intake.",
+            "ci_read_unavailable" | "ci_identity_mismatch" | "ci_ownership_unavailable" | "ci_no_failure" | "ci_unknown_observation" => "Verified failed-check evidence or exact owning source assignment is unavailable in this workspace. Refresh Inbox.",
             "stale_identity" => "The installed configuration or repository identity changed. Resolve existing runs with the operator tools.",
             "stale_unit" | "uncertain_unit" => "The service could not verify the run unit identity; operator investigation is required.",
             "persistence_failed" => "The service could not save its dispatch reservation. No submission was attempted. Restore service storage before retrying the original request.",
@@ -433,6 +465,15 @@ fn decode(
         // Error codes are projected from an allowlist, never raw messages/diagnostics.
         let code = match error.code.as_str() {
             "service_mismatch"
+            | "ci_stale_head"
+            | "ci_stale_owner"
+            | "ci_protected_ref"
+            | "ci_permission_denied"
+            | "ci_read_unavailable"
+            | "ci_identity_mismatch"
+            | "ci_ownership_unavailable"
+            | "ci_no_failure"
+            | "ci_unknown_observation"
             | "stale_identity"
             | "stale_unit"
             | "uncertain_unit"
@@ -476,38 +517,39 @@ fn decode(
         return Err(SessionError {
             code: code.clone(),
             message: message.into(),
-            ambiguous: !matches!(
-                code.as_str(),
-                "service_mismatch"
-                    | "persistence_failed"
-                    | "retry_unavailable"
-                    | "stale_question"
-                    | "already_answered"
-                    | "invalid_answer"
-                    | "invalid_scope"
-                    | "planning_scope_mismatch"
-                    | "planning_verification_missing"
-                    | "steering_unavailable"
-                    | "runtime_unsupported"
-                    | "changed_evidence"
-                    | "changed_head"
-                    | "changed_branch"
-                    | "unknown_preview"
-                    | "apply_unavailable"
-                    | "native_unsupported"
-                    | "source_unavailable"
-                    | "preview_unavailable"
-                    | "review_unavailable"
-                    | "planning_unavailable"
-                    | "repository_mismatch"
-                    | "issue_content_unavailable"
-                    | "issue_lookup_timeout"
-                    | "issue_too_large"
-                    | "issue_identity_mismatch"
-                    | "issue_is_pull_request"
-                    | "issue_redirect_refused"
-                    | "invalid_issue_response"
-            ),
+            ambiguous: !code.starts_with("ci_")
+                && !matches!(
+                    code.as_str(),
+                    "service_mismatch"
+                        | "persistence_failed"
+                        | "retry_unavailable"
+                        | "stale_question"
+                        | "already_answered"
+                        | "invalid_answer"
+                        | "invalid_scope"
+                        | "planning_scope_mismatch"
+                        | "planning_verification_missing"
+                        | "steering_unavailable"
+                        | "runtime_unsupported"
+                        | "changed_evidence"
+                        | "changed_head"
+                        | "changed_branch"
+                        | "unknown_preview"
+                        | "apply_unavailable"
+                        | "native_unsupported"
+                        | "source_unavailable"
+                        | "preview_unavailable"
+                        | "review_unavailable"
+                        | "planning_unavailable"
+                        | "repository_mismatch"
+                        | "issue_content_unavailable"
+                        | "issue_lookup_timeout"
+                        | "issue_too_large"
+                        | "issue_identity_mismatch"
+                        | "issue_is_pull_request"
+                        | "issue_redirect_refused"
+                        | "invalid_issue_response"
+                ),
             run_id: error.run_id.filter(|id| run_id(id)),
             persistence: match error.persistence {
                 Some(p) if p.valid() => Some(Box::new(p)),
@@ -519,11 +561,35 @@ fn decode(
     if exit != Some(0) {
         return Err(bad_response());
     }
+    let mut inbox = None;
+    let mut inbox_revision = None;
     let mut questions = None;
     let mut preview = None;
     let mut action = None;
     let mut next_after = None;
     let runs = match (request, wire.result) {
+        (SessionRequest::InboxScan { project_path }, Some(WireResult::Inbox(value)))
+            if &value.project_path == project_path && value.valid() =>
+        {
+            inbox = Some(value);
+            vec![]
+        }
+        (
+            SessionRequest::InboxRevision {
+                project_path,
+                observation_id,
+                ..
+            },
+            Some(WireResult::InboxRevision(value)),
+        ) if &value.project_path == project_path
+            && &value.observation_id == observation_id
+            && hash_id(&value.observation_id, "ci-")
+            && value.state == "submitted_unconfirmed" =>
+        {
+            let runs = vec![value.run.clone()];
+            inbox_revision = Some(value);
+            runs
+        }
         (SessionRequest::Questions { run_id: id }, Some(WireResult::Questions(value)))
             if &value.run_id == id && value.valid() =>
         {
@@ -639,6 +705,8 @@ fn decode(
     }
     Ok(SessionResponse {
         runs,
+        inbox,
+        inbox_revision,
         questions,
         preview,
         action,
@@ -1376,6 +1444,94 @@ print('private stderr diagnostics', file=sys.stderr)
             let error = fixture(script, SessionRequest::List { after: None, limit: None }, Duration::from_secs(2)).unwrap_err();
             assert_eq!(error.code, "transport_io");
             assert!(error.ambiguous);
+        }
+    }
+}
+
+#[cfg(test)]
+mod inbox_revision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inbox_schema_accepts_only_observation_identity_and_fixed_commands() {
+        let observation = format!("ci-{}", "a".repeat(64));
+        for value in [
+            json!({"command":"inbox_scan", "project_path":"/repo"}),
+            json!({"command":"inbox_revision", "project_path":"/repo", "observation_id":observation, "request_id":"stable"}),
+        ] {
+            let request: SessionRequest = serde_json::from_value(value).unwrap();
+            assert!(request.encode().is_ok());
+        }
+        for value in [
+            json!({"command":"inbox_scan", "project_path":"/repo", "url":"https://evil.invalid"}),
+            json!({"command":"inbox_revision", "project_path":"/repo", "observation_id":"../../other", "request_id":"stable"}),
+            json!({"command":"inbox_revision", "project_path":"/repo", "observation_id":observation, "request_id":"stable", "text":"shell"}),
+        ] {
+            assert!(serde_json::from_value::<SessionRequest>(value)
+                .map_or(true, |r| r.encode().is_err()));
+        }
+    }
+
+    fn observation() -> serde_json::Value {
+        json!({"version":1,"ok":true,"capabilities":{},"result":{
+        "project_path":"/repo","repository":"example/project","items":[{
+            "pr":12,"requestable":true,"reason":"ready","head_sha":"b".repeat(40),
+            "checks":[{"id":321,"conclusion":"failure"}],"observation_id":format!("ci-{}", "a".repeat(64)),
+            "run_id":format!("wb-{}", "1".repeat(32)),"native_run_id":format!("wb-{}", "2".repeat(32)),
+            "attempt":1,"assignment_id":"worker-1"
+        }]}})
+    }
+    #[test]
+    fn inbox_projection_refuses_cross_workspace_forged_ready_and_duplicate_checks() {
+        let request = SessionRequest::InboxScan {
+            project_path: "/repo".into(),
+        };
+        let good = observation();
+        assert!(
+            decode(&serde_json::to_vec(&good).unwrap(), Some(0), &request)
+                .unwrap()
+                .inbox
+                .is_some()
+        );
+        let mut cases = vec![];
+        let mut changed = good.clone();
+        changed["result"]["project_path"] = json!("/other");
+        cases.push(changed);
+        let mut changed = good.clone();
+        changed["result"]["items"][0]["native_run_id"] = json!("wrong");
+        cases.push(changed);
+        let mut changed = good.clone();
+        changed["result"]["items"][0]["checks"] = json!([]);
+        cases.push(changed);
+        let mut changed = good.clone();
+        changed["result"]["items"][0]["checks"] =
+            json!([{"id":321,"conclusion":"failure"},{"id":321,"conclusion":"failure"}]);
+        cases.push(changed);
+        let mut changed = good.clone();
+        changed["result"]["items"][0]["reason"] = json!("PRIVATE PROVIDER");
+        cases.push(changed);
+        for value in cases {
+            assert!(decode(&serde_json::to_vec(&value).unwrap(), Some(0), &request).is_err());
+        }
+    }
+    #[test]
+    fn ci_refusals_use_only_fixed_operator_diagnostics() {
+        let request = SessionRequest::InboxScan {
+            project_path: "/repo".into(),
+        };
+        for code in [
+            "ci_stale_head",
+            "ci_stale_owner",
+            "ci_protected_ref",
+            "ci_permission_denied",
+            "ci_ownership_unavailable",
+        ] {
+            let value = json!({"version":1,"ok":false,"capabilities":{},"error":{"code":code,"message":"PRIVATE PROVIDER"}});
+            let failure =
+                decode(&serde_json::to_vec(&value).unwrap(), Some(1), &request).unwrap_err();
+            assert_eq!(failure.code, code);
+            assert!(!failure.message.contains("PRIVATE"));
         }
     }
 }

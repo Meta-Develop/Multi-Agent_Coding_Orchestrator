@@ -1,4 +1,4 @@
-//! Bounded projections from producer 9a556058642132cdcfdaa251a5dc1ccda42af26c.
+//! Bounded projections from the Sessions producer and its Inbox extension.
 //! No raw reports, command argv, journal text, or service diagnostic strings.
 use super::{run_id, token};
 use serde::{Deserialize, Serialize};
@@ -269,4 +269,104 @@ impl ActionOutcome {
                     && self.evidence_available == Some(true)
                     && self.outcome.as_deref() == Some("acknowledged")))
     }
+}
+
+/// CI identity only. Provider titles, logs, URLs and commands never cross IPC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxObservation {
+    pub project_path: String,
+    repository: String,
+    items: Vec<InboxItem>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FailedCheck {
+    id: u64,
+    conclusion: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InboxItem {
+    pr: u32,
+    requestable: bool,
+    reason: String,
+    head_sha: Option<String>,
+    checks: Option<Vec<FailedCheck>>,
+    observation_id: Option<String>,
+    run_id: Option<String>,
+    native_run_id: Option<String>,
+    attempt: Option<u32>,
+    assignment_id: Option<String>,
+}
+impl InboxObservation {
+    pub(super) fn valid(&self) -> bool {
+        let parts: Vec<_> = self.repository.split('/').collect();
+        parts.len() == 2
+            && super::valid_issue(&super::Issue {
+                owner: parts[0].into(),
+                repo: parts[1].into(),
+                number: 1,
+            })
+            && self.items.len() <= 100
+            && self
+                .items
+                .iter()
+                .map(|i| i.pr)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == self.items.len()
+            && self.items.iter().all(|i| {
+                (1..=2147483647).contains(&i.pr)
+                    && [
+                        "ready",
+                        "ci_read_unavailable",
+                        "ci_identity_mismatch",
+                        "ci_permission_denied",
+                        "ci_stale_head",
+                        "ci_protected_ref",
+                        "ci_no_failure",
+                        "ci_ownership_unavailable",
+                    ]
+                    .contains(&i.reason.as_str())
+                    && i.head_sha.as_ref().is_none_or(|s| hex(s, 40))
+                    && i.checks.as_ref().is_none_or(|checks| {
+                        !checks.is_empty()
+                            && checks.len() <= 100
+                            && checks
+                                .iter()
+                                .map(|c| c.id)
+                                .collect::<std::collections::HashSet<_>>()
+                                .len()
+                                == checks.len()
+                            && checks.iter().all(|c| {
+                                c.id > 0
+                                    && c.id <= 9007199254740991
+                                    && [
+                                        "failure",
+                                        "timed_out",
+                                        "action_required",
+                                        "startup_failure",
+                                    ]
+                                    .contains(&c.conclusion.as_str())
+                            })
+                    })
+                    && if i.requestable {
+                        i.reason == "ready"
+                            && i.head_sha.is_some()
+                            && i.checks.is_some()
+                            && i.observation_id.as_ref().is_some_and(|s| hash_id(s, "ci-"))
+                            && i.run_id.as_ref().is_some_and(|s| run_id(s))
+                            && i.native_run_id.as_ref().is_some_and(|s| run_id(s))
+                            && i.attempt.is_some_and(|a| a > 0)
+                            && i.assignment_id.as_ref().is_some_and(|s| token(s))
+                    } else {
+                        i.reason != "ready" && i.observation_id.is_none()
+                    }
+            })
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxRevision {
+    pub project_path: String,
+    pub observation_id: String,
+    pub state: String,
+    pub run: super::SessionRun,
 }

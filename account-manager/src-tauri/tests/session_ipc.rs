@@ -75,6 +75,8 @@ mod tests {
             "workbench_enter",
             "workbench_daily",
             "workbench_daily_action",
+            "workbench_inbox",
+            "workbench_inbox_workflow",
             "add_account",
             "activate_account",
             "delete_account",
