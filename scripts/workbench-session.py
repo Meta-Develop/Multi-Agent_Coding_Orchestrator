@@ -2174,7 +2174,17 @@ class Service:
                 require(isinstance(row, dict), "invalid_status", "Invalid native assignment row.")
                 if row.get("run_id") != self.native_run_id(run):
                     continue
-                assignment = identifier(row.get("task_id"))
+                try:
+                    assignment = identifier(row.get("task_id"))
+                except Refusal:
+                    # Non-Worker registry IDs (notably generated Auditor IDs)
+                    # need not fit the mutation target domain. Keep malformed
+                    # Worker/unknown identity fail-closed; group all bounded IDs
+                    # before eligibility checks so duplicates remain ambiguous.
+                    role = row.get("role")
+                    if not isinstance(role, str) or role in ("", "worker"):
+                        raise
+                    continue
                 grouped.setdefault(assignment, []).append(row)
             rows = []
             for assignment, matches in sorted(grouped.items()):

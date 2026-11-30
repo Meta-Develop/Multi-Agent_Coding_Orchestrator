@@ -102,6 +102,102 @@ class OperatorTests(unittest.TestCase):
         self.assertEqual(result["correction_target"]["snapshot_generation"], result["snapshot_generation"])
         self.assertNotEqual(result["snapshot_generation"], self.status()["snapshot_generation"])
 
+    def test_live_long_auditor_id_preserves_worker_status_and_correction(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        assignment = "w" * 107
+        auditor_id = assignment + "-review-auditor-lens-0"
+        self.assertEqual(len(auditor_id), 129)
+        # A real mixed-role registry row, with Auditor authority rather than
+        # Worker authority copied onto an Auditor role.
+        auditor = {"run_id": self.run["run_id"], "task_id": auditor_id, "role": "auditor",
+                   "launch_authority": {"category": "read_only_review_auditor", "probe_only": False},
+                   "argv": ["/opt/bin/codex", "exec", "--model", "gpt-6.1-sol",
+                            "-c", 'model_reasoning_effort="xhigh"', "--sandbox", "read-only"],
+                   "repo": str(self.repo), "pid": 2345, "process_start_time": "6789",
+                   "launch_timestamp_ms": 2000}
+        self.agents.insert(0, auditor)
+        self.agents.append(dict(worker, task_id="w" * 128, pid=3456))
+        value = evidence()
+        value["progress"]["assignments"].append({
+            "assignment_id": assignment, "checkpoint_state": "pending", "report_status": None})
+        self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+        result = self.status()
+        self.assertEqual(result["state"], "running")
+        self.assertTrue(result["maco"]["available"])
+        self.assertEqual(result["maco"]["lifecycle"], "active")
+        self.assertEqual(result["maco"]["operator_evidence"], value)
+        self.assertTrue(result["correction"]["available"])
+        rows = {row["assignment_id"]: row for row in result["correction"]["assignments"]}
+        self.assertEqual(set(rows), {"worker-1", "w" * 128})
+        self.assertTrue(all(row["eligible"] for row in rows.values()))
+        target = result["correction_target"]
+        self.assertEqual(self.correct(target, assignment_id=auditor_id, request_id="auditor")[1]["error"]["code"],
+                         "invalid_assignment")
+        self.assertFalse(self.calls("steer", "submit"))
+        code, reply = self.correct(target)
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["assignment_id"], "worker-1")
+        self.assertEqual(reply["result"]["outcome"], "delivered")
+        calls = self.calls("steer", "submit")
+        self.assertEqual(len(calls), 1)
+        native = json.loads(Path(calls[0][3]).read_text())
+        self.assertEqual(native["action"]["expected_process"], {
+            key: worker[key] for key in ("pid", "process_start_time", "launch_timestamp_ms")})
+
+    def test_corrupt_and_mixed_authority_rows_remain_ineligible_individually(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        invalid = [dict(worker, launch_authority=authority) for authority in (
+            None, [], "worker", {}, {"category": "read_only_review_auditor", "probe_only": False},
+            {"category": "non_delegating_terminal_worker", "probe_only": True})]
+        invalid.append(dict(worker, role="auditor"))
+        invalid.append(dict(worker, argv=["/opt/bin/grok", "--version"]))
+        self.agents.extend(dict(row, task_id="unsupported-" + str(i), pid=2000+i)
+                           for i, row in enumerate(invalid))
+        result = self.status()
+        self.assertTrue(result["correction"]["available"])
+        rows = {row["assignment_id"]: row for row in result["correction"]["assignments"]}
+        self.assertTrue(rows["worker-1"]["eligible"])
+        for i in range(len(invalid)):
+            with self.subTest(row=i):
+                assignment = "unsupported-" + str(i)
+                self.assertFalse(rows[assignment]["eligible"])
+                self.assertEqual(rows[assignment]["reason"], "unsupported_runtime_or_role")
+                code, reply = self.correct(result["correction_target"], assignment_id=assignment,
+                                           request_id="unsupported-" + str(i))
+                self.assertEqual(code, 1, reply)
+                self.assertEqual(reply["error"]["code"], "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_ineligible_duplicate_still_makes_worker_identity_ambiguous(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        for changes in ({"role": "auditor"}, {"launch_authority": None}, {"argv": []}):
+            with self.subTest(changes=changes):
+                self.agents = [worker, dict(worker, **changes)]
+                result = self.status()
+                self.assertEqual(result["correction"]["assignments"], [{
+                    "assignment_id": "worker-1", "eligible": False,
+                    "reason": "unverified_or_ambiguous_identity", "identity_sha256": None}])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
+    def test_invalid_worker_identity_still_fails_closed(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        for changes in ({"task_id": None}, {"task_id": "w" * 129}, {"task_id": "a/b"},
+                        {"task_id": None, "role": None}):
+            with self.subTest(changes=changes):
+                self.agents = [worker, dict(worker, **changes, pid=2345)]
+                result = self.status()
+                self.assertFalse(result["correction"]["available"])
+                self.assertEqual(result["correction"]["assignments"], [])
+                self.assertEqual(self.correct(result["correction_target"])[1]["error"]["code"],
+                                 "steering_unavailable")
+        self.assertFalse(self.calls("steer", "submit"))
+
     def test_missing_and_changed_bindings_refuse_before_dispatch(self):
         initial = self.live()["correction_target"]
         self.assertEqual(self.correct(None)[1]["error"]["code"], "stale_correction_target")
