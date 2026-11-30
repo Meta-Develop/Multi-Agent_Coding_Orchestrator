@@ -23,6 +23,7 @@ export default function AccountQuotaCard({
   snapshots,
   result,
   requestError,
+  authorityFailureGrouped = false,
   loading,
   view,
 }: {
@@ -35,6 +36,7 @@ export default function AccountQuotaCard({
   snapshots: QuotaSnapshot[]
   result: ProviderQuotaList | undefined
   requestError: string | null
+  authorityFailureGrouped?: boolean
   loading: boolean
   view: QuotaView
 }) {
@@ -79,6 +81,7 @@ export default function AccountQuotaCard({
           snapshots={snapshots}
           result={result}
           requestError={requestError}
+          authorityFailureGrouped={authorityFailureGrouped}
           loading={loading}
         />
       </div>
@@ -100,15 +103,28 @@ function QuotaUsage({
   snapshots,
   result,
   requestError,
+  authorityFailureGrouped,
   loading,
 }: {
   snapshots: QuotaSnapshot[]
   result: ProviderQuotaList | undefined
   requestError: string | null
+  authorityFailureGrouped: boolean
   loading: boolean
 }) {
   if (loading) {
     return <p className="text-sm text-ink-muted">Checking quota signal…</p>
+  }
+  if (authorityFailureGrouped) {
+    return (
+      <p className="text-sm text-ink-muted">
+        Quota unverified.{' '}
+        <a className="text-accent underline" href="#account-authority-heading">
+          See account authority
+        </a>
+        .
+      </p>
+    )
   }
   if (requestError !== null) {
     return <QuotaFailure message={`Quota collection failed: ${requestError}`} />

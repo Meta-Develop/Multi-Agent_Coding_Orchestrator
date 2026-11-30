@@ -2,11 +2,17 @@ import { useContext, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { OverviewContext } from '@/App'
 import { rememberedRun, runOutcome } from '@/lib/sessions'
-import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import { accountDisplayName } from '@/components/AccountActions'
 import AccountQuotaCard, { type QuotaView } from '@/components/AccountQuotaCard'
 import PageHeader from '@/components/PageHeader'
-import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
+import {
+  accountAuthorityState,
+  listAccounts,
+  listProviders,
+  listQuota,
+  type AccountAuthorityError,
+  type AccountAuthorityState,
+} from '@/lib/tauri'
 import type {
   ProviderAccountList,
   ProviderDescriptor,
@@ -18,18 +24,37 @@ export default function Dashboard() {
   const [retryVersion, setRetryVersion] = useState(0)
   const [providers, setProviders] = useState<ProviderDescriptor[]>([])
   const [listings, setListings] = useState<ProviderAccountList[]>([])
-  const [summaryError, setSummaryError] = useState<string | null>(null)
+  const [summaryErrors, setSummaryErrors] = useState<
+    { source: string; cause: unknown }[]
+  >([])
   const [summaryLoading, setSummaryLoading] = useState(true)
   const [quota, setQuota] = useState<ProviderQuotaList[]>([])
-  const [quotaError, setQuotaError] = useState<string | null>(null)
+  const [quotaError, setQuotaError] = useState<unknown>(null)
   const [quotaLoading, setQuotaLoading] = useState(true)
   const [quotaView, setQuotaView] = useState<QuotaView>('grid')
+  const [authority, setAuthority] = useState<AccountAuthorityState | null>(null)
+  const [authorityLoading, setAuthorityLoading] = useState(true)
+  const [authorityFailed, setAuthorityFailed] = useState(false)
 
   useEffect(() => {
     let cancelled = false
     setSummaryLoading(true)
     setQuotaLoading(true)
     setQuotaError(null)
+    setAuthorityLoading(true)
+    setAuthorityFailed(false)
+
+    Promise.resolve()
+      .then(accountAuthorityState)
+      .then((value) => {
+        if (!cancelled) setAuthority(value)
+      })
+      .catch(() => {
+        if (!cancelled) setAuthorityFailed(true)
+      })
+      .finally(() => {
+        if (!cancelled) setAuthorityLoading(false)
+      })
 
     Promise.allSettled([
       Promise.resolve().then(listProviders),
@@ -37,18 +62,18 @@ export default function Dashboard() {
     ]).then(([providerResult, listingResult]) => {
       if (cancelled) return
 
-      const failures: string[] = []
+      const failures: { source: string; cause: unknown }[] = []
       if (providerResult.status === 'fulfilled') {
         setProviders(providerResult.value)
       } else {
-        failures.push(`providers: ${String(providerResult.reason)}`)
+        failures.push({ source: 'providers', cause: providerResult.reason })
       }
       if (listingResult.status === 'fulfilled') {
         setListings(listingResult.value)
       } else {
-        failures.push(`accounts: ${String(listingResult.reason)}`)
+        failures.push({ source: 'accounts', cause: listingResult.reason })
       }
-      setSummaryError(failures.length === 0 ? null : failures.join('; '))
+      setSummaryErrors(failures)
       setSummaryLoading(false)
     })
 
@@ -60,7 +85,7 @@ export default function Dashboard() {
       })
       .catch((cause: unknown) => {
         if (cancelled) return
-        setQuotaError(String(cause))
+        setQuotaError(cause)
       })
       .finally(() => {
         if (cancelled) return
@@ -73,7 +98,52 @@ export default function Dashboard() {
   }, [retryVersion])
 
   const rows = accountQuotaRows(providers, listings)
-  const statusNotes = adapterStatusNotes(providers, listings, quota)
+  const currentListings = summaryErrors.some(
+    ({ source }) => source === 'accounts',
+  )
+    ? []
+    : listings
+  const currentQuota = quotaError === null ? quota : []
+  const statusNotes = adapterStatusNotes(
+    providers,
+    currentListings,
+    currentQuota,
+  )
+  if (
+    !summaryLoading &&
+    !summaryErrors.some(({ source }) => source === 'accounts')
+  ) {
+    for (const provider of providers) {
+      if (!listings.some((item) => item.providerId === provider.id)) {
+        statusNotes.push(
+          `${provider.displayName}: account listing result missing; account availability is unverified.`,
+        )
+      }
+    }
+  }
+  const authorityIssues = accountAuthorityIssues(
+    currentListings,
+    currentQuota,
+    [
+      ...summaryErrors,
+      ...(quotaError === null ? [] : [{ source: 'quota', cause: quotaError }]),
+    ],
+  )
+  const affectedProviders = [
+    ...new Set(authorityIssues.flatMap((issue) => issue.providerIds)),
+  ]
+  const ordinarySummaryErrors = summaryErrors.filter(
+    ({ cause }) => !isAuthorityError(cause),
+  )
+  const busy = summaryLoading || quotaLoading || authorityLoading
+  const accountsVerified =
+    providers.every((provider) => {
+      const listing = listings.find((item) => item.providerId === provider.id)
+      return (
+        listing?.outcome.kind === 'listed' ||
+        listing?.outcome.kind === 'listed-api-key-only'
+      )
+    }) && !summaryErrors.some(({ source }) => source === 'accounts')
 
   return (
     <>
@@ -92,21 +162,97 @@ export default function Dashboard() {
         <button
           type="button"
           className="btn"
-          disabled={summaryLoading || quotaLoading}
+          disabled={busy}
           onClick={() => setRetryVersion((value) => value + 1)}
         >
           Refresh account summary
         </button>
       </div>
       <WorkOverview />
+      <section
+        className="panel mb-4 p-4"
+        aria-labelledby="account-authority-heading"
+      >
+        <h2 id="account-authority-heading" className="text-base font-semibold">
+          Account authority
+        </h2>
+        <p className="mt-2 text-sm" role="status">
+          {authorityLoading
+            ? 'Checking account authority…'
+            : authorityFailed
+              ? 'Account authority state could not be checked. Open Settings and retry.'
+              : authorityIssues.length > 0 && authority?.state === 'ready'
+                ? 'Account authority unavailable for some account operations.'
+                : (authority?.message ?? 'Account authority unavailable.')}
+        </p>
+        {affectedProviders.length > 0 && (
+          <p className="mt-2 text-sm">
+            Affected providers ({affectedProviders.length}):{' '}
+            {affectedProviders
+              .map((id) => providerName(providers, id))
+              .join(', ')}
+            . Account and quota availability may be unverified.
+          </p>
+        )}
+        {(authorityFailed ||
+          authority?.state !== 'ready' ||
+          authorityIssues.length > 0) && (
+          <p className="mt-2 text-sm">
+            Open{' '}
+            <Link className="text-accent underline" to="/settings">
+              Settings → Account authority
+            </Link>
+            . Ask the operator to configure or restore the genuine managed
+            authority, then retry.
+          </p>
+        )}
+        {(authority !== null || authorityIssues.length > 0) && (
+          <details className="mt-3 text-sm">
+            <summary className="cursor-pointer">
+              Account authority technical details
+            </summary>
+            {authority !== null && (
+              <p className="mt-2">
+                Last completed check {authority.checkGeneration}:{' '}
+                {authority.state}.
+              </p>
+            )}
+            <ul className="mt-2 space-y-2">
+              {authorityIssues.map((issue) => (
+                <li className="break-words" key={issue.key}>
+                  {issue.sources.join(', ')}
+                  {issue.providerIds.length > 0 &&
+                    ` — ${issue.providerIds.map((id) => providerName(providers, id)).join(', ')}`}
+                  : account-authority-unavailable
+                  {issue.state && ` (${issue.state})`}. {issue.message}
+                  {issue.path !== null && (
+                    <span className="fs-path"> {issue.path}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+        <button
+          type="button"
+          className="btn mt-3"
+          disabled={busy}
+          onClick={() => setRetryVersion((value) => value + 1)}
+        >
+          Retry account authority
+        </button>
+      </section>
       {summaryLoading && (
         <p className="text-sm text-ink-muted" role="status">
           Loading summary…
         </p>
       )}
-      {summaryError !== null && (
+      {ordinarySummaryErrors.length > 0 && (
         <p className="notice notice-danger mb-4" role="alert">
-          Failed to load dashboard summary: {summaryError}
+          Failed to load dashboard summary:{' '}
+          {ordinarySummaryErrors
+            .map(({ source, cause }) => `${source}: ${String(cause)}`)
+            .join('; ')}
         </p>
       )}
       {statusNotes.length > 0 && (
@@ -119,12 +265,14 @@ export default function Dashboard() {
           ))}
         </ul>
       )}
-      {!summaryLoading && providers.length === 0 && (
-        <p className="notice mb-4">
-          No providers were returned. Retry the account summary or open Accounts
-          to check setup.
-        </p>
-      )}
+      {!summaryLoading &&
+        providers.length === 0 &&
+        !summaryErrors.some(({ source }) => source === 'providers') && (
+          <p className="notice mb-4">
+            No providers were returned. Retry the account summary or open
+            Accounts to check setup.
+          </p>
+        )}
 
       <section className="mt-2" aria-labelledby="quota-heading">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -165,10 +313,19 @@ export default function Dashboard() {
             Loading quota…
           </p>
         )}
+        {!quotaLoading &&
+          quotaError !== null &&
+          !isAuthorityError(quotaError) &&
+          rows.length === 0 && (
+            <p className="notice notice-danger mt-4" role="alert">
+              Quota collection failed: {String(quotaError)}
+            </p>
+          )}
         {!summaryLoading && providers.length > 0 && rows.length === 0 && (
           <p className="mt-4 text-sm text-ink-muted">
-            No accounts are listed. Open Accounts to add or inspect an account,
-            then refresh this summary.
+            {accountsVerified
+              ? 'No accounts are listed. Open Accounts to add or inspect an account, then refresh this summary.'
+              : 'Account availability is unverified. Open Accounts to inspect provider results, then refresh this summary.'}
           </p>
         )}
         {!summaryLoading && rows.length > 0 && (
@@ -195,7 +352,20 @@ export default function Dashboard() {
                     planLabel={result?.planLabel ?? null}
                     snapshots={snapshotsFor(result, row.accountId)}
                     result={result}
-                    requestError={quotaError}
+                    requestError={
+                      quotaError === null
+                        ? null
+                        : isAuthorityError(quotaError)
+                          ? quotaError.message
+                          : String(quotaError)
+                    }
+                    authorityFailureGrouped={
+                      isAuthorityError(quotaError) ||
+                      (quotaError === null &&
+                        result?.outcome.kind === 'failed' &&
+                        result.outcome.error.kind ===
+                          'account-authority-unavailable')
+                    }
                     loading={quotaLoading}
                     view={quotaView}
                   />
@@ -205,11 +375,6 @@ export default function Dashboard() {
           </ul>
         )}
       </section>
-      <div className="mt-5">
-        <AccountAuthorityNotice
-          onRetry={() => setRetryVersion((value) => value + 1)}
-        />
-      </div>
     </>
   )
 }
@@ -473,12 +638,21 @@ function adapterStatusNotes(
     const name = providerName(providers, listing.providerId)
     switch (listing.outcome.kind) {
       case 'failed':
+        if (listing.outcome.error.kind === 'account-authority-unavailable')
+          break
         notes.push(
           `${name}: account listing failed — ${listing.outcome.error.message}`,
         )
         break
       case 'listed-with-error':
+        if (listing.outcome.error.kind === 'account-authority-unavailable')
+          break
         notes.push(`${name}: ${listing.outcome.error.message}`)
+        break
+      case 'not-implemented':
+        notes.push(
+          `${name}: account listing is not implemented; account availability is unverified.`,
+        )
         break
       default:
         break
@@ -486,6 +660,7 @@ function adapterStatusNotes(
   }
   for (const result of quota) {
     if (result.outcome.kind !== 'failed') continue
+    if (result.outcome.error.kind === 'account-authority-unavailable') continue
     const listing = listings.find(
       (item) => item.providerId === result.providerId,
     )
@@ -508,6 +683,84 @@ function adapterStatusNotes(
     )
   }
   return notes
+}
+
+function isAuthorityError(
+  cause: unknown,
+): cause is Pick<AccountAuthorityError, 'code' | 'state' | 'message'> {
+  return (
+    typeof cause === 'object' &&
+    cause !== null &&
+    'code' in cause &&
+    cause.code === 'account-authority-unavailable' &&
+    'message' in cause &&
+    typeof cause.message === 'string' &&
+    'state' in cause &&
+    (cause.state === 'setup-required' ||
+      cause.state === 'invalid-configuration' ||
+      cause.state === 'unavailable')
+  )
+}
+
+/** Group only typed authority failures; other adapter diagnostics stay independent. */
+function accountAuthorityIssues(
+  listings: ProviderAccountList[],
+  quota: ProviderQuotaList[],
+  requests: { source: string; cause: unknown }[],
+) {
+  const issues = new Map<
+    string,
+    {
+      key: string
+      message: string
+      path: string | null
+      state: AccountAuthorityError['state'] | undefined
+      sources: string[]
+      providerIds: string[]
+    }
+  >()
+  function add(
+    source: string,
+    message: string,
+    path: string | null,
+    providerId?: string,
+    state?: AccountAuthorityError['state'],
+  ) {
+    const key = JSON.stringify([message, path, state])
+    let issue = issues.get(key)
+    if (issue === undefined) {
+      issue = { key, message, path, state, sources: [], providerIds: [] }
+      issues.set(key, issue)
+    }
+    if (!issue.sources.includes(source)) issue.sources.push(source)
+    if (providerId !== undefined && !issue.providerIds.includes(providerId)) {
+      issue.providerIds.push(providerId)
+    }
+  }
+  for (const { source, cause } of requests) {
+    if (isAuthorityError(cause))
+      add(source, cause.message, null, undefined, cause.state)
+  }
+  for (const listing of listings) {
+    if (
+      (listing.outcome.kind === 'failed' ||
+        listing.outcome.kind === 'listed-with-error') &&
+      listing.outcome.error.kind === 'account-authority-unavailable'
+    ) {
+      const { message, path } = listing.outcome.error
+      add('account listing', message, path, listing.providerId)
+    }
+  }
+  for (const result of quota) {
+    if (
+      result.outcome.kind === 'failed' &&
+      result.outcome.error.kind === 'account-authority-unavailable'
+    ) {
+      const { message, path } = result.outcome.error
+      add('quota collection', message, path, result.providerId)
+    }
+  }
+  return [...issues.values()]
 }
 
 function providerName(
