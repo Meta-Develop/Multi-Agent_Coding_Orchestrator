@@ -72,7 +72,7 @@ the exact MACO supervise run ID.
 | Command | Additional fields | Behavior |
 | --- | --- | --- |
 | `start` | `request_id`, exactly one of `task` or `issue` | Submit one persistent delegated service. Tasks contain 1–65536 UTF-8 bytes. |
-| `list` | none | Observe only runs owned by this state domain. |
+| `list` | optional `limit`, `after` | Return a bounded page of saved snapshots, without invoking any subprocess. |
 | `status` | `run_id` | Return actual systemd execution state and a bounded projection of native MACO status. |
 | `cancel` | `run_id` | Stop only the verified run unit and its cgroup; preserve artifacts. |
 | `correction` | `run_id`, optional `text` | Return `unsupported`; the installed supervise CLI has no live correction command. |
@@ -94,6 +94,18 @@ issue's contents.** MACO must resolve that reference through its existing
 capabilities; unavailable issue access remains a real run failure/limitation.
 Operator text is goal data, never command argv or a shell string.
 
+`list` defaults to at most 100 runs; `limit` accepts integers from 1 to 100.
+Runs are ordered by run ID. Pass the returned `next_after` as `after` for the
+next page; `next_after:null` means the end. Pages also have a 512 KiB snapshot
+budget, leaving space for the response envelope within 1 MiB. Pagination reads
+the current registry on each call; new runs can sort before an existing cursor.
+`freshness:"saved_snapshot"` explicitly means no live observation was made.
+`observed_at` and `maco_observed_at` are Unix timestamps for the last execution
+observation and MACO query, or `null` when not yet queried. Use `status` with the
+exact run ID to refresh that run (`freshness:"refreshed"`). On list, installed
+inputs and saved repository/Git-directory filesystem identities are rechecked;
+Git/origin and manager/MACO probes run only on other commands.
+
 A typical response is:
 
 ```json
@@ -107,6 +119,10 @@ MACO reports are not echoed into stdout, nor are task text/config bytes. Unit
 stdout/stderr go to `/dev/null`; inspect authenticated MACO artifacts with the
 existing operator tools for detailed diagnostics. The JSON includes native
 command exit codes when available. Startup CLI usage errors are argparse errors.
+Local command stdout is capped at 1 MiB while reading, with a total deadline
+covering output and exit. Exceeding either kills the command process group and
+reaps the direct child; partial output and raw errors are never returned.
+This stops the local submission client, not a possibly already dispatched unit.
 
 ## Persistence, outcomes, and capability limits
 
@@ -122,6 +138,14 @@ input returns `idempotency_conflict`. Identical task/issue/review starts dedupli
 even with different request IDs. There is intentionally no generic fresh-rerun
 command. A retry preserves the MACO run ID but has a separately identified systemd
 attempt. Repeating its request ID never submits that attempt again.
+
+Registry locks cover only bounded local reads/merges/writes; list takes a shared
+lock and performs no subprocess calls. Lifecycle operations serialize per run,
+and identical starts serialize by payload fingerprint. Slow commands for one run
+do not hold the registry lock or block another run's cancellation. Updates merge
+against the latest registry so concurrent runs retain their facts and request
+bindings. Lock acquisition has a five-second deadline (`state_busy`); no command
+is automatically retried. Inspect the run after an error before another action.
 
 A client timeout/crash can occur after submission but before acknowledgement.
 Reconnection reconciles the predetermined unit's random description nonce,
@@ -140,7 +164,9 @@ and `exec_main_status` are raw systemd wait-code/status fields (code 1 means nor
 exit; 2/3 indicate a signal). A successful `systemd-run` submission is not task
 completion. `maco.source_report_success` describes only the authenticated source
 final report; it does not replace the service exit status for the complete
-follow-up cascade. A missing/failed MACO status query is reported as unavailable.
+follow-up cascade. A missing, failed, timed-out, oversized, or invalid MACO status
+query is reported as unavailable. Execution observations are saved before this
+optional query; cancellation verifies and stops the unit before querying MACO.
 Once observed, terminal systemd facts remain durable after unit garbage
 collection. If the manager/reboot loses an unobserved terminal result, the
 adapter reports `unknown`, never guessed success.
@@ -169,8 +195,10 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.tests.test_workbench_sessi
 ```
 
 These integration regressions exercise the entry point, durable real filesystem
-state, concurrent clients, argv construction, dispatch uncertainty, terminal
-results, and identity refusals with an **in-process** systemd/Git/MACO fixture.
+state, concurrent list/status/cancel clients, argv construction, dispatch
+uncertainty, terminal facts saved before status timeout/unit GC, and identity
+refusals with an **in-process** systemd/Git/MACO fixture. Separate tests launch
+only local Python children to verify streaming output caps, deadlines, and reaping.
 They do not launch agent/model CLIs, access credentials or the network, install
 anything, or touch real sessions. Live systemd/lingering/cgroup admission and a
 provider-backed MACO run require independent operator validation on a prepared
