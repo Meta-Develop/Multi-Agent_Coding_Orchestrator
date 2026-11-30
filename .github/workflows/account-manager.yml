@@ -157,6 +157,20 @@ jobs:
       - name: Test desktop shell
         if: matrix.mode == 'desktop'
         run: cargo test --locked --manifest-path "${DESKTOP_MANIFEST}" -p coding-agent-manager-desktop
+      - name: Inspect Windows IPC test loader
+        if: always() && matrix.os == 'windows-latest' && matrix.mode == 'desktop'
+        shell: pwsh
+        run: |
+          # Ask Cargo for the exact current executable; never pick a stale glob.
+          $messages = cargo test --locked --manifest-path "$env:DESKTOP_MANIFEST" -p coding-agent-manager-desktop --test session_ipc --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'session_ipc' -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw "Expected one session_ipc executable, found $($tests.Count)" }
+          $testExecutable = $tests[0].executable
+          python account-manager/src-tauri/tests/windows_loader_diagnostics.py "$testExecutable"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   windows-preview:
     name: Windows Workbench preview
