@@ -211,10 +211,11 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         .map(|line| line.trim().trim_end_matches(','))
         .filter(|line| !line.is_empty())
         .collect();
-    assert_eq!(commands.len(), 38);
-    let unique: std::collections::HashSet<_> = commands.iter().collect();
-    assert_eq!(unique.len(), commands.len(), "duplicate production command");
-    for command in [
+    let actual: std::collections::BTreeSet<_> = commands.iter().copied().collect();
+    assert_eq!(actual.len(), commands.len(), "duplicate production command");
+    // Independently specify the complete IPC surface, including handlers whose
+    // native dispatch is exercised by tests/session_ipc.rs in the desktop suite.
+    let expected = [
         "orca_accounts_commands::orca_accounts_runtimes",
         "orca_accounts_commands::orca_accounts_list",
         "orca_accounts_commands::orca_accounts_select",
@@ -230,8 +231,11 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "workbench_commands::workbench_management",
         "workbench_commands::workbench_daily",
         "workbench_commands::workbench_daily_action",
+        "workbench_commands::workbench_inbox",
+        "workbench_commands::workbench_inbox_workflow",
         "crate::session_client::session_request",
         "crate::session_routes::session_routes",
+        "crate::session_prepared::session_setup",
         "account_authority_state",
         "list_providers",
         "list_accounts",
@@ -253,14 +257,9 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "login_commands::login_open_authorization",
         "observe_commands::observe_account",
         "observe_commands::selected_account_binding",
-    ] {
-        assert!(
-            handler
-                .lines()
-                .any(|line| line.trim().trim_end_matches(',') == command),
-            "missing production handler: {command}"
-        );
-    }
+    ];
+    let expected_set = expected.into_iter().collect();
+    assert_eq!(actual, expected_set, "production command surface changed");
 }
 fn version() -> (CliOperation, Result<Vec<u8>>) {
     (CliOperation::Version, Ok(b"1.4.282\r\n".to_vec()))
