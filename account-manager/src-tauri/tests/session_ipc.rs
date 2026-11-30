@@ -2,22 +2,48 @@
 
 #[cfg(test)]
 mod tests {
-    use coding_agent_manager_desktop_lib::commands::invoke_handler;
+    use coding_agent_manager_desktop_lib::authority_client::AccountAuthority;
+    use coding_agent_manager_desktop_lib::commands::{invoke_handler, manage_native_states};
     use serde_json::{json, Value};
-    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
-    use tauri::Manager;
+    use tauri::test::{
+        get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+    };
+    use tauri::{Manager, WebviewWindow};
+
+    fn invoke(
+        webview: &WebviewWindow<MockRuntime>,
+        cmd: &str,
+        body: Value,
+    ) -> Result<tauri::ipc::InvokeResponseBody, Value> {
+        get_ipc_response(
+            webview,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: webview.url().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(body),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+    }
 
     #[test]
     fn production_setup_keeps_independent_native_states_without_authority() {
+        struct UnrelatedState(&'static str);
+
         // The production state setup must stay inert: no account discovery,
         // credential files, Orca command, WSL guest, SSH connection or GUI.
         let app = mock_builder()
-            .setup(|app| {
-                coding_agent_manager_desktop_lib::commands::manage_native_states(app);
-                Ok(())
-            })
+            .manage(UnrelatedState("already registered"))
+            .invoke_handler(invoke_handler())
             .build(mock_context(noop_assets()))
             .unwrap();
+        // This mock only builds the app. Run the initializer used by the desktop
+        // setup hook explicitly without entering the runtime's event loop.
+        manage_native_states(&app);
+
         assert!(app
             .try_state::<coding_agent_manager_desktop_lib::workbench::WorkbenchState>()
             .is_some());
@@ -30,6 +56,21 @@ mod tests {
         assert!(app
             .try_state::<coding_agent_manager_desktop_lib::launch_client::ManagedLaunchService>()
             .is_some());
+        assert!(app.try_state::<AccountAuthority>().is_none());
+        assert_eq!(
+            app.state::<UnrelatedState>().inner().0,
+            "already registered"
+        );
+
+        // Status for an unknown handle stops at the app-owned launch registry.
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let error = invoke(&webview, "launch_status", json!({"handle":"unknown"})).unwrap_err();
+        assert_eq!(
+            error,
+            json!("configuration for `account-authority` could not be read: desktop launch reference unavailable")
+        );
     }
 
     #[test]
@@ -42,20 +83,7 @@ mod tests {
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        let call = |cmd: &str, body: Value| {
-            get_ipc_response(
-                &webview,
-                tauri::webview::InvokeRequest {
-                    cmd: cmd.into(),
-                    callback: tauri::ipc::CallbackFn(0),
-                    error: tauri::ipc::CallbackFn(1),
-                    url: webview.url().unwrap(),
-                    body: tauri::ipc::InvokeBody::Json(body),
-                    headers: Default::default(),
-                    invoke_key: INVOKE_KEY.into(),
-                },
-            )
-        };
+        let call = |cmd: &str, body: Value| invoke(&webview, cmd, body);
 
         // Missing arguments/state deliberately avoid executing existing handlers.
         // An unregistered command would instead return "Command ... not found".
