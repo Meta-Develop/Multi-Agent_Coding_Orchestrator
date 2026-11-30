@@ -1882,6 +1882,148 @@ fn supervise_run_help_documents_auto_concurrency_default() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn run_intake_failure_stderr(args: &[&str], absent_executable: &Path) -> Result<String> {
+    // Control optional adapters without installing pins, probing providers, or reading accounts.
+    let mut command = command_with_test_machine_global_binding(BIN, args);
+    for name in [
+        "MACO_CLAUDE_BIN",
+        "MACO_CURSOR_BIN",
+        "MACO_GROK_BIN",
+        "MACO_GEMINI_BIN",
+    ] {
+        command.env(name, absent_executable);
+    }
+    let output = command.output()?;
+    assert!(!output.status.success());
+    Ok(String::from_utf8(output.stderr)?)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_intake_cli_codex_override_refuses_untrusted_identity() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(0)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_intake_cli_runtime_bin_overrides_missing_codex_with_untrusted_identity() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(1)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_intake_cli_missing_runtime_bin_overrides_untrusted_codex_with_path() -> Result<()> {
+    normal_intake_cli_executable_precedence_case(2)
+}
+
+#[cfg(target_os = "linux")]
+fn normal_intake_cli_executable_precedence_case(case_index: usize) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let repo = create_committed_repo(temp.path())?;
+    let goal = temp.path().join("goal.md");
+    fs::write(&goal, "Update README.md without touching Rust.\n")?;
+    let missing = temp.path().join("missing-runtime");
+    let socket = temp.path().join("absent-authority/account-authority.sock");
+    let executable = temp.path().join("inert-codex");
+    let marker = temp.path().join("inert-codex.executed");
+    fs::write(&executable, "#!/bin/sh\ntouch \"${0}.executed\"\nexit 99\n")?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o555))?;
+    let authority_refusal = format!(
+        "CAM authority socket path `{}` failed ancestry checks",
+        socket.display()
+    );
+    let cases = [
+        (
+            0,
+            vec!["--codex-bin", path_str(&executable)?],
+            "unsafe_selection",
+            &executable,
+        ),
+        (
+            1,
+            vec![
+                "--codex-bin",
+                path_str(&missing)?,
+                "--runtime-bin",
+                path_str(&executable)?,
+            ],
+            "unsafe_selection",
+            &executable,
+        ),
+        (
+            2,
+            vec![
+                "--codex-bin",
+                path_str(&executable)?,
+                "--runtime-bin",
+                path_str(&missing)?,
+            ],
+            "missing_executable",
+            &missing,
+        ),
+    ];
+    let (index, flags, expected_reason, expected_path) = cases
+        .into_iter()
+        .nth(case_index)
+        .context("executable precedence fixture case")?;
+    let run_id = format!("intake-binding-{index}");
+    // Both automatic entrypoints must refuse the effective executable before account access.
+    let goal_source = if index == 1 {
+        ["--from-goal", path_str(&goal)?]
+    } else {
+        ["--literal-goal", "Update README.md without touching Rust."]
+    };
+    let mut args = vec![
+        "supervise",
+        "run",
+        goal_source[0],
+        goal_source[1],
+        "--repo",
+        path_str(&repo)?,
+        "--run-id",
+        &run_id,
+        "--cam-authority-socket",
+        path_str(&socket)?,
+        "--json",
+    ];
+    args.extend(flags);
+    let stderr = run_intake_failure_stderr(&args, &missing)?;
+    assert!(!stderr.contains(&authority_refusal), "{stderr}");
+    let reasons = serde_json::Deserializer::from_str(
+        stderr
+            .split_once("runtime_reasons=")
+            .context("structured runtime reasons")?
+            .1
+            .trim(),
+    )
+    .into_iter::<Value>()
+    .next()
+    .context("structured runtime reasons JSON")??;
+    let codex = reasons
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|reason| reason["runtime"] == "codex")
+        .context("Codex refusal")?;
+    assert_eq!(codex["reason"], expected_reason);
+    assert!(
+        codex["detail"]
+            .as_str()
+            .unwrap()
+            .contains(path_str(expected_path)?),
+        "{stderr}"
+    );
+    assert!(!repo.join(".maco/o2/runs").join(run_id).exists());
+    assert!(
+        !marker.exists(),
+        "screening refusal must precede executable launch"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
@@ -1893,50 +2035,59 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
         fs::symlink_metadata(&absent_parent).unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
-    let authority_refusal = format!(
-        "CAM authority socket path `{}` failed ancestry checks",
-        absent_socket.display()
-    );
+    let missing_executable = temp.path().join("missing-runtime");
 
-    let literal = run_failure_stderr(&[
-        "supervise",
-        "run",
-        "--literal-goal",
-        "Update README.md without touching Rust.",
-        "--repo",
-        path_str(&repo_path)?,
-        "--run-id",
-        "literal-no-runtime",
-        "--cam-authority-socket",
-        path_str(&absent_socket)?,
-        "--json",
-    ])?;
+    let literal = run_intake_failure_stderr(
+        &[
+            "supervise",
+            "run",
+            "--literal-goal",
+            "Update README.md without touching Rust.",
+            "--repo",
+            path_str(&repo_path)?,
+            "--run-id",
+            "literal-no-runtime",
+            "--codex-bin",
+            path_str(&missing_executable)?,
+            "--cam-authority-socket",
+            path_str(&absent_socket)?,
+            "--json",
+        ],
+        &missing_executable,
+    )?;
     assert!(
-        literal.contains(&authority_refusal),
-        "normal literal-goal intake must retain account-authority refusal: {literal}"
+        literal.contains("runtime_reasons=") && literal.contains("missing_executable"),
+        "normal literal-goal intake must explain executable refusal: {literal}"
     );
+    assert!(!literal.contains("CAM authority socket path"));
     assert!(!literal.contains("supervise run has no loadable plan at sniff time"));
     assert!(!repo_path.join(".maco/o2/runs/literal-no-runtime").exists());
 
     let goal_path = temp.path().join("run-goal.md");
     fs::write(&goal_path, "Update README.md.\n")?;
-    let from_goal = run_failure_stderr(&[
-        "supervise",
-        "run",
-        "--from-goal",
-        path_str(&goal_path)?,
-        "--repo",
-        path_str(&repo_path)?,
-        "--run-id",
-        "from-goal-no-runtime",
-        "--cam-authority-socket",
-        path_str(&absent_socket)?,
-        "--json",
-    ])?;
+    let from_goal = run_intake_failure_stderr(
+        &[
+            "supervise",
+            "run",
+            "--from-goal",
+            path_str(&goal_path)?,
+            "--repo",
+            path_str(&repo_path)?,
+            "--run-id",
+            "from-goal-no-runtime",
+            "--codex-bin",
+            path_str(&missing_executable)?,
+            "--cam-authority-socket",
+            path_str(&absent_socket)?,
+            "--json",
+        ],
+        &missing_executable,
+    )?;
     assert!(
-        from_goal.contains(&authority_refusal),
-        "normal from-goal intake must retain account-authority refusal: {from_goal}"
+        from_goal.contains("runtime_reasons=") && from_goal.contains("missing_executable"),
+        "normal from-goal intake must explain executable refusal: {from_goal}"
     );
+    assert!(!from_goal.contains("CAM authority socket path"));
     assert!(!repo_path
         .join(".maco/o2/runs/from-goal-no-runtime")
         .exists());

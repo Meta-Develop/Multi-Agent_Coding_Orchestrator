@@ -1214,6 +1214,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut default_loaded.plan,
         &mut default_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -1229,6 +1230,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut authored_loaded.plan,
         &mut authored_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -2426,6 +2428,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
             admission_overrides: SupervisorAdmissionConfig::default(),
             max_concurrent_children: 1,
             objective_profile: None,
+            codex_bin: Path::new("codex"),
         },
     ) {
         Ok(_) => panic!("unassessed gap document must refuse normal intake"),
