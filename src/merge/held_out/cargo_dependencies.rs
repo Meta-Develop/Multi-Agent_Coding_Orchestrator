@@ -325,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn bounded_cargo_preparation_has_private_state_locked_vendor_and_read_only_inputs() -> Result<()>
     {
         let temp = tempfile::tempdir()?;
@@ -361,6 +362,14 @@ mod tests {
         assert_eq!(&command[1..6], &argv[1..6]);
         assert_eq!(command[6], "--config");
         assert!(profile.isolated_host_view());
+        assert_eq!(
+            profile.workspace_access(),
+            crate::process_runner::WorkspaceAccess::ReadOnly
+        );
+        assert_eq!(
+            profile.writable_artifact_roots(),
+            &[environment_root.clone()]
+        );
         assert!(profile.visible_read_only_roots().contains(&control));
         assert!(profile
             .visible_read_only_roots()

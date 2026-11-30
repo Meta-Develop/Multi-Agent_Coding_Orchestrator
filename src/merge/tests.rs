@@ -7,6 +7,77 @@ use std::sync::{mpsc, Mutex};
 
 static VALIDATION_ENVIRONMENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn dirty_primary_uses_admission_runtime_ownership_and_exact_untracked_status() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = Repository::init(temp.path())?;
+    fs::write(temp.path().join("source.txt"), b"fixture")?;
+    commit_all_for_semantic_test(&repo, "base")?;
+    for root in [
+        ".maco",
+        ".maco-cache",
+        ".agents/live",
+        ".agents/temp",
+        ".agents/storage",
+    ] {
+        let relative = Path::new(root).join("state.json");
+        let path = temp.path().join(&relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"{}")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.status,
+            SafetyCheckStatus::Passed,
+            "{root}"
+        );
+        let mut index = repo.index()?;
+        index.add_path(&relative)?;
+        index.write()?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        commit_all_for_semantic_test(&repo, "tracked runtime fixture")?;
+        fs::write(&path, b"tracked edit")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        fs::remove_file(&path)?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        index = repo.index()?;
+        index.remove_path(&relative)?;
+        index.write()?;
+        // Staged deletion plus a new worktree file must also remain a blocker.
+        fs::write(&path, b"untracked replacement")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        fs::remove_file(&path)?;
+        commit_all_for_semantic_test(&repo, "remove runtime fixture")?;
+    }
+    for relative in [
+        "user.txt",
+        ".agents/config.json",
+        ".agents/temporary/file",
+        ".maco-visible",
+        ".codex/config.toml",
+    ] {
+        let path = temp.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"user state")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![PathBuf::from(relative)]
+        );
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn trusted_owner_root_uid_is_always_accepted() {

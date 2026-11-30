@@ -783,7 +783,29 @@ mod tests {
             repo.join("src/calc.py"),
             "def add(left, right):\n    return 0\n",
         )?;
-        std::fs::write(repo.join("tests/check.py"), "import runpy\nassert runpy.run_path('src/calc.py')['add'](1, 2) == 3\nprint('bounded fixture assertion executed')\n")?;
+        std::fs::write(
+            repo.join("tests/check.py"),
+            r#"import os, pathlib, runpy
+source = pathlib.Path('src/calc.py')
+assert source.read_bytes()
+try:
+    with source.open('r+b'):
+        pass
+except PermissionError:
+    pass
+except OSError as error:
+    import errno
+    assert error.errno == errno.EROFS
+else:
+    raise AssertionError('candidate source allowed writable open')
+for key in ('HOME', 'TMPDIR'):
+    output = pathlib.Path(os.environ[key]) / 'private-fixture-output'
+    output.write_text('private writable state')
+    assert output.read_text() == 'private writable state'
+assert runpy.run_path(str(source))['add'](1, 2) == 3
+print('bounded fixture assertion executed; source read-only; private state writable')
+"#,
+        )?;
         let mut index = repository.index()?;
         index.add_all(["src", "tests"], git2::IndexAddOption::DEFAULT, None)?;
         index.write()?;
@@ -882,6 +904,16 @@ mod tests {
             b"{}",
         )?;
         validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
+        for root in [
+            ".agents/temp",
+            ".agents/storage",
+            ".agents/live",
+            ".maco-cache",
+        ] {
+            std::fs::create_dir_all(repo.join(root))?;
+            std::fs::write(repo.join(root).join("pending.json"), b"{}")?;
+        }
+        validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
         for path in ["user.txt", ".maco-visible", ".agents/config.json"] {
             let file = repo.join(path);
             std::fs::create_dir_all(file.parent().unwrap())?;
@@ -895,7 +927,7 @@ mod tests {
         // Runtime filtering applies only to WT_NEW, never tracked edits or staged files.
         let repository = git2::Repository::open(&repo)?;
         let mut index = repository.index()?;
-        index.add_path(Path::new(".maco/o2/runs/native/reports/pending.json"))?;
+        index.add_path(Path::new(".agents/temp/pending.json"))?;
         index.write()?;
         assert!(validate_plan(Some(&repo), &loaded.plan, Some(contract)).is_err());
         Ok(())

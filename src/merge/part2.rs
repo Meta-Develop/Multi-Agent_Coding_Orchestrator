@@ -1793,11 +1793,9 @@ fn validation_evidence_check(
 fn dirty_primary_check(repo_root: &Path) -> Result<SafetyCheck> {
     let repo = crate::git_repository::open(repo_root)
         .with_context(|| format!("failed to open primary repository {}", repo_root.display()))?;
-    let paths = collect_changed_paths(&repo)?
-        .into_iter()
-        .map(|change| change.path)
-        .filter(|path| !is_local_runtime_path(path))
-        .collect::<Vec<_>>();
+    // Share admission's status-aware ownership rules: only WT_NEW runtime
+    // artifacts are exempt. Tracked, staged and mixed statuses always block.
+    let paths = crate::supervise::repository_dirty_paths(&repo, "merge base status unavailable")?;
 
     if paths.is_empty() {
         Ok(SafetyCheck {
@@ -1812,10 +1810,6 @@ fn dirty_primary_check(repo_root: &Path) -> Result<SafetyCheck> {
             paths,
         })
     }
-}
-
-fn is_local_runtime_path(path: &Path) -> bool {
-    crate::repo_map::is_runtime_control_path(path)
 }
 
 fn stale_base_check(metadata: &WorktreeMergeMetadata) -> SafetyCheck {

@@ -276,7 +276,14 @@ HOME/TMP and offline containment, and records the actual exit/timeout/containmen
 observation and materialized tree. Failed apply checks or `ApplyMode::None` refuse
 preparation. Before command dispatch, the sandbox's diff binding, tree, raw file
 bytes and executable modes must match the captured candidate; integrity is checked
-again after execution. The command uses an empty host filesystem with explicit
+again after execution. Candidate source is mounted read-only for the entire
+command lifetime; HOME, temporary files and Cargo target output use the separate
+private writable validation environment. Before/after hashes remain an additional
+integrity check. Admission and the merge cleanliness gate share the same ownership
+rules: only wholly untracked runtime state under `.maco`, `.maco-cache`,
+`.agents/live`, `.agents/temp` and `.agents/storage` is exempt. Tracked or staged
+changes there still block validation.
+The command uses an empty host filesystem with explicit
 read-only public OS tools and private run inputs; ambient home, credentials,
 primary repository, shared writable caches, host sockets and network are absent.
 The current isolated host view requires the native Linux backend and its public
@@ -298,10 +305,23 @@ follow-ups are outside this initial bounded path. A fresh genuine issue start
 is supported without replaying any prior failed attempt. The real #1099 replay,
 full builds and independent qualification remain separate operator work.
 
+On usr-merged hosts, public roots use canonical `/usr/bin`, `/usr/lib`,
+`/usr/lib64` and `/usr/include` directories where present. Only `/bin -> usr/bin`,
+`/lib -> usr/lib` and `/lib64 -> usr/lib64` (or their absolute equivalents) receive
+explicit read-only bindings from those same public sources. Link identity and
+literal target are rechecked before release; effective bindings and mounted
+source identity/read-only mode are verified. Other aliases, symlinked public
+source roots, ambient configuration and extra host roots remain unsupported.
+The strict empty view uses the existing verified read-only tmpfs root without a
+competing `ProtectSystem` root remount; ordinary strict profiles retain their
+existing root protection.
+
 Parent qualification can run the deliberately explicit native process fixture:
 `cargo test --offline --lib bounded_code_change_executes_positive_and_negative_isolated_test -- --ignored`.
 It is an opt-in Python process fixture against a disposable repository; it
-constructs its receipt manually and checks review binding material. It does not
+checks source writable-open refusal, private HOME/TMP writes, and both passing
+and failing assertions. It constructs its receipt manually and checks review
+binding material. It does not
 qualify native scheduler admission, real Rust dependency resolution, authenticated
 receipt retention, independent model review, or genuine issue replay. Those
 operational paths require separate qualification. The fixture fails if isolation
@@ -309,6 +329,19 @@ is unavailable and remains ignored by default. Focused source regressions check
 failed-apply refusal, exact materialization, runtime-aware cleanliness, typed
 contract discrimination, and dependency pinning/staging without running models
 or real projects.
+
+The minimal runnable qualification path is the Python fixture above in a private
+checkout with offline dependencies, local Git, `/usr/bin/python3`, verified native
+Linux containment and the required trusted Nix runtime helpers on PATH. Run
+`cargo test --offline --locked --lib bounded_code_change`,
+`cargo test --offline --locked --lib bounded_cargo`,
+`cargo test --offline --locked --lib public_system_`, and
+`cargo test --offline --locked --lib dirty_primary_uses_admission` first, then
+select the ignored Python fixture explicitly. A preparation error or Unknown
+observation is a qualification failure, never a pass or a reason to relax the
+profile. No model, scheduler run, real project or publication is needed for these
+checks. The Cargo fixture below additionally requires the complete pinned bundle;
+the tiny committed vendor package alone does not supply that closure.
 
 The opt-in Rust process fixture is
 `bounded_code_change_executes_locked_vendored_rust_fixture`. Prepare an

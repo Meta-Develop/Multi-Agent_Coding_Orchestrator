@@ -219,25 +219,11 @@ fn isolated_check_profile(
     environment: &Path,
     control: &Path,
 ) -> Result<StrictOfflineWorkspaceProfile> {
-    let mut profile = StrictOfflineWorkspaceProfile::read_write(workspace)
+    let profile = StrictOfflineWorkspaceProfile::read_only(workspace)
         // The target must never rewrite Git config/hooks/objects consumed by the
         // parent's subsequent integrity capture. Only private build state is RW.
         .with_visible_read_only_root(control)
         .with_writable_artifact_root(environment)
         .with_isolated_host_view();
-    for root in [
-        "/nix/store",
-        "/usr/bin",
-        "/bin",
-        "/usr/lib",
-        "/usr/lib64",
-        "/lib",
-        "/lib64",
-        "/usr/include",
-    ] {
-        if Path::new(root).is_dir() {
-            profile = profile.with_visible_read_only_root(root);
-        }
-    }
-    Ok(profile)
+    Ok(profile.with_public_system_directories()?)
 }
