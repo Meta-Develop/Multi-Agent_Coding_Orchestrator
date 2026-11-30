@@ -436,9 +436,7 @@ export default function Workbench() {
                   const project = projects.find(
                     (item) => item.handle === projectHandle,
                   )
-                  const tree = trees.find(
-                    (item) => item.handle === handle,
-                  )
+                  const tree = trees.find((item) => item.handle === handle)
                   setWorkspace(project && tree ? { project, tree } : null)
                   setNotice(null)
                   if (handle)
