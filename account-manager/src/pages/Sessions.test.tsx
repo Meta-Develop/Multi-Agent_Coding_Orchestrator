@@ -215,6 +215,37 @@ describe('Sessions operator workflow', () => {
     expect(screen.getByRole('textbox', { name: 'Run ID' })).toBeEnabled()
   })
 
+  it('recognizes a recovered connection after checking a reported run', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'list')
+        throw {
+          code: 'command_timeout',
+          message: 'Check the reported run.',
+          ambiguous: true,
+          run_id: ID,
+        }
+      return reply([run])
+    })
+    mount()
+    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await screen.findByRole('alert')
+    expect(screen.queryByText('Connected')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: `Check run ${ID}` }))
+    await screen.findByText('Connected')
+    expect(screen.getByRole('textbox', { name: /^Task/ })).toBeEnabled()
+    expect(requests()).toEqual([
+      { command: 'list' },
+      { command: 'status', run_id: ID },
+    ])
+  })
+
   it('adds the Sessions navigation and retains the existing links', () => {
     render(<Sidebar />, { wrapper: MemoryRouter })
     for (const label of [

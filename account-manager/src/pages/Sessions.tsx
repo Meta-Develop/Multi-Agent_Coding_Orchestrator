@@ -81,6 +81,7 @@ export default function Sessions() {
   }, [error])
 
   const accept = useCallback((response: SessionResponse, replace = false) => {
+    setConnected(true)
     setCapabilities(response.capabilities)
     setRuns((old) => {
       const incoming = response.runs
@@ -216,7 +217,6 @@ export default function Sessions() {
       const response = await send({ command: 'list' })
       if (!alive.current) return
       accept(response, true)
-      setConnected(true)
       if (selected) accept(await send({ command: 'status', run_id: selected }))
     })
   }
