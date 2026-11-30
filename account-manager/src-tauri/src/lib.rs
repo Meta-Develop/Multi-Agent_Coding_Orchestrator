@@ -10,6 +10,8 @@ pub mod authority_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod launch_client;
 mod login_ipc;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod session_client;
 pub mod workbench;
 #[cfg(feature = "desktop")]
 mod workbench_commands;

@@ -177,8 +177,8 @@ pub(crate) fn login_cancel(
 
 /// The owner clicks an action for a live login, never supplies an arbitrary URL.
 #[tauri::command]
-pub(crate) fn login_open_authorization(
-    app: tauri::AppHandle,
+pub(crate) fn login_open_authorization<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, ManagedLoginService>,
     handle: LoginHandle,
     binding: LoginAccountBinding,
