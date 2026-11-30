@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9,7 +9,13 @@ import {
   type OverviewSession,
 } from '@/App'
 import { invoke } from '@tauri-apps/api/core'
-import { listAccounts, listProviders, listQuota } from '@/lib/tauri'
+import {
+  accountAuthorityState,
+  listAccounts,
+  listProviders,
+  listQuota,
+  type AccountAuthorityState,
+} from '@/lib/tauri'
 import type {
   Account,
   ProviderAccountList,
@@ -21,6 +27,7 @@ vi.mock('@/lib/tauri', () => ({
   accountAuthorityState: vi.fn(async () => ({
     state: 'ready',
     message: 'Account authority is ready.',
+    checkGeneration: 1,
   })),
   listAccounts: vi.fn(),
   listProviders: vi.fn(),
@@ -30,6 +37,11 @@ vi.mock('@/lib/tauri', () => ({
 describe('Dashboard quota visibility', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(accountAuthorityState).mockResolvedValue({
+      state: 'ready',
+      message: 'Account authority is ready.',
+      checkGeneration: 1,
+    })
     localStorage.clear()
     vi.mocked(listProviders).mockResolvedValue(PROVIDERS)
     vi.mocked(listAccounts).mockResolvedValue(
@@ -349,7 +361,9 @@ describe('Dashboard quota visibility', () => {
   })
 
   it('provides concrete first-use actions without connecting or probing accounts', async () => {
-    vi.mocked(listAccounts).mockResolvedValue([])
+    vi.mocked(listAccounts).mockResolvedValue(
+      PROVIDERS.map((item) => listing(item, [])),
+    )
     render(<Dashboard />, { wrapper: MemoryRouter })
     expect(screen.getByRole('heading', { name: 'Overview' })).toBeVisible()
     expect(
@@ -376,6 +390,366 @@ describe('Dashboard quota visibility', () => {
     )
     expect(invoke).not.toHaveBeenCalled()
     expect(listQuota).toHaveBeenCalledTimes(1)
+  })
+
+  it('summarizes the shared first-run failure once with distinct provider names and accessible details', async () => {
+    const user = userEvent.setup()
+    const providers = [...PROVIDERS, provider('copilot', 'GitHub Copilot')]
+    const message = 'Managed Windows authority connection record is required.'
+    vi.mocked(accountAuthorityState).mockResolvedValue({
+      state: 'setup-required',
+      message: 'Account authority setup required.',
+      checkGeneration: 12,
+    })
+    vi.mocked(listProviders).mockResolvedValue(providers)
+    vi.mocked(listAccounts).mockResolvedValue(
+      providers.map((item) => failedListing(item, message)),
+    )
+    vi.mocked(listQuota).mockResolvedValue(
+      providers.map((item) => failedQuota(item, message)),
+    )
+
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const summary = await screen.findByRole('region', {
+      name: 'Account authority',
+    })
+    expect(
+      await within(summary).findByText(/Affected providers \(6\)/),
+    ).toHaveTextContent(providers.map((item) => item.displayName).join(', '))
+    expect(
+      screen.getAllByRole('heading', { name: 'Account authority' }),
+    ).toHaveLength(1)
+    expect(
+      within(summary).getByRole('link', {
+        name: 'Settings → Account authority',
+      }),
+    ).toHaveAttribute('href', '/settings')
+    expect(
+      screen.queryByRole('list', { name: 'Adapter status' }),
+    ).not.toBeInTheDocument()
+    expect(screen.getByText(/Account availability is unverified/)).toBeVisible()
+    expect(screen.queryByText(/No accounts are listed/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('link', { name: 'Open Workbench' }),
+    ).toHaveAttribute('href', '/workbench')
+    expect(screen.getByRole('link', { name: 'Open Sessions' })).toHaveAttribute(
+      'href',
+      '/sessions',
+    )
+    expect(screen.getByRole('link', { name: 'Open Accounts' })).toHaveAttribute(
+      'href',
+      '/accounts',
+    )
+    expect(screen.getByText(message, { exact: false })).not.toBeVisible()
+
+    await user.click(
+      within(summary).getByText('Account authority technical details'),
+    )
+    expect(
+      within(summary).getByText(/Last completed check 12: setup-required/),
+    ).toBeVisible()
+    expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
+    expect(within(summary).getByRole('listitem')).toHaveTextContent(
+      'account listing, quota collection',
+    )
+    expect(within(summary).getByText(message, { exact: false })).toBeVisible()
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('keeps distinct provider failures and successful zero quota beside a shared authority failure', async () => {
+    const user = userEvent.setup()
+    const [successful, blocked, distinct, retained, missing] = PROVIDERS as [
+      ProviderDescriptor,
+      ProviderDescriptor,
+      ProviderDescriptor,
+      ProviderDescriptor,
+      ProviderDescriptor,
+    ]
+    const message = 'Authority connection unavailable'
+    vi.mocked(listAccounts).mockResolvedValue([
+      listing(successful),
+      failedListing(blocked, message),
+      {
+        ...failedListing(distinct, message),
+        outcome: {
+          kind: 'failed',
+          error: { kind: 'config-read', path: 'config.json', message },
+        },
+      },
+      {
+        ...listing(retained),
+        outcome: {
+          kind: 'listed-with-error',
+          error: {
+            kind: 'credential-store-unavailable',
+            path: null,
+            message: 'Credential store locked',
+          },
+        },
+      },
+    ])
+    const capturedAt = '2026-08-20T10:00:00Z'
+    const resetsAt = '2026-08-20T15:00:00Z'
+    vi.mocked(listQuota).mockResolvedValue([
+      {
+        providerId: successful.id,
+        planLabel: 'Pro',
+        outcome: { kind: 'available' },
+        snapshots: [
+          {
+            accountId: account(successful).id,
+            model: null,
+            utilization: 1,
+            windowLabel: '5 hours',
+            capturedAt,
+            resetsAt,
+            source: 'local-file',
+          },
+        ],
+      },
+      failedQuota(blocked, message),
+      {
+        ...failedQuota(distinct, 'Quota cache damaged'),
+        outcome: {
+          kind: 'failed',
+          error: {
+            kind: 'invalid-snapshot',
+            path: null,
+            message: 'Quota cache damaged',
+          },
+        },
+      },
+      noSignal(retained.id),
+      noSignal(missing.id),
+    ])
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    const card = await screen.findByRole('article', {
+      name: `${accountLabel(successful)} quota`,
+    })
+    expect(within(card).getByText('0% remaining')).toBeVisible()
+    expect(within(card).getByRole('progressbar')).toHaveAttribute(
+      'aria-valuenow',
+      '0',
+    )
+    expect(within(card).getByTitle(capturedAt)).toBeVisible()
+    expect(within(card).getByTitle(resetsAt)).toBeVisible()
+    expect(within(card).getByText(/Reset has passed/)).toBeVisible()
+    expect(within(card).getByText(/Source: local-file/)).toBeVisible()
+    const summary = screen.getByRole('region', { name: 'Account authority' })
+    expect(
+      within(summary).getByText(/Affected providers \(1\)/),
+    ).toHaveTextContent(blocked.displayName)
+    expect(within(summary).getByRole('status')).not.toHaveTextContent(
+      'Account authority is ready.',
+    )
+    const notes = screen.getByRole('list', { name: 'Adapter status' })
+    expect(notes).toHaveTextContent(
+      `${distinct.displayName}: account listing failed — ${message}`,
+    )
+    expect(notes).toHaveTextContent('Quota cache damaged')
+    expect(notes).toHaveTextContent('Credential store locked')
+    expect(notes).toHaveTextContent(
+      `${missing.displayName}: account listing result missing; account availability is unverified.`,
+    )
+    const retainedCard = screen.getByRole('article', {
+      name: `${accountLabel(retained)} quota`,
+    })
+    expect(
+      within(retainedCard).getByText('No quota signal available'),
+    ).toBeVisible()
+    expect(
+      within(retainedCard).queryByRole('progressbar'),
+    ).not.toBeInTheDocument()
+    await user.click(
+      within(summary).getByText('Account authority technical details'),
+    )
+    expect(within(summary).getAllByRole('listitem')).toHaveLength(1)
+  })
+
+  it('keeps listed accounts while pointing shared quota failures to the summary in either view', async () => {
+    const user = userEvent.setup()
+    vi.mocked(listQuota).mockResolvedValue(
+      PROVIDERS.map((item) =>
+        failedQuota(item, 'Authority temporarily unreachable'),
+      ),
+    )
+    render(<Dashboard />, { wrapper: MemoryRouter })
+
+    await screen.findByRole('list', { name: 'Quota grid' })
+    for (const provider of PROVIDERS) {
+      const card = screen.getByRole('article', {
+        name: `${accountLabel(provider)} quota`,
+      })
+      expect(within(card).getByText(/Quota unverified/)).toBeVisible()
+      expect(
+        within(card).getByRole('link', { name: 'See account authority' }),
+      ).toHaveAttribute('href', '#account-authority-heading')
+      expect(within(card).queryByRole('alert')).not.toBeInTheDocument()
+      expect(
+        within(card).queryByText('No quota signal available'),
+      ).not.toBeInTheDocument()
+    }
+    await user.click(screen.getByRole('button', { name: 'List' }))
+    expect(screen.getByRole('list', { name: 'Quota list' })).toBeVisible()
+    expect(
+      screen.getAllByRole('heading', { name: 'Account authority' }),
+    ).toHaveLength(1)
+    expect(screen.getAllByRole('article')).toHaveLength(PROVIDERS.length)
+  })
+
+  it.each([
+    'missing',
+    'failed',
+    'not-implemented',
+    'listed-with-error',
+  ] as const)(
+    'does not describe %s account results as zero accounts',
+    async (kind) => {
+      vi.mocked(listProviders).mockResolvedValue([CLAUDE_PROVIDER])
+      vi.mocked(listAccounts).mockResolvedValue(
+        kind === 'missing'
+          ? []
+          : [
+              {
+                ...listing(CLAUDE_PROVIDER, []),
+                outcome:
+                  kind === 'not-implemented'
+                    ? { kind }
+                    : {
+                        kind,
+                        error: {
+                          kind: 'config-read',
+                          path: null,
+                          message: 'Account file unreadable',
+                        },
+                      },
+              },
+            ],
+      )
+      render(<Dashboard />, { wrapper: MemoryRouter })
+      expect(
+        await screen.findByText(/Account availability is unverified/),
+      ).toBeVisible()
+      expect(
+        screen.queryByText(/No accounts are listed/),
+      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('progressbar')).not.toBeInTheDocument()
+    },
+  )
+
+  it('refreshes authority and provider results together after ordinary retry recovery', async () => {
+    const user = userEvent.setup()
+    vi.mocked(accountAuthorityState).mockResolvedValueOnce({
+      state: 'setup-required',
+      message: 'Managed authority setup required.',
+      checkGeneration: 8,
+    })
+    vi.mocked(listAccounts).mockResolvedValueOnce(
+      PROVIDERS.map((item) =>
+        failedListing(item, 'Install the managed authority connection'),
+      ),
+    )
+    vi.mocked(listQuota).mockResolvedValueOnce(
+      PROVIDERS.map((item) =>
+        failedQuota(item, 'Install the managed authority connection'),
+      ),
+    )
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    expect(await screen.findByText(/Affected providers \(5\)/)).toBeVisible()
+
+    await user.click(
+      screen.getByRole('button', { name: 'Refresh account summary' }),
+    )
+    expect(
+      await screen.findByRole('list', { name: 'Quota grid' }),
+    ).toBeVisible()
+    expect(screen.getByText('Account authority is ready.')).toBeVisible()
+    expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Install the managed authority connection/),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Account availability is unverified/),
+    ).not.toBeInTheDocument()
+    expect(screen.getAllByText('No quota signal available')).toHaveLength(
+      PROVIDERS.length,
+    )
+    for (const request of [
+      accountAuthorityState,
+      listProviders,
+      listAccounts,
+      listQuota,
+    ]) {
+      expect(request).toHaveBeenCalledTimes(2)
+    }
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('retains different authority diagnostics inside the shared summary', async () => {
+    const user = userEvent.setup()
+    vi.mocked(listProviders).mockResolvedValue([
+      CLAUDE_PROVIDER,
+      CODEX_PROVIDER,
+    ])
+    vi.mocked(listAccounts).mockResolvedValue([
+      failedListing(CLAUDE_PROVIDER, 'Authority connection record missing'),
+      failedListing(CODEX_PROVIDER, 'Authority connection refused'),
+    ])
+    vi.mocked(listQuota).mockResolvedValue([
+      failedQuota(CLAUDE_PROVIDER, 'Authority connection record missing'),
+      failedQuota(CODEX_PROVIDER, 'Authority connection refused'),
+    ])
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    const affected = await screen.findByText(/Affected providers \(2\)/)
+    expect(affected).toHaveTextContent('Claude Code, Codex CLI')
+    const summary = screen.getByRole('region', { name: 'Account authority' })
+    await user.click(
+      within(summary).getByText('Account authority technical details'),
+    )
+    const diagnostics = within(summary).getAllByRole('listitem')
+    expect(diagnostics).toHaveLength(2)
+    expect(diagnostics[0]).toHaveTextContent(
+      'Claude Code: account-authority-unavailable. Authority connection record missing',
+    )
+    expect(diagnostics[1]).toHaveTextContent(
+      'Codex CLI: account-authority-unavailable. Authority connection refused',
+    )
+  })
+
+  it('shows an ordinary quota request failure after a previous authority failure', async () => {
+    const user = userEvent.setup()
+    vi.mocked(listQuota)
+      .mockResolvedValueOnce(
+        PROVIDERS.map((item) => failedQuota(item, 'Old authority failure')),
+      )
+      .mockRejectedValueOnce(new Error('Quota command unavailable'))
+    render(<Dashboard />, { wrapper: MemoryRouter })
+    await screen.findByText(/Affected providers/)
+    await user.click(
+      screen.getByRole('button', { name: 'Refresh account summary' }),
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: 'Refresh account summary' }),
+      ).toBeEnabled(),
+    )
+    expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Old authority failure/)).not.toBeInTheDocument()
+    for (const provider of PROVIDERS) {
+      const card = screen.getByRole('article', {
+        name: `${accountLabel(provider)} quota`,
+      })
+      expect(within(card).getByRole('alert')).toHaveTextContent(
+        'Quota command unavailable',
+      )
+      expect(
+        within(card).queryByText(/Quota unverified/),
+      ).not.toBeInTheDocument()
+    }
   })
 
   it('offers the remembered run without inventing current progress', async () => {
@@ -485,6 +859,123 @@ describe('Dashboard quota visibility', () => {
   })
 })
 
+describe('Dashboard native account authority errors', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    const native =
+      await vi.importActual<typeof import('@/lib/tauri')>('@/lib/tauri')
+    vi.mocked(accountAuthorityState).mockImplementation(
+      native.accountAuthorityState,
+    )
+    vi.mocked(listProviders).mockImplementation(native.listProviders)
+    vi.mocked(listAccounts).mockImplementation(native.listAccounts)
+    vi.mocked(listQuota).mockImplementation(native.listQuota)
+  })
+
+  it.each(['setup-required', 'invalid-configuration', 'unavailable'] as const)(
+    'groups typed native %s rejections and recovers through Retry account authority',
+    async (state) => {
+      const user = userEvent.setup()
+      let recovered = false
+      const cause = {
+        code: 'account-authority-unavailable',
+        state,
+        message:
+          'Open Settings and retry account authority after operator setup.',
+        privateConnection: 'secret-must-never-be-rendered',
+      }
+      vi.mocked(invoke).mockImplementation(async (command) => {
+        if (!recovered) throw cause
+        switch (command) {
+          case 'account_authority_state':
+            return {
+              state: 'ready',
+              message: 'Account authority is ready.',
+              checkGeneration: 4,
+            } satisfies AccountAuthorityState
+          case 'list_providers':
+            return [CLAUDE_PROVIDER]
+          case 'list_accounts':
+            return [listing(CLAUDE_PROVIDER)]
+          case 'list_quota':
+            return [noSignal(CLAUDE_PROVIDER.id)]
+          default:
+            throw new Error(`Unexpected command: ${command}`)
+        }
+      })
+      render(<Dashboard />, { wrapper: MemoryRouter })
+      expect(
+        await screen.findByText(/Account authority state could not be checked/),
+      ).toBeVisible()
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: 'Retry account authority' }),
+        ).toBeEnabled(),
+      )
+      const summary = screen.getByRole('region', { name: 'Account authority' })
+      expect(
+        within(summary).getByRole('link', {
+          name: 'Settings → Account authority',
+        }),
+      ).toHaveAttribute('href', '/settings')
+      expect(screen.queryByText(/Affected providers/)).not.toBeInTheDocument()
+      expect(
+        screen.queryByText(/No providers were returned/),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByText(/No accounts are listed/),
+      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      await user.click(
+        within(summary).getByText('Account authority technical details'),
+      )
+      const diagnostic = within(summary).getByRole('listitem')
+      expect(diagnostic).toHaveTextContent(
+        `account-authority-unavailable (${state})`,
+      )
+      expect(diagnostic).toHaveTextContent('providers, accounts, quota')
+      expect(diagnostic).toHaveTextContent(cause.message)
+      expect(
+        screen.queryByText(
+          /\[object Object\]|secret-must-never-be-rendered|privateConnection/,
+        ),
+      ).not.toBeInTheDocument()
+      expect(screen.queryByText(/Last completed check/)).not.toBeInTheDocument()
+
+      recovered = true
+      await user.click(
+        screen.getByRole('button', { name: 'Retry account authority' }),
+      )
+      expect(
+        await screen.findByText('Account authority is ready.'),
+      ).toBeVisible()
+      expect(
+        await screen.findByRole('article', {
+          name: `${accountLabel(CLAUDE_PROVIDER)} quota`,
+        }),
+      ).toBeVisible()
+      expect(
+        screen.queryByText(cause.message, { exact: false }),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByText(/Account authority state could not be checked/),
+      ).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+        'account_authority_state',
+        'list_providers',
+        'list_accounts',
+        'list_quota',
+        'account_authority_state',
+        'list_providers',
+        'list_accounts',
+        'list_quota',
+      ])
+    },
+  )
+})
+
 const CLAUDE_PROVIDER = provider('claude-code', 'Claude Code')
 const CODEX_PROVIDER = provider('codex-cli', 'Codex CLI')
 const PROVIDERS: ProviderDescriptor[] = [
@@ -552,5 +1043,39 @@ function noSignal(providerId: string): ProviderQuotaList {
     planLabel: null,
     snapshots: [],
     outcome: { kind: 'no-signal' },
+  }
+}
+
+function failedListing(
+  item: ProviderDescriptor,
+  message: string,
+): ProviderAccountList {
+  return {
+    ...listing(item, []),
+    outcome: {
+      kind: 'failed',
+      error: {
+        kind: 'account-authority-unavailable',
+        path: null,
+        message,
+      },
+    },
+  }
+}
+
+function failedQuota(
+  item: ProviderDescriptor,
+  message: string,
+): ProviderQuotaList {
+  return {
+    ...noSignal(item.id),
+    outcome: {
+      kind: 'failed',
+      error: {
+        kind: 'account-authority-unavailable',
+        path: null,
+        message,
+      },
+    },
   }
 }
