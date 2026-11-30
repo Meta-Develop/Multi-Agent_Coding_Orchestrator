@@ -108,6 +108,14 @@ beforeEach(() => {
     if (command === 'session_request')
       return handler((args as { request: SessionRequest }).request)
     if (command === 'workbench_runtimes') return []
+    if (['list_providers', 'list_accounts', 'list_quota'].includes(command))
+      return []
+    if (command === 'account_authority_state')
+      return {
+        state: 'ready',
+        message: 'Account authority is ready.',
+        checkGeneration: 1,
+      }
     throw new Error(`Unexpected fixture command: ${command}`)
   })
 })
@@ -117,6 +125,55 @@ afterEach(async () => {
   root = undefined
   window.location.hash = ''
   localStorage.clear()
+})
+
+it('carries actual session evidence to Overview and reconnects the offered run deliberately', async () => {
+  const original = handler
+  handler = async (request) =>
+    request.command === 'questions'
+      ? {
+          ...projected(),
+          questions: {
+            ...fixture.questions.result,
+            run_id: ID,
+            questions: fixture.questions.result.questions.map((question) => ({
+              ...question,
+              kind: 'planning_clarification' as const,
+              native_run_id: ID,
+            })),
+          },
+        }
+      : original(request)
+  const user = userEvent.setup()
+  await boot()
+  await user.click(
+    screen.getByRole('button', { name: 'Load next planning question' }),
+  )
+  await screen.findByText(fixture.questions.result.questions[0]!.prompt)
+  await user.type(
+    screen.getByRole('textbox', { name: 'Source assignment ID' }),
+    'worker-1',
+  )
+  await user.click(screen.getByRole('button', { name: 'Preview candidate' }))
+  await screen.findByLabelText('Candidate preview')
+  await user.click(screen.getByRole('link', { name: 'Overview' }))
+  await screen.findByRole('heading', { name: 'Overview' })
+  expect(
+    screen.getByText(fixture.questions.result.questions[0]!.prompt),
+  ).toBeVisible()
+  expect(screen.getByText(/candidate pending; native skipped/)).toBeVisible()
+  expect(screen.getByText(/Remote fixture/)).toHaveTextContent(
+    'Not refreshed on this page',
+  )
+  localStorage.setItem('maco.sessions.v1.selected', PLAN)
+  const before = calls().length
+  await user.click(screen.getByRole('link', { name: `Open run ${ID}` }))
+  await screen.findByRole('heading', { name: 'Sessions' })
+  expect(window.location.hash).toBe(`#/sessions?run=${ID}`)
+  expect(screen.getByText(/Pinned logical run:/)).toHaveTextContent(ID)
+  expect(calls()).toHaveLength(before)
+  await connect()
+  expect(calls().at(-1)).toEqual({ command: 'status', run_id: ID })
 })
 
 it('uses the real app entry for exact preview confirmation, candidate changes, duplicate apply, and navigation pinning', async () => {

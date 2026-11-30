@@ -18,6 +18,49 @@ independently before connecting. Example project paths in fixtures are generic,
 such as `C:/code/example`; no workstation or local repository identifiers belong
 in this document.
 
+## MACO Workbench overview
+
+The desktop window and navigation identify **MACO Workbench**. The ordinary
+start route (`#/`) is **Overview**. Package/binary identifiers, account config
+identities, storage paths and registered IPC names remain unchanged.
+
+Overview reads the existing typed provider/account/quota commands. Quota cards
+retain every listed account, the actual launch selection, sourced utilization,
+reset time, capture time and source. Missing signals, collection failures and
+missing provider results stay distinct. A capture time is an observation, not a
+live balance; a passed reset is marked as potentially outdated. Refreshing the
+account summary reads metadata and quota again; account access checks, provider
+launch, login and selection remain deliberate actions on Accounts.
+
+Workspace and session summaries reuse observations from Workbench and Sessions
+in the current window. No workspace or status cache is invented on disk. On a
+cold start there is no observed workspace or session progress. The existing
+remembered logical run ID can offer recovery, but does not establish progress.
+Choosing a worktree records its displayed metadata for Overview; activation
+remains separate. Project/worktree refresh, connection changes and stale
+worktree failures clear this selection. No repository is scanned on Overview.
+
+Session progress retains its route label, attempt, service freshness and local
+read time. It is explicitly an earlier observation on Overview. Questions and
+candidate/native validation appear only after the corresponding Sessions
+queries returned them for that same logical run and native attempt. Refreshing
+session status invalidates that extra evidence. Unknown questions never become
+an empty queue, and a successful service exit never becomes validation success.
+The overview does not claim that the independently selected account/workspace
+is bound to a session.
+
+**Open run &lt;ID&gt;** links to `#/sessions?run=<ID>`. Sessions pins that exact ID
+ahead of another remembered selection and waits for **Connect route** before
+issuing list/status requests. Opening Overview never connects WSL/SSH, opens
+Orca, launches a provider, signs in, or probes account access. Account authority
+availability and metadata reads continue through their existing commands.
+
+Keyboard navigation includes a skip-to-content link, visible focus and native
+links/buttons/selects. The overview stacks at narrower widths; navigation uses
+a scrollable row below desktop width. No native window size policy was changed.
+The parent integration is responsible for Windows window-title and runtime
+verification. Frontend tests use mocked IPC only.
+
 Provider account management remains on **Accounts**; persistent Linux runs use
 **[Sessions](SESSIONS.md)**. These routes retain separate native state. Workbench
 discovery and connection do not depend on native provider account authority.

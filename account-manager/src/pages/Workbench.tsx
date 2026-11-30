@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { OverviewContext } from '@/App'
 import './Workbench.css'
 import PageHeader from '@/components/PageHeader'
 import DailyControls, { handoffs } from '@/components/WorkbenchDaily'
@@ -72,6 +73,7 @@ function errorMessage(cause: unknown): string {
 }
 
 export default function Workbench() {
+  const { setWorkspace } = useContext(OverviewContext)
   const [runtimes, setRuntimes] = useState<OrcaRuntime[]>([])
   const [runtimeId, setRuntimeId] = useState('')
   const [loading, setLoading] = useState(true)
@@ -133,6 +135,7 @@ export default function Workbench() {
 
   function clearTrees() {
     setDaily(null)
+    setWorkspace(null)
     setTrees([])
     setTreeHandle('')
   }
@@ -430,6 +433,13 @@ export default function Workbench() {
                   const handle = event.target.value
                   setTreeHandle(handle)
                   setDaily(null)
+                  const project = projects.find(
+                    (item) => item.handle === projectHandle,
+                  )
+                  const tree = trees.find(
+                    (item) => item.handle === handle,
+                  )
+                  setWorkspace(project && tree ? { project, tree } : null)
                   setNotice(null)
                   if (handle)
                     void perform('Loading activity…', () =>

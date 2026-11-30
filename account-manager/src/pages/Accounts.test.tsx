@@ -105,7 +105,7 @@ describe('Accounts page', () => {
       ).toBeVisible()
       expect(screen.getByRole('combobox', { name: 'Provider' })).toBeDisabled()
 
-      await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+      await user.click(screen.getByRole('link', { name: 'Overview' }))
       await user.click(
         await screen.findByRole('link', {
           name: 'Manage Claude Code accounts',
@@ -753,7 +753,7 @@ describe('Accounts page', () => {
       screen.getByRole('button', { name: 'Cancel sign-in' }),
     ).toBeInTheDocument()
 
-    await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+    await user.click(screen.getByRole('link', { name: 'Overview' }))
     expect(
       screen.getByText(/Signing in to Codex CLI as unfinished/),
     ).toBeInTheDocument()

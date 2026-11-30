@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import Workbench from '@/pages/Workbench'
+import Dashboard from '@/pages/Dashboard'
 
 const desktop = { running: true, reachable: true, window: 'available' }
 const runtime = { id: 'windows-user-install', label: 'Installed Orca' }
@@ -118,14 +119,23 @@ describe('Workbench', () => {
   })
 
   it('is navigable through the normal sidebar and invokes only typed handles', async () => {
-    stub()
+    stub({
+      list_providers: () => [],
+      list_accounts: () => [],
+      list_quota: () => [],
+      account_authority_state: () => ({
+        state: 'ready',
+        message: 'Account authority is ready.',
+        checkGeneration: 1,
+      }),
+    })
     const user = userEvent.setup()
     const router = createMemoryRouter([
       {
         path: '/',
         element: <App />,
         children: [
-          { index: true, element: <p>Home</p> },
+          { index: true, element: <Dashboard /> },
           { path: 'workbench', element: <Workbench /> },
         ],
       },
@@ -156,6 +166,17 @@ describe('Workbench', () => {
     expect(
       screen.getByText(/MACO retains run admission and publication ownership/),
     ).toBeVisible()
+    const worktreeReads = vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === 'workbench_worktrees').length
+    await user.click(screen.getByRole('link', { name: 'Overview' }))
+    expect(await screen.findByText('Daily controls · daily')).toBeVisible()
+    expect(screen.getByText(tree.path)).toBeVisible()
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([name]) => name === 'workbench_worktrees'),
+    ).toHaveLength(worktreeReads)
   })
 
   it('has actionable missing-runtime and empty-project states', async () => {

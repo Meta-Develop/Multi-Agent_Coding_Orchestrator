@@ -90,6 +90,31 @@ beforeEach(() => {
 })
 
 describe('Sessions operator workflow', () => {
+  it('opens the exact offered run instead of a different remembered run, and waits for connection', async () => {
+    localStorage.setItem('maco.sessions.v1.selected', OTHER)
+    render(
+      <MemoryRouter initialEntries={[`/sessions?run=${ID}`]}>
+        <Sessions />
+      </MemoryRouter>,
+    )
+    await screen.findByRole('option', { name: 'Remote SSH · maco-workbench' })
+    expect(screen.getByText(/Pinned logical run:/)).toHaveTextContent(ID)
+    expect(requests()).toEqual([])
+    const user = userEvent.setup()
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      ROUTE.handle,
+    )
+    await user.click(screen.getByRole('button', { name: 'Connect route' }))
+    await screen.findByRole('article', { name: 'Session details' })
+    expect(requests()).toEqual([
+      { command: 'list' },
+      { command: 'status', run_id: ID },
+    ])
+    expect(requests()).not.toContainEqual({ command: 'status', run_id: OTHER })
+    expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
+  })
+
   it('only discovers on mount, including a remembered WSL route, and sends only its handle after explicit connection', async () => {
     const user = userEvent.setup()
     vi.mocked(invoke).mockImplementation(async (name, args) => {
@@ -249,7 +274,7 @@ describe('Sessions operator workflow', () => {
   it('adds the Sessions navigation and retains the existing links', () => {
     render(<Sidebar />, { wrapper: MemoryRouter })
     for (const label of [
-      'Dashboard',
+      'Overview',
       'Workbench',
       'Accounts',
       'Providers',
