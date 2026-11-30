@@ -6,6 +6,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "workbench_inbox.rs"]
+mod inbox;
+pub use inbox::ProjectInbox;
+
 #[path = "workbench_daily.rs"]
 mod daily;
 #[path = "workbench_process.rs"]
@@ -54,14 +58,14 @@ pub struct RuntimeChoice {
 }
 
 #[derive(Clone)]
-struct Runtime {
-    choice: RuntimeChoice,
-    executable: PathBuf,
+pub(crate) struct Runtime {
+    pub(crate) choice: RuntimeChoice,
+    pub(crate) executable: PathBuf,
 }
 
 // The webview selects an opaque installation ID, never an executable, remote
 // environment, user-data profile, argument vector, URL, or command string.
-fn installed_runtimes() -> Vec<Runtime> {
+pub(crate) fn installed_runtimes() -> Vec<Runtime> {
     #[cfg(windows)]
     {
         let Some(base) = std::env::var_os("LOCALAPPDATA") else {
@@ -136,6 +140,24 @@ pub enum EnterAction {
 pub struct Handoff {
     pub activated: bool,
     pub desktop: DesktopStatus,
+}
+
+/// These destinations are manual first-party panels in 1.4.282. Opening the
+/// verified workspace is the entire native action; no bot/automation RPC runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ManagementDestination {
+    Bots,
+    Automations,
+    Notifications,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagementHandoff {
+    destination: ManagementDestination,
+    #[serde(flatten)]
+    handoff: Handoff,
 }
 
 #[derive(Deserialize)]
@@ -306,13 +328,14 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 // Private, typed operations are the entire execution vocabulary.
 #[derive(Debug, PartialEq, Eq)]
-enum Operation {
+pub(crate) enum Operation {
     Version,
     Status,
     OpenOrca,
     Projects,
     Worktrees(String),
     Enter(String),
+    Accounts(crate::orca_accounts::Operation),
     DailyList(daily::Kind, String),
     DailyCreate(DailyAction, String),
     TerminalSwitch(String),
@@ -347,6 +370,7 @@ impl Operation {
                 "--focus".into(),
             ],
             Self::Version => return vec!["--version".into()],
+            Self::Accounts(operation) => return operation.args(),
             Self::Status => vec!["status".into()],
             Self::OpenOrca => unreachable!("operator desktop handoff has no CLI argv"),
             Self::Projects => vec!["repo".into(), "list".into()],
@@ -367,10 +391,10 @@ impl Operation {
         args
     }
 }
-trait Cli: Send {
+pub(crate) trait Cli: Send {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>>;
 }
-struct NativeCli;
+pub(crate) struct NativeCli;
 impl Cli for NativeCli {
     fn run(&mut self, executable: &Path, operation: Operation) -> Result<Vec<u8>> {
         process::run(executable, &operation)
@@ -400,6 +424,20 @@ impl Default for Service {
     }
 }
 impl Service {
+    pub fn management(
+        &mut self,
+        worktree_handle: &str,
+        destination: ManagementDestination,
+    ) -> Result<ManagementHandoff> {
+        // Reuse exact instance validation and the explicit desktop gate. The
+        // pinned CLI has no scoped bot list or external settings-panel opener.
+        let handoff = self.enter_action(worktree_handle, EnterAction::OpenOrca)?;
+        Ok(ManagementHandoff {
+            destination,
+            handoff,
+        })
+    }
+
     pub fn runtimes(&mut self) -> Vec<RuntimeChoice> {
         self.runtimes = installed_runtimes();
         self.runtimes.iter().map(|r| r.choice.clone()).collect()

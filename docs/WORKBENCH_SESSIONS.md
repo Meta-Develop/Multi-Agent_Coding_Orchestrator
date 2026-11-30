@@ -14,6 +14,148 @@ owned by that UID, mode `0700`; files must be single-link regular files, mode
 not an isolation boundary against other processes with the same UID. Do not
 expose its configuration flags or stdin to an unauthenticated remote caller.
 
+## First use on an already installed Linux / WSL MACO
+
+Use the first-party `maco-workbench.pyz` package from a reviewed MACO build,
+stored **outside the project you intend to bind**. It contains the service and
+preparation entry, uses only Python's standard library, and needs no global
+wrapper, shell profile edit, `~/.local/bin` PATH change or sudo. Preparation is
+an explicit operator action; connecting or listing in Sessions never prepares a
+project. This initial route binds one exact project per Linux user.
+
+Package maintainers can produce the reproducible artifact from a trusted MACO
+source checkout with:
+
+```bash
+/usr/bin/python3 -I /trusted/maco/scripts/workbench-package.py /home/operator/downloads/maco-workbench.pyz
+```
+
+This is a build operation, not installation. `scripts/workbench-SOURCE.json`
+binds the **current combined service** by Git blob and SHA-256. The archive includes
+that manifest and `provenance.json`, with the actual entry/service/manifest digests.
+The older `3430b960ad9c4e2a1e4340a4bb9b401dde06257f` implementation is recorded only
+as `derived_from`; its digest does not describe this service. The current service
+emits `service_identity` and enforces expected service IDs and partial persistence.
+The builder refuses changed service bytes until the checked-in SOURCE binding is
+reviewed and updated. UTF-8 source is normalized from CRLF to LF before packaging,
+so clean Windows checkouts reproduce the exact canonical Git service bytes.
+The package has no runtime dependency on Git, a checkout, or a patch file for its
+own code. These hashes are provenance rather than signatures; obtain the artifact
+through the same trusted distribution channel as MACO.
+
+In the existing ordinary Linux user session, inspect the exact project and
+installed executable (replace all example paths and scope):
+
+```bash
+/usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare \
+  --repo /home/operator/projects/project \
+  --github-repo Example/Project --maco /usr/local/bin/maco
+```
+
+This is an actual **read-only dry setup**. It verifies an exact physical Git
+worktree root and its Git directory, every configured/effective `origin` URL
+against the explicit GitHub scope, the installed MACO identity and help contract,
+fixed distro tools, private `/run/user/<uid>`, reachable systemd user manager,
+and existing `Linger=yes`. Remote verification is local Git configuration
+verification, with no network/authentication attempt. It executes only fixed Git
+queries, installed MACO help, and existing systemd/login queries. Git receives a
+clean environment, disabled hooks/fsmonitor, and no optional locks. Project
+scripts, hooks, filters, startup files and project copies of the entry are never
+run by preparation.
+
+The JSON preview gives the exact repo, GitHub scope, installed MACO, user entry,
+configuration, persistent data/runtime paths and a `prepare-<digest>` preview ID.
+Review those values, then repeat the **same command** with
+`--confirm prepare-<the exact digest>`. Only this explicit matching confirmation
+writes setup. A changed executable, repository identity, configuration, package
+or fixed tool invalidates confirmation. A successful duplicate confirmation
+returns `prepared:true,writes:false`, preserving existing files and identities.
+
+Confirmation creates the following under the **passwd account's physical home**
+(not an arbitrary HOME/XDG or webview-supplied install directory):
+
+| Path under `~/.local/share/maco/workbench/` | Purpose |
+| --- | --- |
+| `entry.pyz` | Private copy of the verified first-party package; invoked with fixed system Python. |
+| `prepared.json` | Private exact repository, UID, directory, installed MACO, config and package binding. |
+| `machine-global.json` | Generated private version 1 config, unless an existing config was explicitly selected. |
+| `state/` | Persistent Sessions registry and receipts, initialized against the verified repository. |
+| `claims/` | Persistent machine-global claims state for the generated config. |
+| `runtime/` | Persistent declared runtime/output-staging root for the generated config. |
+
+New directories are `0700`; files are single-link `0600` regular files. All are
+outside the selected worktree, survive client disconnects and retain their paths
+across logins. MACO's native process containment also requires the existing
+private `/run/user/<uid>`; this entry does not create or manage that OS directory.
+The generated runtime root is a declared machine-global staging root, separate
+from systemd's own runtime directory. Setup neither starts a model nor promises
+provider admission: existing MACO account, containment, runtime and branch gates
+still decide subsequent task execution. Guarded apply remains unconfigured.
+
+If a default `~/.config/maco/machine-global.json` (or configured XDG default)
+already exists, preparation refuses to silently establish another domain. Select
+the reviewed installed config and its exact declared runtime root explicitly:
+
+```bash
+/usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare \
+  --repo /home/operator/projects/project \
+  --github-repo Example/Project --maco /usr/local/bin/maco \
+  --machine-global-config /home/operator/.config/maco/machine-global.json \
+  --machine-global-runtime-root-id runtime
+```
+
+Review and confirm this preview in the same way. The existing config is pinned
+in place, never copied, rewritten or reformatted. Its declared roots must already
+exist privately, without symlinks, outside and non-overlapping with the project
+or each other. Preparation checks the config schema and filesystem layout;
+native MACO still authenticates its durable claim state when used. The adapter's
+own state remains in its user directory. Replacements, alternate bindings,
+unsafe existing permissions, hardlinks, symlinks and incomplete data fail closed;
+setup never fixes their permissions or deletes state to force a retry. An
+interrupted partial write or an already initialized but unpublished state domain
+requires explicit operator reconciliation, not automatic replacement. Preserve
+all receipts and existing units. There is no implicit rebind or upgrade command.
+
+The Windows Sessions WSL transport invokes the selected registered distro via
+the system `wsl.exe`, then fixed `/usr/bin/python3 -I` with the first-party native
+dispatch source. It first preserves an existing trusted
+`maco-workbench-session` wrapper in that distro's installed PATH. Its result,
+including a nonzero exit, is final; a broken or unsafe wrapper does not fall back
+to a different binding. With no wrapper, dispatch opens the fixed private
+passwd-home `entry.pyz` without following symlinks and executes that exact open
+file. This works when `~/.local/bin` is absent from `wsl --exec` PATH. No login
+shell, default-distro fallback, renderer executable, or arbitrary setup flags are
+used. SSH continues to use the existing `maco-workbench` alias and wrapper with
+its existing strict SSH options.
+
+For a terminal-based operator workflow, the dry setup above can also be requested
+directly from Windows using an independently obtained persistent package:
+
+```text
+wsl.exe --distribution MACO --exec /usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare --repo /home/operator/projects/project --github-repo Example/Project --maco /usr/local/bin/maco
+```
+
+Explicit confirmation must run in that same distro as the same ordinary user.
+Then choose that WSL distro in Sessions and connect. For an independent read-only
+check in its Linux terminal:
+
+```bash
+printf '%s\n' '{"version":1,"command":"list"}' | \
+  /usr/bin/python3 -I "$HOME/.local/share/maco/workbench/entry.pyz"
+```
+
+Confirmation initializes the persistent service nonce as well as the registry.
+The first real list returns the same service ID as confirmation. A request with a
+different `expected_service_id` is refused before dispatch.
+
+List reads the configured repository's saved filesystem identities and existing
+snapshots, without Git, systemd, MACO, a network call or model launch. It neither
+initializes a different project nor updates repository contents. Missing tools,
+missing user manager/runtime directory, disabled linger, inaccessible files and
+changed bindings are refusals. Preparation does not enable linger, reconfigure
+WSL/systemd/host security or authentication, install into host root, import
+credentials, publish, or change the user manager's environment.
+
 ## Operator configuration
 
 Use Python 3.9+ on Linux with installed `/usr/bin/git`, `/usr/bin/systemctl`,

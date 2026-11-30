@@ -1127,11 +1127,39 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["error"]["code"], "invalid_assignment")
 
     def test_final_response_is_bounded_by_encoded_bytes(self):
-        with patch.object(SESSION.Service, "dispatch", return_value={"text": "日" * (SESSION.MAX_BYTES // 2)}):
-            code, response = self.request("list")
+        self.assertEqual(SESSION.MAX_BYTES, 1024 * 1024)
+        # Keep dispatch and its durable identity setup on the production path.
+        # Only replace the listing payload to reach the final envelope limit.
+        # canonical() escapes each Japanese character as six ASCII bytes.
+        payload = {"text": "日" * (SESSION.MAX_BYTES // 8)}
+        with patch.object(SESSION.Service, "listing", return_value=payload) as listing:
+            code, success = self.request("list")
+            listing.assert_called_once_with({"version": 1, "command": "list"})
+        self.assertEqual(code, 0, success)
+        self.assertTrue(success["ok"])
+        self.assertEqual(success["result"], payload)
+        self.assertRegex(success["service_id"], r"^s-[0-9a-f]{64}$")
+        self.assertLessEqual(len((SESSION.canonical(success) + "\n").encode()), SESSION.MAX_BYTES)
+        identity_path = self.state / "service-identity.json"
+        identity_bytes = identity_path.read_bytes()
+        self.assertRegex(json.loads(identity_bytes)["nonce"], r"^[0-9a-f]{32}$")
+        payload = {"text": "日" * (SESSION.MAX_BYTES // 2)}
+        # Source character count fits; serialized bytes exceed the 1 MiB cap.
+        self.assertLess(len(payload["text"]), SESSION.MAX_BYTES)
+        self.assertGreater(len(SESSION.canonical(payload).encode()), SESSION.MAX_BYTES)
+        with patch.object(SESSION.Service, "listing", return_value=payload) as listing:
+            code, response = self.request("list", expected_service_id=success["service_id"])
+            listing.assert_called_once_with({"version": 1, "command": "list"})
         self.assertEqual(code, 1, response)
+        self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "output_limit")
         self.assertLess(len(SESSION.canonical(response).encode()), SESSION.MAX_BYTES)
+        self.assertLessEqual(len((SESSION.canonical(response) + "\n").encode()), SESSION.MAX_BYTES)
+        # The minimal overflow envelope intentionally carries no binding.
+        self.assertNotIn("service_id", response)
+        self.assertEqual(identity_path.read_bytes(), identity_bytes)
+        self.assertEqual(self.request("list")[1]["service_id"], success["service_id"])
+        self.assertEqual(self.host.calls, [])
 
     def test_duplicate_json_keys_rejected_without_os_commands(self):
         output = io.StringIO()

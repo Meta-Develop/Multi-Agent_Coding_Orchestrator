@@ -135,6 +135,89 @@ fn connects_lists_and_enters_only_the_retained_local_instance() {
 }
 
 #[test]
+fn management_is_only_an_explicit_verified_workspace_handoff() {
+    for destination in [
+        ManagementDestination::Bots,
+        ManagementDestination::Automations,
+        ManagementDestination::Notifications,
+    ] {
+        let mut service = service(vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (Operation::Status, status(Some("available"))),
+            (
+                Operation::Enter(format!("wt2:local:{IDENTITY}")),
+                json(
+                    serde_json::json!({"result":{"worktreeId":"repo-1::C:/code/tree","activated":true}}),
+                ),
+            ),
+            (Operation::Status, status(Some("available"))),
+        ]);
+        let connection = service.connect("installed").unwrap();
+        let trees = service.worktrees(&connection.projects[0].handle).unwrap();
+        let result = service.management(&trees[0].handle, destination).unwrap();
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["activated"], true);
+        assert_eq!(value["desktop"]["window"], "available");
+        assert_eq!(
+            value["destination"],
+            serde_json::to_value(destination).unwrap()
+        );
+        assert_eq!(value.as_object().unwrap().len(), 3);
+        // FakeCli accepts only the fixed listed steps. No inventory, pair,
+        // schedule, bot lifecycle, connector, account, or send is dispatched.
+    }
+    for unsupported in [
+        "pair",
+        "run",
+        "enable",
+        "create",
+        "delete",
+        "send",
+        "orca://settings/bots",
+    ] {
+        assert!(
+            serde_json::from_value::<ManagementDestination>(serde_json::json!(unsupported))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn management_refuses_recreated_selection_and_blocked_desktop() {
+    for recreated in [true, false] {
+        let mut extra = vec![
+            (list_op(), trees(vec![tree(IDENTITY, "local")])),
+            (
+                list_op(),
+                trees(vec![tree(
+                    if recreated { "new-instance" } else { IDENTITY },
+                    "local",
+                )]),
+            ),
+        ];
+        if !recreated {
+            extra.push((Operation::Status, status(Some("blocked"))));
+        }
+        let mut service = service(extra);
+        let connection = service.connect("installed").unwrap();
+        let trees = service.worktrees(&connection.projects[0].handle).unwrap();
+        let failure = service
+            .management(&trees[0].handle, ManagementDestination::Bots)
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.code,
+            if recreated {
+                "staleSelection"
+            } else {
+                "desktopBlocked"
+            }
+        );
+    }
+}
+
+#[test]
 fn rejects_webview_selectors_and_invalidates_handles_on_refresh() {
     let mut service = service(vec![
         (list_op(), trees(vec![tree(IDENTITY, "local")])),
@@ -790,6 +873,9 @@ fn canonical_stored_drive_path_can_reuse_id_without_retargeting() {
 
 #[path = "workbench_daily_tests.rs"]
 mod daily_tests;
+
+#[path = "workbench_inbox_tests.rs"]
+mod inbox_tests;
 
 #[test]
 fn catalog_fixture_rejects_every_unexpected_operation() {

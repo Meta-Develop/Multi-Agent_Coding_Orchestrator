@@ -9,6 +9,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -795,6 +796,301 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(self.correction_request("correction", run_id=self.run["run_id"], assignment_id="worker-1",
                                       request_id="correct", text="fix")[1]["error"]["code"], "native_unsupported")
         self.assertFalse(self.calls("steer", "submit"))
+
+
+@unittest.skipUnless(sys.platform == 'linux' and os.getuid() != 0, 'non-root Linux operator tests')
+class InboxRevisionTests(unittest.TestCase):
+    request = ActionTests.request
+    start = ActionTests.start
+    db = ActionTests.db
+    prepare = ActionTests.prepare
+    calls = ActionTests.calls
+
+    def setUp(self):
+        ActionTests.setUp(self)
+        # These are protocol fixtures; existing session tests cover real fsync.
+        self.fsync.side_effect = lambda _: None
+        self.prepare()
+        # Native InboxScanReport/InboxItem DTOs (src/inbox.rs), including the
+        # deliberate public_repo_path() marker rather than the invocation root.
+        snapshot = {
+            'version': 2, 'provider': 'github', 'repository_host': 'github.com',
+            'repository_selector': 'example/project', 'repository_identity': '1' * 64,
+            'kind': 'pull_request', 'number': 12, 'source_key': 'github_pr:12',
+            'updated_at': '2026-11-30T00:00:00Z', 'state': 'OPEN',
+            'head_oid': 'b' * 40, 'base_oid': 'a' * 40,
+            'content_digest': '2' * 64, 'action_revision_digest': '3' * 64}
+        # Native deterministic_digest: stable_checksum(domain + ordered DTO JSON).
+        snapshot['digest'] = 'maco-v1-024dd1094518572e4a5656a63e2a5dda-620'
+        self.item = {'item_id': 'pr-12', 'source_key': 'github_pr:12',
+            'kind': 'pull_request', 'title': 'Repair failed check', 'source_snapshot': snapshot,
+            'pull_request': {'number': 12, 'title': 'Repair failed check', 'labels': [],
+                'updated_at': snapshot['updated_at'], 'head_ref': 'maco/fix', 'base_ref': 'main',
+                'is_draft': False, 'source_trust': 'trusted_target_repository',
+                'head_repository': 'example/project', 'changed_files': ['src/lib.rs'],
+                'checks': [{'name': 'unit', 'status': 'completed', 'conclusion': 'failure', 'summary': 'unit failed'}],
+                'review_feedback': {'requested_changes': False, 'reviewer_logins': [], 'summaries': []},
+                'body_summary': '', 'body_truncated': False},
+            'privacy': {'safe': True, 'reasons': [], 'redactions': {'total_replacements': 0, 'by_label': {}},
+                'body_summary': '', 'body_truncated': False},
+            'duplicate': {'duplicate': False, 'key': 'github_pr:12'}, 'selected': True}
+        self.scan_report = {'version': 1, 'repo': '.', 'action_policy': 'github',
+            'success': True, 'refused': False, 'github_enabled': True,
+            'permission_mode': 'github_read', 'refusals': [], 'candidate_count': 1,
+            'selected_count': 1, 'items': [self.item],
+            'next_action': 'run maco inbox run with a stable run id'}
+        self.repo_info = {'id': 99, 'full_name': 'example/project', 'permissions': {'push': True}, 'default_branch': 'main'}
+        self.pr = {'number': 12, 'state': 'open', 'merged': False, 'draft': False,
+                   'base': {'repo': {'id': 99}}, 'head': {'repo': {'id': 99}, 'sha': 'b' * 40, 'ref': 'maco/fix'}}
+        self.branch_info = {'name': 'maco/fix', 'protected': False, 'commit': {'sha': 'b' * 40}}
+        self.checks = {'total_count': 1, 'check_runs': [{'id': 321, 'head_sha': 'b' * 40, 'status': 'completed',
+                        'conclusion': 'failure', 'name': 'PRIVATE PROVIDER', 'details_url': 'https://evil.invalid/execute'}]}
+        self.scan_permission = 'github_read'
+        original = self.host.respond
+
+        def respond(argv):
+            def result(value, code=0):
+                return subprocess.CompletedProcess(argv, code, (value if isinstance(value, str) else json.dumps(value)).encode())
+            if argv == [str(self.maco), '--help']:
+                return result('Commands:\n  inbox  read\n  supervise  runs\n  merge  gates\n  steer  steer\n  agents  agents\n')
+            if argv[0] == str(self.maco) and argv[1:3] == ['inbox', 'scan']:
+                self.assertEqual(argv[3:], ['--github', '--permission', 'github_read', '--repo', str(self.repo), '--json'])
+                return result(dict(self.scan_report, permission_mode=self.scan_permission))
+            if argv[0] == '/usr/bin/gh':
+                self.assertEqual(argv[1:7], ['api', '--hostname', 'github.com', '--method', 'GET', argv[-1]])
+                prefix = 'repos/example/project'
+                endpoint = argv[-1]
+                if endpoint == prefix: return result(self.repo_info)
+                if endpoint == prefix + '/pulls/12': return result(self.pr)
+                if endpoint == prefix + '/branches/maco%2Ffix': return result(self.branch_info)
+                if endpoint == prefix + '/commits/' + 'b' * 40 + '/check-runs?per_page=100': return result(self.checks)
+                self.fail('Unexpected endpoint: ' + endpoint)
+            return original(argv)
+        self.host.respond = respond
+
+    def scan(self):
+        code, result = self.request('inbox_scan', project_path=str(self.repo))
+        self.assertEqual(code, 0, result)
+        return result['result']['items'][0]
+
+    def revision(self, row, key='rev-1', **extra):
+        return self.request('inbox_revision', **dict(dict(project_path=str(self.repo),
+                            observation_id=row['observation_id'], request_id=key), **extra))
+
+    def write_state(self, name, value, limit=SESSION.MAX_STATE):
+        # New Path.write_text files inherit umask (0644 under hosted 022).
+        # Use the real atomic writer so semantic refusals see valid private state.
+        store = SESSION.Store(str(self.state))
+        try:
+            store.write(name, value, limit)
+            self.assertEqual(store.read(name, limit), value)
+        finally:
+            store.close()
+        info = (self.state / name).lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertLessEqual(info.st_size, limit)
+        self.assertFalse(list(self.state.glob('.new-*')))
+
+    def test_exact_bound_read_and_click_uses_normal_admission_not_remote_update(self):
+        row = self.scan()
+        self.assertTrue(row['requestable'], row)
+        self.assertEqual((row['run_id'], row['native_run_id'], row['attempt'], row['assignment_id']),
+                         (self.run['run_id'], self.run['run_id'], 1, 'worker-1'))
+        self.assertEqual(row['checks'], [{'id': 321, 'conclusion': 'failure'}])
+        self.assertEqual(len(self.host.submissions), 1)
+        code, result = self.revision(row)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result['result']['state'], 'submitted_unconfirmed')
+        self.assertEqual(result['result']['run']['state'], 'running')
+        launch = self.host.submissions[-1]
+        self.assertIn('supervise', launch)
+        self.assertIn('--from-goal', launch)
+        self.assertNotIn('--runtime', launch)
+        self.assertFalse(self.calls('inbox', 'resume-repair'))
+        self.assertFalse(self.calls('steer', 'submit'))
+        self.assertFalse(self.calls('merge', 'apply'))
+        for argv in self.host.calls:
+            self.assertFalse(any('evil.invalid' in a for a in argv))
+
+    def test_native_public_repo_marker_is_exact_and_inventory_shape_is_required(self):
+        self.assertTrue(self.scan()['requestable'])
+        original = copy.deepcopy(self.scan_report)
+        for patch in [
+            {'repo': str(self.repo)}, {'repo': '/unrelated'}, {'repo': './'},
+            {'repo': '../project'}, {'repo': None}, {'version': True},
+            {'refusals': None}, {'candidate_count': 0}, {'candidate_count': True},
+            {'selected_count': 0}, {'items': [None]},
+            {'items': [dict(self.item, source_snapshot=[])]},
+            {'items': [dict(self.item, pull_request=None)]},
+            {'items': [dict(self.item, selected=1)]},
+            {'action_policy': 'fake'}, {'next_action': None},
+        ]:
+            with self.subTest(patch=patch):
+                self.scan_report = dict(original, **patch)
+                code, response = self.request('inbox_scan', project_path=str(self.repo))
+                self.assertEqual(code, 1, response)
+                self.assertEqual(response['error']['code'], 'ci_read_unavailable')
+        self.scan_report = original
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_revision_service_identity_is_checked_before_any_host_command(self):
+        code, scan = self.request('inbox_scan', project_path=str(self.repo))
+        self.assertEqual(code, 0, scan)
+        row = scan['result']['items'][0]
+        identity = scan['service_id']
+        self.assertRegex(identity, r'^s-[0-9a-f]{64}$')
+        before = list(self.host.calls)
+        for foreign in ('unsafe', 's-' + '0' * 64):
+            code, response = self.revision(row, expected_service_id=foreign)
+            self.assertEqual(code, 1, response)
+            self.assertEqual(response['error']['code'], 'service_mismatch')
+            self.assertEqual(response['service_id'], identity)
+            self.assertEqual(self.host.calls, before)
+        code, response = self.revision(row, expected_service_id=identity)
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response['service_id'], identity)
+        self.assertEqual(response['result']['observation_id'], row['observation_id'])
+        self.assertEqual(len(self.host.submissions), 2)
+
+    def test_replay_new_request_id_and_transport_failure_never_repeat_dispatch(self):
+        row = self.scan()
+        self.host.timeout_after_submission = True
+        self.assertEqual(self.revision(row)[1]['error']['code'], 'command_timeout')
+        self.pr['head']['sha'] = 'd' * 40  # Replay reconciles old reservation, not a new head.
+        code, first = self.revision(row)
+        self.assertEqual(code, 0, first)
+        code, second = self.revision(row, 'rev-2')
+        self.assertEqual(code, 0, second)
+        self.assertEqual(first['result']['run']['run_id'], second['result']['run']['run_id'])
+        self.assertEqual(len(self.host.submissions), 2)  # original + one revision
+
+    def test_stale_check_head_permissions_protection_and_owner_refuse_before_submission(self):
+        for change, expected in [
+            (lambda: self.pr['head'].update(sha='d' * 40), 'ci_stale_head'),
+            (lambda: self.checks['check_runs'][0].update(head_sha='d' * 40), 'ci_identity_mismatch'),
+            (lambda: self.repo_info['permissions'].update(push=False), 'ci_permission_denied'),
+            (lambda: self.branch_info.update(protected=True), 'ci_protected_ref'),
+            (lambda: self.repo_info.pop('default_branch'), 'ci_protected_ref'),
+            (lambda: self.checks.update(total_count=101), 'ci_read_unavailable'),
+        ]:
+            saved = copy.deepcopy((self.pr, self.repo_info, self.branch_info, self.checks))
+            row = self.scan()
+            change()
+            response = self.revision(row)[1]
+            self.assertEqual(response['error']['code'], expected, response)
+            self.assertFalse(self.scan()['requestable'])
+            self.pr, self.repo_info, self.branch_info, self.checks = saved
+        row = self.scan()
+        self.final['publishable'] = False
+        self.assertEqual(self.revision(row)[1]['error']['code'], 'ci_ownership_unavailable')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_github_read_failure_has_an_explicit_unavailable_reason(self):
+        original = self.host.respond
+        def unavailable(argv):
+            if argv[0] == '/usr/bin/gh':
+                raise SESSION.Refusal('command_unavailable', 'PRIVATE PROVIDER')
+            return original(argv)
+        self.host.respond = unavailable
+        row = self.scan()
+        self.assertFalse(row['requestable'])
+        self.assertEqual(row['reason'], 'ci_read_unavailable')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_cross_workspace_unknown_fields_and_unverified_backend_mode(self):
+        row = self.scan()
+        response = self.revision(row, project_path='/other/workspace')[1]
+        self.assertEqual(response['error']['code'], 'repository_mismatch')
+        self.assertEqual(self.revision(row, text='execute this')[1]['error']['code'], 'invalid_request')
+        self.assertEqual(self.revision(dict(row, observation_id='ci-' + '0' * 64))[1]['error']['code'], 'ci_unknown_observation')
+        self.scan_permission = 'github_full'
+        response = self.request('inbox_scan', project_path=str(self.repo))[1]
+        self.assertEqual(response['error']['code'], 'ci_read_unavailable')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_source_attempt_change_and_opaque_workspace_copy_are_refused(self):
+        row = self.scan()
+        binding_path = self.state / (row['observation_id'] + '.json')
+        bound = json.loads(binding_path.read_text())
+        bound['owner']['attempt'] = 2
+        # A copied/tampered binding cannot keep its old digest identity.
+        self.write_state(binding_path.name, bound)
+        self.assertEqual(self.revision(row)[1]['error']['code'], 'ci_unknown_observation')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_attempt_generation_change_refuses_admission(self):
+        row = self.scan()
+        run_id = self.run['run_id']
+        saved = json.loads((self.state / (run_id + '.attempt-1.json')).read_text())
+        saved['number'] = 2
+        self.write_state(run_id + '.attempt-2.json', saved, SESSION.MAX_ATTEMPT)
+        self.write_state(run_id + '.head.json', {'attempt': 2}, SESSION.MAX_HEAD)
+        self.assertEqual(self.revision(row)[1]['error']['code'], 'ci_stale_owner')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_explicit_operator_windows_root_mapping_is_pinned_and_workspace_scoped(self):
+        self.state = self.base / 'mapped-state'
+        self.argv += ['--state-dir', str(self.state), '--inbox-project-root', 'C:/code/project']
+        run = self.start(request_id='mapped-source')
+        final = copy.deepcopy(self.final)
+        final['run_id'] = run['run_id']
+        self.host.statuses[run['run_id']] = dict(self.host.statuses[self.run['run_id']], final_report=final)
+        code, response = self.request('inbox_scan', project_path='C:/code/project')
+        self.assertEqual(code, 0, response)
+        row = response['result']['items'][0]
+        self.assertTrue(row['requestable'], row)
+        self.assertEqual(response['result']['project_path'], 'C:/code/project')
+        self.assertEqual(self.request('inbox_scan', project_path='C:/code/other')[1]['error']['code'], 'repository_mismatch')
+        self.assertEqual(self.request('inbox_scan', project_path=str(self.repo))[1]['error']['code'], 'repository_mismatch')
+        code, response = self.request('inbox_revision', project_path='C:/code/project', observation_id=row['observation_id'], request_id='mapped-revision')
+        self.assertEqual(code, 0, response)
+        self.assertEqual(response['result']['project_path'], 'C:/code/project')
+        self.argv += ['--inbox-project-root', 'C:/code/other']
+        self.assertEqual(self.request('inbox_revision', project_path='C:/code/other', observation_id=row['observation_id'], request_id='mapped-revision')[1]['error']['code'], 'ci_unknown_observation')
+
+    def test_valid_digest_from_foreign_service_domain_cannot_admit(self):
+        row = self.scan()
+        bound = json.loads((self.state / (row['observation_id'] + '.json')).read_text())
+        bound['domain']['runtime_root_id'] = 'foreign'
+        foreign_id = 'ci-' + SESSION.digest(bound)
+        self.write_state(foreign_id + '.json', bound)
+        retained = json.loads((self.state / (foreign_id + '.json')).read_text())
+        self.assertEqual(foreign_id, 'ci-' + SESSION.digest(retained))
+        self.assertNotEqual(foreign_id, row['observation_id'])
+        self.assertEqual(self.revision(dict(row, observation_id=foreign_id))[1]['error']['code'], 'ci_unknown_observation')
+        self.assertEqual(len(self.host.submissions), 1)
+
+    def test_unsafe_observation_permissions_and_hardlinks_refuse_admission(self):
+        row = self.scan()
+        path = self.state / (row['observation_id'] + '.json')
+        original = path.read_bytes()
+        alias = self.base / 'observation-hardlink'
+        for unsafe in ('permissions', 'hardlink'):
+            with self.subTest(unsafe=unsafe):
+                if unsafe == 'permissions':
+                    path.chmod(0o644)
+                else:
+                    os.link(path, alias)
+                    self.assertEqual(path.stat().st_nlink, 2)
+                try:
+                    code, response = self.revision(row)
+                    self.assertEqual(code, 1, response)
+                    self.assertEqual(response['error']['code'], 'unsafe_state', response)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(len(self.host.submissions), 1)
+                finally:
+                    if unsafe == 'permissions':
+                        path.chmod(0o600)
+                    else:
+                        alias.unlink()
+
+    def test_ineligible_or_ambiguous_source_does_not_offer_revision(self):
+        self.final['assignment_traceability'].append(copy.deepcopy(self.final['assignment_traceability'][0]))
+        self.assertEqual(self.scan()['reason'], 'ci_ownership_unavailable')
+        self.assertEqual(len(self.host.submissions), 1)
 
 
 @unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MACO"), "set WORKBENCH_TEST_MACO to an existing native executable")

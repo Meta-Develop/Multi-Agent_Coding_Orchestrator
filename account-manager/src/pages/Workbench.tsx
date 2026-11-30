@@ -1,12 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { OverviewContext } from '@/App'
 import './Workbench.css'
 import PageHeader from '@/components/PageHeader'
+import ProjectInbox from '@/components/WorkbenchInbox'
 import DailyControls, { handoffs } from '@/components/WorkbenchDaily'
+import WorkbenchTemplates from '@/components/WorkbenchTemplates'
 import {
   workbenchConnect,
   workbenchDaily,
   workbenchDailyAction,
   workbenchEnter,
+  workbenchManagement,
   workbenchProjects,
   workbenchRuntimes,
   workbenchWorktrees,
@@ -74,6 +78,7 @@ function errorMessage(cause: unknown): string {
 }
 
 export default function Workbench() {
+  const { setWorkspace } = useContext(OverviewContext)
   const [runtimes, setRuntimes] = useState<OrcaRuntime[]>([])
   const [runtimeId, setRuntimeId] = useState('')
   const [loading, setLoading] = useState(true)
@@ -137,6 +142,7 @@ export default function Workbench() {
 
   function clearTrees() {
     setDaily(null)
+    setWorkspace(null)
     setTrees([])
     setTreeHandle('')
   }
@@ -276,7 +282,24 @@ export default function Workbench() {
   }
 
   async function handoff(destination: keyof typeof handoffs) {
-    const result = await workbenchEnter(treeHandle, 'openOrca')
+    let result
+    try {
+      result =
+        destination === 'bots' ||
+        destination === 'automations' ||
+        destination === 'notifications'
+          ? await workbenchManagement(treeHandle, destination)
+          : await workbenchEnter(treeHandle, 'openOrca')
+    } catch (cause) {
+      if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'staleSelection'
+      )
+        clearTrees()
+      throw cause
+    }
     if (!alive.current) return
     setDesktop(result.desktop)
     setNotice(
@@ -298,6 +321,7 @@ export default function Workbench() {
         retains run admission and publication ownership. Opening a worktree does
         not admit a MACO run or authorize publication.
       </p>
+      <WorkbenchTemplates />
       {error && (
         <p className="notice notice-danger mb-4" role="alert">
           {error}
@@ -432,6 +456,13 @@ export default function Workbench() {
             ))}
           </select>
           {projectHandle && (
+            <ProjectInbox
+              key={projectHandle}
+              projectHandle={projectHandle}
+              disabled={busy}
+            />
+          )}
+          {projectHandle && (
             <>
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-lg font-semibold">Worktrees</h2>
@@ -465,6 +496,11 @@ export default function Workbench() {
                   const handle = event.target.value
                   setTreeHandle(handle)
                   setDaily(null)
+                  const project = projects.find(
+                    (item) => item.handle === projectHandle,
+                  )
+                  const tree = trees.find((item) => item.handle === handle)
+                  setWorkspace(project && tree ? { project, tree } : null)
                   setNotice(null)
                   if (handle)
                     void perform('Loading activity…', () =>

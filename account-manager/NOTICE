@@ -25,6 +25,10 @@ Account switcher and quota display
 Portions adapted from Orca v1.4.282 (9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a),
 src/shared/agent-usage/display/usage-percentage-display.ts and the account
 switcher presentation in src/renderer/src/components/status-bar/accounts/.
+The saved-profile removal adapter follows the same version's official
+src/cli/specs/account.ts and src/cli/accounts/account-selection.ts contract.
+Removal confirmations describe its documented saved-credential and profile
+conversation-data effects; no upstream credential storage implementation is copied.
 https://github.com/stablyai/orca
 
 MIT License

@@ -59,6 +59,28 @@ body {
     sans-serif;
 }
 
+.skip-link {
+  position: fixed;
+  top: 0.5rem;
+  left: 0.5rem;
+  z-index: 50;
+  transform: translateY(-200%);
+  border: 2px solid var(--color-accent);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  padding: 0.5rem 0.75rem;
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+
+@media (max-width: 1024px) {
+  .app-page {
+    padding: 1rem;
+  }
+}
+
 @layer components {
   [data-provider='claude-code'] {
     --provider-color: var(--color-provider-claude-code);

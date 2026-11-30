@@ -940,6 +940,224 @@ class Actions:
         return self.evidence(run, action)
 
 
+class Inbox:
+    """Read-only CI observation; clicks admit a fixed corrective goal normally.
+
+    A URL or native attachment is never ownership. Only authenticated accepted
+    source reports in this operator state domain can bind a candidate head.
+    """
+    def __init__(self, service):
+        self.s = service
+        self.a = Actions(service)
+
+    def get(self, endpoint):
+        # endpoint is constructed below from validated identifiers, never a URL.
+        try:
+            code, raw = self.s.action_invoke([
+                "/usr/bin/gh", "api", "--hostname", "github.com", "--method", "GET", endpoint])
+        except Refusal:
+            raise Refusal("ci_read_unavailable", "Authenticated GitHub read command is unavailable.") from None
+        require(code == 0, "ci_read_unavailable", "Authenticated GitHub read is unavailable.")
+        try:
+            return decode(raw)
+        except (ValueError, Refusal):
+            raise Refusal("ci_read_unavailable", "GitHub returned invalid observation evidence.") from None
+
+    def scan(self):
+        code, help_text = self.s.action_invoke([self.s.args.maco, "--help"])
+        require(code == 0 and re.search(r"^  inbox\s", help_text, re.MULTILINE),
+                "native_unsupported", "Installed MACO does not advertise Inbox.")
+        _, report = self.a.native(["inbox", "scan", "--github", "--permission", "github_read"])
+        # InboxScanReport intentionally redacts the local root to public_repo_path()
+        # (src/inbox/part2.rs). The invocation still uses the exact verified root;
+        # this public marker is not a path to resolve or an alternate binding.
+        require(isinstance(report, dict) and type(report.get("version")) is int and report["version"] == 1
+                and report.get("repo") == "." and report.get("success") is True
+                and report.get("refused") is False and report.get("github_enabled") is True
+                and report.get("permission_mode") == "github_read"
+                and report.get("action_policy") in ("dry_run", "github")
+                and isinstance(report.get("next_action"), str)
+                and report.get("refusals") == [] and isinstance(report.get("items"), list)
+                and len(report["items"]) <= 100
+                and all(isinstance(item, dict) and type(item.get("selected")) is bool
+                        and item.get("kind") in ("issue", "pull_request")
+                        and isinstance(item.get("source_snapshot"), dict)
+                        and isinstance(item.get("issue" if item["kind"] == "issue" else "pull_request"), dict)
+                        for item in report["items"])
+                and type(report.get("candidate_count")) is int
+                and report["candidate_count"] == len(report["items"])
+                and type(report.get("selected_count")) is int
+                and report["selected_count"] == sum(item["selected"] for item in report["items"]),
+                "ci_read_unavailable", "Read-only Inbox permission or inventory is unavailable.")
+        return report["items"]
+
+    def observe(self, item):
+        snapshot, pr = item.get("source_snapshot", {}), item.get("pull_request", {})
+        repo = self.s.args.github_repo.casefold()
+        number, head = snapshot.get("number"), snapshot.get("head_oid")
+        require(snapshot.get("version") == 2 and snapshot.get("provider") == "github"
+                and snapshot.get("repository_host") == "github.com"
+                and isinstance(snapshot.get("repository_selector"), str)
+                and snapshot["repository_selector"].casefold() == repo
+                and snapshot.get("kind") == "pull_request" and snapshot.get("state") == "OPEN"
+                and type(number) is int and 0 < number <= 2147483647
+                and isinstance(head, str) and OID.fullmatch(head)
+                and pr.get("number") == number,
+                "ci_identity_mismatch", "PR observation is outside the bound repository or head.")
+        prefix = "repos/" + repo
+        repository_info = self.get(prefix)
+        require(repository_info.get("full_name", "").casefold() == repo
+                and type(repository_info.get("id")) is int and repository_info["id"] > 0
+                and repository_info.get("permissions", {}).get("push") is True,
+                "ci_permission_denied", "Backend repository permission does not allow revision intake.")
+        require(isinstance(repository_info.get("default_branch"), str) and bool(repository_info["default_branch"]),
+                "ci_protected_ref", "Repository default branch could not be verified.")
+        exact = self.get(prefix + "/pulls/" + str(number))
+        require(exact.get("number") == number and exact.get("state") == "open"
+                and exact.get("merged") is False and exact.get("draft") is False
+                and exact.get("base", {}).get("repo", {}).get("id") == repository_info["id"]
+                and exact.get("head", {}).get("repo", {}).get("id") == repository_info["id"]
+                and exact.get("head", {}).get("sha") == head,
+                "ci_stale_head", "PR head changed, closed, or belongs to a fork; refresh Inbox.")
+        branch = exact["head"].get("ref")
+        require(isinstance(branch, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", branch)
+                and all(p not in ("", ".", "..") for p in branch.split("/"))
+                and not branch.endswith(".lock"), "ci_protected_ref", "PR head ref is unverified.")
+        # Encode branch as a single fixed API path component; no redirects/URLs.
+        branch_info = self.get(prefix + "/branches/" + branch.replace("/", "%2F"))
+        require(branch_info.get("name") == branch and branch_info.get("protected") is False
+                and branch_info.get("commit", {}).get("sha") == head
+                and branch != repository_info.get("default_branch"),
+                "ci_protected_ref", "Protected, default, stale, or unverified PR head refs are refused.")
+        checks = self.get(prefix + "/commits/" + head + "/check-runs?per_page=100")
+        rows = checks.get("check_runs")
+        require(isinstance(rows, list) and type(checks.get("total_count")) is int
+                and checks["total_count"] == len(rows) and len(rows) <= 100,
+                "ci_read_unavailable", "Check inventory is incomplete.")
+        failures, seen = [], set()
+        for check in rows:
+            check_id = check.get("id")
+            require(type(check_id) is int and 0 < check_id <= 9007199254740991
+                    and check_id not in seen and check.get("head_sha") == head,
+                    "ci_identity_mismatch", "Check identity or SHA is invalid.")
+            seen.add(check_id)
+            if check.get("status") == "completed" and check.get("conclusion") in (
+                    "failure", "timed_out", "action_required", "startup_failure"):
+                failures.append({"id": check_id, "conclusion": check["conclusion"]})
+        require(failures, "ci_no_failure", "No completed failed check is verified at this head.")
+        # Close the multi-read race before retaining the observation.
+        latest = self.get(prefix + "/pulls/" + str(number))
+        require(latest.get("number") == number and latest.get("head", {}).get("sha") == head
+                and latest.get("head", {}).get("ref") == branch and latest.get("state") == "open"
+                and latest.get("draft") is False and latest.get("merged") is False
+                and latest.get("head", {}).get("repo", {}).get("id") == repository_info["id"]
+                and latest.get("base", {}).get("repo", {}).get("id") == repository_info["id"],
+                "ci_stale_head", "PR changed while checks were read; refresh Inbox.")
+        return {"repository": repo, "repository_id": repository_info["id"], "pr": number,
+                "head_sha": head, "branch": branch, "checks": sorted(failures, key=lambda c: c["id"])}
+
+    def owners(self, observation):
+        with self.s.store.lock(shared=True):
+            db = self.s.read_registry()
+        require(len(db["runs"]) <= 100, "ci_ownership_unavailable", "Owning run inventory exceeds the bounded query.")
+        matches = []
+        for baseline in db["runs"].values():
+            with self.s.store.lock(baseline["run_id"] + ".lock", shared=True):
+                run, _ = self.s.read_run(baseline)
+            report = self.a.status(run)
+            final = report.get("final_report") or {}
+            for trace in final.get("assignment_traceability", []):
+                binding = trace.get("produced_diff_binding") or {}
+                if binding.get("agent_head") != observation["head_sha"]:
+                    continue
+                assignment = identifier(trace.get("assignment_id"))
+                source = self.a.source(run, assignment)
+                if not source["eligible"]:
+                    continue
+                issue = run.get("issue_snapshot")
+                require(not issue or issue["repository"].casefold() == observation["repository"],
+                        "ci_ownership_unavailable", "Source issue belongs to another repository.")
+                matches.append({"run_id": run["run_id"], "native_run_id": self.s.native_run_id(run),
+                                "attempt": self.s.attempt_number(run), "assignment_id": assignment,
+                                "source": source, "issue_sha256": issue["sha256"] if issue else None})
+        require(len(matches) == 1, "ci_ownership_unavailable", "Exactly one eligible immutable source assignment is required.")
+        return matches[0]
+
+    def refresh(self):
+        rows = []
+        for item in self.scan():
+            if item.get("kind") != "pull_request":
+                continue
+            number = item.get("source_snapshot", {}).get("number")
+            require(type(number) is int and 0 < number <= 2147483647,
+                    "ci_identity_mismatch", "PR number is invalid.")
+            row = {"pr": number, "requestable": False, "reason": "ci_read_unavailable"}
+            try:
+                observation = self.observe(item)
+                row.update(head_sha=observation["head_sha"], checks=observation["checks"])
+                owner = self.owners(observation)
+                bound = {"version": 1, "domain": self.s.binding, "observation": observation, "owner": owner}
+                observation_id = "ci-" + digest(bound)
+                self.s.store.write(observation_id + ".json", bound)
+                row.update(observation_id=observation_id, requestable=True, reason="ready",
+                           run_id=owner["run_id"], native_run_id=owner["native_run_id"],
+                           attempt=owner["attempt"], assignment_id=owner["assignment_id"])
+            except Refusal as error:
+                row["reason"] = error.code if error.code.startswith("ci_") else "ci_ownership_unavailable"
+            rows.append(row)
+        return {"project_path": self.s.args.inbox_project_root or self.s.args.repo, "repository": self.s.args.github_repo.casefold(), "items": rows}
+
+    def revision(self, request):
+        observation_id = request.get("observation_id")
+        require(isinstance(observation_id, str) and re.fullmatch(r"ci-[0-9a-f]{64}", observation_id),
+                "ci_unknown_observation", "Use an exact retained failed-check observation.")
+        bound = self.s.store.read(observation_id + ".json")
+        require(isinstance(bound, dict) and bound.get("domain") == self.s.binding
+                and observation_id == "ci-" + digest(bound),
+                "ci_unknown_observation", "Observation is absent or belongs to another workspace.")
+        observation, owner = bound["observation"], bound["owner"]
+        # A deterministic corrective goal uses no provider text, URLs or commands.
+        text = ("Revise the failed CI candidate through normal MACO admission and review. "
+                "Do not modify remote PRs or publish. Repository " + observation["repository"]
+                + "; PR " + str(observation["pr"]) + "; head " + observation["head_sha"]
+                + "; failed checks " + canonical(observation["checks"])
+                + "; source run " + owner["run_id"] + "; native attempt " + owner["native_run_id"]
+                + "; attempt " + str(owner["attempt"]) + "; assignment " + owner["assignment_id"]
+                + "; assigned paths " + canonical(owner["source"]["scope"])
+                + "; bound observation " + observation_id
+                + ". Preserve scope and protected refs. Candidate preview, exact validation and evidence-only review remain required.")
+        require(len(text.encode()) <= 65536, "ci_ownership_unavailable", "Bound corrective goal exceeds the service admission limit.")
+        payload = {"kind": "task", "task": text}
+        # Replays reconcile the same admitted service, even after the head moves.
+        # They never revalidate into a replacement launch or repeat dispatch.
+        with self.s.store.lock("ci-revision-" + observation_id + ".lock"):
+            self.s.load()
+            _, _, old = self.s.request_key(request, payload)
+            existing = old or next((r for r in self.s.db["runs"].values()
+                                   if r["fingerprint"] == digest(payload)), None)
+            if not existing:
+                fresh = self.scan()
+                selected = [i for i in fresh if i.get("kind") == "pull_request"
+                            and i.get("source_snapshot", {}).get("number") == observation["pr"]]
+                require(len(selected) == 1 and self.observe(selected[0]) == observation,
+                        "ci_stale_head", "Failed-check evidence changed; refresh Inbox before requesting.")
+                require(self.owners(observation) == owner, "ci_stale_owner", "Owning run/attempt or source evidence changed.")
+                with self.s.store.lock(owner["run_id"] + ".operation.lock"):
+                    self.s.run_id = owner["run_id"]
+                    self.s.load()
+                    source_run = self.s.db["runs"][owner["run_id"]]
+                    require(self.s.native_run_id(source_run) == owner["native_run_id"]
+                            and self.s.attempt_number(source_run) == owner["attempt"],
+                            "ci_stale_owner", "Source attempt changed before admission.")
+                    require(self.observe(selected[0]) == observation, "ci_stale_head",
+                            "CI head, checks, permission or protection changed before admission.")
+                    result = self.s.launch(request, payload)
+            else:
+                result = self.s.launch(request, payload)
+        return {"project_path": self.s.args.inbox_project_root or self.s.args.repo, "observation_id": observation_id,
+                "state": "submitted_unconfirmed", "run": self.s.enrich(result)}
+
+
 ISSUE_HOST = "api.github.com"
 ISSUE_MAX_RESPONSE = 1024 * 1024
 ISSUE_MAX_CONTENT = 65536
@@ -1705,11 +1923,19 @@ class Service:
         require(TOKEN.fullmatch(args.machine_global_runtime_root_id) is not None,
                 "invalid_config", "Invalid machine-global runtime root identifier.")
         self.args = args
+        if args.inbox_project_root is not None:
+            require(isinstance(args.inbox_project_root, str)
+                    and re.fullmatch(r"[A-Za-z]:[\\/][A-Za-z0-9_ .\\/-]{1,4093}", args.inbox_project_root)
+                    and all(p not in ("", ".", "..") for p in re.split(r"[\\/]", args.inbox_project_root[3:])),
+                    "invalid_config", "Inbox project root must be an exact registered Windows drive path.")
         self.binding = {"version": VERSION, "uid": os.getuid(),
                         "repository": None,
                         "maco": identity(args.maco, executable=True),
                         "machine_config": identity(args.machine_global_config),
                         "runtime_root_id": args.machine_global_runtime_root_id}
+        if args.inbox_project_root is not None:
+            # Explicit operator mapping, pinned into every observation/state domain.
+            self.binding["inbox_project_root"] = args.inbox_project_root
         if args.apply_branch is not None:
             require(re.fullmatch(r"workbench/[A-Za-z0-9][A-Za-z0-9_-]{0,99}", args.apply_branch),
                     "invalid_config", "Apply branch must be an exact workbench/<token> integration branch.")
@@ -1751,6 +1977,33 @@ class Service:
         self.revision = None
         self.request_updates = {}
         self.confirmed_stop = False
+
+    def service_identity(self):
+        """An opaque identity for this installation AND private state domain.
+
+        The state nonce is durable before it can authorize a desktop request.
+        Configuration, repository, operator and state-directory replacement all
+        change the digest. No private path or host fact is sent to the GUI.
+        """
+        with self.store.lock():
+            identity = self.store.read("service-identity.json", 1024)
+            if identity is None:
+                identity = {"version": VERSION, "nonce": uuid.uuid4().hex}
+                self.store.write("service-identity.json", identity, 1024)
+            require(isinstance(identity, dict) and identity.get("version") == VERSION
+                    and isinstance(identity.get("nonce"), str)
+                    and re.fullmatch(r"[0-9a-f]{32}", identity["nonce"]),
+                    "unsafe_state", "Invalid service identity.")
+        state = os.fstat(self.store.fd)
+        repo = directory(self.args.repo)
+        try:
+            facts = os.fstat(repo)
+        finally:
+            os.close(repo)
+        return "s-" + digest({"binding": dict(self.binding, repository=None), "identity": identity,
+                              "state": [state.st_dev, state.st_ino],
+                              "repository": [self.args.repo, facts.st_dev, facts.st_ino,
+                                             self.args.github_repo.casefold()]})
 
     def read_registry(self, snapshots=False):
         # Caller holds only the short registry lock. No subprocesses here.
@@ -1929,15 +2182,30 @@ class Service:
     def dispatch(self, request):
         require(isinstance(request, dict) and type(request.get("version")) is int
                 and request["version"] == VERSION, "invalid_request", "Expected a version 1 JSON object.")
+        # Compare before any mutation, admission, idempotency lookup, or host
+        # command. Old clients may omit this; desktop mutations always include it.
+        self.service_id = self.service_identity()
+        request = dict(request)
+        expected = request.pop("expected_service_id", None)
+        require(expected is None or isinstance(expected, str)
+                and re.fullmatch(r"s-[0-9a-f]{64}", expected)
+                and expected == self.service_id,
+                "service_mismatch", "This request belongs to another verified service domain.")
         command = request.get("command")
         require(isinstance(command, str) and command in (
             "start", "list", "status", "cancel", "correction", "answer", "questions",
-            "preview", "apply", "retry", "review"),
+            "preview", "apply", "retry", "review", "inbox_scan", "inbox_revision"),
                 "invalid_command", "Unknown command.")
         if command == "list":
             return self.listing(request)
         # Live identity probes precede locks; list never invokes a subprocess.
         self.binding["repository"] = repository(self.args.repo, self.args.github_repo)
+        if command in ("inbox_scan", "inbox_revision"):
+            fields(request, {"project_path"} if command == "inbox_scan" else
+                   {"project_path", "observation_id", "request_id"})
+            require(request.get("project_path") == (self.args.inbox_project_root or self.args.repo), "repository_mismatch",
+                    "Selected project must match the exact configured service root or explicit operator Inbox mapping.")
+            return Inbox(self).refresh() if command == "inbox_scan" else Inbox(self).revision(request)
         if command == "start":
             fields(request, {"request_id", "task", "issue", "scope"})
             return self.enrich(self.start(request))
@@ -2474,6 +2742,7 @@ def parser():
     for name in ("repo", "github-repo", "maco", "state-dir", "machine-global-config", "machine-global-runtime-root-id"):
         result.add_argument("--" + name, required=True)
     result.add_argument("--validation-policy", help="Owner-controlled JSON policy outside the worktree containing known validation commands")
+    result.add_argument("--inbox-project-root", help="Exact registered Windows Inbox root explicitly mapped by the operator to --repo; pinned in the service identity")
     result.add_argument("--apply-branch", help="Operator-authorized workbench/<token> local integration branch")
     return result
 
@@ -2489,10 +2758,13 @@ def main(argv=None, stdin=None, stdout=None):
         service = Service(args)
         result = service.dispatch(request)
         response = {"version": VERSION, "ok": True, "result": result, "capabilities": CAPABILITIES}
+        response["service_id"] = service.service_id
         code = 0
     except Refusal as error:
         response = {"version": VERSION, "ok": False, "error": {"code": error.code, "message": error.message},
                     "capabilities": CAPABILITIES}
+        if service is not None and hasattr(service, "service_id"):
+            response["service_id"] = service.service_id
         if hasattr(error, "run_id"):
             response["error"]["run_id"] = error.run_id
         if hasattr(error, "persistence"):

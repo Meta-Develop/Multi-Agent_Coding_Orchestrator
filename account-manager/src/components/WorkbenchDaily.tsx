@@ -6,12 +6,14 @@ import type {
 } from '@/types/workbench'
 
 export const handoffs = {
-  bots: 'In Orca, open Settings → Bots. Bot setup and connector choices stay in Orca.',
+  bots: 'In Orca, open Settings → Bots and choose an existing bot to inspect. Bot setup and connector choices stay in Orca.',
   mobile:
     'In Orca, open Settings → Mobile → Mobile pairing. Pairing is a separate action there; Workbench does not request a code.',
   ci: 'In Orca, open the selected worktree’s pull request checks. CI results and any rerun stay in Orca.',
   automations:
     'In Orca, open Automations. Inspect definitions and run history there; Workbench does not start a run.',
+  notifications:
+    'In Orca, open Settings → Notifications to inspect desktop notification preferences. Review any changes there. Workbench does not enable notifications, pair mobile devices, or send a test notification.',
   links:
     'In Orca, manage the selected worktree’s linked issues and pull requests. Reference URLs and Linear issue input stay in Orca.',
 } as const
@@ -197,6 +199,62 @@ export default function WorkbenchDailyControls({
           </div>
         </>
       )}
+      <section
+        className="rounded-lg border border-border-subtle p-3"
+        aria-label="Existing Orca workflows"
+      >
+        <h3 className="font-semibold">Existing Orca Bots &amp; automations</h3>
+        <p className="my-2 text-sm">
+          Open the verified selected workspace, then inspect existing workflows
+          in Orca’s first-party management. These are separate from MACO
+          templates and run instances. Choose the matching project in Orca; its
+          bot and automation inventories are global.
+        </p>
+        <p className="my-2 text-xs text-ink-muted">
+          Opening management does not pair, enable a schedule, create, run or
+          delete a bot, subscribe, or send messages. The destination panel is a
+          manual next step.
+        </p>
+        <ul className="space-y-3">
+          {(
+            [
+              ['bots', 'Bots', 'Settings → Bots → choose an existing bot'],
+              [
+                'automations',
+                'Automations',
+                'Automations → inspect a definition and run history',
+              ],
+              [
+                'notifications',
+                'Notification preferences',
+                'Settings → Notifications → desktop notification preferences',
+              ],
+            ] as const
+          ).map(([key, label, path]) => (
+            <li key={key}>
+              <button
+                className="btn"
+                disabled={busy || !canHandoff}
+                onClick={() => handoff(key)}
+              >
+                {label} ↗
+              </button>
+              <p className="mt-1 text-sm">{path}</p>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2 text-xs text-ink-muted">
+          Notification changes remain in Orca. Mobile delivery uses its separate
+          Settings → Mobile flow. Workbench has no notification subscription or
+          test-send control.
+        </p>
+        {!canHandoff && (
+          <p className="mt-2 text-sm">
+            Desktop handoff unavailable. Check Orca’s window status and
+            reconnect.
+          </p>
+        )}
+      </section>
       <div className="rounded-lg border border-border-subtle p-3">
         <h3 className="font-semibold">Continue in Orca</h3>
         <p className="my-2 text-xs text-ink-muted">
@@ -206,10 +264,8 @@ export default function WorkbenchDailyControls({
         <div className="flex flex-wrap gap-2">
           {(
             [
-              ['bots', 'Bots'],
               ['mobile', 'Mobile companion'],
               ['ci', 'PR / CI checks'],
-              ['automations', 'Automations'],
               ['links', 'Issues / PR links'],
             ] as const
           ).map(([key, label]) => (

@@ -105,7 +105,7 @@ describe('Accounts page', () => {
       ).toBeVisible()
       expect(screen.getByRole('combobox', { name: 'Provider' })).toBeDisabled()
 
-      await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+      await user.click(screen.getByRole('link', { name: 'Overview' }))
       await user.click(
         await screen.findByRole('link', {
           name: 'Manage Claude Code accounts',
@@ -130,7 +130,12 @@ describe('Accounts page', () => {
         vi
           .mocked(invoke)
           .mock.calls.every(([command]) =>
-            ['list_providers', 'list_accounts', 'list_quota'].includes(command),
+            [
+              'account_authority_state',
+              'list_providers',
+              'list_accounts',
+              'list_quota',
+            ].includes(command),
           ),
       ).toBe(true)
     },
@@ -748,7 +753,7 @@ describe('Accounts page', () => {
       screen.getByRole('button', { name: 'Cancel sign-in' }),
     ).toBeInTheDocument()
 
-    await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+    await user.click(screen.getByRole('link', { name: 'Overview' }))
     expect(
       screen.getByText(/Signing in to Codex CLI as unfinished/),
     ).toBeInTheDocument()
@@ -1689,6 +1694,8 @@ function stubInvoke(options: {
       binding?: LoginAccountBinding
     }
     switch (command) {
+      case 'account_authority_state':
+        return { state: 'ready', message: 'Account authority is ready.' }
       case 'list_quota':
         return options.quota ?? []
       case 'list_providers':

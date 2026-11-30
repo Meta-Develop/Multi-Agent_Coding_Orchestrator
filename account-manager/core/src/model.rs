@@ -232,6 +232,7 @@ pub struct QuotaListError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QuotaListErrorKind {
+    AccountAuthorityUnavailable,
     ConfigRead,
     InvalidSnapshot,
     Other,
@@ -296,6 +297,7 @@ pub struct AccountListError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccountListErrorKind {
+    AccountAuthorityUnavailable,
     ConfigRead,
     CredentialStoreUnavailable,
     Other,
