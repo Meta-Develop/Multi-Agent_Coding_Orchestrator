@@ -169,7 +169,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     // process starts at id 1 again and must replace both history and replay.
     await evaluate('document.querySelector("#replayButton").click(); document.querySelector("#refreshProjects").focus()');
     assert.equal(await evaluate('document.activeElement.id'), 'refreshProjects');
-    await page('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+    await page('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13,text:'\r',unmodifiedText:'\r'});
     await page('Input.dispatchKeyEvent', {type:'keyUp',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
     await until(`streams.length===${oldStreamCount+1} && document.querySelector("#connection").dataset.state==="live"`);
     assert.equal(await evaluate('document.querySelectorAll("#treeSummary li").length'), 0);
