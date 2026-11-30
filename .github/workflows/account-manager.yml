@@ -236,11 +236,12 @@ jobs:
           }
           $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe').Path
           $process = $null
-          $deadline = [DateTime]::UtcNow.AddSeconds(75)
+          $deadline = [DateTime]::UtcNow.AddSeconds(100)
+          $script:waitingFor = 'native window'
           function Assert-Alive {
             $process.Refresh()
             if ($process.HasExited) { throw "Real preview exited during first run: $($process.ExitCode)" }
-            if ([DateTime]::UtcNow -gt $deadline) { throw 'First-run UI smoke timed out' }
+            if ([DateTime]::UtcNow -gt $deadline) { throw "First-run UI smoke timed out waiting for $script:waitingFor" }
           }
           function Find-UI($name, $type) {
             Assert-Alive
@@ -253,13 +254,14 @@ jobs:
             )
             return $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
           }
-          function Wait-UI($name, $type) {
+          function Wait-UI($name, $type, $enabled = $true, $allowOffscreen = $false) {
+            $script:waitingFor = "$name ($type, enabled=$enabled)"
             do {
               $element = Find-UI $name $type
-              if ($null -ne $element -and $element.Current.IsEnabled) {
+              if ($null -ne $element -and $element.Current.IsEnabled -eq $enabled) {
                 # Focus scrolls keyboard controls into view in the WebView.
                 if ($element.Current.IsOffscreen -and $element.Current.IsKeyboardFocusable) { $element.SetFocus() }
-                if (!$element.Current.IsOffscreen) { return $element }
+                if ($allowOffscreen -or !$element.Current.IsOffscreen) { return $element }
               }
               Start-Sleep -Milliseconds 250
             } while ($true)
@@ -280,6 +282,7 @@ jobs:
             return $null
           }
           function Wait-SetupCheck($expectedGeneration = $null) {
+            $script:waitingFor = "completed Setup required check $expectedGeneration"
             do {
               $check = Find-CompletedCheck
               if ($null -eq $check) { Start-Sleep -Milliseconds 100; continue }
@@ -314,9 +317,91 @@ jobs:
               $shell.SendKeys('{ENTER}')
             }
           }
+          function Send-UIKeys($keys) {
+            Assert-Alive
+            $shell = New-Object -ComObject WScript.Shell
+            if (!$shell.AppActivate($process.Id)) { throw 'Could not focus preview for keyboard navigation' }
+            $shell.SendKeys($keys)
+          }
+          function Wait-Page($name) {
+            # The main region retains its scroll position across route changes.
+            # Use the actual skip link to focus it, then scroll it to the top.
+            $skip = Wait-UI 'Skip to content' ([System.Windows.Automation.ControlType]::Hyperlink)
+            Activate-UI $skip
+            # Wait for the production click handler to transfer focus to main.
+            while ($skip.Current.HasKeyboardFocus) {
+              Assert-Alive
+              Start-Sleep -Milliseconds 100
+            }
+            Send-UIKeys '^{HOME}'
+            $null = Wait-UI $name ([System.Windows.Automation.ControlType]::Text)
+          }
           function Open-Page($name) {
             $link = Wait-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
             Activate-UI $link
+            # A navigation link alone cannot prove that its lazy page loaded.
+            Wait-Page $name
+          }
+          function Wait-FocusedLink($name) {
+            $script:waitingFor = "keyboard focus on $name"
+            do {
+              $link = Find-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
+              if ($null -ne $link -and $link.Current.HasKeyboardFocus) { return }
+              Start-Sleep -Milliseconds 100
+            } while ($true)
+          }
+          function Open-NextPage($from, $to) {
+            $link = Wait-UI $from ([System.Windows.Automation.ControlType]::Hyperlink)
+            $link.SetFocus()
+            Send-UIKeys '{TAB}'
+            Wait-FocusedLink $to
+            Send-UIKeys '{ENTER}'
+            Wait-Page $to
+          }
+          function Wait-Text($pattern) {
+            $script:waitingFor = "visible text $pattern"
+            do {
+              Assert-Alive
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              $visibleText = @()
+              foreach ($element in $elements) {
+                if (!$element.Current.IsOffscreen -and $element.Current.Name -match $pattern) { return }
+                if (!$element.Current.IsOffscreen -and
+                    $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
+                  $visibleText += $element.Current.Name
+                }
+              }
+              # React's availability paragraph contains separate interpolated
+              # text nodes. WebView may expose those as separate Text controls.
+              $content = [regex]::Replace(($visibleText -join ' '), '\s+', ' ')
+              $content = $content -replace '\s+([.,:])', '$1'
+              $withinPage = $pattern -replace '^\^', '' -replace '\$$', ''
+              if ($content -match $withinPage) { return }
+              Start-Sleep -Milliseconds 100
+            } while ($true)
+          }
+          function Check-Overview {
+            Wait-Page 'Overview'
+            $null = Wait-UI 'Selected workspace' ([System.Windows.Automation.ControlType]::Text)
+            $null = Wait-UI 'Session progress' ([System.Windows.Automation.ControlType]::Text)
+            $null = Wait-UI 'Refresh account summary' ([System.Windows.Automation.ControlType]::Button)
+            # These lower-page texts may be outside the viewport. They must be
+            # present in the real WebView tree, with no synthetic account rows.
+            $null = Wait-UI 'Account quota' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Provider selections below are independent of the workspace and session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'No accounts are listed. Open Accounts to add or inspect an account, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            foreach ($view in @('List', 'Grid')) {
+              $button = Wait-UI $view ([System.Windows.Automation.ControlType]::Button)
+              Activate-UI $button
+            }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $bars = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+              [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::ProgressBar))
+            if ($bars.Count -ne 0) { throw 'Empty first run must not fabricate numeric quota' }
           }
           function Retry-SetupCheck {
             $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
@@ -332,20 +417,60 @@ jobs:
             # Normal production entry point; no fixture, credentials, service,
             # store overrides, browser debugging/unsafe flags or network calls.
             $process = Start-Process -FilePath $exe -PassThru
-            $null = Wait-UI 'Dashboard' ([System.Windows.Automation.ControlType]::Text)
+            Wait-Page 'Overview'
+            $process.Refresh()
+            if ($process.MainWindowTitle -cne 'MACO Workbench') { throw 'Unexpected production window title' }
+            Check-Overview
             $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
             $null = Wait-SetupCheck
             Open-Page 'Settings'
             $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
             Retry-SetupCheck
-            Open-Page 'Workbench'
+            Open-Page 'Overview'
+            Open-NextPage 'Overview' 'Workbench'
             $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
-            Open-Page 'Sessions'
+            Wait-Text '^No supported local Orca installation found\. This unit supports Orca 1\.4\.282'
+            $null = Wait-UI 'Local runtime' ([System.Windows.Automation.ControlType]::ComboBox) $false
+            $null = Wait-UI 'Connect' ([System.Windows.Automation.ControlType]::Button) $false
+            Open-NextPage 'Workbench' 'Sessions'
+            Wait-Text '^Not connected . choose a route and connect\.$'
+            $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
+            $discover = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $discover
+            # This result exists only after real native route discovery. WSL
+            # registration/SSH alias availability is not a service connection.
+            Wait-Text '^Local WSL: (available|unavailable|not configured)\. Remote SSH: (available|unavailable|not configured)\. Availability does not verify a workbench installation\.$'
             $null = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
-            Open-Page 'Accounts'
+            Wait-Text '^Not connected . choose a route and connect\.$'
+            $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
+            Open-NextPage 'Sessions' 'Accounts'
             $null = Wait-UI 'Local Orca provider accounts' ([System.Windows.Automation.ControlType]::Text)
-            Open-Page 'Dashboard'
+            # MACO's provider registry remains available without authority.
+            # Orca's separate provider picker requires a real installation.
+            $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
+            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
+              $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
+            }
+            $find = Wait-UI 'Find local Orca' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $find
+            $null = Wait-UI 'Check Orca installation again' ([System.Windows.Automation.ControlType]::Button)
+            Wait-Text '^No supported local Orca installation found\. This section requires the native Windows user installation\.'
+            $link = Wait-UI 'Accounts' ([System.Windows.Automation.ControlType]::Hyperlink)
+            $link.SetFocus()
+            foreach ($previous in @('Sessions', 'Workbench', 'Overview')) {
+              Send-UIKeys '+{TAB}'
+              Wait-FocusedLink $previous
+            }
+            Send-UIKeys '{ENTER}'
+            Check-Overview
             Retry-SetupCheck
+            # Protected idle user: allow delayed work to settle without starting
+            # a service, signing in, selecting/removing accounts or launching.
+            $idleUntil = [DateTime]::UtcNow.AddSeconds(5)
+            while ([DateTime]::UtcNow -lt $idleUntil) {
+              Assert-Alive
+              Start-Sleep -Milliseconds 250
+            }
             Assert-Alive
             # Core account/config directories must stay empty. The separate
             # Tauri directory may contain WebView's ordinary browser cache.
@@ -361,7 +486,7 @@ jobs:
               if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
             }
             Assert-Alive
-            Write-Output 'Real portable preview stayed alive; Dashboard, Settings retry and Workbench navigation were usable without authority.'
+            Write-Output 'Real MACO Workbench preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
           } finally {
             if ($null -ne $process) {
               $process.Refresh()
