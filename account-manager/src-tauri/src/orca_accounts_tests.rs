@@ -211,7 +211,7 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         .map(|line| line.trim().trim_end_matches(','))
         .filter(|line| !line.is_empty())
         .collect();
-    assert_eq!(commands.len(), 37);
+    assert_eq!(commands.len(), 38);
     let unique: std::collections::HashSet<_> = commands.iter().collect();
     assert_eq!(unique.len(), commands.len(), "duplicate production command");
     for command in [
@@ -227,6 +227,7 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "workbench_commands::workbench_projects",
         "workbench_commands::workbench_worktrees",
         "workbench_commands::workbench_enter",
+        "workbench_commands::workbench_management",
         "workbench_commands::workbench_daily",
         "workbench_commands::workbench_daily_action",
         "crate::session_client::session_request",

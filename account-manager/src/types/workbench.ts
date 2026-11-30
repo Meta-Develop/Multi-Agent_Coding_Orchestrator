@@ -33,6 +33,12 @@ export interface WorkbenchHandoff {
   desktop: WorkbenchDesktopStatus
 }
 
+export type WorkbenchManagementDestination =
+  'bots' | 'automations' | 'notifications'
+export interface WorkbenchManagementHandoff extends WorkbenchHandoff {
+  destination: WorkbenchManagementDestination
+}
+
 export interface WorkbenchSurface {
   handle: string
   label: string

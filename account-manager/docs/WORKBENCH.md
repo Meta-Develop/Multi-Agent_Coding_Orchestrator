@@ -69,6 +69,52 @@ Provider account management remains on **Accounts**; persistent Linux runs use
 **[Sessions](SESSIONS.md)**. These routes retain separate native state. Workbench
 discovery and connection do not depend on native provider account authority.
 
+## Reusable templates and existing workflows
+
+Workbench's **Reusable task templates** are shipped recipes: Scoped change,
+Regression fix, Acceptance check, and Scoped GitHub issue. **Prepare** opens the
+ordinary Sessions route with a closed template ID; it neither connects a route
+nor starts work. Templates remain available when Orca is unavailable. In Sessions,
+choose the prepared repository's existing route, explicitly **Connect route**,
+enter a bounded scoped goal or issue, and deliberately **Start session**.
+The independently selected Orca workspace does not select a Sessions repository.
+
+Task recipes append displayed, fixed guidance to the operator's goal within the
+existing 65,536-byte task limit. The issue recipe sends the existing issue request
+unchanged, preserving public snapshot/fingerprint validation. Neither path adds
+runtime, executable, schedule, account, repository-path or publication controls.
+MACO planning confirms assigned paths; questions, candidate review and acceptance
+continue through the existing run. **Run instances** are separate from recipes.
+A failed admission reporting a real run ID pins that run while preserving the
+same pending request/payload for recovery; it never becomes a template instance
+or an automatic replacement run.
+
+**Remember template choice** stores only
+`{version:1,template:<shipped ID>}` under
+`maco.workbench.v1.template-preference` in the app's WebView local storage,
+outside target repositories. The read limit is 128 characters; unknown IDs,
+versions and extra fields are rejected. **Forget template preference** removes
+only that preference. No custom prompt history, chat/account data, native paths,
+bot definitions or notification settings are copied. Ordinary pending Sessions
+recovery retains its existing separate storage contract. No task is inferred from
+a template alone, and remembering a choice never starts a run.
+
+After selecting an Orca project/worktree, **Existing Orca Bots & automations**
+offers the existing first-party management paths below. `workbench_management`
+accepts only an opaque worktree handle and `bots`, `automations` or
+`notifications`. It reuses the native exact-instance and desktop gate. Its only
+CLI operations are catalog/worktree validation, status, optional explicit desktop
+open, and workspace activation. The destination panel is then a manual next step;
+the UI does not claim it was opened. Select the matching project in Orca before
+inspecting global definitions/history. No inventory is imported into MACO.
+
+**Notification preferences ↗** verifies the workspace, then directs the operator
+to **Orca Settings → Notifications** for native desktop preferences. Mobile
+delivery has its separate **Settings → Mobile** flow. Opening either path does
+not change preferences, request pairing, subscribe, enable schedules, create/run/
+delete bots, connect services, or send messages/test notifications. Orca owns all
+subsequent deliberate management actions; Workbench adds no scheduler.
+
 ## Daily actions and evidence
 
 | Control              | Supported operation                                                                          | What the result establishes                                                                                                                                                                   |
@@ -127,13 +173,14 @@ selected, revalidated worktree. Feedback says **Workspace handoff verified** onl
 when activation and the final official window status agree. The destination
 panel itself remains a clearly labeled manual next step:
 
-| Button            | Precise upstream destination                                       | Boundary                                                                                                                                                        |
-| ----------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bots              | Settings → **Bots**; bot settings also expose **Connectors**       | No bot creation, connector offer, subscription or message send. Global bot inventories are not queried.                                                         |
-| Mobile companion  | Settings → **Mobile** → **Mobile pairing** / **Connected devices** | No pairing request, QR/device code, auth read or background pairing.                                                                                            |
-| PR / CI checks    | Selected worktree's pull request checks                            | No guessed CI status or CLI “open checks” command; inspect and act in Orca.                                                                                     |
-| Automations       | **Automations** sidebar shortcut                                   | Definitions and history stay in Orca. Global list/show/runs are not queried because the CLI list is not worktree scoped. No automation start.                   |
-| Issues / PR links | Selected worktree's linked issue/PR controls                       | `reference list/add/remove` and `worktree create/set --linear-issue` exist upstream. Workbench uses only scoped reference listing and a manual editing handoff. |
+| Button                   | Precise upstream destination                                       | Boundary                                                                                                                                                        |
+| ------------------------ | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bots                     | Settings → **Bots**; bot settings also expose **Connectors**       | No bot creation, connector offer, subscription or message send. Global bot inventories are not queried.                                                         |
+| Mobile companion         | Settings → **Mobile** → **Mobile pairing** / **Connected devices** | No pairing request, QR/device code, auth read or background pairing.                                                                                            |
+| PR / CI checks           | Selected worktree's pull request checks                            | No guessed CI status or CLI “open checks” command; inspect and act in Orca.                                                                                     |
+| Automations              | **Automations** sidebar shortcut                                   | Definitions and history stay in Orca. Global list/show/runs are not queried because the CLI list is not worktree scoped. No automation start.                   |
+| Notification preferences | Settings → **Notifications**                                       | Explicit manual desktop-preferences path; no preference writes, OS permission request, subscription or test send.                                               |
+| Issues / PR links        | Selected worktree's linked issue/PR controls                       | `reference list/add/remove` and `worktree create/set --linear-issue` exist upstream. Workbench uses only scoped reference listing and a manual editing handoff. |
 
 The CLI also exposes environment list/show and explicit local routing; global
 saved-environment inventories and endpoints are outside this surface. Merely
@@ -169,6 +216,34 @@ Inspected public installed sources, relative to
   labels and UI destinations. Existing pinned MIT attribution remains in
   [NOTICE](../NOTICE).
 
+For the template/management work, the same pinned **1.4.282** official installed
+implementation at commit `9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a` was inspected
+read-only again (program resources only):
+
+- `cli/specs/bot.js`: bot list has no project flag; chats include last asked/said
+  text; create/offer, connectors, tools and replies can have effects and are excluded.
+- `cli/specs/automations.js` and `cli/automations/automations.js`: list supplies
+  no selector to `automation.list`; show and history require global automation
+  identities. Create/edit/run/remove remain upstream actions. The underlying
+  `shared/rpc-contract/automations/automation-selector-params.js` supports scope
+  selectors, but the pinned public CLI list does not expose them. MACO does not
+  bypass that CLI boundary with private RPC or filter a global response locally.
+- `shared/bot-deep-link.js` and `main/chunks/bot-deep-link-open-BSnZqw-U.js`:
+  bot/conversation links resolve chats, not a settings-management opener.
+- `renderer/assets/bot-settings-open-XAsx_PbB.js` and
+  `useSettingsNavigationMetadata-B9bGHBZs.js`: Bots/Connectors and the native
+  Notifications pane are internal first-party navigation. Notification defaults
+  in `shared/notifications/notification-settings-defaults.js` are not applied by MACO.
+
+Tests use mocked IPC and fake CLI step queues only. The production hash-entry
+regression follows Workbench → Prepare → Sessions without starting a run, and
+checks the notification-management IPC. Native regressions reject recreated
+worktrees, blocked desktops and unsupported management destinations, and the
+ordinary production registration test retains all existing commands plus
+`workbench_management`. Parent integration owns Windows/native workflow validation,
+the final integrated Workbench head, and publication. No live subscription,
+notification, bot, account, pairing or external-send exercise belongs to development.
+
 Repository ownership continues to follow
 `shared/execution-host/execution-host.js:isRepoOnCatalogHost`: normalized host
 parts must establish local catalog ownership; a drive path alone is insufficient.
@@ -182,7 +257,7 @@ desktop activation, and never substitute the current active tab.
 
 IPC entry points are `workbench_runtimes`, `workbench_connect`,
 `workbench_projects`, `workbench_worktrees`, `workbench_enter`,
-`workbench_daily`, and `workbench_daily_action`, registered in production
+`workbench_daily`, `workbench_daily_action`, and `workbench_management`, registered in production
 `commands.rs`. Blocking CLI work runs on Tauri's blocking pool under one native
 mutex. Opaque handles expire on reconnect, catalog/worktree refresh, scope change,
 failed inventory or changed native bindings. Normal same-scope activity refresh

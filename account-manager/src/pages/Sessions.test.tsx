@@ -90,6 +90,96 @@ beforeEach(() => {
 })
 
 describe('Sessions operator workflow', () => {
+  it('prepares a template without starting, then uses the ordinary route and deliberate start', async () => {
+    const user = userEvent.setup()
+    render(
+      <MemoryRouter initialEntries={['/sessions?template=regression']}>
+        <Sessions />
+      </MemoryRouter>,
+    )
+    expect(screen.getByLabelText('Reusable template')).toHaveValue('regression')
+    expect(requests()).toEqual([])
+    await user.click(
+      screen.getByRole('button', { name: 'Remember template choice' }),
+    )
+    expect(requests()).toEqual([])
+    expect(
+      localStorage.getItem('maco.workbench.v1.template-preference'),
+    ).not.toMatch(/task|route|account|path/)
+    await ready()
+    expect(requests().some((request) => request.command === 'start')).toBe(
+      false,
+    )
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Fix src/example.rs; acceptance: regression fixture passes.',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByText('Running — task completion is unconfirmed')
+    const starts = requests().filter((request) => request.command === 'start')
+    expect(starts).toHaveLength(1)
+    expect(starts[0]).toMatchObject({
+      command: 'start',
+      task: expect.stringContaining(
+        'Fix src/example.rs; acceptance: regression fixture passes.',
+      ),
+    })
+    expect(starts[0]).toMatchObject({
+      task: expect.stringContaining('Task template — Regression fix:'),
+    })
+    expect(invoke).toHaveBeenLastCalledWith('session_request', {
+      request: starts[0],
+      route: ROUTE,
+    })
+    expect(
+      screen.getByRole('article', { name: 'Session details' }),
+    ).toHaveTextContent(ID)
+  })
+
+  it('uses the scoped issue contract unchanged and preserves failure on the actual run', async () => {
+    const user = userEvent.setup()
+    mockTransport(async (_name, args) => {
+      const request = (args as { request: SessionRequest }).request
+      if (request.command === 'start')
+        throw {
+          code: 'command_failed',
+          message: 'Fixture admission failed.',
+          ambiguous: true,
+          run_id: ID,
+        }
+      return reply([])
+    })
+    render(
+      <MemoryRouter initialEntries={['/sessions?template=scoped-issue']}>
+        <Sessions />
+      </MemoryRouter>,
+    )
+    await ready()
+    expect(screen.getByLabelText('Work source')).toHaveValue('issue')
+    await user.type(screen.getByLabelText('GitHub owner'), 'Example')
+    await user.type(screen.getByLabelText('Repository'), 'Project')
+    await user.type(screen.getByLabelText('Issue number'), '42')
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByRole('alert')
+    const pending = readPending()
+    expect(pending).toEqual({
+      command: 'start',
+      request_id: expect.any(String),
+      issue: { owner: 'Example', repo: 'Project', number: 42 },
+    })
+    expect(screen.getByText(/Pinned logical run:/)).toHaveTextContent(ID)
+    expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
+    expect(screen.getByLabelText('Reusable template')).toBeDisabled()
+    await user.click(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    )
+    await screen.findByRole('alert')
+    expect(requests().filter((request) => request.command === 'start')).toEqual(
+      [pending, pending],
+    )
+    expect(readPending()).toEqual(pending)
+  })
+
   it('opens the exact offered run instead of a different remembered run, and waits for connection', async () => {
     localStorage.setItem('maco.sessions.v1.selected', OTHER)
     render(

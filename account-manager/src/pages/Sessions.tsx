@@ -11,6 +11,13 @@ import { OverviewContext } from '@/App'
 import PageHeader from '@/components/PageHeader'
 import SessionsActions from './SessionsActions'
 import {
+  taskTemplate,
+  taskTemplates,
+  templatePreference,
+  rememberTemplate,
+  templateTask,
+} from '@/lib/taskTemplates'
+import {
   acknowledgeStart,
   discoverSessionRoutes,
   readPending,
@@ -64,11 +71,18 @@ function RoutedSessions() {
     <SessionsPage
       key={location.search}
       offeredRun={new URLSearchParams(location.search).get('run')}
+      offeredTemplate={new URLSearchParams(location.search).get('template')}
     />
   )
 }
 
-function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
+function SessionsPage({
+  offeredRun,
+  offeredTemplate,
+}: {
+  offeredRun?: string | null
+  offeredTemplate?: string | null
+}) {
   const { setSession, setEvidence } = useContext(OverviewContext)
   const [routes, setRoutes] = useState<RouteDiscovery | null>(null)
   const [route, setRoute] = useState('')
@@ -94,7 +108,28 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
   const attemptPin = useRef(saved.attempt)
   const [error, setError] = useState<SessionError | null>(null)
   const [observedAt, setObservedAt] = useState<string | null>(null)
-  const [mode, setMode] = useState<'task' | 'issue'>('task')
+  const [initialTemplate] = useState(() => {
+    try {
+      return {
+        id:
+          taskTemplate(offeredTemplate)?.id ??
+          (offeredRun ? null : templatePreference()),
+        error: null,
+      }
+    } catch {
+      return {
+        id: null,
+        error:
+          'Saved template preference is unavailable. Choose a template or forget the preference.',
+      }
+    }
+  })
+  const [templateId, setTemplateId] = useState(initialTemplate.id ?? '')
+  const template = taskTemplate(templateId)
+  const [templateNotice, setTemplateNotice] = useState(initialTemplate.error)
+  const [mode, setMode] = useState<'task' | 'issue'>(
+    taskTemplate(initialTemplate.id)?.source ?? 'task',
+  )
   const [task, setTask] = useState('')
   const [owner, setOwner] = useState('')
   const [repo, setRepo] = useState('')
@@ -308,7 +343,17 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
   }
   async function submit(request: StartRequest) {
     // Native errors and transport uncertainty retain exactly the same payload/key.
-    const response = await send(request)
+    let response: SessionResponse
+    try {
+      response = await send(request)
+    } catch (cause) {
+      const failure = sessionError(cause)
+      // A failed admission can already have a real logical run. Pin that run
+      // while retaining the exact pending request; never substitute a recipe.
+      if (alive.current && failure.run_id && RUN_ID.test(failure.run_id))
+        select(failure.run_id)
+      throw cause
+    }
     if (!alive.current) return
     accept(response)
     const run = response.runs[0]
@@ -340,7 +385,11 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
     void perform(async () => {
       const request: StartRequest =
         mode === 'task'
-          ? { command: 'start', request_id: crypto.randomUUID(), task }
+          ? {
+              command: 'start',
+              request_id: crypto.randomUUID(),
+              task: templateTask(template, task),
+            }
           : {
               command: 'start',
               request_id: crypto.randomUUID(),
@@ -388,10 +437,15 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
       return true
     }
   })()
-  const inputValid =
-    mode === 'task'
-      ? validTask(task)
-      : validIssue({ owner, repo, number: Number(number) })
+  const inputValid = (() => {
+    if (mode === 'issue')
+      return validIssue({ owner, repo, number: Number(number) })
+    try {
+      return validTask(templateTask(template, task))
+    } catch {
+      return false
+    }
+  })()
 
   return (
     <>
@@ -587,6 +641,94 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
             <h2 id="start-session" className="text-lg font-semibold">
               Start a session
             </h2>
+            <div
+              className="mt-4 space-y-3"
+              role="group"
+              aria-label="Reusable task template"
+            >
+              <label className="block text-sm">
+                Reusable template
+                <select
+                  className="field mt-1"
+                  value={templateId}
+                  disabled={busy || !!pending || unresolvedAction}
+                  onChange={(event) => {
+                    const next = taskTemplate(event.target.value)
+                    setTemplateId(next?.id ?? '')
+                    if (next) setMode(next.source)
+                    setTemplateNotice(null)
+                  }}
+                >
+                  <option value="">Custom task / issue</option>
+                  {taskTemplates.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {entry.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="text-sm text-ink-muted">
+                {template?.description ?? 'Use the ordinary Sessions inputs.'} A
+                template is reusable; each deliberate Start session creates a
+                normal MACO run instance. The selected route owns the configured
+                repository. Planning confirms assigned paths; candidate review
+                and acceptance remain in this run.
+              </p>
+              {template?.guidance && (
+                <p className="text-sm" aria-label="Template instructions">
+                  {template.guidance}
+                </p>
+              )}
+              <p className="text-xs text-ink-muted">
+                Only the template choice can be remembered in app storage
+                outside the target repository. Goals and issue inputs are not
+                template preferences. Pending starts use normal session
+                recovery.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  className="btn"
+                  disabled={busy || !template}
+                  onClick={() => {
+                    try {
+                      rememberTemplate(template!.id)
+                      setTemplateNotice(
+                        'Template choice remembered. No run was started.',
+                      )
+                    } catch {
+                      setTemplateNotice(
+                        'Template preference could not be saved.',
+                      )
+                    }
+                  }}
+                >
+                  Remember template choice
+                </button>
+                <button
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => {
+                    try {
+                      rememberTemplate(null)
+                      setTemplateNotice(
+                        'Template preference forgotten. Existing runs and pending starts are retained.',
+                      )
+                    } catch {
+                      setTemplateNotice(
+                        'Template preference could not be removed.',
+                      )
+                    }
+                  }}
+                >
+                  Forget template preference
+                </button>
+              </div>
+              {templateNotice && (
+                <p role="status" className="text-sm">
+                  {templateNotice}
+                </p>
+              )}
+            </div>
             <form className="mt-4 space-y-4" onSubmit={start}>
               <fieldset
                 disabled={
@@ -603,9 +745,11 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
                   <select
                     className="field mt-1"
                     value={mode}
-                    onChange={(e) =>
-                      setMode(e.target.value as 'task' | 'issue')
-                    }
+                    onChange={(e) => {
+                      const source = e.target.value as 'task' | 'issue'
+                      setMode(source)
+                      if (template?.source !== source) setTemplateId('')
+                    }}
                   >
                     <option value="task">Operator task</option>
                     <option value="issue">Scoped GitHub issue</option>
@@ -749,6 +893,10 @@ function SessionsPage({ offeredRun }: { offeredRun?: string | null }) {
               Refresh sessions
             </button>
           </div>
+          <p className="mt-2 text-sm text-ink-muted">
+            Run instances · Select the real run to inspect its attempts and
+            acceptance. A failed attempt stays attached to that run.
+          </p>
           {observedAt && (
             <p className="mt-2 text-xs text-ink-muted">
               Last observed locally:{' '}

@@ -142,6 +142,24 @@ pub struct Handoff {
     pub desktop: DesktopStatus,
 }
 
+/// These destinations are manual first-party panels in 1.4.282. Opening the
+/// verified workspace is the entire native action; no bot/automation RPC runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ManagementDestination {
+    Bots,
+    Automations,
+    Notifications,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagementHandoff {
+    destination: ManagementDestination,
+    #[serde(flatten)]
+    handoff: Handoff,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppStatus {
@@ -406,6 +424,20 @@ impl Default for Service {
     }
 }
 impl Service {
+    pub fn management(
+        &mut self,
+        worktree_handle: &str,
+        destination: ManagementDestination,
+    ) -> Result<ManagementHandoff> {
+        // Reuse exact instance validation and the explicit desktop gate. The
+        // pinned CLI has no scoped bot list or external settings-panel opener.
+        let handoff = self.enter_action(worktree_handle, EnterAction::OpenOrca)?;
+        Ok(ManagementHandoff {
+            destination,
+            handoff,
+        })
+    }
+
     pub fn runtimes(&mut self) -> Vec<RuntimeChoice> {
         self.runtimes = installed_runtimes();
         self.runtimes.iter().map(|r| r.choice.clone()).collect()

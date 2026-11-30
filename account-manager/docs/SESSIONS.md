@@ -12,6 +12,14 @@ open a public listener, or publish changes.
 
 ## Choosing and connecting a route
 
+Workbench's **Reusable task templates** link to `#/sessions?template=<shipped ID>`.
+They prepare this same start form and never connect or start automatically. Task
+recipes display fixed guidance and require an operator goal; the scoped issue
+recipe uses the normal issue snapshot contract unchanged. **Start session** is
+still the only template start action. Run instances, failed attempts, assigned-path
+planning, candidate acceptance and recovery retain their ordinary Sessions identity.
+See [template preferences and Orca management paths](WORKBENCH.md#reusable-templates-and-existing-workflows).
+
 Open **Sessions**, choose **Session route**, then **Connect route**. **Discover
 routes** refreshes availability without connecting. A fresh install has no route
 selected. A previously connected route is offered again only if native discovery

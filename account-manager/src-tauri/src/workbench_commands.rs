@@ -1,7 +1,8 @@
 //! Typed native entrypoints. Blocking CLI work stays off the webview thread.
 use crate::workbench::{
-    Connection, DailyAction, DailyResult, DailySnapshot, EnterAction, Handoff, Project,
-    ProjectInbox, RuntimeChoice, Service, WorkbenchError, WorkbenchState, Worktree,
+    Connection, DailyAction, DailyResult, DailySnapshot, EnterAction, Handoff,
+    ManagementDestination, ManagementHandoff, Project, ProjectInbox, RuntimeChoice, Service, WorkbenchError,
+    WorkbenchState, Worktree,
 };
 
 async fn perform<T: Send + 'static>(
@@ -18,6 +19,18 @@ async fn perform<T: Send + 'static>(
     .map_err(|_| {
         super::workbench::error("unavailable", "Workbench could not complete this request.")
     })?
+}
+
+#[tauri::command]
+pub async fn workbench_management(
+    state: tauri::State<'_, WorkbenchState>,
+    worktree_handle: String,
+    destination: ManagementDestination,
+) -> Result<ManagementHandoff, WorkbenchError> {
+    perform(state.inner().clone(), move |service| {
+        service.management(&worktree_handle, destination)
+    })
+    .await
 }
 
 #[tauri::command]

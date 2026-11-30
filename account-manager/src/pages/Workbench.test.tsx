@@ -33,6 +33,11 @@ function stub(overrides: Record<string, () => unknown> = {}) {
     workbench_projects: () => [project],
     workbench_worktrees: () => [tree],
     workbench_enter: () => ({ activated: true, desktop }),
+    workbench_management: () => ({
+      activated: true,
+      desktop,
+      destination: 'bots',
+    }),
     workbench_daily: () => ({
       desktop: currentDesktop,
       structuredChat: true,
@@ -78,6 +83,88 @@ async function selectTree() {
 }
 
 describe('Workbench', () => {
+  it.each([
+    ['Bots', 'bots', 'Settings → Bots'],
+    ['Automations', 'automations', 'open Automations'],
+    ['Notification preferences', 'notifications', 'Settings → Notifications'],
+  ])(
+    'opens %s management only on an explicit scoped handoff',
+    async (label, destination, path) => {
+      stub()
+      render(<Workbench />)
+      const user = await selectTree()
+      expect(
+        screen.getByRole('region', { name: 'Reusable task templates' }),
+      ).toBeVisible()
+      expect(
+        screen.getByRole('region', { name: 'Existing Orca workflows' }),
+      ).toHaveTextContent('inventories are global')
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([command]) => command === 'workbench_management'),
+      ).toBe(false)
+      await user.click(screen.getByRole('button', { name: `${label} ↗` }))
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: `${label} ↗` }),
+        ).toBeEnabled(),
+      )
+      expect(screen.getByText(/Workspace handoff verified/)).toHaveTextContent(
+        path,
+      )
+      expect(invoke).toHaveBeenCalledWith('workbench_management', {
+        worktreeHandle: tree.handle,
+        destination,
+      })
+      expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+        'workbench_runtimes',
+        'workbench_connect',
+        'workbench_worktrees',
+        'workbench_daily',
+        'workbench_management',
+      ])
+    },
+  )
+
+  it('keeps templates available without Orca and does not mistake them for runs', async () => {
+    stub({ workbench_runtimes: () => [] })
+    render(<Workbench />)
+    expect(
+      screen.getByRole('link', { name: 'Prepare Regression fix' }),
+    ).toHaveAttribute('href', '#/sessions?template=regression')
+    await screen.findByText(/No supported local Orca installation found/)
+    expect(
+      screen.getByRole('link', { name: 'Open Sessions to inspect real runs' }),
+    ).toHaveAttribute('href', '#/sessions')
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
+      'workbench_runtimes',
+    ])
+  })
+
+  it('clears stale selections on management failure without replaying the action', async () => {
+    stub({
+      workbench_management: () =>
+        Promise.reject({
+          code: 'staleSelection',
+          message: 'FAKE-PRIVATE-TEXT',
+        }),
+    })
+    render(<Workbench />)
+    const user = await selectTree()
+    await user.click(screen.getByRole('button', { name: 'Bots ↗' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'no longer current',
+    )
+    expect(screen.queryByText(/FAKE-PRIVATE/)).not.toBeInTheDocument()
+    expect(screen.getByLabelText('Worktree session')).toHaveValue('')
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(([command]) => command === 'workbench_management'),
+    ).toHaveLength(1)
+  })
+
   it('does not offer direct return to a sleeping or unverified terminal process', async () => {
     stub({
       workbench_daily: () => ({

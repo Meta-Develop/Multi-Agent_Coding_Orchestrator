@@ -721,6 +721,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
         workbench_commands::workbench_projects,
         workbench_commands::workbench_worktrees,
         workbench_commands::workbench_enter,
+        workbench_commands::workbench_management,
         workbench_commands::workbench_daily,
         workbench_commands::workbench_inbox,
         workbench_commands::workbench_daily_action,
