@@ -21,13 +21,29 @@ import {
   type SessionRequest,
   type SessionResponse,
   type SessionRun,
+  type SessionError,
 } from '@/lib/sessions'
+
+function answerRefusedBeforeReservation(failure: SessionError): boolean {
+  return (
+    !failure.ambiguous &&
+    !failure.run_id &&
+    !failure.persistence &&
+    [
+      'invalid_answer',
+      'invalid_scope',
+      'planning_scope_mismatch',
+      'planning_verification_missing',
+    ].includes(failure.code)
+  )
+}
 
 type Props = {
   run: SessionRun
   capabilities: Capabilities
   binding: SessionBinding | null
   disabled: boolean
+  error?: SessionError | null
   observation: string | null
   send: (request: SessionRequest) => Promise<SessionResponse>
   perform: (action: () => Promise<void>) => Promise<void>
@@ -39,6 +55,7 @@ export default function SessionsActions({
   capabilities,
   binding,
   disabled,
+  error = null,
   observation,
   send,
   perform,
@@ -94,7 +111,13 @@ export default function SessionsActions({
 
   const unresolved =
     journal.error || (journal.action && !journal.action.resolved)
-  const blocked = disabled || !!unresolved || run.freshness === 'saved_snapshot'
+  const actionsDisabled = disabled || !!error
+  const journalBlocked = !!unresolved || run.freshness === 'saved_snapshot'
+  const blocked = actionsDisabled || journalBlocked
+  const answerBlocked =
+    disabled ||
+    journalBlocked ||
+    (!!error && !answerRefusedBeforeReservation(error))
   const correctionTarget = run.correction_target
   const eligibleCorrection = run.correction?.assignments.find(
     (a) =>
@@ -153,7 +176,7 @@ export default function SessionsActions({
   function submitted(identity: string): boolean {
     try {
       return (
-        consumed.current.has(identity) ||
+        consumed.current.has(scopedIdentity(identity)) ||
         actionSubmitted(scopedIdentity(identity))
       )
     } catch {
@@ -210,7 +233,11 @@ export default function SessionsActions({
     })
   }
   function mutate(request: MutationRequest, identity: string) {
-    if (blocked || submitted(identity)) return
+    if (
+      (request.command === 'answer' ? answerBlocked : blocked) ||
+      submitted(identity)
+    )
+      return
     setEvidence(null)
     const current = epoch.current
     void perform(async () => {
@@ -226,16 +253,45 @@ export default function SessionsActions({
         }
       }
       setJournal({ action: readAction(), error: false })
-      consumed.current.add(identity)
+      const submittedIdentity = scopedIdentity(identity)
+      consumed.current.add(submittedIdentity)
       setConfirmed(false)
       setCorrectionConfirmed(false)
       let response: SessionResponse
       try {
         response = await send(request)
       } catch (cause) {
-        if (!sessionError(cause).ambiguous) resolveAction()
-        if (epoch.current === current)
-          setJournal({ action: readAction(), error: false })
+        const failure = sessionError(cause)
+        try {
+          const recorded = readAction()
+          if (recorded?.request_id !== request.request_id)
+            throw new Error('action journal changed')
+          if (!failure.ambiguous) resolveAction()
+          // Questions.answer validates these before recording answer_fingerprint
+          // or reserving the next attempt. Other definite errors (including
+          // already_answered, stale_question and persistence_failed) do not prove
+          // this question is still answerable. Never release them globally.
+          if (
+            request.command === 'answer' &&
+            answerRefusedBeforeReservation(failure)
+          ) {
+            // actionSubmitted/readAction validate the bounded identity array.
+            const ids = JSON.parse(
+              localStorage.getItem('maco.sessions.v1.action.sent') ?? '[]',
+            ) as string[]
+            localStorage.setItem(
+              'maco.sessions.v1.action.sent',
+              JSON.stringify(ids.filter((id) => id !== submittedIdentity)),
+            )
+            consumed.current.delete(submittedIdentity)
+            if (epoch.current === current) setAnswerConfirmed(false)
+          }
+          if (epoch.current === current)
+            setJournal({ action: readAction(), error: false })
+        } catch {
+          if (epoch.current === current)
+            setJournal({ action: null, error: true })
+        }
         throw cause
       }
       // Never clear an unresolved journal from an uncertain service receipt.
@@ -378,7 +434,7 @@ export default function SessionsActions({
         </p>
         <button
           className="btn mt-2"
-          disabled={disabled || !capabilities.questions}
+          disabled={actionsDisabled || !capabilities.questions}
           onClick={() => {
             setQuestions(null)
             setAnswerConfirmed(false)
@@ -428,7 +484,7 @@ export default function SessionsActions({
             </ul>
             <fieldset
               disabled={
-                blocked ||
+                answerBlocked ||
                 !capabilities.answer ||
                 submitted(question.question_id)
               }
@@ -597,7 +653,7 @@ export default function SessionsActions({
           <input
             className="field mt-1"
             value={assignment}
-            disabled={disabled}
+            disabled={actionsDisabled}
             onChange={(e) => {
               setAssignment(e.target.value)
               setPreview(null)
@@ -609,7 +665,7 @@ export default function SessionsActions({
           <button
             className="btn"
             disabled={
-              disabled ||
+              actionsDisabled ||
               !capabilities.preview ||
               !assignmentValid ||
               !run.native_run_id

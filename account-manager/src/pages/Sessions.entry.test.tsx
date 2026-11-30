@@ -131,6 +131,40 @@ async function connect() {
     ],
   ])
 }
+
+async function reloadEntry() {
+  await act(async () => root?.unmount())
+  for (const result of vi.mocked(createHashRouter).mock.results)
+    if (result.type === 'return') result.value.dispose()
+  container.remove()
+  vi.resetModules()
+  vi.mocked(createRoot).mockClear()
+  vi.mocked(createHashRouter).mockClear()
+  vi.mocked(invoke).mockClear()
+  await boot(status.run_id)
+}
+
+async function fillAnswer(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(
+    screen.getByRole('button', { name: 'Load next planning question' }),
+  )
+  await screen.findByLabelText('Planning evidence')
+  await user.type(
+    screen.getByRole('textbox', { name: 'Bounded task' }),
+    fixture.answer_request.answer.task,
+  )
+  await user.type(
+    screen.getByRole('textbox', { name: /^Tracked file paths/ }),
+    fixture.answer_request.answer.paths.join('\n'),
+  )
+  await user.type(
+    screen.getByRole('textbox', { name: 'Existing verification target' }),
+    fixture.answer_request.answer.verification_target,
+  )
+  await user.click(
+    screen.getByRole('checkbox', { name: /^Confirm this scope/ }),
+  )
+}
 beforeEach(() => {
   vi.resetModules()
   localStorage.clear()
@@ -677,4 +711,269 @@ it('preserves the verified issue fingerprint when a stale list and status substi
   expect(
     JSON.parse(localStorage.getItem('maco.sessions.v1.attempt')!).issue.sha256,
   ).toBe(originalHash)
+})
+
+it.each(['repository_mismatch', 'issue_is_pull_request', 'issue_too_large'])(
+  'releases pre-reservation start refusal %s for corrected issue or task input across reload',
+  async (code) => {
+    const user = userEvent.setup()
+    const original = handler
+    let refuse: (() => void) | undefined
+    handler = async (r) => {
+      if (r.command === 'start')
+        return new Promise((_, reject) => {
+          refuse = () =>
+            reject({
+              code,
+              message: 'Issue intake refused before reservation.',
+              ambiguous: false,
+            })
+        })
+      return original(r)
+    }
+    await boot()
+    await user.selectOptions(
+      screen.getByRole('combobox', { name: 'Work source' }),
+      'issue',
+    )
+    await user.type(
+      screen.getByRole('textbox', { name: 'GitHub owner' }),
+      'wrong-owner',
+    )
+    await user.type(
+      screen.getByRole('textbox', { name: 'Repository' }),
+      'project',
+    )
+    await user.type(
+      screen.getByRole('spinbutton', { name: 'Issue number' }),
+      '12',
+    )
+    await user.dblClick(screen.getByRole('button', { name: 'Start session' }))
+    expect(calls().filter((r) => r.command === 'start')).toHaveLength(1)
+    await act(async () => refuse?.())
+    await screen.findByRole('alert')
+    const first = calls().filter((r) => r.command === 'start')
+    expect(first).toHaveLength(1)
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBeNull()
+    expect(screen.getByRole('textbox', { name: 'GitHub owner' })).toBeEnabled()
+    expect(
+      screen.queryByText('Start acknowledgement pending'),
+    ).not.toBeInTheDocument()
+    await reloadEntry()
+    expect(calls().some((r) => r.command === 'start')).toBe(false)
+    handler = original
+    if (code === 'repository_mismatch') {
+      await user.selectOptions(
+        screen.getByRole('combobox', { name: 'Work source' }),
+        'issue',
+      )
+      await user.type(
+        screen.getByRole('textbox', { name: 'GitHub owner' }),
+        'example',
+      )
+      await user.type(
+        screen.getByRole('textbox', { name: 'Repository' }),
+        'project',
+      )
+      await user.type(
+        screen.getByRole('spinbutton', { name: 'Issue number' }),
+        '13',
+      )
+    } else {
+      await user.type(
+        screen.getByRole('textbox', { name: /^Task/ }),
+        'Corrected bounded task',
+      )
+    }
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await waitFor(() =>
+      expect(calls().filter((r) => r.command === 'start')).toHaveLength(1),
+    )
+    const next = calls().find((r) => r.command === 'start')!
+    expect(next.request_id).not.toBe(first[0]!.request_id)
+    expect(next).toEqual(
+      code === 'repository_mismatch'
+        ? {
+            command: 'start',
+            request_id: expect.any(String),
+            issue: { owner: 'example', repo: 'project', number: 13 },
+          }
+        : {
+            command: 'start',
+            request_id: expect.any(String),
+            task: 'Corrected bounded task',
+          },
+    )
+  },
+)
+
+it.each([
+  { code: 'timeout', ambiguous: true },
+  { code: 'remote_refused', ambiguous: false },
+  { code: 'persistence_failed', ambiguous: false },
+  {
+    code: 'persistence_failed',
+    ambiguous: false,
+    run_id: ID,
+    persistence: {
+      saved: false,
+      stage: 'reservation',
+      error: 'disk_full',
+      execution_saved: false,
+    },
+  },
+  { code: 'issue_too_large', ambiguous: true },
+])(
+  'retains exact start journal and requires explicit retry for $code (ambiguous=$ambiguous)',
+  async (failure) => {
+    const user = userEvent.setup()
+    const original = handler
+    handler = async (r) => {
+      if (r.command === 'start')
+        throw { ...failure, message: 'Preserve original request.' }
+      return original(r)
+    }
+    await boot()
+    await user.type(
+      screen.getByRole('textbox', { name: /^Task/ }),
+      'Original exact task',
+    )
+    await user.click(screen.getByRole('button', { name: 'Start session' }))
+    await screen.findByRole('alert')
+    const first = calls().find((r) => r.command === 'start')!
+    const pending = localStorage.getItem('maco.sessions.v1.pending')
+    expect(JSON.parse(pending!)).toEqual({ ...first, binding })
+    expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
+    await reloadEntry()
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(calls().some((r) => r.command === 'start')).toBe(false)
+    // The producer also emits repository_mismatch during repository validation,
+    // before it can reconcile an older reservation. That refusal cannot release
+    // a previously uncertain start, even when the IPC error is definite.
+    handler = async (r) => {
+      if (r.command === 'start')
+        throw {
+          code: 'repository_mismatch',
+          message: 'Repository changed.',
+          ambiguous: false,
+        }
+      return original(r)
+    }
+    await user.click(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    )
+    await screen.findByRole('alert')
+    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(calls().filter((r) => r.command === 'start')).toEqual([first])
+    handler = original
+    await user.click(
+      screen.getByRole('button', { name: 'Reconnect pending start' }),
+    )
+    await waitFor(() =>
+      expect(localStorage.getItem('maco.sessions.v1.pending')).toBeNull(),
+    )
+    expect(calls().filter((r) => r.command === 'start')).toEqual([first, first])
+  },
+)
+
+it.each([
+  'invalid_answer',
+  'invalid_scope',
+  'planning_scope_mismatch',
+  'planning_verification_missing',
+])(
+  're-enables the same current question after pre-reservation %s across reload',
+  async (code) => {
+    status = fixture.planning_status.result as SessionRun
+    const user = userEvent.setup()
+    const original = handler
+    handler = async (r) => {
+      if (r.command === 'answer')
+        throw {
+          code,
+          message: 'Scope refused before reservation.',
+          ambiguous: false,
+        }
+      return original(r)
+    }
+    await boot(PLAN)
+    await fillAnswer(user)
+    await user.dblClick(
+      screen.getByRole('button', { name: 'Submit scoped answer' }),
+    )
+    await screen.findByRole('alert')
+    const first = calls().find((r) => r.command === 'answer')!
+    expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
+    expect(screen.getByRole('textbox', { name: 'Bounded task' })).toBeEnabled()
+    expect(
+      screen.getByRole('checkbox', { name: /^Confirm this scope/ }),
+    ).not.toBeChecked()
+    expect(
+      JSON.parse(localStorage.getItem('maco.sessions.v1.action.sent')!),
+    ).toEqual([])
+    await reloadEntry()
+    expect(calls().some((r) => r.command === 'answer')).toBe(false)
+    handler = original
+    await fillAnswer(user)
+    await user.type(
+      screen.getByRole('textbox', { name: 'Bounded task' }),
+      ' corrected',
+    )
+    await user.click(
+      screen.getByRole('checkbox', { name: /^Confirm this scope/ }),
+    )
+    await user.dblClick(
+      screen.getByRole('button', { name: 'Submit scoped answer' }),
+    )
+    await screen.findByText(
+      new RegExp(`Native attempt: ${fixture.answer.result.native_run_id}`),
+    )
+    const next = calls().find((r) => r.command === 'answer')!
+    expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
+    expect(next.request_id).not.toBe(first.request_id)
+    expect(next.question_id).toBe(first.question_id)
+    expect(next.answer.task).toBe(`${first.answer.task} corrected`)
+    expect(
+      JSON.parse(localStorage.getItem('maco.sessions.v1.action.sent')!),
+    ).toHaveLength(1)
+  },
+)
+
+it.each([
+  { code: 'timeout', ambiguous: true },
+  { code: 'remote_refused', ambiguous: false },
+  { code: 'already_answered', ambiguous: false },
+  { code: 'stale_question', ambiguous: false },
+  { code: 'persistence_failed', ambiguous: false, run_id: PLAN },
+  { code: 'invalid_scope', ambiguous: false, run_id: PLAN },
+])('keeps the question consumed across reload for $code', async (failure) => {
+  status = fixture.planning_status.result as SessionRun
+  const user = userEvent.setup()
+  const original = handler
+  handler = async (r) => {
+    if (r.command === 'answer')
+      throw { ...failure, message: 'Do not replace this answer.' }
+    return original(r)
+  }
+  await boot(PLAN)
+  await fillAnswer(user)
+  await user.dblClick(
+    screen.getByRole('button', { name: 'Submit scoped answer' }),
+  )
+  await screen.findByRole('alert')
+  expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
+  const sent = localStorage.getItem('maco.sessions.v1.action.sent')
+  const journal = localStorage.getItem('maco.sessions.v1.action')
+  // A transport error can remove the disconnected action panel entirely.
+  if (screen.queryByRole('textbox', { name: 'Bounded task' }))
+    expect(screen.getByRole('textbox', { name: 'Bounded task' })).toBeDisabled()
+  await reloadEntry()
+  expect(localStorage.getItem('maco.sessions.v1.action.sent')).toBe(sent)
+  expect(localStorage.getItem('maco.sessions.v1.action')).toBe(journal)
+  await user.click(
+    screen.getByRole('button', { name: 'Load next planning question' }),
+  )
+  await screen.findByLabelText('Planning evidence')
+  expect(screen.getByRole('textbox', { name: 'Bounded task' })).toBeDisabled()
+  expect(calls().some((r) => r.command === 'answer')).toBe(false)
 })
