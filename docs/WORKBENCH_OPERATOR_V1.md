@@ -14,6 +14,19 @@ type CorrectionTarget = {
   issue_sha256: string | null;    // frozen issue snapshot hash; null for free tasks
   snapshot_generation: string;    // sg-<64 lowercase hex>, opaque equality token
 };
+type CorrectionReceipt = {
+  run_id: string;
+  native_run_id: string;
+  assignment_id: string;
+  action_id: string;
+  target: CorrectionTarget;
+  state: "dispatch_uncertain" | "observed";
+  command_exit_code?: number;
+  evidence_available: boolean;
+  outcome: "pending" | "delivered" | "acknowledged" | "refused"
+    | "timed_out" | "lost_child" | "unknown";
+  steered: boolean; // true only for the matching authoritative native ack
+};
 type IndependentReview = {
   assignment_id: string;
   auditor_id: string;

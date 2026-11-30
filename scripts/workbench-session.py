@@ -725,7 +725,7 @@ class Actions:
     def outcome(action):
         return {k: action[k] for k in ("run_id", "state", "command_exit_code", "applied",
                                        "native_status", "review_bound", "review_binding_status", "action_id",
-                                       "attempt_id", "preview_id", "receipt", "candidate_validation_status", "native_run_id", "target") if k in action}
+                                       "attempt_id", "preview_id", "receipt", "candidate_validation_status", "native_run_id", "target", "assignment_id") if k in action}
 
     def apply(self, request, run):
         preview_id = request.get("preview_id")
