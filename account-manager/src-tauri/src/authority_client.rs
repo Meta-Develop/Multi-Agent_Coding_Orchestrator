@@ -124,31 +124,39 @@ pub(crate) fn unavailable(state: &'static str, reason: &str) -> Error {
 pub struct AuthorityState {
     pub state: &'static str,
     pub message: String,
+    /// Process-wide completion order, assigned only after discovery/validation.
+    pub check_generation: u64,
 }
 
 /// Read-only operator retry: no service startup, configuration or credential writes.
 pub fn account_authority_state() -> AuthorityState {
+    static COMPLETED_CHECKS: AtomicU64 = AtomicU64::new(0);
     let result = account_authority().and_then(|authority| {
         if let AccountAuthority::Remote(client) = authority {
             client.check_identity()?;
         }
         Ok(())
     });
-    match result {
-        Ok(()) => AuthorityState { state: "ready", message: if cfg!(windows) {
+    let (state, message) = match result {
+        Ok(()) => ("ready", if cfg!(windows) {
             "Account authority is ready. The validated connection stays bound for this app session; restart the app to use a different authority identity."
-        } else { "Account authority is ready." }.into() },
+        } else { "Account authority is ready." }.into()),
         Err(error) => {
             let message = error.to_string();
             #[cfg(windows)]
             let message = if windows_authority().bound.lock().is_ok_and(|bound| bound.is_some()) {
                 format!("{message} This app session retains its original validated connection. Restore that authority to recover pending work; resolve pending work and restart the app to use a different authority identity.")
             } else { message };
-            AuthorityState {
-                state: match &error { Error::AccountAuthorityUnavailable { state, .. } => *state, _ => "unavailable" },
+            (
+                match &error { Error::AccountAuthorityUnavailable { state, .. } => *state, _ => "unavailable" },
                 message,
-            }
+            )
         },
+    };
+    AuthorityState {
+        state,
+        message,
+        check_generation: COMPLETED_CHECKS.fetch_add(1, Ordering::Relaxed) + 1,
     }
 }
 

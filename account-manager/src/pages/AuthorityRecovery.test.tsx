@@ -9,12 +9,13 @@ import Settings from '@/pages/Settings'
 import Workbench from '@/pages/Workbench'
 import { loginStart, type AccountAuthorityState } from '@/lib/tauri'
 
-function mount(state: AccountAuthorityState) {
+function mount(state: Omit<AccountAuthorityState, 'checkGeneration'>) {
   let current = state
+  let generation = 0
   vi.mocked(invoke).mockImplementation(async (command) => {
     switch (command) {
       case 'account_authority_state':
-        return current
+        return { ...current, checkGeneration: ++generation }
       case 'list_providers':
         return []
       case 'list_accounts':
@@ -133,25 +134,84 @@ describe('first-run account authority recovery', () => {
     },
   )
 
-  it('shows a failed retry and allows another attempt without leaving Settings', async () => {
+  it.each([
+    ['setup-required', 'Setup required', '{Enter}'],
+    ['invalid-configuration', 'Invalid configuration', ' '],
+    ['unavailable', 'Unavailable', '{Enter}'],
+    ['ready', 'Ready', ' '],
+  ] as const)(
+    'reports the completed native generation and %s result after keyboard retry',
+    async (state, label, key) => {
+      const user = userEvent.setup()
+      const message = 'Configure the genuine managed authority, then retry.'
+      vi.mocked(invoke).mockResolvedValueOnce({
+        state: 'setup-required',
+        message,
+        checkGeneration: 41,
+      })
+      render(<Settings />)
+      await screen.findByText('Last completed check 41: Setup required.')
+      let complete!: (value: AccountAuthorityState) => void
+      vi.mocked(invoke).mockImplementationOnce(
+        () =>
+          new Promise<AccountAuthorityState>((resolve) => {
+            complete = resolve
+          }),
+      )
+      screen.getByRole('button', { name: 'Retry account authority' }).focus()
+      await user.keyboard(key)
+      expect(invoke).toHaveBeenNthCalledWith(2, 'account_authority_state')
+      expect(
+        screen.getByRole('button', { name: 'Checking account authority…' }),
+      ).toBeDisabled()
+      expect(
+        screen.getByText('Last completed check 41: Setup required.'),
+      ).toBeVisible()
+      expect(
+        screen.queryByText(/Last completed check 57/),
+      ).not.toBeInTheDocument()
+      const retryMessage =
+        state === 'ready' ? 'Account authority is ready.' : message
+      complete({ state, message: retryMessage, checkGeneration: 57 })
+      expect(
+        await screen.findByText(`Last completed check 57: ${label}.`),
+      ).toBeVisible()
+      expect(screen.getByText(retryMessage)).toBeVisible()
+      expect(
+        screen.getByRole('button', { name: 'Retry account authority' }),
+      ).toBeEnabled()
+      expect(invoke).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it('does not claim a completed native check on IPC rejection and allows another retry', async () => {
     const user = userEvent.setup()
-    const fixture = mount({
-      state: 'unavailable',
-      message: 'Original authority is unreachable; restore it and retry.',
-    })
-    await user.click(screen.getByRole('link', { name: 'Settings' }))
-    await screen.findByText(/Original authority is unreachable/)
+    const result: AccountAuthorityState = {
+      state: 'setup-required',
+      message: 'Configure the genuine managed authority, then retry.',
+      checkGeneration: 12,
+    }
+    vi.mocked(invoke).mockResolvedValueOnce(result)
+    render(<Settings />)
+    await screen.findByText('Last completed check 12: Setup required.')
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('private IPC details'))
     await user.click(
       screen.getByRole('button', { name: 'Retry account authority' }),
     )
     expect(
-      await screen.findByText(/Original authority is unreachable/),
+      await screen.findByText(/Account authority state could not be checked/),
     ).toBeVisible()
-    fixture.ready()
+    expect(
+      screen.getByText('Last completed check 12: Setup required.'),
+    ).toBeVisible()
+    expect(screen.queryByText(/private IPC details/)).not.toBeInTheDocument()
+    vi.mocked(invoke).mockResolvedValueOnce({ ...result, checkGeneration: 13 })
     await user.click(
       screen.getByRole('button', { name: 'Retry account authority' }),
     )
-    expect(await screen.findByText('Account authority is ready.')).toBeVisible()
+    expect(
+      await screen.findByText('Last completed check 13: Setup required.'),
+    ).toBeVisible()
   })
 
   it('preserves a typed actionable IPC error and the original login retry key', async () => {
