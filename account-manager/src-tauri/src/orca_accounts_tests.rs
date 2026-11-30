@@ -32,7 +32,7 @@ fn block(selected: Option<&str>) -> Value {
     json!({"accounts":[
         {"id":"private-id-1","displayName":"Work","email":"fixture@example.invalid","workspaceLabel":"Team One","needsSignIn":false,"credentials":"FIXTURE-SECRET","usage":{"private":"FIXTURE-SECRET"}},
         {"id":"private-id-2","displayName":"Personal","email":"fixture@example.invalid","workspaceLabel":"Team Two","needsSignIn":false}
-    ],"activeAccountId":selected,"activeAccountIdsByRuntime":{"host":selected,"wsl":{"Ubuntu":"unrelated-wsl-id"}},"systemAccount":{"email":"DO-NOT-PROJECT"}})
+    ],"activeAccountId":selected,"activeAccountIdsByRuntime":{"host":selected,"wsl":{}},"systemAccount":{"email":"DO-NOT-PROJECT"}})
 }
 fn list(provider: Provider) -> CliOperation {
     CliOperation::Accounts(Operation::List(provider))
@@ -390,7 +390,7 @@ fn antigravity_distinguishes_future_selection_from_current_login_without_system(
         decode(&bytes(before).unwrap(), Provider::Antigravity)
             .unwrap()
             .selected,
-        Some("private-id-1".into())
+        None
     );
     assert_eq!(
         decode(&bytes(after).unwrap(), Provider::Antigravity)
@@ -507,4 +507,235 @@ fn successful_exit_is_not_confirmation_and_uncertain_actions_cannot_be_replayed(
             stale()
         );
     }
+}
+
+// Synthetic metadata in the two installed 1.4.282 CLI block shapes. These are
+// source-shaped fixtures, never exports from a user's account/session store.
+fn mixed_runtime_block(provider: Provider) -> Value {
+    let runtime_key = match provider {
+        Provider::Claude => "managedAuthRuntime",
+        Provider::Codex => "managedHomeRuntime",
+        _ => panic!("not a mixed-runtime provider"),
+    };
+    json!({
+        "accounts": [
+            {"id":"host-a", "displayName":"Host work", runtime_key:"host", "wslDistro":null},
+            {"id":"host-b", "displayName":"Host personal", runtime_key:null, "wslDistro":null},
+            {"id":"wsl-a", "displayName":"Ubuntu work", runtime_key:"wsl", "wslDistro":"Ubuntu"},
+            {"id":"wsl-b", "displayName":"Debian work", runtime_key:"wsl", "wslDistro":"Debian"},
+            {"id":"wsl-default", "displayName":"Default work", runtime_key:"wsl", "wslDistro":null}
+        ],
+        "activeAccountId":"wsl-a",
+        "activeAccountIdsByRuntime":{"host":"host-a", "wsl":{"Ubuntu":"wsl-a", "Debian":"wsl-b", "__default__":"wsl-default"}}
+    })
+}
+#[test]
+fn installed_claude_and_codex_shapes_preserve_every_host_and_disable_exact_distros() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let before = mixed_runtime_block(provider);
+        let mut after = before.clone();
+        after["activeAccountIdsByRuntime"]["host"] = json!("host-b");
+        let mut service = service(vec![
+            version(),
+            (list(provider), bytes(before.clone())),
+            (list(provider), bytes(before)),
+            (select(provider, "host-b"), bytes(after.clone())),
+            (list(provider), bytes(after)),
+        ]);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        assert_eq!(listing.choices.len(), 6);
+        assert_eq!(
+            listing.selected_handle,
+            Some(listing.choices[1].handle.clone())
+        );
+        assert!(listing.choices[..3]
+            .iter()
+            .all(|r| r.unavailable_reason.is_none()));
+        assert_eq!(listing.choices[3].scope_label, "WSL · Ubuntu");
+        assert_eq!(listing.choices[4].scope_label, "WSL · Debian");
+        assert_eq!(listing.choices[5].scope_label, "WSL · default distro");
+        assert!(listing.choices[3..]
+            .iter()
+            .all(|r| r.unavailable_reason.is_some()));
+        let projected = serde_json::to_string(&listing).unwrap();
+        for native in [
+            "host-a",
+            "host-b",
+            "wsl-a",
+            "wsl-b",
+            "managedAuthRuntime",
+            "managedHomeRuntime",
+            "activeAccountIdsByRuntime",
+        ] {
+            assert!(!projected.contains(native));
+        }
+        let result = service.select(&listing.choices[2].handle).unwrap();
+        assert_eq!(
+            result.selected_handle,
+            Some(result.choices[2].handle.clone())
+        );
+    }
+}
+#[test]
+fn disabled_wsl_handles_never_issue_any_selection_command() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut service = service(vec![
+            version(),
+            (list(provider), bytes(mixed_runtime_block(provider))),
+        ]);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        assert_eq!(
+            service.select(&listing.choices[3].handle).err().unwrap(),
+            stale()
+        );
+    }
+}
+#[test]
+fn same_id_runtime_distro_and_slot_changes_are_stale_before_mutation() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let before = mixed_runtime_block(provider);
+        let key = if provider == Provider::Claude {
+            "managedAuthRuntime"
+        } else {
+            "managedHomeRuntime"
+        };
+        let mut moved_host = before.clone();
+        moved_host["accounts"][1][key] = json!("wsl");
+        moved_host["accounts"][1]["wslDistro"] = json!("Ubuntu");
+        let mut moved_distro = before.clone();
+        moved_distro["accounts"][2]["wslDistro"] = json!("ubuntu");
+        // Keep the changed snapshot internally valid, while preserving exact
+        // distro spelling. Even a change outside the requested host is stale.
+        moved_distro["activeAccountIdsByRuntime"]["wsl"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Ubuntu");
+        moved_distro["activeAccountIdsByRuntime"]["wsl"]["ubuntu"] = json!("wsl-a");
+        let mut changed_slot = before.clone();
+        changed_slot["activeAccountIdsByRuntime"]["wsl"]["Ubuntu"] = Value::Null;
+        for changed in [moved_host, moved_distro, changed_slot] {
+            let mut service = service(vec![
+                version(),
+                (list(provider), bytes(before.clone())),
+                (list(provider), bytes(changed)),
+            ]);
+            let listing = service.list("fixture-runtime", provider).unwrap();
+            assert_eq!(
+                service.select(&listing.choices[2].handle).err().unwrap(),
+                stale()
+            );
+        }
+    }
+}
+#[test]
+fn incompatible_runtime_ownership_and_cross_scope_slots_are_rejected() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let before = mixed_runtime_block(provider);
+        let key = if provider == Provider::Claude {
+            "managedAuthRuntime"
+        } else {
+            "managedHomeRuntime"
+        };
+        let mut unknown = before.clone();
+        unknown["accounts"][0][key] = json!("remote");
+        let mut host_distro = before.clone();
+        host_distro["accounts"][0]["wslDistro"] = json!("Ubuntu");
+        let mut host_slot = before.clone();
+        host_slot["activeAccountIdsByRuntime"]["host"] = json!("wsl-a");
+        let mut distro_slot = before.clone();
+        distro_slot["activeAccountIdsByRuntime"]["wsl"]["Ubuntu"] = json!("wsl-b");
+        let mut duplicate = before.clone();
+        duplicate["accounts"][2]["id"] = json!("host-a");
+        for invalid_shape in [unknown, host_distro, host_slot, distro_slot, duplicate] {
+            assert_eq!(
+                decode(&bytes(invalid_shape).unwrap(), provider)
+                    .err()
+                    .unwrap(),
+                invalid()
+            );
+        }
+    }
+}
+#[test]
+fn readback_rejects_an_unrelated_distro_selection_change() {
+    let provider = Provider::Codex;
+    let before = mixed_runtime_block(provider);
+    let mut after = before.clone();
+    after["activeAccountIdsByRuntime"]["host"] = json!("host-b");
+    after["activeAccountIdsByRuntime"]["wsl"]["Ubuntu"] = Value::Null;
+    let mut service = service(vec![
+        version(),
+        (list(provider), bytes(before.clone())),
+        (list(provider), bytes(before)),
+        (select(provider, "host-b"), bytes(after.clone())),
+        (list(provider), bytes(after)),
+    ]);
+    let listing = service.list("fixture-runtime", provider).unwrap();
+    assert_eq!(
+        serde_json::to_value(service.select(&listing.choices[2].handle).err().unwrap()).unwrap()
+            ["code"],
+        "selectionUnconfirmed"
+    );
+}
+#[test]
+fn antigravity_explicit_reapply_requires_saved_and_native_login_readback() {
+    let provider = Provider::Antigravity;
+    let mut before = block(Some("private-id-2")); // Native B, saved A.
+    before["selectedAccountId"] = json!("private-id-1");
+    for native_matches in [false, true] {
+        let mut after = before.clone();
+        if native_matches {
+            after["activeAccountId"] = json!("private-id-1");
+        }
+        let mut service = service(vec![
+            version(),
+            (list(provider), bytes(before.clone())),
+            (list(provider), bytes(before.clone())),
+            (select(provider, "private-id-1"), bytes(after.clone())),
+            (list(provider), bytes(after)),
+        ]);
+        let listing = service.list("fixture-runtime", provider).unwrap();
+        assert_eq!(
+            listing.selected_handle,
+            Some(listing.choices[0].handle.clone())
+        );
+        assert!(!listing.choices[0].is_current_login);
+        assert!(listing.choices[1].is_current_login);
+        let result = service.select(&listing.choices[0].handle);
+        if native_matches {
+            let result = result.unwrap();
+            assert_eq!(
+                result.selected_handle,
+                Some(result.choices[0].handle.clone())
+            );
+            assert!(result.choices[0].is_current_login);
+        } else {
+            assert_eq!(
+                serde_json::to_value(result.err().unwrap()).unwrap()["code"],
+                "selectionUnconfirmed"
+            );
+        }
+        assert_eq!(
+            service.select(&listing.choices[0].handle).err().unwrap(),
+            stale()
+        );
+    }
+}
+#[test]
+fn antigravity_current_login_drift_requires_refresh_before_reapply() {
+    let provider = Provider::Antigravity;
+    let mut before = block(Some("private-id-2"));
+    before["selectedAccountId"] = json!("private-id-1");
+    let mut changed = before.clone();
+    changed["activeAccountId"] = Value::Null;
+    let mut service = service(vec![
+        version(),
+        (list(provider), bytes(before)),
+        (list(provider), bytes(changed)),
+    ]);
+    let listing = service.list("fixture-runtime", provider).unwrap();
+    assert_eq!(
+        service.select(&listing.choices[0].handle).err().unwrap(),
+        stale()
+    );
 }

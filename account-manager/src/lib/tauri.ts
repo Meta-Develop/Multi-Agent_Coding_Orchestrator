@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   OrcaRuntime,
   WorkbenchConnection,
+  WorkbenchHandoff,
   WorkbenchProject,
   WorkbenchWorktree,
 } from '@/types/workbench'
@@ -180,6 +181,12 @@ export function workbenchWorktrees(
   return invoke<WorkbenchWorktree[]>('workbench_worktrees', { projectHandle })
 }
 
-export function workbenchEnter(worktreeHandle: string): Promise<void> {
-  return invoke<void>('workbench_enter', { worktreeHandle })
+export function workbenchEnter(
+  worktreeHandle: string,
+  action?: 'openOrca',
+): Promise<WorkbenchHandoff> {
+  return invoke<WorkbenchHandoff>('workbench_enter', {
+    worktreeHandle,
+    ...(action ? { action } : {}),
+  })
 }

@@ -9,6 +9,7 @@ import {
 } from '@/lib/tauri'
 import type {
   OrcaRuntime,
+  WorkbenchDesktopStatus,
   WorkbenchErrorCode,
   WorkbenchProject,
   WorkbenchWorktree,
@@ -27,6 +28,27 @@ const errors: Record<WorkbenchErrorCode, string> = {
   disconnected: 'Connect an installed Orca runtime first.',
   invalidRuntime: 'Select an installed local Orca runtime.',
   unsupportedVersion: 'This Workbench requires Orca 1.4.282.',
+  desktopBlocked:
+    'Orca desktop activation is blocked. Manage the running server in Orca; Workbench will not stop or replace it.',
+  desktopUnavailable:
+    'No Orca desktop window was verified. Check Orca manually and reconnect before retrying.',
+}
+
+function desktopMessage(desktop: WorkbenchDesktopStatus): string {
+  if (!desktop.running || !desktop.reachable)
+    return 'Orca desktop status is unverified. Check Orca and reconnect.'
+  switch (desktop.window) {
+    case 'available':
+      return 'Orca reports a desktop window available. Continue in Orca.'
+    case 'openable':
+      return 'Orca is running headlessly with no desktop window. Use Open Orca to request its desktop explicitly.'
+    case 'blocked':
+      return 'Orca is running headlessly; desktop activation is blocked because the persistent terminal provider is unavailable. Manage the running server in Orca, then reconnect. Workbench will not stop or replace it.'
+    case 'initializing':
+      return 'Orca desktop activation is initializing. Reconnect to check its status.'
+    default:
+      return 'Orca desktop availability is unknown. Open Orca manually and reconnect.'
+  }
 }
 
 function errorMessage(cause: unknown): string {
@@ -49,6 +71,7 @@ export default function Workbench() {
   const [loading, setLoading] = useState(true)
   const [discovery, setDiscovery] = useState(0)
   const [version, setVersion] = useState<string | null>(null)
+  const [desktop, setDesktop] = useState<WorkbenchDesktopStatus | null>(null)
   const [projects, setProjects] = useState<WorkbenchProject[]>([])
   const [projectHandle, setProjectHandle] = useState('')
   const [trees, setTrees] = useState<WorkbenchWorktree[]>([])
@@ -110,12 +133,14 @@ export default function Workbench() {
 
   async function connect() {
     setVersion(null)
+    setDesktop(null)
     setProjects([])
     setProjectHandle('')
     clearTrees()
     const connection = await workbenchConnect(runtimeId)
     if (!alive.current) return
     setVersion(connection.version)
+    setDesktop(connection.desktop)
     setProjects(connection.projects)
     setNotice('Connected to local Orca. Select a project to continue.')
   }
@@ -136,15 +161,19 @@ export default function Workbench() {
     if (alive.current) setTrees(items)
   }
 
-  async function enter() {
+  async function enter(action?: 'openOrca') {
     const selected = trees.find((tree) => tree.handle === treeHandle)
     if (!selected) return
     try {
-      await workbenchEnter(selected.handle)
-      if (alive.current)
+      const result = await workbenchEnter(selected.handle, action)
+      if (alive.current) {
+        setDesktop(result.desktop)
         setNotice(
-          `Opened ${selected.name} in Orca. Continue in Orca’s terminal, editor/browser, and diff/PR views.`,
+          result.activated
+            ? `Activated ${selected.name} in Orca’s runtime. ${desktopMessage(result.desktop)}`
+            : 'Orca did not confirm the worktree activation. Check Orca before retrying.',
         )
+      }
     } catch (cause) {
       if (alive.current) clearTrees()
       throw cause
@@ -156,7 +185,7 @@ export default function Workbench() {
     <>
       <PageHeader
         title="Workbench"
-        description="Choose a registered local project and open its existing worktree session in Orca."
+        description="Choose a registered local project and activate its existing worktree in Orca."
       />
       <p className="mb-5 text-sm text-ink-muted">
         Orca provides the terminal, editor/browser, and diff/PR views. MACO
@@ -203,6 +232,7 @@ export default function Workbench() {
           onChange={(event) => {
             setRuntimeId(event.target.value)
             setVersion(null)
+            setDesktop(null)
             setProjects([])
             setProjectHandle('')
             clearTrees()
@@ -228,6 +258,7 @@ export default function Workbench() {
         {version && (
           <p className="text-sm">Connected · Orca {version} · local only</p>
         )}
+        {desktop && <p className="text-sm">{desktopMessage(desktop)}</p>}
       </section>
       {version && (
         <section
@@ -311,21 +342,42 @@ export default function Workbench() {
                 {trees.map((tree) => (
                   <option key={tree.handle} value={tree.handle}>
                     {tree.name}
-                    {tree.branch ? ` · ${tree.branch}` : ''} · {tree.path}
+                    {tree.branch
+                      ? ` · ${tree.branch}`
+                      : ' · Detached HEAD'} · {tree.path}
                   </option>
                 ))}
               </select>
               <p className="text-sm text-ink-muted">
-                Open switches Orca’s active worktree on this computer. Continue
-                daily development and review in Orca.
+                Activate selects the worktree in Orca’s runtime. A headless
+                runtime has no desktop window; activation alone does not open an
+                editor. Open Orca explicitly requests the installed desktop when
+                supported and verifies its window status.
               </p>
               <button
                 className="btn btn-primary"
                 disabled={busy || !treeHandle}
-                onClick={() => void perform('Opening worktree in Orca…', enter)}
+                onClick={() =>
+                  void perform('Activating worktree in Orca…', () => enter())
+                }
               >
-                Open session in Orca
+                Activate worktree
               </button>
+              {desktop?.window === 'openable' &&
+                desktop.running &&
+                desktop.reachable && (
+                  <button
+                    className="btn"
+                    disabled={busy || !treeHandle}
+                    onClick={() =>
+                      void perform('Requesting Orca desktop…', () =>
+                        enter('openOrca'),
+                      )
+                    }
+                  >
+                    Open Orca
+                  </button>
+                )}
             </>
           )}
         </section>

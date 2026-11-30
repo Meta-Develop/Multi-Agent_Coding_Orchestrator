@@ -19,6 +19,8 @@ export interface OrcaAccountChoice {
   isSystem: boolean
   needsSignIn: boolean
   isCurrentLogin: boolean
+  scopeLabel: string
+  unavailableReason: string | null
 }
 export interface OrcaAccountListing {
   provider: OrcaProvider

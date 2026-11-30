@@ -21,6 +21,8 @@ function listing(
       isSystem: true,
       needsSignIn: false,
       isCurrentLogin: false,
+      scopeLabel: 'Windows host',
+      unavailableReason: null,
     },
     {
       handle: 'managed-handle',
@@ -29,6 +31,8 @@ function listing(
       isSystem: false,
       needsSignIn: false,
       isCurrentLogin: false,
+      scopeLabel: 'Windows host',
+      unavailableReason: null,
     },
     {
       handle: 'expired-handle',
@@ -37,6 +41,8 @@ function listing(
       isSystem: false,
       needsSignIn: true,
       isCurrentLogin: false,
+      scopeLabel: 'Windows host',
+      unavailableReason: null,
     },
   ]
   return {
@@ -474,6 +480,162 @@ describe('Local Orca accounts', () => {
       screen.queryByRole('button', { name: 'Select for Orca' }),
     ).not.toBeInTheDocument()
   })
+  it.each(['claude', 'codex'] as const)(
+    'keeps %s host choices available and exact WSL rows disabled',
+    async (provider) => {
+      stub({
+        orca_accounts_list: () => ({
+          ...listing(provider),
+          choices: [
+            ...listing(provider).choices,
+            {
+              handle: 'wsl-handle',
+              label: 'Distro work',
+              detail: null,
+              scopeLabel: 'WSL · Ubuntu',
+              unavailableReason: 'Out of scope: use Orca Settings',
+              isSystem: false,
+              needsSignIn: false,
+              isCurrentLogin: false,
+            },
+          ],
+        }),
+      })
+      render(<OrcaAccounts />)
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: 'Find local Orca' }))
+      await user.selectOptions(
+        await screen.findByLabelText('Orca provider'),
+        provider,
+      )
+      await user.click(
+        screen.getByRole('button', { name: 'List Orca accounts' }),
+      )
+      const selector = await screen.findByLabelText(
+        `${provider === 'claude' ? 'Claude' : 'Codex'} account for Orca`,
+      )
+      expect(
+        screen.getByRole('option', {
+          name: /Distro work.*WSL · Ubuntu.*Out of scope/,
+        }),
+      ).toBeDisabled()
+      expect(
+        screen.getByRole('option', { name: /Managed 1: Work.*Windows host/ }),
+      ).toBeEnabled()
+      await user.selectOptions(selector, 'wsl-handle')
+      expect(selector).toHaveValue('system-handle')
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([c]) => c === 'orca_accounts_select'),
+      ).toBe(false)
+      await user.selectOptions(selector, 'managed-handle')
+      await user.click(screen.getByRole('button', { name: 'Select for Orca' }))
+      expect(
+        screen.getByRole('group', { name: 'Confirm Orca account selection' }),
+      ).toHaveTextContent('Windows host')
+    },
+  )
+  it.each(['confirmed', 'native-error', 'mismatched-readback'] as const)(
+    'requires explicit confirmation to reapply saved Antigravity A with native B (%s)',
+    async (outcome) => {
+      const before = listing('antigravity', 'managed-handle')
+      const saved = before.choices[0]!
+      const current = before.choices[1]!
+      current.needsSignIn = false
+      current.isCurrentLogin = true
+      stub({
+        orca_accounts_list: () => before,
+        orca_accounts_select: () => {
+          if (outcome === 'native-error')
+            return Promise.reject({
+              code: 'selectionUnconfirmed',
+              message: 'FIXTURE-SECRET',
+            })
+          if (outcome === 'mismatched-readback') return before
+          return {
+            ...before,
+            choices: [
+              { ...saved, isCurrentLogin: true },
+              { ...current, isCurrentLogin: false },
+            ],
+          }
+        },
+      })
+      render(<OrcaAccounts />)
+      const user = userEvent.setup()
+      await user.click(screen.getByRole('button', { name: 'Find local Orca' }))
+      await user.selectOptions(
+        await screen.findByLabelText('Orca provider'),
+        'antigravity',
+      )
+      await user.click(
+        screen.getByRole('button', { name: 'List Orca accounts' }),
+      )
+      expect(
+        await screen.findByLabelText('Antigravity account for Orca'),
+      ).toHaveValue('managed-handle')
+      expect(
+        screen.getByText(/current Antigravity login differs/),
+      ).toBeVisible()
+      expect(screen.queryByText(/until launch/)).not.toBeInTheDocument()
+      expect(
+        screen.getByRole('option', {
+          name: /Expired fixture.*Current Antigravity login/,
+        }),
+      ).toBeEnabled()
+      await user.click(
+        screen.getByRole('button', {
+          name: 'Reapply saved Antigravity account',
+        }),
+      )
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.some(([c]) => c === 'orca_accounts_select'),
+      ).toBe(false)
+      expect(
+        screen.getByRole('group', { name: 'Confirm Orca account selection' }),
+      ).toHaveTextContent('Orca will also change Antigravity’s native login.')
+      await user.click(
+        screen.getByRole('button', { name: 'Cancel Orca selection' }),
+      )
+      await user.click(
+        screen.getByRole('button', {
+          name: 'Reapply saved Antigravity account',
+        }),
+      )
+      await user.click(
+        screen.getByRole('button', { name: 'Confirm selection for Orca' }),
+      )
+      expect(invoke).toHaveBeenCalledWith('orca_accounts_select', {
+        accountHandle: 'managed-handle',
+      })
+      if (outcome !== 'confirmed') {
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+          'selection could not be confirmed',
+        )
+        expect(
+          screen.queryByLabelText('Antigravity account for Orca'),
+        ).not.toBeInTheDocument()
+        expect(screen.queryByText(/FIXTURE-SECRET/)).not.toBeInTheDocument()
+      } else {
+        expect(
+          await screen.findByText(
+            'Saved Orca selection and current Antigravity login confirmed.',
+          ),
+        ).toBeVisible()
+        expect(
+          screen.queryByRole('button', {
+            name: 'Reapply saved Antigravity account',
+          }),
+        ).not.toBeInTheDocument()
+        expect(
+          screen.getByRole('button', { name: 'Select for Orca' }),
+        ).toBeDisabled()
+      }
+    },
+  )
   it('rejects a response for another provider', async () => {
     stub({ orca_accounts_list: () => listing('codex') })
     render(<OrcaAccounts />)
