@@ -1,9 +1,7 @@
 //! Native custody of session routes. Discovery never executes a guest command.
 #[cfg(any(windows, test))]
 use crate::session_client::capture;
-use crate::session_client::{
-    failure, ssh_program, SessionError, SESSION_PROGRAM as PROGRAM, SSH_ARGS,
-};
+use crate::session_client::{failure, ssh_program, SessionError, SSH_ARGS};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 #[cfg(any(windows, test))]
@@ -42,10 +40,22 @@ impl Execution {
                 command.args(SSH_ARGS);
             }
             Identity::Wsl { distribution } => {
-                command.args(["--distribution", distribution, "--exec", PROGRAM]);
+                crate::session_prepared::wsl_command(&mut command, distribution);
             }
         }
         command
+    }
+    pub(crate) fn setup_command(&self) -> Result<Command, SessionError> {
+        if self.is_ssh() {
+            return Err(failure(
+                "setup_route_required",
+                "Choose an installed WSL distribution for setup.",
+                false,
+            ));
+        }
+        let mut command = self.command();
+        command.arg("prepare");
+        Ok(command)
     }
     fn label(&self) -> String {
         match &self.identity {
@@ -75,6 +85,7 @@ pub struct RouteHandle {
 pub struct RouteChoice {
     pub route: RouteHandle,
     pub label: String,
+    pub setup_available: bool,
 }
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -303,6 +314,7 @@ impl SessionState {
             routes.push(RouteChoice {
                 route: route.clone(),
                 label: execution.label(),
+                setup_available: !execution.is_ssh(),
             });
             registry.entries.push((route, execution));
         }
@@ -442,6 +454,112 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configured_route_previews_confirms_and_lists_real_prepared_service_without_accounts() {
+        use crate::session_client::{exchange, SessionRequest};
+        use crate::session_prepared::{exchange as setup, SetupRequest};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("project with spaces");
+        let home = temp.path().join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let maco = bin.join("maco");
+        std::fs::write(&maco, b"#!/bin/sh\nexit 91\n").unwrap();
+        std::fs::set_permissions(&maco, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/Example/Project.git",
+            ],
+        ] {
+            let mut git = Command::new("/usr/bin/git");
+            if repo.exists() {
+                git.arg("-C").arg(&repo);
+            }
+            git.args(args);
+            if !repo.exists() {
+                git.arg(&repo);
+            }
+            assert!(git.status().unwrap().success());
+        }
+        let executable = temp.path().join("wsl-fixture");
+        std::fs::write(
+            &executable,
+            include_str!("../../../scripts/tests/fixtures/prepared_route.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let discovery = Arc::new(FakeDiscovery(Mutex::new(vec![Execution {
+            identity: Identity::Wsl {
+                distribution: "Fixture Linux".into(),
+            },
+            executable,
+        }])));
+        let state = SessionState::new(discovery.clone(), Some(temp.path().join("route.json")));
+        let choices = state.discover().unwrap();
+        let route = choices.routes[0].route.clone();
+        let mut request = SetupRequest {
+            repo: repo.to_str().unwrap().into(),
+            github_repo: "Example/Project".into(),
+            confirm: None,
+        };
+        let preview = setup(request.clone(), route.clone(), &state).unwrap();
+        let prepared_root = home.join(".local/share/maco/workbench");
+        assert!(!prepared_root.exists(), "preview must not install");
+        assert!(
+            !temp.path().join("route.json").exists(),
+            "setup cannot change the active preference"
+        );
+        request.confirm = Some(preview.preview_id.clone());
+        let confirmed = setup(request.clone(), route.clone(), &state).unwrap();
+        assert!(confirmed.writes);
+        let binding = confirmed.binding.unwrap();
+        let repeated = setup(request.clone(), route.clone(), &state).unwrap();
+        assert!(!repeated.writes);
+        assert_eq!(repeated.binding.as_ref(), Some(&binding));
+        let nonce = std::fs::read(prepared_root.join("state/service-identity.json")).unwrap();
+        let list = exchange(
+            SessionRequest::List {
+                after: None,
+                limit: Some(100),
+            },
+            Some(route.clone()),
+            Some(binding.clone()),
+            &state,
+        )
+        .unwrap();
+        assert!(list.runs.is_empty());
+        assert_eq!(list.binding, Some(binding));
+        assert!(list.capabilities.start);
+        assert_eq!(
+            nonce,
+            std::fs::read(prepared_root.join("state/service-identity.json")).unwrap()
+        );
+        request.confirm = None;
+        request.github_repo = "Other/Project".into();
+        assert_eq!(
+            setup(request.clone(), route.clone(), &state)
+                .unwrap_err()
+                .code,
+            "repository_mismatch"
+        );
+        let before = std::fs::read(temp.path().join("transport-calls")).unwrap();
+        discovery.0.lock().unwrap().clear();
+        assert_eq!(
+            setup(request, route, &state).unwrap_err().code,
+            "stale_route"
+        );
+        assert_eq!(
+            before,
+            std::fs::read(temp.path().join("transport-calls")).unwrap()
+        );
+    }
+
     #[test]
     fn quiet_list_encoding_is_strict_and_preserves_exact_names() {
         let text = "Guest-Test\r\n研究 Linux (Test); $literal\r\n";
@@ -499,7 +617,10 @@ mod tests {
                 "--distribution",
                 "研究 Linux (Test); $literal",
                 "--exec",
-                PROGRAM
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                include_str!("../../../scripts/workbench-wsl.py")
             ]
         );
         assert_eq!(

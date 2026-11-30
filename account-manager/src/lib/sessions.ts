@@ -205,7 +205,7 @@ export interface RouteHandle {
   handle: string
 }
 export interface RouteDiscovery {
-  routes: { route: RouteHandle; label: string }[]
+  routes: { route: RouteHandle; label: string; setup_available?: boolean }[]
   selected: RouteHandle | null
   local: 'available' | 'unavailable' | 'not_configured'
   remote: 'available' | 'unavailable' | 'not_configured'
@@ -223,6 +223,33 @@ export function sessionRequest(
     route,
     ...(binding ? { binding } : {}),
   })
+}
+
+export interface SetupRequest {
+  repo: string
+  github_repo: string
+  confirm?: string
+}
+export interface SetupResult {
+  preview_id: string
+  repo: string
+  github_repo: string
+  maco: string
+  user_entry: string
+  config: string
+  data: string
+  runtime: string
+  claims: string
+  writes: boolean
+  prepared: boolean
+  route: SessionBinding['route']
+  binding: SessionBinding | null
+}
+export function setupSessionProject(
+  request: SetupRequest,
+  route: RouteHandle,
+): Promise<SetupResult> {
+  return invoke<SetupResult>('session_setup', { request, route })
 }
 
 const PENDING = 'maco.sessions.v1.pending'

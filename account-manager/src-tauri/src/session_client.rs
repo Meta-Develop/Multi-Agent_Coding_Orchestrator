@@ -438,6 +438,8 @@ fn decode(
             return Err(bad_response());
         }
         let message = match error.code.as_str() {
+            "prepared_route_unavailable" => "This Linux user has no reachable legacy wrapper or prepared Sessions entry. Use Sessions setup to preview an existing project, then explicitly confirm.",
+            "prepared_route_unsafe" | "invalid_prepared_state" | "setup_incomplete" => "The prepared user entry is unsafe or incomplete. Preserve its data and verify the Linux operator setup; no session command was dispatched by this entry.",
             "service_mismatch" => "The selected service no longer matches the verified request domain. Preserve the original request; no action was replayed.",
             "ci_stale_head" | "ci_stale_owner" => "The PR head, failed checks, or immutable owning attempt changed. Refresh Inbox and inspect the new evidence.",
             "ci_protected_ref" => "The PR head is protected, default, stale, or its protection could not be verified.",
@@ -464,7 +466,11 @@ fn decode(
         };
         // Error codes are projected from an allowlist, never raw messages/diagnostics.
         let code = match error.code.as_str() {
-            "service_mismatch"
+            "prepared_route_unavailable"
+            | "prepared_route_unsafe"
+            | "invalid_prepared_state"
+            | "setup_incomplete"
+            | "service_mismatch"
             | "ci_stale_head"
             | "ci_stale_owner"
             | "ci_protected_ref"
@@ -520,7 +526,11 @@ fn decode(
             ambiguous: !code.starts_with("ci_")
                 && !matches!(
                     code.as_str(),
-                    "service_mismatch"
+                    "prepared_route_unavailable"
+                        | "prepared_route_unsafe"
+                        | "invalid_prepared_state"
+                        | "setup_incomplete"
+                        | "service_mismatch"
                         | "persistence_failed"
                         | "retry_unavailable"
                         | "stale_question"
@@ -959,6 +969,29 @@ mod tests {
         }
         .encode()
         .is_err());
+    }
+    #[test]
+    fn prepared_route_refusals_are_precise_and_never_imply_dispatch() {
+        for code in [
+            "prepared_route_unavailable",
+            "prepared_route_unsafe",
+            "invalid_prepared_state",
+            "setup_incomplete",
+        ] {
+            let raw = json!({"version": 1, "ok": false, "error": {"code": code, "message": "PRIVATE"}, "capabilities": {}});
+            let error = decode(
+                &serde_json::to_vec(&raw).unwrap(),
+                Some(1),
+                &SessionRequest::List {
+                    after: None,
+                    limit: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code, code);
+            assert!(!error.ambiguous);
+            assert!(!error.message.contains("PRIVATE"));
+        }
     }
     fn response() -> serde_json::Value {
         json!({"version":1,"ok":true,"result":{"run_id":"wb-0123456789abcdef0123456789abcdef","kind":"task","attempt":1,"state":"failed","terminal":true,"exec_main_code":"1","exec_main_status":"2","maco":{"available":false,"command_exit_code":1},"task":"private","raw_report":"private"},"capabilities":{"start":"operator_task_or_scoped_github_issue","publication":false}})

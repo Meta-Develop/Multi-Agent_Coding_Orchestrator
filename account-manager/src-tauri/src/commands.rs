@@ -716,6 +716,7 @@ pub fn invoke_handler<R: tauri::Runtime>(
         orca_accounts_commands::orca_accounts_remove,
         crate::session_client::session_request,
         crate::session_routes::session_routes,
+        crate::session_prepared::session_setup,
         workbench_commands::workbench_runtimes,
         workbench_commands::workbench_connect,
         workbench_commands::workbench_projects,

@@ -68,6 +68,7 @@ mod tests {
             "orca_accounts_review_removal",
             "orca_accounts_remove",
             "session_routes",
+            "session_setup",
             "workbench_runtimes",
             "workbench_connect",
             "workbench_projects",
