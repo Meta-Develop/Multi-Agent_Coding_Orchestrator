@@ -11978,6 +11978,9 @@ fn run_grok_acp_external_process(
 
     let run_interactive = || {
         run_process_interactive(process_spec, cancellation, |session| {
+            if let Some(bridge) = steering_bridge.as_mut() {
+                bridge.bind_transport(session.lifecycle_process());
+            }
             let mut transport = GrokAcpContainedTransport::new(session);
             let cancelled = || cancellation.is_cancelled();
             let evidence = if let Some(bridge) = steering_bridge.as_mut() {

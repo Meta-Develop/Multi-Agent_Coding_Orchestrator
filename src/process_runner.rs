@@ -3713,6 +3713,7 @@ fn run_process_cancellable_with_interaction(
             ));
         }
     }
+    let mut lifecycle_process = None;
     if let Some(metadata) = &spec.agent_lifecycle {
         let pid = match attached_process_tree.agent_lifecycle_pid(
             &mut child,
@@ -3750,7 +3751,7 @@ fn run_process_cancellable_with_interaction(
                 None => registry.register(metadata, pid, spec.command.lifecycle_argv()),
             }
         });
-        if let Err(error) = registration {
+        if let Err(error) = &registration {
             let cleanup = attached_process_tree.cleanup(
                 &mut child,
                 &spec.label,
@@ -3783,6 +3784,7 @@ fn run_process_cancellable_with_interaction(
                 },
             ));
         }
+        lifecycle_process = registration.ok();
     }
     #[cfg(target_os = "linux")]
     let private_peer_binding = if interaction.is_some()
@@ -3861,6 +3863,7 @@ fn run_process_cancellable_with_interaction(
                     command: command_display.clone(),
                     source,
                 })?;
+            session.lifecycle_process = lifecycle_process;
             #[cfg(target_os = "linux")]
             if matches!(
                 spec.side_effects.kind(),
