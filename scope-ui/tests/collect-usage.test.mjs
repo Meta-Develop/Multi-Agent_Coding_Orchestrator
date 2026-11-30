@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse, relative, resolve, sep, toNamespacedPath } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -19,6 +19,7 @@ import {
 } from "../scripts/collect-usage.mjs";
 
 const script = fileURLToPath(new URL("../scripts/collect-usage.mjs", import.meta.url));
+const directoryLinkType = process.platform === "win32" ? "junction" : "dir";
 
 function tempDir(t) {
   const root = mkdtempSync(join(tmpdir(), "maco-collect-usage-test-"));
@@ -60,7 +61,7 @@ test("scanRoot finds nested artifacts, skips .git and node_modules, ignores syml
   const linkTarget = join(root, "linked");
   mkdirSync(join(linkTarget, "switch-cost"), { recursive: true });
   writeFileSync(join(linkTarget, "switch-cost", "live-evidence.json"), "{}");
-  symlinkSync(linkTarget, join(root, "a", "linked-sym"), "dir");
+  symlinkSync(linkTarget, join(root, "a", "linked-sym"), directoryLinkType);
 
   const { files, errors } = scanRoot(root);
   assert.deepEqual(errors, []);
@@ -89,7 +90,7 @@ test("scanRoot does not follow a symlink ROOT and skips roots named .git or node
   writeArtifact(target, ".git/switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
   writeArtifact(root, "nm/node_modules/pkg/switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
   const link = join(root, "root-link");
-  symlinkSync(target, link, "dir");
+  symlinkSync(target, link, directoryLinkType);
 
   const viaLink = scanRoot(link);
   assert.deepEqual(viaLink.files, []);
@@ -526,6 +527,53 @@ test("CLI records an error for a manifest containing JSON null", (t) => {
   assert.equal(doc.collection.errors[0].reason, "manifest is not a JSON array");
 });
 
+test("CLI reads absolute and cwd-relative external paths with native separators", (t) => {
+  const root = tempDir(t);
+  const transcript = writeArtifact(root, "logs/outer.jsonl", {
+    type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 },
+  });
+  const nativeRelative = relative(root, transcript);
+  const entries = [transcript, nativeRelative, nativeRelative.split(sep).join("/")]
+    .map((path, i) => ({ path, label: `outer-${i}`, role: "manager" }));
+  // Relative transcript paths are based on cwd, even when the manifest is elsewhere.
+  writeArtifact(root, "config/manifest.json", entries);
+  const result = spawnSync(process.execPath, [script, "--external-manifest", join("config", "manifest.json"), "."], {
+    encoding: "utf8", cwd: root,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const doc = JSON.parse(result.stdout);
+  assert.equal(doc.invocations.length, 3);
+  assert.equal(doc.collection.files_scanned, 0);
+  assert.deepEqual(doc.collection.errors, []);
+  assert.deepEqual(doc.collection.external_sources, entries.map(({ path, label }) => ({
+    path, label, turns: 1, malformed_lines: 0,
+  })));
+});
+
+test("CLI recursively collects native relative roots with portable result keys", (t) => {
+  const root = tempDir(t);
+  const prefix = "fixtures/runs";
+  writeArtifact(root, `${prefix}/a/switch-cost/live-evidence.json`, { schema_version: 1, invocations: [invocation()] });
+  writeArtifact(root, `${prefix}/b/deep/switch-cost/live-evidence.json`, {
+    schema_version: 1, invocations: [invocation({ output_tokens: 99 })],
+  });
+  writeArtifact(root, `${prefix}/bad/switch-cost/live-evidence.json`, { schema_version: 9 });
+  const result = spawnSync(process.execPath, [script, join("fixtures", "runs")], { encoding: "utf8", cwd: root });
+  assert.equal(result.status, 0, result.stderr);
+  const doc = JSON.parse(result.stdout);
+  assert.equal(doc.collection.files_scanned, 3);
+  assert.equal(doc.collection.artifacts_parsed, 2);
+  assert.deepEqual(doc.collection.errors, []);
+  assert.deepEqual(doc.invocations, []);
+  assert.deepEqual(doc.collection.invalid_artifacts, [{
+    path: `${prefix}/bad/switch-cost/live-evidence.json`, reason: "schema_version is not 1",
+  }]);
+  assert.deepEqual(doc.collection.conflicts[0].paths, [
+    `${prefix}/a/switch-cost/live-evidence.json`,
+    `${prefix}/b/deep/switch-cost/live-evidence.json`,
+  ]);
+});
+
 test("CLI writes a large document to stdout without truncation", (t) => {
   const root = tempDir(t);
   const invocations = [];
@@ -605,6 +653,10 @@ test("scanRoot finds artifacts directly under relative roots '.' and 'switch-cos
     const direct = scanRoot("switch-cost");
     assert.deepEqual(direct.errors, []);
     assert.deepEqual(direct.files, ["switch-cost/live-evidence.json"]);
+
+    const native = scanRoot(join("nested", "switch-cost"));
+    assert.deepEqual(native.errors, []);
+    assert.deepEqual(native.files, ["nested/switch-cost/live-evidence.json"]);
   } finally {
     process.chdir(previous);
   }
@@ -616,7 +668,7 @@ test("scanRoot normalizes root spelling before symlink and exclusion checks", (t
   writeArtifact(target, "switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
   writeArtifact(target, ".git/switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
   const link = join(root, "root-link");
-  symlinkSync(target, link, "dir");
+  symlinkSync(target, link, directoryLinkType);
 
   const viaTrailingLink = scanRoot(link + "/");
   assert.deepEqual(viaTrailingLink.files, []);
@@ -676,7 +728,7 @@ test("scanRoot ignores a ROOT whose path traverses an intermediate symlink", (t)
   const root = tempDir(t);
   const target = join(root, "target");
   writeArtifact(target, "archive/switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
-  symlinkSync(target, join(root, "link"), "dir");
+  symlinkSync(target, join(root, "link"), directoryLinkType);
   const { files, errors } = scanRoot(join(root, "link", "archive"));
   assert.deepEqual(files, []);
   assert.deepEqual(errors, []);
@@ -692,6 +744,61 @@ test("scanRoot skips a ROOT spelled through '.git/child/..'", (t) => {
   const { files, errors } = scanRoot(raw);
   assert.deepEqual(files, []);
   assert.deepEqual(errors, []);
+});
+
+test("scanRoot checks native path components before collapsing '..'", (t) => {
+  const root = tempDir(t);
+  const target = join(root, "target");
+  const artifact = writeArtifact(target, "switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
+  symlinkSync(target, join(root, "link"), directoryLinkType);
+  for (const excluded of [".git", "node_modules"]) {
+    mkdirSync(join(root, excluded));
+  }
+  writeFileSync(join(root, "file"), "not a directory");
+
+  for (const separator of new Set([sep, "/"])) {
+    // Do not use join here: it would erase the components we need to check.
+    const raw = (component) => `${root}${separator}${component}${separator}..${separator}target`;
+    for (const component of ["link", ".git", "node_modules"]) {
+      assert.deepEqual(scanRoot(raw(component)), { files: [], errors: [] }, raw(component));
+    }
+    assert.deepEqual(scanRoot(raw("file")), {
+      files: [], errors: [{ path: raw("file"), reason: "not a directory" }],
+    });
+    const missing = scanRoot(raw("missing"));
+    assert.deepEqual(missing.files, []);
+    assert.equal(missing.errors.length, 1);
+    assert.match(missing.errors[0].reason, /^unreadable directory:/);
+    assert.deepEqual(scanRoot(`${raw("target")}${separator}.${separator}`), { files: [artifact], errors: [] });
+  }
+});
+
+test("scanRoot preserves literal POSIX backslashes", { skip: process.platform === "win32" }, (t) => {
+  const root = tempDir(t);
+  const target = join(root, "node_modules\\kept");
+  const artifact = writeArtifact(target, "switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
+  assert.deepEqual(scanRoot(target), { files: [artifact], errors: [] });
+});
+
+test("scanRoot handles Windows root spellings on the native filesystem", { skip: process.platform !== "win32" }, (t) => {
+  const root = tempDir(t);
+  const artifact = writeArtifact(root, "nested/switch-cost/live-evidence.json", { schema_version: 1, invocations: [] });
+  const inputs = [root, root.replaceAll("\\", "/")];
+  const driveRoot = parse(root).root;
+  if (/^[a-z]:\\$/i.test(driveRoot)) {
+    inputs.push(toNamespacedPath(root), root.slice(2), driveRoot.slice(0, 2), driveRoot.slice(0, 2) + "nested");
+  }
+  const previous = process.cwd();
+  process.chdir(root);
+  try {
+    for (const input of inputs) {
+      const scanned = scanRoot(input);
+      assert.deepEqual(scanned.errors, [], input);
+      assert.deepEqual(scanned.files.map((file) => toNamespacedPath(resolve(file))), [toNamespacedPath(artifact)], input);
+    }
+  } finally {
+    process.chdir(previous);
+  }
 });
 
 test("parseArtifact keeps negative counters and summarize treats them as unknown", () => {

@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync, writeFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, parse, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const USAGE =
@@ -41,31 +41,24 @@ function isArtifactRel(rel, rootName) {
 }
 
 function normalizeRoot(root) {
-  let normalized = root;
-  for (;;) {
-    const stripped = normalized.replace(/\/+$/, "");
-    if (stripped === "") {
-      return "/";
-    }
-    if (stripped !== normalized) {
-      normalized = stripped;
-      continue;
-    }
-    if (normalized.length > 1 && normalized.endsWith("/.")) {
-      normalized = normalized.slice(0, -2);
-      continue;
-    }
-    return normalized;
-  }
+  const normalized = normalize(root);
+  // Keep relative result keys portable without changing absolute filesystem paths
+  // or treating a literal backslash in a POSIX filename as a separator.
+  return isAbsolute(normalized) ? normalized : normalized.split(sep).join("/");
 }
 
 function resolveRoot(rootInput) {
   if (rootInput === "") return { ok: false, code: "empty" };
-  let cur = rootInput.startsWith("/") ? "/" : process.cwd();
-  for (const comp of rootInput.split("/")) {
+  const { root } = parse(rootInput);
+  let cur = root === "" ? process.cwd() : resolve(root);
+  // Parse only the root up front: resolving the whole input would collapse '..'
+  // before we can reject symlinks or excluded directories along the original path.
+  // Windows accepts both separators and has drive, drive-relative and UNC roots.
+  const components = rootInput.slice(root.length).split(sep === "\\" ? /[\\/]+/ : /\/+/);
+  for (const comp of components) {
     if (comp === "" || comp === ".") continue;
     if (comp === "..") {
-      if (cur !== "/") cur = dirname(cur);
+      cur = dirname(cur);
       continue;
     }
     if (SKIP_DIRS.has(comp)) return { ok: false, code: "skipdir" };
@@ -80,7 +73,7 @@ function resolveRoot(rootInput) {
     if (!stat.isDirectory()) return { ok: false, code: "notdir" };
     cur = next;
   }
-  return { ok: true, dir: cur, name: cur === "/" ? "/" : basename(cur) };
+  return { ok: true, dir: cur, name: basename(cur) || parse(cur).root };
 }
 
 export function scanRoot(rootInput) {
@@ -111,7 +104,7 @@ export function scanRoot(rootInput) {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const childRel = frame.rel === "" ? entry.name : frame.rel + "/" + entry.name;
-      const childDisplay = join(frame.display, entry.name);
+      const childDisplay = normalizeRoot(join(frame.display, entry.name));
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
         stack.push({ dir: join(frame.dir, entry.name), rel: childRel, display: childDisplay });
