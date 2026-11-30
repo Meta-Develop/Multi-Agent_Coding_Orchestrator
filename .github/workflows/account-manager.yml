@@ -209,6 +209,118 @@ jobs:
           --bin coding-agent-manager --features custom-protocol
           --target x86_64-pc-windows-msvc
           --target-dir account-manager/src-tauri/target
+      - name: Smoke real Windows first run and usable UI without authority
+        timeout-minutes: 3
+        # Windows PowerShell includes the .NET Framework UI Automation assemblies.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          # Use the disposable runner's genuine Windows Known Folders. APPDATA
+          # environment overrides do not isolate directories::ProjectDirs.
+          # Refuse existing data rather than moving or deleting operator state.
+          $roaming = [Environment]::GetFolderPath('ApplicationData')
+          $local = [Environment]::GetFolderPath('LocalApplicationData')
+          $paths = @(
+            (Join-Path $roaming 'metadevelop\coding-agent-manager'),
+            (Join-Path $local 'metadevelop\coding-agent-manager'),
+            (Join-Path $local 'dev.metadevelop.coding-agent-manager')
+          )
+          foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path) { throw "First-run smoke requires isolated empty app data: $path" }
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+          }
+          $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe').Path
+          $process = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(75)
+          function Assert-Alive {
+            $process.Refresh()
+            if ($process.HasExited) { throw "Real preview exited during first run: $($process.ExitCode)" }
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'First-run UI smoke timed out' }
+          }
+          function Find-UI($name, $type) {
+            Assert-Alive
+            $process.Refresh()
+            if ($process.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $condition = [System.Windows.Automation.AndCondition]::new(
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name),
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
+            )
+            return $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+          }
+          function Wait-UI($name, $type) {
+            do {
+              $element = Find-UI $name $type
+              if ($null -ne $element -and $element.Current.IsEnabled) {
+                # Focus scrolls keyboard controls into view in the WebView.
+                if ($element.Current.IsOffscreen -and $element.Current.IsKeyboardFocusable) { $element.SetFocus() }
+                if (!$element.Current.IsOffscreen) { return $element }
+              }
+              Start-Sleep -Milliseconds 250
+            } while ($true)
+          }
+          function Wait-SetupMessage {
+            do {
+              Assert-Alive
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $texts = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text))
+              foreach ($text in $texts) {
+                if ($text.Current.Name.Contains('managed Windows authority connection record is required')) { return }
+              }
+              Start-Sleep -Milliseconds 250
+            } while ($true)
+          }
+          function Open-Page($name) {
+            $link = Wait-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
+            $pattern = $link.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $pattern.Invoke()
+          }
+          try {
+            # Normal production entry point; no fixture, credentials, service,
+            # store overrides, browser debugging/unsafe flags or network calls.
+            $process = Start-Process -FilePath $exe -PassThru
+            $null = Wait-UI 'Dashboard' ([System.Windows.Automation.ControlType]::Text)
+            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            Wait-SetupMessage
+            Open-Page 'Settings'
+            $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
+            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            $retry.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            Wait-SetupMessage
+            Open-Page 'Workbench'
+            $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
+            Open-Page 'Dashboard'
+            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            $retry.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            Wait-SetupMessage
+            # Observe a further five seconds, catching delayed setup crashes.
+            for ($i = 0; $i -lt 20; $i++) { Assert-Alive; Start-Sleep -Milliseconds 250 }
+            # Core account/config directories must stay empty. The separate
+            # Tauri directory may contain WebView's ordinary browser cache.
+            foreach ($path in $paths[0..1]) {
+              if (@(Get-ChildItem -LiteralPath $path -Recurse -File).Count -ne 0) {
+                throw 'First run unexpectedly wrote core application/account data'
+              }
+            }
+            foreach ($path in $paths) {
+              $forbidden = Get-ChildItem -LiteralPath $path -Recurse -File | Where-Object {
+                $_.Name -in @('authority-connection.json', 'stored-accounts.json', 'credentials.enc.json')
+              }
+              if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
+            }
+            Write-Output 'Real portable preview stayed alive; Dashboard, Settings retry and Workbench navigation were usable without authority.'
+          } finally {
+            if ($null -ne $process) {
+              $process.Refresh()
+              if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
+            }
+            # Only these previously absent directories belong to this smoke.
+            foreach ($path in $paths) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+          }
       - name: Stage executable and provenance
         run: |
           $ErrorActionPreference = 'Stop'

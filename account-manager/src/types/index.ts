@@ -137,7 +137,8 @@ export type QuotaListOutcome =
   | { kind: 'no-signal' }
   | { kind: 'failed'; error: QuotaListError }
 
-export type QuotaListErrorKind = 'config-read' | 'invalid-snapshot' | 'other'
+export type QuotaListErrorKind =
+  'account-authority-unavailable' | 'config-read' | 'invalid-snapshot' | 'other'
 
 /** Secret-free quota collection error surfaced to the dashboard. */
 export interface QuotaListError {
@@ -179,7 +180,10 @@ export type AccountListOutcome =
   | { kind: 'failed'; error: AccountListError }
 
 export type AccountListErrorKind =
-  'config-read' | 'credential-store-unavailable' | 'other'
+  | 'account-authority-unavailable'
+  | 'config-read'
+  | 'credential-store-unavailable'
+  | 'other'
 
 /** Kind and, where safe, path of a failed look. Never a credential value. */
 export interface AccountListError {

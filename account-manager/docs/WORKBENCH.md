@@ -117,14 +117,20 @@ contains the run ID. The **Windows Workbench preview** job waits for the existin
 contains `maco-workbench-windows-x86_64-<full-source-commit>`, retained for seven
 days. Download and extract it, or use the following PowerShell commands. GitHub
 CLI authentication is for dispatch/download only; the preview job has only
-`contents: read`, receives no operator account data or added secrets, and does
-not launch the GUI or Orca.
+`contents: read`, receives no operator account data or added secrets, and
+launches the real production GUI only for the bounded first-run smoke below. It
+does not connect to Orca or an account authority.
 
 ```powershell
 $repo = 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
 $runId = Read-Host 'Run ID from the dispatched workflow URL'
-gh run watch $runId --repo $repo --exit-status
-if ($LASTEXITCODE -ne 0) { throw 'Workflow did not succeed' }
+gh run view $runId --repo $repo --json status,conclusion --jq '{status, conclusion}'
+if ($LASTEXITCODE -ne 0) { throw 'Cannot read workflow status' }
+# Repeat run view until status is "completed"; require conclusion "success".
+$run = gh run view $runId --repo $repo --json status,conclusion | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 'success') {
+  throw 'Workflow has not completed successfully; check status again before downloading'
+}
 $sha = (gh run view $runId --repo $repo --json headSha --jq '.headSha').Trim()
 if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot read source commit' }
 $artifact = "maco-workbench-windows-x86_64-$sha"
@@ -133,6 +139,10 @@ gh run download $runId --repo $repo --name $artifact --dir $out
 if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
 Set-Location $out
 ```
+
+`gh run watch --exit-status` is optional. It may not work with a fine-grained
+personal access token; `gh run view --json status,conclusion` above is the status
+method for that case. A nonzero watch exit alone does not establish a failed run.
 
 The artifact contains exactly `coding-agent-manager.exe`, `LICENSE`, `NOTICE`,
 `preview.json`, and `SHA256SUMS`. The JSON records the source commit/link, target,
@@ -197,6 +207,49 @@ bundler, change signing, install global CLI tools, create releases, or publish
 beyond this workflow artifact. Only the five named files are uploaded; no source
 tree, caches, credentials, logs, or Orca installation are packaged.
 
+## First run without account authority
+
+The reproduced portable preview `d531b000` aborted in the Tauri setup hook when
+`authority-connection.json` was absent. Normal production setup now creates lazy
+account services. **Dashboard**, **Settings**, **Workbench**, and other independent
+routes open without the managed service. Workbench still uses the existing Orca
+adapter and never requires MACO account setup.
+
+Dashboard and Settings show the account-authority state and **Retry account
+authority**. Missing configuration says setup is required; malformed or unsafe
+configuration says invalid configuration; transport/identity failures say
+unavailable. Ask the operator to install/configure the genuine managed Windows
+authority and its private connection record, then retry without restarting.
+Use the reviewed managed deployment described in [Packaging](../../docs/PACKAGING.md);
+the portable GUI does not install that service or create its connection record.
+Dashboard retry refreshes account/quota listings. No UI control creates a record,
+starts a service, selects an identity, accesses an in-process Windows credential
+store, or writes account credentials. Account IPC failures carry
+`code: "account-authority-unavailable"`, `state`, and an actionable `message`.
+
+Failed initial discovery is retryable. The first successfully validated Windows
+connection stays pinned for the desktop lifetime. A later configuration change
+cannot switch that session's authority: restore the original service to recover
+pending work, or resolve pending work and restart to adopt a different identity.
+Login backends, pending launch retry keys/bindings, and issued login/launch handles
+retain their original backend and service. Unix retains its in-process behavior
+and explicit Unix socket configuration.
+
+The optional Windows preview job runs a **75-second** first-run smoke against the
+real release executable with its embedded production frontend. The disposable
+Windows runner supplies isolated, initially empty application directories at the
+actual Windows Known Folder paths used by core and Tauri. The smoke refuses any
+pre-existing app data; merely changing `APPDATA` would not isolate those APIs.
+It checks process survival, visible and enabled WebView controls through Windows
+UI Automation, navigation through Settings/Workbench/Dashboard, an authority
+retry in both Settings and Dashboard. It observes another five seconds for
+delayed exit, then stops the process and removes only its previously absent app
+directories. The entire workflow step also has a three-minute hard timeout.
+No authority connection, account write, live login, Orca connection, network
+request, security/store override, or WebView flag is used. This smoke is a
+release regression check; the parent still independently reruns the artifact and
+actual UI on Windows.
+
 ## Validation
 
 Focused native tests in `src-tauri/src/workbench_tests.rs` inject an in-process
@@ -208,19 +261,28 @@ selection, handoff feedback, retries, empty states, error redaction, and duplica
 action prevention. These tests never call Orca or inspect real account/session
 files.
 
+The first-run regressions also cover deferred discovery, absent/malformed
+Windows records, unreachable then configured authority, refused identity
+replacement, typed IPC/listing errors, and retained pending starts and handles.
+See `authority_recovery_tests.rs`, `authority_client.rs`,
+`launch_client_remote_tests.rs`, `login_commands.rs`, and
+`src/pages/AuthorityRecovery.test.tsx`.
+
 ```sh
-cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked workbench
+cargo test --manifest-path account-manager/src-tauri/Cargo.toml --no-default-features --locked --lib
+cargo test --manifest-path account-manager/src-tauri/Cargo.toml --locked --lib
 cd account-manager
-npm test -- src/pages/Workbench.test.tsx
+npm test
 npm run typecheck
+npm run lint
+npm run format:check
+npm run build
 ```
 
-Implementation checks passed: 9 focused native tests; all 93 frontend tests
-(including 6 Workbench tests); frontend typecheck and production build; lint of
-the touched frontend files; Rust/Prettier formatting; and Linux desktop
-`cargo check --locked`, including Tauri command registration. Frontend dependencies
-and a writable Cargo cache were isolated under `/tmp`, using the already installed
-Node/compiler/system libraries. No host software was installed.
+The first-run update passes all 104 frontend tests, TypeScript, lint, formatting,
+and the embedded production frontend build. Native checks use the installed
+compiler/system libraries and offline Cargo dependencies. No host software,
+account setup, live login, or source publication is part of this verification.
 
 The implementation environment cannot invoke Windows executables: the native
 launcher returns a WSL `UtilBindVsockAnyPort` socket error. Live listing, native

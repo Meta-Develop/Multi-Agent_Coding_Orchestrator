@@ -12,6 +12,10 @@ import type {
 } from '@/types'
 
 vi.mock('@/lib/tauri', () => ({
+  accountAuthorityState: vi.fn(async () => ({
+    state: 'ready',
+    message: 'Account authority is ready.',
+  })),
   listAccounts: vi.fn(),
   listProviders: vi.fn(),
   listQuota: vi.fn(),

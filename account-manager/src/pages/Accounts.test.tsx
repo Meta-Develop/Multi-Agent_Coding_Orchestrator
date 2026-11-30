@@ -130,7 +130,12 @@ describe('Accounts page', () => {
         vi
           .mocked(invoke)
           .mock.calls.every(([command]) =>
-            ['list_providers', 'list_accounts', 'list_quota'].includes(command),
+            [
+              'account_authority_state',
+              'list_providers',
+              'list_accounts',
+              'list_quota',
+            ].includes(command),
           ),
       ).toBe(true)
     },
@@ -1689,6 +1694,8 @@ function stubInvoke(options: {
       binding?: LoginAccountBinding
     }
     switch (command) {
+      case 'account_authority_state':
+        return { state: 'ready', message: 'Account authority is ready.' }
       case 'list_quota':
         return options.quota ?? []
       case 'list_providers':

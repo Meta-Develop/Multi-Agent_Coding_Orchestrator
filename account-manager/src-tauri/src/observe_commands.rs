@@ -13,7 +13,17 @@ use super::authority_client::{account_authority, AccountAuthority};
 
 /// Return authority-owned selection metadata without resolving any credential.
 #[tauri::command]
-pub fn selected_account_binding(provider_id: String) -> Result<Option<SelectedAccountBinding>> {
+pub async fn selected_account_binding(
+    provider_id: String,
+) -> Result<Option<SelectedAccountBinding>> {
+    tauri::async_runtime::spawn_blocking(move || selected_account_binding_blocking(provider_id))
+        .await
+        .expect("selected binding worker")
+}
+
+fn selected_account_binding_blocking(
+    provider_id: String,
+) -> Result<Option<SelectedAccountBinding>> {
     adapter_for(&provider_id)?;
     match account_authority()? {
         AccountAuthority::InProcess(registry) => registry.selected_binding(&provider_id),
@@ -23,8 +33,10 @@ pub fn selected_account_binding(provider_id: String) -> Result<Option<SelectedAc
 
 /// Observe only the account named by `request.binding`; never auto-selects or rotates.
 #[tauri::command]
-pub fn observe_account(request: AccountObserveRequest) -> Result<AccountObserveResult> {
-    observe_account_blocking(request)
+pub async fn observe_account(request: AccountObserveRequest) -> Result<AccountObserveResult> {
+    tauri::async_runtime::spawn_blocking(move || observe_account_blocking(request))
+        .await
+        .expect("observe account worker")
 }
 
 pub(crate) fn observe_account_blocking(

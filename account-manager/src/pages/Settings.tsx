@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import AccountAuthorityNotice from '@/components/AccountAuthorityNotice'
 import PageHeader from '@/components/PageHeader'
 import NotImplemented from '@/components/NotImplemented'
 import thirdPartyNotice from '../../NOTICE?raw'
@@ -10,6 +11,7 @@ export default function Settings() {
         title="Settings"
         description="Credential storage backend, backup retention, relay binding, and diagnostics."
       />
+      <AccountAuthorityNotice />
       <NotImplemented requirement="FR-3">
         Storage backend selection appears once the keychain and encrypted-file
         stores are implemented.
