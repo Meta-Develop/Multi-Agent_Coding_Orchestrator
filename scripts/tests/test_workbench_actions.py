@@ -9,6 +9,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -824,6 +825,23 @@ class InboxRevisionTests(unittest.TestCase):
         return self.request('inbox_revision', **dict(dict(project_path=str(self.repo),
                             observation_id=row['observation_id'], request_id=key), **extra))
 
+    def write_state(self, name, value, limit=SESSION.MAX_STATE):
+        # New Path.write_text files inherit umask (0644 under hosted 022).
+        # Use the real atomic writer so semantic refusals see valid private state.
+        store = SESSION.Store(str(self.state))
+        try:
+            store.write(name, value, limit)
+            self.assertEqual(store.read(name, limit), value)
+        finally:
+            store.close()
+        info = (self.state / name).lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        self.assertEqual(info.st_uid, os.getuid())
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+        self.assertEqual(info.st_nlink, 1)
+        self.assertLessEqual(info.st_size, limit)
+        self.assertFalse(list(self.state.glob('.new-*')))
+
     def test_exact_bound_read_and_click_uses_normal_admission_not_remote_update(self):
         row = self.scan()
         self.assertTrue(row['requestable'], row)
@@ -926,7 +944,7 @@ class InboxRevisionTests(unittest.TestCase):
         bound = json.loads(binding_path.read_text())
         bound['owner']['attempt'] = 2
         # A copied/tampered binding cannot keep its old digest identity.
-        binding_path.write_text(json.dumps(bound))
+        self.write_state(binding_path.name, bound)
         self.assertEqual(self.revision(row)[1]['error']['code'], 'ci_unknown_observation')
         self.assertEqual(len(self.host.submissions), 1)
 
@@ -935,8 +953,8 @@ class InboxRevisionTests(unittest.TestCase):
         run_id = self.run['run_id']
         saved = json.loads((self.state / (run_id + '.attempt-1.json')).read_text())
         saved['number'] = 2
-        (self.state / (run_id + '.attempt-2.json')).write_text(json.dumps(saved))
-        (self.state / (run_id + '.head.json')).write_text(json.dumps({'attempt': 2}))
+        self.write_state(run_id + '.attempt-2.json', saved, SESSION.MAX_ATTEMPT)
+        self.write_state(run_id + '.head.json', {'attempt': 2}, SESSION.MAX_HEAD)
         self.assertEqual(self.revision(row)[1]['error']['code'], 'ci_stale_owner')
         self.assertEqual(len(self.host.submissions), 1)
 
@@ -965,9 +983,36 @@ class InboxRevisionTests(unittest.TestCase):
         bound = json.loads((self.state / (row['observation_id'] + '.json')).read_text())
         bound['domain']['runtime_root_id'] = 'foreign'
         foreign_id = 'ci-' + SESSION.digest(bound)
-        (self.state / (foreign_id + '.json')).write_text(json.dumps(bound))
+        self.write_state(foreign_id + '.json', bound)
+        retained = json.loads((self.state / (foreign_id + '.json')).read_text())
+        self.assertEqual(foreign_id, 'ci-' + SESSION.digest(retained))
+        self.assertNotEqual(foreign_id, row['observation_id'])
         self.assertEqual(self.revision(dict(row, observation_id=foreign_id))[1]['error']['code'], 'ci_unknown_observation')
         self.assertEqual(len(self.host.submissions), 1)
+
+    def test_unsafe_observation_permissions_and_hardlinks_refuse_admission(self):
+        row = self.scan()
+        path = self.state / (row['observation_id'] + '.json')
+        original = path.read_bytes()
+        alias = self.base / 'observation-hardlink'
+        for unsafe in ('permissions', 'hardlink'):
+            with self.subTest(unsafe=unsafe):
+                if unsafe == 'permissions':
+                    path.chmod(0o644)
+                else:
+                    os.link(path, alias)
+                    self.assertEqual(path.stat().st_nlink, 2)
+                try:
+                    code, response = self.revision(row)
+                    self.assertEqual(code, 1, response)
+                    self.assertEqual(response['error']['code'], 'unsafe_state', response)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(len(self.host.submissions), 1)
+                finally:
+                    if unsafe == 'permissions':
+                        path.chmod(0o600)
+                    else:
+                        alias.unlink()
 
     def test_ineligible_or_ambiguous_source_does_not_offer_revision(self):
         self.final['assignment_traceability'].append(copy.deepcopy(self.final['assignment_traceability'][0]))
