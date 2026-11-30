@@ -1678,6 +1678,100 @@ mod auditor_failure_probes {
     }
 
     #[test]
+    fn operator_status_projects_authenticated_unfinished_progress_without_resume_authority(
+    ) -> Result<()> {
+        let Fixture {
+            _temp,
+            repo,
+            run_id,
+            writer,
+            checkpoint,
+            ..
+        } = prepare("operator-status")?;
+        drop(checkpoint);
+        drop(writer);
+        let status = supervisor_status(&repo, run_id)?;
+        assert!(!status.final_report_exists);
+        assert!(status.final_report.is_none());
+        assert!(status.resume_gate_denial.is_some());
+        let value = serde_json::to_value(status.operator_evidence)?;
+        assert_eq!(value["progress"]["source"], "authenticated_checkpoint");
+        assert_eq!(
+            value["progress"]["assignments"][0]["assignment_id"],
+            "parent"
+        );
+        assert_eq!(
+            value["progress"]["assignments"][0]["checkpoint_state"],
+            "uncertain"
+        );
+        assert_eq!(value["independent_review"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn operator_status_preserves_authenticated_planned_report_without_final_claim() -> Result<()> {
+        let Fixture {
+            _temp,
+            repo,
+            run_id,
+            plan,
+            writer,
+            mut checkpoint,
+            ledger,
+            id,
+            ..
+        } = prepare("operator-ready")?;
+        // Follow the normal before-admission abort path; do not invent budget
+        // state or launch a Worker to create the finalization-ready fixture.
+        ledger.release(id)?;
+        let budget = ledger.report()?;
+        checkpoint.assignment_completed(
+            &plan.assignments[0],
+            0,
+            Some(writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        checkpoint.scheduler_closed(writer.resume_binding()?, budget.clone())?;
+        let report: SupervisorFinalReport = serde_json::from_value(json!({
+            "version": 1, "run_id": run_id, "role": "supervisor", "repo": ".",
+            "plan_file": "plan.json", "run_dir": ".maco/runs/fixture", "runtime": "fake",
+            "publishable": false, "success": false, "accepted": false, "rejected": true,
+            "status": "failed", "remaining_risk": "private", "next_safe_action": "private",
+            "run_budget": budget,
+            "assignment_traceability": [{"assignment_id": "parent", "depth": 1, "flattened_index": 0}],
+            "orchestrator_reports": [{"id": "parent", "role": "child_orchestrator",
+                "accepted": false, "rejected": true, "status": "failed",
+                "audit_reports": [{"id": "parent-review-auditor", "role": "auditor",
+                    "accepted": true, "rejected": false, "status": "succeeded"}]}]
+        }))?;
+        checkpoint.final_report_planned(
+            &report,
+            &serde_json::to_vec(&report)?,
+            writer.resume_binding()?,
+        )?;
+        drop(checkpoint);
+        drop(writer);
+        let status = supervisor_status(&repo, run_id)?;
+        assert_eq!(status.lifecycle, SupervisorRunLifecycle::Resumable);
+        assert!(!status.final_report_exists);
+        assert!(status.final_report.is_none());
+        let value = serde_json::to_value(status.operator_evidence)?;
+        assert_eq!(value["progress"]["source"], "authenticated_checkpoint");
+        assert_eq!(
+            value["independent_review"][0]["auditor_id"],
+            "parent-review-auditor"
+        );
+        assert_eq!(value["independent_review"][0]["qualified"], false);
+        assert_eq!(
+            value["independent_review"][0]["outcome"],
+            serde_json::Value::Null
+        );
+        Ok(())
+    }
+
+    #[test]
     fn review714_crash_before_observation_preserves_budget_for_reconciliation() -> Result<()> {
         let Fixture {
             _temp,

@@ -30,6 +30,35 @@ GROK_ACP_ARGV = ["/opt/bin/grok", "--no-auto-update", "--sandbox", "strict", "--
 class ActionTests(unittest.TestCase):
     setUp = session_tests.ServiceTests.setUp
     request = session_tests.ServiceTests.request
+
+    def correction_request(self, command, **fields):
+        # Existing action fixtures now exercise an explicit live status binding.
+        if not hasattr(self, "expected_native_id"):
+            return self.request(command, **fields)
+        native_id = self.expected_native_id
+        old = self.host.statuses.get(native_id)
+        self.host.statuses[native_id] = {"lifecycle": "active", "final_report_exists": False}
+        try:
+            cache = self.__dict__.setdefault("correction_bindings", {})
+            cache_key = (fields["run_id"], native_id, fields.get("assignment_id"), fields.get("text"))
+            if "target" not in fields:
+                if cache_key in cache:
+                    fields["target"] = cache[cache_key]
+                else:
+                    code, status = self.request("status", run_id=fields["run_id"])
+                    if code:
+                        return code, status
+                    fields["target"] = status["result"]["correction_target"]
+            code, reply = self.request(command, **fields)
+            if code == 0 or reply.get("error", {}).get("code") == "command_timeout":
+                cache[cache_key] = fields["target"]
+            return code, reply
+        finally:
+            if old is None:
+                self.host.statuses.pop(native_id, None)
+            else:
+                self.host.statuses[native_id] = old
+
     start = session_tests.ServiceTests.start
     db = session_tests.ServiceTests.db
 
@@ -76,7 +105,8 @@ class ActionTests(unittest.TestCase):
         self.evidence = []
         self.agents = [{"run_id": self.run["run_id"], "task_id": "worker-1", "role": "worker",
                         "launch_authority": {"category": "non_delegating_terminal_worker", "probe_only": False},
-                        "argv": GROK_ACP_ARGV.copy()}]
+                        "argv": GROK_ACP_ARGV.copy(), "repo": str(self.repo), "pid": 1234,
+                        "process_start_time": "5678", "launch_timestamp_ms": 1000}]
         self.legacy = False
         self.steer_timeout = False
         self.apply_timeout = False
@@ -227,10 +257,10 @@ class ActionTests(unittest.TestCase):
                                         "final_report": dict(self.final, run_id=native_id)}
         request = {"run_id": self.run["run_id"], "assignment_id": "worker-1",
                    "request_id": "correct-native", "text": "Fix parser"}
-        code, response = self.request("correction", **request)
+        code, response = self.correction_request("correction", **request)
         self.assertEqual(code, 0, response)
         self.assertEqual(response["result"]["native_run_id"], native_id)
-        self.assertEqual(self.request("correction", **request)[0], 0)
+        self.assertEqual(self.correction_request("correction", **request)[0], 0)
         self.assertEqual(len(self.calls("steer", "submit")), 1)
         self.assertTrue(self.calls("steer", "evidence"))
         self.assertTrue(all(argv[3] == native_id for argv in self.calls("steer", "evidence")))
@@ -282,7 +312,7 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(len(saved["requests"]), 2)
         self.assertFalse(self.calls("merge", "apply"))
         # A start request ID cannot be borrowed by an apply/correction command.
-        self.assertEqual(self.request("correction", run_id=first["run_id"], assignment_id="worker-1",
+        self.assertEqual(self.correction_request("correction", run_id=first["run_id"], assignment_id="worker-1",
                                       request_id="start-1", text="Fix parser")[1]["error"]["code"],
                          "idempotency_conflict")
 
@@ -314,7 +344,7 @@ class ActionTests(unittest.TestCase):
                 patch.object(self.host, "invoke", query):
             preview = self.preview()
             self.assertTrue(self.apply(preview)[1]["result"]["applied"])
-            code, response = self.request("correction", run_id=self.run["run_id"],
+            code, response = self.correction_request("correction", run_id=self.run["run_id"],
                                           assignment_id="worker-1", request_id="correction", text="Fix parser")
             self.assertEqual(code, 0, response)
         scopes = [a for a in self.host.calls if a[0] == SESSION.SYSTEMD_RUN and "--scope" in a]
@@ -685,7 +715,7 @@ class ActionTests(unittest.TestCase):
         data["binding"]["uid"] = os.getuid() + 1
         (self.state / "registry.json").write_text(json.dumps(data))
         self.host.calls.clear()
-        code, result = self.request("correction", run_id=self.run["run_id"], assignment_id="worker-1",
+        code, result = self.correction_request("correction", run_id=self.run["run_id"], assignment_id="worker-1",
                                     request_id="operator-scope", text="fix parser")
         self.assertEqual(code, 1)
         self.assertEqual(result["error"]["code"], "stale_identity")
@@ -718,36 +748,36 @@ class ActionTests(unittest.TestCase):
         self.prepare()
         args = dict(run_id=self.run["run_id"], assignment_id="worker-1", request_id="correct-1",
                     text="Answer: use the existing parser. $(this is goal data)")
-        code, response = self.request("correction", **args)
+        code, response = self.correction_request("correction", **args)
         self.assertEqual(code, 0, response)
         self.assertEqual(response["result"]["outcome"], "delivered")
         self.assertFalse(response["result"]["steered"])
-        self.request("answer", **dict(args, request_id="answer-1"))
+        self.correction_request("answer", **dict(args, request_id="answer-1"))
         self.assertEqual(len(self.calls("steer", "submit")), 1)
         self.evidence.append(dict(self.evidence[-1], sequence=2, event="ack", outcome="acknowledged", steered=True))
-        response = self.request("answer", **args)[1]
+        response = self.correction_request("answer", **args)[1]
         self.assertTrue(response["result"]["steered"])
-        self.assertEqual(self.request("correction", **dict(args, text="changed"))[1]["error"]["code"], "idempotency_conflict")
+        self.assertEqual(self.correction_request("correction", **dict(args, text="changed"))[1]["error"]["code"], "idempotency_conflict")
 
     def test_correction_requires_supported_live_scope_and_evidence(self):
         self.prepare()
         args = dict(run_id=self.run["run_id"], assignment_id="worker-1", request_id="correct-1", text="fix parser")
         self.agents[0]["argv"] = ["/opt/bin/codex", "exec"]
-        self.assertEqual(self.request("correction", **args)[1]["error"]["code"], "runtime_unsupported")
+        self.assertEqual(self.correction_request("correction", **args)[1]["error"]["code"], "steering_unavailable")
         self.agents[0]["argv"] = GROK_ACP_ARGV.copy()
         self.missing_evidence = True
-        self.assertEqual(self.request("correction", **args)[1]["error"]["code"], "native_unavailable")
+        self.assertEqual(self.correction_request("correction", **args)[1]["error"]["code"], "steering_unavailable")
         self.missing_evidence = False
         self.agents[0]["run_id"] = "other-run"
-        self.assertEqual(self.request("correction", **args)[1]["error"]["code"], "steering_unavailable")
+        self.assertEqual(self.correction_request("correction", **args)[1]["error"]["code"], "steering_unavailable")
         self.assertFalse(self.calls("steer", "submit"))
 
     def test_uncertain_correction_reconciles_native_evidence_without_resubmission(self):
         self.prepare()
         self.steer_timeout = True
         args = dict(run_id=self.run["run_id"], assignment_id="worker-1", request_id="correct-1", text="fix parser")
-        self.assertEqual(self.request("correction", **args)[1]["error"]["code"], "command_timeout")
-        code, response = self.request("correction", **args)
+        self.assertEqual(self.correction_request("correction", **args)[1]["error"]["code"], "command_timeout")
+        code, response = self.correction_request("correction", **args)
         self.assertEqual(code, 0, response)
         self.assertEqual(response["result"]["outcome"], "delivered")
         self.assertFalse(response["result"]["steered"])
@@ -762,7 +792,7 @@ class ActionTests(unittest.TestCase):
         self.legacy = True
         self.assertEqual(self.request("preview", run_id=self.run["run_id"], assignment_id="worker-1")[1]["error"]["code"], "native_unsupported")
         self.assertFalse(self.calls("merge", "preview"))
-        self.assertEqual(self.request("correction", run_id=self.run["run_id"], assignment_id="worker-1",
+        self.assertEqual(self.correction_request("correction", run_id=self.run["run_id"], assignment_id="worker-1",
                                       request_id="correct", text="fix")[1]["error"]["code"], "native_unsupported")
         self.assertFalse(self.calls("steer", "submit"))
 
