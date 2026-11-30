@@ -462,6 +462,10 @@ fn map_cam_error(error: CamError) -> anyhow::Error {
         CamError::UnknownAccount(account_id) => {
             anyhow!("Coding Agent Manager account `{account_id}` is not registered")
         }
+        CamError::AccountAuthorityUnavailable { state, .. } => {
+            // Retain the bounded state, never the free-form private context.
+            anyhow!("Coding Agent Manager account authority is unavailable ({state})")
+        }
         CamError::AccountAuthorityBusy { reason } => {
             anyhow!("Coding Agent Manager account authority is busy: {reason}")
         }
@@ -602,6 +606,26 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn mapped_unavailable_preserves_state_without_private_context() {
+        for state in ["setup-required", "invalid-configuration", "unavailable"] {
+            let error = map_cam_error(CamError::AccountAuthorityUnavailable {
+                state,
+                reason: r"failed D:\private\authority-connection.json with FAKE-token".into(),
+            });
+            assert_eq!(
+                error.to_string(),
+                format!("Coding Agent Manager account authority is unavailable ({state})")
+            );
+            for feedback in [format!("{error:#}"), format!("{error:?}")] {
+                assert!(feedback.contains(state));
+                for private in ["D:", "private", "authority-connection.json", "FAKE-token"] {
+                    assert!(!feedback.contains(private), "{feedback}");
+                }
+            }
+        }
+    }
 
     fn create_owner_only_cam_data_dir(data_dir: &Path) {
         fsx::create_dir_all_private(data_dir).expect("owner-only CAM data directory");
