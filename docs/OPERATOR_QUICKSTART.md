@@ -4,6 +4,26 @@ One `maco supervise run` on Linux, or on WSL2 when that guest already has a
 systemd user session. Native Windows is refused before spawn. The commands
 below are the ones the CLI accepts.
 
+For a fresh goal without `--runtime`, automatic intake offers only runtimes
+whose configured executable passes the existing device identity and adapter
+qualification checks. It uses the selected CAM account's observed model and
+effort metadata, then applies the loaded routing policy, account access and
+task scope gates. An absent optional Grok or Claude executable does not displace
+an eligible account with a qualified installed runtime. This is scored selection;
+there is no fixed Codex fallback or invented account catalog.
+
+Discovery uses the same executable configuration as dispatch: trusted logical
+`codex`, the fixed Grok system entry or absolute `MACO_GROK_BIN`, and the other
+adapters' configured binaries and pins. It does not run availability probes or
+search ambient PATH. Permitted system-entry or adapter-pin symlinks still resolve
+to their qualified identities; other explicit symlinks remain refused. If no candidate
+can be offered, intake stops before Worker dispatch with `runtime_reasons`:
+`missing_executable`, `unsafe_selection` (identity/configuration/qualification
+refused), or `no_selected_account`, plus the concrete cause. Explicit `--runtime`
+retains its existing behavior. Executable screening grants no account approval,
+protocol, guest-containment or execution-policy exception; launch revalidates
+those requirements independently.
+
 For USD ceilings or rolling USD quotas, prepare a
 [dated operator pricing contract](OPERATOR_PRICING.md) using the deliberately
 invalid [fill-in template](../examples/supervise/operator-pricing.template.json).

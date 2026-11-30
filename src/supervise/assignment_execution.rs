@@ -159,10 +159,22 @@ pub(crate) fn selected_runtime_program(
     if let Some(program) = super::runtime_executables::selected_program(launch_runtime, options)? {
         return Ok(program);
     }
+    configured_runtime_program(
+        launch_runtime,
+        (launch_runtime == options.runtime).then_some(options.codex_bin.as_path()),
+    )
+}
+
+/// Shared configured discovery for automatic intake and ordinary dispatch.
+/// This resolves paths only; launch still owns account and containment authority.
+pub(super) fn configured_runtime_program(
+    launch_runtime: SupervisorRuntime,
+    codex_bin: Option<&Path>,
+) -> Result<PathBuf> {
     match launch_runtime {
-        SupervisorRuntime::Codex if options.runtime == SupervisorRuntime::Codex => {
-            Ok(options.codex_bin.clone())
-        }
+        SupervisorRuntime::Codex => Ok(codex_bin
+            .unwrap_or_else(|| Path::new(launch_runtime.default_binary()))
+            .to_path_buf()),
         SupervisorRuntime::Grok => {
             let program_override = std::env::var_os("MACO_GROK_BIN");
             crate::runtime_adapter::grok::resolve_configured_grok_executable(
@@ -178,11 +190,11 @@ pub(crate) fn selected_runtime_program(
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or_else(|| PathBuf::from(launch_runtime.default_binary())),
         ),
-        SupervisorRuntime::Codex | SupervisorRuntime::Fake => {
-            Ok(PathBuf::from(launch_runtime.default_binary()))
-        }
+        SupervisorRuntime::Fake => Ok(PathBuf::from(launch_runtime.default_binary())),
         SupervisorRuntime::DeepSeek => {
-            unreachable!("DeepSeek executable is resolved before this match")
+            crate::runtime_adapter::deepseek::resolve_configured_executable(
+                std::env::var_os("MACO_DSH_BIN").as_deref(),
+            )
         }
     }
 }
