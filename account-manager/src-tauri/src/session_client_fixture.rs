@@ -13,6 +13,7 @@ use std::{
 
 // Size tests must reach their byte boundary even on a loaded hosted runner.
 // Production deadlines are unchanged; a separate test checks deadline behavior.
+// Also bound fixture control waits independently of capture's short deadlines.
 pub(super) const IO_BUDGET: Duration = Duration::from_secs(10);
 
 pub(super) fn lock_capture() -> MutexGuard<'static, ()> {
@@ -172,19 +173,18 @@ pub(super) fn retained_command(directory: &Path) -> (Command, Grandchild) {
                 revents: 0,
             };
             if libc::poll(&mut descriptor, 1, IO_BUDGET.as_millis() as i32) != 1 {
-                libc::_exit(122);
+                return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
             let received = libc::recv(
                 controller_fd,
                 marker.as_mut_ptr().cast(),
                 marker.len(),
-                libc::MSG_PEEK | libc::MSG_WAITALL,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
             );
-            libc::_exit(if received == 4 && &marker == b"live" {
-                0
-            } else {
-                122
-            });
+            if received != 4 || &marker != b"live" {
+                return Err(std::io::Error::from_raw_os_error(libc::EPROTO));
+            }
+            libc::_exit(0);
         });
     }
     (command, Grandchild(controller))
