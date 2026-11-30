@@ -300,6 +300,7 @@ pub(crate) use follow_up_lease::{
 };
 
 mod repository;
+pub(crate) use repository::repository_dirty_paths;
 use repository::*;
 
 mod decision_shadow;

@@ -241,7 +241,10 @@ pub(super) fn repository_is_dirty(repo: &Repository, context: &'static str) -> R
     Ok(!repository_dirty_paths(repo, context)?.is_empty())
 }
 
-fn repository_dirty_paths(repo: &Repository, context: &'static str) -> Result<Vec<PathBuf>> {
+pub(crate) fn repository_dirty_paths(
+    repo: &Repository,
+    context: &'static str,
+) -> Result<Vec<PathBuf>> {
     Ok(repository_status_snapshot(repo, context)?
         .keys()
         .map(|path| repo_relative_path_from_git_bytes(path))
