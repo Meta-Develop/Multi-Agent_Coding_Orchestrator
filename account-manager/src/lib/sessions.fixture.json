@@ -92,9 +92,7 @@
         "publication": false,
         "validation_policy_configured": true
       },
-      "changed_paths": [
-        "src/lib.rs"
-      ],
+      "changed_paths": ["src/lib.rs"],
       "diff": "diff --git a/src/lib.rs b/src/lib.rs\n-old\n+new\n",
       "diff_truncated": false,
       "native_readiness": {
@@ -419,9 +417,7 @@
             {
               "assignment_id": "plan-1",
               "message": "pre-claim viability parked 'plan-1': verdict=park, limited_scope=no, clear_verification_path=yes, autonomously_completable=yes; reason: deterministic viability dimensions: limited_scope=no, clear_verification_path=yes, autonomously_completable=yes",
-              "paths": [
-                "src/lib.rs"
-              ]
+              "paths": ["src/lib.rs"]
             }
           ],
           "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate.",
@@ -439,10 +435,7 @@
     "question_id": "pq-9c728a2458444fc4527b15e3828d97ee920af19aba21b2dbc60a577e49bd2539",
     "answer": {
       "confirmed": true,
-      "paths": [
-        "src/lib.rs",
-        "tests/test_parser.py"
-      ],
+      "paths": ["src/lib.rs", "tests/test_parser.py"],
       "verification_target": "tests/test_parser.py",
       "task": "Fix the bounded parser regression"
     }
