@@ -76,6 +76,66 @@ describe('Accounts page', () => {
     expect(screen.queryByRole('heading', { name: 'Codex CLI' })).toBeNull()
   })
 
+  it.each(['switch', 'delete'] as const)(
+    'discards an unconfirmed %s when navigating through Dashboard to another provider',
+    async (kind) => {
+      const user = userEvent.setup()
+      stubInvoke({
+        providers: [provider(), claudeProviderDescriptor()],
+        listings: [
+          listing('codex-cli', {
+            accounts: [account({ id: 'work', label: 'Work' })],
+          }),
+          listing('claude-code', {
+            accounts: [account({ id: 'work', providerId: 'claude-code' })],
+          }),
+        ],
+      })
+      renderApp('/accounts?provider=codex-cli')
+
+      await user.click(
+        await screen.findByRole('button', {
+          name: kind === 'switch' ? 'Switch to Work' : 'Delete Work',
+        }),
+      )
+      expect(
+        screen.getByRole('button', {
+          name: kind === 'switch' ? 'Cancel switch' : 'Cancel deletion',
+        }),
+      ).toBeVisible()
+      expect(screen.getByRole('combobox', { name: 'Provider' })).toBeDisabled()
+
+      await user.click(screen.getByRole('link', { name: 'Dashboard' }))
+      await user.click(
+        await screen.findByRole('link', {
+          name: 'Manage Claude Code accounts',
+        }),
+      )
+
+      expect(
+        await screen.findByRole('region', { name: 'Claude Code' }),
+      ).toBeVisible()
+      const filter = screen.getByRole('combobox', { name: 'Provider' })
+      expect(filter).toHaveValue('claude-code')
+      expect(filter).toBeEnabled()
+      expect(screen.queryByRole('heading', { name: 'Codex CLI' })).toBeNull()
+
+      await user.selectOptions(filter, 'codex-cli')
+      expect(screen.getByRole('region', { name: 'Codex CLI' })).toBeVisible()
+      expect(
+        screen.queryByRole('button', { name: /Confirm|Cancel/ }),
+      ).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Delete Work' })).toBeEnabled()
+      expect(
+        vi
+          .mocked(invoke)
+          .mock.calls.every(([command]) =>
+            ['list_providers', 'list_accounts', 'list_quota'].includes(command),
+          ),
+      ).toBe(true)
+    },
+  )
+
   it('shows no Add, Switch, or Delete when the provider advertises nothing', async () => {
     stubInvoke({
       providers: [

@@ -56,6 +56,12 @@ export default function Accounts() {
     runLaunch,
   } = useAccountMutation()
 
+  // Unconfirmed actions belong to this page. Leaving it must not strand a
+  // confirmation behind another provider's filter when Accounts is reopened.
+  useEffect(() => {
+    return () => cancelPending()
+  }, [cancelPending])
+
   useEffect(() => {
     let cancelled = false
     Promise.all([listProviders(), listAccounts()])
