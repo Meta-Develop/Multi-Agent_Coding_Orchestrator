@@ -360,8 +360,12 @@ MAX_DIFF = 65536
 MAX_PATHS = 256
 
 
+def addressable_identifier(value):
+    return bool(isinstance(value, str) and TOKEN.fullmatch(value) and value not in (".", ".."))
+
+
 def identifier(value):
-    require(isinstance(value, str) and TOKEN.fullmatch(value) and value not in (".", ".."),
+    require(addressable_identifier(value),
             "invalid_assignment", "An exact canonical assignment ID is required.")
     return value
 
@@ -2174,18 +2178,15 @@ class Service:
                 require(isinstance(row, dict), "invalid_status", "Invalid native assignment row.")
                 if row.get("run_id") != self.native_run_id(run):
                     continue
-                try:
-                    assignment = identifier(row.get("task_id"))
-                except Refusal:
-                    # Native IDs can exceed steering's target bound for any
-                    # role. Omit only valid unaddressable IDs, never truncate or
-                    # let malformed identities bypass the full-run refusal.
-                    task_id = row.get("task_id")
-                    role = row.get("role")
-                    if (isinstance(role, str) and role
-                            and evidence_identifier(task_id) and len(task_id) > 128):
-                        continue
-                    raise
+                assignment = row.get("task_id")
+                role = row.get("role")
+                require(evidence_identifier(assignment) and isinstance(role, str) and role,
+                        "invalid_status", "Invalid native assignment row.")
+                # Native-valid IDs may exceed the adapter's bound or start
+                # with punctuation, for any role. Project the addressable
+                # subset only after validation; never truncate or rebind IDs.
+                if not addressable_identifier(assignment):
+                    continue
                 # Group exact addressable IDs before checking eligibility so
                 # even an ineligible duplicate keeps the identity ambiguous.
                 grouped.setdefault(assignment, []).append(row)

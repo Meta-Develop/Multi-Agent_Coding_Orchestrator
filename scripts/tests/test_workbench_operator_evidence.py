@@ -241,13 +241,78 @@ class OperatorTests(unittest.TestCase):
                 self.assertEqual(reply["error"]["code"], "steering_unavailable")
         self.assertFalse(self.calls("steer", "submit"))
 
+    def test_native_identifier_grammar_projects_addressable_subset_for_every_role(self):
+        self.live()
+        worker = copy.deepcopy(self.agents[0])
+        roles = {
+            "worker": "non_delegating_terminal_worker",
+            "supervisor": "delegating_coordinator", "child_orchestrator": "delegating_coordinator",
+            "orchestrator": "delegating_coordinator", "root": "delegating_coordinator",
+            "supervise": "delegating_coordinator", "autopilot": "delegating_coordinator",
+            "researcher": "read_only_researcher", "gate_classifier": "read_only_review_auditor",
+            "auditor": "read_only_review_auditor"}
+        cases = (
+            ("a", True), ("0", True), ("Z", True),
+            ("a.b", True), ("a_b", True), ("a-b", True),
+            ("a.", True), ("a_", True), ("a-", True),
+            ("a" + "_.-" * 42 + ".", True),
+            ("_research", False), (".research", False), ("-research", False),
+            ("_", False), ("-", False), ("...", False),
+            ("_" + "w" * 127, False), ("w" * 129, False),
+            ("_" + "w" * 128, False), ("w" * 512, False), ("-" + "w" * 511, False))
+        neighbors = [worker, dict(worker, task_id="research", pid=2345),
+                     dict(worker, task_id="w" * 128, pid=3456)]
+        service = S.Service(S.parser().parse_args(self.argv))
+        self.addCleanup(service.store.close)
+        run = self.db()["runs"][self.run["run_id"]]
+        for role, category in roles.items():
+            with self.subTest(role=role):
+                row = dict(worker, role=role, launch_authority={"category": category, "probe_only": False})
+                if role != "worker":
+                    row["argv"] = ["/opt/bin/codex", "exec", "--model", "gpt-6.1-sol", "--sandbox", "read-only"]
+                # Put nonaddressable rows first and keep exact valid neighbors:
+                # neither prefix stripping nor truncation may alias their IDs.
+                self.agents = [dict(row, task_id=assignment, pid=4000 + i)
+                               for i, (assignment, _) in enumerate(reversed(cases))] + neighbors
+                value = evidence()
+                value["progress"]["assignments"] = [
+                    {"assignment_id": agent["task_id"], "checkpoint_state": "pending", "report_status": None}
+                    for agent in self.agents]
+                self.host.statuses[self.run["run_id"]]["operator_evidence"] = value
+                maco = service.maco_status(self.run["run_id"])
+                self.assertTrue(maco["available"])
+                self.assertEqual(maco["operator_evidence"], value)
+                correction = service.correction_targets(run, {"state": "running"}, maco)
+                self.assertTrue(correction["available"])
+                expected = {agent["task_id"]: True for agent in neighbors}
+                expected.update({assignment: role == "worker" for assignment, addressable in cases if addressable})
+                self.assertEqual({r["assignment_id"]: r["eligible"]
+                                  for r in correction["assignments"]}, expected)
+                for assignment, addressable in cases:
+                    if not addressable:
+                        with self.subTest(assignment=assignment):
+                            with self.assertRaises(S.Refusal) as refused:
+                                S.identifier(assignment)
+                            self.assertEqual(refused.exception.code, "invalid_assignment")
+        self.assertFalse(self.calls("steer", "submit"))
+        # Exercise the durable request path with these neighbors still present.
+        code, reply = self.correct(self.status()["correction_target"])
+        self.assertEqual(code, 0, reply)
+        self.assertEqual(reply["result"]["outcome"], "delivered")
+        self.assertEqual(len(self.calls("steer", "submit")), 1)
+        native = json.loads(Path(self.calls("steer", "submit")[0][3]).read_text())
+        self.assertEqual(native["assignment_id"], "worker-1")
+        self.assertEqual(native["action"]["expected_process"], {
+            key: worker[key] for key in ("pid", "process_start_time", "launch_timestamp_ms")})
+
     def test_ineligible_duplicate_still_makes_worker_identity_ambiguous(self):
         self.live()
         worker = copy.deepcopy(self.agents[0])
         for changes in ({"role": "auditor"}, {"launch_authority": None}, {"argv": []},
                         {"identity": "stale"}, {"process_start_time": None}):
             with self.subTest(changes=changes):
-                self.agents = [dict(worker, task_id="w" * 129, pid=2345),
+                self.agents = [dict(worker, task_id="_research", pid=2345),
+                               dict(worker, task_id="w" * 129, pid=3456),
                                worker, dict(worker, **changes)]
                 result = self.status()
                 self.assertEqual(result["correction"]["assignments"], [{
@@ -271,11 +336,35 @@ class OperatorTests(unittest.TestCase):
                                  "steering_unavailable")
         self.assertFalse(self.calls("steer", "submit"))
 
+    def test_nonaddressable_progress_requires_valid_native_rows_and_unique_ids(self):
+        for source, checkpoint, report in (("authenticated_checkpoint", "pending", None),
+                                           ("authenticated_final_report", None, "succeeded")):
+            for assignment in ("_research", ".research", "-research", "w" * 129, "w" * 512):
+                row = {"assignment_id": assignment, "checkpoint_state": checkpoint, "report_status": report}
+                neighbor = dict(row, assignment_id="worker-1")
+                value = evidence()
+                value["progress"] = {"source": source, "assignments": [row, neighbor]}
+                with self.subTest(source=source, assignment=assignment):
+                    self.assertEqual(S.operator_evidence(value), value)
+                malformed = (
+                    [dict(row, checkpoint_state="unknown"), neighbor],
+                    [neighbor, dict(row, report_status="unknown")],
+                    [dict(row, checkpoint_state=None, report_status="succeeded"), neighbor]
+                    if checkpoint is not None else [dict(row, checkpoint_state="pending"), neighbor],
+                    [row, neighbor, copy.deepcopy(row)])
+                for index, rows in enumerate(malformed):
+                    with self.subTest(source=source, assignment=assignment, malformed=index):
+                        value["progress"]["assignments"] = rows
+                        with self.assertRaises(S.Refusal) as refused:
+                            S.operator_evidence(value)
+                        self.assertEqual(refused.exception.code, "invalid_status")
+
     def test_malformed_ids_and_registry_structure_still_refuse_with_long_rows(self):
         self.live()
         worker = copy.deepcopy(self.agents[0])
         long_worker = dict(worker, task_id="w" * 512, pid=2345)
-        malformed = (None, 123, [], {}, "", ".", "..", "a/b", "a b", "雪", "w" * 128 + "/",
+        malformed = (None, 123, [], {}, "", ".", "..", "a/b", "a b", "雪", ":research", "research:",
+                     "_research\n", "_research\0", "w" * 128 + "/",
                      "w" * 128 + "\n", "w" * 128 + "\0")
         roles = ("worker", "auditor", "supervisor", "child_orchestrator", "researcher", "gate_classifier")
         for index, assignment in enumerate(malformed):
@@ -292,7 +381,9 @@ class OperatorTests(unittest.TestCase):
                                  "invalid_assignment")
         for agents in (None, {}, [long_worker, worker, None], [None, worker, long_worker],
                        [long_worker, worker, []], [worker] * 64 + [long_worker],
-                       *([worker, dict(long_worker, role=role)] for role in (None, "", [], {}))):
+                       *([worker, dict(long_worker, task_id=assignment, role=role)]
+                         for assignment in ("worker-2", "_research", "w" * 512)
+                         for role in (None, "", [], {}))):
             with self.subTest(agents=agents):
                 self.agents = agents
                 result = self.status()
