@@ -1290,6 +1290,7 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                                 .max_concurrent_children
                                 .resolve(crate::process_runner::HostProcessCapacity::measured()),
                             objective_profile: args.objective_profile.as_deref(),
+                            codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
                         },
                     )?;
                     let decision_sha256 =

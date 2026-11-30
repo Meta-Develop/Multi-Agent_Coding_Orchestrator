@@ -12334,6 +12334,7 @@ mod decomposition_tests {
                     &mut plan,
                     &mut plan_metadata,
                     super::scheduler::PreparedSupervisorSelectionRequest {
+                        codex_bin: None,
                         assignment_shapes: None,
                         repo: &repo,
                         current_run: Some(&options.run_id),
@@ -12707,6 +12708,7 @@ mod decomposition_tests {
                     &mut plan,
                     &mut plan_metadata,
                     super::scheduler::PreparedSupervisorSelectionRequest {
+                        codex_bin: None,
                         assignment_shapes: None,
                         repo: &repo,
                         current_run: Some(&options.run_id),
