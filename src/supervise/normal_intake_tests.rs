@@ -166,6 +166,124 @@ fn normal_intake_supported_alternate_grok_remains_a_scored_candidate() -> Result
 }
 
 #[test]
+#[ignore = "requires exact installed Cursor vendor sources; no programs are launched"]
+fn normal_intake_cursor_checks_bound_node_before_account_scoring() -> Result<()> {
+    use crate::external_agent::{
+        qualify_runtime_executable_for_selection, RuntimeExecutableQualificationRefused,
+    };
+    use crate::runtime_adapter::cursor_managed_parent::CursorManagedInstall;
+
+    // Only read the vendor sources. Both executable fixtures are marker scripts,
+    // so this exercises real source binding without running Cursor or Node.
+    let source = PathBuf::from(std::env::var_os("MACO_CURSOR_PINNED_ROOT_FOR_TEST").unwrap_or_else(|| {
+        "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent".into()
+    }));
+    let device = DeviceFixture::new()?;
+    let prefix = fs::canonicalize(device.root.path())?.join("cursor");
+    let root = prefix.join("share/cursor-agent");
+    let wrapper = prefix.join("bin/cursor-agent");
+    let node = root.join("node");
+    fs::create_dir_all(wrapper.parent().unwrap())?;
+    fs::create_dir_all(&root)?;
+    fs::copy(&device.codex, &wrapper)?;
+    fs::copy(&device.codex, &node)?;
+    for file in [
+        "index.js",
+        "414.index.js",
+        "357.index.js",
+        "361.index.js",
+        "156.index.js",
+    ] {
+        fs::copy(source.join(file), root.join(file))?;
+    }
+    let qualify_cursor = || {
+        qualify_runtime_executable_for_selection(
+            SupervisorRuntime::Cursor,
+            &wrapper,
+            device.root.path(),
+        )
+    };
+    assert_eq!(CursorManagedInstall::bind(&wrapper)?.node(), node);
+    assert_eq!(qualify_cursor()?, wrapper);
+
+    // The Node ancestors below share/ are separate from the safe bin/ wrapper.
+    // bind() permits these executable/ancestor modes; final spawn does not.
+    let share = prefix.join("share");
+    for (path, safe_mode, unsafe_mode, cause) in [
+        (&node, 0o555, 0o775, "not group/world-writable"),
+        (&node, 0o555, 0o557, "not group/world-writable"),
+        (&root, 0o755, 0o775, "ancestor is group/world-writable"),
+        (&share, 0o755, 0o757, "ancestor is group/world-writable"),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(unsafe_mode))?;
+        assert_eq!(CursorManagedInstall::bind(&wrapper)?.node(), node);
+        // Ordinary external admission of the wrapper still succeeds.
+        assert_eq!(
+            qualify_runtime_executable_for_selection(
+                SupervisorRuntime::Grok,
+                &wrapper,
+                device.root.path()
+            )?,
+            wrapper
+        );
+        let error = qualify_cursor().expect_err("unsafe bound Node must refuse qualification");
+        assert!(
+            error.is::<RuntimeExecutableQualificationRefused>(),
+            "{error:#}"
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains(cause), "{message}");
+        assert!(message.contains(path.to_str().unwrap()), "{message}");
+
+        let (accounts, reasons) = normal_intake_observations(
+            [SupervisorRuntime::Cursor, SupervisorRuntime::Codex],
+            |runtime| {
+                if runtime == SupervisorRuntime::Cursor {
+                    qualify_cursor()
+                } else {
+                    device.qualify(runtime)
+                }
+            },
+            |runtime| {
+                assert_eq!(
+                    runtime,
+                    SupervisorRuntime::Codex,
+                    "unsafe Cursor must not observe accounts or enter scoring"
+                );
+                Ok(Some(qualified_account_fixture(
+                    "codex-cli",
+                    FRONTIER_PROFILE_MODEL,
+                    "low",
+                )))
+            },
+        )?;
+        let reasons: Value = serde_json::from_str(&reasons)?;
+        assert_eq!(reasons.as_array().unwrap().len(), 1);
+        assert_eq!(reasons[0]["runtime"], "cursor");
+        assert_eq!(reasons[0]["reason"], "unsafe_selection");
+        assert!(reasons[0]["detail"].as_str().unwrap().contains(cause));
+        let (selected, decision) = select(&accounts)?;
+        assert_eq!(
+            selected
+                .context("qualified alternative")?
+                .candidate()
+                .runtime,
+            "codex"
+        );
+        assert!(decision
+            .candidate_set
+            .iter()
+            .all(|entry| entry.candidate.runtime == "codex"));
+
+        fs::set_permissions(path, fs::Permissions::from_mode(safe_mode))?;
+        assert_eq!(qualify_cursor()?, wrapper);
+    }
+    assert!(!wrapper.with_extension("executed").exists());
+    assert!(!node.with_extension("executed").exists());
+    Ok(())
+}
+
+#[test]
 fn normal_intake_none_qualify_reports_missing_and_unsafe_without_observation() -> Result<()> {
     let device = DeviceFixture::new()?;
     let error = normal_intake_observations(

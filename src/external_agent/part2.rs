@@ -1974,9 +1974,12 @@ pub(crate) fn qualify_runtime_executable_for_selection(
                 }
             }
             RuntimeId::Cursor => {
-                crate::runtime_adapter::cursor_managed_parent::CursorManagedInstall::bind(
-                    &resolved,
-                )?;
+                let install =
+                    crate::runtime_adapter::cursor_managed_parent::CursorManagedInstall::bind(
+                        &resolved,
+                    )?;
+                // Final spawn executes the bound Node, rather than the launcher.
+                validate_external_program_identity(install.node(), false)?;
             }
             _ => bail!("runtime has no qualified normal account intake executable"),
         }

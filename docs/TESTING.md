@@ -101,6 +101,21 @@ overflow checks. Keep the default three test threads when comparing
 measurements; do not compare a warm test run with a cold build. Prefer a module
 filter for a focused edit and a complete shard for the corresponding review gate.
 
+The Linux `normal_intake_cursor_checks_bound_node_before_account_scoring` test
+requires the exact pinned Cursor vendor sources and is ignored by default. Set
+`MACO_CURSOR_PINNED_ROOT_FOR_TEST` to their `share/cursor-agent` directory when
+it differs from the test's default Nix store path, then run:
+
+```sh
+cargo test --locked --lib normal_intake_cursor_checks_bound_node_before_account_scoring -- --ignored
+```
+
+On CT101, use the `lane-check` wrapper above. This test only copies and hashes
+the pinned sources in a temporary package layout. Marker scripts stand in for
+the launcher and Node; neither is executed. It checks writable Node files and
+ancestors, qualification refusal before account observation, and selection of
+an eligible alternative.
+
 Repository script checks (also required when changing partition ownership):
 
 ```sh
