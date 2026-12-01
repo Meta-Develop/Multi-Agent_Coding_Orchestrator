@@ -798,6 +798,8 @@ class NativeIntakeTests(unittest.TestCase):
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "TMPDIR": str(self.base)}
         self.git("init", "--initial-branch=workbench/intake")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@invalid")
         (self.repo / "unit.txt").write_text("old\n")
         self.git("add", "unit.txt")
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@invalid",
