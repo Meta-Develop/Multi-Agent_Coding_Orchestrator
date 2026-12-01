@@ -236,6 +236,7 @@ fn production_registry_keeps_account_state_and_all_existing_handlers() {
         "crate::session_client::session_request",
         "crate::session_routes::session_routes",
         "crate::session_prepared::session_setup",
+        "crate::session_prepared::session_wsl_readiness",
         "account_authority_state",
         "list_providers",
         "list_accounts",
