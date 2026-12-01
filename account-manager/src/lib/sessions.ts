@@ -414,6 +414,50 @@ export function setupSessionProject(
   return invoke<SetupResult>('session_setup', { request, route })
 }
 
+export interface WslToolsStatus {
+  python3: boolean
+  git: boolean
+  bwrap: boolean
+  systemctl: boolean
+  systemd_run: boolean
+  loginctl: boolean
+}
+export interface WslMacoCandidate {
+  path: string
+  physical_path: string | null
+  is_symlink: boolean
+  trusted: boolean
+  version: string | null
+  source_revision: string | null
+  has_supervise: boolean
+  has_machine_global: boolean
+  has_steer: boolean
+  has_merge_preview: boolean
+  compatible: boolean
+}
+export interface WslReadinessResult {
+  ready: boolean
+  user: string
+  uid: number
+  wsl_conf_systemd: boolean
+  systemd_user_manager: boolean
+  linger: boolean
+  runtime_dir_private: boolean
+  tools: WslToolsStatus
+  recommended_maco: string | null
+  maco_candidates: WslMacoCandidate[]
+  machine_global_tmpfs_warning: boolean
+  workbench_prepared: boolean
+  missing: string[]
+  route: SessionBinding['route']
+}
+/** Read-only local WSL probe; it writes, installs and starts nothing. */
+export function checkWslReadiness(
+  route: RouteHandle,
+): Promise<WslReadinessResult> {
+  return invoke<WslReadinessResult>('session_wsl_readiness', { route })
+}
+
 const PENDING = 'maco.sessions.v1.pending'
 const SELECTED = 'maco.sessions.v1.selected'
 const ATTEMPT = 'maco.sessions.v1.attempt'
