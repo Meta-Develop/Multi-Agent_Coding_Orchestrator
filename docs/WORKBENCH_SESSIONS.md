@@ -14,6 +14,37 @@ owned by that UID, mode `0700`; files must be single-link regular files, mode
 not an isolation boundary against other processes with the same UID. Do not
 expose its configuration flags or stdin to an unauthenticated remote caller.
 
+## One-shot Windows / WSL prerequisites
+
+The Windows Workbench preview bundles `maco-wsl-setup.ps1` and its adjacent
+`maco-wsl-bootstrap.py`. Keep them together outside your project. From Windows
+PowerShell 5.1 or PowerShell 7, inspect the ordinary WSL user's prerequisites:
+
+```powershell
+.\maco-wsl-setup.ps1 -Check -Distro Ubuntu
+.\maco-wsl-setup.ps1 -Apply -Distro Ubuntu
+```
+
+Check is the default and makes no changes; add `-Json` for schema-1 JSON.
+With multiple distros, `-Distro` is required. If none exists, use
+`-InstallUbuntu`, complete Ubuntu's first-user setup (and any required Windows
+reboot), then rerun. The distro's default user must be non-root and have Python 3.
+
+Apply explicitly enables WSL systemd and linger, and installs missing Python,
+Git and bubblewrap on Debian/Ubuntu. It terminates **only the selected distro**
+when `/etc/wsl.conf` actually changes; save that distro's active work first.
+It waits up to 20 seconds for the user manager and reports remaining requirements
+and the recommended physical MACO path. Supply a reviewed runtime closure with
+`-RuntimeClosureDir`, or a Linux binary with `-MacoBinary` and `-MacoSha256`;
+replacement of an existing `/usr/local/bin/maco` requires
+`-ReplaceExistingMaco`. Closure import requires an existing Nix installation.
+Payload hashes are checked before import/installation; obtain artifacts and
+hashes from a trusted reviewed build. Apply preserves user repositories,
+`machine-global.json`, `prepared.json`, and `/etc/nix/nix.conf`.
+
+This establishes prerequisites only. Continue with the explicit project
+preparation below; existing preparation symlink refusals still apply.
+
 ## First use on an already installed Linux / WSL MACO
 
 Use the first-party `maco-workbench.pyz` package from a reviewed MACO build,
