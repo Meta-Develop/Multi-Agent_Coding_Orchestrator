@@ -107,6 +107,38 @@ the exact selected executable. An existing default machine-global config with on
 runtime root is validated and pinned in place. An ambiguous config requires the
 explicit operator package workflow in [the service guide](../../docs/WORKBENCH_SESSIONS.md).
 
+### Read-only WSL readiness check
+
+Before previewing, **Check WSL readiness** runs a fixed embedded probe
+(`scripts/workbench-wsl-readiness.py`) in the selected local WSL distribution as
+`wsl.exe --distribution <name> --exec /usr/bin/python3 -I -c <probe>`, with
+closed stdin, no shell and a 25-second bound. It runs only when you click it,
+never on mount. The probe writes, installs, enables and starts nothing, contacts
+no network or model service and never searches `PATH`. It reports `[boot]
+systemd=true` in `/etc/wsl.conf`, the systemd user manager, `Linger=yes`, a
+private `0700` `/run/user/<uid>`, the fixed tools `/usr/bin/{python3,git,bwrap,
+systemctl,systemd-run,loginctl}`, a tmpfs (`/run/user/…`) `state_root` in
+`~/.config/maco/machine-global.json`, and whether a prepared Sessions entry
+already exists.
+
+MACO candidates are inspected only at `~/.local/bin/maco`,
+`~/.nix-profile/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`,
+`/nix/var/nix/profiles/default/bin/maco` and up to 32
+`/nix/store/*-maco-*/bin/maco`. Symlinks are resolved without executing
+anything; only a physical regular executable named `maco`, owned by root or you,
+with no group/world write bits and owner-controlled ancestors, is run with
+bounded (10-second) `--version`, `--help`, `supervise run --help` and
+`merge apply --help` under a scrubbed `LC_ALL=C.UTF-8` environment. A candidate
+is compatible when it advertises supervise, machine-global, steer and merge
+preview. **Use detected MACO path** copies the best compatible physical path into
+the optional MACO field and discards any stale preview; it never submits. When
+not ready, the panel shows the one-shot Windows host setup command
+`.\maco-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`, targeting the verified
+readiness distribution with PowerShell single-quote escaping; run it yourself,
+then check again. The native
+host validates the bounded JSON result (at most 64 candidates and 32 missing
+items, absolute Linux paths, no control text) and never renders guest error text.
+
 Existing legacy routes keep precedence. Different private installation bytes or
 project bindings are retained and refused, never overwritten or rebound. Setup
 does not install tools, enable systemd/linger, change user-manager environment,
