@@ -1,12 +1,15 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import Sessions from './Sessions'
+import SessionsSetup from './SessionsSetup'
 import {
   savePending,
   type SetupRequest,
   type SetupResult,
+  type WslMacoCandidate,
+  type WslReadinessResult,
 } from '@/lib/sessions'
 
 const route = { handle: 'installed-wsl' }
@@ -29,12 +32,53 @@ const preview: SetupResult = {
   route: binding.route,
   binding: null,
 }
+const physicalMaco =
+  '/nix/store/0m52cdh04q0gaihym0h26bmr6c6b7lqm-maco-0.3.0/bin/maco'
+const revision = 'e026d157' + '0'.repeat(32)
+const detectedMaco: WslMacoCandidate = {
+  path: '/home/operator/.local/bin/maco',
+  physical_path: physicalMaco,
+  is_symlink: true,
+  trusted: true,
+  version: 'maco 0.3.0',
+  source_revision: revision,
+  has_supervise: true,
+  has_machine_global: true,
+  has_steer: true,
+  has_merge_preview: true,
+  compatible: true,
+}
+const readyHost: WslReadinessResult = {
+  ready: true,
+  user: 'operator',
+  uid: 1000,
+  wsl_conf_systemd: true,
+  systemd_user_manager: true,
+  linger: true,
+  runtime_dir_private: true,
+  tools: {
+    python3: true,
+    git: true,
+    bwrap: true,
+    systemctl: true,
+    systemd_run: true,
+    loginctl: true,
+  },
+  recommended_maco: physicalMaco,
+  maco_candidates: [detectedMaco],
+  machine_global_tmpfs_warning: false,
+  workbench_prepared: false,
+  missing: [],
+  route: binding.route,
+}
 let wrong = false
 let selected: Partial<SetupResult> = {}
+let readiness: WslReadinessResult | { error: unknown } = readyHost
 beforeEach(() => {
   localStorage.clear()
   wrong = false
   selected = {}
+  readiness = readyHost
   vi.mocked(invoke).mockReset()
   vi.mocked(invoke).mockImplementation(async (name, args) => {
     if (name === 'session_routes')
@@ -62,6 +106,10 @@ beforeEach(() => {
       return request.confirm
         ? { ...preview, ...selected, prepared: true, writes: true, binding }
         : { ...preview, ...selected }
+    }
+    if (name === 'session_wsl_readiness') {
+      if ('error' in readiness) throw readiness.error
+      return readiness
     }
     if (name === 'session_request')
       return {
@@ -271,4 +319,235 @@ it('preserves unresolved start recovery and prevents setup from changing its ins
   expect(
     vi.mocked(invoke).mock.calls.some(([name]) => name === 'session_setup'),
   ).toBe(false)
+})
+
+function calls(command: string) {
+  return vi.mocked(invoke).mock.calls.filter(([name]) => name === command)
+}
+it('checks WSL readiness only on explicit click and fills the detected physical MACO path without submitting', async () => {
+  render(<Sessions />)
+  const user = await fill()
+  await user.click(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  )
+  await screen.findByRole('region', { name: 'Project setup preview' })
+  expect(calls('session_wsl_readiness')).toHaveLength(0)
+  await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  const region = await screen.findByRole('region', { name: 'WSL readiness' })
+  expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', { route })
+  expect(within(region).getByText('Ready')).toBeInTheDocument()
+  const checklist = within(region).getByRole('list', {
+    name: 'Readiness checklist',
+  })
+  const items = within(checklist).getAllByRole('listitem')
+  expect(items.length).toBeGreaterThanOrEqual(10)
+  for (const item of items) expect(item).toHaveTextContent(/: OK$/)
+  for (const name of ['systemd', 'Linger', 'bwrap', 'loginctl'])
+    expect(checklist).toHaveTextContent(name)
+  expect(within(region).getByText(physicalMaco)).toBeInTheDocument()
+  expect(within(region).getByText(revision)).toBeInTheDocument()
+  expect(
+    within(region).getByText('Compatible · steer · merge preview'),
+  ).toBeInTheDocument()
+  expect(
+    within(region).queryByLabelText(/One-shot host setup command/),
+  ).not.toBeInTheDocument()
+  expect(within(region).queryByText(/tmpfs/)).not.toBeInTheDocument()
+  const setupCalls = calls('session_setup').length
+  await user.click(
+    within(region).getByRole('button', { name: 'Use detected MACO path' }),
+  )
+  expect(
+    screen.getByLabelText('Installed MACO executable (optional)'),
+  ).toHaveValue(physicalMaco)
+  // The stale preview is discarded and nothing is submitted automatically.
+  expect(
+    screen.queryByRole('region', { name: 'Project setup preview' }),
+  ).not.toBeInTheDocument()
+  expect(calls('session_setup')).toHaveLength(setupCalls)
+  expect(calls('session_wsl_readiness')).toHaveLength(1)
+  expect(calls('session_request')).toHaveLength(0)
+  await user.click(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  )
+  await screen.findByRole('region', { name: 'Project setup preview' })
+  expect(invoke).toHaveBeenLastCalledWith('session_setup', {
+    route,
+    request: {
+      repo: preview.repo,
+      github_repo: preview.github_repo,
+      maco: physicalMaco,
+    },
+  })
+})
+it('shows setup required with the host setup command, missing bwrap and the tmpfs state-root notice', async () => {
+  readiness = {
+    ...readyHost,
+    ready: false,
+    linger: false,
+    tools: { ...readyHost.tools, bwrap: false },
+    recommended_maco: null,
+    maco_candidates: [
+      {
+        ...detectedMaco,
+        has_steer: false,
+        compatible: false,
+      },
+    ],
+    machine_global_tmpfs_warning: true,
+    missing: ['linger', 'bwrap', 'maco'],
+  }
+  render(<Sessions />)
+  const user = await fill()
+  await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  const region = await screen.findByRole('region', { name: 'WSL readiness' })
+  expect(within(region).getByText('Setup required')).toBeInTheDocument()
+  const checklist = within(region).getByRole('list', {
+    name: 'Readiness checklist',
+  })
+  const item = (name: string) =>
+    within(checklist)
+      .getAllByRole('listitem')
+      .find((li) => li.textContent?.includes(` ${name}:`))
+  expect(item('bwrap')).toHaveTextContent('bwrap: Missing')
+  expect(item('Linger')).toHaveTextContent('Linger: Missing')
+  expect(item('Compatible installed MACO')).toHaveTextContent('Missing')
+  expect(item('systemd enabled in /etc/wsl.conf')).toHaveTextContent(': OK')
+  expect(item('git')).toHaveTextContent('git: OK')
+  expect(within(region).getByText(/state root is on tmpfs/)).toBeInTheDocument()
+  expect(
+    within(region).getByText(/No compatible installed MACO/),
+  ).toHaveTextContent('(1 inspected)')
+  expect(
+    within(region).queryByRole('button', { name: 'Use detected MACO path' }),
+  ).not.toBeInTheDocument()
+  const command = within(region).getByLabelText(
+    /One-shot host setup command.*portable Windows bundle folder containing the executable and maco-wsl-setup.ps1/,
+  )
+  expect(command).toHaveValue(
+    String.raw`.\maco-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`,
+  )
+  expect(command).toHaveAttribute('readonly')
+  expect(
+    screen.getByLabelText('Installed MACO executable (optional)'),
+  ).toHaveValue('')
+  expect(calls('session_setup')).toHaveLength(0)
+})
+it.each<{
+  name: string
+  nativeRoute: WslReadinessResult['route']
+  command: string
+}>([
+  {
+    name: 'a distribution containing an apostrophe',
+    nativeRoute: { kind: 'wsl', distribution: "O'Brien Linux" },
+    command: String.raw`.\maco-wsl-setup.ps1 -Distro 'O''Brien Linux' -Apply`,
+  },
+  {
+    name: 'an empty distribution',
+    nativeRoute: { kind: 'wsl', distribution: '' },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  },
+  {
+    name: 'a distribution containing a control character',
+    nativeRoute: { kind: 'wsl', distribution: 'Chosen\nLinux' },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  },
+  {
+    name: 'a distribution containing DEL',
+    nativeRoute: { kind: 'wsl', distribution: 'Chosen\u007fLinux' },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  },
+  ...[
+    ...Array.from({ length: 0x20 }, (_, index) => index),
+    ...Array.from({ length: 0x21 }, (_, index) => 0x7f + index),
+    0x2028,
+    0x2029,
+  ].map((codePoint) => ({
+    name: `a distribution containing U+${codePoint.toString(16).toUpperCase().padStart(4, '0')}`,
+    nativeRoute: {
+      kind: 'wsl' as const,
+      distribution: `Chosen${String.fromCodePoint(codePoint)}Linux`,
+    },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  })),
+  ...[0x2018, 0x2019, 0x201a, 0x201b].map((codePoint) => ({
+    name: `a quote-injection payload containing U+${codePoint.toString(16).toUpperCase()}`,
+    nativeRoute: {
+      kind: 'wsl' as const,
+      distribution: `Ubuntu${String.fromCodePoint(codePoint)}; Write-Output PWNED; #`,
+    },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  })),
+  ...[0x2032, 0x2035, 0xff07].map((codePoint) => ({
+    name: `a distribution containing literal U+${codePoint.toString(16).toUpperCase()}`,
+    nativeRoute: {
+      kind: 'wsl' as const,
+      distribution: `Chosen${String.fromCodePoint(codePoint)}Linux`,
+    },
+    command: String.raw`.\maco-wsl-setup.ps1 -Distro 'Chosen${String.fromCodePoint(codePoint)}Linux' -Apply`,
+  })),
+  {
+    name: 'an SSH route',
+    nativeRoute: { kind: 'ssh' },
+    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+  },
+])(
+  'uses the verified readiness route for the host setup command with $name',
+  async ({ nativeRoute, command }) => {
+    readiness = { ...readyHost, ready: false, route: nativeRoute }
+    render(
+      <SessionsSetup
+        route={route}
+        label="Selected WSL route"
+        disabled={false}
+        perform={async (action) => action()}
+        onPrepared={async () => {}}
+      />,
+    )
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+    const region = await screen.findByRole('region', { name: 'WSL readiness' })
+    expect(
+      within(region).getByLabelText(/One-shot host setup command/),
+    ).toHaveValue(command)
+    expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', { route })
+    expect(calls('session_setup')).toHaveLength(0)
+  },
+)
+it('renders readiness refusals as fixed guidance without a summary', async () => {
+  readiness = {
+    error: {
+      code: 'operator_required',
+      message:
+        'Check readiness as the existing non-root Linux user of the chosen WSL distribution.',
+      ambiguous: false,
+    },
+  }
+  render(<Sessions />)
+  const user = await fill()
+  await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  await screen.findByText(/existing non-root Linux user/)
+  expect(
+    screen.queryByRole('region', { name: 'WSL readiness' }),
+  ).not.toBeInTheDocument()
+})
+it('never checks readiness on mount and keeps the check disabled with unresolved start recovery', async () => {
+  savePending(
+    { command: 'start', request_id: 'keep-original', task: 'Original task' },
+    binding,
+  )
+  render(<Sessions />)
+  await screen.findByRole('option', { name: 'Local WSL · Chosen Linux' })
+  await userEvent
+    .setup()
+    .selectOptions(
+      screen.getByRole('combobox', { name: 'Session route' }),
+      route.handle,
+    )
+  expect(
+    screen.getByRole('button', { name: 'Check WSL readiness' }),
+  ).toBeDisabled()
+  expect(calls('session_wsl_readiness')).toHaveLength(0)
 })
