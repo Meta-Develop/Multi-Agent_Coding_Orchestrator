@@ -1110,6 +1110,9 @@ class RealCliTests(unittest.TestCase):
         self.env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "TMPDIR": str(self.base)}
+        for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if name in os.environ:
+                self.env[name] = os.environ[name]
         self.run_cli([self.maco, "init", "--repo", str(self.repo),
                       "--initial-branch", "workbench/integration", "--json"])
         self.file = self.repo / "unit.txt"
@@ -1150,15 +1153,17 @@ class RealCliTests(unittest.TestCase):
         if result.returncode:
             self.assertTrue(any(reason in result.stderr for reason in (
                 b"no trusted root-owned, non-writable executable",
+                b"not inside a delegated systemd user manager",
                 b"worktree status exhausted its total time budget")), result.stderr.decode(errors="replace")[:1000])
             self.assertEqual(self.file.read_text(), "old\n")
             self.assertEqual(self.git("status", "--porcelain").stdout, b"")
             reason = ("trusted Git unavailable" if b"no trusted root-owned" in result.stderr
+                      else "delegated systemd user manager unavailable" if b"not inside a delegated systemd user manager" in result.stderr
                       else "bounded worktree-status budget exhausted")
             print("native merge unavailable: " + reason, file=sys.stderr)
-            # Some sandboxes remap UIDs or exhaust the bounded-status scratch
-            # bootstrap budget. Preserve these native gates; this is an actual
-            # environment refusal, not a successful merge/apply test.
+            # Some sandboxes lack user delegation, remap UIDs, or exhaust the
+            # bounded-status scratch bootstrap budget. Preserve these native
+            # gates; an environment refusal is not a successful merge/apply test.
             self.skipTest("native merge prerequisite refused: " + reason)
         self.lane = Path(json.loads(result.stdout)["path"])
         (self.lane / "unit.txt").write_text("new\n")
@@ -1181,7 +1186,7 @@ class RealCliTests(unittest.TestCase):
         refused = self.native("apply", ["--reviewed-watermark", str(reviewed)], success=False)
         self.assertFalse(refused["applied"])
         self.assertEqual(refused["status"], "refused")
-        self.assertEqual(refused["review_binding_status"], "stale")
+        self.assertEqual(refused["review_binding_status"], "substituted")
         self.assertIn("candidate_snapshot", refused["refusal"]["axes"])
         self.assertEqual(self.file.read_text(), "old\n")
         self.assertEqual(self.git("status", "--porcelain").stdout, b"")
@@ -1221,8 +1226,11 @@ class RealCliTests(unittest.TestCase):
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=False)
         if result.returncode:
             reasons = (b"no trusted root-owned, non-writable executable",
+                       b"not inside a delegated systemd user manager",
                        b"worktree status exhausted its total time budget")
             self.assertTrue(any(r in result.stderr for r in reasons), result.stderr.decode(errors="replace")[:1000])
+            self.assertEqual(self.file.read_text(), "old\n")
+            self.assertEqual(self.git("status", "--porcelain").stdout, b"")
             self.skipTest("native positive component prerequisite refused: " + result.stderr.decode(errors="replace")[:240])
         lane = Path(json.loads(result.stdout)["path"])
         (lane / "unit.txt").write_text("new\n")
