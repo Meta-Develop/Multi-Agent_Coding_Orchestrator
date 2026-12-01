@@ -544,7 +544,7 @@ runpy.run_path(entry, run_name='__main__')
             provenance = json.loads(archive.read("provenance.json"))
             self.assertEqual(provenance["service_source"], json.loads((SCRIPTS / "workbench-SOURCE.json").read_text()))
             self.assertNotIn("service_commit", provenance)
-            self.assertEqual(archive.read("workbench_session.py"), (SCRIPTS / "workbench-session.py").read_bytes())
+            self.assertEqual(archive.read("workbench_session.py"), (SCRIPTS / "workbench-session.py").read_bytes().replace(b"\r\n", b"\n"))
         result = subprocess.run(["/usr/bin/python3", "-I", str(self.bundle), "--help"], capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
