@@ -222,7 +222,7 @@ jobs:
         # generate_context! embeds the already-built ../dist, not devUrl.
         run: >-
           cargo build --locked --release --manifest-path "$env:DESKTOP_MANIFEST"
-          --bin coding-agent-manager --features custom-protocol
+          --bin mars-workbench --features custom-protocol
           --target x86_64-pc-windows-msvc
           --target-dir account-manager/src-tauri/target
       - name: Smoke real Windows first run and usable UI without authority
@@ -250,7 +250,7 @@ jobs:
             if (Test-Path -LiteralPath $path) { throw "First-run smoke requires isolated empty app data: $path" }
             New-Item -ItemType Directory -Path $path -Force | Out-Null
           }
-          $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe').Path
+          $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe').Path
           $process = $null
           $deadline = [DateTime]::UtcNow.AddSeconds(100)
           $script:waitingFor = 'native window'
@@ -543,18 +543,18 @@ jobs:
           git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $exe = 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe'
+          $exe = 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe'
           if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Desktop executable is missing' }
           if ((Get-Item -LiteralPath $exe).Length -eq 0) { throw 'Desktop executable is empty' }
-          $stage = Join-Path $env:RUNNER_TEMP 'maco-workbench-windows-preview'
+          $stage = Join-Path $env:RUNNER_TEMP 'mars-workbench-windows-preview'
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item -LiteralPath $exe -Destination $stage
           Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
-          python scripts/workbench-package.py (Join-Path $stage 'maco-workbench.pyz')
+          python scripts/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath 'scripts/workbench-SOURCE.json' -Destination $stage
-          Copy-Item -LiteralPath 'scripts/maco-wsl-setup.ps1', 'scripts/maco-wsl-bootstrap.py' -Destination $stage
-          $binary = Join-Path $stage 'coding-agent-manager.exe'
+          Copy-Item -LiteralPath 'scripts/mars-wsl-setup.ps1', 'scripts/mars-wsl-bootstrap.py' -Destination $stage
+          $binary = Join-Path $stage 'mars-workbench.exe'
           $manifest = [ordered]@{
             schema = 1
             source_commit = $commit
@@ -563,13 +563,13 @@ jobs:
             frontend = 'embedded-production'
             unsigned = $true
             executable = [ordered]@{
-              path = 'coding-agent-manager.exe'
+              path = 'mars-workbench.exe'
               sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
               bytes = (Get-Item -LiteralPath $binary).Length
             }
           }
           $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'preview.json') -Encoding utf8NoBOM
-          $files = @('coding-agent-manager.exe', 'maco-workbench.pyz', 'workbench-SOURCE.json', 'maco-wsl-setup.ps1', 'maco-wsl-bootstrap.py', 'LICENSE', 'NOTICE', 'preview.json')
+          $files = @('mars-workbench.exe', 'mars-workbench.pyz', 'workbench-SOURCE.json', 'mars-wsl-setup.ps1', 'mars-wsl-bootstrap.py', 'LICENSE', 'NOTICE', 'preview.json')
           $sums = foreach ($file in $files) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $file"
@@ -578,17 +578,17 @@ jobs:
       - name: Upload portable Windows preview
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: maco-workbench-windows-x86_64-${{ github.sha }}
+          name: mars-workbench-windows-x86_64-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/maco-workbench-windows-preview/coding-agent-manager.exe
-            ${{ runner.temp }}/maco-workbench-windows-preview/maco-workbench.pyz
-            ${{ runner.temp }}/maco-workbench-windows-preview/workbench-SOURCE.json
-            ${{ runner.temp }}/maco-workbench-windows-preview/maco-wsl-setup.ps1
-            ${{ runner.temp }}/maco-workbench-windows-preview/maco-wsl-bootstrap.py
-            ${{ runner.temp }}/maco-workbench-windows-preview/LICENSE
-            ${{ runner.temp }}/maco-workbench-windows-preview/NOTICE
-            ${{ runner.temp }}/maco-workbench-windows-preview/preview.json
-            ${{ runner.temp }}/maco-workbench-windows-preview/SHA256SUMS
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-workbench.exe
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-workbench.pyz
+            ${{ runner.temp }}/mars-workbench-windows-preview/workbench-SOURCE.json
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-wsl-setup.ps1
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-wsl-bootstrap.py
+            ${{ runner.temp }}/mars-workbench-windows-preview/LICENSE
+            ${{ runner.temp }}/mars-workbench-windows-preview/NOTICE
+            ${{ runner.temp }}/mars-workbench-windows-preview/preview.json
+            ${{ runner.temp }}/mars-workbench-windows-preview/SHA256SUMS
           if-no-files-found: error
           overwrite: false
           retention-days: 7
