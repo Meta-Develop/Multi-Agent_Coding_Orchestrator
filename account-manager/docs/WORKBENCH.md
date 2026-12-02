@@ -4,7 +4,7 @@ The [Project Inbox](WORKBENCH_INBOX.md) reads scoped stored GitHub/Linear links
 and known actor counts. Workflow intake and revision preparation require the
 integrated session producer; the current connection reports them unavailable.
 
-Open **Workbench** from the normal MACO sidebar (`#/workbench`). Connect the
+Open **Workbench** from the normal MARS sidebar (`#/workbench`). Connect the
 installed local runtime, select a registered Git project, and select its existing
 worktree. Activity loads for that worktree. **Refresh activity** retains the
 worktree selection and stable row keys; it never opens a window or launches an
@@ -25,9 +25,9 @@ uses Orca's default profile. Workbench neither owns nor stops its process tree. 
 such as `C:/code/example`; no workstation or local repository identifiers belong
 in this document.
 
-## MACO Workbench overview
+## MARS Workbench overview
 
-The desktop window and navigation identify **MACO Workbench**. The ordinary
+The desktop window and navigation identify **MARS Workbench**. The ordinary
 start route (`#/`) is **Overview**. Package/binary identifiers, account config
 identities, storage paths and registered IPC names remain unchanged.
 
@@ -86,7 +86,7 @@ Task recipes append displayed, fixed guidance to the operator's goal within the
 existing 65,536-byte task limit. The issue recipe sends the existing issue request
 unchanged, preserving public snapshot/fingerprint validation. Neither path adds
 runtime, executable, schedule, account, repository-path or publication controls.
-MACO planning confirms assigned paths; questions, candidate review and acceptance
+MARS planning confirms assigned paths; questions, candidate review and acceptance
 continue through the existing run. **Run instances** are separate from recipes.
 A failed admission reporting a real run ID pins that run while preserving the
 same pending request/payload for recovery; it never becomes a template instance
@@ -109,7 +109,7 @@ accepts only an opaque worktree handle and `bots`, `automations` or
 CLI operations are catalog/worktree validation, status, optional explicit desktop
 open, and workspace activation. The destination panel is then a manual next step;
 the UI does not claim it was opened. Select the matching project in Orca before
-inspecting global definitions/history. No inventory is imported into MACO.
+inspecting global definitions/history. No inventory is imported into MARS.
 
 **Notification preferences ↗** verifies the workspace, then directs the operator
 to **Orca Settings → Notifications** for native desktop preferences. Mobile
@@ -154,7 +154,7 @@ return disabled, rather than waking a saved agent.
 `working`, `blocked`, `waiting`, and `done`. Rows display agent kind/type and
 actual state. Upstream conversation titles can fall back to prompt/task text, so
 agent titles, last replies and session addresses are excluded. Chat progress does
-not imply an agent was launched by MACO. `tab list --worktree identity:…` supplies
+not imply an agent was launched by MARS. `tab list --worktree identity:…` supplies
 browser labels, active flags and optional `loaded: false` status. URLs, profiles,
 page contents and annotations are excluded. `reference list --worktree identity:…`
 supplies linked-reference counts and provider/type labels; URLs and reference
@@ -229,14 +229,14 @@ read-only again (program resources only):
   no selector to `automation.list`; show and history require global automation
   identities. Create/edit/run/remove remain upstream actions. The underlying
   `shared/rpc-contract/automations/automation-selector-params.js` supports scope
-  selectors, but the pinned public CLI list does not expose them. MACO does not
+  selectors, but the pinned public CLI list does not expose them. MARS does not
   bypass that CLI boundary with private RPC or filter a global response locally.
 - `shared/bot-deep-link.js` and `main/chunks/bot-deep-link-open-BSnZqw-U.js`:
   bot/conversation links resolve chats, not a settings-management opener.
 - `renderer/assets/bot-settings-open-XAsx_PbB.js` and
   `useSettingsNavigationMetadata-B9bGHBZs.js`: Bots/Connectors and the native
   Notifications pane are internal first-party navigation. Notification defaults
-  in `shared/notifications/notification-settings-defaults.js` are not applied by MACO.
+  in `shared/notifications/notification-settings-defaults.js` are not applied by MARS.
 
 Tests use mocked IPC and fake CLI step queues only. The production hash-entry
 regression follows Workbench → Prepare → Sessions without starting a run, and
@@ -303,7 +303,7 @@ A failed termination, wait, accounting query or drain deadline reports a typed
 Repeated cleanup retains that failure; disposal or kill-on-close is not proof of
 a verified drain. A later window probe cannot replace that timeout with success
 or a blocked-window classification. Raw CLI errors, envelopes, output previews,
-prompts, replies, credentials and pairing material never cross IPC. MACO retains
+prompts, replies, credentials and pairing material never cross IPC. MARS retains
 run admission and publication ownership.
 
 ### Explicit operator desktop handoff
@@ -570,7 +570,7 @@ here means no installation step, not a separate data sandbox.
 Start the supported existing Orca installation independently. In the preview,
 open **Workbench**, select the local runtime, click **Connect**, choose a
 registered project and an existing local worktree, then click **Activate
-worktree**. When desktop status permits, use **Open Orca** to open it explicitly. No account setup in MACO is required for this handoff. Missing or
+worktree**. When desktop status permits, use **Open Orca** to open it explicitly. No account setup in MARS is required for this handoff. Missing or
 unsupported Orca produces the unavailable/unsupported state described above.
 Opening is an operator action; CI performs no live connection or activation.
 
@@ -597,9 +597,9 @@ The reproduced portable preview `d531b000` aborted in the Tauri setup hook when
 `authority-connection.json` was absent. Normal production setup now creates lazy
 account services. **Overview**, **Settings**, **Workbench**, **Sessions**, and other independent
 routes open without the managed service. Workbench and Orca provider accounts retain their own native state and use the
-existing Orca adapters independently of MACO account authority. Sessions likewise
+existing Orca adapters independently of MARS account authority. Sessions likewise
 retains its selected WSL/SSH transport; account authority discovery never chooses
-a Sessions route. None requires MACO account setup.
+a Sessions route. None requires MARS account setup.
 
 Overview and Settings show the account-authority state and **Retry account
 authority**. Missing configuration says setup is required; malformed or unsafe
@@ -626,7 +626,7 @@ real release executable with its embedded production frontend. The disposable
 Windows runner supplies isolated, initially empty application directories at the
 actual Windows Known Folder paths used by core and Tauri. The smoke refuses any
 pre-existing app data; merely changing `APPDATA` would not isolate those APIs.
-It requires the native window title **MACO Workbench**, checks actual WebView
+It requires the native window title **MARS Workbench**, checks actual WebView
 roles/names through Windows UI Automation, and covers these supported views:
 
 | View      | Disposable replay                                                                                                                                                                                                            |
@@ -634,12 +634,12 @@ roles/names through Windows UI Automation, and covers these supported views:
 | Overview  | Workspace/session headings, account quota observation disclaimer, empty account state, List/Grid controls, no fabricated numeric quota. Lower-page text is checked in the accessibility tree even when outside the viewport. |
 | Settings  | **Retry account authority** must complete a new native typed response: exactly the previous generation + 1, still **Setup required**, with the missing managed connection explanation.                                       |
 | Workbench | Missing native Orca installation, disabled Local runtime and Connect, usable Check again.                                                                                                                                    |
-| Accounts  | Independent local Orca section, MACO Provider picker and Claude Code/Codex CLI/Cursor/Grok CLI/Gemini CLI headings; **Find local Orca** completes with the real missing-installation state.                                  |
+| Accounts  | Independent local Orca section, MARS Provider picker and Claude Code/Codex CLI/Cursor/Grok CLI/Gemini CLI headings; **Find local Orca** completes with the real missing-installation state.                                  |
 | Sessions  | Initial disconnected state, disabled Connect route, **Discover routes** completes with native WSL/SSH availability, still disconnected. Discovery does not execute a guest command or connect to a service.                  |
 
 The Orca Accounts provider picker (Claude, Codex, OpenCode, Devin, Antigravity)
 requires a supported installation and is left to the parent's physical acceptance;
-it is not fabricated on the hosted VM. The MACO provider headings describe
+it is not fabricated on the hosted VM. The MARS provider headings describe
 adapters, not successful authentication or model access.
 
 The replay uses the real Skip to content link, Tab/Enter through
@@ -689,7 +689,7 @@ commit and binary hash, never credential documents or secrets.
 ## Local Orca provider accounts in Accounts
 
 The independent **Local Orca provider accounts** section in `#/accounts` is
-separate from MACO's account registry and launch selection, native provider
+separate from MARS's account registry and launch selection, native provider
 usage, and the Orca app subscription. Discovery and listing require explicit
 clicks. Choose a provider, list its accounts, select a system or managed choice,
 and confirm **Select for Orca**. Refresh clears the staged confirmation.
@@ -798,24 +798,24 @@ was checked again for these entry points:
 
 - [`src/cli/specs/account.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/cli/specs/account.ts), `src/cli/accounts/account.ts` and `data-account-commands.ts`: exact add allowlist, provider-specific login methods and runtime capabilities.
 - [`src/main/startup/deep-link-state.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/main/startup/deep-link-state.ts) and `open-routing/orca-deep-link-url.ts`: share/bot/connector links, no external settings route. No invented `orca://settings` URL is used.
-- [`src/main/startup/main-window/main-window-actions.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/main/startup/main-window/main-window-actions.ts): Settings is available from the official app/system menu via internal `ui:openSettings`; this is not an external handler MACO can call.
+- [`src/main/startup/main-window/main-window-actions.ts`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/src/main/startup/main-window/main-window-actions.ts): Settings is available from the official app/system menu via internal `ui:openSettings`; this is not an external handler MARS can call.
 - [`native/windows-cli-launcher/src/main.rs`](https://github.com/stablyai/orca/blob/9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a/native/windows-cli-launcher/src/main.rs) and `src/cli/accounts/windows-console-input.ts`: packaged native launcher delegates to the packaged app and preserves the terminal for provider login.
 
 Sign-in has a separate native launcher in `orca_accounts_sign_in.rs`, rather
 than using the bounded JSON runner. Win32 `CreateProcessW` uses a fixed native
 executable and fixed literal argv. `CREATE_NEW_CONSOLE`, no inherited handles,
 and no `STARTF_USESTDHANDLES` give Orca its own console input/output handles.
-MACO never opens, captures, streams, logs, or relays those handles. The launcher
+MARS never opens, captures, streams, logs, or relays those handles. The launcher
 copies only allowlisted OS location variables and PATH/PATHEXT (needed by
 Orca's provider CLI resolver), excluding credential, Node, pairing, session and
 runtime-routing overrides. It runs in the trusted binary directory, with no
 shell, CLI/URL text input, integration/answer arguments, or project selector.
-An active console prevents another handoff until it closes. MACO only observes
+An active console prevents another handoff until it closes. MARS only observes
 process liveness, never interprets exit as authenticated or saved, and does not
 kill the vendor flow on shutdown. Opening these UIs requests no agent or
 worktree session. Orca may change its account selection while adding an account;
 explicit refresh and the existing native selection checks remain necessary.
-Codes, tokens, passwords, login answers and authorization URLs stay outside MACO.
+Codes, tokens, passwords, login answers and authorization URLs stay outside MARS.
 Saved-profile removal is exposed only through the separate staged review below; sign-in never removes an account.
 
 Native `account list --help`, `account select --help`, and `account add --help`
@@ -843,7 +843,7 @@ its saved selection; the GUI permits an empty choice and never selects a
 replacement. Antigravity then launches with agy's own login. Provider system
 credentials and credentials outside that saved Orca profile are not removed.
 Orca documents that running agents using the profile must be stopped first,
-but does not consistently gate this across providers. MACO does not independently
+but does not consistently gate this across providers. MARS does not independently
 verify liveness and never stops an agent. Check in Orca before acknowledging.
 
 Installed official program sources (read without opening account stores):

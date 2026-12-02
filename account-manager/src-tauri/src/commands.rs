@@ -773,7 +773,7 @@ pub fn run() {
         })
         .invoke_handler(invoke_handler())
         .run(tauri::generate_context!())
-        .expect("error while running Coding Agent Manager");
+        .expect("error while running MARS Workbench");
 }
 
 #[cfg(test)]

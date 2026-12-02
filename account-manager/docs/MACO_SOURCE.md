@@ -1,6 +1,7 @@
-# Account manager source in MACO
+# MARS Workbench source in MARS
 
-This directory imports the owned Coding Agent Manager application from commit
+This directory imports the owned application now displayed as MARS Workbench
+from commit
 `953f37ed77c302f9624854c0fbdf2811e70d9fd0` (source tree
 `ce7ee9eda0f29ba9424e478d03a5e56cf8d0d588`). Public source, fixtures, assets,
 documentation, and lockfiles are retained. Git metadata, local agent context,
@@ -8,21 +9,22 @@ credentials, and build outputs are excluded. The original Gemini OAuth module
 is the one source exclusion; its independent replacement and historical notice
 are described in [OAUTH_PROVENANCE.md](OAUTH_PROVENANCE.md).
 
-The application retains its [GPL-3.0-or-later license](../LICENSE), names, Tauri
-identifier, and existing data-directory identity:
+The application displays MARS Workbench and retains its
+[GPL-3.0-or-later license](../LICENSE), technical package names, Tauri identifier,
+and existing data-directory identity:
 `ProjectDirs::from("dev", "metadevelop", "coding-agent-manager")`. This import
 does not migrate or duplicate credentials. Headless `coding-agent-manager`
-(`account-manager/core`) is a MACO root workspace member; the repository root
-`Cargo.lock` resolves MACO and that crate. The desktop shell
+(`account-manager/core`) is a MARS root workspace member; the repository root
+`Cargo.lock` resolves MARS and that crate. The desktop shell
 (`coding-agent-manager-desktop` under `src-tauri/`) keeps a separate
 `src-tauri/Cargo.lock` and path-depends on `../core` (one source tree, no copy).
-`package-lock.json` remains independent of MACO's Rust dependencies. Desktop dependency updates and version-exact upstream advisory dispositions are
+`package-lock.json` remains independent of MARS's Rust dependencies. Desktop dependency updates and version-exact upstream advisory dispositions are
 recorded in [DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md). Supply-chain CI checks
 both lockfiles; desktop exceptions never apply to the root workspace.
 
 ## Native core build
 
-Run these commands from the **MACO repository root** with Node 22 (desktop only)
+Run these commands from the **MARS repository root** with Node 22 (desktop only)
 and the Rust toolchain in `rust-toolchain.toml`. Linux core builds need a C
 toolchain, `pkg-config`, and D-Bus development files for the existing Secret
 Service backend. GTK and WebKit are required only for desktop builds.
@@ -35,7 +37,7 @@ cargo test --locked -p coding-agent-manager --no-default-features
 
 The resulting library exposes the existing provider, storage, launch, quota,
 relay, and router modules without compiling Tauri. There is no headless account
-service or MACO invocation adapter in this unit. The proposed manual authority
+service or MARS invocation adapter in this unit. The proposed manual authority
 contract in [MACO_INTEGRATION.md](MACO_INTEGRATION.md) remains future work.
 
 Release packaging verifies headless tarballs with
@@ -46,7 +48,7 @@ root (see the root supply-chain workflow).
 
 The source-built `cam-grok-setup` binary prepares CAM-managed Grok homes without
 launching a provider, reading stdin, or copying an ordinary `~/.grok` login.
-Run from the MACO repository root in the same Linux user environment that MACO
+Run from the MARS repository root in the same Linux user environment that MARS
 will use:
 
 ```bash
@@ -83,7 +85,7 @@ committed both changes.
 
 The default is CAM's existing platform data directory. The optional leading
 `--data-dir ABSOLUTE_PATH` selects an explicit isolated directory for setup and
-tests; MACO must use the same directory to see that selection. `prepare` never
+tests; MARS must use the same directory to see that selection. `prepare` never
 selects an account and refuses duplicate IDs or retained existing homes, even
 empty homes left by a concurrent prepare/delete. It reserves a fresh home with
 exclusive directory creation while holding the registry lock and the new
@@ -122,7 +124,7 @@ npm test
 npm run build
 ```
 
-From the MACO repository root (desktop uses the standalone `src-tauri` manifest
+From the MARS repository root (desktop uses the standalone `src-tauri` manifest
 and lockfile):
 
 ```bash
@@ -142,18 +144,18 @@ npm run tauri:dev
 Use the platform prerequisites in [DEVELOPMENT.md](DEVELOPMENT.md). The imported
 Nix development shell supplies desktop libraries, but its packaged application
 output wraps a prebuilt, hash-addressed binary; it does not build this source.
-That old hash is not proof of an integrated MACO release. Source-built packaging
+That old hash is not proof of an integrated MARS release. Source-built packaging
 and installation are separate work.
 
 ## Integration boundary
 
 The first shared account authority will run on Linux/WSL. A future desktop
 client must use that same authority rather than copy credentials between
-Windows and Linux. No MACO account selection, login dispatch, model discovery,
+Windows and Linux. No MARS account selection, login dispatch, model discovery,
 evaluation evidence, inference, or quota-reset scheduler is enabled by this
 source import. In particular, it adds no automatic account switch or fallback.
 The application retains its existing desktop functions and their documented
-limitations; its inherited relay/router settings are not MACO execution policy.
+limitations; its inherited relay/router settings are not MARS execution policy.
 
 The root [account-manager CI workflow](../../.github/workflows/account-manager.yml)
 is active. Workflows under this imported directory remain source history only.

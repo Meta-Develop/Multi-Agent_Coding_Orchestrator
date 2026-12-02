@@ -1,13 +1,13 @@
-# MACO integration: manual account authority
+# MARS integration: manual account authority
 
-Status: proposed version 1 contract tracked in [MACO issue #409](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/409).
+Status: proposed version 1 contract tracked in [MARS issue #409](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/409).
 The original design discussion is [CAM issue #16](https://github.com/Meta-Develop/Coding-Agent-Manager/issues/16).
 This document specifies work to implement and review. It does not advertise a
 working headless service, Codex launch adapter, or reset scheduler.
 
-**Repository packaging.** MACO and the headless `coding-agent-manager` core crate
+**Repository packaging.** MARS and the headless `coding-agent-manager` core crate
 (`account-manager/core`, rlib plus the `account-authority` binary) share the root workspace and `Cargo.lock`, so
-`cargo package --locked --workspace --no-default-features` verifies MACO plus core
+`cargo package --locked --workspace --no-default-features` verifies MARS plus core
 without registry publish. The Tauri shell (`coding-agent-manager-desktop` at
 `account-manager/src-tauri`) is a separate workspace with its own
 `src-tauri/Cargo.lock`, consuming the same `../core` sources via a path
@@ -15,10 +15,10 @@ dependency. Root `cargo audit --deny warnings` and `cargo deny` apply to the roo
 lock only; desktop-only advisories stay on the documented desktop baseline
 ([DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md)), not root suppressions.
 
-Coding Agent Manager owns accounts, login, and credential use.
-[Multi-Agent Coding Orchestrator (MACO)](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator)
+MARS Workbench owns accounts, login, and credential use.
+[Multi-Agent Runtime System (MARS)](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator)
 owns task execution, resource admission, proposal validation, and review. The
-integration lets MACO request an operation using one explicitly selected account.
+integration lets MARS request an operation using one explicitly selected account.
 It does not choose another account when that operation cannot proceed.
 
 ## 1. Current implementation
@@ -39,13 +39,13 @@ confidence markers in [the research notes](research/README.md).
 | `main.rs`, `lib.rs`, and `Cargo.toml`                      | Core logic lives in `account-manager/core` (`--no-default-features`); the desktop shell adds Tauri commands and the `coding-agent-manager` binary; core ships the `account-authority` listen binary. | A shared service entry point beyond the socket listen loop; MACO-side wiring remains separate.                                                                     |
 
 The relay is a separate interface. Its runtime targets do not consume managed
-account selection, and its ordered rules can advance after HTTP 429. The MACO
+account selection, and its ordered rules can advance after HTTP 429. The MARS
 account route must not enter that fallback path. Existing relay behavior is not
 changed by this proposal.
 
 ## 2. Deployment and authority
 
-The first deployment places the manager authority and MACO in the same Linux/WSL
+The first deployment places the manager authority and MARS in the same Linux/WSL
 environment. The authority owns the managed account homes and credential store.
 It runs independently of a webview. Desktop commands and headless commands use
 the same native account service below the Tauri boundary; they must not maintain
@@ -64,7 +64,7 @@ silently select a Windows account instead. That transport is not part of version
 
 Authentication is not proof of a user gesture. Selection and login mutations
 belong to the explicit operator control path, not model-supplied plans, prompts,
-or metadata. A MACO execution caller receives only the operation permissions
+or metadata. A MARS execution caller receives only the operation permissions
 needed to observe and use its frozen selection.
 
 The security rules in [SECURITY_MODEL.md](SECURITY_MODEL.md) continue to apply.
@@ -124,7 +124,7 @@ A selection binding has the following fields:
 | `accountId` and `accountIncarnation` | Manager-assigned account identifier plus an opaque incarnation distinguishing replacement or re-created material. Neither is a vendor principal or credential digest. |
 | `selectionRevision`                  | Opaque equality token changed by a selection mutation or invalidation. Clients do not parse it as a number.                                                           |
 
-Selection remains per provider, matching the existing registry. MACO operator
+Selection remains per provider, matching the existing registry. MARS operator
 configuration must name the provider and hold the returned exact binding; it
 must not iterate other providers' selections when the requested route fails.
 An account label, masked identity, list position, runtime name, or model name is
@@ -268,7 +268,7 @@ The digest's canonical encoding must be part of the wire schema. A digest is an
 integrity join, not a quality certificate or proof of provider containment.
 Reusing an idempotency key with different request content is a refusal.
 
-MACO records its exact request intent and reserves resources after prepare and
+MARS records its exact request intent and reserves resources after prepare and
 before start. Start acquires the account-use lease and rechecks selection and
 incarnation under the shared registry lock. It records durable dispatch admission
 while still holding that lock. This record is the acceptance point: selection
@@ -295,7 +295,7 @@ authenticated files alone cannot detect every coordinated storage rollback.
 
 Completed results contain the structured proposal and separately sourced usage
 when available. Unknown or partial usage remains explicit; cumulative snapshots
-must not be summed. MACO must durably retain any authenticated observed lower
+must not be summed. MARS must durably retain any authenticated observed lower
 bound before continuing and settle conservatively after an ambiguous outcome.
 A release is not a claim of actual zero usage. Known token counts do not imply
 known monetary cost. Results exceeding local bounds are not applied as proposals.
@@ -305,15 +305,15 @@ ceilings. A caller requiring a hard provider ceiling must be refused unless the
 adapter has independently established that enforcement. No capacity, price, or
 enforcement guarantee is invented to satisfy admission.
 
-## 7. MACO quality and review boundary
+## 7. MARS quality and review boundary
 
 The complete policy includes the exact account/model/effort binding, caller
 resource constraints, guardian behavior, actual validator requirements, and
-review topology. MACO freezes these inputs for its operation and joins later
+review topology. MARS freezes these inputs for its operation and joins later
 evidence by actual run, assignment, and candidate identity. A model label alone
 is not a policy identity with execution authority.
 
-The manager provides account facts and operation results. MACO's evaluator
+The manager provides account facts and operation results. MARS's evaluator
 retains its hard quality floor and the conjunction of caller resource limits.
 Catalog availability creates neither certified quality nor cost evidence. The
 evaluator may return no feasible candidate. Any model optimization stays within
@@ -322,7 +322,7 @@ the explicitly selected account; account switching is never an optimizer action.
 A manually requested route is distinct from optimizer certification. It may run
 only when the actual caller policy permits uncertified manual execution. Missing
 required certification remains a refusal. Every proposal still passes the real
-MACO guardian and configured independent review; manager success must not
+MARS guardian and configured independent review; manager success must not
 substitute for a role-specific report, candidate review, or publication gate.
 
 ## 8. Later reset actions and provider coverage
@@ -424,7 +424,7 @@ Synthetic tools, credentials, and injected roots must demonstrate:
   missing models, rate limits, and transport failures never fall through.
 - Lost replies and process death cannot duplicate dispatch or understate an
   already observed usage floor; proposals remain unapplied on uncertain results.
-- The genuine MACO consumer retains resource admission, guardian, and review
+- The genuine MARS consumer retains resource admission, guardian, and review
   gates, with unsupported or missing evidence reported accurately.
 
 The reset scheduler, additional providers, and Windows transport require their
