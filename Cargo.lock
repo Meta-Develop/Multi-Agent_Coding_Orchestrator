@@ -1469,7 +1469,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "multi-agent-coding-orchestrator"
+name = "multi-agent-runtime-system"
 version = "0.3.0"
 dependencies = [
  "anyhow",

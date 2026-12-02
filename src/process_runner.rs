@@ -1612,7 +1612,7 @@ impl CursorProviderlessOfflineUdsProfile {
 /// This is an opaque capability: external callers can name it but cannot construct one.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::TrustedFixedNetworkProfile;
+/// use multi_agent_runtime_system::process_runner::TrustedFixedNetworkProfile;
 /// let _profile = TrustedFixedNetworkProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1671,7 +1671,7 @@ impl TrustedFixedNetworkProfile {
 /// validated external-Codex launch path is the only authority that may create it.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::ExternalCodexProfile;
+/// use multi_agent_runtime_system::process_runner::ExternalCodexProfile;
 /// let _profile = ExternalCodexProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1949,7 +1949,7 @@ impl ExternalCodexProfile {
 /// validated Grok launch path is the only authority that may create it.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::ExternalGrokProfile;
+/// use multi_agent_runtime_system::process_runner::ExternalGrokProfile;
 /// let _profile = ExternalGrokProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]

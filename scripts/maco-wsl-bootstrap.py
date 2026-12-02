@@ -188,7 +188,8 @@ def maco_candidates(home, store=Path('/nix/store')):
               Path('/nix/var/nix/profiles/default/bin/maco')]
     # Deterministic store scan, with no more than 32 executable probes.
     try:
-        store_paths = sorted(store.glob('*-maco-*/bin/maco'), reverse=True)[:32]
+        store_paths = sorted(list(store.glob('*-mars-*/bin/maco')) +
+                             list(store.glob('*-maco-*/bin/maco')), reverse=True)[:32]
     except OSError:
         store_paths = []
     return direct + store_paths

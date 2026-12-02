@@ -2259,7 +2259,7 @@
     #[ignore = "manual WSL filesystem and containment latency probe"]
     fn bounded_status_latency_probe() {
         let _ = tracing_subscriber::fmt()
-            .with_env_filter("multi_agent_coding_orchestrator::worktree=debug")
+            .with_env_filter("multi_agent_runtime_system::worktree=debug")
             .with_test_writer()
             .try_init();
         for (isolation, sample) in [BoundedGitIsolation::Trusted, BoundedGitIsolation::Verified]

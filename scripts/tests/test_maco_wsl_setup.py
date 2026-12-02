@@ -671,14 +671,23 @@ class UserManagerProbeTests(unittest.TestCase):
 
 
 class CandidateTests(TemporaryTests):
+    def test_mars_only_store_package_is_discovered(self):
+        path = self.base / 'fixture-mars-0.4.0/bin/maco'
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'maco')
+        self.assertEqual(BOOT.maco_candidates(self.base, store=self.base)[5:], [path])
+
     def test_store_probe_cap_and_order(self):
+        store_paths = []
         for index in range(40):
-            path = self.base / ('%02d-maco-fixture/bin/maco' % index)
+            package = 'mars' if index % 2 else 'maco'
+            path = self.base / ('%02d-%s-fixture/bin/maco' % (index, package))
             path.parent.mkdir(parents=True)
             path.write_bytes(b'maco')
+            store_paths.append(path)
         paths = BOOT.maco_candidates(self.base, store=self.base)
         self.assertEqual(len(paths), 37)
-        self.assertEqual(paths[5:], sorted(paths[5:], reverse=True))
+        self.assertEqual(paths[5:], sorted(store_paths, reverse=True)[:32])
         self.assertEqual(paths[0], self.base / '.local/bin/maco')
 
 
