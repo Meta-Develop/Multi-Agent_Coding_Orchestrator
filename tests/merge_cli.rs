@@ -16,7 +16,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const PAUSED_CANDIDATE_VALIDATION_COMMAND: &str = "printf ready > validation-ready; while [ ! -f validation-release ]; do sleep 0.05; done; rm -f validation-ready validation-release";
 const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 

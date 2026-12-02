@@ -519,6 +519,25 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(paths[:2], [MACO, "/nix/store/%032d-maco-0.1.39/bin/maco" % 39])
         self.assertTrue(all("-maco-" in p and "not-maco" not in p for p in paths))
 
+    def test_store_scan_finds_mars_only_package_compatibility_binary(self):
+        host = FakeHost()
+        host.nodes = {path: node for path, node in host.nodes.items()
+                      if not path.startswith(MACO_STORE)}
+        mars_store = "/nix/store/" + "d" * 32 + "-mars-0.4.0"
+        host.install_maco(mars_store, "maco 0.4.0", REVISION)
+        self.assertEqual(PROBE.store_candidates(host), [mars_store + "/bin/maco"])
+        self.assertEqual(PROBE.probe(host)["recommended_maco"], mars_store + "/bin/maco")
+
+    def test_store_scan_sorts_mixed_package_names_by_numeric_version_then_name(self):
+        host = FakeHost()
+        names = ["d" * 32 + "-mars-0.9.0", "e" * 32 + "-maco-0.10.0",
+                 "f" * 32 + "-mars-0.10.0", "9" * 32 + "-mars-unified-da96110f0f64"]
+        for name in names:
+            host.directory("/nix/store/" + name, mode=0o555)
+        expected = [names[2], names[1], names[0], posixpath.basename(MACO_STORE), names[3]]
+        self.assertEqual(PROBE.store_candidates(host),
+                         ["/nix/store/" + name + "/bin/maco" for name in expected])
+
 
 class TmpfsTests(unittest.TestCase):
     def config(self, host, state_root, mode=0o600, uid=UID, nlink=1):

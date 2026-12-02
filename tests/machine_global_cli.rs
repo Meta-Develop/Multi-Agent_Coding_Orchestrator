@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn machine_global_cli_requires_explicit_no_follow_config() -> Result<()> {

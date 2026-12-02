@@ -3,7 +3,7 @@ mod support;
 use anyhow::{Context, Result};
 use git2::{Oid, Repository, Signature};
 #[cfg(target_os = "linux")]
-use multi_agent_coding_orchestrator::{orchestrator::RunId, sync_store::SyncStore};
+use multi_agent_runtime_system::{orchestrator::RunId, sync_store::SyncStore};
 use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -25,12 +25,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_maco");
 const MACHINE_GLOBAL_CONFIG_ENV: &str = "MACO_MACHINE_GLOBAL_CONFIG";
 const MACHINE_GLOBAL_RUNTIME_ROOT_ID_ENV: &str = "MACO_MACHINE_GLOBAL_RUNTIME_ROOT_ID";
 
-fn recorded_cli_version_text() -> String {
+fn recorded_cli_version_text(name: &str) -> String {
     let package_version = env!("CARGO_PKG_VERSION");
     let source_revision = env!("MACO_SOURCE_REVISION");
     let source_state = env!("MACO_SOURCE_STATE");
     format!(
-        "maco {package_version}\n\
+        "{name} {package_version}\n\
          package_version={package_version}\n\
          source_revision={source_revision}\n\
          source_state={source_state}\n"
@@ -311,7 +311,7 @@ fn doctor_text_report_matches_the_json_rows() -> Result<()> {
 
 #[test]
 fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result<()> {
-    let version_text = recorded_cli_version_text();
+    let version_text = recorded_cli_version_text("maco");
     for flag in ["--version", "-V"] {
         let version = cli_without_machine_global_bindings()
             .arg(flag)
@@ -344,6 +344,38 @@ fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result
     assert_eq!(recorded.source_revision, env!("MACO_SOURCE_REVISION"));
     assert_eq!(recorded.source_state, env!("MACO_SOURCE_STATE"));
     assert_ne!(recorded.source_revision, head);
+    Ok(())
+}
+
+#[test]
+fn cli_binaries_report_their_own_names_and_shared_build_identity() -> Result<()> {
+    let unrelated = TempDir::new().context("create unrelated working directory")?;
+    for (binary, name) in [
+        (env!("CARGO_BIN_EXE_mars"), "mars"),
+        (env!("CARGO_BIN_EXE_maco"), "maco"),
+        (
+            env!("CARGO_BIN_EXE_multi-agent-runtime-system"),
+            "multi-agent-runtime-system",
+        ),
+    ] {
+        for flag in ["--version", "-V"] {
+            let output = Command::new(binary)
+                .current_dir(unrelated.path())
+                .arg(flag)
+                .output()
+                .with_context(|| format!("run {name} {flag}"))?;
+            assert!(output.status.success(), "{name} {flag}: {output:?}");
+            assert_eq!(
+                String::from_utf8(output.stdout)?,
+                recorded_cli_version_text(name)
+            );
+        }
+        let output = Command::new(binary).arg("--help").output()?;
+        assert!(output.status.success(), "{name} --help: {output:?}");
+        let help = String::from_utf8(output.stdout)?;
+        assert!(help.contains("Multi-Agent Runtime System"), "{help}");
+        assert!(help.contains(&format!("Usage: {name} <COMMAND>")), "{help}");
+    }
     Ok(())
 }
 
@@ -2541,7 +2573,7 @@ fn assert_orchestration_failed_closed(summary: &Value) -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_agents_stop_emits_partial_report_before_failure() -> Result<()> {
-    use multi_agent_coding_orchestrator::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
+    use multi_agent_runtime_system::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
 
     struct StopFixture(std::process::Child);
     impl Drop for StopFixture {

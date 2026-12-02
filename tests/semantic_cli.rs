@@ -10,7 +10,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn cli_semantic_risk_report_emits_touched_symbols_and_dependency_impact() -> Result<()> {

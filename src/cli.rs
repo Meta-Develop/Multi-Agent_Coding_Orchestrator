@@ -121,8 +121,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
     "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
 
 #[derive(Debug, Parser)]
-#[command(name = "maco")]
-#[command(about = "Multi-Agent Coding Orchestrator")]
+#[command(about = "Multi-Agent Runtime System")]
 #[command(
     after_help = "Literal instructions: maco <instruction>\nUse maco -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: maco -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
 )]
