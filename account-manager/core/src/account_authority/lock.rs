@@ -92,18 +92,25 @@ pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> Result<File> {
             format!("{label} is not a regular non-symlink file"),
         ));
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|error| lock_error(path, error))
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path).map_err(|error| lock_error(path, error))
 }
 
 fn create_regular_lock_file(path: &Path, label: &str) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
         .open(path)
         .map_err(|error| lock_error(path, error))?;
     if !open_file_identity_matches_path(&file, path, label)? {

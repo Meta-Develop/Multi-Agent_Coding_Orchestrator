@@ -1397,10 +1397,20 @@ fn parse_managed_model_cache(
     let observed = ModelsObservation {
         provenance: Some(crate::account_authority::ModelCatalogProvenance {
             source_kind: crate::account_authority::ModelCatalogSourceKind::ManagedHomeCache,
-            fetched_at: value
-                .get("fetched_at")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
+            fetched_at: cache_metadata_string(&value, "fetched_at", |text| {
+                time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                    .is_ok()
+            })?,
+            client_version: cache_metadata_string(&value, "client_version", |text| {
+                text.len() <= 128
+                    && text
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+                    && text.split(['-', '+']).next().is_some_and(|version| {
+                        let parts: Vec<_> = version.split('.').collect();
+                        parts.len() == 3 && parts.iter().all(|part| part.parse::<u64>().is_ok())
+                    })
+            })?,
             // Cache freshness and principal semantics are not qualified by this reader.
             stale: true,
             principal_binding: None,
@@ -1410,6 +1420,24 @@ fn parse_managed_model_cache(
     };
     validate_observed_models(&observed).map_err(|_| ())?;
     Ok(observed)
+}
+
+#[cfg(any(unix, test))]
+fn cache_metadata_string(
+    value: &serde_json::Value,
+    key: &str,
+    valid: impl FnOnce(&str) -> bool,
+) -> std::result::Result<Option<String>, ()> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            let text = value.as_str().ok_or(())?;
+            if !valid(text) {
+                return Err(());
+            }
+            Ok(Some(text.to_string()))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1488,6 +1516,43 @@ fn read_managed_model_cache(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod managed_model_metadata_tests {
     use super::*;
+    #[test]
+    fn cache_metadata_is_parsed_without_promoting_advertisement_to_access() {
+        let bytes = br#"{"fetched_at":"2026-12-03T09:00:00+09:00","client_version":"0.200.0","models":[{"slug":"gpt-6.2-sol","supported_reasoning_levels":["xhigh"]},{"slug":"gpt-6.2-astra","supported_reasoning_levels":["xhigh"]}]}"#;
+        let observed = parse_managed_model_cache(bytes).unwrap();
+        let source = observed.provenance.unwrap();
+        assert_eq!(
+            source.fetched_at.as_deref(),
+            Some("2026-12-03T09:00:00+09:00")
+        );
+        assert_eq!(source.client_version.as_deref(), Some("0.200.0"));
+        assert!(source.stale);
+        assert!(observed.models.iter().all(
+            |model| model.access == crate::account_authority::ModelAccessOutcome::UnknownAccess
+        ));
+        let legacy = parse_managed_model_cache(br#"{"models":[{"slug":"m"}]}"#)
+            .unwrap()
+            .provenance
+            .unwrap();
+        assert!(legacy.fetched_at.is_none());
+        assert!(legacy.client_version.is_none());
+    }
+
+    #[test]
+    fn malformed_cache_timestamps_and_client_versions_fail_closed() {
+        for (key, value) in [
+            ("fetched_at", serde_json::json!("yesterday")),
+            ("fetched_at", serde_json::json!(123)),
+            ("fetched_at", serde_json::json!("2026-02-30T00:00:00Z")),
+            ("client_version", serde_json::json!("0.200.0\nforged")),
+            ("client_version", serde_json::json!("0.200")),
+            ("client_version", serde_json::json!({"version": "0.200.0"})),
+        ] {
+            let mut cache = serde_json::json!({"models": [{"slug": "m"}]});
+            cache[key] = value;
+            assert!(parse_managed_model_cache(&serde_json::to_vec(&cache).unwrap()).is_err());
+        }
+    }
     #[test]
     fn exact_efforts_are_retained_and_unknown_is_not_filled() {
         let observed = parse_managed_model_cache(br#"{"models":[{"slug":"account-model","supported_reasoning_levels":[{"effort":"minimal"},{"effort":"high"}],"default_reasoning_level":"high"},{"slug":"unknown-effort-model"}]}"#).unwrap();

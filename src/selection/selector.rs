@@ -1028,6 +1028,13 @@ fn evaluate_candidate(
     let quota = quota_candidate_provenance(input, &candidate)?;
     let ledger = ledger_summary(input, &candidate)?;
     let mut reasons = Vec::new();
+    if crate::supervise::model_is_policy_prohibited(&candidate.model) {
+        reject(
+            &mut reasons,
+            IneligibilityCode::PolicyProhibited,
+            "shipped model capability policy marks the model ineligible",
+        );
+    }
 
     if !model.available || model.access == Some(ModelAccessOutcome::Unavailable) {
         reject(

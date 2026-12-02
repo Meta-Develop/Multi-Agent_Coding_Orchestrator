@@ -1576,6 +1576,7 @@ fn parse_grok_model_cache(
         provenance: Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::ManagedHomeCache,
             fetched_at: cache.fetched_at,
+            client_version: None,
             stale: true,
             principal_binding: None,
             access_basis: None,

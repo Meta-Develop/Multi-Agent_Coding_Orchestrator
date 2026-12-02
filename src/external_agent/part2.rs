@@ -869,6 +869,78 @@ pub(crate) fn resolve_trusted_system_codex_executable_for_catalog(
     )
 }
 
+/// Bounded read-only version probe; no credentials, catalog refresh, or model turn.
+pub(crate) fn observe_trusted_codex_client_version(repo: &Path) -> Option<String> {
+    let program = resolve_trusted_system_codex_executable_for_catalog(repo).ok()?;
+    let cwd = program.parent()?;
+    let spec = catalog_version_probe_spec(&program, cwd);
+    let output = crate::process_runner::run_process(spec).ok()?;
+    if !output.safety_sensitive_succeeded()
+        || resolve_trusted_system_codex_executable_for_catalog(repo).ok()? != program
+    {
+        return None;
+    }
+    parse_catalog_client_version(&format!(
+        "{}\n{}",
+        output.stdout.summarize_chars(4096).text,
+        output.stderr.summarize_chars(4096).text,
+    ))
+}
+
+fn catalog_version_probe_spec(program: &Path, cwd: &Path) -> ProcessSpec {
+    let environment = BTreeMap::from([("PATH".to_string(), TRUSTED_PATH.to_string())]);
+    // Only Windows process-loader variables may come from the ambient
+    // environment. No credential, provider, proxy, or loader-injection variables.
+    #[cfg(windows)]
+    let environment = {
+        let mut environment = environment;
+        for key in ["SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
+            if let Ok(value) = env::var(key) {
+                environment.insert(key.to_string(), value);
+            }
+        }
+        environment
+    };
+    ProcessSpec::direct(
+        "Codex catalog client version",
+        program,
+        ["--version"],
+        cwd,
+        4096,
+    )
+    .with_environment(EnvironmentMode::ClearAndSet(environment))
+    .with_stdin(StdinMode::Null)
+    .with_timeout(Some(Duration::from_secs(5)))
+    .with_private_runtime_home(true)
+    .with_private_runtime_codex_home(true)
+    .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(
+        ExternalCodexProfile::read_only(cwd),
+    ))
+}
+
+fn parse_catalog_client_version(text: &str) -> Option<String> {
+    parse_codex_version(text)?;
+    let word = text.lines().find_map(|line| {
+        let line = line.trim();
+        ["codex-cli ", "codex "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(*prefix))
+            .and_then(|version| version.split_whitespace().next())
+    })?;
+    let numeric = word.split(['-', '+']).next()?;
+    let parts: Vec<_> = numeric.split('.').collect();
+    if word.len() > 128
+        || !word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+        || parts.len() != 3
+        || !parts.iter().all(|part| part.parse::<u64>().is_ok())
+    {
+        return None;
+    }
+    Some(word.to_string())
+}
+
 /// Refuse when logical `codex` resolution no longer matches the canonical
 /// executable sealed into the supervisor catalog preflight grant.
 pub(crate) fn supervisor_catalog_preflight_refuse_sealed_executable_resolution_drift(
@@ -1499,6 +1571,57 @@ fn parse_codex_runtime_model_catalog(bytes: &[u8]) -> Result<CodexRuntimeModelCa
 #[cfg(test)]
 mod catalog_effort_tests {
     use super::*;
+
+    #[test]
+    fn catalog_version_probe_clears_credentials_and_loader_overrides() {
+        let spec = catalog_version_probe_spec(Path::new("codex"), Path::new("."));
+        let EnvironmentMode::ClearAndSet(environment) = spec.environment else {
+            panic!("version probes must clear the inherited environment");
+        };
+        for key in environment.keys() {
+            assert!(matches!(
+                key.as_str(),
+                "PATH" | "SystemRoot" | "WINDIR" | "COMSPEC" | "PATHEXT"
+            ));
+        }
+        assert_eq!(
+            environment.get("PATH").map(String::as_str),
+            Some(TRUSTED_PATH)
+        );
+        for key in [
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "HTTP_PROXY",
+            "NODE_OPTIONS",
+        ] {
+            assert!(!environment.contains_key(key));
+        }
+    }
+
+    #[test]
+    fn catalog_version_preserves_prerelease_and_refuses_ambiguous_output() {
+        for version in ["0.200.0", "0.200.0-beta.1", "0.200.0+build.1"] {
+            assert_eq!(
+                parse_catalog_client_version(&format!("codex-cli {version}\n")),
+                Some(version.to_string())
+            );
+        }
+        for text in [
+            "",
+            "codex-cli unknown",
+            "codex-cli 0.200",
+            "codex-cli 0.200.0\ncodex 0.201.0",
+            "codex-cli 0.200.0;forged",
+        ] {
+            assert!(parse_catalog_client_version(text).is_none());
+        }
+    }
 
     #[test]
     fn captured_codex_0162_catalog_preserves_model_and_supported_efforts() -> Result<()> {
