@@ -797,7 +797,10 @@ fn supervisor_report_outcome_constraints() -> Vec<serde_json::Value> {
             "then": {"properties": {"accepted": {"const": true}}},
             "else": {"properties": {"accepted": {"const": false}}}
         }),
-        environment_failure_outcome_schema_value(),
+        json!({
+            "if": environment_failure_source_schema_with_recovery(true),
+            "then": failed_environment_outcome_schema_value()
+        }),
     ]
 }
 
@@ -3358,6 +3361,7 @@ fn remove_parent_process_usage_from_child_schema(schema: &mut serde_json::Value)
                 properties.remove("codex_parent_evidence");
                 properties.remove("runtime_identity");
                 properties.remove("fixed_version_probe_evidence");
+                properties.remove("capacity_retry_recovered");
             }
             if let Some(required) = object
                 .get_mut("required")
@@ -3368,6 +3372,7 @@ fn remove_parent_process_usage_from_child_schema(schema: &mut serde_json::Value)
                 required.retain(|name| name != "codex_parent_evidence");
                 required.retain(|name| name != "runtime_identity");
                 required.retain(|name| name != "fixed_version_probe_evidence");
+                required.retain(|name| name != "capacity_retry_recovered");
             }
             for value in object.values_mut() {
                 remove_parent_process_usage_from_child_schema(value);
@@ -3905,6 +3910,12 @@ pub(super) fn terminal_worker_output_schema_value() -> serde_json::Value {
     // Public aggregate schemas retain their safe published-path constraint.
     schema["properties"]["commands_run"]["items"]["properties"]["cwd"] =
         json!({"type": "string", "minLength": 1});
+    // Recovery is retained in supervisor evidence only; a native Worker can
+    // neither supply this marker nor discover it as an output-contract field.
+    schema["properties"]["commands_run"]["items"]["properties"]
+        .as_object_mut()
+        .expect("worker command schema has object properties")
+        .remove("capacity_retry_recovered");
     schema
 }
 
@@ -4371,6 +4382,12 @@ pub(super) fn command_run_record_schema_value() -> serde_json::Value {
                 "items": environment_failure_schema_value()
             },
             "error": {"type": ["string", "null"]},
+            "capacity_retry_recovered": {
+                "oneOf": [
+                    {"type": "null"},
+                    capacity_retry_recovered_object_schema_value()
+                ]
+            },
             "grok_stream_usage_evidence": grok_stream_usage_evidence_schema_value(),
             "grok_acp_parent_evidence": grok_acp_parent_evidence_schema_value(),
             "codex_parent_evidence": codex_parent_evidence_schema_value(),
@@ -4596,7 +4613,47 @@ fn orchestrator_environment_failure_outcome_schema_value() -> serde_json::Value 
     })
 }
 
+fn capacity_retry_recovered_object_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["raw_http_status", "provider_error_code"],
+        "properties": {
+            "raw_http_status": {"type": ["integer", "null"], "minimum": 0, "maximum": 65535},
+            "provider_error_code": {"type": ["string", "null"], "maxLength": 64}
+        }
+    })
+}
+
 fn environment_failure_source_schema_value() -> serde_json::Value {
+    environment_failure_source_schema_with_recovery(false)
+}
+
+fn environment_failure_source_schema_with_recovery(
+    allow_capacity_recovery: bool,
+) -> serde_json::Value {
+    let mut command_failure = json!({
+        "properties": { "environment_failures": {"minItems": 1} },
+        "required": ["environment_failures"]
+    });
+    if allow_capacity_recovery {
+        command_failure["not"] = json!({
+            "properties": {
+                "capacity_retry_recovered": capacity_retry_recovered_object_schema_value(),
+                "exit_code": {"const": 2},
+                "timed_out": {"const": false},
+                "sandbox_denials": {"maxItems": 0},
+                "environment_failures": {
+                    "minItems": 1, "maxItems": 1,
+                    "items": {
+                        "properties": {"category": {"const": "network_unavailable"}},
+                        "required": ["category"]
+                    }
+                }
+            },
+            "required": ["capacity_retry_recovered", "exit_code", "timed_out", "environment_failures"]
+        });
+    }
     json!({
         "anyOf": [
             {
@@ -4608,12 +4665,7 @@ fn environment_failure_source_schema_value() -> serde_json::Value {
             {
                 "properties": {
                     "commands_run": {
-                        "contains": {
-                            "properties": {
-                                "environment_failures": {"minItems": 1}
-                            },
-                            "required": ["environment_failures"]
-                        },
+                        "contains": command_failure,
                         "minContains": 1
                     }
                 },
@@ -5608,6 +5660,7 @@ mod selection_schema_tests {
                 ),
             }],
             environment_failures: vec![failure.clone()],
+            capacity_retry_recovered: None,
             error: Some("representative failure".to_string()),
             grok_stream_usage_evidence: None,
             grok_acp_parent_evidence: None,

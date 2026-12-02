@@ -3556,6 +3556,11 @@ pub struct CommandRunRecord {
     pub environment_preflight_results: Vec<EnvironmentPreflightResult>,
     #[serde(default)]
     pub environment_failures: Vec<EnvironmentFailure>,
+    /// Supervisor-owned resolution of this rejected attempt after a contained
+    /// retry of the same assignment succeeded. Original diagnostics stay intact.
+    /// Never accepted from a child report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_retry_recovered: Option<crate::external_agent::ProviderCapacityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4072,6 +4077,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
@@ -4730,6 +4736,7 @@ struct QuarantinedAssignmentAuthority {
 #[derive(Default)]
 struct AssignmentExecutionOutcome {
     command_records: Vec<CommandRunRecord>,
+    pending_capacity_retries: BTreeMap<(String, String, String), vibe_worker::PendingCapacityRetry>,
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     report: Option<OrchestratorReviewReport>,
