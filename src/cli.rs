@@ -448,7 +448,7 @@ fn gate_repository_state_selection(
             | ["optimizer", ..]
             | ["orchestrate", "validate"]
             | ["eval-harness", ..]
-            | ["evaluation", "run" | "rescore"]
+            | ["evaluation", ..]
             | ["supervise", "selection-preflight"]
             | ["autopilot", "plan" | "run"]
     ) {
