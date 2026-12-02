@@ -1425,6 +1425,120 @@ pub(super) fn collect_parent_auditor_report(
     report
 }
 
+struct ReviewLensAuditorStructure {
+    normalized_paths: Option<Vec<PathBuf>>,
+    normalized_workers: Option<BTreeSet<String>>,
+    failed_requirements: Vec<&'static str>,
+}
+
+fn review_lens_auditor_structure(
+    expected_auditor_id: &str,
+    report: &AuditorReport,
+    licensed_breakage_review: Option<&LicensedBreakageReview>,
+) -> ReviewLensAuditorStructure {
+    let normalized_paths = normalize_paths(report.reviewed_paths.clone()).ok();
+    let normalized_workers = report
+        .reviewed_worker_ids
+        .iter()
+        .map(|worker_id| normalize_agent_id(worker_id))
+        .collect::<Result<BTreeSet<_>>>()
+        .ok();
+    let rejection_kind_requirement =
+        if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
+            (
+                report.rejection_kind.is_none(),
+                "rejection_kind must be absent for an accepted succeeded report",
+            )
+        } else if report.rejected || report.status == ReviewStatus::Rejected {
+            (
+                report.rejection_kind.is_some(),
+                "rejection_kind must be present for a rejected report",
+            )
+        } else {
+            (true, "")
+        };
+    let licensed_breakage_requirement = if licensed_breakage_review.is_some() {
+        "licensed_breakage_review requires exactly one succeeded licensed_breakage_declaration validation whose message matches declaration_sha256"
+    } else {
+        "validation_results must not contain a licensed_breakage_declaration marker without licensed_breakage_review"
+    };
+    let failed_requirements = [
+        (
+            normalized_paths.is_some(),
+            "reviewed_paths must pass repository-relative path normalization",
+        ),
+        (
+            normalized_workers.is_some(),
+            "reviewed_worker_ids must pass agent ID normalization",
+        ),
+        (
+            report.id == expected_auditor_id,
+            "id must match the expected auditor ID",
+        ),
+        (report.role == AgentRole::Auditor, "role must be auditor"),
+        (
+            report.no_further_delegation == Some(true),
+            "no_further_delegation must be true",
+        ),
+        (report.read_only, "read_only must be true"),
+        (
+            !report.commands_run.is_empty(),
+            "commands_run must contain at least one record",
+        ),
+        (
+            !report.validation_results.is_empty(),
+            "validation_results must contain at least one entry",
+        ),
+        (
+            auditor_accepted_licensed_breakage(report, licensed_breakage_review),
+            licensed_breakage_requirement,
+        ),
+        (
+            !report.remaining_risk.trim().is_empty(),
+            "remaining_risk must not be blank",
+        ),
+        (
+            !report.next_safe_action.trim().is_empty(),
+            "next_safe_action must not be blank",
+        ),
+        rejection_kind_requirement,
+    ]
+    .into_iter()
+    .filter_map(|(valid, requirement)| (!valid).then_some(requirement))
+    .collect();
+    ReviewLensAuditorStructure {
+        normalized_paths,
+        normalized_workers,
+        failed_requirements,
+    }
+}
+
+pub(super) fn record_review_lens_structural_findings(
+    lens: &ReviewLensConfig,
+    expected_auditor_id: &str,
+    auditor_report: &AuditorReport,
+    child_report: &mut OrchestratorReviewReport,
+) {
+    let structure = review_lens_auditor_structure(
+        expected_auditor_id,
+        auditor_report,
+        child_report.licensed_breakage_review.as_ref(),
+    );
+    child_report.findings.extend(
+        structure
+            .failed_requirements
+            .into_iter()
+            .map(|requirement| Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "review lens '{}' has a structurally invalid auditor report: {requirement}",
+                    lens.id
+                ),
+                paths: Vec::new(),
+            }),
+    );
+}
+
 pub(super) fn review_lens_verdict_from_auditor(
     lens: &ReviewLensConfig,
     expected_request: &ReviewLensRequest,
@@ -1434,31 +1548,9 @@ pub(super) fn review_lens_verdict_from_auditor(
     licensed_breakage_review: Option<&LicensedBreakageReview>,
     process_procedural_failure: bool,
 ) -> Result<ReviewLensVerdict> {
-    let normalized_paths = normalize_paths(report.reviewed_paths.clone()).ok();
-    let normalized_workers = report
-        .reviewed_worker_ids
-        .iter()
-        .map(|worker_id| normalize_agent_id(worker_id))
-        .collect::<Result<BTreeSet<_>>>()
-        .ok();
-    let structurally_valid = normalized_paths.is_some()
-        && normalized_workers.is_some()
-        && report.id == expected_auditor_id
-        && report.role == AgentRole::Auditor
-        && report.no_further_delegation == Some(true)
-        && report.read_only
-        && !report.commands_run.is_empty()
-        && !report.validation_results.is_empty()
-        && auditor_accepted_licensed_breakage(report, licensed_breakage_review)
-        && !report.remaining_risk.trim().is_empty()
-        && !report.next_safe_action.trim().is_empty()
-        && if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
-            report.rejection_kind.is_none()
-        } else if report.rejected || report.status == ReviewStatus::Rejected {
-            report.rejection_kind.is_some()
-        } else {
-            true
-        };
+    let structure =
+        review_lens_auditor_structure(expected_auditor_id, report, licensed_breakage_review);
+    let structurally_valid = structure.failed_requirements.is_empty();
     let verdict = if process_procedural_failure || !structurally_valid {
         ReviewLensVerdictStatus::ProceduralFailure
     } else if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
@@ -1469,8 +1561,12 @@ pub(super) fn review_lens_verdict_from_auditor(
         ReviewLensVerdictStatus::ProceduralFailure
     };
     let coverage = ReviewLensCoverage {
-        worker_ids: normalized_workers.unwrap_or_default().into_iter().collect(),
-        paths: normalized_paths.unwrap_or_default(),
+        worker_ids: structure
+            .normalized_workers
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        paths: structure.normalized_paths.unwrap_or_default(),
     };
     let evidence = if verdict == ReviewLensVerdictStatus::ProceduralFailure {
         Vec::new()
