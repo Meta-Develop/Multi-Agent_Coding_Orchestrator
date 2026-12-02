@@ -466,10 +466,7 @@ export interface StorageRootBudget {
   error: string | null
 }
 export type StorageCompleteness =
-  | 'complete'
-  | 'truncated'
-  | 'permission_denied'
-  | 'error'
+  'complete' | 'truncated' | 'permission_denied' | 'error'
 export interface StorageFootprintEntry {
   location: StorageLocation
   count: number
@@ -500,11 +497,13 @@ export interface StorageObservations {
     }[]
     modes: { path: string; mode: number | null; error: string | null }[]
   } | null
-  repo_state_location: (StorageLocation & {
-    selection: string
-    external_state_path: string | null
-    authoritative_on_drvfs: boolean | null
-  }) | null
+  repo_state_location:
+    | (StorageLocation & {
+        selection: string
+        external_state_path: string | null
+        authoritative_on_drvfs: boolean | null
+      })
+    | null
   root_budget: StorageRootBudget | null
   lingering_footprints: {
     entries: StorageFootprintEntry[]

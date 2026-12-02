@@ -709,7 +709,8 @@ it.each([
   const storage = completeStorageV2()
   const firstCheck = storage.checks[0]
   if (!firstCheck) throw new Error('Expected a storage check in the fixture')
-  if (condition === 'one passing check') storage.checks = storage.checks.slice(0, 1)
+  if (condition === 'one passing check')
+    storage.checks = storage.checks.slice(0, 1)
   if (condition === 'no checks') storage.checks = []
   if (condition === 'missing checks') {
     delete (storage as Partial<StorageReport>).checks
@@ -727,7 +728,8 @@ it.each([
     storage.observations = {} as StorageReport['observations']
   }
   if (condition === 'missing observation') {
-    const observations: Partial<StorageReport['observations']> = storage.observations
+    const observations: Partial<StorageReport['observations']> =
+      storage.observations
     delete observations.repository_mount
   }
   if (condition === 'unknown observation') {
@@ -838,10 +840,14 @@ it('accepts a v1 binary without storage and reports unknown observations without
   })
   expect(storage).toHaveTextContent('Unknown: storage not reported by binary')
   expect(storage).toHaveTextContent('5 GiB policy budget (usage unknown)')
-  expect(storage).toHaveTextContent('Not reported for the selected distribution')
+  expect(storage).toHaveTextContent(
+    'Not reported for the selected distribution',
+  )
   expect(storage).not.toHaveTextContent(/\b0 bytes\b/)
   expect(
-    within(region).getByRole('region', { name: 'Live execution qualification' }),
+    within(region).getByRole('region', {
+      name: 'Live execution qualification',
+    }),
   ).toHaveTextContent('Unknown: Not qualified by this read-only check')
   expect(calls('session_setup')).toHaveLength(0)
   expect(calls('session_request')).toHaveLength(0)
@@ -914,7 +920,9 @@ it('never presents another distribution VHD footprint as the selected distributi
   const storage = within(region).getByRole('region', {
     name: 'Storage-policy compliance',
   })
-  expect(storage).toHaveTextContent('Not reported for the selected distribution')
+  expect(storage).toHaveTextContent(
+    'Not reported for the selected distribution',
+  )
   expect(storage).not.toHaveTextContent('Other distribution data')
   expect(storage).not.toHaveTextContent('99 bytes')
 })
