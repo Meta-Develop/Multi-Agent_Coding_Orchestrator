@@ -724,6 +724,34 @@ struct WorktreeSweepRootCandidate {
     repository_hint: Option<PathBuf>,
 }
 
+/// Admission uses the same bounded roots and association rules as sweep. A
+/// repository nested elsewhere in the workspace is outside this command's scope.
+pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathBuf>> {
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("failed to resolve workspace {}", workspace.display()))?;
+    require_plain_directory(&workspace, "workspace")?;
+    let mut roots = discover_workspace_managed_sweep_roots(&workspace)?;
+    roots.extend(discover_repository_local_sweep_roots(&workspace)?);
+    let mut repositories = Vec::new();
+    for root in roots {
+        if !root.plain_directory {
+            continue;
+        }
+        if let Ok(repository) = resolve_sweep_repository(
+            &workspace,
+            &root.worktree_root,
+            &root.group,
+            root.root_kind,
+            root.repository_hint.as_deref(),
+        ) {
+            repositories.push(repository);
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    Ok(repositories)
+}
+
 fn discover_workspace_managed_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {

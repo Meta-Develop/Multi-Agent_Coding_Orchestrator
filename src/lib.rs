@@ -57,6 +57,7 @@ pub mod publication;
 pub mod quota;
 pub mod repo_map;
 pub mod repo_semantic;
+pub mod repository_state;
 pub mod review;
 pub mod run_ops;
 pub mod runtime_adapter;

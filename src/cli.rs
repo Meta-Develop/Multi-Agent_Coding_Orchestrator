@@ -81,7 +81,7 @@ use crate::{
     },
 };
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -127,10 +127,53 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
 )]
 #[command(version = crate::build_identity::LONG_VERSION)]
 #[command(long_version = crate::build_identity::LONG_VERSION)]
-pub struct Cli {
+struct CliArgs {
+    /// Select the registered Rust repository-state root (not Python workbench state).
+    /// External runtime execution remains gated until all stores and confinement migrate.
+    #[arg(long, global = true, value_name = "REGISTERED_REPOSITORY_STATE_ROOT")]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
+
+/// Retain Clap's resolved arguments (including env values and nested options)
+/// so repository-state admission uses the same config/repository as dispatch.
+#[derive(Debug)]
+pub struct Cli {
+    state_dir: Option<PathBuf>,
+    command: Command,
+    matches: clap::ArgMatches,
+}
+
+impl CommandFactory for Cli {
+    fn command() -> clap::Command {
+        CliArgs::command()
+    }
+    fn command_for_update() -> clap::Command {
+        CliArgs::command_for_update()
+    }
+}
+
+impl clap::FromArgMatches for Cli {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let args = CliArgs::from_arg_matches(matches)?;
+        Ok(Self {
+            state_dir: args.state_dir,
+            command: args.command,
+            matches: matches.clone(),
+        })
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        matches: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl Parser for Cli {}
 
 /// Routes a bare instruction into the existing supervised goal/spec entrypoint.
 ///
@@ -278,26 +321,7 @@ fn resolve_supervise_machine_global_binding(
 }
 
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
-    let config_home = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(value) if !value.is_empty() => {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                bail!("XDG_CONFIG_HOME must be an absolute physical path");
-            }
-            path
-        }
-        _ => {
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .context("HOME must be set when XDG_CONFIG_HOME is absent")?;
-            let home = PathBuf::from(home);
-            if !home.is_absolute() {
-                bail!("HOME must be an absolute physical path");
-            }
-            home.join(".config")
-        }
-    };
-    Ok(config_home.join("maco").join("machine-global.json"))
+    crate::machine_global::repository_state_config_path()
 }
 
 fn select_literal_machine_global_runtime_root<'a>(
@@ -365,6 +389,7 @@ impl Cli {
     pub fn run(self) -> Result<()> {
         crate::git_repository::configure_libgit2_repository_extensions()
             .context("failed to configure supported Git repository extensions")?;
+        gate_repository_state_selection(&self.matches, self.state_dir.as_deref())?;
 
         match self.command {
             Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
@@ -383,7 +408,7 @@ impl Cli {
             Command::MachineGlobal(command) => command.run(),
             Command::Coord(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
-            Command::Supervise(command) => command.run(),
+            Command::Supervise(command) => command.run(self.state_dir.as_deref()),
             Command::Consult(command) => command.run(),
             Command::Inbox(command) => command.run(),
             Command::Scope(command) => command.run(),
@@ -398,6 +423,330 @@ impl Cli {
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
         }
+    }
+}
+
+fn gate_repository_state_selection(
+    matches: &clap::ArgMatches,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let mut command = Vec::new();
+    let mut leaf = matches;
+    while let Some((name, args)) = leaf.subcommand() {
+        command.push(name);
+        leaf = args;
+    }
+    // These commands never open repository state. Help/version exit in Clap,
+    // before admission; retired autopilot commands retain their own diagnostic.
+    if matches!(
+        command.as_slice(),
+        ["doctor"]
+            | ["repo", "map"]
+            | ["repo", "query", "symbol" | "path"]
+            | ["llm", ..]
+            | ["machine-global", ..]
+            | ["optimizer", ..]
+            | ["orchestrate", "validate"]
+            | ["eval-harness", ..]
+            | ["evaluation", "run" | "rescore"]
+            | ["supervise", "selection-preflight"]
+            | ["autopilot", "plan" | "run"]
+    ) {
+        return Ok(());
+    }
+    // Run has its own admission point after normal config binding and repository
+    // discovery, before allocating any run state. Eager loading here changes
+    // both literal-default and missing-repository diagnostics.
+    if matches!(command.as_slice(), ["supervise", "run"]) {
+        return Ok(());
+    }
+    let path_arg = |id| {
+        leaf.try_get_one::<PathBuf>(id)
+            .ok()
+            .flatten()
+            .map(PathBuf::as_path)
+    };
+    let mut common_directories = Vec::new();
+    let mut discover_repo = |path: &Path| -> Result<()> {
+        let repo = crate::git_repository::discover(path)
+            .with_context(|| format!("failed to discover repository from {}", path.display()))?;
+        common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        Ok(())
+    };
+    if matches!(command.as_slice(), ["inbox", "workspace", ..]) {
+        let config = path_arg("config").context("inbox workspace configuration is missing")?;
+        for repo in inbox::load_workspace_repositories(config)? {
+            if repo.enabled {
+                discover_repo(&repo.path)?;
+            }
+        }
+    } else if matches!(command.as_slice(), ["scope", "serve"]) {
+        if let Some(workspace) = path_arg("workspace") {
+            for repo in inbox::load_workspace_repositories(workspace)? {
+                if repo.enabled {
+                    discover_repo(&repo.path)?;
+                }
+            }
+        }
+        let repositories = leaf.try_get_many::<PathBuf>("repositories").ok().flatten();
+        if let Some(repositories) = repositories {
+            for repo in repositories {
+                discover_repo(repo)?;
+            }
+        } else if path_arg("workspace").is_none() {
+            discover_repo(Path::new("."))?;
+        }
+    } else if let Some(workspace) = path_arg("workspace") {
+        for repository in crate::worktree::workspace_sweep_repositories(workspace)? {
+            discover_repo(&repository)?;
+        }
+    } else if !matches!(command.as_slice(), ["init"]) {
+        let hinted_repo = if matches!(command.as_slice(), ["orchestrate", "resume"]) {
+            path_arg("checkpoint_file").and_then(checkpoint_repository_hint_for_admission)
+        } else {
+            None
+        };
+        discover_repo(
+            path_arg("repo")
+                .or(hinted_repo.as_deref())
+                .or_else(|| path_arg("cwd"))
+                .unwrap_or(Path::new(".")),
+        )?;
+        if let Some(source) = path_arg("source_repo") {
+            discover_repo(source)?;
+        }
+    }
+    let selection = match path_arg("machine_global_config") {
+        Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
+        None => crate::machine_global::default_repository_state_selection()?,
+    };
+    require_repository_state_runtime(selection.as_ref(), requested)?;
+    for common in common_directories {
+        crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
+    }
+    if let Some(workspace) = path_arg("workspace") {
+        if !matches!(command.as_slice(), ["scope", "serve"]) {
+            // Recheck the discovered scope after binding config, before dispatch.
+            crate::repository_state::ensure_legacy_workspace_allowed(
+                workspace,
+                selection.as_ref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn require_repository_state_runtime(
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    if requested.is_some() && !cfg!(target_os = "linux") {
+        bail!("external repository-state binding requires Linux mount and owner validation");
+    }
+    if let Some(requested) = requested {
+        selection.context("--state-dir requires an owner-controlled machine-global config with repository_state_root")?
+            .require_registered_root(requested)?;
+    }
+    if selection.is_some_and(|s| s.root().is_some()) {
+        crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+            .require_runtime()?;
+    }
+    Ok(())
+}
+
+fn checkpoint_repository_hint_for_admission(path: &Path) -> Option<PathBuf> {
+    // An untrusted locator is used only for read-only refusal. Resume retains
+    // responsibility for authenticating the complete checkpoint envelope.
+    let bytes = BoundedRegularReader::read_tree_no_follow(path, 64 * 1024).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let hint: crate::checkpoint_wire::LosslessPath =
+        serde_json::from_value(value.get("repository_hint")?.clone()).ok()?;
+    hint.to_path_buf().ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod repository_state_admission_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn every_explicit_machine_config_entrypoint_refuses_external_state_before_dispatch(
+    ) -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let config = fs::canonicalize(temp.path())?.join("machine-global.json");
+        let state = config.with_file_name("external");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: config.with_file_name("global"),
+                repository_state_root: Some(state.clone()),
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let repository = config.with_file_name("repository");
+        git2::Repository::init(&repository)?;
+        let workspace_config = config.with_file_name("workspace.json");
+        fs::write(
+            &workspace_config,
+            serde_json::to_vec(&serde_json::json!({
+                "repositories": [{ "id": "repository", "path": repository }]
+            }))?,
+        )?;
+        let cases = [
+            vec![
+                "supervise",
+                "run",
+                "--literal-goal",
+                "task",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "supervise",
+                "re-audit",
+                "source",
+                "assignment",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "run",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "watch",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "workspace",
+                "run",
+                "--config",
+                "workspace.json",
+                "--run-id",
+                "run",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "workspace",
+                "watch",
+                "--config",
+                "workspace.json",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec!["worktree", "gc"],
+            vec!["worktree", "lifecycle"],
+            vec![
+                "merge",
+                "arbitrate",
+                "first",
+                "second",
+                "--arbiter-id",
+                "arbiter",
+                "--run-id",
+                "run",
+                "--validation-command",
+                "true",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec!["evaluation", "experiment", "manifest.json"],
+        ];
+        for case in cases {
+            let mut argv = vec![OsString::from("maco")];
+            argv.extend(case.iter().map(|arg| {
+                if *arg == "workspace.json" {
+                    workspace_config.clone().into_os_string()
+                } else {
+                    OsString::from(*arg)
+                }
+            }));
+            if !case.starts_with(&["inbox", "workspace"]) {
+                argv.push("--repo".into());
+                argv.push(repository.clone().into_os_string());
+            }
+            argv.push("--machine-global-config".into());
+            argv.push(config.clone().into_os_string());
+            argv.push("--state-dir".into());
+            argv.push(state.clone().into_os_string());
+            let cli = Cli::try_parse_from(argv)?;
+            let admission = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref());
+            let result = if case.starts_with(&["supervise", "run"]) {
+                admission?;
+                cli.run()
+            } else {
+                admission
+            };
+            let error = result
+                .err()
+                .context("external CLI entrypoint was admitted")?;
+            assert!(
+                error.to_string().contains("unsupported until PR-B2"),
+                "{case:?}: {error:#}"
+            );
+            assert!(!state.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_admission_does_not_load_configuration_or_open_state() -> Result<()> {
+        let cli = Cli::try_parse_from(["maco", "doctor", "--state-dir", "/not-opened"])?;
+        gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+    }
+
+    #[test]
+    fn supervise_missing_repository_precedes_explicit_config_errors() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(temp.path())?;
+        let cli = Cli::try_parse_from([
+            OsString::from("maco"),
+            OsString::from("supervise"),
+            OsString::from("run"),
+            OsString::from("--literal-goal"),
+            OsString::from("task"),
+            OsString::from("--repo"),
+            base.join("missing-repository").into_os_string(),
+            OsString::from("--machine-global-config"),
+            base.join("missing-config.json").into_os_string(),
+            OsString::from("--machine-global-runtime-root-id"),
+            OsString::from("runtime"),
+        ])?;
+        let error = cli.run().err().context("missing repository was admitted")?;
+        assert!(error.to_string().contains("failed to discover repository"));
+        assert!(!base.join("missing-repository").exists());
+        assert!(!base.join("missing-config.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_missing_workspace_precedes_state_selection() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(temp.path())?;
+        let cli = Cli::try_parse_from([
+            OsString::from("maco"),
+            OsString::from("worktree"),
+            OsString::from("sweep"),
+            OsString::from("--workspace"),
+            base.join("missing-workspace").into_os_string(),
+            OsString::from("--state-dir"),
+            base.join("unregistered-state").into_os_string(),
+        ])?;
+        let error = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+            .err()
+            .context("missing workspace was admitted")?;
+        assert!(error.to_string().contains("failed to resolve workspace"));
+        assert!(!base.join("missing-workspace").exists());
+        Ok(())
     }
 }
 
@@ -1077,8 +1426,8 @@ struct SuperviseCommand {
 }
 
 impl SuperviseCommand {
-    fn run(self) -> Result<()> {
-        run_supervise_command(self.command)
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
+        run_supervise_command(self.command, state_dir)
     }
 }
 
@@ -1092,7 +1441,7 @@ fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
     Err(error)
 }
 
-fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
+fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>) -> Result<()> {
     match command {
         SuperviseSubcommand::SelectionPreflight(args) => {
             let report = supervise::supervisor_selection_preflight_file(
@@ -1195,6 +1544,16 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                     args.machine_global_config.clone(),
                     args.machine_global_runtime_root_id.clone(),
                 )?;
+            // Resolve the repository before loading explicit config contents,
+            // preserving the command's original missing-repository error.
+            let discovered_repo = artifacts::discover_repo_root(&args.repo)?;
+            let selection = crate::machine_global::repository_state_selection_for_config(
+                &machine_global_config,
+            )?;
+            require_repository_state_runtime(selection.as_ref(), state_dir)?;
+            let repository = crate::git_repository::open(&discovered_repo)?;
+            let common = std::fs::canonicalize(repository.commondir())?;
+            crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
             let quota_config = args.quota_config.clone();
             let prior_data = args.prior_data.clone();
             let rolling_quota = args.budget.rolling_quota();
@@ -5852,6 +6211,7 @@ mod cli_integration_tests {
         MachineGlobalConfig {
             version: 1,
             state_root: PathBuf::from("/state"),
+            repository_state_root: None,
             roots: roots
                 .iter()
                 .map(
