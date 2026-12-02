@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     hierarchy_ledger::{HierarchyLedgerSnapshot, RoleCategory},
     messaging::{
         store::StoreError, AcknowledgementOutcome, CredentialRegistry, EnvelopeValidationError,

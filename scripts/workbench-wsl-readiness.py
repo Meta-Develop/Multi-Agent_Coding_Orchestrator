@@ -28,7 +28,7 @@ MAX_FILE = 1024 * 1024
 MAX_LINKS = 40
 MAX_STORE_CANDIDATES = 32
 NIX_STORE = "/nix/store"
-STORE_NAME = re.compile(r"^[0-9a-z]{32}-maco-[A-Za-z0-9._+-]+$")
+STORE_NAME = re.compile(r"^[0-9a-z]{32}-(?:mars|maco)-([A-Za-z0-9._+-]+)$")
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 SUBCOMMAND = re.compile(r"^  ([a-z][a-z-]+)\s", re.M)
 TOOLS = (
@@ -344,7 +344,7 @@ def version_key(text):
 
 def store_candidates(host):
     names = [n for n in host.listdir(NIX_STORE) if STORE_NAME.match(n)]
-    names.sort(key=lambda n: (version_key(n.partition("-maco-")[2]), n), reverse=True)
+    names.sort(key=lambda n: (version_key(STORE_NAME.match(n).group(1)), n), reverse=True)
     return [posixpath.join(NIX_STORE, n, "bin", "maco") for n in names[:MAX_STORE_CANDIDATES]]
 
 

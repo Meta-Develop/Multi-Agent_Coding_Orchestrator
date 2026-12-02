@@ -13,8 +13,8 @@ readonly ABI_FILE=/etc/apparmor.d/abi/4.0
 readonly PROFILE_NAME=maco-ci-github-hosted-root-libtest
 readonly PROFILES_FS=/sys/kernel/security/apparmor/profiles
 readonly PYTHON=/usr/bin/python3
-readonly ROOT_PACKAGE_NAME=multi-agent-coding-orchestrator
-readonly ROOT_LIB_TARGET_NAME=multi_agent_coding_orchestrator
+readonly ROOT_PACKAGE_NAME=multi-agent-runtime-system
+readonly ROOT_LIB_TARGET_NAME=multi_agent_runtime_system
 
 die() {
   printf '%s\n' "$*" >&2
@@ -99,7 +99,7 @@ printf 'cargo +1.94.1 metadata status=%s\n' "${metadata_status}"
 
 set +e
 cargo +1.94.1 test --locked --lib --no-run --message-format=json \
-  -p multi-agent-coding-orchestrator \
+  -p "${ROOT_PACKAGE_NAME}" \
   >"${discover_out}" 2>"${discover_err}"
 discover_status=$?
 set -e

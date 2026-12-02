@@ -1,4 +1,4 @@
-use multi_agent_coding_orchestrator::executor::{
+use multi_agent_runtime_system::executor::{
     AgentExecutor, BoundedExecutor, CancellationToken, CandidateArtifact, CapturedOutput,
     CleanupStatus, EffectReconciliation, ExecutionSemantics, ExecutionStatus, ExecutorKind,
     ExecutorLifecycleEvent, ExecutorLimits, ExecutorRequest, ExecutorUsage, OpenSshTransport,
@@ -6,7 +6,7 @@ use multi_agent_coding_orchestrator::executor::{
     SshConfigInput, SshExecutor, SshTransport, TransportFailure, TransportFailureKind,
     TransportStage,
 };
-use multi_agent_coding_orchestrator::runtime_adapter::{
+use multi_agent_runtime_system::runtime_adapter::{
     adapter_for, AdapterId, LaunchContext, OutputCaptureMode, RuntimeAdapterConfig, RuntimeId,
     SideEffectConfinement, TypedRuntime,
 };
@@ -905,7 +905,7 @@ fn unchanged_semantic_suite_matches_local_and_fake_ssh() {
             scenario_limits.connect_timeout_millis = timeout;
         }
         let local = run_with_optional_cancel(
-            &multi_agent_coding_orchestrator::executor::LocalExecutor,
+            &multi_agent_runtime_system::executor::LocalExecutor,
             &request,
             scenario.cancel_after_millis,
             &scenario_limits,
@@ -956,7 +956,7 @@ fn run_with_optional_cancel(
     request: &ExecutorRequest,
     cancel_after_millis: Option<u64>,
     execution_limits: &ExecutorLimits,
-) -> multi_agent_coding_orchestrator::executor::ExecutionReport {
+) -> multi_agent_runtime_system::executor::ExecutionReport {
     let cancellation = CancellationToken::new();
     let cancel_thread = cancel_after_millis.map(|delay| {
         let cancellation = cancellation.clone();
@@ -980,7 +980,7 @@ fn compatibility_admission_is_backend_neutral_and_invalid_input_never_reaches_tr
     let fake = Arc::new(FakeTransport::new(FakeMode::Scenario));
     let ssh = SshExecutor::with_transport(config(fixture.path()), fake.clone())
         .expect("configured fake SSH executor");
-    let local = multi_agent_coding_orchestrator::executor::LocalExecutor;
+    let local = multi_agent_runtime_system::executor::LocalExecutor;
     let executors: [&dyn AgentExecutor; 2] = [&local, &ssh];
     let valid = ExecutorRequest {
         assignment_id: "success".to_string(),
@@ -1043,7 +1043,7 @@ fn exact_output_event_and_receipt_limits_are_accepted() {
         working_directory: None,
     };
     let local = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &request,
         None,
         &exact_limits,
@@ -1110,7 +1110,7 @@ fn insufficient_event_capacity_is_rejected_before_spawn_or_transport() {
             ],
             working_directory: Some(workspace.path().to_path_buf()),
         };
-        let error = multi_agent_coding_orchestrator::executor::LocalExecutor
+        let error = multi_agent_runtime_system::executor::LocalExecutor
             .execute_bounded(&request, &CancellationToken::new(), &execution_limits)
             .expect_err("insufficient event capacity must reject before local spawn");
         assert!(
@@ -1151,7 +1151,7 @@ fn nonempty_workspace_staging_has_identical_typed_semantics() {
         working_directory: Some(workspace.path().to_path_buf()),
     };
     let local = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &request,
         None,
         &limits(),
@@ -1203,7 +1203,7 @@ fn workspace_mutations_have_identical_bounded_artifact_semantics() {
         working_directory: Some(remote_workspace.path().to_path_buf()),
     };
     let local = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &local_request,
         None,
         &limits(),
@@ -1278,7 +1278,7 @@ fn assert_final_workspace_rejected_for_both_backends(
         argv: vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()],
         working_directory: Some(local_workspace.path().to_path_buf()),
     };
-    let local = multi_agent_coding_orchestrator::executor::LocalExecutor
+    let local = multi_agent_runtime_system::executor::LocalExecutor
         .execute_bounded(&local_request, &CancellationToken::new(), &execution_limits)
         .expect("local final-workspace overflow must remain typed");
     let local_recovery = match &local.semantics.status {
@@ -1326,7 +1326,7 @@ fn assert_final_workspace_accepted_with_parity(
         working_directory: Some(local_workspace.path().to_path_buf()),
     };
     let local = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &local_request,
         None,
         &execution_limits,
@@ -1510,7 +1510,7 @@ fn local_post_execution_file_limit_plus_one_is_typed_uncertain() {
         ],
         working_directory: Some(workspace.path().to_path_buf()),
     };
-    let report = multi_agent_coding_orchestrator::executor::LocalExecutor
+    let report = multi_agent_runtime_system::executor::LocalExecutor
         .execute_bounded(&request, &CancellationToken::new(), &execution_limits)
         .expect("post-execution reconciliation failure must remain typed");
     let recovery = match &report.semantics.status {
@@ -1553,7 +1553,7 @@ fn cancellation_before_launch_is_identical_and_never_calls_transport() {
     };
     let cancellation = CancellationToken::new();
     cancellation.cancel();
-    let local = multi_agent_coding_orchestrator::executor::LocalExecutor
+    let local = multi_agent_runtime_system::executor::LocalExecutor
         .execute_bounded(&request, &cancellation, &limits())
         .expect("local pre-launch cancellation");
 
@@ -1583,7 +1583,7 @@ fn local_cancellation_contains_term_ignoring_descendants() {
         working_directory: Some(workspace.path().to_path_buf()),
     };
     let report = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &request,
         Some(100),
         &limits(),
@@ -1620,7 +1620,7 @@ fn local_cancellation_does_not_treat_direct_child_exit_as_group_cleanup() {
         working_directory: Some(workspace.path().to_path_buf()),
     };
     let report = run_with_optional_cancel(
-        &multi_agent_coding_orchestrator::executor::LocalExecutor,
+        &multi_agent_runtime_system::executor::LocalExecutor,
         &request,
         Some(100),
         &limits(),
@@ -2247,7 +2247,7 @@ fn workspace_staging_rejects_links_special_files_and_symlink_roots_for_both_back
             argv: vec!["unused".to_string()],
             working_directory: Some(working_directory.to_path_buf()),
         };
-        let local_error = multi_agent_coding_orchestrator::executor::LocalExecutor
+        let local_error = multi_agent_runtime_system::executor::LocalExecutor
             .execute_bounded(&request, &CancellationToken::new(), &limits())
             .expect_err("unsafe local workspace must fail staging");
         assert!(
@@ -2302,7 +2302,7 @@ fn non_linux_working_directory_staging_is_explicitly_fail_closed() {
         argv: vec!["unused".to_string()],
         working_directory: Some(workspace.path().to_path_buf()),
     };
-    let local_error = multi_agent_coding_orchestrator::executor::LocalExecutor
+    let local_error = multi_agent_runtime_system::executor::LocalExecutor
         .execute_bounded(&request, &CancellationToken::new(), &limits())
         .expect_err("non-Linux local workspace staging must fail closed");
     assert!(format!("{local_error:#}").contains("requires Linux"));
@@ -2571,7 +2571,7 @@ fn execute_fake(
     mode: FakeMode,
     execution_limits: ExecutorLimits,
 ) -> (
-    multi_agent_coding_orchestrator::executor::ExecutionReport,
+    multi_agent_runtime_system::executor::ExecutionReport,
     Arc<FakeTransport>,
 ) {
     execute_fake_request(
@@ -2590,7 +2590,7 @@ fn execute_fake_request(
     execution_limits: ExecutorLimits,
     request: ExecutorRequest,
 ) -> (
-    multi_agent_coding_orchestrator::executor::ExecutionReport,
+    multi_agent_runtime_system::executor::ExecutionReport,
     Arc<FakeTransport>,
 ) {
     let fixture = TempDir::new().expect("SSH fixture tempdir");
@@ -2890,9 +2890,9 @@ fn grok_47_xhigh_acp_keeps_immutable_argv_but_refuses_capability_elevation() {
     };
     let mut config = RuntimeAdapterConfig::defaults(RuntimeId::Grok);
     config.grok_interaction_protocol =
-        multi_agent_coding_orchestrator::runtime_adapter::GrokInteractionProtocol::AcpStdio;
+        multi_agent_runtime_system::runtime_adapter::GrokInteractionProtocol::AcpStdio;
     config.argument_template =
-        multi_agent_coding_orchestrator::runtime_adapter::grok::GROK_ACP_RUNTIME_DESCRIPTOR
+        multi_agent_runtime_system::runtime_adapter::grok::GROK_ACP_RUNTIME_DESCRIPTOR
             .immutable_argument_template();
 
     assert!(config

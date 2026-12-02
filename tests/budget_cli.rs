@@ -11,7 +11,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RECORD_NAME: &str = "00000000000000000001.json";
 const OUTER_CAUSE: &str = "Error: failed to initialize the supervise run budget ledger";
 const ROLLING_CAUSE: &str =

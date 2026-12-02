@@ -663,7 +663,7 @@ fn supervisor_final_contract_is_recursive_and_rejects_representative_nested_drif
 #[test]
 fn live_semantic_risk_report_serializes_against_the_published_schema() -> Result<()> {
     use git2::Repository;
-    use multi_agent_coding_orchestrator::repo_semantic::{risk_report_for_paths, scan_repository};
+    use multi_agent_runtime_system::repo_semantic::{risk_report_for_paths, scan_repository};
     use tempfile::TempDir;
 
     let temp = TempDir::new().context("tempdir")?;

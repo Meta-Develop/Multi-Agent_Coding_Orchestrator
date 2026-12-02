@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use git2::{IndexAddOption, Repository, Signature};
-use multi_agent_coding_orchestrator::agent_lifecycle::{
+use multi_agent_runtime_system::agent_lifecycle::{
     AgentLaunchMetadata, AgentListFilter, AgentRegistry,
 };
-use multi_agent_coding_orchestrator::supervise::{admit_role_category, RoleCategory};
+use multi_agent_runtime_system::supervise::{admit_role_category, RoleCategory};
 use serde_json::Value;
 use std::{
     fs,
@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RETIRED_AUTOPILOT_MESSAGE: &str =
     "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
 

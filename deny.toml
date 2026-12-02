@@ -26,7 +26,7 @@ confidence-threshold = 0.8
 exceptions = [
     # This is the repository's declared package license, not an allowance for
     # arbitrary AGPL dependencies.
-    { allow = ["AGPL-3.0-or-later"], crate = "multi-agent-coding-orchestrator@0.3.0" },
+    { allow = ["AGPL-3.0-or-later"], crate = "multi-agent-runtime-system@0.3.0" },
     # Owned headless CAM path dependency; GPL is declared in account-manager/src-tauri/Cargo.toml.
     { allow = ["GPL-3.0-or-later"], crate = "coding-agent-manager@0.1.0" },
     # Reachable through the standards-complete Boon Draft 2020-12 test validator.

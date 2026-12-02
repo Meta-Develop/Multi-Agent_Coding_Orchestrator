@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use git2::Repository;
-use multi_agent_coding_orchestrator::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
+use multi_agent_runtime_system::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
 use serde_json::Value;
 use std::{
     path::Path,
@@ -8,7 +8,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 struct SleepChild(Child);
 
