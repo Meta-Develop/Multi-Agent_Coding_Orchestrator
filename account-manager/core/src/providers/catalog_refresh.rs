@@ -212,6 +212,10 @@ fn resolve_vendor_program(name: &str) -> Option<PathBuf> {
 /// candidate still has to pass the ancestor and file trust check.
 #[cfg(not(all(test, unix)))]
 fn resolve_allowlisted_vendor_program(name: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    if name == "codex" {
+        return resolve_codex_catalog_program();
+    }
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path) {
@@ -226,6 +230,69 @@ fn resolve_allowlisted_vendor_program(name: &str) -> Option<PathBuf> {
     candidates
         .into_iter()
         .find_map(|candidate| validated_vendor_program(&candidate))
+}
+
+/// Match the orchestrator's fixed-path/pin policy. An ambient PATH entry must
+/// never select a different client for a managed Codex catalog refresh.
+#[cfg(all(unix, not(test)))]
+fn resolve_codex_catalog_program() -> Option<PathBuf> {
+    use std::io::Read;
+    use std::os::unix::{fs::MetadataExt, fs::OpenOptionsExt};
+
+    let pin = Path::new("/etc/maco/trusted-codex");
+    let target = match fs::symlink_metadata(pin) {
+        Ok(_) => {
+            for path in pin.ancestors() {
+                let metadata = fs::symlink_metadata(path).ok()?;
+                if metadata.file_type().is_symlink()
+                    || metadata.uid() != 0
+                    || metadata.mode() & 0o022 != 0
+                    || (path != pin && !metadata.is_dir())
+                {
+                    return None;
+                }
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(pin)
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o022 != 0
+                || metadata.len() > 4096
+            {
+                return None;
+            }
+            let mut text = String::new();
+            file.take(4097).read_to_string(&mut text).ok()?;
+            if text.len() > 4096 {
+                return None;
+            }
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if text.is_empty() || text.trim() != text || text.chars().any(char::is_control) {
+                return None;
+            }
+            let target = PathBuf::from(text);
+            if !target.is_absolute() {
+                return None;
+            }
+            target
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TRUSTED_VENDOR_DIRS
+            .iter()
+            .map(|directory| Path::new(directory).join("codex"))
+            .find(|candidate| candidate.exists())?,
+        Err(_) => return None,
+    };
+    let resolved = validated_vendor_program(&target)?;
+    for path in resolved.ancestors() {
+        if fs::symlink_metadata(path).ok()?.uid() != 0 {
+            return None;
+        }
+    }
+    Some(resolved)
 }
 
 fn validated_vendor_program(path: &Path) -> Option<PathBuf> {

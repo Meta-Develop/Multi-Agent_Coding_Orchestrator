@@ -383,6 +383,7 @@ mod tests {
             provenance: Some(crate::account_authority::ModelCatalogProvenance {
                 source_kind: crate::account_authority::ModelCatalogSourceKind::ManagedHomeCache,
                 fetched_at: None,
+                client_version: None,
                 stale: true,
                 principal_binding: None,
                 access_basis: None,
