@@ -4,6 +4,7 @@ import {
   setupSessionProject,
   type RouteHandle,
   type SetupResult,
+  type StorageReport,
   type WslReadinessResult,
 } from '@/lib/sessions'
 
@@ -60,6 +61,7 @@ export default function SessionsSetup({
   const [prepared, setPrepared] = useState(false)
   const [readiness, setReadiness] = useState<WslReadinessResult | null>(null)
   const alive = useRef(true)
+  const readinessGeneration = useRef(0)
   useEffect(() => {
     alive.current = true
     return () => {
@@ -99,9 +101,15 @@ export default function SessionsSetup({
         onClick={() => {
           if (disabled) return
           setReadiness(null)
+          const generation = ++readinessGeneration.current
           void perform(async () => {
-            const result = await checkWslReadiness(route)
-            if (alive.current) setReadiness(result)
+            const result = await checkWslReadiness(
+              route,
+              repo.startsWith('/') ? repo : undefined,
+            )
+            if (alive.current && generation === readinessGeneration.current) {
+              setReadiness(result)
+            }
           })
         }}
       >
@@ -142,6 +150,8 @@ export default function SessionsSetup({
             placeholder="/home/operator/projects/project"
             onChange={(event) => {
               setRepo(event.target.value)
+              readinessGeneration.current += 1
+              setReadiness(null)
               setPreview(null)
               setPrepared(false)
             }}
@@ -324,91 +334,296 @@ function WslReadiness({
   ] as const
   return (
     <div className="notice mt-3" role="region" aria-label="WSL readiness">
-      <p className="font-semibold">
-        <span className={readiness.ready ? 'chip chip-ok' : 'chip chip-warn'}>
-          {readiness.ready ? 'Ready' : 'Setup required'}
-        </span>
+      <section aria-label="Host prerequisites">
+        <h4 className="font-semibold">Host prerequisites</h4>
+        <p className="mt-1">
+          <span className={readiness.ready ? 'chip chip-ok' : 'chip chip-warn'}>
+            {readiness.ready ? 'Ready' : 'Setup required'}
+          </span>
+        </p>
+        <p className="mt-1 text-sm">
+          Read-only check for Linux user {readiness.user} (uid {readiness.uid}).
+          No setup changes were made. Guest checks require a running
+          distribution.
+        </p>
+        {readiness.running_state_guard && (
+          <p className="mt-1 text-sm">{readiness.running_state_guard}</p>
+        )}
+        <ul className="mt-2 text-sm" aria-label="Readiness checklist">
+          {checks.map(([name, ok]) => (
+            <li key={name}>
+              {ok ? '✓' : '✗'} {name}: {ok ? 'OK' : 'Missing'}
+            </li>
+          ))}
+        </ul>
+        {detected ? (
+          <dl className="mt-2 break-all text-sm">
+            <div>
+              <dt className="inline font-medium">Detected MARS: </dt>
+              <dd className="inline">{detected.physical_path}</dd>
+            </div>
+            <div>
+              <dt className="inline font-medium">Version: </dt>
+              <dd className="inline">{detected.version ?? 'Unknown'}</dd>
+            </div>
+            <div>
+              <dt className="inline font-medium">Source revision: </dt>
+              <dd className="inline">
+                {detected.source_revision ?? 'Unknown'}
+              </dd>
+            </div>
+            <div>
+              <dt className="inline font-medium">Compatibility: </dt>
+              <dd className="inline">
+                <span className="chip chip-ok">
+                  Compatible · steer · merge preview
+                </span>
+              </dd>
+            </div>
+          </dl>
+        ) : (
+          <p className="mt-2 text-sm">
+            No compatible installed MARS with steer and merge preview support
+            was detected at the fixed locations
+            {readiness.maco_candidates.length > 0 &&
+              ` (${readiness.maco_candidates.length} inspected)`}
+            .
+          </p>
+        )}
+        {recommended && (
+          <button
+            type="button"
+            className="btn mt-2"
+            disabled={disabled}
+            onClick={() => {
+              if (!disabled) onUseMaco(recommended)
+            }}
+          >
+            Use detected MARS path
+          </button>
+        )}
+        {readiness.machine_global_tmpfs_warning && (
+          <p className="notice notice-warn mt-2 text-sm">
+            The existing machine-global state root is on tmpfs (for example
+            under /run/user) and is lost when WSL restarts. Review the
+            machine-global configuration before relying on persistent sessions.
+          </p>
+        )}
+        {readiness.workbench_prepared && (
+          <p className="mt-2 text-sm">
+            This Linux user already has a prepared Sessions entry.
+          </p>
+        )}
+        {!readiness.ready && (
+          <label className="mt-3 block text-sm">
+            One-shot host setup command (run in Windows PowerShell from the
+            portable Windows bundle folder containing the executable and
+            mars-wsl-setup.ps1, then check again)
+            <input
+              className="field mt-1 font-mono"
+              readOnly
+              value={hostSetupCommand(readiness.route)}
+              onFocus={(event) => event.target.select()}
+            />
+          </label>
+        )}
+      </section>
+      <StorageReadiness readiness={readiness} />
+      <section className="mt-4" aria-label="Live execution qualification">
+        <h4 className="font-semibold">Live execution qualification</h4>
+        <p className="mt-1 text-sm">
+          Unknown:{' '}
+          {readiness.live_execution?.reason ??
+            'Not qualified by this read-only check.'}
+        </p>
+        <p className="mt-1 text-sm">
+          A running systemd user manager does not establish delegated cgroup
+          qualification or prove live execution. Host prerequisites and storage
+          observations do not qualify an execution route.
+        </p>
+        {readiness.doctor_checks && readiness.doctor_checks.length > 0 && (
+          <ul
+            className="mt-2 text-sm"
+            aria-label="Doctor prerequisite observations"
+          >
+            {readiness.doctor_checks.map((check) => (
+              <li key={check.id}>
+                {check.id}: {check.status}: {check.reason}. Remedy:{' '}
+                {check.remedy}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  )
+}
+
+function observedBytes(value: number | null | undefined) {
+  return value == null
+    ? 'Unknown'
+    : `${value.toLocaleString('en-US')} bytes (${(value / 1024 ** 3).toFixed(2)} GiB)`
+}
+
+const storageCheckIds = [
+  'wsl_environment',
+  'repository_mount',
+  'worktree_mount',
+  'drvfs_permissions',
+  'repo_state_location',
+  'filesystem_capabilities',
+  'wsl_root_budget',
+  'lingering_footprints',
+  'worktree_interop',
+  'build_output_location',
+] as const
+
+const storageObservationNames = {
+  wsl_detected: 'WSL detected',
+  repository_mount: 'Repository mount',
+  worktree_mount: 'Worktree mount',
+  drvfs_permissions: 'DrvFs permissions',
+  repo_state_location: 'Repository state location',
+  root_budget: 'Guest root budget details',
+  lingering_footprints: 'Lingering footprints',
+  worktree_interop: 'Worktree interoperability',
+  build_output_location: 'Build output location',
+} as const
+
+function storageChecksPassed(storage: StorageReport) {
+  const observations = storage.observations
+  return (
+    storage.has_failures === false &&
+    Array.isArray(storage.checks) &&
+    storage.checks.length === storageCheckIds.length &&
+    storageCheckIds.every(
+      (id) =>
+        storage.checks.filter((check) => check.id === id).length === 1 &&
+        storage.checks.some(
+          (check) => check.id === id && check.status === 'PASS',
+        ),
+    ) &&
+    observations != null &&
+    Object.keys(storageObservationNames).every(
+      (key) =>
+        observations[key as keyof typeof storageObservationNames] != null,
+    ) &&
+    observations.wsl_detected === true &&
+    observations.root_budget?.used_bytes != null &&
+    observations.root_budget.exceeds_budget === false &&
+    observations.root_budget.error == null &&
+    observations.lingering_footprints?.completeness === 'complete' &&
+    observations.worktree_interop?.errors.length === 0
+  )
+}
+
+function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
+  const storage = readiness.storage
+  const budget = storage?.observations?.root_budget
+  const footprint = readiness.wsl_vhd_footprint
+  const selectedFootprint =
+    footprint &&
+    readiness.route.kind === 'wsl' &&
+    footprint.distribution === readiness.route.distribution
+      ? footprint
+      : null
+  return (
+    <section className="mt-4" aria-label="Storage-policy compliance">
+      <h4 className="font-semibold">Storage-policy compliance</h4>
+      <p className="mt-1 text-sm">
+        {storage
+          ? storage.has_failures
+            ? 'Storage-policy failures reported'
+            : storageChecksPassed(storage)
+              ? 'Storage checks passed'
+              : 'Storage-policy compliance unknown or incomplete; review observations'
+          : 'Unknown: storage not reported by binary (older schema or unavailable doctor).'}
       </p>
       <p className="mt-1 text-sm">
-        Read-only check for Linux user {readiness.user} (uid {readiness.uid}).
-        Nothing was installed, changed or started.
+        Storage observation scope: {readiness.storage_repo ?? 'Unknown'}. Choose
+        an existing repository and check again for project-specific
+        observations.
       </p>
-      <ul className="mt-2 text-sm" aria-label="Readiness checklist">
-        {checks.map(([name, ok]) => (
-          <li key={name}>
-            {ok ? '✓' : '✗'} {name}: {ok ? 'OK' : 'Missing'}
-          </li>
-        ))}
-      </ul>
-      {detected ? (
-        <dl className="mt-2 break-all text-sm">
-          <div>
-            <dt className="inline font-medium">Detected MARS: </dt>
-            <dd className="inline">{detected.physical_path}</dd>
-          </div>
-          <div>
-            <dt className="inline font-medium">Version: </dt>
-            <dd className="inline">{detected.version ?? 'Unknown'}</dd>
-          </div>
-          <div>
-            <dt className="inline font-medium">Source revision: </dt>
-            <dd className="inline">{detected.source_revision ?? 'Unknown'}</dd>
-          </div>
-          <div>
-            <dt className="inline font-medium">Compatibility: </dt>
-            <dd className="inline">
-              <span className="chip chip-ok">
-                Compatible · steer · merge preview
-              </span>
-            </dd>
-          </div>
+      {storage && (
+        <ul className="mt-2 text-sm" aria-label="Storage-policy checks">
+          {storage.checks?.map((check) => (
+            <li key={check.id}>
+              {check.id}: {check.status}: {check.reason}. Remedy: {check.remedy}
+            </li>
+          ))}
+        </ul>
+      )}
+      <dl
+        className="mt-2 text-sm"
+        aria-label="Guest and host storage footprint"
+      >
+        <div>
+          <dt className="font-medium">Guest WSL root usage</dt>
+          <dd>
+            {observedBytes(budget?.used_bytes)} /{' '}
+            {budget
+              ? observedBytes(budget.budget_bytes)
+              : '5 GiB policy budget (usage unknown)'}
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium">Selected distribution VHD footprint</dt>
+          <dd>
+            {selectedFootprint?.status === 'complete'
+              ? 'Complete'
+              : 'Unknown / incomplete'}
+            {': '}
+            {selectedFootprint?.reason ??
+              'Not reported for the selected distribution.'}
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium">VHD file size</dt>
+          <dd>{observedBytes(selectedFootprint?.file_bytes)}</dd>
+        </div>
+        <div>
+          <dt className="font-medium">VHD allocated on-disk size</dt>
+          <dd>{observedBytes(selectedFootprint?.allocated_bytes)}</dd>
+        </div>
+        <div>
+          <dt className="font-medium">VHD sparse file</dt>
+          <dd>
+            {selectedFootprint?.sparse == null
+              ? 'Unknown'
+              : selectedFootprint.sparse
+                ? 'Yes'
+                : 'No'}
+          </dd>
+        </div>
+      </dl>
+      <p className="mt-1 text-sm">
+        Guest filesystem usage and the Windows VHD file and allocated sizes
+        measure different storage layers; freeing guest files may leave host
+        allocation unchanged. This check only observes these sizes.
+      </p>
+      <details className="mt-2 text-sm">
+        <summary>Storage observations</summary>
+        <dl>
+          {Object.entries(storageObservationNames).map(([key, name]) => {
+            const value =
+              storage?.observations?.[
+                key as keyof typeof storageObservationNames
+              ]
+            return (
+              <div key={key}>
+                <dt className="font-medium">{name}</dt>
+                <dd>
+                  <pre className="whitespace-pre-wrap break-all">
+                    {value == null
+                      ? 'Unknown / not reported by binary'
+                      : JSON.stringify(value, null, 2)}
+                  </pre>
+                </dd>
+              </div>
+            )
+          })}
         </dl>
-      ) : (
-        <p className="mt-2 text-sm">
-          No compatible installed MARS with steer and merge preview support was
-          detected at the fixed locations
-          {readiness.maco_candidates.length > 0 &&
-            ` (${readiness.maco_candidates.length} inspected)`}
-          .
-        </p>
-      )}
-      {recommended && (
-        <button
-          type="button"
-          className="btn mt-2"
-          disabled={disabled}
-          onClick={() => {
-            if (!disabled) onUseMaco(recommended)
-          }}
-        >
-          Use detected MARS path
-        </button>
-      )}
-      {readiness.machine_global_tmpfs_warning && (
-        <p className="notice notice-warn mt-2 text-sm">
-          The existing machine-global state root is on tmpfs (for example under
-          /run/user) and is lost when WSL restarts. Review the machine-global
-          configuration before relying on persistent sessions.
-        </p>
-      )}
-      {readiness.workbench_prepared && (
-        <p className="mt-2 text-sm">
-          This Linux user already has a prepared Sessions entry.
-        </p>
-      )}
-      {!readiness.ready && (
-        <label className="mt-3 block text-sm">
-          One-shot host setup command (run in Windows PowerShell from the
-          portable Windows bundle folder containing the executable and
-          mars-wsl-setup.ps1, then check again)
-          <input
-            className="field mt-1 font-mono"
-            readOnly
-            value={hostSetupCommand(readiness.route)}
-            onFocus={(event) => event.target.select()}
-          />
-        </label>
-      )}
-    </div>
+      </details>
+    </section>
   )
 }
