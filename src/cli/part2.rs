@@ -887,7 +887,7 @@ impl MergeCommand {
                 })?;
                 admit_single_repository_state(
                     &options.repo,
-                    options.machine_global_config.as_deref(),
+                    Some(options.machine_global_config.as_path()),
                     state_dir,
                 )?;
                 let report = merge::arbitrate_merge(options)?;
