@@ -226,7 +226,7 @@
                 metadata = (root / name).lstat()
                 assert stat.S_ISREG(metadata.st_mode)
                 assert 0 < metadata.st_size <= 1024 * 1024
-                assert stat.S_IMODE(metadata.st_mode) == 0o444
+                assert stat.S_IMODE(metadata.st_mode) == 0o444, f"{name}: unexpected mode {oct(stat.S_IMODE(metadata.st_mode))}"
             binary = root / "bin/maco"
             assert stat.S_ISREG(binary.lstat().st_mode)
             with binary.open("rb") as source:
@@ -336,6 +336,8 @@
             path = root / "share/maco/codex-setup-helper.json"
             path.write_text(json.dumps(codex_setup_declaration, sort_keys=True, separators=(",", ":")) + "\n")
             path.chmod(0o444)
+            for manifest_name in ("source-manifest.json", "share/maco/source-manifest.json"):
+                (root / manifest_name).chmod(0o444)
             PY
           '';
 
