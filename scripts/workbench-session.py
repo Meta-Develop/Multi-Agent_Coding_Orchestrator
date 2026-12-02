@@ -144,8 +144,8 @@ def identity(path, executable=False):
                 and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
                 "unsafe_file", "Trusted input must be an owner-controlled regular file.")
         if executable:
-            require(path.name == "maco" and info.st_mode & 0o111,
-                    "unsafe_executable", "Select an installed executable named maco.")
+            require(path.name in ("mars", "maco") and info.st_mode & 0o111,
+                    "unsafe_executable", "Select an installed executable named mars or maco.")
         h = hashlib.sha256()
         while True:
             block = os.read(fd, MAX_BYTES)

@@ -343,13 +343,32 @@ def version_key(text):
 
 
 def store_candidates(host):
-    names = [n for n in host.listdir(NIX_STORE) if STORE_NAME.match(n)]
+    names = []
+    for name in host.listdir(NIX_STORE):
+        if not STORE_NAME.match(name) or name.endswith('.drv'):
+            continue
+        info = host.lstat(posixpath.join(NIX_STORE, name))
+        if info is None or stat.S_ISDIR(info.st_mode):
+            names.append(name)
     names.sort(key=lambda n: (version_key(STORE_NAME.match(n).group(1)), n), reverse=True)
-    return [posixpath.join(NIX_STORE, n, "bin", "maco") for n in names[:MAX_STORE_CANDIDATES]]
+    paths = []
+    for name in names:
+        mars = posixpath.join(NIX_STORE, name, "bin", "mars")
+        maco = posixpath.join(NIX_STORE, name, "bin", "maco")
+        mars_exists = host.lstat(mars) is not None
+        if mars_exists:
+            paths.append(mars)
+        if host.lstat(maco) is not None or not mars_exists:
+            paths.append(maco)
+        if len(paths) >= MAX_STORE_CANDIDATES:
+            break
+    return paths[:MAX_STORE_CANDIDATES]
 
 
 def candidate_paths(host, home):
-    fixed = [posixpath.join(home, ".local/bin/maco"), posixpath.join(home, ".nix-profile/bin/maco"),
+    fixed = [posixpath.join(home, ".local/bin/mars"), posixpath.join(home, ".nix-profile/bin/mars"),
+             "/usr/local/bin/mars", "/usr/bin/mars", "/nix/var/nix/profiles/default/bin/mars",
+             posixpath.join(home, ".local/bin/maco"), posixpath.join(home, ".nix-profile/bin/maco"),
              "/usr/local/bin/maco", "/usr/bin/maco", "/nix/var/nix/profiles/default/bin/maco"]
     seen, paths = set(), []
     for path in fixed + store_candidates(host):
@@ -367,9 +386,9 @@ def maco_candidates(host, home, uid):
         if info is None:
             continue
         physical = resolve(host, path)
-        # Setup pins a single-link regular file named maco; report exactly that.
+        # Setup pins a single-link regular file named mars or maco; report exactly that.
         trusted = (trusted_executable(host, physical, uid)
-                   and posixpath.basename(physical) == "maco"
+                   and posixpath.basename(physical) in ("mars", "maco")
                    and host.lstat(physical).st_nlink == 1)
         if trusted and physical not in cache:
             cache[physical] = inspect_maco(host, physical, env)

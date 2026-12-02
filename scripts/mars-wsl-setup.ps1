@@ -7,9 +7,12 @@ param(
     [switch]$Apply,
     [switch]$InstallUbuntu,
     [string]$RuntimeClosureDir,
-    [string]$MacoBinary,
-    [string]$MacoSha256,
-    [switch]$ReplaceExistingMaco,
+    [Alias('MacoBinary')]
+    [string]$MarsBinary,
+    [Alias('MacoSha256')]
+    [string]$MarsSha256,
+    [Alias('ReplaceExistingMaco')]
+    [switch]$ReplaceExistingMars,
     [switch]$Json
 )
 
@@ -170,13 +173,13 @@ function Invoke-Bootstrap([string[]]$BootstrapArguments, [switch]$Root, [int]$Ti
 
 try {
     $Check = Assert-SetupMode -Parameters $PSBoundParameters
-    if (!$Apply -and ($RuntimeClosureDir -or $MacoBinary -or $MacoSha256 -or $ReplaceExistingMaco)) {
+    if (!$Apply -and ($RuntimeClosureDir -or $MarsBinary -or $MarsSha256 -or $ReplaceExistingMars)) {
         throw 'Installation options require -Apply.'
     }
-    if ($MacoBinary -and $MacoSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    if ($MarsBinary -and $MarsSha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw '-MacoBinary requires -MacoSha256 with exactly 64 hexadecimal characters.'
     }
-    if (!$MacoBinary -and ($MacoSha256 -or $ReplaceExistingMaco)) {
+    if (!$MarsBinary -and ($MarsSha256 -or $ReplaceExistingMars)) {
         throw '-MacoSha256 and -ReplaceExistingMaco require -MacoBinary.'
     }
     $script:WslExe = Resolve-WslExecutable
@@ -197,7 +200,7 @@ try {
         $Distro = $distros[0]
     }
     if ($distros -notcontains $Distro) { throw "Unknown WSL distribution '$Distro'. Available: $($distros -join ', ')" }
-    $bootstrap = Join-Path $PSScriptRoot 'maco-wsl-bootstrap.py'
+    $bootstrap = Join-Path $PSScriptRoot 'mars-wsl-bootstrap.py'
     if (!(Test-Path -LiteralPath $bootstrap -PathType Leaf)) { throw "Missing adjacent bootstrap: $bootstrap" }
     $script:LinuxBootstrap = ConvertTo-LinuxPath $bootstrap
     # Inspection also proves that the distro's default user is non-root.
@@ -205,8 +208,8 @@ try {
     if ($Apply) {
         $applyArguments = @('--apply-root', '--user', [string]$status.username)
         if ($RuntimeClosureDir) { $applyArguments += @('--runtime-closure', (ConvertTo-LinuxPath $RuntimeClosureDir)) }
-        if ($MacoBinary) { $applyArguments += @('--maco-binary', (ConvertTo-LinuxPath $MacoBinary), '--maco-sha256', $MacoSha256) }
-        if ($ReplaceExistingMaco) { $applyArguments += '--replace-existing-maco' }
+        if ($MarsBinary) { $applyArguments += @('--mars-binary', (ConvertTo-LinuxPath $MarsBinary), '--mars-sha256', $MarsSha256) }
+        if ($ReplaceExistingMars) { $applyArguments += '--replace-existing-mars' }
         $applied = Invoke-Bootstrap -BootstrapArguments $applyArguments -Root
         if ($applied.restart_required -eq $true) {
             $null = Invoke-WslText -Arguments @('--terminate', $Distro) -OutputEncodingMode 'Utf16Le'
@@ -231,7 +234,7 @@ try {
         Write-Output "WSL distribution: $Distro"
         Write-Output "Prerequisites ready: $($status.ready)"
         if ($status.missing.Count) { Write-Output "Missing: $($status.missing -join ', ')" }
-        Write-Output "Recommended MACO: $($status.recommended_maco)"
+        Write-Output "Recommended MARS: $($status.recommended_maco)"
         Write-Output "Workbench prepared: $($status.workbench_prepared)"
         if ($status.machine_global.tmpfs_warning) { Write-Output 'Warning: machine-global state/root uses /run/user and is not persistent.' }
     }

@@ -183,13 +183,22 @@ def probe_user_manager(uid=None, euid=None, run=command,
 
 
 def maco_candidates(home, store=Path('/nix/store')):
-    direct = [home / '.local/bin/maco', home / '.nix-profile/bin/maco',
+    direct = [home / '.local/bin/mars', home / '.nix-profile/bin/mars',
+              Path('/usr/local/bin/mars'), Path('/usr/bin/mars'),
+              Path('/nix/var/nix/profiles/default/bin/mars'),
+              home / '.local/bin/maco', home / '.nix-profile/bin/maco',
               Path('/usr/local/bin/maco'), Path('/usr/bin/maco'),
               Path('/nix/var/nix/profiles/default/bin/maco')]
     # Deterministic store scan, with no more than 32 executable probes.
     try:
-        store_paths = sorted(list(store.glob('*-mars-*/bin/maco')) +
-                             list(store.glob('*-maco-*/bin/maco')), reverse=True)[:32]
+        binaries = {path for package in ('mars', 'maco') for binary in ('mars', 'maco')
+                    for path in store.glob('*-' + package + '-*/bin/' + binary)
+                    if not path.parent.parent.name.endswith('.drv')
+                    and path.parent.parent.is_dir() and path.is_file()
+                    and os.access(path, os.X_OK)}
+        store_paths = sorted(binaries, key=lambda p: (str(p.parent.parent),
+                                                     1 if p.name == 'mars' else 0),
+                             reverse=True)[:32]
     except OSError:
         store_paths = []
     return direct + store_paths
@@ -341,7 +350,7 @@ def install_maco_binary(source, destination, expected_sha256, replace_existing=F
             unchanged = digest_stream(stream)[1] == expected_sha256.lower()
         if unchanged and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o755:
             return False
-        require(replace_existing, 'Existing MACO requires --replace-existing-maco')
+        require(replace_existing, 'Existing MARS requires --replace-existing-mars (legacy --replace-existing-maco)')
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.maco-install-', dir=str(destination.parent))
     try:
@@ -452,7 +461,7 @@ def apply_root(args):
     # Verify supplied payloads before any mutation.
     receipt = verify_runtime_closure(args.runtime_closure) if args.runtime_closure else None
     if args.maco_binary:
-        require(bool(args.maco_sha256) and SHA256.fullmatch(args.maco_sha256), '--maco-sha256 is required')
+        require(bool(args.maco_sha256) and SHA256.fullmatch(args.maco_sha256), '--mars-sha256 (or --maco-sha256) is required')
         with open_regular(args.maco_binary) as stream:
             require(digest_stream(stream)[1] == args.maco_sha256.lower(), 'MACO SHA-256 mismatch')
     changed = merge_wsl_conf_file('/etc/wsl.conf')
@@ -498,14 +507,21 @@ def apply_root(args):
                 pass
         require(nix_store is not None, 'Install Nix through its reviewed installation route before importing a closure')
         import_runtime_closure(args.runtime_closure, receipt, nix_store, env)
-        binary = trusted_executable(Path(receipt['maco_root']) / 'bin/maco', {0})
-        with open_regular(binary) as stream:
+        maco_binary = trusted_executable(Path(receipt['maco_root']) / 'bin/maco', {0})
+        with open_regular(maco_binary) as stream:
             require(digest_stream(stream)[1] == receipt['binary_sha256'].lower(), 'Imported MACO binary hash mismatch')
-        result['imported_maco'] = str(binary)
+        result['imported_maco'] = str(maco_binary)
+        mars_binary = Path(receipt['maco_root']) / 'bin/mars'
+        if os.path.lexists(mars_binary):
+            try:
+                trusted_executable(mars_binary, {0})
+                result['imported_maco'] = str(mars_binary)
+            except (OSError, ValueError):
+                pass
     if args.maco_binary:
         # Installation parents are root custody, independent of user repos/configuration.
         parent = root_directory('/usr/local/bin')
-        if install_maco_binary(args.maco_binary, parent / 'maco', args.maco_sha256, args.replace_existing_maco):
+        if install_maco_binary(args.maco_binary, parent / 'mars', args.maco_sha256, args.replace_existing_maco):
             result['changed'].append('maco')
     return result
 
@@ -518,9 +534,10 @@ def main(argv=None):
     modes.add_argument('--apply-root', action='store_true')
     parser.add_argument('--user')
     parser.add_argument('--runtime-closure')
-    parser.add_argument('--maco-binary')
-    parser.add_argument('--maco-sha256')
-    parser.add_argument('--replace-existing-maco', action='store_true')
+    parser.add_argument('--mars-binary', '--maco-binary', dest='maco_binary')
+    parser.add_argument('--mars-sha256', '--maco-sha256', dest='maco_sha256')
+    parser.add_argument('--replace-existing-mars', '--replace-existing-maco',
+                        dest='replace_existing_maco', action='store_true')
     parser.add_argument('--skip-apt', action='store_true')
     args = parser.parse_args(argv)
     try:

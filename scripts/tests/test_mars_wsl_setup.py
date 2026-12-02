@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 
 SPEC = importlib.util.spec_from_file_location('maco_wsl_bootstrap',
-    Path(__file__).resolve().parents[1] / 'maco-wsl-bootstrap.py')
+    Path(__file__).resolve().parents[1] / 'mars-wsl-bootstrap.py')
 BOOT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(BOOT)
 
@@ -197,6 +197,69 @@ class ClosureTests(TemporaryTests):
         with self.assertRaises(subprocess.CalledProcessError):
             self.import_closure(run)
         self.assertEqual(list(self.base.glob('maco-closure-*')), [])
+
+
+class ApplyBinaryTests(TemporaryTests):
+    def apply(self, closure=False, mars='trusted', wrong_hash=False, install=False):
+        # Inject privileged operations; validate bytes and selection using local fixtures.
+        root = self.base / 'runtime'
+        (root / 'bin').mkdir(parents=True)
+        legacy = root / 'bin/maco'
+        legacy.write_bytes(b'legacy closure executable')
+        primary = root / 'bin/mars'
+        if mars != 'absent':
+            primary.write_bytes(b'primary closure executable')
+        receipt = {'maco_root': str(root), 'binary_sha256':
+                   '0' * 64 if wrong_hash else hashlib.sha256(legacy.read_bytes()).hexdigest()}
+        args = SimpleNamespace(user='operator', runtime_closure='closure' if closure else None,
+            maco_binary=legacy if install else None, maco_sha256=receipt['binary_sha256'],
+            replace_existing_maco=False, skip_apt=True)
+        user = SimpleNamespace(pw_uid=1000, pw_name='operator')
+        pwd = SimpleNamespace(getpwnam=lambda name: user)
+        def validate(path, owners):
+            self.assertEqual(owners, {0})
+            if Path(path) == primary and mars == 'untrusted':
+                raise BOOT.Refusal('Untrusted primary executable')
+            if Path(path) == primary and mars == 'symlink':
+                return legacy
+            return Path(path)
+        with patch.dict(sys.modules, {'pwd': pwd}), \
+                patch.object(BOOT.os, 'geteuid', return_value=0, create=True), \
+                patch.object(BOOT, 'verify_runtime_closure', return_value=receipt), \
+                patch.object(BOOT, 'merge_wsl_conf_file', return_value=False), \
+                patch.object(BOOT, 'systemd_pid1_active', return_value=True), \
+                patch.object(BOOT, 'trusted_executable', side_effect=validate), \
+                patch.object(BOOT, 'try_command', return_value='yes'), \
+                patch.object(BOOT, 'import_runtime_closure') as imported, \
+                patch.object(BOOT, 'root_directory', return_value=self.base), \
+                patch.object(BOOT, 'install_maco_binary', return_value=True) as installed:
+            result = BOOT.apply_root(args)
+            if closure:
+                imported.assert_called_once()
+                self.assertEqual(result['imported_maco'], str(primary if mars in ('trusted', 'symlink') else legacy))
+            if install:
+                self.assertEqual(installed.call_args.args,
+                    (legacy, self.base / 'mars', receipt['binary_sha256'], False))
+            return result
+
+    def test_closure_prefers_trusted_mars_but_hashes_legacy_binary(self):
+        self.apply(closure=True)
+
+    def test_trusted_mars_alias_is_reported_by_its_entry_path(self):
+        self.apply(closure=True, mars='symlink')
+
+    def test_legacy_only_closure_remains_supported(self):
+        self.apply(closure=True, mars='absent')
+
+    def test_untrusted_primary_keeps_verified_legacy_binary(self):
+        self.apply(closure=True, mars='untrusted')
+
+    def test_bad_legacy_receipt_is_refused_even_when_mars_exists(self):
+        with self.assertRaisesRegex(BOOT.Refusal, 'hash mismatch'):
+            self.apply(closure=True, wrong_hash=True)
+
+    def test_explicit_binary_installs_as_mars(self):
+        self.apply(install=True)
 
 
 class ConfigFileTests(TemporaryTests):
@@ -518,6 +581,26 @@ class InspectionTests(TemporaryTests):
         self.modes[store] = stat.S_IFREG | 0o755
         self.assertEqual(self.inspect([self.binary, store])['recommended_maco'], str(self.binary))
 
+    def test_store_legacy_binary_is_recommended_with_unusable_mars_sibling(self):
+        directory = self.base / 'fixture-mars-0.4.0/bin'
+        directory.mkdir(parents=True)
+        mars, maco = directory / 'mars', directory / 'maco'
+        for path in (mars, maco):
+            path.write_bytes(b'executable fixture')
+            path.chmod(0o755)
+        self.modes[maco] = stat.S_IFREG | 0o755
+        for mode in (0o644, 0o777):
+            with self.subTest(mode=oct(mode)):
+                self.calls.clear()
+                self.modes[mars] = stat.S_IFREG | mode
+                # Model Linux execute permissions even on Windows fixture files.
+                with patch.object(BOOT.os, 'access', side_effect=lambda path, access:
+                                  bool(self.modes.get(Path(path), 0) & 0o111)):
+                    candidates = BOOT.maco_candidates(self.home, store=self.base)
+                self.assertEqual(candidates[10:], [maco] if mode == 0o644 else [mars, maco])
+                self.assertEqual(self.inspect(candidates)['recommended_maco'], str(maco))
+                self.assertFalse(any(call[0][0] == str(mars) for call in self.calls))
+
     def test_timeout_is_reported_as_missing(self):
         self.execute = lambda *args, **kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired('fixture', 10))
         result = self.inspect()
@@ -671,24 +754,92 @@ class UserManagerProbeTests(unittest.TestCase):
 
 
 class CandidateTests(TemporaryTests):
+    def setUp(self):
+        super().setUp()
+        self.execute_modes = {}
+        # Windows does not expose Unix execute bits through os.access.
+        access = patch.object(BOOT.os, 'access', side_effect=lambda path, mode:
+                              bool(self.execute_modes.get(Path(path), 0) & 0o111))
+        access.start()
+        self.addCleanup(access.stop)
+
+    def binary(self, relative, mode=0o755):
+        path = self.base / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'executable fixture')
+        path.chmod(mode)
+        self.execute_modes[path] = mode
+        return path
+
     def test_mars_only_store_package_is_discovered(self):
-        path = self.base / 'fixture-mars-0.4.0/bin/maco'
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b'maco')
-        self.assertEqual(BOOT.maco_candidates(self.base, store=self.base)[5:], [path])
+        path = self.binary('fixture-mars-0.4.0/bin/maco')
+        self.assertEqual(BOOT.maco_candidates(self.base, store=self.base)[10:], [path])
 
     def test_store_probe_cap_and_order(self):
         store_paths = []
         for index in range(40):
             package = 'mars' if index % 2 else 'maco'
-            path = self.base / ('%02d-%s-fixture/bin/maco' % (index, package))
-            path.parent.mkdir(parents=True)
-            path.write_bytes(b'maco')
+            path = self.binary('%02d-%s-fixture/bin/maco' % (index, package))
             store_paths.append(path)
         paths = BOOT.maco_candidates(self.base, store=self.base)
-        self.assertEqual(len(paths), 37)
-        self.assertEqual(paths[5:], sorted(store_paths, reverse=True)[:32])
-        self.assertEqual(paths[0], self.base / '.local/bin/maco')
+        self.assertEqual(len(paths), 42)
+        self.assertEqual(paths[10:], sorted(store_paths, reverse=True)[:32])
+        self.assertEqual(paths[0], self.base / '.local/bin/mars')
+
+
+    def test_fixed_candidates_prefer_mars_before_legacy_maco(self):
+        paths = BOOT.maco_candidates(self.base, store=self.base)
+        expected = [self.base / '.local/bin/mars', self.base / '.nix-profile/bin/mars',
+                    Path('/usr/local/bin/mars'), Path('/usr/bin/mars'),
+                    Path('/nix/var/nix/profiles/default/bin/mars')]
+        self.assertEqual(paths[:5], expected)
+        self.assertEqual(paths[5:10], [path.with_name('maco') for path in expected])
+
+    def test_store_prefers_mars_in_either_package_name(self):
+        expected = []
+        for package in ('mars', 'maco'):
+            for name in ('mars', 'maco'):
+                expected.append(self.binary('fixture-' + package + '-0.4.0/bin/' + name))
+        paths = BOOT.maco_candidates(self.base, store=self.base)[10:]
+        self.assertEqual(paths, sorted(expected, key=lambda p:
+                         (str(p.parent.parent), 1 if p.name == 'mars' else 0), reverse=True))
+
+    def test_derivation_files_and_non_executables_do_not_consume_store_cap(self):
+        for index in range(40):
+            (self.base / ('zz%02d-mars-fixture.drv' % index)).write_bytes(b'derivation')
+            self.binary('zz%02d-maco-fixture/bin/mars' % index, mode=0o644)
+        self.binary('zz-mars-fixture.drv/bin/mars')
+        (self.base / 'zz-mars-directory/bin/mars').mkdir(parents=True)
+        for binary in ('mars', 'maco'):
+            with self.subTest(binary=binary):
+                valid = self.binary('aa-mars-fixture/bin/' + binary)
+                self.assertEqual(BOOT.maco_candidates(self.base, store=self.base)[10:], [valid])
+                valid.unlink()
+
+    def test_store_cap_counts_both_sibling_binaries(self):
+        expected = []
+        for index in range(20):
+            for binary in ('mars', 'maco'):
+                expected.append(self.binary('%02d-mars-fixture/bin/%s' % (index, binary)))
+        paths = BOOT.maco_candidates(self.base, store=self.base)
+        self.assertEqual(len(paths), 42)
+        self.assertEqual(paths[10:], sorted(expected, key=lambda p:
+                         (str(p.parent.parent), 1 if p.name == 'mars' else 0), reverse=True)[:32])
+
+
+class CliAliasTests(unittest.TestCase):
+    def test_primary_and_legacy_flags_bind_the_same_install_contract(self):
+        for name in ('mars', 'maco'):
+            with self.subTest(name=name), patch.object(BOOT.sys, 'platform', 'linux'), \
+                    patch.object(BOOT, 'apply_root', return_value={'schema': 1}) as apply, \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(BOOT.main(['--apply-root', '--user', 'operator',
+                    '--' + name + '-binary', '/tmp/payload', '--' + name + '-sha256', 'a' * 64,
+                    '--replace-existing-' + name]), 0)
+                args = apply.call_args.args[0]
+                self.assertEqual(args.maco_binary, '/tmp/payload')
+                self.assertEqual(args.maco_sha256, 'a' * 64)
+                self.assertTrue(args.replace_existing_maco)
 
 
 class PowerShellTests(unittest.TestCase):
@@ -697,7 +848,7 @@ class PowerShellTests(unittest.TestCase):
     def run_ps(self, code):
         if not self.shell:
             self.skipTest('PowerShell unavailable')
-        path = str(Path(__file__).resolve().parents[1] / 'maco-wsl-setup.ps1').replace("'", "''")
+        path = str(Path(__file__).resolve().parents[1] / 'mars-wsl-setup.ps1').replace("'", "''")
         # Load function ASTs only: never execute the script's host setup body.
         setup = r"""
 $ErrorActionPreference = 'Stop'
@@ -721,6 +872,16 @@ foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.A
             raise
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
         return result.stdout.decode('utf-8-sig').strip()
+
+    def test_primary_and_legacy_parameter_aliases(self):
+        self.run_ps(r"""
+foreach ($name in @('Mars', 'Maco')) {
+    $parameters = @{ ($name + 'Binary') = 'payload'; ($name + 'Sha256') = 'digest'; ('ReplaceExisting' + $name) = $true }
+    $body = $ast.ParamBlock.Extent.Text + "`n" + '$MarsBinary; $MarsSha256; $ReplaceExistingMars'
+    $values = @(& ([scriptblock]::Create($body)) @parameters)
+    if ($values.Count -ne 3 -or $values[0] -cne 'payload' -or $values[1] -cne 'digest' -or !$values[2]) { throw 'Alias binding changed' }
+}
+""")
 
     def test_conflicting_modes_refused_before_wsl_resolution(self):
         self.run_ps(r"""

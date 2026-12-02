@@ -102,7 +102,8 @@ The application embeds the first-party package builder, preparer, current combin
 service and checked-in SOURCE manifest. No temporary checkout, user PATH change,
 arbitrary executable/flags, account secret, or extra download is needed for GUI
 preparation. MARS itself must already be installed: fixed locations are checked in
-order `~/.local/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`; the preview names
+order `~/.local/bin/mars`, `/usr/local/bin/mars`, `/usr/bin/mars`, then legacy
+`~/.local/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`; the preview names
 the exact selected executable. An existing default machine-global config with one
 runtime root is validated and pinned in place. An ambiguous config requires the
 explicit operator package workflow in [the service guide](../../docs/WORKBENCH_SESSIONS.md).
@@ -121,19 +122,21 @@ systemctl,systemd-run,loginctl}`, a tmpfs (`/run/user/…`) `state_root` in
 `~/.config/maco/machine-global.json`, and whether a prepared Sessions entry
 already exists.
 
-MARS candidates are inspected only at `~/.local/bin/maco`,
+MARS candidates are inspected first at `~/.local/bin/mars`,
+`~/.nix-profile/bin/mars`, `/usr/local/bin/mars`, `/usr/bin/mars`,
+`/nix/var/nix/profiles/default/bin/mars`, then legacy `~/.local/bin/maco`,
 `~/.nix-profile/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`,
 `/nix/var/nix/profiles/default/bin/maco` and up to 32
-`/nix/store/*-{mars,maco}-*/bin/maco`. Symlinks are resolved without executing
-anything; only a physical regular executable named `maco`, owned by root or you,
+`/nix/store/*-{mars,maco}-*/bin/{mars,maco}`. Symlinks are resolved without executing
+anything; only a physical regular executable named `mars` or `maco`, owned by root or you,
 with no group/world write bits and owner-controlled ancestors, is run with
 bounded (10-second) `--version`, `--help`, `supervise run --help` and
 `merge apply --help` under a scrubbed `LC_ALL=C.UTF-8` environment. A candidate
 is compatible when it advertises supervise, machine-global, steer and merge
-preview. **Use detected MACO path** copies the best compatible physical path into
-the optional MACO field and discards any stale preview; it never submits. When
+preview. **Use detected MARS path** copies the best compatible physical path into
+the optional MARS field and discards any stale preview; it never submits. When
 not ready, the panel shows the one-shot Windows host setup command
-`.\maco-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`, targeting the verified
+`.\mars-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`, targeting the verified
 readiness distribution with PowerShell single-quote escaping; run it yourself,
 then check again. The native
 host validates the bounded JSON result (at most 64 candidates and 32 missing
@@ -483,7 +486,7 @@ npm test
 cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features session_
 cargo check --locked --manifest-path src-tauri/Cargo.toml --all-targets
 cargo test --locked --manifest-path src-tauri/Cargo.toml -p coding-agent-manager-desktop
-cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin coding-agent-manager
+cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin mars-workbench
 ```
 
 Frontend tests use mocked Tauri IPC and in-memory browser storage. Native tests
