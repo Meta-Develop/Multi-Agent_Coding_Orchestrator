@@ -124,7 +124,7 @@ already exists.
 MARS candidates are inspected only at `~/.local/bin/maco`,
 `~/.nix-profile/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`,
 `/nix/var/nix/profiles/default/bin/maco` and up to 32
-`/nix/store/*-maco-*/bin/maco`. Symlinks are resolved without executing
+`/nix/store/*-{mars,maco}-*/bin/maco`. Symlinks are resolved without executing
 anything; only a physical regular executable named `maco`, owned by root or you,
 with no group/world write bits and owner-controlled ancestors, is run with
 bounded (10-second) `--version`, `--help`, `supervise run --help` and

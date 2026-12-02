@@ -26,7 +26,7 @@ use crate::envelope_fixtures::{
 };
 use crate::{bound_group, RepositoryFixture};
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
-use multi_agent_coding_orchestrator::{sync_store::SyncStore, worktree::WorktreeCreateOptions};
+use multi_agent_runtime_system::{sync_store::SyncStore, worktree::WorktreeCreateOptions};
 use std::{
     hint::black_box,
     io::Write,

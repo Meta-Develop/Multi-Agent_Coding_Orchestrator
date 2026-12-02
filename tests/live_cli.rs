@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use multi_agent_coding_orchestrator::live_claim::LiveClock;
+use multi_agent_runtime_system::live_claim::LiveClock;
 use serde_json::Value;
 use std::{
     fs,
@@ -8,7 +8,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn parses_old_format_existing_claim_files() -> Result<()> {

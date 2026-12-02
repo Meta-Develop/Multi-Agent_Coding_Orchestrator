@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     executor::ExecutorLimits,
     external_agent::executor::{
         lifecycle::{LifecycleSshClient, OperatorTrust},
@@ -17,8 +17,7 @@ use std::{
 use tempfile::TempDir;
 
 fn skip_without_host_ownership(name: &str) -> bool {
-    multi_agent_coding_orchestrator::containment_probe::skip_if_host_ownership_unavailable(name)
-        .unwrap()
+    multi_agent_runtime_system::containment_probe::skip_if_host_ownership_unavailable(name).unwrap()
 }
 
 struct Fixture {
@@ -501,7 +500,7 @@ fn review_absent_delegation_is_actionable_and_retryable() {
 }
 
 fn cli_dispatch_case(deny_delegation: bool) {
-    use multi_agent_coding_orchestrator::{
+    use multi_agent_runtime_system::{
         external_agent::ExternalAgentCommand,
         supervise::{remote_cli::operator_ssh_hosts, remote_execution::SshDispatchIdentity},
     };

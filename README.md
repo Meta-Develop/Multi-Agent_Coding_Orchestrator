@@ -1,8 +1,8 @@
 # Multi-Agent Runtime System (MARS)
 
 Rust CLI and runtime foundation for local-first multi-agent work across coding,
-research, documents, and operations. The CLI binary remains `maco` during the
-transition.
+research, documents, and operations. The primary CLI is now `mars`; `maco` remains
+available as a compatibility alias during the transition.
 
 The owned [MARS Workbench source](account-manager/) is included with its
 desktop application and a native core build. Its separate lockfiles and

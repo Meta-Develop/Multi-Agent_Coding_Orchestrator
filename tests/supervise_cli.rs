@@ -22,7 +22,7 @@ mod support;
 
 use anyhow::{Context, Result};
 use git2::{Oid, Repository, Signature};
-use multi_agent_coding_orchestrator::supervise::FieldGuideEntrySuggestion;
+use multi_agent_runtime_system::supervise::FieldGuideEntrySuggestion;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -32,7 +32,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -187,11 +187,11 @@ fn selection_only_reports_all_override_failures_without_dispatch() -> Result<()>
         .iter()
         .all(|entry| entry["status"] == "unknown" && entry["eligible_efforts"].is_null()));
     // Supply the exact frozen capability/quality inputs without any live probe.
-    let priors = multi_agent_coding_orchestrator::selection::built_in_prior_dataset()?;
-    let objective = multi_agent_coding_orchestrator::objective_profile::ResolvedObjectiveProfile {
-        profile: multi_agent_coding_orchestrator::objective_profile::default_objective_profile()
+    let priors = multi_agent_runtime_system::selection::built_in_prior_dataset()?;
+    let objective = multi_agent_runtime_system::objective_profile::ResolvedObjectiveProfile {
+        profile: multi_agent_runtime_system::objective_profile::default_objective_profile()
             .binding()?,
-        source: multi_agent_coding_orchestrator::objective_profile::ObjectiveProfileSource::BuiltIn,
+        source: multi_agent_runtime_system::objective_profile::ObjectiveProfileSource::BuiltIn,
     };
     let mut inputs = report["frozen_inputs"].clone();
     for (role, authority) in [

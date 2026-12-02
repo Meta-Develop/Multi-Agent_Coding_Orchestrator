@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn eval_harness_run_v2_emits_v3_machine_readable_local_fake_json() -> Result<()> {
