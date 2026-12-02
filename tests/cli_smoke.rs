@@ -201,8 +201,22 @@ const DOCTOR_CHECK_IDS: [&str; 11] = [
     "launch_configuration",
 ];
 
+const DOCTOR_STORAGE_IDS: [&str; 10] = [
+    "wsl_environment",
+    "repository_mount",
+    "worktree_mount",
+    "drvfs_permissions",
+    "repo_state_location",
+    "filesystem_capabilities",
+    "wsl_root_budget",
+    "lingering_footprints",
+    "worktree_interop",
+    "build_output_location",
+];
+
 fn init_doctor_repo() -> Result<TempDir> {
-    let repo_dir = TempDir::new().context("create doctor repository directory")?;
+    let repo_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .context("create doctor repository directory")?;
     Repository::init(repo_dir.path()).context("init doctor git repository")?;
     Ok(repo_dir)
 }
@@ -234,9 +248,15 @@ fn doctor_json_reports_the_eleven_rows_in_order() -> Result<()> {
     top_level_keys.sort_unstable();
     assert_eq!(
         top_level_keys,
-        ["checks", "has_failures", "schema_version", "scope"]
+        [
+            "checks",
+            "has_failures",
+            "schema_version",
+            "scope",
+            "storage"
+        ]
     );
-    assert_eq!(object["schema_version"], 1);
+    assert_eq!(object["schema_version"], 2);
     assert_eq!(object["scope"], "default_codex_host_prerequisites");
     let has_failures = object["has_failures"]
         .as_bool()
@@ -263,10 +283,62 @@ fn doctor_json_reports_the_eleven_rows_in_order() -> Result<()> {
     for check in checks.iter().skip(6) {
         assert_eq!(check["status"], "WARN");
     }
+    #[cfg(unix)]
     assert_eq!(checks[1]["status"], "PASS");
+    #[cfg(not(unix))]
+    assert_eq!(checks[1]["status"], "FAIL");
+
+    let storage = &report["storage"];
+    assert!(storage["observations"].is_object());
+    let storage_checks = storage["checks"].as_array().context("storage checks")?;
+    assert_eq!(storage_checks.len(), 10);
+    for (row, id) in storage_checks.iter().zip(DOCTOR_STORAGE_IDS) {
+        assert_eq!(row["id"], id);
+        assert!(matches!(
+            row["status"].as_str(),
+            Some("PASS" | "WARN" | "FAIL")
+        ));
+        assert!(row["reason"].is_string());
+        assert!(row["remedy"].is_string());
+    }
+    assert_eq!(
+        storage["has_failures"],
+        storage_checks.iter().any(|c| c["status"] == "FAIL")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let footprints = &storage["observations"]["lingering_footprints"];
+        assert!(footprints["observed_bytes_lower_bound"].is_u64());
+        if footprints["completeness"] == "complete" {
+            assert_eq!(
+                footprints["total_bytes"],
+                footprints["observed_bytes_lower_bound"]
+            );
+        } else {
+            assert!(footprints["total_bytes"].is_null());
+            assert_eq!(storage_checks[7]["status"], "WARN");
+            assert!(storage_checks[7]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("total_bytes=unknown"));
+        }
+        for entry in footprints["entries"]
+            .as_array()
+            .context("footprint entries")?
+        {
+            if entry["completeness"] == "complete" {
+                assert_eq!(entry["total_bytes"], entry["observed_bytes_lower_bound"]);
+            } else {
+                assert!(entry["total_bytes"].is_null());
+            }
+        }
+    }
 
     let any_fail = checks.iter().any(|check| check["status"] == "FAIL");
-    assert_eq!(has_failures, any_fail);
+    assert_eq!(
+        has_failures,
+        any_fail || report["storage"]["has_failures"] == true
+    );
     assert_eq!(output.status.success(), !has_failures);
     Ok(())
 }
@@ -284,7 +356,7 @@ fn doctor_text_report_matches_the_json_rows() -> Result<()> {
     let text_output = run_doctor(repo_dir.path(), false)?;
     let text = String::from_utf8(text_output.stdout).context("decode doctor text report")?;
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 13, "{text}");
+    assert_eq!(lines.len(), 24, "{text}");
     assert_eq!(lines[0], "default Codex host prerequisites");
     for (line, check) in lines[1..=11].iter().zip(checks.iter()) {
         let status = check["status"]
@@ -298,12 +370,25 @@ fn doctor_text_report_matches_the_json_rows() -> Result<()> {
         );
         assert!(line.contains("; remedy: "), "line {line:?} lacks remedy");
     }
+    assert_eq!(lines[12], "storage and WSL diagnostics");
+    let storage_checks = report["storage"]["checks"]
+        .as_array()
+        .context("storage checks")?;
+    for ((line, row), id) in lines[13..23]
+        .iter()
+        .zip(storage_checks)
+        .zip(DOCTOR_STORAGE_IDS)
+    {
+        assert!(line.starts_with(&format!("{} {id}: ", row["status"].as_str().unwrap())));
+        assert!(line.contains("; remedy: "));
+    }
     let failures = checks
         .iter()
+        .chain(storage_checks)
         .filter(|check| check["status"] == "FAIL")
         .count();
     assert_eq!(
-        lines[12],
+        lines[23],
         format!("{failures} FAIL rows; readiness incomplete: WARN rows were not checked")
     );
     Ok(())

@@ -19,6 +19,7 @@ struct Snapshot {
     helpers_available: [bool; STRICT_CONTAINMENT_HELPERS.len()],
     delegated_cgroup: Result<PathBuf, String>,
     runtime_directory: Result<PathBuf, String>,
+    storage: crate::host_storage::StorageReport,
 }
 
 fn collect(repo: &Path) -> Snapshot {
@@ -49,6 +50,7 @@ fn collect(repo: &Path) -> Snapshot {
         helpers_available,
         delegated_cgroup,
         runtime_directory,
+        storage: crate::host_storage::collect(repo),
     }
 }
 
@@ -105,7 +107,7 @@ fn one_line(value: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-enum Status {
+pub(crate) enum Status {
     Pass,
     Warn,
     Fail,
@@ -121,15 +123,15 @@ impl Status {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct Check {
-    id: &'static str,
-    status: Status,
-    reason: String,
-    remedy: &'static str,
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Check {
+    pub(crate) id: &'static str,
+    pub(crate) status: Status,
+    pub(crate) reason: String,
+    pub(crate) remedy: &'static str,
 }
 
-fn check(id: &'static str, status: Status, reason: &str, remedy: &'static str) -> Check {
+pub(crate) fn check(id: &'static str, status: Status, reason: &str, remedy: &'static str) -> Check {
     Check {
         id,
         status,
@@ -165,6 +167,7 @@ struct Report {
     scope: &'static str,
     has_failures: bool,
     checks: Vec<Check>,
+    storage: crate::host_storage::StorageReport,
 }
 
 fn evaluate(snapshot: &Snapshot) -> Report {
@@ -267,16 +270,19 @@ fn evaluate(snapshot: &Snapshot) -> Report {
         checks.push(check(id, Status::Warn, reason, "verify separately"));
     }
     Report {
-        schema_version: 1,
+        schema_version: 2,
         scope: "default_codex_host_prerequisites",
-        has_failures: checks.iter().any(|check| check.status == Status::Fail),
+        has_failures: checks.iter().any(|check| check.status == Status::Fail)
+            || snapshot.storage.has_failures,
         checks,
+        storage: snapshot.storage.clone(),
     }
 }
 
 fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
     if json {
-        serde_json::to_writer(&mut *output, report)?;
+        let encoded = serde_json::to_vec(report)?;
+        output.write_all(&encoded)?;
         writeln!(output)?;
     } else {
         writeln!(output, "default Codex host prerequisites")?;
@@ -290,9 +296,21 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
                 check.remedy
             )?;
         }
+        writeln!(output, "storage and WSL diagnostics")?;
+        for check in &report.storage.checks {
+            writeln!(
+                output,
+                "{} {}: {}; remedy: {}",
+                check.status.as_str(),
+                check.id,
+                check.reason,
+                check.remedy
+            )?;
+        }
         let failures = report
             .checks
             .iter()
+            .chain(&report.storage.checks)
             .filter(|check| check.status == Status::Fail)
             .count();
         writeln!(
@@ -309,7 +327,7 @@ fn write_report(snapshot: &Snapshot, json: bool, output: &mut impl Write) -> Res
     output.flush()?;
     ensure!(
         !report.has_failures,
-        "doctor found failing default Codex host prerequisites"
+        "doctor found failing host prerequisites or storage diagnostics"
     );
     Ok(())
 }
@@ -319,7 +337,7 @@ pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const DOCTOR_IDS: [&str; 11] = [
@@ -344,7 +362,15 @@ mod tests {
             helpers_available: [true; STRICT_CONTAINMENT_HELPERS.len()],
             delegated_cgroup: Ok(PathBuf::from("/sys/fs/cgroup/user.slice/user@1000.service")),
             runtime_directory: Ok(PathBuf::from("/run/user/1000")),
+            storage: crate::host_storage::not_checked(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn evaluate_storage(storage: crate::host_storage::StorageReport) -> impl Serialize {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.storage = storage;
+        evaluate(&snapshot)
     }
 
     #[test]
@@ -413,7 +439,7 @@ mod tests {
             let mut text = Vec::new();
             assert!(write_report(&snapshot, false, &mut text).is_err());
             let text = String::from_utf8(text).unwrap();
-            assert_eq!(text.lines().count(), 13);
+            assert_eq!(text.lines().count(), 24);
             assert!(
                 text.ends_with("1 FAIL rows; readiness incomplete: WARN rows were not checked\n")
             );
@@ -473,19 +499,25 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["checks", "has_failures", "schema_version", "scope"]
+            [
+                "checks",
+                "has_failures",
+                "schema_version",
+                "scope",
+                "storage"
+            ]
         );
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["scope"], "default_codex_host_prerequisites");
         assert_eq!(json["has_failures"], false);
         let mut text = Vec::new();
         write_report(&snapshot, false, &mut text).unwrap();
         let text = String::from_utf8(text).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 13);
+        assert_eq!(lines.len(), 24);
         assert_eq!(lines[0], "default Codex host prerequisites");
         assert_eq!(
-            lines[12],
+            lines[23],
             "0 FAIL rows; readiness incomplete: WARN rows were not checked"
         );
         let checks = json["checks"].as_array().unwrap();
@@ -513,6 +545,25 @@ mod tests {
                 )
             );
         }
+        assert_eq!(lines[12], "storage and WSL diagnostics");
+        let storage = json["storage"]["checks"].as_array().unwrap();
+        assert_eq!(storage.len(), 10);
+        for ((row, id), line) in storage
+            .iter()
+            .zip(crate::host_storage::STORAGE_IDS)
+            .zip(&lines[13..23])
+        {
+            assert_eq!(row["id"], id);
+            assert_eq!(
+                *line,
+                format!(
+                    "{} {id}: {}; remedy: {}",
+                    row["status"].as_str().unwrap(),
+                    row["reason"].as_str().unwrap(),
+                    row["remedy"].as_str().unwrap()
+                )
+            );
+        }
     }
 
     #[test]
@@ -529,11 +580,80 @@ mod tests {
         let mut text = Vec::new();
         assert!(write_report(&snapshot, false, &mut text).is_err());
         let text = String::from_utf8(text).unwrap();
-        assert_eq!(text.lines().count(), 13);
+        assert_eq!(text.lines().count(), 24);
         assert!(!text.contains("second error line"));
         assert!(report
             .checks
             .iter()
             .all(|check| !check.reason.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn doctor_storage_failures_affect_exit_and_escape_reasons() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.storage.checks[3] = check(
+            "drvfs_permissions",
+            Status::Fail,
+            "unsafe\nmode\t",
+            "verify separately",
+        );
+        snapshot.storage.has_failures = true;
+        let report = evaluate(&snapshot);
+        assert!(report.has_failures);
+        assert!(report.checks.iter().all(|c| c.status != Status::Fail));
+        assert_eq!(report.storage.checks[3].reason, "unsafe\\nmode\\t");
+        assert!(write_report(&snapshot, true, &mut Vec::new()).is_err());
+        assert!(write_report(&snapshot, false, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn doctor_run_does_not_modify_repository_entries_contents_or_mtimes() {
+        use std::{collections::BTreeMap, fs, time::SystemTime};
+        type Tree = BTreeMap<PathBuf, (bool, u64, SystemTime, Vec<u8>)>;
+        fn tree(root: &Path, path: &Path, result: &mut Tree) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            result.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                (
+                    metadata.is_dir(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    if metadata.is_file() {
+                        fs::read(path).unwrap()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            );
+            if metadata.is_dir() {
+                for child in fs::read_dir(path).unwrap() {
+                    tree(root, &child.unwrap().path(), result);
+                }
+            }
+        }
+        let temporary = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = temporary.path();
+        {
+            let repo = git2::Repository::init(root).unwrap();
+            fs::write(root.join("tracked.txt"), "unchanged\n").unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("tracked.txt")).unwrap();
+            index.write().unwrap();
+        }
+        fs::create_dir_all(root.join(".git/maco/state")).unwrap();
+        fs::write(root.join(".git/maco/state/unrecovered-journal"), "preserve").unwrap();
+        fs::create_dir_all(root.join(".worktrees/stale")).unwrap();
+        fs::write(root.join(".worktrees/stale/.git"), "gitdir: missing\n").unwrap();
+        let mut before = Tree::new();
+        tree(root, root, &mut before);
+        // Both output modes run even when host prerequisites fail.
+        let _ = run(root, true);
+        let _ = run(root, false);
+        let mut after = Tree::new();
+        tree(root, root, &mut after);
+        assert_eq!(
+            before, after,
+            "doctor must not create locks, initialize state, recover journals or prune worktrees"
+        );
     }
 }
