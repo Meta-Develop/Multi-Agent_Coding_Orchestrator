@@ -480,7 +480,9 @@ fn gate_repository_state_selection(
         let config = path_arg("config").context("inbox workspace configuration is missing")?;
         for repo in inbox::load_workspace_repositories(config)? {
             if repo.enabled {
-                discover_repo(&repo.path)?;
+                if let Ok(discovered) = crate::git_repository::discover(&repo.path) {
+                    common_directories.push(std::fs::canonicalize(discovered.commondir())?);
+                }
             }
         }
     } else if matches!(command.as_slice(), ["scope", "serve"]) {
