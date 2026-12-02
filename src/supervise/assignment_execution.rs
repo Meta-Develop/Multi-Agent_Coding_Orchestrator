@@ -8001,6 +8001,7 @@ fn dispatch_and_collect_parent_auditor(
             || auditor_sandbox_denied
             || auditor_environment_blocked,
     )?;
+    record_review_lens_structural_findings(&lens, &auditor_id, &auditor_report, child_report);
     child_report.audit_reports.push(auditor_report);
     enforce_orchestrator_environment_failure_outcome(child_report);
     Ok(ParentAuditorCollection {
