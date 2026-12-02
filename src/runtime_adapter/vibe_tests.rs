@@ -35,21 +35,27 @@ fn vibe_operator_overrides_keep_only_the_binary() -> anyhow::Result<()> {
 fn vibe_render_binds_two_models_and_refuses_contract_mutation() -> anyhow::Result<()> {
     use crate::runtime_adapter::{LaunchContext, RuntimeAdapterConfig, RuntimeId};
 
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace)?;
+    let prompt = temp.path().join("prompt.md");
+    let output = temp.path().join("last-message.raw");
+    let export = export_directory(&output);
     for model in [MODEL_A, MODEL_B] {
         let config = RuntimeAdapterConfig::defaults(RuntimeId::Vibe);
         let context = LaunchContext {
-            prompt: Path::new("/private/prompt.md"),
+            prompt: &prompt,
             model: Some(model),
             effort: Some("high"),
-            cwd: Path::new("/workspace"),
-            output: Path::new("/private/last-message.raw"),
+            cwd: &workspace,
+            output: &output,
         };
         let launch = config.render(&context)?;
         for pair in [
             ["--model", model],
-            ["--workdir", "/workspace"],
-            ["--prompt-file", "/private/prompt.md"],
-            ["--output-dir", "/private/last-message.raw.vibe-export"],
+            ["--workdir", workspace.to_str().unwrap()],
+            ["--prompt-file", prompt.to_str().unwrap()],
+            ["--output-dir", export.to_str().unwrap()],
         ] {
             assert!(launch.argv.windows(2).any(|window| window == pair));
         }
@@ -68,7 +74,7 @@ fn vibe_render_binds_two_models_and_refuses_contract_mutation() -> anyhow::Resul
 
         // A real existing executable reaches the guard without being spawned.
         let mut uncontained = config;
-        uncontained.binary = Some(PathBuf::from("/bin/sh"));
+        uncontained.binary = Some(std::env::current_exe()?);
         let error = uncontained
             .execute(&context)
             .expect_err("Vibe needs containment");
