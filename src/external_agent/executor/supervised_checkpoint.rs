@@ -41,6 +41,23 @@ struct Process {
 }
 
 impl SupervisedCheckpoint {
+    pub(crate) fn migration_matches_reference(&self, initial: &Self) -> bool {
+        self.binding == initial.binding && self.stage_key == initial.stage_key
+    }
+
+    pub(crate) fn migration_collected_workspace(&self) -> Option<&WorkspaceId> {
+        match &self.state {
+            ResumeState::Collected(process) => Some(&process.session.workspace),
+            ResumeState::Prepared
+            | ResumeState::StageUncertain
+            | ResumeState::Staged(_)
+            | ResumeState::Submitted(_)
+            | ResumeState::Running(_)
+            | ResumeState::Terminal(_)
+            | ResumeState::Cancelled => None,
+        }
+    }
+
     pub(crate) fn may_have_launched(&self) -> bool {
         matches!(
             self.state,

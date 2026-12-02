@@ -230,6 +230,11 @@ pub(crate) fn repository_state_config_path() -> Result<PathBuf> {
 }
 
 pub(crate) fn default_repository_state_selection() -> Result<Option<RepositoryStateSelection>> {
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(selection) = TEST_REPOSITORY_STATE_SELECTION.with(|slot| slot.borrow().clone()) {
+        selection.revalidate()?;
+        return Ok(Some(selection));
+    }
     // A legacy CLI must retain its own default-binding diagnostics, including
     // the routed-literal error context when HOME/XDG are absent.
     if std::env::var_os("XDG_CONFIG_HOME")
@@ -245,6 +250,28 @@ pub(crate) fn default_repository_state_selection() -> Result<Option<RepositorySt
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).context("failed to inspect repository-state configuration"),
     }
+}
+
+// Unit tests inject a scoped authority without changing process HOME/XDG or
+// touching the real account registry. Production selection has no mutable slot.
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_REPOSITORY_STATE_SELECTION: std::cell::RefCell<Option<RepositoryStateSelection>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_test_repository_state_selection<T>(
+    selection: RepositoryStateSelection,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<RepositoryStateSelection>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_REPOSITORY_STATE_SELECTION.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(TEST_REPOSITORY_STATE_SELECTION.with(|slot| slot.replace(Some(selection))));
+    body()
 }
 
 pub(crate) fn repository_state_selection_for_config(

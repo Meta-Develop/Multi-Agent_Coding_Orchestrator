@@ -3525,6 +3525,10 @@ impl RepoCommonLock {
                 repo_root.display()
             )
         })?;
+        // Mutation still reaches private index/staging and payload lifecycle
+        // boundaries that have not migrated with the shared control stores.
+        let selection = crate::repository_state::control_selection(repo.commondir())?;
+        crate::repository_state::ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
         let state_dir = ensure_repo_common_state_directory(&repo)
             .with_context(|| format!("failed to prepare {operation} lock directory"))?;
         let path = state_dir.join(REPOSITORY_MUTATION_LOCK_FILE);
@@ -3614,6 +3618,13 @@ fn open_repo_lock_file(path: &Path) -> Result<fs::File> {
 }
 
 pub(crate) fn ensure_repo_common_state_directory(repo: &Repository) -> Result<PathBuf> {
+    let selection = crate::repository_state::control_selection(repo.commondir())?;
+    if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+        let (root, context) = crate::repository_state::open_shared_control(repo.commondir(), true)?;
+        context.context("external repository-state context is missing")?.revalidate()?;
+        return Ok(root.path().to_path_buf());
+    }
+    crate::repository_state::ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
     let common_dir = repo.commondir();
     validate_managed_directory(common_dir).with_context(|| {
         format!(

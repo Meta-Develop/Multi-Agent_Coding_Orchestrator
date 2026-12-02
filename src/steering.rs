@@ -7,7 +7,7 @@
 
 mod authority;
 mod control_plane;
-mod evidence;
+pub(crate) mod evidence;
 mod plane;
 mod runtime;
 mod types;

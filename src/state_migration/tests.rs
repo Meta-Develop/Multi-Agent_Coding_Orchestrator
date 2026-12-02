@@ -2,6 +2,1050 @@ use super::*;
 use crate::{semantic_coord::SemanticIntentStore, sync::ClaimToken, sync_store::SyncStore};
 use tempfile::TempDir;
 
+#[cfg(all(test, target_os = "linux"))]
+mod external_migration {
+    use super::*;
+    use crate::artifacts::{
+        ArtifactFileDisposition, ArtifactRunReader, ArtifactRunWriter, RunArtifactFamily,
+    };
+    use crate::budget_ledger::WorkspaceBudgetLedger;
+    use crate::machine_global::{
+        with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+    };
+    use crate::repository_state::RepositoryStateContext;
+    use serde_json::Value;
+
+    struct Fixture {
+        _temp: TempDir,
+        path: PathBuf,
+        source: SafeRoot,
+        selection: RepositoryStateSelection,
+    }
+
+    impl Fixture {
+        fn raw() -> Result<Option<Self>> {
+            let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+                return Ok(None);
+            };
+            let base = fs::canonicalize(temp.path())?;
+            let path = base.join("repo");
+            let repo = Repository::init(&path)?;
+            let source = SafeRoot::open_or_create(repo.commondir().join("maco/state"))?;
+            let binding = expected_bindings_for(&path).repository_state;
+            let mut claims = LegacyClaimsState {
+                version: 2,
+                checksum: String::new(),
+                repository: binding,
+                next_token: 2,
+                claims: vec![PathClaim {
+                    token: ClaimToken::from_u64(1),
+                    agent_id: "legacy-owner".into(),
+                    paths: vec![PathBuf::from("src")],
+                }],
+            };
+            claims.checksum = stable_checksum(&serde_json::to_vec(&(
+                claims.version,
+                &claims.repository,
+                claims.next_token,
+                &claims.claims,
+            ))?);
+            AtomicStateWriter::write_direct(&source, "claims.json", &serde_json::to_vec(&claims)?)?;
+            let control = SafeRoot::open_or_create(base.join("control"))?;
+            let config = base.join("machine-global.json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&MachineGlobalConfig {
+                    version: 1,
+                    state_root: base.join("machine-state"),
+                    repository_state_root: Some(control.path().to_path_buf()),
+                    roots: Vec::new(),
+                })?,
+            )?;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+            let selection = RepositoryStateSelection::load(&config)?
+                .with_test_registry(base.join("registrations"));
+            Ok(Some(Self {
+                _temp: temp,
+                path,
+                source,
+                selection,
+            }))
+        }
+
+        fn run<T>(&self, body: impl FnOnce() -> T) -> T {
+            with_test_repository_state_selection(self.selection.clone(), body)
+        }
+
+        fn legacy_selection(&self) -> Result<RepositoryStateSelection> {
+            let base = self.path.parent().context("fixture parent")?;
+            let config = base.join("legacy-config.json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&MachineGlobalConfig {
+                    version: 1,
+                    state_root: base.join("machine-state"),
+                    repository_state_root: None,
+                    roots: Vec::new(),
+                })?,
+            )?;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+            Ok(RepositoryStateSelection::load(&config)?
+                .with_test_registry(base.join("registrations")))
+        }
+    }
+
+    fn read_only_dry_run(fixture: &Fixture) -> Result<StateMigrationReport> {
+        let root = SafeRoot::open_existing(fixture.path.parent().context("fixture parent")?)?;
+        let before = external::inventory(&root)?;
+        let report = migrate_repository_state(&fixture.path, false);
+        assert_eq!(
+            external::inventory(&root)?,
+            before,
+            "dry-run must not mutate"
+        );
+        report
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HistoryDomain {
+        EffectWal,
+        FollowUp,
+        Messaging,
+        Ssh,
+        Steering,
+        RepairAttempts,
+        PendingRepairs,
+    }
+
+    impl HistoryDomain {
+        const ALL: [Self; 7] = [
+            Self::EffectWal,
+            Self::FollowUp,
+            Self::Messaging,
+            Self::Ssh,
+            Self::Steering,
+            Self::RepairAttempts,
+            Self::PendingRepairs,
+        ];
+
+        fn namespace(self) -> &'static str {
+            match self {
+                Self::EffectWal => crate::effect_wal::EFFECT_WAL_ROOT_NAME,
+                Self::FollowUp => crate::follow_up_queue::GENERATED_FOLLOW_UP_QUEUE_ROOT_NAME,
+                Self::Messaging => "supervisor-messaging-v1",
+                Self::Ssh => "supervised-ssh-v1",
+                Self::Steering => "authenticated-steering-state-v1",
+                Self::RepairAttempts => "inbox-pr-repair-attempts-v1",
+                Self::PendingRepairs => "inbox-pr-repair-pending-v1",
+            }
+        }
+
+        fn imported_fault(self) -> external::ExternalFault {
+            match self {
+                Self::EffectWal => external::ExternalFault::EffectWalImported,
+                Self::FollowUp => external::ExternalFault::FollowUpImported,
+                Self::Messaging => external::ExternalFault::MessagingImported,
+                Self::Ssh => external::ExternalFault::SshImported,
+                Self::Steering => external::ExternalFault::SteeringImported,
+                Self::RepairAttempts => external::ExternalFault::RepairAttemptsImported,
+                Self::PendingRepairs => external::ExternalFault::PendingRepairsImported,
+            }
+        }
+
+        fn seed(self, fixture: &Fixture) -> Result<PathBuf> {
+            let selection = fixture.legacy_selection()?;
+            with_test_repository_state_selection(selection, || -> Result<PathBuf> {
+                match self {
+                    Self::EffectWal => {
+                        let mut wal = crate::effect_wal::DefaultEffectWal::create_planned(
+                            repository_auth_writer(&fixture.path)?.into_authenticator()?,
+                            "external-history",
+                            "effect",
+                            &serde_json::json!({"intent": "keep"}),
+                        )?;
+                        wal.started("effect", &true)?;
+                        wal.observed("effect", &true)?;
+                        wal.completed("effect", &true)?;
+                        Ok(fixture
+                            .source
+                            .path()
+                            .join(self.namespace())
+                            .join(&wal.identity().run_id)
+                            .join("00000000000000000001.json"))
+                    }
+                    Self::FollowUp => {
+                        let (instance, _) =
+                            crate::follow_up_queue::seed_migration_test_queue(&fixture.path)?;
+                        Ok(fixture
+                            .source
+                            .path()
+                            .join(self.namespace())
+                            .join(instance)
+                            .join("00000000000000000001.json"))
+                    }
+                    Self::Messaging => {
+                        crate::supervise::messaging_bridge::seed_migration_test_history(
+                            &fixture.path,
+                        )
+                    }
+                    Self::Ssh => crate::supervise::remote_execution::seed_migration_test_history(
+                        &fixture.path,
+                    ),
+                    Self::Steering => {
+                        crate::steering::evidence::seed_migration_test_history(&fixture.path)
+                    }
+                    Self::RepairAttempts => {
+                        crate::inbox::repair_attempts::seed_migration_test_history(&fixture.path)
+                    }
+                    Self::PendingRepairs => {
+                        crate::inbox::review_repair_flow::seed_migration_test_history(&fixture.path)
+                    }
+                }
+            })
+        }
+
+        fn verify(self, path: &Path) -> Result<()> {
+            match self {
+                Self::EffectWal => {
+                    let wal = crate::effect_wal::DefaultEffectWal::open_instance(
+                        repository_authenticator_key_only(path)?,
+                        "external-history",
+                    )?;
+                    assert_eq!(
+                        wal.phase("effect"),
+                        Some(crate::effect_wal::EffectPhase::Completed)
+                    );
+                    assert_eq!(wal.events().len(), 4);
+                }
+                Self::FollowUp => {
+                    let queue = crate::follow_up_queue::GeneratedFollowUpQueue::open_existing_for_source_execution(
+                        repository_authenticator_key_only(path)?, "source-external-migration", &"1".repeat(64),
+                    )?.context("migrated follow-up queue")?;
+                    assert_eq!(queue.snapshot().items().len(), 1);
+                    assert!(queue.snapshot().items().values().all(|item| item.phase()
+                        == crate::follow_up_queue::GeneratedFollowUpQueuePhase::DispatchStarted));
+                }
+                Self::Messaging => {
+                    crate::supervise::messaging_bridge::verify_migration_test_history(path)?
+                }
+                Self::Ssh => {
+                    crate::supervise::remote_execution::verify_migration_test_history(path)?
+                }
+                Self::Steering => crate::steering::evidence::verify_migration_test_history(path)?,
+                Self::RepairAttempts => {
+                    crate::inbox::repair_attempts::verify_migration_test_history(path)?
+                }
+                Self::PendingRepairs => {
+                    crate::inbox::review_repair_flow::verify_migration_test_history(path)?
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn history_record(root: PathBuf, messaging: bool) -> Result<PathBuf> {
+        let wanted = if messaging {
+            "messaging.jsonl"
+        } else {
+            "00000000000000000001.json"
+        };
+        let mut pending = vec![SafeRoot::open_existing(root)?];
+        let mut count = 0_usize;
+        while let Some(root) = pending.pop() {
+            for name in root.direct_child_names_bounded(4096)? {
+                count += 1;
+                assert!(count <= 4096, "bounded history fixture");
+                let path = root.direct_child(&name)?;
+                if name == wanted {
+                    return Ok(path);
+                }
+                if fs::symlink_metadata(&path)?.is_dir() {
+                    pending.push(SafeRoot::open_existing(path)?);
+                }
+            }
+        }
+        bail!("history fixture has no authenticated record")
+    }
+
+    #[test]
+    fn history_domains_rebind_external_epochs_and_resume_after_import_and_retirement() -> Result<()>
+    {
+        for domain in HistoryDomain::ALL {
+            for point in [
+                domain.imported_fault(),
+                external::ExternalFault::Receipt,
+                external::ExternalFault::Retired,
+            ] {
+                let Some(fixture) = Fixture::raw()? else {
+                    return Ok(());
+                };
+                domain.seed(&fixture)?;
+                let source_binding = source_binding(&fixture)?;
+                fixture.run(|| -> Result<()> {
+                    let before = external::inventory(&fixture.source)?;
+                    assert_eq!(
+                        migrate_repository_state(&fixture.path, false)?.status,
+                        StateMigrationStatus::Ready
+                    );
+                    assert_eq!(external::inventory(&fixture.source)?, before);
+                    external::set_fault(point);
+                    assert!(
+                        migrate_repository_state(&fixture.path, true).is_err(),
+                        "{domain:?} {point:?}"
+                    );
+                    assert_eq!(
+                        read_only_dry_run(&fixture)?.status,
+                        StateMigrationStatus::Ready
+                    );
+                    let repo = crate::git_repository::open(&fixture.path)?;
+                    assert!(
+                        crate::repository_state::RepositoryStateContext::open_existing(&repo, None)
+                            .is_err()
+                    );
+                    assert_eq!(
+                        migrate_repository_state(&fixture.path, true)?.status,
+                        StateMigrationStatus::Applied
+                    );
+                    let target = repository_authenticator_key_only(&fixture.path)?;
+                    assert_ne!(target.binding().key_identity, source_binding.key_identity);
+                    assert_ne!(target.binding().repository_id, source_binding.repository_id);
+                    domain.verify(&fixture.path)?;
+                    assert_eq!(
+                        migrate_repository_state(&fixture.path, true)?.status,
+                        StateMigrationStatus::AlreadyApplied
+                    );
+                    domain.verify(&fixture.path)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn source_binding(fixture: &Fixture) -> Result<RepositoryAuthBinding> {
+        Ok(RepositoryAuthenticator::open_migration_source(
+            crate::git_repository::open(&fixture.path)?.commondir(),
+            fixture.source.path(),
+        )?
+        .binding()
+        .clone())
+    }
+
+    struct FinalizedRun {
+        family: RunArtifactFamily,
+        id: crate::orchestrator::RunId,
+        marker: PathBuf,
+        original: Vec<u8>,
+    }
+
+    fn finalized_runs(fixture: &Fixture) -> Result<Vec<FinalizedRun>> {
+        with_test_repository_state_selection(fixture.legacy_selection()?, || {
+            // Exercise reopening an existing ledger as well as marker preflight.
+            drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+            let mut runs = Vec::new();
+            for family in [RunArtifactFamily::Autopilot, RunArtifactFamily::Inbox] {
+                let id = crate::orchestrator::RunId::new(format!(
+                    "finalized-migration-{}",
+                    family.label()
+                ))?;
+                let mut writer = ArtifactRunWriter::reserve(
+                    &fixture.path,
+                    family,
+                    id.clone(),
+                    "migration-regression",
+                )?;
+                let report = family.final_report_relative_path();
+                writer.write_json(
+                    &report,
+                    &serde_json::json!({"status": "complete"}),
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+                let marker = writer.run_dir().join(".maco-artifact-final.json");
+                writer.finalize(&report, false)?;
+                ArtifactRunReader::open(&fixture.path, family, &id)?;
+                runs.push(FinalizedRun {
+                    family,
+                    id,
+                    original: fs::read(&marker)?,
+                    marker,
+                });
+            }
+            Ok(runs)
+        })
+    }
+
+    #[test]
+    fn finalized_artifacts_rebind_before_retirement_and_allow_budget_ledger_reopen() -> Result<()> {
+        for point in [
+            None,
+            Some(external::ExternalFault::ArtifactFinalization),
+            Some(external::ExternalFault::Receipt),
+            Some(external::ExternalFault::Retired),
+        ] {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            let runs = finalized_runs(&fixture)?;
+            let old_binding = source_binding(&fixture)?;
+            fixture.run(|| -> Result<()> {
+                let before = external::inventory(&fixture.source)?;
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, false)?.status,
+                    StateMigrationStatus::Ready
+                );
+                assert_eq!(external::inventory(&fixture.source)?, before);
+                for run in &runs {
+                    assert_eq!(fs::read(&run.marker)?, run.original);
+                }
+                if let Some(point) = point {
+                    external::set_fault(point);
+                    assert!(migrate_repository_state(&fixture.path, true).is_err());
+                    assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
+                    if point == external::ExternalFault::ArtifactFinalization {
+                        // The per-marker fault leaves a genuinely mixed epoch.
+                        let changed = runs
+                            .iter()
+                            .map(|run| fs::read(&run.marker).map(|bytes| bytes != run.original))
+                            .collect::<std::io::Result<Vec<_>>>()?;
+                        assert_eq!(changed.iter().filter(|changed| **changed).count(), 1);
+                    }
+                    assert_eq!(
+                        read_only_dry_run(&fixture)?.status,
+                        StateMigrationStatus::Ready
+                    );
+                }
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, true)?.status,
+                    StateMigrationStatus::Applied
+                );
+                assert!(!fixture.source.path().exists());
+                let target = repository_authenticator_key_only(&fixture.path)?;
+                assert_ne!(old_binding.repository_id, target.binding().repository_id);
+                assert_ne!(old_binding.key_identity, target.binding().key_identity);
+                drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+                let mut rebound = Vec::new();
+                for run in &runs {
+                    let reader = ArtifactRunReader::open(&fixture.path, run.family, &run.id)?;
+                    assert_eq!(
+                        reader.finalization().mac_key_id,
+                        target.binding().repository_id
+                    );
+                    assert_eq!(
+                        reader.finalization().mac_key_identity,
+                        target.binding().key_identity
+                    );
+                    let mut original: Value = serde_json::from_slice(&run.original)?;
+                    let bytes = fs::read(&run.marker)?;
+                    let mut migrated: Value = serde_json::from_slice(&bytes)?;
+                    for field in ["mac_key_id", "mac_key_identity", "checksum", "hmac_sha256"] {
+                        original
+                            .as_object_mut()
+                            .context("original marker")?
+                            .remove(field);
+                        migrated
+                            .as_object_mut()
+                            .context("migrated marker")?
+                            .remove(field);
+                    }
+                    assert_eq!(original, migrated, "finalized evidence must be preserved");
+                    rebound.push(bytes);
+                }
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, true)?.status,
+                    StateMigrationStatus::AlreadyApplied
+                );
+                for (run, bytes) in runs.iter().zip(rebound) {
+                    assert_eq!(fs::read(&run.marker)?, bytes);
+                }
+                drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finalized_artifact_migration_rejects_tampered_source_and_target_markers() -> Result<()> {
+        for point in [
+            None,
+            Some(external::ExternalFault::ArtifactFinalization),
+            Some(external::ExternalFault::Retired),
+            Some(external::ExternalFault::Receipt),
+        ] {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            let runs = finalized_runs(&fixture)?;
+            fixture.run(|| -> Result<()> {
+                if let Some(point) = point {
+                    external::set_fault(point);
+                    assert!(migrate_repository_state(&fixture.path, true).is_err());
+                }
+                // Alter only the MAC: the existing structural checksum remains
+                // valid, so rejecting this requires real authentication.
+                let marker = &runs[0].marker;
+                let mut forged: Value = serde_json::from_slice(&fs::read(marker)?)?;
+                forged["hmac_sha256"] = Value::String("0".repeat(64));
+                let bytes = serde_json::to_vec_pretty(&forged)?;
+                fs::write(marker, &bytes)?;
+                assert!(read_only_dry_run(&fixture).is_err());
+                if point.is_none() {
+                    assert!(!fixture.selection.registry_path()?.exists());
+                }
+                assert!(migrate_repository_state(&fixture.path, true).is_err());
+                assert_eq!(fs::read(marker)?, bytes, "never re-sign an invalid marker");
+                assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
+                let repo = crate::git_repository::open(&fixture.path)?;
+                assert!(RepositoryStateContext::open_existing(&repo, None).is_err());
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completed_artifact_migration_preserves_marker_tamper_rejection() -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let runs = finalized_runs(&fixture)?;
+        fixture.run(|| -> Result<()> {
+            migrate_repository_state(&fixture.path, true)?;
+            drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+            let mut forged: Value = serde_json::from_slice(&fs::read(&runs[0].marker)?)?;
+            forged["hmac_sha256"] = Value::String("0".repeat(64));
+            fs::write(&runs[0].marker, serde_json::to_vec_pretty(&forged)?)?;
+            assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            assert!(ArtifactRunReader::open(&fixture.path, runs[0].family, &runs[0].id).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn initialization_only_budget_migrates_without_writing_the_source() -> Result<()> {
+        use crate::budget_ledger::WorkspaceBudgetLedger;
+
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        with_test_repository_state_selection(fixture.legacy_selection()?, || {
+            WorkspaceBudgetLedger::open_or_create(&fixture.path).map(drop)
+        })?;
+        let instance = fixture
+            .source
+            .path()
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .join("workspace");
+        // This is the ordinary base-format fixture: only the instance lock,
+        // with no synthetic first record, head, or new-format empty marker.
+        assert!(instance.join(".budget-ledger.lock").is_file());
+        assert_eq!(fs::read_dir(&instance)?.count(), 1);
+        fixture.run(|| -> Result<()> {
+            let before = external::inventory(&fixture.source)?;
+            assert_eq!(
+                migrate_repository_state(&fixture.path, false)?.status,
+                StateMigrationStatus::Ready
+            );
+            assert_eq!(external::inventory(&fixture.source)?, before);
+            assert!(!fixture.selection.registry_path()?.exists());
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            let retired = SafeRoot::open_existing(
+                fixture
+                    .source
+                    .path()
+                    .with_file_name("state-retired-external-v1"),
+            )?;
+            assert_eq!(external::inventory(&retired)?, before);
+            for apply in [false, true] {
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, apply)?.status,
+                    StateMigrationStatus::AlreadyApplied
+                );
+            }
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&fixture.path)?;
+            assert_eq!(ledger.usage_in_window(60, 100)?.tokens, 0);
+            ledger.record_consumption("after-migration", 7, None, 100)?;
+            drop(ledger);
+            assert_eq!(
+                WorkspaceBudgetLedger::open_or_create(&fixture.path)?
+                    .usage_in_window(60, 100)?
+                    .tokens,
+                7
+            );
+            assert_eq!(external::inventory(&retired)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn budget_empty_export_rejects_publication_residue_and_invalid_authentication() -> Result<()> {
+        use crate::budget_ledger::WorkspaceBudgetLedger;
+
+        for damage in [
+            "deleted-first",
+            "deleted-tail",
+            "deleted-records",
+            "truncated-record",
+            "missing-head",
+            "record-temp",
+            "head-temp",
+            "missing-lock",
+            "invalid-epoch",
+        ] {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            with_test_repository_state_selection(fixture.legacy_selection()?, || -> Result<()> {
+                let mut ledger = WorkspaceBudgetLedger::open_or_create(&fixture.path)?;
+                if matches!(
+                    damage,
+                    "deleted-first"
+                        | "deleted-tail"
+                        | "deleted-records"
+                        | "truncated-record"
+                        | "missing-head"
+                ) {
+                    ledger.record_consumption("before-migration", 3, None, 100)?;
+                    ledger.record_consumption("before-migration", 4, None, 101)?;
+                }
+                Ok(())
+            })?;
+            let instance = SafeRoot::open_existing(
+                fixture
+                    .source
+                    .path()
+                    .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+                    .join("workspace"),
+            )?;
+            let first = instance.direct_child("00000000000000000001.json")?;
+            let last = instance.direct_child("00000000000000000002.json")?;
+            match damage {
+                "deleted-first" => fs::remove_file(first)?,
+                "deleted-tail" => fs::remove_file(last)?,
+                "deleted-records" => {
+                    fs::remove_file(first)?;
+                    fs::remove_file(last)?;
+                }
+                "truncated-record" => fs::write(first, b"{")?,
+                "missing-head" => fs::remove_file(instance.direct_child(".head.json")?)?,
+                "record-temp" => AtomicStateWriter::write_direct(
+                    &instance,
+                    &format!(".record-00000000000000000001-{}.tmp", "a".repeat(64)),
+                    b"unpublished",
+                )?,
+                "head-temp" => AtomicStateWriter::write_direct(
+                    &instance,
+                    &format!(".head-{}.tmp", "a".repeat(64)),
+                    b"unpublished",
+                )?,
+                "missing-lock" => fs::remove_file(instance.direct_child(".budget-ledger.lock")?)?,
+                "invalid-epoch" => {
+                    AtomicStateWriter::write_direct(&fixture.source, AUTH_EPOCH_FILE, b"invalid")?
+                }
+                _ => unreachable!(),
+            }
+            fixture.run(|| -> Result<()> {
+                let before = external::inventory(&fixture.source)?;
+                for apply in [false, true] {
+                    assert!(
+                        migrate_repository_state(&fixture.path, apply).is_err(),
+                        "{damage}"
+                    );
+                    assert_eq!(external::inventory(&fixture.source)?, before, "{damage}");
+                    assert!(!fixture.selection.registry_path()?.exists(), "{damage}");
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn messaging_recovers_after_retire_before_completion_with_original_broker_binding() -> Result<()>
+    {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        HistoryDomain::Messaging.seed(&fixture)?;
+        fixture.run(|| -> Result<()> {
+            let before = external::inventory(&fixture.source)?;
+            external::set_fault(external::ExternalFault::Retired);
+            let error = migrate_repository_state(&fixture.path, true).unwrap_err();
+            assert!(error.to_string().contains("after Retired"));
+            assert!(!fixture.source.path().exists());
+            let retired = SafeRoot::open_existing(
+                fixture
+                    .source
+                    .path()
+                    .with_file_name("state-retired-external-v1"),
+            )?;
+            assert_eq!(external::inventory(&retired)?, before);
+            let repository = crate::git_repository::open(&fixture.path)?;
+            assert!(
+                crate::repository_state::RepositoryStateContext::open_existing(
+                    &repository,
+                    Some(&fixture.selection),
+                )
+                .is_err()
+            );
+            assert_eq!(
+                migrate_repository_state(&fixture.path, false)?.status,
+                StateMigrationStatus::Ready
+            );
+            assert_eq!(external::inventory(&retired)?, before);
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            HistoryDomain::Messaging.verify(&fixture.path)?;
+            assert_eq!(external::inventory(&retired)?, before);
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::AlreadyApplied
+            );
+            HistoryDomain::Messaging.verify(&fixture.path)
+        })
+    }
+
+    #[test]
+    fn base_76b33710_worker_inbox_migrates_only_with_its_authenticated_original_binding(
+    ) -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let binding_path = fixture
+            .path
+            .parent()
+            .context("fixture parent")?
+            .join("inbox-binding.json");
+        with_test_repository_state_selection(fixture.legacy_selection()?, || {
+            crate::supervise::messaging_bridge::seed_base_worker_inbox_test_history(
+                &fixture.path,
+                &binding_path,
+            )
+        })?;
+        let binding_bytes = fs::read(&binding_path)?;
+        let original: Value = serde_json::from_slice(&binding_bytes)?;
+        let inbox = fixture.source.path().join("supervisor-messaging-v1");
+        let journal = fs::read_dir(&inbox)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            })
+            .context("base-format inbox journal")?;
+        assert!(!journal.with_extension("binding.json").exists());
+        let journal_bytes = fs::read(&journal)?;
+        let anchor = journal.with_extension("jsonl.tail-anchor");
+        let anchor_bytes = fs::read(&anchor)?;
+        let options = StateMigrationOptions {
+            worker_inbox_bindings: vec![binding_path.clone()],
+            ..StateMigrationOptions::default()
+        };
+        fixture.run(|| -> Result<()> {
+            let before = external::inventory(&fixture.source)?;
+            assert!(migrate_repository_state(&fixture.path, false).is_err());
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            // Workers participate in the derived key but not in the filename:
+            // a plausible locator for the same journal cannot alter authority.
+            let mut wrong = original.clone();
+            wrong["workers"] = serde_json::json!(["foreign"]);
+            fs::write(&binding_path, serde_json::to_vec(&wrong)?)?;
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            wrong["workers"] = serde_json::json!(["worker", "coordinator"]);
+            fs::write(&binding_path, serde_json::to_vec(&wrong)?)?;
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            fs::write(&binding_path, &binding_bytes)?;
+            // The original binding cannot waive chain or anchor verification.
+            fs::write(&journal, b"corrupt")?;
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            fs::write(&journal, &journal_bytes)?;
+            fs::write(&anchor, b"corrupt")?;
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            fs::write(&anchor, &anchor_bytes)?;
+            assert!(!fixture.selection.registry_path()?.exists());
+            assert_eq!(external::inventory(&fixture.source)?, before);
+            assert_eq!(
+                migrate_repository_state_with_options(&fixture.path, false, &options)?.status,
+                StateMigrationStatus::Ready
+            );
+            assert_eq!(external::inventory(&fixture.source)?, before);
+            external::set_fault(external::ExternalFault::Retired);
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            assert_eq!(
+                migrate_repository_state_with_options(&fixture.path, true, &options)?.status,
+                StateMigrationStatus::Applied
+            );
+            HistoryDomain::Messaging.verify(&fixture.path)?;
+            let retired = SafeRoot::open_existing(
+                fixture
+                    .source
+                    .path()
+                    .with_file_name("state-retired-external-v1"),
+            )?;
+            assert_eq!(external::inventory(&retired)?, before);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn history_domains_reject_corruption_and_changed_source_key_without_external_writes(
+    ) -> Result<()> {
+        for domain in HistoryDomain::ALL {
+            for change_key in [false, true] {
+                let Some(fixture) = Fixture::raw()? else {
+                    return Ok(());
+                };
+                let record = domain.seed(&fixture)?;
+                if change_key {
+                    let key = fixture.source.direct_child(AUTH_KEY_FILE)?;
+                    let bytes = fs::read(&key)?;
+                    // Keep the old inode alive to rule out inode reuse.
+                    let old = File::open(&key)?;
+                    fs::remove_file(&key)?;
+                    AtomicStateWriter::write_direct(&fixture.source, AUTH_KEY_FILE, &bytes)?;
+                    let metadata = old.metadata()?;
+                    assert_ne!(
+                        identity_for_path(&key)?,
+                        FileIdentity {
+                            device: metadata.dev(),
+                            file: metadata.ino()
+                        }
+                    );
+                } else {
+                    fs::write(record, b"corrupt authenticated history")?;
+                }
+                fixture.run(|| -> Result<()> {
+                    let before = external::inventory(&fixture.source)?;
+                    for apply in [false, true] {
+                        assert!(
+                            migrate_repository_state(&fixture.path, apply).is_err(),
+                            "{domain:?}"
+                        );
+                        assert_eq!(external::inventory(&fixture.source)?, before);
+                        assert!(!fixture.selection.registry_path()?.exists());
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_domains_reject_source_epoch_record_replay_into_the_external_target() -> Result<()> {
+        for domain in HistoryDomain::ALL {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            let record = domain.seed(&fixture)?;
+            let source_bytes = fs::read(record)?;
+            fixture.run(|| -> Result<()> {
+                migrate_repository_state(&fixture.path, true)?;
+                domain.verify(&fixture.path)?;
+                let auth = repository_authenticator_key_only(&fixture.path)?;
+                let target = history_record(
+                    auth.state_root().direct_child(domain.namespace())?,
+                    matches!(domain, HistoryDomain::Messaging),
+                )?;
+                fs::write(target, &source_bytes)?;
+                assert!(domain.verify(&fixture.path).is_err(), "{domain:?}");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_raw_migration_is_read_only_until_apply_and_idempotent_after_retirement(
+    ) -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        fixture.run(|| -> Result<()> {
+            let before = external::inventory(&fixture.source)?;
+            let ready = migrate_repository_state(&fixture.path, false)?;
+            assert_eq!(ready.status, StateMigrationStatus::Ready);
+            assert_eq!(external::inventory(&fixture.source)?, before);
+            assert!(!fixture.selection.registry_path()?.exists());
+            assert!(
+                fs::read_dir(fixture.selection.root().context("external root")?)?
+                    .next()
+                    .is_none()
+            );
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            assert!(!fixture.source.path().exists());
+            let claims = SyncStore::query_snapshot(&fixture.path)?;
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].agent_id, "legacy-owner");
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::AlreadyApplied
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn external_migration_recovers_each_durable_phase_without_reapplying_snapshots() -> Result<()> {
+        for point in [
+            external::ExternalFault::Established,
+            external::ExternalFault::RetirementSidecar,
+            external::ExternalFault::RetirementMarker,
+            external::ExternalFault::Imported,
+            external::ExternalFault::Receipt,
+            external::ExternalFault::Retired,
+        ] {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            fixture.run(|| -> Result<()> {
+                external::set_fault(point);
+                assert!(migrate_repository_state(&fixture.path, true).is_err());
+                assert_eq!(
+                    read_only_dry_run(&fixture)?.status,
+                    StateMigrationStatus::Ready
+                );
+                let repo = crate::git_repository::open(&fixture.path)?;
+                assert!(
+                    crate::repository_state::RepositoryStateContext::open_existing(&repo, None)
+                        .is_err()
+                );
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, true)?.status,
+                    StateMigrationStatus::Applied
+                );
+                assert_eq!(SyncStore::query_snapshot(&fixture.path)?.len(), 1);
+                assert_eq!(
+                    migrate_repository_state(&fixture.path, true)?.status,
+                    StateMigrationStatus::AlreadyApplied
+                );
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_migration_recovers_an_empty_registry_bootstrap() -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let registry = SafeRoot::open_or_create(fixture.selection.registry_path()?)?;
+        drop(KernelStateLock::acquire_direct(
+            &registry,
+            "repository-state-registration-v1.lock",
+        )?);
+        fixture.run(|| -> Result<()> {
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            assert_eq!(SyncStore::query_snapshot(&fixture.path)?.len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn external_migration_handles_pre_epoch_keys_but_refuses_malformed_epochs() -> Result<()> {
+        for malformed in [false, true] {
+            let Some(fixture) = Fixture::raw()? else {
+                return Ok(());
+            };
+            AtomicStateWriter::write_direct(&fixture.source, AUTH_KEY_FILE, &[7; 32])?;
+            if malformed {
+                AtomicStateWriter::write_direct(&fixture.source, AUTH_EPOCH_FILE, &[8; 31])?;
+            }
+            fixture.run(|| -> Result<()> {
+                if malformed {
+                    assert!(migrate_repository_state(&fixture.path, false).is_err());
+                    assert!(migrate_repository_state(&fixture.path, true).is_err());
+                    assert!(!fixture.selection.registry_path()?.exists());
+                } else {
+                    assert_eq!(
+                        migrate_repository_state(&fixture.path, true)?.status,
+                        StateMigrationStatus::Applied
+                    );
+                    repository_authenticator_key_only(&fixture.path)?.verify_epoch()?;
+                    assert_eq!(SyncStore::query_snapshot(&fixture.path)?.len(), 1);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_checksumless_claims_require_exact_operator_acknowledgement() -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        AtomicStateWriter::write_direct(&fixture.source, "claims.json", ISSUE33_CLAIMS_V1)?;
+        fixture.run(|| -> Result<()> {
+            assert!(migrate_repository_state(&fixture.path, false).is_err());
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            assert!(!fixture.selection.registry_path()?.exists());
+            let mut options = StateMigrationOptions {
+                acknowledge_unauthenticated_claims_v1: true,
+                expected_claims_v1_sha256: Some("0".repeat(64)),
+                ..StateMigrationOptions::default()
+            };
+            assert!(migrate_repository_state_with_options(&fixture.path, true, &options).is_err());
+            options.expected_claims_v1_sha256 = Some(ISSUE33_CLAIMS_V1_SHA256.into());
+            let report = migrate_repository_state_with_options(&fixture.path, true, &options)?;
+            assert_eq!(report.status, StateMigrationStatus::Applied);
+            assert_eq!(
+                report.entries[0].provenance,
+                Some(LegacyStateProvenance::OperatorAttestedUnauthenticatedImport)
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn external_migration_refuses_changed_source_after_interruption_and_orphaned_epoch(
+    ) -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        fixture.run(|| -> Result<()> {
+            external::set_fault(external::ExternalFault::Established);
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            let bytes = BoundedRegularReader::read_direct(
+                &fixture.source,
+                "claims.json",
+                MAX_LEGACY_STATE_BYTES,
+            )?;
+            let mut value: Value = serde_json::from_slice(&bytes)?;
+            value["claims"][0]["agent_id"] = serde_json::json!("replayed-owner");
+            AtomicStateWriter::write_direct(
+                &fixture.source,
+                "claims.json",
+                &serde_json::to_vec(&value)?,
+            )?;
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            Ok(())
+        })?;
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        AtomicStateWriter::write_direct(&fixture.source, AUTH_EPOCH_FILE, &[1; 32])?;
+        fixture.run(|| -> Result<()> {
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            assert!(!fixture.selection.registry_path()?.exists());
+            Ok(())
+        })
+    }
+}
+
 const ISSUE33_CLAIMS_V1: &[u8] =
     include_bytes!("../../tests/fixtures/issue33/agent-files-claims-v1.json");
 const ISSUE33_CLAIMS_V1_SHA256: &str =
@@ -172,21 +1216,25 @@ fn claims_v1_migration_options_require_a_coherent_lowercase_digest_pair() {
     assert!(validate_migration_options(&StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: false,
         expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_string()),
+        ..StateMigrationOptions::default()
     })
     .is_err());
     assert!(validate_migration_options(&StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: None,
+        ..StateMigrationOptions::default()
     })
     .is_err());
     assert!(validate_migration_options(&StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_uppercase()),
+        ..StateMigrationOptions::default()
     })
     .is_err());
     validate_migration_options(&StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_string()),
+        ..StateMigrationOptions::default()
     })
     .expect("coherent acknowledgement and lowercase SHA-256");
 }
@@ -267,6 +1315,7 @@ fn claims_v1_migration_requires_exact_operator_attestation_and_signs_it() {
     let wrong = StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: Some("0".repeat(64)),
+        ..StateMigrationOptions::default()
     };
     let mismatch = migrate_repository_state_with_options(&path, false, &wrong)
         .expect_err("wrong digest must fail");
@@ -277,6 +1326,7 @@ fn claims_v1_migration_requires_exact_operator_attestation_and_signs_it() {
     let options = StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_string()),
+        ..StateMigrationOptions::default()
     };
     let dry =
         migrate_repository_state_with_options(&path, false, &options).expect("attested dry run");
@@ -324,6 +1374,7 @@ fn signed_claims_v1_without_attested_provenance_is_refused() {
     let options = StateMigrationOptions {
         acknowledge_unauthenticated_claims_v1: true,
         expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_string()),
+        ..StateMigrationOptions::default()
     };
     migrate_repository_state_with_options(&path, true, &options)
         .expect("signed operator-attested migration");
@@ -449,7 +1500,7 @@ fn registered_authenticated_consumer_roots_and_state_locks_migrate_across_all_mo
     KernelStateLock::acquire_direct(&state, "claims.lock").expect("claims lock");
 
     let sources = crate::artifacts::state_auth::authenticated_state_consumers();
-    assert_eq!(sources.len(), 11, "all authenticated consumer sources");
+    assert_eq!(sources.len(), 17, "all authenticated consumer sources");
     let registered_roots = sources
         .iter()
         .map(|source| source.root_name)
@@ -460,6 +1511,10 @@ fn registered_authenticated_consumer_roots_and_state_locks_migrate_across_all_mo
         "authenticated-generated-follow-up-queues-v1",
         "supervisor-messaging-v1",
         "supervised-ssh-v1",
+        "authenticated-steering-state-v1",
+        "inbox-pr-repair-attempts-v1",
+        "inbox-pr-repair-pending-v1",
+        "authenticated-coordination-mode-v1",
     ] {
         assert!(
             registered_roots.contains(required),
@@ -478,6 +1533,10 @@ fn registered_authenticated_consumer_roots_and_state_locks_migrate_across_all_mo
         ".generated-follow-up-queues.lock",
         ".supervisor-messaging.lock",
         ".supervised-ssh.lock",
+        ".authenticated-steering.lock",
+        "steering-operation-v1.lock",
+        ".inbox-pr-repair-attempts.lock",
+        ".inbox-pr-repair-pending.lock",
     ] {
         assert!(
             registered_state_root_locks.contains(required),
