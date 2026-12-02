@@ -27,13 +27,12 @@ pub(crate) struct VendorCatalogCommand {
     pub home_env: &'static str,
 }
 
-pub(crate) fn codex_catalog_command() -> VendorCatalogCommand {
-    VendorCatalogCommand {
-        program_name: "codex",
-        args: &["debug", "models"],
-        home_env: "CODEX_HOME",
-    }
-}
+#[cfg(unix)]
+pub(crate) const CODEX_CATALOG_COMMAND: VendorCatalogCommand = VendorCatalogCommand {
+    program_name: "codex",
+    args: &["debug", "models"],
+    home_env: "CODEX_HOME",
+};
 
 pub(crate) fn grok_catalog_command() -> VendorCatalogCommand {
     VendorCatalogCommand {
@@ -549,7 +548,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         fs::create_dir(&home).unwrap();
-        assert!(!vendor_catalog_exited_zero(&codex_catalog_command(), &home));
+        assert!(!vendor_catalog_exited_zero(&CODEX_CATALOG_COMMAND, &home));
         assert!(!home.join("models_cache.json").exists());
     }
 
@@ -570,7 +569,7 @@ mod tests {
             ),
         );
         let _guard = override_vendor_program_for_test(program);
-        let exited = vendor_catalog_exited_zero(&codex_catalog_command(), &home);
+        let exited = vendor_catalog_exited_zero(&CODEX_CATALOG_COMMAND, &home);
         assert!(exited);
         assert!(!home.join("models_cache.json").exists());
         let argv = fs::read_to_string(argv_file).unwrap();
@@ -601,7 +600,7 @@ mod tests {
         let _guard = override_vendor_program_for_test(program);
         let started = Instant::now();
         let exited = vendor_catalog_exited_zero_within(
-            &codex_catalog_command(),
+            &CODEX_CATALOG_COMMAND,
             &home,
             Duration::from_secs(1),
         );

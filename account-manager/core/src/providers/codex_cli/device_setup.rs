@@ -324,7 +324,7 @@ fn refresh_catalog_with_backup(home: &Path) -> Result<Option<usize>> {
         fs::remove_file(&cache)?;
     }
     let exited = crate::providers::catalog_refresh::vendor_catalog_exited_zero(
-        &crate::providers::catalog_refresh::codex_catalog_command(),
+        &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
         home,
     );
     let models = if exited {

@@ -4,6 +4,7 @@
 use std::{
     fs,
     io::Read,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -69,6 +70,7 @@ fn child(root: &Path, configuration: &str, mode: &str) -> Command {
 #[test]
 fn different_home_and_data_environments_still_exclude_refresh_across_processes() {
     let root = tempfile::tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let root = root.path().canonicalize().unwrap();
     for (index, held_mode, probe_mode) in [(0, "supervise", "refresh"), (1, "refresh", "supervise")]
     {
