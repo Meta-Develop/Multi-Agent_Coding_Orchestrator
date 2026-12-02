@@ -9,6 +9,43 @@ const CHILD_ASSERTED_FIXED_VERSION_PROBE_MESSAGE: &str =
 const CHILD_ASSERTED_CODEX_PARENT_EVIDENCE_MESSAGE: &str =
     "child report attempted to self-assert parent-process Codex model, effort, and usage evidence";
 
+pub(super) fn reject_child_asserted_capacity_retry_recovery(
+    report_path: &Path,
+    report: &mut OrchestratorReviewReport,
+) {
+    let mut asserted = false;
+    for record in report
+        .commands_run
+        .iter_mut()
+        .chain(
+            report
+                .worker_reports
+                .iter_mut()
+                .flat_map(|worker| &mut worker.commands_run),
+        )
+        .chain(
+            report
+                .audit_reports
+                .iter_mut()
+                .flat_map(|auditor| &mut auditor.commands_run),
+        )
+    {
+        asserted |= record.capacity_retry_recovered.take().is_some();
+    }
+    if asserted {
+        report.status = ReviewStatus::Failed;
+        report.accepted = false;
+        report.rejected = true;
+        report.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message:
+                "child report attempted to self-assert supervisor-owned capacity retry recovery"
+                    .into(),
+            paths: vec![report_path.to_path_buf()],
+        });
+    }
+}
+
 fn command_records_contain_grok_stream_usage_evidence(records: &[CommandRunRecord]) -> bool {
     records
         .iter()
@@ -500,6 +537,7 @@ fn collect_child_report_from_source(
     let mut report = match parsed_report {
         Ok(parsed) => {
             let mut report = parsed.report;
+            reject_child_asserted_capacity_retry_recovery(report_path, &mut report);
             reject_child_asserted_grok_stream_usage_evidence(report_path, &mut report);
             reject_child_asserted_grok_acp_parent_evidence(report_path, &mut report);
             reject_child_asserted_codex_parent_evidence(
@@ -782,20 +820,7 @@ fn read_direct_worker_report(
     contents: Option<&[u8]>,
     display_path: &Path,
 ) -> Result<ParsedReport<WorkerReport>> {
-    let contents =
-        contents.context("external run did not capture a descriptor-held direct worker report")?;
-    let contents = std::str::from_utf8(contents).with_context(|| {
-        format!(
-            "descriptor-held direct worker report is not UTF-8: {}",
-            display_path.display()
-        )
-    })?;
-    parse_report_json(contents).with_context(|| {
-        format!(
-            "failed to parse direct worker report {}",
-            display_path.display()
-        )
-    })
+    read_worker_report(contents, display_path)
 }
 
 pub(super) fn direct_worker_report_envelope(worker: WorkerReport) -> OrchestratorReviewReport {
@@ -3531,6 +3556,7 @@ fn append_omitted_journal_commands(
             sandbox_denials: Vec::new(),
             environment_preflight_results: Vec::new(),
             environment_failures: Vec::new(),
+            capacity_retry_recovered: None,
             error: None,
             grok_stream_usage_evidence: None,
             grok_acp_parent_evidence: None,

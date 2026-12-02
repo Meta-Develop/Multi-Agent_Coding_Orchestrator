@@ -8,6 +8,7 @@ pub(super) fn retain(
     preflight: &AssignmentExecutionPreflight<'_>,
     parent_id: &str,
     parent_attempt: usize,
+    capacity_retry: bool,
     captured: &CapturedChildAttempt<'_>,
 ) -> Result<(WorkerExecutionJournalEvidenceSet, PrimaryWorktreeSnapshot)> {
     if !captured.external_run.scratch_quiescence_verified() {
@@ -15,7 +16,7 @@ pub(super) fn retain(
     }
     // Attempt each independent import before propagating failures. In particular,
     // an invalid report or an uncapturable candidate must not hide its journals.
-    let journal_root = isolated_worker_journal_root(&preflight.assignment.id, parent_attempt);
+    let journal_root = retry_journal_root(&preflight.assignment.id, parent_attempt, capacity_retry);
     let journals = with_supervisor_artifacts(context.artifacts, |writer, journal| {
         let evidence = import_worker_execution_journals_at(
             writer,
@@ -27,7 +28,14 @@ pub(super) fn retain(
         record_worker_journal_events(journal, writer, &preflight.assignment, &evidence);
         Ok(evidence)
     });
-    let candidate = retain_candidate(context, preflight, parent_id, parent_attempt, captured);
+    let candidate = retain_candidate(
+        context,
+        preflight,
+        parent_id,
+        parent_attempt,
+        capacity_retry,
+        captured,
+    );
     let report = with_supervisor_artifacts(context.artifacts, |writer, _| {
         if let Some(bytes) = captured.external_run.output_last_message() {
             if bytes.len() > MAX_SUPERVISOR_REPORT_BYTES {
@@ -101,8 +109,29 @@ pub(super) fn isolated_worker_journal_root(
     })
 }
 
-fn isolated_worker_journal_evidence(assignment_id: &str, parent_attempt: usize) -> PathBuf {
-    isolated_worker_journal_root(assignment_id, parent_attempt).map_or_else(
+fn retry_journal_root(
+    assignment_id: &str,
+    parent_attempt: usize,
+    capacity_retry: bool,
+) -> Option<PathBuf> {
+    if capacity_retry {
+        Some(
+            PathBuf::from("logs/workers")
+                .join(assignment_id)
+                .join(format!("attempt-{parent_attempt}"))
+                .join("capacity-retry-1"),
+        )
+    } else {
+        isolated_worker_journal_root(assignment_id, parent_attempt)
+    }
+}
+
+fn isolated_worker_journal_evidence(
+    assignment_id: &str,
+    parent_attempt: usize,
+    capacity_retry: bool,
+) -> PathBuf {
+    retry_journal_root(assignment_id, parent_attempt, capacity_retry).map_or_else(
         || worker_execution_journal_evidence_relative(assignment_id, assignment_id),
         |root| root.join(worker_execution_journal_file_name(assignment_id)),
     )
@@ -113,6 +142,7 @@ fn retain_candidate(
     preflight: &AssignmentExecutionPreflight<'_>,
     parent_id: &str,
     parent_attempt: usize,
+    capacity_retry: bool,
     captured: &CapturedChildAttempt<'_>,
 ) -> Result<PrimaryWorktreeSnapshot> {
     let before = primary_worktree_snapshot(&preflight.worktree.path, context.execution_runtime)?;
@@ -152,13 +182,13 @@ fn retain_candidate(
         writer.write_json(&manifest, &json!({
             "version":1, "run_id":context.options.run_id.as_str(),
             "parent_id":parent_id, "parent_attempt":parent_attempt,
-            "assignment_id":preflight.assignment.id, "attempt":parent_attempt,
+            "assignment_id":preflight.assignment.id, "attempt":parent_attempt, "capacity_retry":capacity_retry,
             "reservation_id":captured.budget_reservation.reservation.id,
             "base_commit":preflight.child_base_head.to_string(),
             "candidate_tree":candidate.snapshot_tree.to_string(),
             "assigned_paths":preflight.assignment.assigned_paths,
             "changed_paths":candidate.changed_paths, "patch":patch,
-            "worker_journal":isolated_worker_journal_evidence(&preflight.assignment.id, parent_attempt),
+            "worker_journal":isolated_worker_journal_evidence(&preflight.assignment.id, parent_attempt, capacity_retry),
             "raw_report":captured.attempt_artifacts.raw_report_relative,
             "review_status":"pending", "acceptance_authority":false
         }), ArtifactFileDisposition::PrivateEvidence)?;

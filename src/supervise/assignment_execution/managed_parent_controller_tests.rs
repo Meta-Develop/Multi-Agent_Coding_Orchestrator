@@ -233,6 +233,11 @@ fn exercise_isolated_result(
     result: Result<CollectedChildAttempt<'_>>,
     observed: &[String],
 ) -> Result<()> {
+    if case.starts_with("managed-cycle-isolated-capacity-") {
+        return exercise_isolated_capacity_result(
+            case, context, preflight, outcome, result, observed,
+        );
+    }
     if case.starts_with("managed-cycle-isolated-interrupted-") {
         return super::isolated_worker_evidence_tests::check_interrupted_result(
             case, context, preflight, outcome, result, observed,
@@ -465,6 +470,155 @@ fn exercise_isolated_result(
                 "continuation ran after worker failure/cancellation"
             );
         }
+    }
+    Ok(())
+}
+
+fn exercise_isolated_capacity_result(
+    case: &str,
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    outcome: &AssignmentExecutionOutcome,
+    result: Result<CollectedChildAttempt<'_>>,
+    observed: &[String],
+) -> Result<()> {
+    let retry = case.ends_with("retry");
+    let attempts = if case.ends_with("changed") { 1 } else { 2 };
+    assert_eq!(
+        observed.iter().filter(|id| id.as_str() == "worker").count(),
+        attempts
+    );
+    let budget = context.budget_ledger.report()?;
+    assert_eq!(budget.active_reservations, 0);
+    let worker_charges = budget
+        .charges
+        .iter()
+        .filter(|charge| charge.role == AgentRole::Worker)
+        .collect::<Vec<_>>();
+    assert_eq!(worker_charges.len(), attempts + usize::from(retry));
+    assert!(worker_charges.iter().all(|charge| charge.tokens == 14));
+    let identities = worker_charges
+        .iter()
+        .map(|charge| charge.reservation_id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(identities.len(), worker_charges.len());
+    assert!(context.run_dir.join("logs/worker.summary.json").is_file());
+    if attempts == 2 {
+        assert!(context
+            .run_dir
+            .join("logs/capacity-retry-1/worker.summary.json")
+            .is_file());
+    }
+    if retry {
+        let collected = result?;
+        assert!(!report_failed(&collected.attempt_report));
+        assert_eq!(
+            observed,
+            ["parent", "worker", "worker", "worker-two", "parent"]
+        );
+        assert_eq!(collected._worker_journal_evidence.len(), 2);
+        assert!(context
+            .run_dir
+            .join("evidence/incoming/capacity-retry-1/worker.json")
+            .is_file());
+        assert!(context
+            .dirs
+            .assignments
+            .join("capacity-retry-1/worker.prompt.md")
+            .is_file());
+        assert!(context
+            .run_dir
+            .join("logs/workers/worker/attempt-1/capacity-retry-1/worker.jsonl")
+            .is_file());
+    } else {
+        assert!(result.is_err());
+        assert_eq!(observed.len(), attempts + 1);
+        assert!(outcome.assignment_failed);
+    }
+    let rejected = outcome
+        .command_records
+        .iter()
+        .find(|record| record.exit_code == Some(2))
+        .context("isolated Worker capacity rejection was not retained")?;
+    assert_eq!(rejected.capacity_retry_recovered.is_some(), retry);
+    assert_eq!(rejected.status, ReviewStatus::Failed);
+    assert!(!rejected.environment_failures.is_empty());
+    let mut report = crate::supervise::tests::artifact_test_final_report(&context.options.run_id);
+    report.commands_run = outcome.command_records.clone();
+    report.environment_failures = aggregate_environment_failures(&report.commands_run, &[]);
+    report.success = !outcome.assignment_failed && report.environment_failures.is_empty();
+    enforce_supervisor_final_environment_failure_outcome(&mut report);
+    let finalized: SupervisorFinalReport = serde_json::from_slice(&encode_final_report(&report)?)?;
+    assert_eq!(finalized.success, retry);
+    assert_eq!(
+        finalized.status,
+        if retry {
+            ReviewStatus::Succeeded
+        } else {
+            ReviewStatus::Failed
+        }
+    );
+    assert_eq!(finalized.environment_failures.is_empty(), retry);
+    held_resources(context, preflight)
+}
+
+#[test]
+fn isolated_worker_capacity_outcome_merge_retains_retry_selection_in_final_report() -> Result<()> {
+    let provenance = crate::selection::select(&crate::selection::selection_test_base_input())?;
+    let initial = SupervisorSelectionEvent {
+        assignment_id: Some("parent".into()),
+        attempt: 1,
+        role: AgentRole::ChildOrchestrator,
+        primary_cause: SupervisorSelectionEventCause::Initial,
+        provenance: provenance.clone(),
+    };
+    let retry = SupervisorSelectionEvent {
+        assignment_id: Some("worker".into()),
+        attempt: 1,
+        role: AgentRole::Worker,
+        primary_cause: SupervisorSelectionEventCause::Retry,
+        provenance,
+    };
+    for failed in [false, true] {
+        let mut outcome = AssignmentExecutionOutcome {
+            selection_decisions: vec![initial.clone()],
+            ..Default::default()
+        };
+        let child = AssignmentExecutionOutcome {
+            selection_decisions: vec![retry.clone()],
+            assignment_failed: failed,
+            ..Default::default()
+        };
+        merge_isolated_worker_outcome(&mut outcome, child);
+        let expected = vec![initial.clone(), retry.clone()];
+        assert_eq!(outcome.selection_decisions, expected);
+        let run_id = RunId::new("isolated-retry-selection")?;
+        let mut report = crate::supervise::tests::artifact_test_final_report(&run_id);
+        report.selection_decisions = outcome.selection_decisions;
+        let finalized: SupervisorFinalReport =
+            serde_json::from_slice(&encode_final_report(&report)?)?;
+        assert_eq!(finalized.selection_decisions, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_parent_turn_seals_and_revalidates_first_cycle_isolated_capacity_retry() -> Result<()> {
+    // This first-cycle fixture keeps worker_attempt == 1 for the capacity retry.
+    // Reaching the final parent requires sealing and revalidating the isolated
+    // capture with unnumbered report and prompt paths under capacity-retry-1.
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-capacity-retry")
+}
+
+#[test]
+fn managed_isolated_worker_capacity_retry_reaches_parent_continuation_and_is_bounded() -> Result<()>
+{
+    for case in [
+        "managed-cycle-isolated-capacity-retry",
+        "managed-cycle-isolated-capacity-exhausted",
+        "managed-cycle-isolated-capacity-changed",
+    ] {
+        super::nested_driver_tests::driver_fixture(case)?;
     }
     Ok(())
 }

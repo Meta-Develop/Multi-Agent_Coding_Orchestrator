@@ -46,6 +46,42 @@
             "properties": {
               "commands_run": {
                 "contains": {
+                  "not": {
+                    "properties": {
+                      "capacity_retry_recovered": {
+                        "type": "object"
+                      },
+                      "environment_failures": {
+                        "items": {
+                          "properties": {
+                            "category": {
+                              "const": "network_unavailable"
+                            }
+                          },
+                          "required": [
+                            "category"
+                          ]
+                        },
+                        "maxItems": 1,
+                        "minItems": 1
+                      },
+                      "exit_code": {
+                        "const": 2
+                      },
+                      "sandbox_denials": {
+                        "maxItems": 0
+                      },
+                      "timed_out": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "capacity_retry_recovered",
+                      "exit_code",
+                      "timed_out",
+                      "environment_failures"
+                    ]
+                  },
                   "properties": {
                     "environment_failures": {
                       "minItems": 1
@@ -1508,6 +1544,38 @@
           }
         ],
         "properties": {
+          "capacity_retry_recovered": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "provider_error_code": {
+                    "maxLength": 64,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw_http_status": {
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "raw_http_status",
+                  "provider_error_code"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "codex_parent_evidence": {
             "oneOf": [
               {
@@ -6896,6 +6964,38 @@
                       }
                     ],
                     "properties": {
+                      "capacity_retry_recovered": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "provider_error_code": {
+                                "maxLength": 64,
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "raw_http_status": {
+                                "maximum": 65535,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "raw_http_status",
+                              "provider_error_code"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "codex_parent_evidence": {
                         "oneOf": [
                           {
@@ -8816,6 +8916,38 @@
                 }
               ],
               "properties": {
+                "capacity_retry_recovered": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "provider_error_code": {
+                          "maxLength": 64,
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "raw_http_status": {
+                          "maximum": 65535,
+                          "minimum": 0,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "raw_http_status",
+                        "provider_error_code"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
                 "codex_parent_evidence": {
                   "oneOf": [
                     {
@@ -14429,6 +14561,38 @@
                       }
                     ],
                     "properties": {
+                      "capacity_retry_recovered": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "provider_error_code": {
+                                "maxLength": 64,
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "raw_http_status": {
+                                "maximum": 65535,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "raw_http_status",
+                              "provider_error_code"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "codex_parent_evidence": {
                         "oneOf": [
                           {
