@@ -974,6 +974,7 @@ foreach ($name in @('Mars', 'Maco')) {
 }
 """)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows registry and drive-letter path semantics require Windows')
     def test_selected_distribution_vhd_isolation_and_unknown_errors(self):
         self.run_ps(r"""
 function Get-ChildItem {
@@ -1022,6 +1023,7 @@ $body = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Au
 if ($body.IndexOf('Resolve-SelectedDistribution $distros $Distro') -gt $body.IndexOf('Get-WslVhdFootprint $Distro')) { throw 'VHD queried before canonical selection' }
 """)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows registry and drive-letter path semantics require Windows')
     def test_registered_vhd_filename_defaults_only_when_absent_and_refuses_escapes(self):
         self.run_ps(r"""
 function Get-ChildItem { param($LiteralPath, $ErrorAction) [pscustomobject]@{ PSPath = 'chosen-key' } }
