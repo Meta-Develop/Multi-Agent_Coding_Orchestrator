@@ -575,37 +575,38 @@ impl std::fmt::Debug for ManagedRegistryAdmissionPermit {
 impl ManagedWorktreeRegistryStore {
     fn open(repo: &Repository) -> Result<Self> {
         let repository = managed_repository_binding(repo)?;
-        let state_root = repository.common_dir.join("maco").join("state");
+        let selection = crate::repository_state::control_selection(&repository.common_dir)?;
+        if selection.as_ref().is_some_and(|selection| selection.root().is_some()) {
+            crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+                .require_runtime()?;
+        }
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(&repository.common_dir, true)?;
+        // Recheck after opening to preserve the gate if selection changes.
+        if let Some(context) = &context {
+            context.require_runtime()?;
+        }
         Ok(Self {
             repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
-            state_root: SafeRoot::open_or_create(&state_root).with_context(|| {
-                format!(
-                    "cannot safely open managed worktree state directory {}; refusing symbolic links and non-directory paths",
-                    state_root.display()
-                )
-            })?,
+            state_root,
             repository,
+            context,
         })
     }
 
     fn open_existing(repo: &Repository) -> Result<Option<Self>> {
         let repository = managed_repository_binding(repo)?;
-        let state_path = repository.common_dir.join("maco").join("state");
-        match fs::symlink_metadata(&state_path) {
-            Ok(_) => Ok(Some(Self {
-                repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
-                state_root: SafeRoot::open_existing(&state_path)
-                    .context("existing MACO state root is unsafe")?,
-                repository,
-            })),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "failed to inspect existing MACO state root {}",
-                    state_path.display()
-                )
-            }),
+        if crate::repository_state::existing_shared_path(repo)?.is_none() {
+            return Ok(None);
         }
+        let (state_root, context) =
+            crate::repository_state::open_shared_control_for(repo, false)?;
+        Ok(Some(Self {
+            repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
+            state_root,
+            repository,
+            context,
+        }))
     }
 
     fn lock(&self) -> Result<ManagedWorktreeRegistryLock> {
@@ -639,11 +640,9 @@ impl ManagedWorktreeRegistryStore {
             );
         }
         let root_identity = self.state_root.identity().clone();
-        let lock_identity = lock.identity().clone();
         let bound = ManagedWorktreeRegistryLock {
-            lock,
+            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            lock_identity,
             _admission: permit,
         };
         self.verify_lock(&bound)?;
@@ -670,11 +669,9 @@ impl ManagedWorktreeRegistryStore {
             }
         };
         let root_identity = self.state_root.identity().clone();
-        let lock_identity = lock.identity().clone();
         let bound = ManagedWorktreeRegistryLock {
-            lock,
+            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            lock_identity,
             _admission: permit,
         };
         self.verify_lock(&bound)?;
@@ -682,6 +679,9 @@ impl ManagedWorktreeRegistryStore {
     }
 
     fn load_existing_read_only(&self) -> Result<Option<ManagedWorktreeRegistry>> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         if !self
             .state_root
             .direct_child_exists(ManagedSnapshotSpec::ROOT_NAME)?
@@ -691,6 +691,9 @@ impl ManagedWorktreeRegistryStore {
                 .direct_child_exists("managed_worktrees.json")?
             {
                 bail!("legacy managed worktree state requires explicit migration before read-only inspection");
+            }
+            if let Some(context) = &self.context {
+                context.revalidate()?;
             }
             return Ok(None);
         }
@@ -702,6 +705,13 @@ impl ManagedWorktreeRegistryStore {
             AuthenticatedManagedState,
         >::read_existing_current(authenticator, MANAGED_LOGICAL_ID)?;
         self.validate_authenticated_snapshot(&snapshot, &auth_binding)?;
+        let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+        crate::state_migration::verify_legacy_retirement_existing::<ManagedSnapshotSpec>(
+            &authenticator,
+            "managed_worktrees",
+            "managed_worktrees.json",
+            snapshot.generation,
+        )?;
         self.verify_lock(&lock)?;
         Ok(Some(snapshot.value.registry))
     }
@@ -879,14 +889,13 @@ impl ManagedWorktreeRegistryStore {
     }
 
     fn verify_lock(&self, lock: &ManagedWorktreeRegistryLock) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         if lock.root_identity != *self.state_root.identity() {
             bail!("managed worktree registry lock belongs to a different state root");
         }
-        lock.lock.verify_direct_binding(&self.state_root)?;
-        if lock.lock.identity() != &lock.lock_identity {
-            bail!("managed worktree registry lock identity changed unexpectedly");
-        }
-        Ok(())
+        lock.lock.verify(&self.state_root)
     }
 
     fn empty_registry(&self) -> ManagedWorktreeRegistry {

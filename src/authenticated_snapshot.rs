@@ -184,7 +184,7 @@ where
     ) -> Result<()> {
         validate_logical_id::<S>(logical_id)?;
         let root = AuthenticatedStateJournal::<S>::existing_root(authenticator)?;
-        let root_lock = BoundStateLock::acquire(&root, S::ROOT_LOCK_NAME)?;
+        let root_lock = BoundStateLock::try_acquire_existing_exclusive(&root, S::ROOT_LOCK_NAME)?;
         let locator = read_locator::<S>(authenticator, &root, logical_id)?;
         if &locator.active_identity != identity || locator.generation != generation {
             bail!("active authenticated snapshot locator does not match its retirement tombstone");
@@ -719,6 +719,153 @@ where
             spec: PhantomData,
         })
     }
+}
+
+impl<S: SnapshotSpec> AuthenticatedSnapshotStore<S, Value> {
+    /// Discover logical stores only through their authenticated locators. A
+    /// physical journal directory is never sufficient authority for import.
+    pub(crate) fn migration_logical_ids(
+        authenticator: &RepositoryAuthenticator,
+    ) -> Result<Vec<String>> {
+        let root = AuthenticatedStateJournal::<S>::existing_root(authenticator)?;
+        let lock = BoundStateLock::try_acquire_existing_exclusive(&root, S::ROOT_LOCK_NAME)?;
+        verify_root_inventory::<S>(authenticator, &root, &lock)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for name in root.direct_child_names_bounded(S::MAX_ROOT_ENTRIES)? {
+            let name = name
+                .to_str()
+                .context("snapshot migration metadata name is not UTF-8")?;
+            if snapshot_metadata_hash(name, ".snapshot-init-")?.is_some()
+                || snapshot_metadata_hash(name, ".snapshot-rollover-")?.is_some()
+            {
+                bail!("snapshot migration source is transitional; recover it before migration");
+            }
+            if let Some(hash) = snapshot_metadata_hash(name, ".snapshot-locator-")? {
+                let bytes = BoundedRegularReader::read_direct(&root, name, S::MAX_RECORD_BYTES)?;
+                let wire: SnapshotLocator = serde_json::from_slice(&bytes)?;
+                let locator = decode_locator::<S>(authenticator, &wire.logical_id, &bytes)?;
+                verify_metadata_hash(hash, &locator.logical_id)?;
+                if !ids.insert(locator.logical_id) {
+                    bail!("snapshot migration source repeats a logical store");
+                }
+            }
+        }
+        lock.verify(&root)?;
+        authenticator.verify_epoch()?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Export all generations, including retained physical journals. Source
+    /// locks and signed metadata must already exist; export never repairs them.
+    pub(crate) fn migration_export(
+        authenticator: RepositoryAuthenticator,
+        logical_id: &str,
+    ) -> Result<Vec<AuthenticatedSnapshot<Value>>> {
+        validate_logical_id::<S>(logical_id)?;
+        let root = AuthenticatedStateJournal::<S>::existing_root(&authenticator)?;
+        let store_lock =
+            BoundStateLock::try_acquire_existing_exclusive(&root, &snapshot_lock_name(logical_id))?;
+        let root_lock = BoundStateLock::try_acquire_existing_exclusive(&root, S::ROOT_LOCK_NAME)?;
+        if root.direct_child_exists(snapshot_init_name(logical_id))?
+            || root.direct_child_exists(snapshot_rollover_name(logical_id))?
+        {
+            bail!("snapshot migration source is transitional; recover it before migration");
+        }
+        let locator = read_locator::<S>(&authenticator, &root, logical_id)?;
+        verify_root_inventory::<S>(&authenticator, &root, &root_lock)?;
+        root_lock.verify(&root)?;
+        drop(root_lock);
+
+        let mut authenticator =
+            verify_retained_instances_read_only::<S, Value>(authenticator, &locator)?;
+        let mut snapshots = Vec::new();
+        for anchor in &locator.retained_instances {
+            let journal = AuthenticatedStateJournal::<S>::open_existing_read_only(
+                authenticator,
+                &anchor.identity,
+            )?;
+            for record in journal.records() {
+                snapshots.push(serde_json::from_value(record.payload.clone())?);
+            }
+            authenticator = journal.into_authenticator()?;
+        }
+        let journal = AuthenticatedStateJournal::<S>::open_existing_read_only(
+            authenticator,
+            &locator.active_identity,
+        )?;
+        let _ = exact_current_from_journal::<S, Value>(&journal, &locator)?;
+        for record in journal.records() {
+            snapshots.push(serde_json::from_value(record.payload.clone())?);
+        }
+        validate_migrated_snapshots::<S>(&snapshots)?;
+        store_lock.verify(&root)?;
+        Ok(snapshots)
+    }
+
+    /// Reauthenticate the complete source history under destination identities.
+    /// The enclosing migration must durably pin the authenticated source before
+    /// calling this routine and retain exclusive offline ownership throughout.
+    pub(crate) fn migration_import(
+        mut authenticator: impl FnMut() -> Result<RepositoryAuthenticator>,
+        logical_id: &str,
+        snapshots: &[AuthenticatedSnapshot<Value>],
+    ) -> Result<()> {
+        validate_migrated_snapshots::<S>(snapshots)?;
+        let first = &snapshots[0];
+        let mut store = if Self::initialized(&authenticator()?, logical_id)? {
+            // Normal opening resolves only authenticated crash windows before
+            // the exact, existing-only prefix comparison below.
+            drop(Self::open_instance(authenticator()?, logical_id)?);
+            let imported = Self::migration_export(authenticator()?, logical_id)?;
+            if imported.len() > snapshots.len() || imported != snapshots[..imported.len()] {
+                bail!("migrated destination snapshots differ from the authenticated source");
+            }
+            Self::open_instance(authenticator()?, logical_id)?
+        } else {
+            Self::create(
+                authenticator()?,
+                logical_id,
+                first.token,
+                first.value.clone(),
+            )?
+        };
+        let imported = usize::try_from(store.current().generation)
+            .context("migrated snapshot generation exceeds platform bounds")?;
+        for snapshot in &snapshots[imported..] {
+            if !store
+                .journal
+                .can_append(S::SNAPSHOT_PHASE, None, snapshot)?
+            {
+                store = store.rollover(authenticator()?, snapshot.token, snapshot.value.clone())?;
+            } else {
+                store.commit(snapshot.token, snapshot.value.clone())?;
+            }
+        }
+        store.store_lock.verify(&store.store_root)
+    }
+}
+
+fn validate_migrated_snapshots<S: SnapshotSpec>(
+    snapshots: &[AuthenticatedSnapshot<Value>],
+) -> Result<()> {
+    if snapshots.is_empty() {
+        bail!("snapshot migration source has no authenticated generations");
+    }
+    let mut previous_token = 0;
+    for (index, snapshot) in snapshots.iter().enumerate() {
+        let generation = u64::try_from(index)
+            .context("migrated snapshot generation overflowed")?
+            .checked_add(1)
+            .context("migrated snapshot generation overflowed")?;
+        if snapshot.version != S::SNAPSHOT_FORMAT_VERSION
+            || snapshot.generation != generation
+            || snapshot.token <= previous_token
+        {
+            bail!("migrated snapshot history is non-monotonic or malformed");
+        }
+        previous_token = snapshot.token;
+    }
+    Ok(())
 }
 
 fn begin_snapshot_initialization<S: SnapshotSpec>(
@@ -2191,6 +2338,158 @@ mod tests {
             .expect("auth writer")
             .into_authenticator()
             .expect("authenticator")
+    }
+
+    #[test]
+    fn migration_reauthenticates_retained_history_and_resumes_exact_prefix() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        Repository::init(&source).expect("source repository");
+        Repository::init(&destination).expect("destination repository");
+        type Store = AuthenticatedSnapshotStore<TestSnapshotSpec, Value>;
+        let mut store = Store::create(authenticator(&source), "claims", 3, Value::from(1))
+            .expect("source snapshot");
+        for generation in 2..=8_u64 {
+            store
+                .commit(generation * 3, Value::from(generation))
+                .expect("source generation");
+        }
+        store = store
+            .rollover(authenticator(&source), 27, Value::from(9))
+            .expect("source rollover");
+        store.commit(30, Value::from(10)).expect("source tail");
+        let source_identity = store.identity().clone();
+        drop(store);
+        let history =
+            Store::migration_export(authenticator(&source), "claims").expect("source export");
+        assert_eq!(history.len(), 10);
+        Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history[..4])
+            .expect("partial transfer");
+        Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+            .expect("resume transfer");
+        Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+            .expect("idempotent transfer");
+        assert_eq!(
+            Store::migration_export(authenticator(&destination), "claims")
+                .expect("destination export"),
+            history
+        );
+        let destination_store =
+            Store::open_instance(authenticator(&destination), "claims").expect("destination");
+        assert_ne!(destination_store.identity(), &source_identity);
+        drop(destination_store);
+        let mut changed_history = history;
+        changed_history[1].value = Value::from("substituted");
+        assert!(Store::migration_import(
+            || Ok(authenticator(&destination)),
+            "claims",
+            &changed_history
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn migration_recovers_signed_initialization_and_rollover_interruptions() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let destination = temp.path().join("destination");
+        Repository::init(&destination).expect("destination repository");
+        type Store = AuthenticatedSnapshotStore<TestSnapshotSpec, Value>;
+        let history = (1..=10_u64)
+            .map(|generation| AuthenticatedSnapshot {
+                version: 1,
+                generation,
+                token: generation * 3,
+                value: Value::from(generation),
+            })
+            .collect::<Vec<_>>();
+        set_snapshot_fault(SnapshotFaultPoint::BeforeInitial);
+        assert!(
+            Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+                .is_err()
+        );
+        set_snapshot_fault(SnapshotFaultPoint::BeforeRollover);
+        assert!(
+            Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+                .is_err()
+        );
+        Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+            .expect("recover and finish transfer");
+        assert_eq!(
+            Store::migration_export(authenticator(&destination), "claims")
+                .expect("recovered destination history"),
+            history
+        );
+    }
+
+    #[test]
+    fn migration_rolls_over_for_destination_byte_capacity_before_record_limit() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        Repository::init(&source).expect("source repository");
+        Repository::init(&destination).expect("destination repository");
+        type Store = AuthenticatedSnapshotStore<TestSnapshotSpec, Value>;
+        let value = Value::String("x".repeat(48 * 1024));
+        let mut store = Store::create(authenticator(&source), "claims", 1, value.clone())
+            .expect("source snapshot");
+        for generation in 2..=12_u64 {
+            if generation % 3 == 1 {
+                store = store
+                    .rollover(authenticator(&source), generation, value.clone())
+                    .expect("early source rollover");
+            } else {
+                store
+                    .commit(generation, value.clone())
+                    .expect("source generation");
+            }
+        }
+        drop(store);
+        let history =
+            Store::migration_export(authenticator(&source), "claims").expect("source export");
+        Store::migration_import(|| Ok(authenticator(&destination)), "claims", &history)
+            .expect("transfer with destination byte rollovers");
+        assert_eq!(
+            Store::migration_export(authenticator(&destination), "claims")
+                .expect("destination export"),
+            history
+        );
+        let store =
+            Store::open_instance(authenticator(&destination), "claims").expect("destination");
+        assert!(store.retained_instances().len() >= 2);
+        assert!(store.journal.records().len() < TestSnapshotSpec::MAX_RECORDS);
+        drop(store);
+        let mut oversized = history.clone();
+        oversized.push(AuthenticatedSnapshot {
+            version: 1,
+            generation: 13,
+            token: 13,
+            value: Value::String("x".repeat(96 * 1024)),
+        });
+        assert!(
+            Store::migration_import(|| Ok(authenticator(&destination)), "claims", &oversized)
+                .is_err()
+        );
+        assert_eq!(
+            Store::migration_export(authenticator(&destination), "claims")
+                .expect("unchanged destination export"),
+            history
+        );
     }
 
     #[test]

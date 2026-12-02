@@ -5,6 +5,13 @@
 //! An explicitly attached Worker inbox accepts durable intent, never execution authority.
 
 mod persistence;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::seed_base_worker_inbox_test_history;
+pub(crate) use persistence::{
+    migration_export, migration_import, migration_verify_source, MessagingMigrationHistory,
+};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::{seed_migration_test_history, verify_migration_test_history};
 pub(super) mod worker_request_ipc;
 pub(super) mod worker_requests;
 

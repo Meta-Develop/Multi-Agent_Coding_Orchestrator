@@ -3,7 +3,9 @@ use crate::safe_state::scavenge_private_random_directories;
 use crate::{
     artifacts::{
         prune_artifacts_with_policy, repository_authenticator_key_only,
-        state_auth::{random_identifier, AuthenticationDomain, RepositoryAuthBinding},
+        state_auth::{
+            random_identifier, AuthenticationDomain, BoundStateLock, RepositoryAuthBinding,
+        },
         ArtifactRetentionFamily, ArtifactRetentionPolicy, RunArtifactPruneReport,
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
@@ -1243,6 +1245,37 @@ struct AuthenticatedManagedState {
     retired_leases: BTreeMap<String, FileIdentity>,
 }
 
+/// Called only after the offline migration validated the exact legacy bytes
+/// against their repository checksum/binding. Deterministic initial nonces let
+/// an interrupted import reproduce the same pinned export plan.
+pub(crate) fn external_migration_legacy_snapshot(bytes: &[u8]) -> Result<serde_json::Value> {
+    let registry: ManagedWorktreeRegistry = serde_json::from_slice(bytes)?;
+    if !registry.operations.is_empty() {
+        bail!("legacy managed worktree operations must be recovered before external migration");
+    }
+    validate_registry_bounds(&registry)?;
+    let mut incarnations = BTreeMap::new();
+    for name in registry.records.keys() {
+        incarnations.insert(
+            name.clone(),
+            ManagedIncarnation {
+                generation: 1,
+                nonce: crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&(
+                    "external-managed-import-v1",
+                    bytes,
+                    name,
+                ))?),
+                active: true,
+            },
+        );
+    }
+    validate_managed_incarnations(&incarnations, &registry)?;
+    Ok(serde_json::json!({
+        "version": 1, "snapshot_revision": 1, "repository": null,
+        "registry": registry, "incarnations": incarnations, "retired_leases": {},
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ManagedWorktreeOperationKind {
@@ -1551,6 +1584,7 @@ struct ManagedWorktreeRegistryStore {
     repo_path: PathBuf,
     state_root: SafeRoot,
     repository: ManagedRepositoryBinding,
+    context: Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
 }
 
 /// Kernel registry lock plus the same-process FIFO admission permit.
@@ -1559,9 +1593,8 @@ struct ManagedWorktreeRegistryStore {
 /// release of `_admission` on success, `verify_lock` failure, and unwind.
 #[derive(Debug)]
 struct ManagedWorktreeRegistryLock {
-    lock: KernelStateLock,
+    lock: BoundStateLock,
     root_identity: FileIdentity,
-    lock_identity: FileIdentity,
     _admission: ManagedRegistryAdmissionPermit,
 }
 
@@ -3279,6 +3312,36 @@ impl WorktreeManager {
 
     pub fn list(&self) -> Result<Vec<WorktreeRecord>> {
         self.list_managed_verified()
+    }
+
+    /// Inspect complete managed worktrees without initializing the registry or
+    /// recovering pending creations. Incomplete entries remain visible through
+    /// `pending_operations` instead of becoming authoritative listing records.
+    pub fn query_list(&self) -> Result<Vec<WorktreeRecord>> {
+        let repo = self.open_repository()?;
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(Vec::new());
+        };
+        let Some(registry) = registry_store.load_existing_read_only()? else {
+            return Ok(Vec::new());
+        };
+        let mut records = Vec::with_capacity(registry.records.len());
+        for binding in registry.records.values() {
+            if binding.creation_lock_pending || registry.operations.contains_key(&binding.name) {
+                continue;
+            }
+            records.push(verified_worktree_record(
+                &repo,
+                &registry_store.repository,
+                binding,
+            )?);
+        }
+        registry_store.state_root.verify()?;
+        if let Some(context) = &registry_store.context {
+            context.revalidate()?;
+        }
+        records.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(records)
     }
 
     /// Returns only worktrees with a durable MACO binding that still matches

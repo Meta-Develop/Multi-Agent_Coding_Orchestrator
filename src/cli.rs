@@ -436,7 +436,8 @@ fn gate_repository_state_selection(
         command.push(name);
         leaf = args;
     }
-    // These commands never open repository state. Help/version exit in Clap,
+    // These commands do not require runtime admission. Doctor validates state
+    // through its own existing-only diagnostics. Help/version exit in Clap
     // before admission; retired autopilot commands retain their own diagnostic.
     if matches!(
         command.as_slice(),
@@ -520,6 +521,37 @@ fn gate_repository_state_selection(
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
         None => crate::machine_global::default_repository_state_selection()?,
     };
+    if matches!(command.as_slice(), ["state", "migrate"]) {
+        // Migration owns its authenticated source preflight and pending-domain
+        // recovery. Runtime admission would reject the very legacy tree it is
+        // explicitly authorized to retire.
+        require_repository_state_selection(selection.as_ref(), requested)?;
+        return Ok(());
+    }
+    if migrated_control_command(&command) {
+        require_repository_state_selection(selection.as_ref(), requested)?;
+        for common in common_directories {
+            let repo = crate::git_repository::open(&common)?;
+            let effective = match &selection {
+                Some(selection) => Some(selection.clone()),
+                None => crate::repository_state::control_selection(&common)?,
+            };
+            // Admission inspects only. Store writers establish a new binding;
+            // queries must never initialize or recover an absent namespace.
+            if effective
+                .as_ref()
+                .is_some_and(|selection| selection.root().is_some())
+            {
+                crate::repository_state::RepositoryStateContext::open_existing(
+                    &repo,
+                    effective.as_ref(),
+                )?;
+            } else {
+                crate::repository_state::ensure_legacy_allowed(&common, effective.as_ref())?;
+            }
+        }
+        return Ok(());
+    }
     require_repository_state_runtime(selection.as_ref(), requested)?;
     for common in common_directories {
         crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
@@ -540,16 +572,51 @@ fn require_repository_state_runtime(
     selection: Option<&crate::machine_global::RepositoryStateSelection>,
     requested: Option<&Path>,
 ) -> Result<()> {
+    require_repository_state_selection(selection, requested)?;
+    if selection.is_some_and(|s| s.root().is_some()) {
+        crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+            .require_runtime()?;
+    }
+    Ok(())
+}
+
+fn migrated_control_command(command: &[&str]) -> bool {
+    matches!(
+        command,
+        [
+            "sync",
+            "claim"
+                | "release"
+                | "release-agent"
+                | "owner"
+                | "status"
+                | "liveness"
+                | "heartbeat"
+                | "sweep"
+                | "takeover"
+                | "history"
+        ] | ["sync", "coordination", "status" | "observe"]
+            | [
+                "coord",
+                "preview" | "claim" | "release" | "release-agent" | "status"
+            ]
+            | ["repo", "megafile", "seed" | "query"]
+            | ["repo", "query", "risk"]
+            | ["agents", "list"]
+            | ["worktree", "list" | "pending"]
+    )
+}
+
+fn require_repository_state_selection(
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    requested: Option<&Path>,
+) -> Result<()> {
     if requested.is_some() && !cfg!(target_os = "linux") {
         bail!("external repository-state binding requires Linux mount and owner validation");
     }
     if let Some(requested) = requested {
         selection.context("--state-dir requires an owner-controlled machine-global config with repository_state_root")?
             .require_registered_root(requested)?;
-    }
-    if selection.is_some_and(|s| s.root().is_some()) {
-        crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
-            .require_runtime()?;
     }
     Ok(())
 }
@@ -842,11 +909,13 @@ impl StateCommand {
         match self.command {
             StateSubcommand::Migrate(args) => {
                 let use_default_options = !args.acknowledge_unauthenticated_claims_v1
-                    && args.expected_claims_v1_sha256.is_none();
+                    && args.expected_claims_v1_sha256.is_none()
+                    && args.worker_inbox_bindings.is_empty();
                 let options = state_migration::StateMigrationOptions {
                     acknowledge_unauthenticated_claims_v1: args
                         .acknowledge_unauthenticated_claims_v1,
                     expected_claims_v1_sha256: args.expected_claims_v1_sha256,
+                    worker_inbox_bindings: args.worker_inbox_bindings,
                 };
                 let report = if use_default_options {
                     state_migration::migrate_repository_state(args.repo, args.apply)?
@@ -881,6 +950,10 @@ struct MigrateStateArgs {
     /// Independently computed lowercase SHA-256 of the exact checksum-less claims-v1 bytes.
     #[arg(long, value_name = "SHA256")]
     expected_claims_v1_sha256: Option<String>,
+    /// Original binding JSON for a pre-locator worker inbox; repeat for multiple inboxes.
+    /// The journal and tail anchor must authenticate with this exact binding.
+    #[arg(long = "worker-inbox-binding", value_name = "PATH")]
+    worker_inbox_bindings: Vec<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -3860,10 +3933,12 @@ impl AgentsCommand {
     fn run(self) -> Result<()> {
         match self.command {
             AgentsSubcommand::List(args) => {
-                let registry = AgentRegistry::open(args.repo)?;
-                let processes = registry.list(&AgentListFilter {
-                    run_id: args.run_id,
-                })?;
+                let processes = AgentRegistry::query_list(
+                    args.repo,
+                    &AgentListFilter {
+                        run_id: args.run_id,
+                    },
+                )?;
                 print_agent_processes(&processes, args.json)
             }
             AgentsSubcommand::Stop(args) => {
@@ -4129,7 +4204,7 @@ impl WorktreeCommand {
             }
             WorktreeSubcommand::List(args) => {
                 let manager = WorktreeManager::new(args.repo);
-                let records = manager.list()?;
+                let records = manager.query_list()?;
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&records)?);
                 } else if records.is_empty() {
@@ -4218,18 +4293,15 @@ impl SyncCommand {
                 print_claims(&released, args.json, "No claims released.")
             }
             SyncSubcommand::Owner(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let report = store.owner_of(args.path)?;
+                let report = SyncStore::query_owner(args.repo, args.path)?;
                 print_owner_report(&report, args.json)
             }
             SyncSubcommand::Status(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let claims = store.status_snapshot()?;
+                let claims = SyncStore::query_status(args.repo)?;
                 print_claim_statuses(&claims, args.json)
             }
             SyncSubcommand::Liveness(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let claims = store.liveness_snapshot()?;
+                let claims = SyncStore::query_liveness(args.repo)?;
                 print_claim_liveness(&claims, args.json)
             }
             SyncSubcommand::Heartbeat(args) => {
@@ -4277,8 +4349,7 @@ impl SyncCommand {
                 print_claim_telemetry_outcome(&outcome, args.json)
             }
             SyncSubcommand::History(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let history = store.supersession_history()?;
+                let history = SyncStore::query_history(args.repo)?;
                 print_query_report(&history, args.json)
             }
             SyncSubcommand::Coordination(command) => command.run(),
@@ -4984,8 +5055,8 @@ impl CoordCommand {
         match self.command {
             CoordSubcommand::Preview(args) => {
                 let json = args.json;
-                let store = SemanticIntentStore::open(&args.repo)?;
-                let report = store.preview(args.into_request())?;
+                let repo = args.repo.clone();
+                let report = SemanticIntentStore::query_preview(repo, args.into_request())?;
                 print_semantic_coordination_report(&report, json)
             }
             CoordSubcommand::Claim(args) => {
@@ -5012,8 +5083,7 @@ impl CoordCommand {
                 print_query_report(&released, args.json)
             }
             CoordSubcommand::Status(args) => {
-                let store = SemanticIntentStore::open(args.repo)?;
-                let intents = store.status()?;
+                let intents = SemanticIntentStore::query_status(args.repo)?;
                 print_query_report(&intents, args.json)
             }
         }

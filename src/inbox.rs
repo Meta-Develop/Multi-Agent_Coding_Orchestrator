@@ -1,8 +1,8 @@
-mod repair_attempts;
+pub(crate) mod repair_attempts;
 pub mod review_loop;
 pub mod review_loop_entry;
 mod review_repair_evidence;
-mod review_repair_flow;
+pub(crate) mod review_repair_flow;
 
 use review_repair_evidence::{
     build_repair_disposition_audit_task, repair_disposition_auditor_actor,

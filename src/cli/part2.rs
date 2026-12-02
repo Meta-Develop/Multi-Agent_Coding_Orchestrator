@@ -776,9 +776,7 @@ fn resolve_claims(
         return Ok(explicit_claims);
     }
 
-    let store = SyncStore::open(repo)?;
-    let claims = store
-        .snapshot()?
+    let claims = SyncStore::query_snapshot(repo)?
         .into_iter()
         .filter(|claim| claim.agent_id == agent_id)
         .flat_map(|claim| claim.paths)
@@ -1051,7 +1049,9 @@ fn reap_merged_managed_worktrees(repo: &Path) -> Result<Option<WorktreeLifecycle
         return Ok(None);
     }
 
-    let state_path = git.commondir().join("maco").join("state");
+    let Some(state_path) = crate::repository_state::existing_shared_path(&git)? else {
+        return Ok(None);
+    };
     match std::fs::symlink_metadata(&state_path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2413,7 +2413,11 @@ fn print_incomplete_repo_map(map: &IncompleteRepoMap, json: bool) -> Result<()> 
             false,
         )?;
         for warning in &map.warnings {
-            println!("incomplete\t{}\t{}", warning.path.display(), warning.category);
+            println!(
+                "incomplete\t{}\t{}",
+                warning.path.display(),
+                warning.category
+            );
         }
     }
     Ok(())
