@@ -47,20 +47,9 @@ impl ModelCatalogLease {
     }
 
     fn acquire_file(data_dir: &Path, exclusive: bool) -> Result<fs::File> {
-        crate::providers::codex_cli::device_setup::validate_data_path(data_dir)?;
+        validate_lease_directory(data_dir, true)?;
         fsx::create_dir_all_private(data_dir)?;
-        crate::providers::codex_cli::device_setup::validate_data_path(data_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = fs::symlink_metadata(data_dir)?;
-            // SAFETY: geteuid has no preconditions.
-            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
-                return Err(Error::AccountAuthorityBusy {
-                    reason: "catalog lease directory must be private and owned by this user".into(),
-                });
-            }
-        }
+        validate_lease_directory(data_dir, false)?;
         let path = data_dir.join("codex-model-catalog.lock");
         let file = open_regular_lock_file(&path, "model catalog lease")?;
         #[cfg(unix)]
@@ -99,6 +88,69 @@ impl ModelCatalogLease {
         }
         Ok(file)
     }
+}
+
+fn validate_lease_directory(path: &Path, allow_missing: bool) -> Result<()> {
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .to_str()
+            .is_none_or(|path| path.chars().any(char::is_control))
+        || path.components().any(|part| {
+            !matches!(
+                part,
+                Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+            )
+        })
+    {
+        return Err(Error::AccountAuthorityBusy {
+            reason: "catalog lease path must be an absolute, plain directory path".into(),
+        });
+    }
+
+    // Inspect from the root, never through an unchecked symlink. Missing
+    // components are created privately and the entire path is checked again.
+    let ancestors: Vec<_> = path.ancestors().collect();
+    for ancestor in ancestors.into_iter().rev() {
+        let metadata = match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => metadata,
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(fsx::io_at(ancestor, error)),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(Error::AccountAuthorityBusy {
+                reason: "catalog lease path has a symlink or non-directory component".into(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            if ancestor == path {
+                // The leaf is stricter than its ancestors, including system temp.
+                // SAFETY: geteuid has no preconditions.
+                if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+                    return Err(Error::AccountAuthorityBusy {
+                        reason: "catalog lease directory must be private and owned by this user"
+                            .into(),
+                    });
+                }
+            } else {
+                // Shared policy permits only this user or root, with a writable
+                // exception solely for root-owned sticky directories like /tmp.
+                super::reject_owner_and_mode(ancestor, &metadata).map_err(|_| {
+                    Error::AccountAuthorityBusy {
+                        reason: "catalog lease path has an untrusted owner or writable ancestor"
+                            .into(),
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -158,13 +210,18 @@ mod tests {
             return;
         }
 
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("lease");
+        let path = data.join("codex-model-catalog.lock");
         // SAFETY: only this isolated test child changes its process-wide umask.
         unsafe { libc::umask(0o002) };
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().canonicalize().unwrap();
-        let path = data.join("codex-model-catalog.lock");
         assert!(!path.exists());
         let lease = ModelCatalogLease::for_supervise(&data).unwrap();
+        assert_eq!(
+            fs::metadata(&data).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert!(metadata.is_file());
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
@@ -182,7 +239,9 @@ mod tests {
     #[test]
     fn existing_nonprivate_lease_is_refused_without_changing_permissions() {
         let root = tempfile::tempdir().unwrap();
-        let data = root.path().canonicalize().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("lease");
+        fsx::create_dir_all_private(&data).unwrap();
         let path = data.join("codex-model-catalog.lock");
         fs::write(&path, b"").unwrap();
         for mode in [0o640, 0o644, 0o664, 0o604, 0o660, 0o1600] {
@@ -201,7 +260,8 @@ mod tests {
     #[test]
     fn runs_share_but_refresh_excludes_runs_and_other_refreshes() {
         let root = tempfile::tempdir().unwrap();
-        let data = root.path().canonicalize().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("lease");
         let first = ModelCatalogLease::for_supervise(&data).unwrap();
         let second = ModelCatalogLease::for_supervise(&data).unwrap();
         assert!(ModelCatalogLease::for_refresh(&data).is_err());
@@ -218,10 +278,66 @@ mod tests {
     #[test]
     fn symlink_lease_is_refused_without_touching_target() {
         let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("lease");
+        fsx::create_dir_all_private(&data).unwrap();
         let target = root.path().join("target");
         fs::write(&target, b"unchanged").unwrap();
-        std::os::unix::fs::symlink(&target, root.path().join("codex-model-catalog.lock")).unwrap();
-        assert!(ModelCatalogLease::for_refresh(root.path()).is_err());
+        std::os::unix::fs::symlink(&target, data.join("codex-model-catalog.lock")).unwrap();
+        assert!(ModelCatalogLease::for_refresh(&data).is_err());
         assert_eq!(fs::read(target).unwrap(), b"unchanged");
+    }
+
+    #[test]
+    fn nonprivate_leaf_is_refused_without_changing_permissions() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let data = root.path().canonicalize().unwrap().join("lease");
+        fsx::create_dir_all_private(&data).unwrap();
+        for mode in [0o755, 0o770, 0o777, 0o1777] {
+            fs::set_permissions(&data, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(ModelCatalogLease::for_supervise(&data).is_err());
+            assert!(ModelCatalogLease::for_refresh(&data).is_err());
+            assert_eq!(
+                fs::symlink_metadata(&data).unwrap().permissions().mode() & 0o7777,
+                mode
+            );
+            assert!(!data.join("codex-model-catalog.lock").exists());
+        }
+    }
+
+    #[test]
+    fn symlink_directory_components_are_refused_without_creating_a_lease() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let target = root_path.join("target");
+        fsx::create_dir_all_private(&target).unwrap();
+        let link = root_path.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for path in [&link, &link.join("lease")] {
+            assert!(ModelCatalogLease::for_refresh(path).is_err());
+        }
+        assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn nondirectory_and_writable_ancestors_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let ancestor = root.path().canonicalize().unwrap().join("ancestor");
+        fs::write(&ancestor, b"unchanged").unwrap();
+        let data = ancestor.join("lease");
+        assert!(ModelCatalogLease::for_refresh(&data).is_err());
+        assert_eq!(fs::read(&ancestor).unwrap(), b"unchanged");
+        fs::remove_file(&ancestor).unwrap();
+        fs::create_dir(&ancestor).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ModelCatalogLease::for_refresh(&data).is_err());
+        assert!(!data.exists());
+        assert_eq!(
+            fs::metadata(ancestor).unwrap().permissions().mode() & 0o7777,
+            0o777
+        );
     }
 }
