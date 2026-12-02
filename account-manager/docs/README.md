@@ -1,4 +1,4 @@
-# Documentation index
+# MARS Workbench documentation index
 
 ## Start here
 

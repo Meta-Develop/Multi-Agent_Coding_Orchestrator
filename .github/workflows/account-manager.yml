@@ -456,7 +456,7 @@ jobs:
             $process = Start-Process -FilePath $exe -PassThru
             Wait-Page 'Overview'
             $process.Refresh()
-            if ($process.MainWindowTitle -cne 'MACO Workbench') { throw 'Unexpected production window title' }
+            if ($process.MainWindowTitle -cne 'MARS Workbench') { throw 'Unexpected production window title' }
             $initial = Check-Overview
             Open-Page 'Settings'
             $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
@@ -525,7 +525,7 @@ jobs:
               if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
             }
             Assert-Alive
-            Write-Output 'Real MACO Workbench preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
+            Write-Output 'Real MARS Workbench preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
           } finally {
             if ($null -ne $process) {
               $process.Refresh()

@@ -1,13 +1,13 @@
 # Operator Sessions
 
-The MACO Workbench desktop **Sessions** route (`#/sessions`) controls a prepared,
-persistent MACO workbench through an explicitly selected local WSL route on Windows
+The MARS Workbench desktop **Sessions** route (`#/sessions`) controls a prepared,
+persistent MARS workbench through an explicitly selected local WSL route on Windows
 or the installed OS SSH client for cross-device reconnection. Existing account,
 provider, relay, router, settings, and Orca Workbench (`#/workbench`) routes remain
 available. Provider account operations stay on **Accounts**; validated local
 project/worktree selection stays on **[Workbench](WORKBENCH.md)**. Each has its
 own native state and does not require a connected Sessions route. Sessions does not
-select an account, handle credentials, install MACO, modify SSH/system settings,
+select an account, handle credentials, install MARS, modify SSH/system settings,
 open a public listener, or publish changes.
 
 ## Choosing and connecting a route
@@ -90,7 +90,7 @@ project setup**. Preview can start that selected distro to verify local facts bu
 writes no installation/configuration, launches no models, and contacts no account
 or network service. Every origin URL must match your entered scope.
 
-Review the chosen distro, repository, GitHub scope, installed MACO, permanent entry,
+Review the chosen distro, repository, GitHub scope, installed MARS, permanent entry,
 configuration, data, runtime and claims paths. **Confirm project setup** rechecks
 the same facts and preview ID, then writes the private persistent entry and its
 registry/service nonce. The first list uses the returned service ID and the same
@@ -101,7 +101,7 @@ Unresolved start/action recovery disables setup and preserves its original bindi
 The application embeds the first-party package builder, preparer, current combined
 service and checked-in SOURCE manifest. No temporary checkout, user PATH change,
 arbitrary executable/flags, account secret, or extra download is needed for GUI
-preparation. MACO itself must already be installed: fixed locations are checked in
+preparation. MARS itself must already be installed: fixed locations are checked in
 order `~/.local/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`; the preview names
 the exact selected executable. An existing default machine-global config with one
 runtime root is validated and pinned in place. An ambiguous config requires the
@@ -121,7 +121,7 @@ systemctl,systemd-run,loginctl}`, a tmpfs (`/run/user/…`) `state_root` in
 `~/.config/maco/machine-global.json`, and whether a prepared Sessions entry
 already exists.
 
-MACO candidates are inspected only at `~/.local/bin/maco`,
+MARS candidates are inspected only at `~/.local/bin/maco`,
 `~/.nix-profile/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`,
 `/nix/var/nix/profiles/default/bin/maco` and up to 32
 `/nix/store/*-maco-*/bin/maco`. Symlinks are resolved without executing
@@ -147,9 +147,9 @@ layout](../../docs/WORKBENCH_SESSIONS.md#first-use-on-an-already-installed-linux
 
 ## Operator preparation
 
-An operator must first prepare a **non-root Linux** persistent MACO installation,
+An operator must first prepare a **non-root Linux** persistent MARS installation,
 its exact repository worktree, and an approved trusted machine-global config.
-The existing systemd user manager must have the reviewed MACO environment and
+The existing systemd user manager must have the reviewed MARS environment and
 `Linger=yes`. The service checks persistence; the desktop does not enable it.
 Logout/window-close persistence depends on that manager. Host reboot persistence
 is not provided.
@@ -182,16 +182,16 @@ exec /usr/bin/python3 /opt/maco/scripts/workbench-session.py \
 
 Do not forward `"$@"`, select config from desktop input, print banners on stdout,
 or accept shell text/URLs/environment overrides. Protect the wrapper, adapter,
-MACO executable, config, and ancestor directories against untrusted modification.
+MARS executable, config, and ancestor directories against untrusted modification.
 Use the reference protocol's owner-controlled, non-symlink, single-link file and
-private-state rules. MACO/config/state must be outside the target worktree. The
+private-state rules. MARS/config/state must be outside the target worktree. The
 persistent state directory pins UID, repository, installation, and config
 identity. Keep the same alias, wrapper config, and state domain when reconnecting.
 Do not replace them or delete the registry to bypass an uncertain dispatch.
 
 See the existing [packaging guide](../../docs/PACKAGING.md),
 [operator quickstart](../../docs/OPERATOR_QUICKSTART.md), and
-[MACO integration notes](MACO_INTEGRATION.md) for installation and supported Linux
+[MARS integration notes](MACO_INTEGRATION.md) for installation and supported Linux
 runtime prerequisites. The wrapper and its fixed approved configuration must be
 installed independently by the operator. This screen does not prepare a host.
 
@@ -262,7 +262,7 @@ a 64 KiB stderr ceiling, with at most four concurrent native exchanges. On timeo
 or IO failure the app kills/reaps its transport child, **not the persistent Linux run**.
 There is no automatic reconnect loop, cancellation, retry, or fresh launch.
 Raw SSH stderr, arbitrary service error messages, task/config bytes, and raw
-MACO reports are never returned to the renderer. Native code returns a typed,
+MARS reports are never returned to the renderer. Native code returns a typed,
 bounded projection of run facts and recognized capabilities, or a safe structured
 error (`code`, `message`, `ambiguous`, optional validated `run_id`). Protocol
 version, command/result shape, known states, and requested run identity are
@@ -303,7 +303,7 @@ from the UI. Artifacts remain and side effects are not rolled back.
 ## Results and capability limits
 
 The details show service state/result, raw systemd wait-code/status, submission
-exit code, MACO status availability/lifecycle, and authenticated source report
+exit code, MARS status availability/lifecycle, and authenticated source report
 success where provided. Wait code `1` means normal exit; `2`/`3` mean signal
 termination. A service is displayed as completed successfully only with a terminal
 observation, normal zero exit, and successful service result. Submission exit 0
@@ -503,7 +503,7 @@ Transport fixtures assert the exact JSON stdin for task, issue, status, and canc
 including native `version: 1` insertion. The frontend entry-point test boots the
 actual `main.tsx` hash router and navigates all routes with mocked read-only IPC.
 Live Windows/WSL, SSH, desktop webview behavior, lingering/systemd admission,
-and provider-backed MACO execution require separate validation on a prepared operator installation.
+and provider-backed MARS execution require separate validation on a prepared operator installation.
 
 ### Historical validation before operator evidence v1
 

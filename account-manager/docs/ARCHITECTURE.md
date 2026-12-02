@@ -1,6 +1,6 @@
 # Architecture
 
-The proposed [MACO integration contract](MACO_INTEGRATION.md) defines a future
+The proposed [MARS integration contract](MACO_INTEGRATION.md) defines a future
 manual account authority shared by headless and desktop entry points. It is not
 an implemented service; the sections below describe current behavior.
 
@@ -9,7 +9,7 @@ an implemented service; the sections below describe current behavior.
 ```mermaid
 flowchart LR
   User([User])
-  subgraph App["Coding Agent Manager (Tauri v2)"]
+  subgraph App["MARS Workbench (Tauri v2)"]
     UI["Webview<br/>React + TypeScript"]
     Core["Rust core"]
   end
