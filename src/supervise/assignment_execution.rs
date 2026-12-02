@@ -8772,12 +8772,9 @@ fn execute_supervisor_assignment_inner(
         let mut structural_attempt = 1usize;
         let mut warning_streak: Option<crate::loop_guard::LoopGuardTracker> = None;
         let mut capacity_retry_used = false;
-        let max_attempts = usize::from(plan.max_child_retries)
+        let base_max_attempts = usize::from(plan.max_child_retries)
             .saturating_add(usize::from(plan.max_gate_corrections))
-            .saturating_add(1)
-            .saturating_add(usize::from(
-                !managed_parent_cycle && assignment.role == AgentRole::Worker,
-            ));
+            .saturating_add(1);
         let mut next_attempt = 1usize;
         let mut auditor_attempt = 0usize;
         let mut completed_parent_review_cycles = initial_completed_parent_review_cycles(context)?;
@@ -8790,10 +8787,21 @@ fn execute_supervisor_assignment_inner(
             let mut child_result = None;
             let mut child_containment_verified = false;
             let mut child_gate_terminal = false;
-            let first_attempt = next_attempt;
-            let (attempt_step, last_attempt) =
-                gate_loop_attempts(managed_parent_cycle, max_attempts);
-            for attempt in (first_attempt..=last_attempt).step_by(attempt_step) {
+            loop {
+                // Keep initial artifact naming (`<id>.json`) when no retries are
+                // configured; expand the loop only if a live Vibe capacity retry
+                // actually triggers (`capacity_retry_used == true`).
+                let max_attempts = base_max_attempts.saturating_add(usize::from(
+                    !managed_parent_cycle
+                        && assignment.role == AgentRole::Worker
+                        && capacity_retry_used,
+                ));
+                let (attempt_step, last_attempt) =
+                    gate_loop_attempts(managed_parent_cycle, max_attempts);
+                if next_attempt > last_attempt {
+                    break;
+                }
+                let attempt = next_attempt;
                 next_attempt = attempt.saturating_add(attempt_step);
                 if attempt > 1 {
                     let retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
