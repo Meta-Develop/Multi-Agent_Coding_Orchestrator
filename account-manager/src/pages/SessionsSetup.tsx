@@ -30,9 +30,9 @@ function hostSetupCommand(route: WslReadinessResult['route']) {
     route.distribution &&
     safePowerShellDistro(route.distribution)
   ) {
-    return String.raw`.\maco-wsl-setup.ps1 -Distro '${route.distribution.replace(/'/g, "''")}' -Apply`
+    return String.raw`.\mars-wsl-setup.ps1 -Distro '${route.distribution.replace(/'/g, "''")}' -Apply`
   }
-  return String.raw`.\maco-wsl-setup.ps1 -Apply`
+  return String.raw`.\mars-wsl-setup.ps1 -Apply`
 }
 
 export default function SessionsSetup({
@@ -87,7 +87,7 @@ export default function SessionsSetup({
     >
       <h3 className="font-semibold">Set up an existing WSL project</h3>
       <p className="mt-2 text-sm">
-        {label}. Preview checks your existing repository, installed MACO and
+        {label}. Preview checks your existing repository, installed MARS and
         Linux prerequisites. Confirming creates a private persistent Sessions
         entry outside the project. Existing installations and account settings
         are retained. No model starts during setup.
@@ -166,15 +166,15 @@ export default function SessionsSetup({
           existing bindings or defaults. Inbox mapping and apply are disabled
           for a new binding unless selected. The validation policy must already
           be trusted and outside this repository; setup never runs its commands.
-          Use a physical installed MACO path if fixed locations are symlinks;
+          Use a physical installed MARS path if fixed locations are symlinks;
           setup does not install or relink executables.
         </p>
         {(
           [
             [
               'maco',
-              'Installed MACO executable (optional)',
-              '/nix/store/.../bin/maco',
+              'Installed MARS executable (optional)',
+              '/nix/store/.../bin/mars',
             ],
             [
               'validation_policy',
@@ -229,7 +229,7 @@ export default function SessionsSetup({
               [
                 ['Repository', preview.repo],
                 ['GitHub scope', preview.github_repo],
-                ['Installed MACO', preview.maco],
+                ['Installed MARS', preview.maco],
                 ['Validation policy', preview.validation_policy ?? 'Disabled'],
                 ['Authorized apply target', preview.apply_branch ?? 'Disabled'],
                 [
@@ -320,7 +320,7 @@ function WslReadiness({
     ['systemctl', readiness.tools.systemctl],
     ['systemd-run', readiness.tools.systemd_run],
     ['loginctl', readiness.tools.loginctl],
-    ['Compatible installed MACO', recommended != null],
+    ['Compatible installed MARS', recommended != null],
   ] as const
   return (
     <div className="notice mt-3" role="region" aria-label="WSL readiness">
@@ -343,7 +343,7 @@ function WslReadiness({
       {detected ? (
         <dl className="mt-2 break-all text-sm">
           <div>
-            <dt className="inline font-medium">Detected MACO: </dt>
+            <dt className="inline font-medium">Detected MARS: </dt>
             <dd className="inline">{detected.physical_path}</dd>
           </div>
           <div>
@@ -365,7 +365,7 @@ function WslReadiness({
         </dl>
       ) : (
         <p className="mt-2 text-sm">
-          No compatible installed MACO with steer and merge preview support was
+          No compatible installed MARS with steer and merge preview support was
           detected at the fixed locations
           {readiness.maco_candidates.length > 0 &&
             ` (${readiness.maco_candidates.length} inspected)`}
@@ -381,7 +381,7 @@ function WslReadiness({
             if (!disabled) onUseMaco(recommended)
           }}
         >
-          Use detected MACO path
+          Use detected MARS path
         </button>
       )}
       {readiness.machine_global_tmpfs_warning && (
@@ -400,7 +400,7 @@ function WslReadiness({
         <label className="mt-3 block text-sm">
           One-shot host setup command (run in Windows PowerShell from the
           portable Windows bundle folder containing the executable and
-          maco-wsl-setup.ps1, then check again)
+          mars-wsl-setup.ps1, then check again)
           <input
             className="field mt-1 font-mono"
             readOnly

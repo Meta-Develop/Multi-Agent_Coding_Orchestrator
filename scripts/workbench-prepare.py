@@ -548,10 +548,11 @@ def gui_main(request, raw, provenance, stdout=None):
             binding = {}
             maco = request.get("maco")
             if maco is None:
-                candidates = [home() / ".local/bin/maco", Path("/usr/local/bin/maco"), Path("/usr/bin/maco")]
+                candidates = [home() / ".local/bin/mars", Path("/usr/local/bin/mars"), Path("/usr/bin/mars"),
+                              home() / ".local/bin/maco", Path("/usr/local/bin/maco"), Path("/usr/bin/maco")]
                 installed = [p for p in candidates if os.path.lexists(p)]
                 require(bool(installed), "installed_maco_required",
-                        "Select an existing absolute physical executable named maco, such as /nix/store/.../bin/maco. Setup does not install, relink or search PATH.")
+                        "Select an existing absolute physical executable named mars or maco, such as /nix/store/.../bin/mars. Setup does not install, relink or search PATH.")
                 maco = str(installed[0])
             config = home() / ".config/maco/machine-global.json"
             if os.path.lexists(config):

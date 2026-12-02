@@ -519,6 +519,79 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(paths[:2], [MACO, "/nix/store/%032d-maco-0.1.39/bin/maco" % 39])
         self.assertTrue(all("-maco-" in p and "not-maco" not in p for p in paths))
 
+    def test_mars_store_binary_is_preferred_and_trusted_with_legacy_present(self):
+        host = FakeHost()
+        mars = MACO_STORE + '/bin/mars'
+        host.file(mars, mode=0o555)
+        host.link(USER_ENV + '/bin/mars', mars)
+        for argv, output in list(host.outputs.items()):
+            if argv[0] == MACO:
+                host.outputs[(mars,) + argv[1:]] = output
+        self.assertEqual(PROBE.store_candidates(host), [mars, MACO])
+        result = PROBE.probe(host)
+        self.assertEqual(result['recommended_maco'], mars)
+        candidate = next(c for c in result['maco_candidates'] if c['path'] == mars)
+        self.assertTrue(candidate['trusted'] and candidate['compatible'])
+
+    def test_store_derivation_files_and_non_directories_do_not_consume_candidate_cap(self):
+        for binary in ('mars', 'maco'):
+            with self.subTest(binary=binary):
+                host = FakeHost()
+                del host.nodes[USER_ENV + '/bin/maco']
+                valid = MACO_STORE + '/bin/' + binary
+                if binary == 'mars':
+                    host.nodes[valid] = host.nodes.pop(MACO)
+                    for argv, output in list(host.outputs.items()):
+                        if argv[0] == MACO:
+                            host.outputs[(valid,) + argv[1:]] = output
+                for index in range(40):
+                    host.file('/nix/store/%032d-mars-9.%d.drv' % (index, index), mode=0o644)
+                    host.file('/nix/store/%032d-maco-9.%d' % (index, index), mode=0o644)
+                self.assertEqual(PROBE.store_candidates(host), [valid])
+                self.assertEqual(PROBE.probe(host)['recommended_maco'], valid)
+
+    def test_store_legacy_binary_survives_unusable_mars_sibling(self):
+        for failure in ('non-executable', 'untrusted', 'loop', 'incompatible'):
+            with self.subTest(failure=failure):
+                host = FakeHost()
+                del host.nodes[USER_ENV + '/bin/maco']
+                mars = MACO_STORE + '/bin/mars'
+                host.file(mars, mode=0o644 if failure == 'non-executable' else
+                          0o777 if failure == 'untrusted' else 0o555)
+                if failure == 'loop':
+                    host.link(mars, 'mars')
+                if failure == 'incompatible':
+                    host.outputs[(mars, '--version')] = (0, 'mars 9.0.0')
+                    host.outputs[(mars, '--help')] = (0, 'incompatible commands')
+                self.assertEqual(PROBE.store_candidates(host), [mars, MACO])
+                result = PROBE.probe(host)
+                self.assertEqual(result['recommended_maco'], MACO)
+                primary = next(c for c in result['maco_candidates'] if c['path'] == mars)
+                self.assertFalse(primary['compatible'])
+                if failure != 'incompatible':
+                    self.assertEqual(host.executed(mars), [])
+
+    def test_store_candidate_cap_counts_both_sibling_binaries(self):
+        host = FakeHost()
+        for index in range(20):
+            package = '/nix/store/%032d-mars-1.%d' % (index, index)
+            host.install_maco(package, 'maco 1.%d' % index, REVISION)
+            host.file(package + '/bin/mars', mode=0o555)
+        paths = PROBE.store_candidates(host)
+        self.assertEqual(len(paths), 32)
+        self.assertEqual(paths[:2], ['/nix/store/%032d-mars-1.19/bin/%s' % (19, binary)
+                                    for binary in ('mars', 'maco')])
+        self.assertLessEqual(len(PROBE.candidate_paths(host, HOME)), 42)
+
+    def test_fixed_mars_candidates_precede_all_legacy_paths(self):
+        paths = PROBE.candidate_paths(FakeHost(), HOME)
+        primary = [HOME + '/.local/bin/mars', HOME + '/.nix-profile/bin/mars',
+                   '/usr/local/bin/mars', '/usr/bin/mars',
+                   '/nix/var/nix/profiles/default/bin/mars']
+        self.assertEqual(paths[:5], primary)
+        self.assertEqual(paths[5:10], [p.replace('/mars', '/maco') for p in primary])
+        self.assertLessEqual(len(paths), 64)
+
     def test_store_scan_finds_mars_only_package_compatibility_binary(self):
         host = FakeHost()
         host.nodes = {path: node for path, node in host.nodes.items()

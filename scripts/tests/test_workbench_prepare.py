@@ -66,7 +66,7 @@ else:
     raise SystemExit("FIXTURE: command would start work")
 ''')
         self.maco.chmod(0o700)
-        self.bundle = self.base / "maco-workbench.pyz"
+        self.bundle = self.base / "mars-workbench.pyz"
         PACKAGE.build(self.bundle)
         # Exercise the built artifact's actual merged Service and entry, rather
         # than a substitute Service or a hand-maintained argument namespace.
@@ -282,6 +282,32 @@ runpy.run_path(entry, run_name='__main__')
         link.symlink_to(policy)
         self.error("symlink_refused", self.args + ["--validation-policy", str(link)])
         self.assertFalse(self.root.exists())
+
+    def test_gui_prefers_mars_when_both_fixed_user_binaries_exist(self):
+        directory = self.user_home / '.local/bin'
+        directory.mkdir(parents=True)
+        for name in ('mars', 'maco'):
+            binary = directory / name
+            binary.write_bytes(self.maco.read_bytes())
+            binary.chmod(0o700)
+        result = self.gui({'repo': str(self.repo), 'github_repo': 'Example/Project'})
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['result']['maco'], str(directory / 'mars'))
+        self.assertFalse(self.root.exists())
+
+    def test_identity_accepts_both_names_and_retains_executable_guards(self):
+        for name in ('mars', 'maco', 'other'):
+            binary = self.base / name
+            binary.write_bytes(b'fixture')
+            binary.chmod(0o700)
+            if name == 'other':
+                with self.assertRaises(SERVICE.Refusal):
+                    SERVICE.identity(binary, executable=True)
+            else:
+                self.assertEqual(SERVICE.identity(binary, executable=True)['path'], str(binary))
+                binary.chmod(0o600)
+                with self.assertRaises(SERVICE.Refusal):
+                    SERVICE.identity(binary, executable=True)
 
     def test_gui_explicit_executable_refuses_unsafe_paths_and_probes_live_help(self):
         request = {"repo": str(self.repo), "github_repo": "Example/Project", "maco": str(self.maco)}
