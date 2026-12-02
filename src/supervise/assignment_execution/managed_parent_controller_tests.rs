@@ -564,6 +564,9 @@ fn exercise_isolated_capacity_result(
 
 #[test]
 fn isolated_worker_capacity_outcome_merge_retains_retry_selection_in_final_report() -> Result<()> {
+    let plan: SupervisorPlan = serde_json::from_value(json!({
+        "task": "isolated retry selection fixture"
+    }))?;
     let provenance = crate::selection::select(&crate::selection::selection_test_base_input())?;
     let initial = SupervisorSelectionEvent {
         assignment_id: Some("parent".into()),
@@ -594,10 +597,19 @@ fn isolated_worker_capacity_outcome_merge_retains_retry_selection_in_final_repor
         assert_eq!(outcome.selection_decisions, expected);
         let run_id = RunId::new("isolated-retry-selection")?;
         let mut report = crate::supervise::tests::artifact_test_final_report(&run_id);
-        report.selection_decisions = outcome.selection_decisions;
+        report.role_economics_profile =
+            Some(super::nested_driver_tests::fixture_selection_profile(
+                &plan,
+                outcome.selection_decisions,
+            ));
         let finalized: SupervisorFinalReport =
             serde_json::from_slice(&encode_final_report(&report)?)?;
-        assert_eq!(finalized.selection_decisions, expected);
+        let execution = finalized
+            .role_economics_profile
+            .as_ref()
+            .and_then(|profile| profile.execution.as_ref())
+            .context("finalized selector execution evidence")?;
+        assert_eq!(execution.selection_decisions, expected);
     }
     Ok(())
 }

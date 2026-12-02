@@ -1,4 +1,5 @@
 use super::*;
+use crate::selection::routing_policy;
 use crate::supervise::messaging_bridge::{
     with_supervisor_messaging_session,
     worker_requests::{
@@ -203,6 +204,48 @@ impl Drop for GrokBinaryEnvironmentGuard {
 // injected deterministic runner. No provider process or native subagent runs.
 pub(super) fn driver_fixture(case: &str) -> Result<()> {
     driver_fixture_with_scheduler(case, None)
+}
+
+pub(super) fn fixture_selection_profile(
+    plan: &SupervisorPlan,
+    selection_decisions: Vec<SupervisorSelectionEvent>,
+) -> RoleEconomicsProfile {
+    let mut profile = plan.effective_role_economics_profile();
+    profile.execution = Some(SupervisorExecutionMetadata {
+        assignment_count: plan.assignments.len(),
+        started_assignment_count: 0,
+        completed_assignment_count: 0,
+        concurrency: SupervisorConcurrencyReport {
+            configured_max_concurrent_children: 1,
+            policy_input_observation: ProcessObservation::NotProcessObservable,
+            policy_input: None,
+            policy_input_details: None,
+            policy_input_unavailable_reason: Some("selector evidence fixture".into()),
+            achieved_max_concurrent_children: 0,
+            achieved_mean_concurrent_children: None,
+            achieved_mean_observation: ProcessObservation::NotProcessObservable,
+            achieved_mean_unavailable_reason: Some("selector evidence fixture".into()),
+        },
+        role_bindings: BTreeMap::new(),
+        assignment_effort_bindings: Vec::new(),
+        budget_degradations: Vec::new(),
+        assignment_selection_ledger: build_assignment_selection_ledger(
+            plan,
+            &selection_decisions,
+            SupervisorRuntime::Codex,
+        ),
+        selection_decisions,
+        accepted_task_cost: None,
+        accepted_task_cost_cohorts: None,
+        usage: SupervisorExecutionUsageReport {
+            total_usage: None,
+            total_cost_usd: None,
+            usage_complete: false,
+            observation: RoleUsageObservation::NotProcessObservable,
+            unavailable_reason: Some("selector evidence fixture".into()),
+        },
+    });
+    profile
 }
 
 fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
@@ -1426,7 +1469,6 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 .map_err(|_| anyhow!("test artifacts poisoned"))?;
             let mut report = crate::supervise::tests::artifact_test_final_report(&run_id);
             report.commands_run = outcome.command_records;
-            report.selection_decisions = outcome.selection_decisions;
             report.environment_failures = aggregate_environment_failures(&report.commands_run, &[]);
             report.success = capacity_worker
                 && !outcome.assignment_failed
@@ -1438,7 +1480,10 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 ReviewStatus::Failed
             };
             report.run_budget = Some(ledger.report()?);
-            report.role_economics_profile = Some(plan.effective_role_economics_profile());
+            report.role_economics_profile = Some(fixture_selection_profile(
+                &plan,
+                outcome.selection_decisions,
+            ));
             report.role_usage = crate::supervise::scheduler::complete_role_usage_reports_for_test(
                 role_usage_report(&plan, outcome.usage_samples)?.reports,
             );
