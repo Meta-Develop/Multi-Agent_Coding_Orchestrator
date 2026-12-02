@@ -218,33 +218,34 @@ fn record_is_stale(pid: u32, expected: &str) -> Result<bool> {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_live_registry(repo: &Path) -> std::path::PathBuf {
+    let pid = std::process::id();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let ticks = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let path = repo.join(".maco/agents/registry.json");
+    crate::fsx::create_dir_all_private(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "processes": [{ "role": "supervise", "pid": pid,
+                "process_start_time": format!("linux-v2:{pid}:{}:{ticks}", boot.trim()) }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn seed_live_registry(repo: &Path) -> std::path::PathBuf {
-        let pid = std::process::id();
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        let ticks = stat
-            .rsplit_once(") ")
-            .unwrap()
-            .1
-            .split_whitespace()
-            .nth(19)
-            .unwrap();
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let path = repo.join(".maco/agents/registry.json");
-        crate::fsx::create_dir_all_private(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "version": 1, "processes": [{ "role": "supervise", "pid": pid,
-                    "process_start_time": format!("linux-v2:{pid}:{}:{ticks}", boot.trim()) }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        path
-    }
 
     #[test]
     fn legacy_registry_refuses_live_and_uncertain_without_pruning() {
@@ -281,6 +282,3 @@ mod tests {
         assert!(refuse_live_supervise_processes(root.path()).is_ok());
     }
 }
-
-#[cfg(test)]
-pub(crate) use tests::seed_live_registry;
