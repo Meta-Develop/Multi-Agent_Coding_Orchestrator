@@ -112,6 +112,17 @@ fn setup_account_id_is_safe(id: &str) -> bool {
 /// CLI boundary: errors are fixed messages, never vendor bytes, JSON parser
 /// diagnostics, or echoed unknown arguments. Success contains metadata only.
 pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
+    run_with_policy(args, false)
+}
+
+pub fn run_trusted(args: &[String]) -> std::result::Result<String, &'static str> {
+    run_with_policy(args, true)
+}
+
+fn run_with_policy(
+    args: &[String],
+    strict_trusted_codex: bool,
+) -> std::result::Result<String, &'static str> {
     if matches!(args, [help] if help == "--help" || help == "-h") {
         return Ok(USAGE.to_string());
     }
@@ -148,7 +159,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
         .or_else(|| paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
         .ok_or("CAM application data directory unavailable")?;
     let adapter = CodexCliAdapter::default().with_data_dir(data_dir);
-    execute_in_repo(&adapter, action, &repo).map_err(|error| match error {
+    execute_in_repo(&adapter, action, &repo, strict_trusted_codex).map_err(|error| match error {
         Error::StaleAccount { .. } => "stale pending incarnation; inspect status before retrying",
         Error::AccountAuthorityBusy { .. } => "account authority is in use; no selection changed",
         Error::ConfigWrite { reason, .. }
@@ -165,10 +176,15 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
 #[cfg(all(test, target_os = "linux"))]
 fn execute(adapter: &CodexCliAdapter, action: Action<'_>) -> Result<String> {
     let data = adapter.required_data_dir()?;
-    execute_in_repo(adapter, action, data.parent().unwrap_or(&data))
+    execute_in_repo(adapter, action, data.parent().unwrap_or(&data), false)
 }
 
-fn execute_in_repo(adapter: &CodexCliAdapter, action: Action<'_>, repo: &Path) -> Result<String> {
+fn execute_in_repo(
+    adapter: &CodexCliAdapter,
+    action: Action<'_>,
+    repo: &Path,
+    strict_trusted_codex: bool,
+) -> Result<String> {
     match action {
         Action::Prepare(id) | Action::Complete { id, .. } | Action::RefreshModels(id)
             if !setup_account_id_is_safe(id) =>
@@ -232,9 +248,16 @@ fn execute_in_repo(adapter: &CodexCliAdapter, action: Action<'_>, repo: &Path) -
                 &data_dir,
                 "setup-complete",
                 "Completed and selected the managed Codex account.\n",
-                refresh_managed_catalog(adapter, &registry, id, &data_dir, repo)
-                    .ok()
-                    .flatten(),
+                refresh_managed_catalog(
+                    adapter,
+                    &registry,
+                    id,
+                    &data_dir,
+                    repo,
+                    strict_trusted_codex,
+                )
+                .ok()
+                .flatten(),
             ))
         }
         Action::RefreshModels(id) => Ok(catalog_report(
@@ -242,7 +265,14 @@ fn execute_in_repo(adapter: &CodexCliAdapter, action: Action<'_>, repo: &Path) -
             &data_dir,
             "refresh-models",
             "",
-            refresh_managed_catalog(adapter, &registry, id, &data_dir, repo)?,
+            refresh_managed_catalog(
+                adapter,
+                &registry,
+                id,
+                &data_dir,
+                repo,
+                strict_trusted_codex,
+            )?,
         )),
     }
 }
@@ -272,6 +302,7 @@ fn refresh_managed_catalog(
     id: &str,
     data_dir: &Path,
     repo: &Path,
+    strict_trusted_codex: bool,
 ) -> Result<Option<usize>> {
     let _catalog = crate::account_authority::ModelCatalogLease::for_refresh(data_dir)?;
     #[cfg(target_os = "linux")]
@@ -289,7 +320,7 @@ fn refresh_managed_catalog(
     let home = adapter.managed_oauth_home(&account)?;
     validate_managed_directories(data_dir, &home, false)?;
     validate_vendor_auth(&home)?;
-    refresh_catalog_with_backup(&home)
+    refresh_catalog_with_backup(&home, strict_trusted_codex)
 }
 
 #[cfg(not(unix))]
@@ -299,6 +330,7 @@ fn refresh_managed_catalog(
     _id: &str,
     _data_dir: &Path,
     _repo: &Path,
+    _strict_trusted_codex: bool,
 ) -> Result<Option<usize>> {
     Err(config_write("catalog refresh requires Unix"))
 }
@@ -306,7 +338,7 @@ fn refresh_managed_catalog(
 /// The no-follow reader validates ownership, link count, and bounds for both
 /// the original and its backup. A verified backup survives every outcome.
 #[cfg(unix)]
-fn refresh_catalog_with_backup(home: &Path) -> Result<Option<usize>> {
+fn refresh_catalog_with_backup(home: &Path, strict_trusted_codex: bool) -> Result<Option<usize>> {
     let cache = home.join("models_cache.json");
     let backup = home.join("models_cache.json.backup");
     let previous = read_managed_model_cache(&cache)?;
@@ -323,10 +355,17 @@ fn refresh_catalog_with_backup(home: &Path) -> Result<Option<usize>> {
         // Force the catalog-only command past the vendor's cache fast path.
         fs::remove_file(&cache)?;
     }
-    let exited = crate::providers::catalog_refresh::vendor_catalog_exited_zero(
-        &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
-        home,
-    );
+    let exited = if strict_trusted_codex {
+        crate::providers::catalog_refresh::vendor_catalog_exited_zero_trusted(
+            &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
+            home,
+        )
+    } else {
+        crate::providers::catalog_refresh::vendor_catalog_exited_zero(
+            &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
+            home,
+        )
+    };
     let models = if exited {
         read_managed_model_cache(&cache)
             .ok()

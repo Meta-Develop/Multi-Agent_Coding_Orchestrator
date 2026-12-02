@@ -124,6 +124,28 @@ pub(crate) fn vendor_catalog_exited_zero(command: &VendorCatalogCommand, home: &
     vendor_catalog_exited_zero_within(command, home, CATALOG_REFRESH_TIMEOUT)
 }
 
+#[cfg(unix)]
+pub(crate) fn vendor_catalog_exited_zero_trusted(
+    command: &VendorCatalogCommand,
+    home: &Path,
+) -> bool {
+    if !home.is_absolute() {
+        return false;
+    }
+    #[cfg(test)]
+    let program = resolve_vendor_program(command.program_name);
+    #[cfg(not(test))]
+    let program = if command.program_name == "codex" {
+        resolve_codex_catalog_program()
+    } else {
+        None
+    };
+    let Some(program) = program else {
+        return false;
+    };
+    run_vendor_catalog_program(&program, command, home, CATALOG_REFRESH_TIMEOUT)
+}
+
 fn vendor_catalog_exited_zero_within(
     command: &VendorCatalogCommand,
     home: &Path,
@@ -135,12 +157,21 @@ fn vendor_catalog_exited_zero_within(
     let Some(program) = resolve_vendor_program(command.program_name) else {
         return false;
     };
-    let mut child = Command::new(&program);
+    run_vendor_catalog_program(&program, command, home, timeout)
+}
+
+fn run_vendor_catalog_program(
+    program: &Path,
+    command: &VendorCatalogCommand,
+    home: &Path,
+    timeout: Duration,
+) -> bool {
+    let mut child = Command::new(program);
     child
         .args(command.args)
         .current_dir(home)
         .env_clear()
-        .env("PATH", contained_path(&program))
+        .env("PATH", contained_path(program))
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
         .env("TERM", "dumb")
@@ -211,10 +242,6 @@ fn resolve_vendor_program(name: &str) -> Option<PathBuf> {
 /// candidate still has to pass the ancestor and file trust check.
 #[cfg(not(all(test, unix)))]
 fn resolve_allowlisted_vendor_program(name: &str) -> Option<PathBuf> {
-    #[cfg(unix)]
-    if name == "codex" {
-        return resolve_codex_catalog_program();
-    }
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         for directory in std::env::split_paths(&path) {
