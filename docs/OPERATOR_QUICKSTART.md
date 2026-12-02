@@ -42,6 +42,32 @@ No real prices ship with that template.
 
 ## Host
 
+Run `mars doctor --repo PATH` (or add `--json`) for read-only host and storage
+diagnostics. The original eleven host prerequisite rows are followed by ten
+storage and WSL rows covering mounts, DrvFs metadata and POSIX modes, control
+state placement, filesystem qualification, residue, linked-worktree paths,
+and build output. DrvFs without `metadata` or with group/other write bits fails;
+a safe `0644` index is allowed. Filesystem rename/tmpfile semantics are never
+probed or claimed as qualified by this command.
+
+JSON schema version 2 retains `scope`, `checks`, and `has_failures` and adds
+`storage: {has_failures, checks, observations}`. Observations contain typed mount,
+permission, location, budget, inventory, and link details. Either section's
+FAIL rows make the command fail. Linux-only observations on other platforms
+are WARN with `verify separately`.
+
+The stateless WSL root budget compares **used bytes** from `statvfs("/")` against
+5 GiB (5,368,709,120 bytes); exceeding it warns. Native Linux skips this budget
+policy. Residue inventory walks held directory descriptors without following
+symlinks, including configured build targets, with a shared 4,096-entry,
+six-level depth cap. Incomplete scans report WARN and `total_bytes: null`
+(`total_bytes=unknown` in text); `observed_bytes_lower_bound` retains the bytes
+actually observed. Each inventory entry follows the same total/lower-bound
+contract. Linked-worktree permission checks include the metadata directory
+itself and its mount, in addition to the checkout, common directory, and indexes.
+No locks, state initialization, journal recovery, pruning, probe
+files, or repairs occur. Review warnings separately before a writable launch.
+
 Writable runs use the Linux systemd and cgroup v2 backend. Before spawn,
 `delegated_systemd_user_manager_cgroup` reads `/proc/self/cgroup` and accepts
 the process only when a unified `0::` line contains `user@<uid>.service`.
