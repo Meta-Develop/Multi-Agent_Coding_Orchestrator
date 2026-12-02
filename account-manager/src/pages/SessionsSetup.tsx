@@ -343,7 +343,8 @@ function WslReadiness({
         </p>
         <p className="mt-1 text-sm">
           Read-only check for Linux user {readiness.user} (uid {readiness.uid}).
-          No setup changes were made. Guest checks require a running distribution.
+          No setup changes were made. Guest checks require a running
+          distribution.
         </p>
         {readiness.running_state_guard && (
           <p className="mt-1 text-sm">{readiness.running_state_guard}</p>
@@ -367,7 +368,9 @@ function WslReadiness({
             </div>
             <div>
               <dt className="inline font-medium">Source revision: </dt>
-              <dd className="inline">{detected.source_revision ?? 'Unknown'}</dd>
+              <dd className="inline">
+                {detected.source_revision ?? 'Unknown'}
+              </dd>
             </div>
             <div>
               <dt className="inline font-medium">Compatibility: </dt>
@@ -380,8 +383,8 @@ function WslReadiness({
           </dl>
         ) : (
           <p className="mt-2 text-sm">
-            No compatible installed MARS with steer and merge preview support was
-            detected at the fixed locations
+            No compatible installed MARS with steer and merge preview support
+            was detected at the fixed locations
             {readiness.maco_candidates.length > 0 &&
               ` (${readiness.maco_candidates.length} inspected)`}
             .
@@ -401,9 +404,9 @@ function WslReadiness({
         )}
         {readiness.machine_global_tmpfs_warning && (
           <p className="notice notice-warn mt-2 text-sm">
-            The existing machine-global state root is on tmpfs (for example under
-            /run/user) and is lost when WSL restarts. Review the machine-global
-            configuration before relying on persistent sessions.
+            The existing machine-global state root is on tmpfs (for example
+            under /run/user) and is lost when WSL restarts. Review the
+            machine-global configuration before relying on persistent sessions.
           </p>
         )}
         {readiness.workbench_prepared && (
@@ -445,7 +448,8 @@ function WslReadiness({
           >
             {readiness.doctor_checks.map((check) => (
               <li key={check.id}>
-                {check.id}: {check.status}: {check.reason}. Remedy: {check.remedy}
+                {check.id}: {check.status}: {check.reason}. Remedy:{' '}
+                {check.remedy}
               </li>
             ))}
           </ul>
@@ -495,11 +499,14 @@ function storageChecksPassed(storage: StorageReport) {
     storageCheckIds.every(
       (id) =>
         storage.checks.filter((check) => check.id === id).length === 1 &&
-        storage.checks.some((check) => check.id === id && check.status === 'PASS'),
+        storage.checks.some(
+          (check) => check.id === id && check.status === 'PASS',
+        ),
     ) &&
     observations != null &&
     Object.keys(storageObservationNames).every(
-      (key) => observations[key as keyof typeof storageObservationNames] != null,
+      (key) =>
+        observations[key as keyof typeof storageObservationNames] != null,
     ) &&
     observations.wsl_detected === true &&
     observations.root_budget?.used_bytes != null &&
@@ -534,7 +541,8 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
       </p>
       <p className="mt-1 text-sm">
         Storage observation scope: {readiness.storage_repo ?? 'Unknown'}. Choose
-        an existing repository and check again for project-specific observations.
+        an existing repository and check again for project-specific
+        observations.
       </p>
       {storage && (
         <ul className="mt-2 text-sm" aria-label="Storage-policy checks">
@@ -545,7 +553,10 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
           ))}
         </ul>
       )}
-      <dl className="mt-2 text-sm" aria-label="Guest and host storage footprint">
+      <dl
+        className="mt-2 text-sm"
+        aria-label="Guest and host storage footprint"
+      >
         <div>
           <dt className="font-medium">Guest WSL root usage</dt>
           <dd>
@@ -595,7 +606,9 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
         <dl>
           {Object.entries(storageObservationNames).map(([key, name]) => {
             const value =
-              storage?.observations?.[key as keyof typeof storageObservationNames]
+              storage?.observations?.[
+                key as keyof typeof storageObservationNames
+              ]
             return (
               <div key={key}>
                 <dt className="font-medium">{name}</dt>
