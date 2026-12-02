@@ -565,6 +565,12 @@ pub(super) enum UsageMeasurement {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
     },
+    /// A held transient rejection settles exact exported counters when available.
+    /// Otherwise the reservation is only an accounting floor and uncertainty
+    /// blocks further dispatch under token or cost ceilings. USD stays unknown.
+    ProviderCapacityRejected {
+        reported_tokens: Option<usize>,
+    },
     Missing,
 }
 
@@ -1514,7 +1520,9 @@ impl RunBudgetLedger {
             let observed_cost = match &measurement {
                 UsageMeasurement::Reliable { cost_usd, .. }
                 | UsageMeasurement::Estimated { cost_usd, .. } => *cost_usd,
-                UsageMeasurement::Missing => None,
+                UsageMeasurement::Missing | UsageMeasurement::ProviderCapacityRejected { .. } => {
+                    None
+                }
             };
             pricing.basis = if reservation.cost_usd.or(observed_cost).is_some() {
                 ChargePricingBasis::ConservativeReservation
@@ -1973,7 +1981,7 @@ fn validate_measurement(measurement: &UsageMeasurement) -> Result<()> {
     let cost_usd = match measurement {
         UsageMeasurement::Reliable { cost_usd, .. }
         | UsageMeasurement::Estimated { cost_usd, .. } => *cost_usd,
-        UsageMeasurement::Missing => None,
+        UsageMeasurement::Missing | UsageMeasurement::ProviderCapacityRejected { .. } => None,
     };
     if cost_usd.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
         return Err(BudgetError::InvalidUsageCost);
@@ -2128,6 +2136,20 @@ fn reconciliation_charge(
             usage_complete: false,
             cost_complete: false,
             reason: Some(BudgetReason::MissingProviderUsage),
+            stop_for_uncertainty: true,
+        },
+        UsageMeasurement::ProviderCapacityRejected { reported_tokens } => ReconciliationCharge {
+            tokens: reported_tokens.unwrap_or(reservation.tokens),
+            cost_usd: reservation.cost_usd.unwrap_or(0.0),
+            usage_complete: reported_tokens.is_some(),
+            cost_complete: false,
+            reason: Some(if reported_tokens.is_some() {
+                BudgetReason::MissingActualCost
+            } else {
+                BudgetReason::EstimatedProviderUsage
+            }),
+            // A reservation is an estimate, not a session-wide upper bound.
+            // Even a rejected request can follow many already-billed turns.
             stop_for_uncertainty: true,
         },
     };
@@ -2381,6 +2403,154 @@ mod tests {
         sync::{Arc, Barrier},
         thread,
     };
+
+    #[test]
+    fn capacity_settlement_releases_estimates_without_bypassing_token_ceiling() {
+        for reported_tokens in [Some(0), Some(18), None, Some(1_000), Some(1_100)] {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                hard_tokens: Some(1_000),
+                ..Default::default()
+            })
+            .unwrap();
+            let reservation = ledger
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens: 400,
+                    cost_usd: None,
+                })
+                .unwrap()
+                .reservation()
+                .unwrap()
+                .clone();
+            let settled = ledger
+                .reconcile_for_runtime_if_configured(
+                    reservation.id,
+                    UsageMeasurement::ProviderCapacityRejected { reported_tokens },
+                    Some("vibe"),
+                )
+                .unwrap();
+            let charged = reported_tokens.unwrap_or(400);
+            assert_eq!(settled.report.consumed.tokens, charged);
+            assert_eq!(settled.report.reserved.tokens, 0);
+            assert_eq!(settled.report.active_reservations, 0);
+            assert_eq!(settled.report.usage_complete, reported_tokens.is_some());
+            assert_eq!(settled.report.consumed.cost_usd, None);
+            assert_eq!(
+                settled.report.new_dispatch_allowed,
+                reported_tokens.is_some() && charged < 1_000
+            );
+            assert_eq!(settled.report.charges[0].tokens, charged);
+            // Admission still checks the next reservation against remaining tokens.
+            assert!(matches!(
+                ledger
+                    .reserve(BudgetReservationRequest {
+                        role: AgentRole::Auditor,
+                        tokens: 1_001 - charged.min(1_000),
+                        cost_usd: None,
+                    })
+                    .unwrap(),
+                BudgetAdmission::Refused { .. }
+            ));
+            assert!(ledger
+                .reconcile(reservation.id, UsageMeasurement::Missing)
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn capacity_settlement_cannot_make_unknown_usd_spend_enforceable() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_cost_usd: Some(2.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let reservation = ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 400,
+                cost_usd: Some(1.0),
+            })
+            .unwrap()
+            .reservation()
+            .unwrap()
+            .clone();
+        let settled = ledger
+            .reconcile_for_runtime_if_configured(
+                reservation.id,
+                UsageMeasurement::ProviderCapacityRejected {
+                    reported_tokens: Some(18),
+                },
+                Some("vibe"),
+            )
+            .unwrap();
+        assert_eq!(settled.report.consumed.tokens, 18);
+        assert!(!settled.report.cost_complete);
+        assert!(!settled.report.new_dispatch_allowed);
+        assert!(matches!(
+            ledger
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens: 1,
+                    cost_usd: Some(0.01),
+                })
+                .unwrap(),
+            BudgetAdmission::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn mid_session_capacity_without_export_never_reopens_estimated_token_budget() {
+        for measurement in [
+            UsageMeasurement::ProviderCapacityRejected {
+                reported_tokens: None,
+            },
+            // A partial export is only a floor: earlier turns can exceed the
+            // 400k estimate while the native launch allows up to 10M tokens.
+            UsageMeasurement::Estimated {
+                tokens: 2_000_000,
+                cost_usd: None,
+            },
+            UsageMeasurement::Missing,
+        ] {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                hard_tokens: Some(3_000_000),
+                ..Default::default()
+            })
+            .unwrap();
+            let reservation = ledger
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens: 400_000,
+                    cost_usd: None,
+                })
+                .unwrap()
+                .reservation()
+                .unwrap()
+                .clone();
+            let settled = ledger
+                .reconcile_for_runtime_if_configured(
+                    reservation.id,
+                    measurement.clone(),
+                    Some("vibe"),
+                )
+                .unwrap();
+            assert!(!settled.report.usage_complete);
+            assert!(!settled.report.new_dispatch_allowed);
+            if matches!(measurement, UsageMeasurement::Estimated { .. }) {
+                assert_eq!(settled.report.consumed.tokens, 2_000_000);
+            }
+            assert!(matches!(
+                ledger
+                    .reserve(BudgetReservationRequest {
+                        role: AgentRole::Worker,
+                        tokens: 1,
+                        cost_usd: None,
+                    })
+                    .unwrap(),
+                BudgetAdmission::Refused { .. }
+            ));
+        }
+    }
 
     fn token_limits(soft_tokens: usize, hard_tokens: usize) -> RunBudgetLimits {
         RunBudgetLimits {

@@ -109,7 +109,17 @@ fn binding(
             .join(&identity.task_id)
             .join("command.json")
     });
-    if summary != &plain && summary != &numbered && nested.as_ref() != Some(summary) {
+    let ordinary_paths = [Some(plain), Some(numbered), nested];
+    let matches_ordinary = ordinary_paths.iter().flatten().any(|path| path == summary);
+    // Exactly one bounded Worker retry is recognized. The complete relative
+    // path remains part of the authenticated binding and summary digest; no
+    // suffix stripping or arbitrary retry directory is accepted.
+    let matches_capacity_retry = identity.role == "worker"
+        && ordinary_paths
+            .iter()
+            .flatten()
+            .any(|path| vibe_worker::capacity_retry_artifact_path(path) == *summary);
+    if !matches_ordinary && !matches_capacity_retry {
         bail!("target receipt command summary does not match the lifecycle attempt");
     }
     Ok(TargetBinding {
@@ -613,6 +623,129 @@ mod tests {
             .files
             .iter()
             .all(|record| record.disposition == ArtifactFileDisposition::PrivateEvidence));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capacity_retry_receipts_authenticate_direct_isolated_and_nested_paths() {
+        for summary in [
+            "logs/worker.summary.json",
+            "logs/worker.attempt-2.summary.json",
+            "nested/parent/attempt-2/worker/command.json",
+        ] {
+            let mut fixture = fixture();
+            fixture.command = fixture
+                .command
+                .with_agent_lifecycle(&fixture.repo, "worker", fixture.run_id.as_str(), "worker")
+                .with_agent_parent("parent");
+            fixture.artifacts.command_record_relative = summary.into();
+            let original = binding(
+                fixture.writer.run_dir(),
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+            )
+            .unwrap();
+            let run = deterministic_fake_run(&fixture.command, Vec::new());
+            persist(
+                &mut fixture.writer,
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+                &run,
+            )
+            .unwrap();
+            fixture.artifacts.command_record_relative = vibe_worker::capacity_retry_artifact_path(
+                &fixture.artifacts.command_record_relative,
+            );
+            fixture.artifacts.prompt_path =
+                vibe_worker::capacity_retry_artifact_path(&fixture.artifacts.prompt_path);
+            fixture.command.prompt = fixture.artifacts.prompt_path.clone();
+            let retry = binding(
+                fixture.writer.run_dir(),
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+            )
+            .unwrap();
+            persist(
+                &mut fixture.writer,
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+                &run,
+            )
+            .unwrap();
+            let reader = finalize(fixture.writer, &fixture.repo, &fixture.run_id);
+            assert!(matches!(
+                read(&reader, &original).unwrap(),
+                RestoredTargetContainment::Retained(_)
+            ));
+            assert!(matches!(
+                read(&reader, &retry).unwrap(),
+                RestoredTargetContainment::Retained(_)
+            ));
+            assert_ne!(original.command_summary, retry.command_summary);
+            let retry_receipt = reader.read(receipt_path(&retry.command_summary)).unwrap();
+            let summary_bytes = reader.read(&retry.command_summary).unwrap();
+            assert!(validate(&retry_receipt, &original, &summary_bytes).is_err());
+            let mut other = retry.clone();
+            other.parent = Some("other-parent".into());
+            assert!(read(&reader, &other).is_err());
+            other = retry.clone();
+            other.attempt += 1;
+            assert!(read(&reader, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn capacity_retry_receipt_refuses_unbounded_paths_and_non_workers() {
+        // Binding is pure and remains testable where authenticated storage
+        // intentionally refuses unsupported no-follow directory handles.
+        let run_dir = PathBuf::from("target-receipt-test");
+        let dirs = RunDirs {
+            assignments: run_dir.join("assignments"),
+            schemas: run_dir.join("schemas"),
+            reports: run_dir.join("reports"),
+            run_dir: run_dir.clone(),
+        };
+        let mut artifacts = child_attempt_artifacts(
+            &dirs,
+            &run_dir.join("incoming"),
+            &run_dir.join("capture"),
+            "research",
+            2,
+            true,
+        );
+        let mut command = ExternalAgentCommand::codex(
+            "unused-codex",
+            ".",
+            &artifacts.prompt_path,
+            &artifacts.log_path,
+            &artifacts.report_path,
+            Duration::from_secs(1),
+        )
+        .with_agent_lifecycle(".", "worker", "target-receipt-test", "research")
+        .with_agent_parent("parent");
+        command.assignment_process_launch_attempt = Some(2);
+        for path in [
+            "logs/capacity-retry-2/research.attempt-2.summary.json",
+            "logs/capacity-retry-1/capacity-retry-1/research.attempt-2.summary.json",
+            "nested/other-parent/attempt-2/research/capacity-retry-1/command.json",
+            "nested/parent/attempt-3/research/capacity-retry-1/command.json",
+            "nested/parent/attempt-2/other-worker/capacity-retry-1/command.json",
+        ] {
+            artifacts.command_record_relative = path.into();
+            assert!(
+                binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_err(),
+                "accepted {path}"
+            );
+        }
+        artifacts.command_record_relative =
+            "logs/capacity-retry-1/research.attempt-2.summary.json".into();
+        assert!(binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_ok());
+        command.agent_lifecycle.as_mut().unwrap().role = "researcher".into();
+        assert!(binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_err());
     }
 
     #[test]
