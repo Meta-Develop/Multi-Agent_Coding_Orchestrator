@@ -13,6 +13,7 @@ mod prompts_gates;
 #[cfg(target_os = "linux")]
 mod qualification_handoff;
 mod reaudit;
+mod review_lens_structure;
 mod role_transition;
 mod run_artifacts;
 mod scheduler;
