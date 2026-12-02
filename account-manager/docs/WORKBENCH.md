@@ -498,7 +498,7 @@ gh run list --repo $repo --workflow account-manager.yml --event workflow_dispatc
 Select the run you just dispatched by its ref, commit, and time; its URL also
 contains the run ID. The **Windows Workbench preview** job waits for the existing
 **Required account manager CI gate**. After it succeeds, the run's **Artifacts**
-contains `maco-workbench-windows-x86_64-<full-source-commit>`, retained for seven
+contains `mars-workbench-windows-x86_64-<full-source-commit>`, retained for seven
 days. Download and extract it, or use the following PowerShell commands. GitHub
 CLI authentication is for dispatch/download only; the preview job has only
 `contents: read`, receives no operator account data or added secrets, and
@@ -517,7 +517,7 @@ if ($LASTEXITCODE -ne 0 -or $run.status -ne 'completed' -or $run.conclusion -ne 
 }
 $sha = (gh run view $runId --repo $repo --json headSha --jq '.headSha').Trim()
 if ($LASTEXITCODE -ne 0 -or $sha -notmatch '^[0-9a-f]{40}$') { throw 'Cannot read source commit' }
-$artifact = "maco-workbench-windows-x86_64-$sha"
+$artifact = "mars-workbench-windows-x86_64-$sha"
 $out = Join-Path $PWD $artifact
 gh run download $runId --repo $repo --name $artifact --dir $out
 if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
@@ -528,10 +528,12 @@ Set-Location $out
 personal access token; `gh run view --json status,conclusion` above is the status
 method for that case. A nonzero watch exit alone does not establish a failed run.
 
-The artifact contains exactly `coding-agent-manager.exe`, `LICENSE`, `NOTICE`,
-`preview.json`, and `SHA256SUMS`. The JSON records the source commit/link, target,
+The artifact contains exactly `mars-workbench.exe`, `mars-workbench.pyz`,
+`workbench-SOURCE.json`, `mars-wsl-setup.ps1`, `mars-wsl-bootstrap.py`, `LICENSE`,
+`NOTICE`, `preview.json`, and `SHA256SUMS`. Keep the setup script and its adjacent
+bootstrap together when following the [Sessions setup guide](SESSIONS.md). The JSON records the source commit/link, target,
 embedded production frontend, unsigned status, executable size, and executable
-SHA256. `SHA256SUMS` covers the executable, license, notice, and JSON. In the
+SHA256. `SHA256SUMS` covers all eight other files. In the
 extracted directory, verify before launching (for a browser download, set `$sha`
 to the full commit shown on the workflow run):
 
@@ -539,7 +541,7 @@ to the full commit shown on the workflow run):
 $ErrorActionPreference = 'Stop'
 $preview = Get-Content -LiteralPath .\preview.json -Raw | ConvertFrom-Json
 if ($preview.source_commit -cne $sha) { throw 'Source commit mismatch' }
-$expected = @('coding-agent-manager.exe', 'LICENSE', 'NOTICE', 'preview.json')
+$expected = @('mars-workbench.exe', 'mars-workbench.pyz', 'workbench-SOURCE.json', 'mars-wsl-setup.ps1', 'mars-wsl-bootstrap.py', 'LICENSE', 'NOTICE', 'preview.json')
 $lines = @(Get-Content -LiteralPath .\SHA256SUMS)
 if ($lines.Count -ne $expected.Count) { throw 'Unexpected checksum manifest' }
 for ($i = 0; $i -lt $expected.Count; $i++) {
@@ -553,10 +555,10 @@ for ($i = 0; $i -lt $expected.Count; $i++) {
     throw "Checksum mismatch: $name"
   }
 }
-if ((Get-FileHash -LiteralPath .\coding-agent-manager.exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preview.executable.sha256) {
+if ((Get-FileHash -LiteralPath .\mars-workbench.exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $preview.executable.sha256) {
   throw 'Executable does not match preview.json'
 }
-Start-Process -FilePath .\coding-agent-manager.exe
+Start-Process -FilePath .\mars-workbench.exe
 ```
 
 Use Windows x64 with the Microsoft Edge WebView2 runtime and the MSVC runtime
@@ -578,17 +580,17 @@ The preview builds on `windows-latest` with the repository's pinned Rust
 toolchain and Node version, `npm ci`, `npm run build`, and:
 
 ```powershell
-cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin coding-agent-manager --features custom-protocol --target x86_64-pc-windows-msvc --target-dir account-manager/src-tauri/target
+cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin mars-workbench --features custom-protocol --target x86_64-pc-windows-msvc --target-dir account-manager/src-tauri/target
 ```
 
 The desktop manifest is an independent Cargo workspace with its own lockfile.
 Its `custom-protocol` feature includes `desktop` and `tauri/custom-protocol`,
 embedding the production frontend from `account-manager/dist`. The output is
-`account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/coding-agent-manager.exe`.
+`account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe`.
 Direct Cargo compilation does not run Tauri's `beforeBuildCommand`, so the
 workflow explicitly builds the frontend first. It does not invoke the installer
 bundler, change signing, install global CLI tools, create releases, or publish
-beyond this workflow artifact. Only the five named files are uploaded; no source
+beyond this workflow artifact. Only the nine named files are uploaded; no source
 tree, caches, credentials, logs, or Orca installation are packaged.
 
 ## First run without account authority
@@ -662,14 +664,14 @@ Folders. This compiles without opening the app or changing provider state:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$previewTarget = Join-Path $env:TEMP ('maco-preview-' + [guid]::NewGuid().ToString('N'))
+$previewTarget = Join-Path $env:TEMP ('mars-preview-' + [guid]::NewGuid().ToString('N'))
 npm --prefix account-manager ci
 if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
 npm --prefix account-manager run build
 if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
-cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin coding-agent-manager --features custom-protocol --target x86_64-pc-windows-msvc --target-dir $previewTarget
+cargo build --locked --release --manifest-path account-manager/src-tauri/Cargo.toml --bin mars-workbench --features custom-protocol --target x86_64-pc-windows-msvc --target-dir $previewTarget
 if ($LASTEXITCODE -ne 0) { throw 'MSVC build failed' }
-$previewExe = Join-Path $previewTarget 'x86_64-pc-windows-msvc/release/coding-agent-manager.exe'
+$previewExe = Join-Path $previewTarget 'x86_64-pc-windows-msvc/release/mars-workbench.exe'
 Get-FileHash -LiteralPath $previewExe -Algorithm SHA256
 ```
 

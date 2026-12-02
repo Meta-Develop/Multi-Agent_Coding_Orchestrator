@@ -226,7 +226,7 @@ it('reviews explicit installed executable and authorization scopes and confirms 
   render(<Sessions />)
   const user = await fill()
   for (const [label, key] of [
-    ['Installed MACO executable (optional)', 'maco'],
+    ['Installed MARS executable (optional)', 'maco'],
     ['Trusted validation policy path (optional)', 'validation_policy'],
     ['Authorized apply target (optional)', 'apply_branch'],
     ['Windows Inbox repository coordinate (optional)', 'inbox_project_root'],
@@ -324,7 +324,7 @@ it('preserves unresolved start recovery and prevents setup from changing its ins
 function calls(command: string) {
   return vi.mocked(invoke).mock.calls.filter(([name]) => name === command)
 }
-it('checks WSL readiness only on explicit click and fills the detected physical MACO path without submitting', async () => {
+it('checks WSL readiness only on explicit click and fills the detected physical MARS path without submitting', async () => {
   render(<Sessions />)
   const user = await fill()
   await user.click(
@@ -355,10 +355,10 @@ it('checks WSL readiness only on explicit click and fills the detected physical 
   expect(within(region).queryByText(/tmpfs/)).not.toBeInTheDocument()
   const setupCalls = calls('session_setup').length
   await user.click(
-    within(region).getByRole('button', { name: 'Use detected MACO path' }),
+    within(region).getByRole('button', { name: 'Use detected MARS path' }),
   )
   expect(
-    screen.getByLabelText('Installed MACO executable (optional)'),
+    screen.getByLabelText('Installed MARS executable (optional)'),
   ).toHaveValue(physicalMaco)
   // The stale preview is discarded and nothing is submitted automatically.
   expect(
@@ -411,25 +411,25 @@ it('shows setup required with the host setup command, missing bwrap and the tmpf
       .find((li) => li.textContent?.includes(` ${name}:`))
   expect(item('bwrap')).toHaveTextContent('bwrap: Missing')
   expect(item('Linger')).toHaveTextContent('Linger: Missing')
-  expect(item('Compatible installed MACO')).toHaveTextContent('Missing')
+  expect(item('Compatible installed MARS')).toHaveTextContent('Missing')
   expect(item('systemd enabled in /etc/wsl.conf')).toHaveTextContent(': OK')
   expect(item('git')).toHaveTextContent('git: OK')
   expect(within(region).getByText(/state root is on tmpfs/)).toBeInTheDocument()
   expect(
-    within(region).getByText(/No compatible installed MACO/),
+    within(region).getByText(/No compatible installed MARS/),
   ).toHaveTextContent('(1 inspected)')
   expect(
-    within(region).queryByRole('button', { name: 'Use detected MACO path' }),
+    within(region).queryByRole('button', { name: 'Use detected MARS path' }),
   ).not.toBeInTheDocument()
   const command = within(region).getByLabelText(
-    /One-shot host setup command.*portable Windows bundle folder containing the executable and maco-wsl-setup.ps1/,
+    /One-shot host setup command.*portable Windows bundle folder containing the executable and mars-wsl-setup.ps1/,
   )
   expect(command).toHaveValue(
-    String.raw`.\maco-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`,
+    String.raw`.\mars-wsl-setup.ps1 -Distro 'Chosen Linux' -Apply`,
   )
   expect(command).toHaveAttribute('readonly')
   expect(
-    screen.getByLabelText('Installed MACO executable (optional)'),
+    screen.getByLabelText('Installed MARS executable (optional)'),
   ).toHaveValue('')
   expect(calls('session_setup')).toHaveLength(0)
 })
@@ -441,22 +441,22 @@ it.each<{
   {
     name: 'a distribution containing an apostrophe',
     nativeRoute: { kind: 'wsl', distribution: "O'Brien Linux" },
-    command: String.raw`.\maco-wsl-setup.ps1 -Distro 'O''Brien Linux' -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Distro 'O''Brien Linux' -Apply`,
   },
   {
     name: 'an empty distribution',
     nativeRoute: { kind: 'wsl', distribution: '' },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   },
   {
     name: 'a distribution containing a control character',
     nativeRoute: { kind: 'wsl', distribution: 'Chosen\nLinux' },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   },
   {
     name: 'a distribution containing DEL',
     nativeRoute: { kind: 'wsl', distribution: 'Chosen\u007fLinux' },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   },
   ...[
     ...Array.from({ length: 0x20 }, (_, index) => index),
@@ -469,7 +469,7 @@ it.each<{
       kind: 'wsl' as const,
       distribution: `Chosen${String.fromCodePoint(codePoint)}Linux`,
     },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   })),
   ...[0x2018, 0x2019, 0x201a, 0x201b].map((codePoint) => ({
     name: `a quote-injection payload containing U+${codePoint.toString(16).toUpperCase()}`,
@@ -477,7 +477,7 @@ it.each<{
       kind: 'wsl' as const,
       distribution: `Ubuntu${String.fromCodePoint(codePoint)}; Write-Output PWNED; #`,
     },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   })),
   ...[0x2032, 0x2035, 0xff07].map((codePoint) => ({
     name: `a distribution containing literal U+${codePoint.toString(16).toUpperCase()}`,
@@ -485,12 +485,12 @@ it.each<{
       kind: 'wsl' as const,
       distribution: `Chosen${String.fromCodePoint(codePoint)}Linux`,
     },
-    command: String.raw`.\maco-wsl-setup.ps1 -Distro 'Chosen${String.fromCodePoint(codePoint)}Linux' -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Distro 'Chosen${String.fromCodePoint(codePoint)}Linux' -Apply`,
   })),
   {
     name: 'an SSH route',
     nativeRoute: { kind: 'ssh' },
-    command: String.raw`.\maco-wsl-setup.ps1 -Apply`,
+    command: String.raw`.\mars-wsl-setup.ps1 -Apply`,
   },
 ])(
   'uses the verified readiness route for the host setup command with $name',

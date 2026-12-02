@@ -16,13 +16,13 @@ expose its configuration flags or stdin to an unauthenticated remote caller.
 
 ## One-shot Windows / WSL prerequisites
 
-The Windows Workbench preview bundles `maco-wsl-setup.ps1` and its adjacent
-`maco-wsl-bootstrap.py`. Keep them together outside your project. From Windows
+The Windows Workbench preview bundles `mars-wsl-setup.ps1` and its adjacent
+`mars-wsl-bootstrap.py`. Keep them together outside your project. From Windows
 PowerShell 5.1 or PowerShell 7, inspect the ordinary WSL user's prerequisites:
 
 ```powershell
-.\maco-wsl-setup.ps1 -Check -Distro Ubuntu
-.\maco-wsl-setup.ps1 -Apply -Distro Ubuntu
+.\mars-wsl-setup.ps1 -Check -Distro Ubuntu
+.\mars-wsl-setup.ps1 -Apply -Distro Ubuntu
 ```
 
 Check is the default and makes no changes; add `-Json` for schema-1 JSON.
@@ -34,10 +34,12 @@ Apply explicitly enables WSL systemd and linger, and installs missing Python,
 Git and bubblewrap on Debian/Ubuntu. It terminates **only the selected distro**
 when `/etc/wsl.conf` actually changes; save that distro's active work first.
 It waits up to 20 seconds for the user manager and reports remaining requirements
-and the recommended physical MACO path. Supply a reviewed runtime closure with
-`-RuntimeClosureDir`, or a Linux binary with `-MacoBinary` and `-MacoSha256`;
-replacement of an existing `/usr/local/bin/maco` requires
-`-ReplaceExistingMaco`. Closure import requires an existing Nix installation.
+and the recommended physical MARS path. Supply a reviewed runtime closure with
+`-RuntimeClosureDir`, or a Linux binary with `-MarsBinary` and `-MarsSha256`;
+replacement of an existing `/usr/local/bin/mars` requires
+`-ReplaceExistingMars`. The legacy `-MacoBinary`, `-MacoSha256` and
+`-ReplaceExistingMaco` parameter aliases remain supported. Existing `bin/maco`
+installations remain usable. Closure import requires an existing Nix installation.
 Payload hashes are checked before import/installation; obtain artifacts and
 hashes from a trusted reviewed build. Apply preserves user repositories,
 `machine-global.json`, `prepared.json`, and `/etc/nix/nix.conf`.
@@ -47,7 +49,7 @@ preparation below; existing preparation symlink refusals still apply.
 
 ## First use on an already installed Linux / WSL MACO
 
-Use the first-party `maco-workbench.pyz` package from a reviewed MACO build,
+Use the first-party `mars-workbench.pyz` package from a reviewed MACO build,
 stored **outside the project you intend to bind**. It contains the service and
 preparation entry, uses only Python's standard library, and needs no global
 wrapper, shell profile edit, `~/.local/bin` PATH change or sudo. Preparation is
@@ -58,7 +60,7 @@ Package maintainers can produce the reproducible artifact from a trusted MACO
 source checkout with:
 
 ```bash
-/usr/bin/python3 -I /trusted/maco/scripts/workbench-package.py /home/operator/downloads/maco-workbench.pyz
+/usr/bin/python3 -I /trusted/maco/scripts/workbench-package.py /home/operator/downloads/mars-workbench.pyz
 ```
 
 This is a build operation, not installation. `scripts/workbench-SOURCE.json`
@@ -78,9 +80,9 @@ In the existing ordinary Linux user session, inspect the exact project and
 installed executable (replace all example paths and scope):
 
 ```bash
-/usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare \
+/usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare \
   --repo /home/operator/projects/project \
-  --github-repo Example/Project --maco /usr/local/bin/maco
+  --github-repo Example/Project --maco /usr/local/bin/mars
 ```
 
 This is an actual **read-only dry setup**. It verifies an exact physical Git
@@ -128,9 +130,9 @@ already exists, preparation refuses to silently establish another domain. Select
 the reviewed installed config and its exact declared runtime root explicitly:
 
 ```bash
-/usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare \
+/usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare \
   --repo /home/operator/projects/project \
-  --github-repo Example/Project --maco /usr/local/bin/maco \
+  --github-repo Example/Project --maco /usr/local/bin/mars \
   --machine-global-config /home/operator/.config/maco/machine-global.json \
   --machine-global-runtime-root-id runtime
 ```
@@ -163,7 +165,7 @@ For a terminal-based operator workflow, the dry setup above can also be requeste
 directly from Windows using an independently obtained persistent package:
 
 ```text
-wsl.exe --distribution MACO --exec /usr/bin/python3 -I /home/operator/downloads/maco-workbench.pyz prepare --repo /home/operator/projects/project --github-repo Example/Project --maco /usr/local/bin/maco
+wsl.exe --distribution MACO --exec /usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare --repo /home/operator/projects/project --github-repo Example/Project --maco /usr/local/bin/mars
 ```
 
 Explicit confirmation must run in that same distro as the same ordinary user.
@@ -194,7 +196,7 @@ Use Python 3.9+ on Linux with installed `/usr/bin/git`, `/usr/bin/systemctl`,
 worktree root with `origin` naming the configured GitHub owner/repository over
 HTTPS or GitHub SSH. No network request is used to validate that mapping.
 
-Use a reviewed, installed absolute executable named `maco` and the existing
+Use a reviewed, installed absolute executable named `mars` or legacy `maco` and the existing
 reviewed machine-global config described in [OPERATOR_QUICKSTART.md](OPERATOR_QUICKSTART.md).
 Both files must be owner-controlled, regular, single-link, non-symlink files;
 no group/world write permission. The executable, config, and service state must
@@ -233,7 +235,7 @@ Example configuration, using paths prepared by the operator:
 workbench=(python3 /opt/maco/scripts/workbench-session.py
   --repo /srv/operator/project
   --github-repo Example/Project
-  --maco /opt/maco/bin/maco
+  --maco /opt/maco/bin/mars
   --state-dir /srv/operator/workbench-state
   --machine-global-config /srv/operator/maco/machine-global.json
   --machine-global-runtime-root-id runtime)

@@ -5,10 +5,10 @@ resolver = "2"
 [package]
 name = "coding-agent-manager-desktop"
 version = "0.1.0"
-description = "Desktop shell for the Coding Agent Manager."
+description = "Desktop shell for MARS Workbench (Multi-Agent Runtime System)."
 authors = ["Meta-Develop"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/Meta-Develop/Coding-Agent-Manager"
+repository = "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator"
 edition = "2021"
 rust-version = "1.89"
 
@@ -19,7 +19,7 @@ name = "coding_agent_manager_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "coding-agent-manager"
+name = "mars-workbench"
 path = "src/main.rs"
 required-features = ["desktop"]
 
