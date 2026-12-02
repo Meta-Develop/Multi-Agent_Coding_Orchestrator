@@ -208,6 +208,26 @@ pub(super) fn read_child_report(
     })?;
     let parsed: ParsedReport<OrchestratorReviewReport> = parse_report_json(contents)
         .with_context(|| format!("failed to parse child report {}", display_path.display()))?;
+    reject_child_capacity_recovery_claims(
+        parsed
+            .report
+            .commands_run
+            .iter()
+            .chain(
+                parsed
+                    .report
+                    .worker_reports
+                    .iter()
+                    .flat_map(|worker| &worker.commands_run),
+            )
+            .chain(
+                parsed
+                    .report
+                    .audit_reports
+                    .iter()
+                    .flat_map(|auditor| &auditor.commands_run),
+            ),
+    )?;
     if parsed.report.role != AgentRole::ChildOrchestrator {
         bail!(
             "child report {} declared non-child role {:?}",
@@ -230,12 +250,23 @@ pub(super) fn read_worker_report(
             display_path.display()
         )
     })?;
-    parse_report_json(contents).with_context(|| {
+    let parsed: ParsedReport<WorkerReport> = parse_report_json(contents).with_context(|| {
         format!(
             "failed to parse direct worker report {}",
             display_path.display()
         )
-    })
+    })?;
+    reject_child_capacity_recovery_claims(parsed.report.commands_run.iter())?;
+    Ok(parsed)
+}
+
+fn reject_child_capacity_recovery_claims<'a>(
+    mut records: impl Iterator<Item = &'a CommandRunRecord>,
+) -> Result<()> {
+    if records.any(|record| record.capacity_retry_recovered.is_some()) {
+        bail!("child report attempted to self-assert supervisor-owned capacity retry recovery");
+    }
+    Ok(())
 }
 
 pub(super) fn write_child_report(
@@ -366,8 +397,10 @@ pub(super) fn read_auditor_report(
             display_path.display()
         )
     })?;
-    parse_report_json(contents)
-        .with_context(|| format!("failed to parse auditor report {}", display_path.display()))
+    let parsed: ParsedReport<AuditorReport> = parse_report_json(contents)
+        .with_context(|| format!("failed to parse auditor report {}", display_path.display()))?;
+    reject_child_capacity_recovery_claims(parsed.report.commands_run.iter())?;
+    Ok(parsed)
 }
 
 pub(super) fn assignment_worker_journal_subject_ids(
@@ -389,6 +422,7 @@ pub(super) fn assignment_worker_journal_subject_ids(
         .collect())
 }
 
+#[cfg(all(test, unix))]
 pub(super) fn import_worker_execution_journals(
     writer: &mut ArtifactRunWriter,
     assignment: &OrchestratorAssignment,
@@ -396,6 +430,17 @@ pub(super) fn import_worker_execution_journals(
     external_run: &ExternalAgentRun,
 ) -> Result<WorkerExecutionJournalEvidenceSet> {
     import_worker_execution_journals_at(writer, assignment, incoming_scratch, external_run, None)
+}
+
+pub(super) fn direct_worker_attempt_journal_root(
+    assignment_id: &str,
+    attempt: usize,
+) -> Option<PathBuf> {
+    (attempt > 1).then(|| {
+        PathBuf::from("logs/workers")
+            .join(assignment_id)
+            .join(format!("attempt-{attempt}"))
+    })
 }
 
 pub(crate) fn import_worker_execution_journals_at(
@@ -1315,14 +1360,19 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
         "environment preflight reported {}",
         environment_failure_category_name(failure.category)
     );
-    failure.summary =
-        if failure.category == EnvironmentFailureCategory::RuntimeModelCatalogUnavailable {
-            sanitize_environment_failure_diagnostic(&failure.summary, &canonical_summary)
-                .map(|diagnostic| format!("{canonical_summary}: {diagnostic}"))
-                .unwrap_or(canonical_summary)
-        } else {
-            canonical_summary
-        };
+    failure.summary = if failure.category
+        == EnvironmentFailureCategory::RuntimeModelCatalogUnavailable
+        || (failure.category == EnvironmentFailureCategory::NetworkUnavailable
+            && failure
+                .summary
+                .contains("transient provider capacity rejection: "))
+    {
+        sanitize_environment_failure_diagnostic(&failure.summary, &canonical_summary)
+            .map(|diagnostic| format!("{canonical_summary}: {diagnostic}"))
+            .unwrap_or(canonical_summary)
+    } else {
+        canonical_summary
+    };
     failure.remediation = match failure.category {
         EnvironmentFailureCategory::MissingExecutable
         | EnvironmentFailureCategory::VersionMismatch => vec![
@@ -1393,6 +1443,23 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
     failure
 }
 
+#[test]
+fn capacity_diagnostic_survives_repeated_report_normalization() {
+    let failure = sanitize_environment_failure(EnvironmentFailure {
+        category: EnvironmentFailureCategory::NetworkUnavailable,
+        requirement: None,
+        summary: "transient provider capacity rejection: HTTP status Some(429), provider error code Some(\"3505\")".into(),
+        remediation: Vec::new(),
+        catalog_probe_receipt: None,
+    });
+    assert!(failure
+        .summary
+        .contains("transient provider capacity rejection"));
+    assert!(failure.summary.contains("429"));
+    assert!(failure.summary.contains("3505"));
+    assert_eq!(sanitize_environment_failure(failure.clone()), failure);
+}
+
 fn sanitized_environment_failures(
     failures: impl IntoIterator<Item = EnvironmentFailure>,
 ) -> Vec<EnvironmentFailure> {
@@ -1425,17 +1492,21 @@ fn normalize_command_environment_failures(record: &mut CommandRunRecord) {
 
 fn normalize_command_records_environment_failures(
     records: &mut [CommandRunRecord],
+    allow_capacity_recovery: bool,
 ) -> Vec<EnvironmentFailure> {
     let mut failures = Vec::new();
     for record in records {
         normalize_command_environment_failures(record);
-        append_unique_environment_failures(&mut failures, record.environment_failures.clone());
+        if !allow_capacity_recovery || !capacity_rejection_was_recovered(record) {
+            append_unique_environment_failures(&mut failures, record.environment_failures.clone());
+        }
     }
     failures
 }
 
 fn enforce_worker_environment_failure_outcome(report: &mut WorkerReport) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1447,7 +1518,8 @@ fn enforce_worker_environment_failure_outcome(report: &mut WorkerReport) {
 }
 
 pub(super) fn enforce_auditor_environment_failure_outcome(report: &mut AuditorReport) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1461,7 +1533,8 @@ pub(super) fn enforce_auditor_environment_failure_outcome(report: &mut AuditorRe
 pub(super) fn enforce_orchestrator_environment_failure_outcome(
     report: &mut OrchestratorReviewReport,
 ) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1494,7 +1567,8 @@ pub(super) fn enforce_orchestrator_environment_failure_outcome(
 pub(super) fn enforce_supervisor_final_environment_failure_outcome(
     report: &mut SupervisorFinalReport,
 ) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, true);
     for child in &mut report.orchestrator_reports {
         enforce_orchestrator_environment_failure_outcome(child);
     }
@@ -2983,6 +3057,7 @@ pub(super) fn command_record_from_external_for_runtime(
         sandbox_denials: sandbox_denials_for_report(run.sandbox_denials()),
         environment_preflight_results: run.environment_preflight_results().to_vec(),
         environment_failures: sanitized_environment_failures(run.environment_failures().to_vec()),
+        capacity_retry_recovered: None,
         error: run.error.clone(),
         grok_stream_usage_evidence: run.grok_stream_usage_evidence.clone(),
         grok_acp_parent_evidence: run.grok_acp_parent_evidence.clone(),
@@ -3050,6 +3125,7 @@ pub(super) fn aggregate_environment_failures(
 ) -> Vec<EnvironmentFailure> {
     let failures = command_records
         .iter()
+        .filter(|record| !capacity_rejection_was_recovered(record))
         .flat_map(|record| record.environment_failures.iter())
         .chain(
             reports
@@ -3091,6 +3167,17 @@ pub(super) fn aggregate_environment_failures(
         .cloned()
         .collect::<Vec<_>>();
     sanitized_environment_failures(failures)
+}
+
+/// Resolution is produced from live supervisor custody, never child reports.
+/// Keep even a marked record fatal if it carries another failure or safety fault.
+fn capacity_rejection_was_recovered(record: &CommandRunRecord) -> bool {
+    record.capacity_retry_recovered.is_some()
+        && record.exit_code == Some(2)
+        && !record.timed_out
+        && record.sandbox_denials.is_empty()
+        && record.environment_failures.len() == 1
+        && record.environment_failures[0].category == EnvironmentFailureCategory::NetworkUnavailable
 }
 
 fn serializable_external_command(

@@ -515,6 +515,7 @@ pub(super) struct IsolatedWorkerAttemptEvidence {
     authority: IsolatedWorkerDispatchAuthority,
     lease: crate::worktree::ManagedWorktreeWriteLease,
     worker_attempt: usize,
+    capacity_retry: bool,
     semantic_token: Option<u64>,
     command: ExternalAgentCommand,
     settlement: DispatchUsageSettlement,
@@ -529,6 +530,7 @@ impl IsolatedWorkerAttemptEvidence {
         authority: IsolatedWorkerDispatchAuthority,
         lease: crate::worktree::ManagedWorktreeWriteLease,
         worker_attempt: usize,
+        capacity_retry: bool,
         semantic_token: Option<u64>,
         report: WorkerReport,
         journals: WorkerExecutionJournalEvidenceSet,
@@ -552,6 +554,7 @@ impl IsolatedWorkerAttemptEvidence {
             authority,
             lease,
             worker_attempt,
+            capacity_retry,
             semantic_token,
             command,
             settlement,
@@ -635,10 +638,17 @@ impl IsolatedWorkerAttemptEvidence {
             vec![format!("{}.attempt-{}", worker.id, self.worker_attempt)]
         };
         let artifact_matches = stems.iter().any(|stem| {
-            artifacts.raw_report_relative
-                == PathBuf::from("evidence/incoming").join(format!("{stem}.json"))
-                && artifacts.prompt_path
-                    == context.dirs.assignments.join(format!("{stem}.prompt.md"))
+            let report = PathBuf::from("evidence/incoming").join(format!("{stem}.json"));
+            let prompt = context.dirs.assignments.join(format!("{stem}.prompt.md"));
+            let (report, prompt) = if self.capacity_retry {
+                (
+                    vibe_worker::capacity_retry_artifact_path(&report),
+                    vibe_worker::capacity_retry_artifact_path(&prompt),
+                )
+            } else {
+                (report, prompt)
+            };
+            artifacts.raw_report_relative == report && artifacts.prompt_path == prompt
         });
         super::parent_continuation_binding::verified_worker_completion_runtime(
             self.model_provenance(),
