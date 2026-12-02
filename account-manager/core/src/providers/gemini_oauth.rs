@@ -134,9 +134,9 @@ impl BrowserSession {
         }
         let result = read_callback(&mut stream, &self.redirect, &self.state).await;
         let response = if result.is_ok() {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nAuthorization received. Return to Coding Agent Manager to check the result."
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nAuthorization received. Return to MARS Workbench to check the result."
         } else {
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nAuthorization was not accepted. Return to Coding Agent Manager."
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nAuthorization was not accepted. Return to MARS Workbench."
         };
         // The browser response never includes codes, tokens, addresses or errors.
         let _ = stream.write_all(response.as_bytes()).await;

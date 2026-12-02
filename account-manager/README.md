@@ -1,8 +1,8 @@
-# Coding Agent Manager
+# MARS Workbench
 
-Account, credential, quota, relay, and routing manager for AI coding agents.
+Runtime workbench and account, credential, quota, relay, and routing manager for AI agents.
 
-Coding Agent Manager is a pre-alpha desktop application with provider-specific
+MARS Workbench is a pre-alpha desktop application with provider-specific
 account operations. It does not offer the same switch mechanism for every
 provider: Codex CLI uses a legacy configuration-file replacement, Claude Code
 rewrites the live `~/.claude` identity pair, Gemini CLI and Grok CLI use
@@ -163,11 +163,11 @@ with [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Relationship to other projects
 
-Coding Agent Manager is an independent implementation. It was inspired by the
+MARS Workbench is an independent implementation. It was inspired by the
 _problem_ that [`lbjlaq/Antigravity-Manager`][upstream] solves for a single
-vendor, and applies a provider-adapter design across multiple coding agents.
+vendor, and applies a provider-adapter design across multiple AI agents.
 The imported snapshot's previous Gemini OAuth implementation was attributed to
-that project. It is excluded from this MACO source import and independently
+that project. It is excluded from this MARS source import and independently
 replaced using official Google protocol facts; see
 [`docs/OAUTH_PROVENANCE.md`](docs/OAUTH_PROVENANCE.md). The historical credit is
 retained in [`NOTICE`](NOTICE). This project is not a fork of it. The original
