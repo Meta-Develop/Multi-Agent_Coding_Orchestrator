@@ -1321,6 +1321,12 @@ fn arbitrate_merge_with_environment(
     Ok(report)
 }
 
+pub fn validate_arbitration_options(
+    options: MergeArbitrationOptions,
+) -> Result<MergeArbitrationOptions> {
+    canonicalize_arbitration_options(options)
+}
+
 fn canonicalize_arbitration_options(
     mut options: MergeArbitrationOptions,
 ) -> Result<MergeArbitrationOptions> {

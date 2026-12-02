@@ -400,7 +400,7 @@ impl Cli {
             Command::Repo(command) => command.run(),
             Command::State(command) => command.run(),
             Command::Worktree(command) => command.run(),
-            Command::Merge(command) => command.run(),
+            Command::Merge(command) => command.run(self.state_dir.as_deref()),
             Command::Live(command) => command.run(),
             Command::Pr(command) => command.run(),
             Command::Issue(command) => command.run(),
@@ -454,10 +454,13 @@ fn gate_repository_state_selection(
     ) {
         return Ok(());
     }
-    // Run has its own admission point after normal config binding and repository
-    // discovery, before allocating any run state. Eager loading here changes
-    // both literal-default and missing-repository diagnostics.
-    if matches!(command.as_slice(), ["supervise", "run"]) {
+    // Run and merge-arbitrate run pure operand validation before opening
+    // repository state; each enforces repository-state admission after validating
+    // operands and before accessing repository or runner state.
+    if matches!(
+        command.as_slice(),
+        ["supervise", "run"] | ["merge", "arbitrate"]
+    ) {
         return Ok(());
     }
     let path_arg = |id| {
@@ -516,16 +519,43 @@ fn gate_repository_state_selection(
             discover_repo(source)?;
         }
     }
-    let selection = match path_arg("machine_global_config") {
+    admit_repository_state_paths(
+        &common_directories,
+        path_arg("machine_global_config"),
+        path_arg("workspace"),
+        !matches!(command.as_slice(), ["scope", "serve"]),
+        requested,
+    )
+}
+
+fn admit_single_repository_state(
+    repo_path: &Path,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let repo = crate::git_repository::discover(repo_path)
+        .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
+    let common = std::fs::canonicalize(repo.commondir())?;
+    admit_repository_state_paths(&[common], machine_global_config, None, false, requested)
+}
+
+fn admit_repository_state_paths(
+    common_directories: &[PathBuf],
+    machine_global_config: Option<&Path>,
+    workspace: Option<&Path>,
+    check_workspace: bool,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let selection = match machine_global_config {
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
         None => crate::machine_global::default_repository_state_selection()?,
     };
     require_repository_state_runtime(selection.as_ref(), requested)?;
     for common in common_directories {
-        crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
+        crate::repository_state::ensure_legacy_allowed(common, selection.as_ref())?;
     }
-    if let Some(workspace) = path_arg("workspace") {
-        if !matches!(command.as_slice(), ["scope", "serve"]) {
+    if let Some(workspace) = workspace {
+        if check_workspace {
             // Recheck the discovered scope after binding config, before dispatch.
             crate::repository_state::ensure_legacy_workspace_allowed(
                 workspace,
