@@ -1,4 +1,5 @@
 use super::*;
+use crate::selection::routing_policy;
 use crate::supervise::messaging_bridge::{
     with_supervisor_messaging_session,
     worker_requests::{
@@ -205,6 +206,48 @@ pub(super) fn driver_fixture(case: &str) -> Result<()> {
     driver_fixture_with_scheduler(case, None)
 }
 
+pub(super) fn fixture_selection_profile(
+    plan: &SupervisorPlan,
+    selection_decisions: Vec<SupervisorSelectionEvent>,
+) -> RoleEconomicsProfile {
+    let mut profile = plan.effective_role_economics_profile();
+    profile.execution = Some(SupervisorExecutionMetadata {
+        assignment_count: plan.assignments.len(),
+        started_assignment_count: 0,
+        completed_assignment_count: 0,
+        concurrency: SupervisorConcurrencyReport {
+            configured_max_concurrent_children: 1,
+            policy_input_observation: ProcessObservation::NotProcessObservable,
+            policy_input: None,
+            policy_input_details: None,
+            policy_input_unavailable_reason: Some("selector evidence fixture".into()),
+            achieved_max_concurrent_children: 0,
+            achieved_mean_concurrent_children: None,
+            achieved_mean_observation: ProcessObservation::NotProcessObservable,
+            achieved_mean_unavailable_reason: Some("selector evidence fixture".into()),
+        },
+        role_bindings: BTreeMap::new(),
+        assignment_effort_bindings: Vec::new(),
+        budget_degradations: Vec::new(),
+        assignment_selection_ledger: build_assignment_selection_ledger(
+            plan,
+            &selection_decisions,
+            SupervisorRuntime::Codex,
+        ),
+        selection_decisions,
+        accepted_task_cost: None,
+        accepted_task_cost_cohorts: None,
+        usage: SupervisorExecutionUsageReport {
+            total_usage: None,
+            total_cost_usd: None,
+            usage_complete: false,
+            observation: RoleUsageObservation::NotProcessObservable,
+            unavailable_reason: Some("selector evidence fixture".into()),
+        },
+    });
+    profile
+}
+
 fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
     let attached_capture = matches!(
         case,
@@ -224,6 +267,8 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         || case.starts_with("managed-cycle-process-isolated-");
     let managed_process = case.starts_with("managed-cycle-process-");
     let interrupted_worker = case.starts_with("managed-cycle-isolated-interrupted-");
+    let capacity_worker = case.starts_with("managed-cycle-isolated-capacity-");
+    let capacity_serial = case == "continuation-capacity-retry";
     let grok_continuation = case == "continuation-grok-happy";
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
@@ -621,6 +666,16 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     } else {
         None
     };
+    if capacity_worker {
+        // Keep the fixture's real loaded selector binding, replacing only this
+        // synthetic runner's Worker runtime. No provider or credential is used.
+        let mut authorizations = routing_policy::captured_selected_authorizations();
+        authorizations
+            .get_mut("worker")
+            .context("selected Worker fixture binding")?
+            .runtime = "vibe".into();
+        routing_policy::install_selected_authorizations(authorizations);
+    }
     let parent_running = AtomicBool::new(false);
     let calls = Mutex::new(Vec::new());
     let managed_parent_turns = AtomicUsize::new(0);
@@ -664,7 +719,11 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             }
             subject
         };
-        calls.lock().unwrap().push(subject.id.clone());
+        let invocation = {
+            let mut calls = calls.lock().unwrap();
+            calls.push(subject.id.clone());
+            calls.iter().filter(|id| *id == &subject.id).count()
+        };
         if case == "managed-cycle-isolated-fixture-panic" && subject.id == "worker" {
             panic!("injected isolated Worker fixture panic");
         }
@@ -715,12 +774,16 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 .find(|entry| entry.agent_id == subject.id)
                 .unwrap();
             assert_eq!(child.paths, subject.assigned_paths);
-            captured_worker_claims.lock().unwrap().push(child.clone());
+            let mut captured_claims = captured_worker_claims.lock().unwrap();
+            if !captured_claims.contains(&child) {
+                captured_claims.push(child.clone());
+            }
+            drop(captured_claims);
             overlapping_workers
                 .arrive(
                     &subject.id,
                     &command.cwd,
-                    (!interrupted_worker).then_some(Duration::from_secs(60)),
+                    (!interrupted_worker && !capacity_worker).then_some(Duration::from_secs(60)),
                 )
                 .unwrap_or_else(|error| panic!("{error:#}"));
             // Recheck the held read-only source after the overlap rendezvous.
@@ -897,6 +960,17 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 argv_digest: "fixture".into(),
                 executable_identity: "fixture".into(),
             });
+        if capacity_serial && subject.id != "parent" {
+            vibe_worker::retain_vibe_worker_run_for_test(
+                &mut run,
+                command,
+                subject.id == "worker" && invocation == 1,
+            )
+            .unwrap();
+            if subject.id == "worker" && invocation == 1 {
+                return run;
+            }
+        }
         if subject.id == "parent" {
             if bound_parent {
                 run.output_last_message = Some(
@@ -1101,6 +1175,20 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 _ => {}
             }
         } else if case.starts_with("managed-cycle-") {
+            if capacity_worker
+                && subject.id == "worker"
+                && (invocation == 1 || case.ends_with("exhausted"))
+            {
+                vibe_worker::retain_vibe_worker_run_for_test(&mut run, command, true).unwrap();
+                if case.ends_with("changed") {
+                    fs::write(
+                        command.cwd.join(&subject.assigned_paths[0]),
+                        "// earlier billed turn\n",
+                    )
+                    .unwrap();
+                }
+                return run;
+            }
             let edited_path = if isolated {
                 subject.assigned_paths[0].as_path()
             } else {
@@ -1142,6 +1230,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 run.output_last_message = Some(serde_json::to_vec(&report).unwrap());
             }
             captured_worker_reports.lock().unwrap().push(report);
+            if capacity_worker {
+                vibe_worker::retain_vibe_worker_run_for_test(&mut run, command, false).unwrap();
+            }
             if case == "managed-cycle-cancel-after-first" && subject.id == "worker" {
                 cancellation.cancel();
             }
@@ -1236,11 +1327,14 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         budget_ledger: &ledger,
         budget_policy: {
             let mut policy = AssignmentBudgetPolicy::default();
-            policy.worker_dispatch_limit = if isolated && !interrupted_worker {
+            policy.worker_dispatch_limit = if isolated && !interrupted_worker && !capacity_worker {
                 2
             } else {
                 1
             };
+            if capacity_worker {
+                policy.set_selected_runtime_for_test(AgentRole::Worker, SupervisorRuntime::Vibe);
+            }
             policy
         },
         admission_commit: None,
@@ -1349,6 +1443,7 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             assert!(overlapping_workers.state.lock().unwrap().workers.is_empty());
         } else if isolated
             && !interrupted_worker
+            && !capacity_worker
             && case != "managed-cycle-isolated-unstarted"
             && !case.starts_with("managed-cycle-process-isolated-second-cycle")
         {
@@ -1367,31 +1462,44 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             assert_ne!(live[0].1, live[1].1);
             assert!(live.iter().all(|entry| entry.1 != worktree.path));
         }
-        if case == "managed-cycle-worker-preflight-failure" {
+        if case == "managed-cycle-worker-preflight-failure" || capacity_worker {
             drop(context);
             artifacts
                 .into_inner()
                 .map_err(|_| anyhow!("test artifacts poisoned"))?;
             let mut report = crate::supervise::tests::artifact_test_final_report(&run_id);
-            report.success = false;
-            report.rejected = true;
-            report.status = ReviewStatus::Failed;
             report.commands_run = outcome.command_records;
+            report.environment_failures = aggregate_environment_failures(&report.commands_run, &[]);
+            report.success = capacity_worker
+                && !outcome.assignment_failed
+                && report.environment_failures.is_empty();
+            report.rejected = !report.success;
+            report.status = if report.success {
+                ReviewStatus::Succeeded
+            } else {
+                ReviewStatus::Failed
+            };
             report.run_budget = Some(ledger.report()?);
-            report.role_economics_profile = Some(plan.effective_role_economics_profile());
+            report.role_economics_profile = Some(fixture_selection_profile(
+                &plan,
+                outcome.selection_decisions,
+            ));
             report.role_usage = crate::supervise::scheduler::complete_role_usage_reports_for_test(
                 role_usage_report(&plan, outcome.usage_samples)?.reports,
             );
             write_final_report(&mut writer, &report)?;
             writer.finalize(
                 RunArtifactFamily::Supervise.final_report_relative_path(),
-                false,
+                report.success,
             )?;
             let collected = crate::supervise::collect_supervisor_run(&repo, run_id.clone())?;
             assert_eq!(collected.run_lifecycle, SupervisorRunLifecycle::Finalized);
-            assert!(!collected.success);
-            assert!(collected.rejected);
-            assert!(!collected.publishable);
+            let expected_success = case == "managed-cycle-isolated-capacity-retry";
+            assert_eq!(collected.success, expected_success);
+            assert_eq!(collected.rejected, !expected_success);
+            if !expected_success {
+                assert!(!collected.publishable);
+            }
         }
         return Ok(());
     };
@@ -1783,10 +1891,13 @@ fn exercise_fixture_continuation(
     let ledger = context.budget_ledger;
     let cancellation = &context.cancellation;
     let grok_continuation = case == "continuation-grok-happy";
+    let capacity_serial = case == "continuation-capacity-retry";
     let mut policy = context.budget_policy.clone();
     policy.set_selector_binding_for_test(
         AgentRole::Worker,
-        if grok_continuation {
+        if capacity_serial {
+            SupervisorRuntime::Vibe
+        } else if grok_continuation {
             SupervisorRuntime::Grok
         } else {
             SupervisorRuntime::Codex
@@ -1923,7 +2034,10 @@ fn exercise_fixture_continuation(
             .schemas
             .join("parent-continuation-2.schema.json")
             .exists());
-    } else if !matches!(case, "continuation-happy" | "continuation-grok-happy") {
+    } else if !matches!(
+        case,
+        "continuation-happy" | "continuation-grok-happy" | "continuation-capacity-retry"
+    ) {
         assert!(contract.is_err(), "accepted {case}");
     } else {
         let contract = contract?;
@@ -2070,13 +2184,34 @@ fn exercise_fixture_continuation(
         cancellation.cancel();
         assert!(contract.revalidate(context, preflight, 2).is_err());
     }
-    assert_eq!(*calls.lock().unwrap(), ["parent", "worker", "worker-two"]);
+    if capacity_serial {
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["parent", "worker", "worker", "worker-two"]
+        );
+        assert_eq!(
+            ledger
+                .report()?
+                .charges
+                .iter()
+                .filter(|charge| charge.role == AgentRole::Worker)
+                .count(),
+            3
+        );
+    } else {
+        assert_eq!(*calls.lock().unwrap(), ["parent", "worker", "worker-two"]);
+    }
     assert_eq!(sync_store.snapshot()?, vec![claim.clone()]);
     assert_eq!(ledger.report()?.active_reservations, 0);
     if grok_continuation {
         crate::account_authority::admit_grok_run_account_binding(run_id.as_str(), None);
     }
     Ok(())
+}
+
+#[test]
+fn nested_worker_capacity_retry_keeps_exact_parent_continuation_binding() -> Result<()> {
+    driver_fixture("continuation-capacity-retry")
 }
 
 #[test]
