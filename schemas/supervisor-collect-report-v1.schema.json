@@ -49,6 +49,28 @@
                   "not": {
                     "properties": {
                       "capacity_retry_recovered": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "provider_error_code": {
+                            "maxLength": 64,
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "raw_http_status": {
+                            "maximum": 65535,
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "raw_http_status",
+                          "provider_error_code"
+                        ],
                         "type": "object"
                       },
                       "environment_failures": {

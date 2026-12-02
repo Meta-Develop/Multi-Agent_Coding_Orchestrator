@@ -4385,14 +4385,7 @@ pub(super) fn command_run_record_schema_value() -> serde_json::Value {
             "capacity_retry_recovered": {
                 "oneOf": [
                     {"type": "null"},
-                    {
-                        "type": "object", "additionalProperties": false,
-                        "required": ["raw_http_status", "provider_error_code"],
-                        "properties": {
-                            "raw_http_status": {"type": ["integer", "null"], "minimum": 0, "maximum": 65535},
-                            "provider_error_code": {"type": ["string", "null"], "maxLength": 64}
-                        }
-                    }
+                    capacity_retry_recovered_object_schema_value()
                 ]
             },
             "grok_stream_usage_evidence": grok_stream_usage_evidence_schema_value(),
@@ -4620,6 +4613,18 @@ fn orchestrator_environment_failure_outcome_schema_value() -> serde_json::Value 
     })
 }
 
+fn capacity_retry_recovered_object_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["raw_http_status", "provider_error_code"],
+        "properties": {
+            "raw_http_status": {"type": ["integer", "null"], "minimum": 0, "maximum": 65535},
+            "provider_error_code": {"type": ["string", "null"], "maxLength": 64}
+        }
+    })
+}
+
 fn environment_failure_source_schema_value() -> serde_json::Value {
     environment_failure_source_schema_with_recovery(false)
 }
@@ -4634,7 +4639,7 @@ fn environment_failure_source_schema_with_recovery(
     if allow_capacity_recovery {
         command_failure["not"] = json!({
             "properties": {
-                "capacity_retry_recovered": {"type": "object"},
+                "capacity_retry_recovered": capacity_retry_recovered_object_schema_value(),
                 "exit_code": {"const": 2},
                 "timed_out": {"const": false},
                 "sandbox_denials": {"maxItems": 0},
