@@ -8,6 +8,7 @@ import {
   savePending,
   type SetupRequest,
   type SetupResult,
+  type StorageReport,
   type WslMacoCandidate,
   type WslReadinessResult,
 } from '@/lib/sessions'
@@ -175,7 +176,10 @@ it('previews without dispatch and explicitly confirms before first bound list; r
         name === 'session_setup' &&
         !!(args as { request: { confirm?: string } }).request.confirm,
     )
-  expect(confirmations[0]).toEqual(confirmations[1])
+  const [firstConfirmation, secondConfirmation] = confirmations
+  if (!firstConfirmation || !secondConfirmation)
+    throw new Error('Expected two setup confirmations')
+  expect(firstConfirmation).toEqual(secondConfirmation)
   expect(
     vi
       .mocked(invoke)
@@ -334,7 +338,10 @@ it('checks WSL readiness only on explicit click and fills the detected physical 
   expect(calls('session_wsl_readiness')).toHaveLength(0)
   await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
   const region = await screen.findByRole('region', { name: 'WSL readiness' })
-  expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', { route })
+  expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', {
+    route,
+    repo: preview.repo,
+  })
   expect(within(region).getByText('Ready')).toBeInTheDocument()
   const checklist = within(region).getByRole('list', {
     name: 'Readiness checklist',
@@ -550,4 +557,384 @@ it('never checks readiness on mount and keeps the check disabled with unresolved
     screen.getByRole('button', { name: 'Check WSL readiness' }),
   ).toBeDisabled()
   expect(calls('session_wsl_readiness')).toHaveLength(0)
+})
+
+const storageV2: StorageReport = {
+  has_failures: true,
+  checks: [
+    {
+      id: 'drvfs_permissions',
+      status: 'FAIL',
+      reason: 'DrvFs metadata is disabled',
+      remedy: 'Review the selected mount configuration',
+    },
+    {
+      id: 'wsl_root_budget',
+      status: 'PASS',
+      reason: 'Guest usage is within budget',
+      remedy: 'none',
+    },
+  ],
+  observations: {
+    wsl_detected: true,
+    repository_mount: null,
+    worktree_mount: null,
+    drvfs_permissions: {
+      mounts: [
+        {
+          mount_id: 12,
+          metadata: false,
+          uid: '1000',
+          gid: '1000',
+          umask: null,
+          fmask: null,
+          dmask: null,
+        },
+      ],
+      modes: [],
+    },
+    repo_state_location: null,
+    root_budget: {
+      budget_bytes: 5 * 1024 ** 3,
+      total_bytes: null,
+      used_bytes: 2 * 1024 ** 3,
+      available_bytes: null,
+      exceeds_budget: false,
+      error: null,
+    },
+    lingering_footprints: null,
+    worktree_interop: null,
+    build_output_location: null,
+  },
+}
+
+function completeStorageV2(): StorageReport {
+  const location = {
+    path: '/workspace/project',
+    exists: true,
+    mount: {
+      mount_id: 1,
+      parent_id: 0,
+      device: '0:1',
+      root: '/',
+      mount_point: '/',
+      filesystem: 'ext4',
+      mount_options: ['rw'],
+      superblock_options: [],
+    },
+    error: null,
+  }
+  return {
+    has_failures: false,
+    checks: [
+      'wsl_environment',
+      'repository_mount',
+      'worktree_mount',
+      'drvfs_permissions',
+      'repo_state_location',
+      'filesystem_capabilities',
+      'wsl_root_budget',
+      'lingering_footprints',
+      'worktree_interop',
+      'build_output_location',
+    ].map((id) => ({
+      id,
+      status: 'PASS' as const,
+      reason: 'Observed',
+      remedy: 'none',
+    })),
+    observations: {
+      wsl_detected: true,
+      repository_mount: { repository: location, common_dir: location },
+      worktree_mount: { location, same_mount: true, same_device: true },
+      drvfs_permissions: { mounts: [], modes: [] },
+      repo_state_location: {
+        ...location,
+        selection: 'external',
+        external_state_path: '/workspace/state',
+        authoritative_on_drvfs: false,
+      },
+      root_budget: {
+        budget_bytes: 5 * 1024 ** 3,
+        total_bytes: 10 * 1024 ** 3,
+        used_bytes: 2 * 1024 ** 3,
+        available_bytes: 8 * 1024 ** 3,
+        exceeds_budget: false,
+        error: null,
+      },
+      lingering_footprints: {
+        entries: [],
+        count: 0,
+        total_bytes: 0,
+        observed_bytes_lower_bound: 0,
+        completeness: 'complete',
+        max_depth: 6,
+        max_entries: 4096,
+      },
+      worktree_interop: { linked: false, links: [], errors: [] },
+      build_output_location: {
+        location,
+        source: 'environment',
+        consumes_root_budget: false,
+      },
+    },
+  }
+}
+
+it('reports passed storage only with all ten checks and complete v2 observations', async () => {
+  readiness = { ...readyHost, storage: completeStorageV2() }
+  const region = await inspectReadiness()
+  const storage = within(region).getByRole('region', {
+    name: 'Storage-policy compliance',
+  })
+  expect(storage).toHaveTextContent('Storage checks passed')
+})
+
+it.each([
+  'one passing check',
+  'no checks',
+  'missing checks',
+  'duplicate check',
+  'unknown check',
+  'warning',
+  'failure despite false summary',
+  'missing observations',
+  'empty observations',
+  'missing observation',
+  'unknown observation',
+  'unknown root usage',
+  'contradictory root budget',
+  'truncated footprints',
+])('keeps %s storage evidence unknown', async (condition) => {
+  const storage = completeStorageV2()
+  const firstCheck = storage.checks[0]
+  if (!firstCheck) throw new Error('Expected a storage check in the fixture')
+  if (condition === 'one passing check') storage.checks = storage.checks.slice(0, 1)
+  if (condition === 'no checks') storage.checks = []
+  if (condition === 'missing checks') {
+    delete (storage as Partial<StorageReport>).checks
+  }
+  if (condition === 'duplicate check') storage.checks[1] = firstCheck
+  if (condition === 'unknown check') firstCheck.id = 'future_check'
+  if (condition === 'warning') firstCheck.status = 'WARN'
+  if (condition === 'failure despite false summary') {
+    firstCheck.status = 'FAIL'
+  }
+  if (condition === 'missing observations') {
+    delete (storage as Partial<StorageReport>).observations
+  }
+  if (condition === 'empty observations') {
+    storage.observations = {} as StorageReport['observations']
+  }
+  if (condition === 'missing observation') {
+    const observations: Partial<StorageReport['observations']> = storage.observations
+    delete observations.repository_mount
+  }
+  if (condition === 'unknown observation') {
+    storage.observations.repository_mount = null
+  }
+  if (condition === 'unknown root usage') {
+    storage.observations.root_budget!.used_bytes = null
+  }
+  if (condition === 'contradictory root budget') {
+    storage.observations.root_budget!.exceeds_budget = true
+  }
+  if (condition === 'truncated footprints') {
+    storage.observations.lingering_footprints!.completeness = 'truncated'
+  }
+  readiness = { ...readyHost, storage }
+  const region = await inspectReadiness()
+  const compliance = within(region).getByRole('region', {
+    name: 'Storage-policy compliance',
+  })
+  expect(compliance).toHaveTextContent(
+    'Storage-policy compliance unknown or incomplete',
+  )
+  expect(compliance).not.toHaveTextContent('Storage checks passed')
+})
+
+async function inspectReadiness() {
+  render(
+    <SessionsSetup
+      route={route}
+      label="Selected WSL route"
+      disabled={false}
+      perform={async (action) => action()}
+      onPrepared={async () => {}}
+    />,
+  )
+  expect(calls('session_wsl_readiness')).toHaveLength(0)
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  return screen.findByRole('region', { name: 'WSL readiness' })
+}
+it('keeps schema v2 storage failures separate from ready host prerequisites and unknown live qualification', async () => {
+  readiness = {
+    ...readyHost,
+    storage: storageV2,
+    storage_repo: '/workspace/project',
+    doctor_checks: [
+      {
+        id: 'delegated_cgroup',
+        status: 'FAIL',
+        reason: 'No delegated controls observed',
+        remedy: 'Qualify separately',
+      },
+    ],
+    live_execution: { status: 'unknown', reason: 'No live workload executed' },
+    wsl_vhd_footprint: {
+      distribution: 'Chosen Linux',
+      status: 'complete',
+      file_bytes: 12 * 1024 ** 3,
+      allocated_bytes: 8 * 1024 ** 3,
+      sparse: true,
+      reason: 'Selected registered VHD inspected read-only',
+    },
+  }
+  const region = await inspectReadiness()
+  const host = within(region).getByRole('region', {
+    name: 'Host prerequisites',
+  })
+  expect(within(host).getByText('Ready')).toBeInTheDocument()
+  expect(host).not.toHaveTextContent('Storage-policy failures')
+  const storage = within(region).getByRole('region', {
+    name: 'Storage-policy compliance',
+  })
+  expect(storage).toHaveTextContent('Storage-policy failures reported')
+  expect(storage).toHaveTextContent('DrvFs metadata is disabled')
+  expect(storage).toHaveTextContent('Review the selected mount configuration')
+  expect(storage).toHaveTextContent(
+    'Storage observation scope: /workspace/project',
+  )
+  expect(within(storage).getByText(/2,147,483,648 bytes/)).toHaveTextContent(
+    '5,368,709,120 bytes (5.00 GiB)',
+  )
+  expect(
+    within(storage).getByText('12,884,901,888 bytes (12.00 GiB)'),
+  ).toBeInTheDocument()
+  expect(
+    within(storage).getByText('8,589,934,592 bytes (8.00 GiB)'),
+  ).toBeInTheDocument()
+  const live = within(region).getByRole('region', {
+    name: 'Live execution qualification',
+  })
+  expect(live).toHaveTextContent('Unknown: No live workload executed')
+  expect(live).toHaveTextContent(
+    'does not establish delegated cgroup qualification',
+  )
+  expect(live).toHaveTextContent('delegated_cgroup: FAIL')
+  expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+    'session_wsl_readiness',
+  ])
+})
+it('accepts a v1 binary without storage and reports unknown observations without qualifying execution', async () => {
+  const region = await inspectReadiness()
+  expect(
+    within(region).getByRole('region', { name: 'Host prerequisites' }),
+  ).toHaveTextContent('Ready')
+  const storage = within(region).getByRole('region', {
+    name: 'Storage-policy compliance',
+  })
+  expect(storage).toHaveTextContent('Unknown: storage not reported by binary')
+  expect(storage).toHaveTextContent('5 GiB policy budget (usage unknown)')
+  expect(storage).toHaveTextContent('Not reported for the selected distribution')
+  expect(storage).not.toHaveTextContent(/\b0 bytes\b/)
+  expect(
+    within(region).getByRole('region', { name: 'Live execution qualification' }),
+  ).toHaveTextContent('Unknown: Not qualified by this read-only check')
+  expect(calls('session_setup')).toHaveLength(0)
+  expect(calls('session_request')).toHaveLength(0)
+})
+it.each([
+  {
+    status: 'unknown' as const,
+    file_bytes: null,
+    allocated_bytes: null,
+    reason: 'VHD file is missing or inaccessible',
+  },
+  {
+    status: 'unknown' as const,
+    file_bytes: 7 * 1024 ** 3,
+    allocated_bytes: null,
+    reason: 'Allocated size is unavailable',
+  },
+])(
+  'keeps missing or partial VHD observations unknown: $reason',
+  async (observation) => {
+    readiness = {
+      ...readyHost,
+      storage: {
+        ...storageV2,
+        has_failures: false,
+        checks: [
+          {
+            id: 'wsl_root_budget',
+            status: 'WARN',
+            reason: 'Usage unavailable',
+            remedy: 'Inspect separately',
+          },
+        ],
+      },
+      wsl_vhd_footprint: {
+        distribution: 'Chosen Linux',
+        sparse: null,
+        ...observation,
+      },
+    }
+    const region = await inspectReadiness()
+    const storage = within(region).getByRole('region', {
+      name: 'Storage-policy compliance',
+    })
+    expect(storage).toHaveTextContent('Unknown / incomplete')
+    expect(storage).toHaveTextContent(observation.reason)
+    expect(storage).toHaveTextContent(
+      'Storage-policy compliance unknown or incomplete',
+    )
+    expect(storage).not.toHaveTextContent('Storage checks passed')
+    expect(storage).not.toHaveTextContent(/\b0 bytes\b/)
+    expect(
+      within(region).getByRole('region', { name: 'Host prerequisites' }),
+    ).toHaveTextContent('Ready')
+  },
+)
+it('never presents another distribution VHD footprint as the selected distribution', async () => {
+  readiness = {
+    ...readyHost,
+    wsl_vhd_footprint: {
+      distribution: 'Other Linux',
+      status: 'complete',
+      file_bytes: 99,
+      allocated_bytes: 88,
+      sparse: false,
+      reason: 'Other distribution data',
+    },
+  }
+  const region = await inspectReadiness()
+  const storage = within(region).getByRole('region', {
+    name: 'Storage-policy compliance',
+  })
+  expect(storage).toHaveTextContent('Not reported for the selected distribution')
+  expect(storage).not.toHaveTextContent('Other distribution data')
+  expect(storage).not.toHaveTextContent('99 bytes')
+})
+it('sends the selected repository only on explicit check and discards observations after repository edits', async () => {
+  render(<Sessions />)
+  const user = await fill()
+  await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  await screen.findByRole('region', { name: 'WSL readiness' })
+  expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', {
+    route,
+    repo: preview.repo,
+  })
+  await user.type(
+    screen.getByLabelText('Existing Linux repository path'),
+    '/changed',
+  )
+  expect(
+    screen.queryByRole('region', { name: 'WSL readiness' }),
+  ).not.toBeInTheDocument()
+  expect(calls('session_wsl_readiness')).toHaveLength(1)
+  expect(calls('session_setup')).toHaveLength(0)
+  expect(calls('session_request')).toHaveLength(0)
 })

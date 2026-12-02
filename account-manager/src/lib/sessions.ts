@@ -435,8 +435,130 @@ export interface WslMacoCandidate {
   has_merge_preview: boolean
   compatible: boolean
 }
+export interface DoctorCheck {
+  id: string
+  status: 'PASS' | 'WARN' | 'FAIL'
+  reason: string
+  remedy: string
+}
+export interface StorageMount {
+  mount_id: number
+  parent_id: number
+  device: string
+  root: string
+  mount_point: string
+  filesystem: string
+  mount_options: string[]
+  superblock_options: string[]
+}
+export interface StorageLocation {
+  path: string
+  exists: boolean | null
+  mount: StorageMount | null
+  error: string | null
+}
+export interface StorageRootBudget {
+  budget_bytes: number
+  total_bytes: number | null
+  used_bytes: number | null
+  available_bytes: number | null
+  exceeds_budget: boolean | null
+  error: string | null
+}
+export type StorageCompleteness =
+  | 'complete'
+  | 'truncated'
+  | 'permission_denied'
+  | 'error'
+export interface StorageFootprintEntry {
+  location: StorageLocation
+  count: number
+  total_bytes: number | null
+  observed_bytes_lower_bound: number
+  completeness: StorageCompleteness
+}
+export interface StorageObservations {
+  wsl_detected: boolean | null
+  repository_mount: {
+    repository: StorageLocation
+    common_dir: StorageLocation
+  } | null
+  worktree_mount: {
+    location: StorageLocation
+    same_mount: boolean | null
+    same_device: boolean | null
+  } | null
+  drvfs_permissions: {
+    mounts: {
+      mount_id: number
+      metadata: boolean
+      uid: string | null
+      gid: string | null
+      umask: string | null
+      fmask: string | null
+      dmask: string | null
+    }[]
+    modes: { path: string; mode: number | null; error: string | null }[]
+  } | null
+  repo_state_location: (StorageLocation & {
+    selection: string
+    external_state_path: string | null
+    authoritative_on_drvfs: boolean | null
+  }) | null
+  root_budget: StorageRootBudget | null
+  lingering_footprints: {
+    entries: StorageFootprintEntry[]
+    count: number
+    total_bytes: number | null
+    observed_bytes_lower_bound: number
+    completeness: StorageCompleteness
+    max_depth: number
+    max_entries: number
+  } | null
+  worktree_interop: {
+    linked: boolean
+    links: {
+      file: string
+      target: string
+      kind: 'relative' | 'absolute_linux' | 'foreign_platform'
+      resolved: string | null
+      exists: boolean
+    }[]
+    errors: string[]
+  } | null
+  build_output_location: {
+    location: StorageLocation
+    source: string
+    consumes_root_budget: boolean | null
+  } | null
+}
+export interface StorageReport {
+  has_failures: boolean
+  checks: DoctorCheck[]
+  observations: StorageObservations
+}
+export interface WslVhdFootprint {
+  distribution: string
+  status: 'complete' | 'unknown'
+  file_bytes: number | null
+  allocated_bytes: number | null
+  sparse: boolean | null
+  reason: string
+}
+export interface LiveExecutionQualification {
+  status: 'unknown'
+  reason: string
+}
 export interface WslReadinessResult {
+  /** Host prerequisites only; storage and live execution remain separate. */
   ready: boolean
+  storage?: StorageReport | null
+  storage_repo?: string | null
+  doctor_checks?: DoctorCheck[] | null
+  live_execution?: LiveExecutionQualification | null
+  wsl_vhd_footprint?: WslVhdFootprint | null
+  /** Immediate pre-exec running-state guard; wsl.exe holds no attach lock. */
+  running_state_guard?: string | null
   user: string
   uid: number
   wsl_conf_systemd: boolean
@@ -451,11 +573,15 @@ export interface WslReadinessResult {
   missing: string[]
   route: SessionBinding['route']
 }
-/** Read-only local WSL probe; it writes, installs and starts nothing. */
+/** Read-only local WSL probe with an immediate running-state guard, not an attach lock. */
 export function checkWslReadiness(
   route: RouteHandle,
+  repo?: string,
 ): Promise<WslReadinessResult> {
-  return invoke<WslReadinessResult>('session_wsl_readiness', { route })
+  return invoke<WslReadinessResult>('session_wsl_readiness', {
+    route,
+    ...(repo?.startsWith('/') ? { repo } : {}),
+  })
 }
 
 const PENDING = 'maco.sessions.v1.pending'

@@ -1,13 +1,8 @@
 """Read-only WSL readiness probe, embedded by session_prepared.rs.
 
-Run as `wsl.exe --distribution <name> --exec /usr/bin/python3 -I -c <source>`.
-It writes nothing, installs nothing, contacts no network or model service and
-never searches PATH. It inspects fixed locations, executes only trusted fixed
-system tools and trusted installed MACO candidates with documented read-only
-`--version`/`--help` arguments, and prints exactly one JSON line.
-
-All operating-system access goes through a Host object so tests can inject a
-deterministic in-memory host on any platform.
+Runs under isolated Python with injected Host access for tests. No writes,
+network or PATH search; only trusted fixed tools and installed MACO candidates
+with read-only identity/help/doctor arguments. Prints one JSON envelope.
 """
 import configparser
 import errno
@@ -24,6 +19,7 @@ COMMAND_TIMEOUT = 10.0
 # The native caller allows 25 seconds including distribution start-up.
 PROBE_BUDGET = 18.0
 MAX_OUTPUT = 256 * 1024
+MAX_REQUEST = 8192
 MAX_FILE = 1024 * 1024
 MAX_LINKS = 40
 MAX_STORE_CANDIDATES = 32
@@ -171,7 +167,10 @@ class Host(object):
             child.stdout.close()
         if code is None or len(output) > MAX_OUTPUT:
             return None
-        return code, output.decode("utf-8", "replace")
+        try:
+            return code, output.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     def mounts(self):
         """(mount point, filesystem type) pairs from /proc/self/mountinfo."""
@@ -464,7 +463,7 @@ def tmpfs_state_root(host, home, uid):
     raw = host.read(path)
     try:
         value = json.loads(raw.decode("utf-8")) if raw is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     root = value.get("state_root") if isinstance(value, dict) else None
     if not clean_path(root):
@@ -474,7 +473,46 @@ def tmpfs_state_root(host, home, uid):
     return filesystem_type(host.mounts(), root) in TMPFS_TYPES
 
 
-def probe(host):
+def json_object(raw, limit):
+    if isinstance(raw, bytes):
+        if len(raw) > limit:
+            raise ValueError("JSON input too large")
+        raw = raw.decode("utf-8")
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > limit:
+        raise ValueError("Invalid JSON input")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("JSON object required")
+    return value
+
+
+def inspect_doctor(host, physical, env, repo):
+    """Observe the selected binary without preparing or qualifying execution."""
+    unknown = {"storage": None, "doctor_checks": None}
+    if physical is None:
+        return unknown
+    result = host.run([physical, "doctor", "--json", "--repo", repo], env, COMMAND_TIMEOUT)
+    if result is None or result[0] not in (0, 1):
+        return unknown
+    try:
+        report = json_object(result[1], MAX_OUTPUT)
+        if not isinstance(report, dict) or report.get("schema_version") not in (1, 2):
+            return unknown
+        checks = report.get("checks")
+        storage = report.get("storage") if report["schema_version"] == 2 else None
+        if checks is not None and not isinstance(checks, list):
+            return unknown
+        if storage is not None and (not isinstance(storage, dict)
+                or type(storage.get("has_failures")) is not bool
+                or not isinstance(storage.get("checks"), list)
+                or not isinstance(storage.get("observations"), dict)):
+            return unknown
+        return {"storage": storage, "doctor_checks": checks}
+    except (ValueError, TypeError, RecursionError):
+        return unknown
+
+
+def probe(host, repo=None):
     if host.platform() != "linux" or host.uid() == ADMIN_UID or host.uid() != host.euid():
         raise Refusal("operator_required")
     uid = host.uid()
@@ -499,6 +537,8 @@ def probe(host):
     runtime = runtime_dir_private(host, uid)
     candidates = maco_candidates(host, home, uid)
     recommended = recommend(candidates)
+    storage_repo = repo if clean_path(repo) else home
+    diagnostics = inspect_doctor(host, recommended, env, storage_repo)
     missing = [name for name, ok in (("wsl_conf_systemd", systemd),
                                      ("systemd_user_manager", manager),
                                      ("linger", linger),
@@ -506,7 +546,7 @@ def probe(host):
     missing += [name for name, ok in tools.items() if not ok]
     if recommended is None:
         missing.append("maco")
-    return {
+    result = {
         "ready": not missing,
         "user": user,
         "uid": uid,
@@ -521,16 +561,25 @@ def probe(host):
         "workbench_prepared": private_file(
             host, posixpath.join(home, ".local/share/maco/workbench/prepared.json"), uid),
         "missing": missing,
+        "storage_repo": storage_repo,
+        "live_execution": {"status": "unknown", "reason": "not tested by read-only readiness"},
     }
+    result.update(diagnostics)
+    return result
 
 
-def main(host=None, stdout=None):
+def main(host=None, stdout=None, repo=None, stdin=None):
     stdout = stdout or sys.stdout
     try:
-        envelope, code = {"version": 1, "ok": True, "result": probe(host or Host())}, 0
+        if stdin is not None:
+            request = json_object(stdin.read(MAX_REQUEST + 1) or b"{}", MAX_REQUEST)
+            repo = request.get("repo")
+            if repo is not None and not clean_path(repo):
+                raise ValueError("Invalid repository path")
+        envelope, code = {"version": 1, "ok": True, "result": probe(host or Host(), repo)}, 0
     except Refusal as error:
         envelope, code = {"version": 1, "ok": False, "error": {"code": error.code}}, 1
-    except (OSError, KeyError, ValueError, TypeError, AttributeError, ImportError):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, ImportError, RecursionError):
         envelope, code = {"version": 1, "ok": False, "error": {"code": "probe_failed"}}, 1
     stdout.write(json.dumps(envelope, separators=(",", ":"), sort_keys=True) + "\n")
     stdout.flush()
@@ -538,4 +587,5 @@ def main(host=None, stdout=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Native transport supplies only a repository path, never executable flags.
+    sys.exit(main(stdin=sys.stdin.buffer))
