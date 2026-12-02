@@ -33,6 +33,7 @@ pub mod external_agent;
 pub mod field_guide;
 pub mod gate_denial;
 pub mod hierarchy_ledger;
+pub(crate) mod host_storage;
 pub mod inbox;
 pub mod lane_build;
 pub mod live_claim;
