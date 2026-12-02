@@ -503,8 +503,9 @@ fn run_codex_model_refresh(args: CodexModelRefreshArgs) -> Result<()> {
             );
         }
         setup_args.extend(["refresh-models".to_string(), args.account_id]);
-        let output = coding_agent_manager_lib::providers::codex_cli::device_setup::run(&setup_args)
-            .map_err(|message| anyhow::anyhow!(message))?;
+        let output =
+            coding_agent_manager_lib::providers::codex_cli::device_setup::run_trusted(&setup_args)
+                .map_err(|message| anyhow::anyhow!(message))?;
         print!("{output}");
         Ok(())
     }

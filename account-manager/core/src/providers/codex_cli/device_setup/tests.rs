@@ -20,7 +20,14 @@ fn standalone_and_shared_refresh_refuse_a_legacy_supervisor_between_children() {
 
     // No account-use or new catalog lease is held by this legacy supervisor.
     assert!(matches!(
-        refresh_managed_catalog(&fixture.adapter, &fixture.registry, "work", &data, repo),
+        refresh_managed_catalog(
+            &fixture.adapter,
+            &fixture.registry,
+            "work",
+            &data,
+            repo,
+            false
+        ),
         Err(Error::AccountAuthorityBusy { .. })
     ));
     let args = vec![
@@ -33,6 +40,10 @@ fn standalone_and_shared_refresh_refuse_a_legacy_supervisor_between_children() {
     ];
     assert_eq!(
         run(&args),
+        Err("account authority is in use; no selection changed")
+    );
+    assert_eq!(
+        run_trusted(&args),
         Err("account authority is in use; no selection changed")
     );
     assert_eq!(fixture.bytes(), before);
