@@ -48,7 +48,223 @@ const LOCK_FILE: &str = "machine-global-state-v1.lock";
 pub struct MachineGlobalConfig {
     pub version: u32,
     pub state_root: PathBuf,
+    /// Opt-in repository control state; independent of machine-global claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_state_root: Option<PathBuf>,
     pub roots: Vec<DeclaredGlobalRootConfig>,
+}
+
+/// A selection read from one owner-controlled physical configuration authority.
+/// The account-scoped registry is independent of config-path and XDG overrides.
+#[derive(Debug, Clone)]
+pub struct RepositoryStateSelection {
+    config_path: PathBuf,
+    content_binding: (String, FileIdentity),
+    root: Option<PathBuf>,
+    #[cfg(test)]
+    registry_override: Option<PathBuf>,
+}
+
+impl RepositoryStateSelection {
+    /// Reads configuration without opening stores, creating locks, or repairing state.
+    pub fn load(path: &Path) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let bytes = BoundedRegularReader::read(path, CONFIG_MAX_BYTES)?;
+            let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+            if config.repository_state_root.is_some() {
+                bail!(
+                    "external repository-state binding requires Linux mount and owner validation"
+                );
+            }
+        }
+        let content_binding = machine_global_config_content_binding(path)?;
+        let bytes = BoundedRegularReader::read_tree_no_follow_validated(
+            path,
+            CONFIG_MAX_BYTES,
+            validate_machine_global_config_metadata,
+        )?;
+        let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+        if config.version != CONFIG_VERSION {
+            bail!(
+                "unsupported machine-global config version {}",
+                config.version
+            );
+        }
+        if sha256_hex(&bytes) != content_binding.0 {
+            bail!("machine-global config changed while selecting repository state");
+        }
+        let selection = Self {
+            config_path: path.to_path_buf(),
+            content_binding,
+            root: config.repository_state_root,
+            #[cfg(test)]
+            registry_override: None,
+        };
+        selection.revalidate()?;
+        Ok(selection)
+    }
+
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    /// A CLI path selects the registered root, never registers an arbitrary path.
+    pub fn require_registered_root(&self, requested: &Path) -> Result<()> {
+        self.revalidate()?;
+        if self.root().is_none_or(|root| {
+            crate::artifacts::state_auth::filesystem_path_bytes(root)
+                != crate::artifacts::state_auth::filesystem_path_bytes(requested)
+        }) {
+            bail!("--state-dir must exactly match repository_state_root in the trusted machine-global config; this is not the Python workbench service state directory");
+        }
+        Ok(())
+    }
+
+    pub fn revalidate(&self) -> Result<()> {
+        if machine_global_config_content_binding(&self.config_path)? != self.content_binding {
+            bail!("repository-state configuration authority changed");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn registry_path(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.registry_override {
+            return Ok(path.clone());
+        }
+        repository_state_registry_path()
+    }
+
+    pub(crate) fn config_authority(&self) -> (Vec<u8>, FileIdentity) {
+        (
+            crate::artifacts::state_auth::filesystem_path_bytes(&self.config_path),
+            self.content_binding.1.clone(),
+        )
+    }
+
+    /// Tests must explicitly inject one shared authority, never change process HOME/XDG.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_test_registry(mut self, path: PathBuf) -> Self {
+        self.registry_override = Some(path);
+        self
+    }
+}
+
+/// Resolve from the OS account database, never from caller-controlled config or
+/// environment paths. Switching HOME, XDG_CONFIG_HOME, or --machine-global-config
+/// cannot create a new empty repository registration authority.
+#[cfg(target_os = "linux")]
+pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut found = std::ptr::null_mut();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        bail!("cannot resolve canonical repository-state account authority");
+    }
+    let record = unsafe { record.assume_init() };
+    if record.pw_dir.is_null() {
+        bail!("canonical repository-state account has no home directory");
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(record.pw_dir) }.to_bytes();
+    let home = PathBuf::from(OsString::from_vec(bytes.to_vec()));
+    if !home.is_absolute() {
+        bail!("canonical repository-state account home is not absolute");
+    }
+    match fs::symlink_metadata(&home) {
+        Ok(metadata) => {
+            if !metadata.is_dir()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o022 != 0
+            {
+                bail!("canonical repository-state account home is not owner-controlled");
+            }
+        }
+        // A missing account home cannot contain a previous registration. Do
+        // not replace legacy default-binding errors by canonicalizing it here.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).context("cannot inspect canonical repository-state account home")
+        }
+    }
+    Ok(home.join(".maco-repository-state-registrations-v1"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn repository_state_registry_path() -> Result<PathBuf> {
+    bail!("external repository-state binding requires Linux mount and owner validation")
+}
+
+/// The sole default authority, shared by the CLI and legacy authentication gates.
+pub(crate) fn repository_state_config_path() -> Result<PathBuf> {
+    let config_home = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() {
+                bail!("XDG_CONFIG_HOME must be an absolute physical path");
+            }
+            path
+        }
+        _ => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .context("HOME must be set when XDG_CONFIG_HOME is absent")?;
+            let home = PathBuf::from(home);
+            if !home.is_absolute() {
+                bail!("HOME must be an absolute physical path");
+            }
+            home.join(".config")
+        }
+    };
+    Ok(config_home.join("maco").join("machine-global.json"))
+}
+
+pub(crate) fn default_repository_state_selection() -> Result<Option<RepositoryStateSelection>> {
+    // A legacy CLI must retain its own default-binding diagnostics, including
+    // the routed-literal error context when HOME/XDG are absent.
+    if std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        && std::env::var_os("HOME").filter(|v| !v.is_empty()).is_none()
+    {
+        return Ok(None);
+    }
+    let path = repository_state_config_path()?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => repository_state_selection_for_config(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("failed to inspect repository-state configuration"),
+    }
+}
+
+pub(crate) fn repository_state_selection_for_config(
+    path: &Path,
+) -> Result<Option<RepositoryStateSelection>> {
+    #[cfg(target_os = "linux")]
+    {
+        RepositoryStateSelection::load(path).map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Inspection can refuse unsupported external selection without claiming
+        // that this platform authenticated an authority or opened a store.
+        let bytes = BoundedRegularReader::read(path, CONFIG_MAX_BYTES)?;
+        let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+        if config.repository_state_root.is_some() {
+            bail!("external repository-state binding requires Linux mount and owner validation");
+        }
+        Ok(None)
+    }
 }
 
 /// One reviewed machine-global root and its shared protected-path policy.
@@ -1904,6 +2120,7 @@ mod tests {
         let config = MachineGlobalConfig {
             version: CONFIG_VERSION,
             state_root: state_root.to_path_buf(),
+            repository_state_root: None,
             roots: vec![DeclaredGlobalRootConfig {
                 id: "external".to_string(),
                 path: external_root.to_path_buf(),
