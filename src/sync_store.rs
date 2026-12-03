@@ -1533,8 +1533,17 @@ impl SyncStore {
             state.verify_context()?;
             return Ok(None);
         }
-        let lock = state.lock_existing()?;
         let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        let lock = match state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                if let Ok(authenticator) = repository_authenticator_key_only(repo_path) {
+                    AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, AuthenticatedClaimsState>::diagnose_unlocked_root_inventory(&authenticator)?;
+                }
+                return Err(ExistingClaimRevalidationError::LockMissing.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         read_existing_authenticated_claims(repo_path, &state, &lock).map(Some)
     }
 

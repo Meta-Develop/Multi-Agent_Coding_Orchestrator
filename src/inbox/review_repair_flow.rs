@@ -382,7 +382,7 @@ struct PendingRepairAdvancedRecord {
 }
 
 /// Production resume dependencies (update + post-update observation).
-pub(crate) struct RepairResumeServices<'a> {
+pub(super) struct RepairResumeServices<'a> {
     pub apply_original_update: &'a mut ApplyOriginalUpdateFn<'a>,
     pub observe_post_update: &'a mut PostUpdateObservationFn<'a>,
 }
@@ -718,7 +718,7 @@ pub fn resume_inbox_repair(options: InboxResumeRepairOptions) -> Result<InboxRes
     )
 }
 
-pub(crate) fn resume_inbox_repair_with_services(
+pub(super) fn resume_inbox_repair_with_services(
     options: InboxResumeRepairOptions,
     services: &mut RepairResumeServices<'_>,
 ) -> Result<InboxResumeRepairReport> {
