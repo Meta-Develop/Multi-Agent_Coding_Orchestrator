@@ -26,6 +26,12 @@ SPEC.loader.exec_module(BOOT)
 
 
 class MergeTests(unittest.TestCase):
+    def test_subprocess_utf8_is_strict_and_unavailable_to_identity_probes(self):
+        with patch.object(BOOT.subprocess, 'run', return_value=SimpleNamespace(stdout=b'\xff')):
+            with self.assertRaises(UnicodeDecodeError):
+                BOOT.command(['/fixture'], {})
+            self.assertEqual(BOOT.try_command(BOOT.command, ['/fixture'], {}), '')
+
     def test_empty(self):
         self.assertEqual(BOOT.merge_wsl_conf_text(''), '[boot]\nsystemd=true\n')
 
@@ -453,6 +459,8 @@ class InspectionTests(TemporaryTests):
             return self.run_help
         if args == ['merge', 'apply', '--help']:
             return self.merge_help
+        if args[:3] == ['doctor', '--json', '--repo']:
+            return getattr(self, 'doctor', '{"schema_version":1,"checks":[]}')
         raise AssertionError(argv)
 
     def inspect(self, candidates=None):
@@ -467,7 +475,69 @@ class InspectionTests(TemporaryTests):
         self.assertTrue(result['ready'], result)
         self.assertEqual(result['missing'], [])
         self.assertEqual(result['recommended_maco'], str(self.binary))
-        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(len(self.calls), 7)
+
+    def test_doctor_v1_and_v2_are_separate_from_host_and_live_execution(self):
+        self.assertIsNone(self.inspect()['storage'])
+        self.doctor = json.dumps({'schema_version': 2, 'checks': [
+            {'id': 'delegated_cgroup', 'status': 'FAIL', 'reason': 'not delegated', 'remedy': 'verify separately'}],
+            'storage': {'has_failures': True, 'checks': [
+                {'id': 'wsl_root_budget', 'status': 'FAIL', 'reason': 'over 5 GiB', 'remedy': 'verify separately'}],
+                'observations': {'wsl_detected': True, 'root_budget': {
+                    'budget_bytes': 5368709120, 'used_bytes': 6000000000}}}})
+        with patch.object(BOOT, 'apply_root', side_effect=AssertionError('apply')), \
+                patch.object(BOOT.os, 'chmod', side_effect=AssertionError('chmod')):
+            result = self.inspect()
+        self.assertTrue(result['ready'])
+        self.assertTrue(result['storage']['has_failures'])
+        self.assertEqual(result['doctor_checks'][0]['id'], 'delegated_cgroup')
+        self.assertEqual(result['live_execution']['status'], 'unknown')
+
+    def test_doctor_failure_exit_is_still_valid_evidence(self):
+        original = self.execute
+        def execute(argv, env, timeout):
+            if argv[1:4] == ['doctor', '--json', '--repo']:
+                raise subprocess.CalledProcessError(1, argv, output=b'{"schema_version":2,"checks":[],"storage":{"has_failures":true,"checks":[],"observations":{}}}')
+            return original(argv, env, timeout)
+        with patch.object(self, 'execute', side_effect=execute):
+            result = self.inspect()
+        self.assertTrue(result['ready'])
+        self.assertTrue(result['storage']['has_failures'])
+
+    def test_doctor_corrupt_deep_oversized_and_non_object_json_is_unknown(self):
+        valid = '{"schema_version":2,"checks":[],"storage":{"has_failures":false,"checks":[],"observations":{"note":"valid"}}}'
+        for raw in (valid.replace('valid', '\ufffd').encode('utf-8').replace(b'\xef\xbf\xbd', b'\xff'),
+                    '{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}',
+                    valid + ' ' * BOOT.MAX_DOCTOR_OUTPUT, '[]', 'null', '1', 'false'):
+            with self.subTest(raw=repr(raw)[:80]):
+                self.doctor = raw
+                result = self.inspect()
+                self.assertTrue(result['ready'])
+                self.assertIsNone(result['storage'])
+                self.assertIsNone(result['doctor_checks'])
+
+    def test_doctor_recursion_error_leaves_storage_unknown(self):
+        with patch.object(BOOT.json, 'loads', side_effect=RecursionError):
+            result = self.inspect()
+        self.assertTrue(result['ready'])
+        self.assertIsNone(result['storage'])
+        self.assertIsNone(result['doctor_checks'])
+
+    def test_corrupt_doctor_failure_exit_output_is_unknown(self):
+        original = self.execute
+        def execute(argv, env, timeout):
+            if argv[1:4] == ['doctor', '--json', '--repo']:
+                raise subprocess.CalledProcessError(1, argv, output=b'{"note":"\xff"}')
+            return original(argv, env, timeout)
+        with patch.object(self, 'execute', side_effect=execute):
+            result = self.inspect()
+        self.assertTrue(result['ready'])
+        self.assertIsNone(result['storage'])
+        self.assertIsNone(result['doctor_checks'])
+
+    def test_v1_cannot_supply_v2_storage_evidence(self):
+        self.doctor = '{"schema_version":1,"checks":[],"storage":{"has_failures":false,"checks":[],"observations":{}}}'
+        self.assertIsNone(self.inspect()['storage'])
 
     def test_symlink_resolves_to_physical_binary(self):
         result = self.inspect([self.alias])
@@ -477,7 +547,7 @@ class InspectionTests(TemporaryTests):
 
     def test_duplicate_physical_candidates_probe_once(self):
         self.inspect([self.alias, self.binary])
-        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(len(self.calls), 7)
 
     def test_world_writable_binary_not_executed(self):
         self.modes[self.binary] = stat.S_IFREG | 0o777
@@ -845,7 +915,7 @@ class CliAliasTests(unittest.TestCase):
 class PowerShellTests(unittest.TestCase):
     shell = shutil.which('powershell.exe') if os.name == 'nt' else shutil.which('pwsh')
 
-    def run_ps(self, code):
+    def run_ps(self, code, stdin=None):
         if not self.shell:
             self.skipTest('PowerShell unavailable')
         path = str(Path(__file__).resolve().parents[1] / 'mars-wsl-setup.ps1').replace("'", "''")
@@ -864,6 +934,7 @@ foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.A
         encoded = base64.b64encode((setup + code).encode('utf-16-le')).decode('ascii')
         try:
             result = subprocess.run([self.shell, '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                input=stdin,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         except OSError as error:
@@ -873,6 +944,26 @@ foreach ($function in $ast.FindAll({ param($node) $node -is [System.Management.A
         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', errors='replace'))
         return result.stdout.decode('utf-8-sig').strip()
 
+    def test_tauri_vhd_transport_preserves_unicode_stdin_across_windows_locales(self):
+        native = (Path(__file__).resolve().parents[2] /
+                  'account-manager/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
+        probe = native.split('const VHD_PROBE: &str = r#"', 1)[1].split('"#;', 1)[0]
+        request = json.dumps({'distribution': 'Distro-\u65e5\u672c', 'source': '''
+function Get-WslVhdFootprint($Distribution) {
+    return @{ distribution = $Distribution; status = 'complete'; file_bytes = 100;
+        allocated_bytes = 64; sparse = $true; reason = '\u8a3c\u62e0' }
+}
+'''}, ensure_ascii=False).encode('utf-8')
+        for codepage in (437, 932, 1252):
+            with self.subTest(codepage=codepage):
+                output = self.run_ps(
+                    '[Console]::InputEncoding = [Text.Encoding]::GetEncoding(%d)\n' % codepage + probe,
+                    stdin=request)
+                value = json.loads(output)
+                self.assertEqual(value['distribution'], 'Distro-\u65e5\u672c')
+                self.assertEqual(value['reason'], '\u8a3c\u62e0')
+                self.assertEqual(value['status'], 'complete')
+
     def test_primary_and_legacy_parameter_aliases(self):
         self.run_ps(r"""
 foreach ($name in @('Mars', 'Maco')) {
@@ -881,6 +972,174 @@ foreach ($name in @('Mars', 'Maco')) {
     $values = @(& ([scriptblock]::Create($body)) @parameters)
     if ($values.Count -ne 3 -or $values[0] -cne 'payload' -or $values[1] -cne 'digest' -or !$values[2]) { throw 'Alias binding changed' }
 }
+""")
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows registry and drive-letter path semantics require Windows')
+    def test_selected_distribution_vhd_isolation_and_unknown_errors(self):
+        self.run_ps(r"""
+function Get-ChildItem {
+    param($LiteralPath, $ErrorAction)
+    if ($LiteralPath -cne 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss') { throw 'Unexpected registry access' }
+    @([pscustomobject]@{ PSPath = 'chosen-key' }, [pscustomobject]@{ PSPath = 'other-key' })
+}
+function Get-ItemProperty {
+    param($LiteralPath, $ErrorAction)
+    if ($LiteralPath -ceq 'chosen-key') { return [pscustomobject]@{ DistributionName = 'Chosen'; BasePath = 'C:\Chosen' } }
+    return [pscustomobject]@{ DistributionName = 'Other'; BasePath = 'C:\Other' }
+}
+$script:observed = @()
+function Get-WslVhdFileInfo {
+    param($Path)
+    $script:observed += $Path
+    if ($Path -cne 'C:\Chosen\ext4.vhdx') { throw 'Wrong distribution inspected' }
+    return @{ file_bytes = 100; allocated_bytes = 64; sparse = $true }
+}
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'complete' -or $value.file_bytes -ne 100 -or $value.allocated_bytes -ne 64 -or !$value.sparse) { throw 'Missing VHD observations' }
+if ($script:observed.Count -ne 1) { throw 'More than selected VHD was inspected' }
+$value = Get-WslVhdFootprint 'Missing'
+if ($value.status -cne 'unknown' -or $null -ne $value.file_bytes -or $script:observed.Count -ne 1) { throw 'Missing distro was treated as zero/pass' }
+function Get-WslVhdFileInfo { param($Path) throw [UnauthorizedAccessException]::new('denied') }
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'unknown' -or $null -ne $value.file_bytes -or $null -ne $value.allocated_bytes) { throw 'Denied VHD was treated as zero/pass' }
+function Get-WslVhdFileInfo { param($Path) throw [IO.FileNotFoundException]::new('absent') }
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'unknown' -or $null -ne $value.file_bytes) { throw 'Absent VHD was treated as zero/pass' }
+function Get-WslVhdFileInfo { param($Path) return @{ file_bytes = 100; allocated_bytes = $null; sparse = $false } }
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'unknown' -or $value.file_bytes -ne 100 -or $null -ne $value.allocated_bytes) { throw 'Partial VHD was treated as complete' }
+""")
+
+    def test_distribution_spelling_is_canonical_before_exact_vhd_and_running_checks(self):
+        self.run_ps(r"""
+$selected = Resolve-SelectedDistribution @('Ubuntu', 'Other') 'ubuntu'
+if ($selected -cne 'Ubuntu') { throw 'Case variant must select registered name' }
+foreach ($name in @('Missing', 'Ubunt')) {
+    $refused = $false
+    try { $null = Resolve-SelectedDistribution @('Ubuntu', 'Other') $name } catch { $refused = $true }
+    if (!$refused) { throw 'Nonmatching distribution selected' }
+}
+$body = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[0].Body.Extent.Text
+if ($body.IndexOf('Resolve-SelectedDistribution $distros $Distro') -gt $body.IndexOf('Get-WslVhdFootprint $Distro')) { throw 'VHD queried before canonical selection' }
+""")
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows registry and drive-letter path semantics require Windows')
+    def test_registered_vhd_filename_defaults_only_when_absent_and_refuses_escapes(self):
+        self.run_ps(r"""
+function Get-ChildItem { param($LiteralPath, $ErrorAction) [pscustomobject]@{ PSPath = 'chosen-key' } }
+$script:registration = [pscustomobject]@{ DistributionName = 'Chosen'; BasePath = 'C:\Chosen' }
+function Get-ItemProperty { param($LiteralPath, $ErrorAction) return $script:registration }
+$script:observed = @()
+function Get-WslVhdFileInfo {
+    param($Path)
+    $script:observed += $Path
+    return @{ file_bytes = 100; allocated_bytes = 64; sparse = $true }
+}
+# The default and custom disk could both exist: inspect only the registered one.
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'complete' -or $script:observed[-1] -cne 'C:\Chosen\ext4.vhdx') { throw 'Absent property must use legacy default' }
+$script:registration | Add-Member -NotePropertyName VhdFileName -NotePropertyValue 'selected.vhdx'
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'complete' -or $script:observed[-1] -cne 'C:\Chosen\selected.vhdx' -or $script:observed.Count -ne 2) { throw 'Registered custom disk was ignored' }
+$script:registration.VhdFileName = 'disks\selected.vhdx'
+$value = Get-WslVhdFootprint 'Chosen'
+if ($value.status -cne 'complete' -or $script:observed[-1] -cne 'C:\Chosen\disks\selected.vhdx') { throw 'Contained relative path rejected' }
+$before = $script:observed.Count
+foreach ($invalid in @('', ' ', $null, 42, @('selected.vhdx'), '..\outside.vhdx', '../outside.vhdx',
+    'disks\..\selected.vhdx', 'C:\Other\disk.vhdx', '\Other\disk.vhdx', '/Other/disk.vhdx',
+    '\\server\share\disk.vhdx', 'C:disk.vhdx', 'disk.vhdx:stream', 'disks\.. \disk.vhdx', 'disk.vhdx.')) {
+    $script:registration.VhdFileName = $invalid
+    $value = Get-WslVhdFootprint 'Chosen'
+    if ($value.status -cne 'unknown' -or $null -ne $value.file_bytes -or $script:observed.Count -ne $before) { throw 'Invalid registered path queried a disk or fell back to ext4.vhdx' }
+}
+""")
+
+    def test_guest_running_guard_is_immediate_and_vhd_probe_follows_guest_check(self):
+        native = (Path(__file__).resolve().parents[2] /
+                  'account-manager/src-tauri/src/session_prepared.rs').read_text(encoding='utf-8')
+        readiness = native.split('pub(crate) fn readiness(', 1)[1].split(
+            '#[cfg(feature = "desktop")]', 1)[0]
+        self.assertLess(readiness.index('let command = wsl_readiness_command'),
+                        readiness.index('let running = capture(listing'))
+        self.assertLess(readiness.index('let running = capture(listing'),
+                        readiness.index('let output = capture(command'))
+        self.assertLess(readiness.index('let output = capture(command'),
+                        readiness.index('vhd_footprint(distribution)'))
+        self.assertIn('no kernel attach-only flag', readiness)
+        self.assertIn('result.running_state_guard = Some(', readiness)
+        self.run_ps(r"""
+$invoke = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-WslText' }, $false)[0].Extent.Text
+$guard = $invoke.IndexOf("@('--list', '--running', '--quiet')")
+$start = $invoke.IndexOf('$process.Start()')
+if ($guard -lt 0 -or $guard -gt $start -or $invoke.Substring($guard, $start - $guard).Contains('Get-WslVhdFootprint')) { throw 'Running guard must immediately precede guest start' }
+$body = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[0].Body.Extent.Text
+foreach ($call in @('ConvertTo-LinuxPath $bootstrap -RequireRunning:(!$Apply)', 'Invoke-Bootstrap -BootstrapArguments $checkArguments -RequireRunning:(!$Apply)')) {
+    if (!$body.Contains($call)) { throw 'Read-only guest call lacks immediate guard' }
+}
+if ($body.LastIndexOf('Get-WslVhdFootprint $Distro') -lt $body.LastIndexOf('Invoke-Bootstrap -BootstrapArguments $checkArguments')) { throw 'VHD probe precedes guest check' }
+if (!$body.Contains('running_state_guard') -or !$body.Contains('no kernel attach-only flag')) { throw 'Guard limitation missing from result' }
+""")
+
+    def test_guest_transport_refuses_a_stopped_distribution_before_start(self):
+        self.run_ps(r"""
+$script:WslExe = 'unused-wsl.exe'
+$script:originalInvoke = ${function:Invoke-WslText}
+$script:running = 'Chosen'
+$script:guardCount = 0
+function Invoke-WslText {
+    param($Arguments, $OutputEncodingMode)
+    if (($Arguments -join ' ') -cne '--list --running --quiet' -or $OutputEncodingMode -cne 'Utf16Le') { throw 'Unexpected guard command' }
+    $script:guardCount++
+    if ($script:running -eq 'error') { throw 'listing failed' }
+    return $script:running
+}
+function New-WslStartInfo {
+    param($Arguments, $OutputEncodingMode)
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    # Only a disposable, noninteractive fixture child may run; never WSL.
+    $info.FileName = (Get-Process -Id $PID).Path
+    $child = '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Write("guest fixture")'
+    $info.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    return $info
+}
+$output = & $script:originalInvoke -Arguments @('-d', 'Chosen', '--exec', 'fixture') -RequireRunningDistribution 'Chosen'
+if ($output -cne 'guest fixture' -or $script:guardCount -ne 1) { throw 'Running guest not inspected' }
+foreach ($stopped in @('', 'Other', 'error')) {
+    $script:running = $stopped
+    $message = ''
+    try { $null = & $script:originalInvoke -Arguments @('-d', 'Chosen', '--exec', 'fixture') -RequireRunningDistribution 'Chosen' } catch { $message = $_.Exception.Message }
+    if ($message -notlike '*guest readiness was not invoked*' -and $message -cne 'listing failed') { throw 'Stopped/unknown guest was started' }
+}
+if ($script:guardCount -ne 4) { throw 'Each guest launch must recheck running state' }
+""")
+
+    def test_read_only_vhd_helpers_have_no_mutating_commands(self):
+        self.run_ps(r"""
+$functions = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in @('Get-WslVhdFileInfo', 'Get-WslVhdFootprint') }, $false))
+foreach ($f in $functions) {
+    foreach ($c in $f.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        if ($c.GetCommandName() -notin @('Get-Item', 'Get-Variable', 'Get-ChildItem', 'ForEach-Object', 'Get-ItemProperty', 'Where-Object', 'Join-Path', 'Get-WslVhdFileInfo')) { throw ('Unexpected VHD operation: ' + $c.GetCommandName()) }
+    }
+}
+$body = @($ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] })[0].Body.Extent.Text
+if ($body.IndexOf("'--running'") -gt $body.IndexOf('ConvertTo-LinuxPath $bootstrap')) { throw 'Guest command precedes running guard' }
+if (!$body.Contains('if (!$Apply)')) { throw 'Check needs a stopped-distro guard' }
+""")
+
+    @unittest.skipUnless(os.name == 'nt', 'Win32 file query requires Windows')
+    def test_file_query_reads_sizes_without_a_compiler_or_file_changes(self):
+        self.run_ps(r"""
+$source = $ast.Extent.File
+$before = Get-Item -LiteralPath $source
+$value = Get-WslVhdFileInfo $source
+$after = Get-Item -LiteralPath $source
+if ($value.file_bytes -ne $before.Length -or $null -eq $value.allocated_bytes) { throw 'Win32 size query unavailable' }
+if ($before.Length -ne $after.Length -or $before.LastWriteTimeUtc -ne $after.LastWriteTimeUtc) { throw 'Query modified file' }
 """)
 
     def test_conflicting_modes_refused_before_wsl_resolution(self):
@@ -1014,7 +1273,7 @@ $stream.Write($bytes, 0, $bytes.Length)
 $Distro = 'Ubuntu'
 $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-WslText' }, $true) |
     Where-Object { $_.Extent.Text -match "'--(list|terminate|install)'" })
-if ($calls.Count -ne 3) { throw 'Expected list, terminate and install calls' }
+if ($calls.Count -ne 5) { throw 'Expected registered/initial/immediate running lists, terminate and install calls' }
 foreach ($call in $calls) {
     $decoded = . ([scriptblock]::Create($call.Extent.Text))
     if ($decoded -cne "The operation completed successfully.`r`n") { throw 'BOM-less management output changed' }
@@ -1145,17 +1404,21 @@ $Distro = 'Ubuntu'
 $windows = 'C:\path with spaces\$HOME;$(touch evil)&`quote\file.py'
 function Resolve-Path { param($LiteralPath) [pscustomobject]@{ ProviderPath = $LiteralPath } }
 function Invoke-WslText {
-    param($Arguments, $TimeoutSeconds, $OutputEncodingMode)
+    param($Arguments, $TimeoutSeconds, $OutputEncodingMode, $RequireRunningDistribution)
     if ($OutputEncodingMode -cne 'Utf8') { throw 'Guest command must select UTF-8' }
     $script:lastArguments = $Arguments
+    $script:lastGuard = $RequireRunningDistribution
     if ($Arguments -contains 'wslpath') { return '/mnt/c/path with spaces/$HOME;$(touch evil)&`quote/file.py' }
     return '{"schema":1}'
 }
-$script:LinuxBootstrap = ConvertTo-LinuxPath $windows
+$script:LinuxBootstrap = ConvertTo-LinuxPath $windows -RequireRunning
+if ($script:lastGuard -cne $Distro) { throw 'wslpath lacks running guard' }
 if ($script:lastArguments.Count -ne 6 -or $script:lastArguments[2] -cne '--exec' -or $script:lastArguments[5] -cne $windows) { throw 'wslpath arguments changed' }
-$null = Invoke-Bootstrap -BootstrapArguments @('--check')
+$null = Invoke-Bootstrap -BootstrapArguments @('--check') -RequireRunning
+if ($script:lastGuard -cne $Distro) { throw 'Bootstrap check lacks running guard' }
 if ($script:lastArguments[2] -cne '--exec' -or $script:lastArguments[5] -cne $script:LinuxBootstrap) { throw 'Bootstrap arguments changed' }
 $null = Invoke-Bootstrap -BootstrapArguments @('--apply-root') -Root
+if ($script:lastGuard -cne '') { throw 'Explicit apply must be able to start the guest' }
 if ($script:lastArguments[4] -cne '--exec') { throw 'Root bootstrap uses shell' }
 # Include the post-apply probe, whose containing body must never run in tests.
 $calls = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Invoke-Bootstrap' }, $true))

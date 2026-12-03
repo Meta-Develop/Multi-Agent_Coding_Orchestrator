@@ -346,11 +346,12 @@ impl DispatchBudgetReservation<'_> {
         let identity_verified = self.ledger.observe_dispatch_identity(
             self.reservation.id,
             returned,
-            run.authenticated_app_server_evidence().and_then(|e| e.thread_id.clone()),
+            run.authenticated_app_server_evidence()
+                .and_then(|e| e.thread_id.clone()),
             commands.map(|e| e.turn_id.clone()),
         )?;
-        let usage = external_usage_for_runtime(run, command, launch_runtime)
-            .filter(|_| identity_verified);
+        let usage =
+            external_usage_for_runtime(run, command, launch_runtime).filter(|_| identity_verified);
         // One parent-owned allocation feeds both the ledger and every role/lens report.
         // A reroute notice cannot allocate cumulative turn usage between models.
         let model = match launch_runtime {
@@ -430,8 +431,21 @@ impl DispatchBudgetReservation<'_> {
         } else {
             external_safety_verified(run, launch_runtime)
         };
+        let capacity_rejection_verified = launch_runtime == SupervisorRuntime::Vibe
+            && identity_verified
+            && run.held_provider_capacity_failure(command).is_some()
+            && external_containment_verified(run, launch_runtime)
+            && !run.timed_out
+            && run.exit_code == Some(2)
+            && !run.stdout.raw_capture_truncated();
         let settlement = if external_dispatch_may_have_started(run, launch_runtime) {
             let (measurement, reliability) = match usage {
+                Some(usage) if capacity_rejection_verified && token_process_completed => (
+                    UsageMeasurement::ProviderCapacityRejected {
+                        reported_tokens: Some(usage.total_tokens),
+                    },
+                    DispatchUsageReliability::Reliable,
+                ),
                 Some(usage)
                     if token_process_completed
                         && usage_reliability_verified
@@ -635,7 +649,11 @@ fn test_runtime_model_catalog(
                     .models
                     .into_iter()
                     .filter(|prior| prior.runtime == "codex")
-                    .filter(|prior| crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model))
+                    .filter(|prior| {
+                        crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(
+                            &prior.model,
+                        )
+                    })
                     .map(|prior| prior.model)
                     .collect::<BTreeSet<_>>()
             } else {
@@ -1673,5 +1691,159 @@ mod grok_native_settlement_tests {
         let report = ledger.report().unwrap();
         assert!(report.usage_complete);
         assert!(report.new_dispatch_allowed);
+    }
+
+    fn capacity_run(command: &ExternalAgentCommand, export: Option<&[u8]>) -> ExternalAgentRun {
+        let mut run = vibe_run(command, 2);
+        run.retain_vibe_fixture_for_test(command, export, b"")
+            .unwrap();
+        run.retain_provider_capacity_fixture_for_test(
+            br#"API error occurred: Status 429. Body: {"error":"backend_out_of_capacity","raw_status_code":429,"code":"3505"}"#,
+        );
+        run
+    }
+
+    #[test]
+    fn capacity_rejection_settles_actual_usage_and_retries_once_with_path_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = vibe_command(temp.path());
+        let export = br#"{"usage":{"input_tokens":11,"output_tokens":7,"cached_input_tokens":0,"total_tokens":18}}"#;
+        let ledger = vibe_ledger();
+        let mut retry_used = false;
+        for attempt in 1..=2 {
+            let run = capacity_run(&command, Some(export));
+            let mut reservation = vibe_reserve(&ledger);
+            reservation
+                .mark_invoked_for_runtime(SupervisorRuntime::Vibe)
+                .unwrap();
+            let settlement = reservation.settle_bound_runtime(&run, &command).unwrap();
+            assert_eq!(settlement.reliability, DispatchUsageReliability::Reliable);
+            assert_eq!(settlement.observed_usage.unwrap().total_tokens, 18);
+            assert_eq!(settlement.cost_usd, None);
+            let report = ledger.report().unwrap();
+            assert_eq!(report.consumed.tokens, 18 * attempt);
+            assert_eq!(report.reserved.tokens, 0);
+            assert!(report.usage_complete);
+            assert!(report.new_dispatch_allowed);
+            let event = vibe_worker::capacity_retry_event(
+                &run,
+                &command,
+                attempt,
+                report.new_dispatch_allowed,
+                &mut retry_used,
+            );
+            if attempt == 1 {
+                let event = event.expect("one bounded supervisor retry");
+                assert_eq!(event["retry_path"], "bounded_delay_then_reselect");
+                assert_eq!(event["retry_delay_ms"], 250);
+                assert_eq!(event["retry_limit"], 1);
+                assert_eq!(event["provider_capacity_failure"]["raw_http_status"], 429);
+                assert_eq!(
+                    event["provider_capacity_failure"]["provider_error_code"],
+                    "3505"
+                );
+            } else {
+                assert!(event.is_none(), "second capacity rejection is terminal");
+                assert!(run.provider_capacity_failure().is_some());
+                assert!(run.environment_blocked());
+            }
+        }
+    }
+
+    #[test]
+    fn capacity_rejection_without_export_preserves_uncertainty_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = vibe_command(temp.path());
+        let run = capacity_run(&command, None);
+        let ledger = vibe_ledger();
+        let mut reservation = vibe_reserve(&ledger);
+        reservation
+            .mark_invoked_for_runtime(SupervisorRuntime::Vibe)
+            .unwrap();
+        let settlement = reservation.settle_bound_runtime(&run, &command).unwrap();
+        assert_eq!(settlement.reliability, DispatchUsageReliability::Missing);
+        assert!(settlement.observed_usage.is_none());
+        let report = ledger.report().unwrap();
+        assert_eq!(report.consumed.tokens, 400_000);
+        assert_eq!(report.reserved.tokens, 0);
+        assert!(!report.usage_complete);
+        assert!(!report.new_dispatch_allowed);
+    }
+
+    #[test]
+    fn capacity_rejection_with_destructive_cleanup_denial_never_consumes_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = vibe_command(temp.path());
+        let mut run = capacity_run(&command, Some(&vibe_export()));
+        assert!(run.held_provider_capacity_failure(&command).is_some());
+        assert!(vibe_worker::capacity_retry_event(&run, &command, 1, true, &mut false).is_some());
+        run.retain_gate_denial_for_test(
+            GateDenial::from_destructive_active_claim_intersection(
+                "capacity-cleanup",
+                "worker",
+                crate::protected_path::DeclaredPathCoordinate::new(
+                    "runtime",
+                    Path::new("output").join("staging"),
+                )
+                .unwrap(),
+                crate::protected_path::DeclaredPathCoordinate::new("runtime", "output").unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut used = false;
+        for attempt in 1..=2 {
+            assert!(
+                vibe_worker::capacity_retry_event(&run, &command, attempt, true, &mut used,)
+                    .is_none()
+            );
+            assert!(!used, "a gate refusal must not consume the capacity retry");
+        }
+    }
+
+    #[test]
+    fn capacity_rejection_does_not_retry_or_refund_unverified_or_replayed_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let command = vibe_command(temp.path());
+        for case in [
+            "process_tree",
+            "side_effects",
+            "timeout",
+            "budget",
+            "replay",
+            "binding",
+        ] {
+            let mut run = capacity_run(&command, Some(&vibe_export()));
+            let mut requested = command.clone();
+            match case {
+                "process_tree" => run.process_tree = None,
+                "side_effects" => run.side_effects = None,
+                "timeout" => run.timed_out = true,
+                "replay" => {
+                    run = serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap();
+                }
+                "binding" => requested.prompt = temp.path().join("different-prompt"),
+                _ => {}
+            }
+            assert!(
+                vibe_worker::capacity_retry_event(
+                    &run,
+                    &requested,
+                    1,
+                    case != "budget",
+                    &mut false,
+                )
+                .is_none(),
+                "{case}"
+            );
+            if case != "budget" {
+                let ledger = vibe_ledger();
+                let mut reservation = vibe_reserve(&ledger);
+                reservation
+                    .mark_invoked_for_runtime(SupervisorRuntime::Vibe)
+                    .unwrap();
+                reservation.settle_bound_runtime(&run, &requested).unwrap();
+                assert!(!ledger.report().unwrap().new_dispatch_allowed, "{case}");
+            }
+        }
     }
 }

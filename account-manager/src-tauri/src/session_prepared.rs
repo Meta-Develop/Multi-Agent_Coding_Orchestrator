@@ -305,8 +305,216 @@ pub struct WslReadinessResult {
     pub machine_global_tmpfs_warning: bool,
     pub workbench_prepared: bool,
     pub missing: Vec<String>,
+    pub storage: Option<StorageReport>,
+    pub storage_repo: Option<String>,
+    pub doctor_checks: Option<Vec<DoctorCheck>>,
+    #[serde(default)]
+    pub live_execution: LiveExecution,
+    #[serde(skip_deserializing)]
+    pub wsl_vhd_footprint: Option<VhdFootprint>,
+    /// An immediate running-state check reduces the race but holds no attach lock.
+    #[serde(skip_deserializing)]
+    pub running_state_guard: Option<String>,
     #[serde(skip_deserializing)]
     pub route: Option<Identity>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub status: DoctorStatus,
+    pub reason: String,
+    pub remedy: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum DoctorStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StorageReport {
+    pub has_failures: bool,
+    pub checks: Vec<DoctorCheck>,
+    pub observations: StorageObservations,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StorageObservations {
+    pub wsl_detected: Option<bool>,
+    pub repository_mount: Option<RepositoryMount>,
+    pub worktree_mount: Option<WorktreeMount>,
+    pub drvfs_permissions: Option<DrvfsPermissions>,
+    pub repo_state_location: Option<StateLocation>,
+    pub root_budget: Option<RootBudget>,
+    pub lingering_footprints: Option<Footprints>,
+    pub worktree_interop: Option<WorktreeInterop>,
+    pub build_output_location: Option<BuildOutput>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StorageMount {
+    mount_id: u64,
+    parent_id: u64,
+    device: String,
+    root: String,
+    mount_point: String,
+    filesystem: String,
+    mount_options: Vec<String>,
+    superblock_options: Vec<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StorageLocation {
+    path: String,
+    exists: Option<bool>,
+    mount: Option<StorageMount>,
+    error: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RepositoryMount {
+    repository: StorageLocation,
+    common_dir: StorageLocation,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorktreeMount {
+    location: StorageLocation,
+    same_mount: Option<bool>,
+    same_device: Option<bool>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct StateLocation {
+    #[serde(flatten)]
+    location: StorageLocation,
+    selection: String,
+    external_state_path: Option<String>,
+    authoritative_on_drvfs: Option<bool>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DrvfsOptions {
+    mount_id: u64,
+    metadata: bool,
+    uid: Option<String>,
+    gid: Option<String>,
+    umask: Option<String>,
+    fmask: Option<String>,
+    dmask: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ModeObservation {
+    path: String,
+    mode: Option<u32>,
+    error: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DrvfsPermissions {
+    mounts: Vec<DrvfsOptions>,
+    modes: Vec<ModeObservation>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RootBudget {
+    budget_bytes: u64,
+    total_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+    exceeds_budget: Option<bool>,
+    error: Option<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Completeness {
+    Complete,
+    Truncated,
+    PermissionDenied,
+    Error,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FootprintEntry {
+    location: StorageLocation,
+    count: u64,
+    total_bytes: Option<u64>,
+    observed_bytes_lower_bound: u64,
+    completeness: Completeness,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Footprints {
+    entries: Vec<FootprintEntry>,
+    count: u64,
+    total_bytes: Option<u64>,
+    observed_bytes_lower_bound: u64,
+    completeness: Completeness,
+    max_depth: usize,
+    max_entries: usize,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Relative,
+    AbsoluteLinux,
+    ForeignPlatform,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LinkObservation {
+    file: String,
+    target: String,
+    kind: LinkKind,
+    resolved: Option<String>,
+    exists: bool,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorktreeInterop {
+    linked: bool,
+    links: Vec<LinkObservation>,
+    errors: Vec<String>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct BuildOutput {
+    location: StorageLocation,
+    source: String,
+    consumes_root_budget: Option<bool>,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LiveExecution {
+    status: UnknownStatus,
+    reason: String,
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownStatus {
+    Unknown,
+}
+impl Default for LiveExecution {
+    fn default() -> Self {
+        Self {
+            status: UnknownStatus::Unknown,
+            reason: "not tested by read-only readiness".into(),
+        }
+    }
+}
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VhdStatus {
+    Complete,
+    Unknown,
+}
+#[derive(Debug, Deserialize, Serialize)]
+pub struct VhdFootprint {
+    distribution: String,
+    status: VhdStatus,
+    file_bytes: Option<u64>,
+    allocated_bytes: Option<u64>,
+    sparse: Option<bool>,
+    reason: String,
+}
+impl VhdFootprint {
+    fn unknown(distribution: &str) -> Self {
+        Self {
+            distribution: distribution.into(),
+            status: VhdStatus::Unknown,
+            file_bytes: None,
+            allocated_bytes: None,
+            sparse: None,
+            reason: "registered VHD unavailable".into(),
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -431,30 +639,116 @@ pub(crate) fn wsl_readiness_command(execution: &Execution) -> Result<Command, Se
         )),
     }
 }
+fn running_distribution(bytes: &[u8], distribution: &str) -> bool {
+    // Listing is Windows-side only and must never cause a guest launch.
+    crate::session_routes::parse_distributions(bytes)
+        .is_ok_and(|names| names.iter().any(|name| name == distribution))
+}
+#[cfg(any(windows, test))]
+const VHD_PROBE: &str = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [Text.UTF8Encoding]::new($false, $true)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseInput($request.source, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { exit 1 }
+$names = @('Get-WslVhdFileInfo', 'Get-WslVhdFootprint')
+foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+    if ($names -ccontains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }
+}
+Get-WslVhdFootprint $request.distribution | ConvertTo-Json -Compress
+"#;
+#[cfg(windows)]
+fn vhd_footprint(distribution: &str) -> VhdFootprint {
+    fn inspect(distribution: &str) -> Option<VhdFootprint> {
+        let wsl = crate::authority_client::system_wsl_path().ok()?;
+        let shell = wsl.parent()?.join("WindowsPowerShell/v1.0/powershell.exe");
+        // Load only the two read-only function definitions. The setup script's
+        // parameter block and Apply body are never evaluated by this transport.
+        let mut command = Command::new(shell);
+        command.args(["-NoProfile", "-NonInteractive", "-Command", VHD_PROBE]);
+        let input = serde_json::to_vec(&serde_json::json!({
+            "distribution": distribution, "source": include_str!("../../../scripts/mars-wsl-setup.ps1")
+        })).ok()?;
+        let output = capture(command, input, Duration::from_secs(10)).ok()?;
+        if output.exit != Some(0) {
+            return None;
+        }
+        decode_vhd(&output.stdout, distribution)
+    }
+    inspect(distribution).unwrap_or_else(|| VhdFootprint::unknown(distribution))
+}
+#[cfg(not(windows))]
+fn vhd_footprint(distribution: &str) -> VhdFootprint {
+    VhdFootprint::unknown(distribution)
+}
+#[cfg(any(windows, test))]
+fn decode_vhd(bytes: &[u8], distribution: &str) -> Option<VhdFootprint> {
+    let value: VhdFootprint = serde_json::from_slice(bytes).ok()?;
+    if value.distribution != distribution
+        || (matches!(value.status, VhdStatus::Complete)
+            && (value.file_bytes.is_none()
+                || value.allocated_bytes.is_none()
+                || value.sparse.is_none()))
+    {
+        return None;
+    }
+    Some(value)
+}
 pub(crate) fn readiness(
     route: RouteHandle,
     state: &SessionState,
+    repo: Option<String>,
 ) -> Result<WslReadinessResult, SessionError> {
     let execution = state.resolve(Some(&route))?;
+    if repo.as_deref().is_some_and(|path| !linux_path(path)) {
+        return Err(readiness_invalid());
+    }
+    let distribution = match &execution.identity {
+        Identity::Wsl { distribution } => distribution,
+        Identity::Ssh => {
+            return Err(failure(
+                "setup_route_required",
+                "Choose an installed local WSL distribution to check readiness.",
+                false,
+            ))
+        }
+    };
     let command = wsl_readiness_command(&execution)?;
-    // Empty input closes stdin immediately; the probe reads nothing.
-    let output = capture(command, Vec::new(), Duration::from_secs(25)).map_err(|error| {
+    let input =
+        serde_json::to_vec(&serde_json::json!({"repo": repo})).map_err(|_| readiness_invalid())?;
+    let mut listing = Command::new(execution.command().get_program());
+    listing.args(["--list", "--running", "--quiet"]);
+    let running = capture(listing, Vec::new(), Duration::from_secs(5))?;
+    if running.exit != Some(0) || !running_distribution(&running.stdout, distribution) {
+        return Err(failure("distribution_not_running", "The selected WSL distribution is stopped or its running state is unknown. Nothing was started; start it explicitly before checking guest readiness.", false));
+    }
+    // wsl.exe has no kernel attach-only flag. This immediate pre-exec guard
+    // holds no attach lock: a concurrent stop can still race the guest launch.
+    // Keep the slow, independent registry/disk probe after the guest check.
+    let output = capture(command, input, Duration::from_secs(25)).map_err(|error| {
         if error.code == "timeout" {
             failure("readiness_timeout", "The read-only readiness check timed out. Nothing was changed; retry after the distribution has started.", false)
         } else {
             error
         }
     })?;
-    decode_readiness(&output.stdout, output.exit, execution.identity)
+    let footprint = vhd_footprint(distribution);
+    let mut result = decode_readiness(&output.stdout, output.exit, execution.identity)?;
+    result.wsl_vhd_footprint = Some(footprint);
+    result.running_state_guard = Some("Immediate pre-exec --list --running guard; wsl.exe has no kernel attach-only flag and no attach lock is held; a concurrent stop can still race guest launch.".into());
+    Ok(result)
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn session_wsl_readiness(
     route: RouteHandle,
+    repo: Option<String>,
     state: tauri::State<'_, SessionState>,
 ) -> Result<WslReadinessResult, SessionError> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || readiness(route, &state))
+    tauri::async_runtime::spawn_blocking(move || readiness(route, &state, repo))
         .await
         .map_err(|_| {
             failure(
@@ -927,9 +1221,173 @@ mod setup_tests {
                 READINESS_PROBE
             ]
         );
-        assert!(READINESS_PROBE.contains("def probe(host):"));
+        assert!(READINESS_PROBE.contains("def probe(host, repo=None):"));
         assert_ne!(READINESS_PROBE, DISPATCH);
         // One CreateProcess argument must fit with quoting headroom.
         assert!(READINESS_PROBE.len() < 24_000);
+    }
+
+    #[test]
+    fn readiness_v1_storage_is_unknown_and_live_execution_is_not_inferred() {
+        let result = decode_value(&readiness_value(), Some(0)).unwrap();
+        assert!(result.ready && result.systemd_user_manager);
+        assert!(result.storage.is_none() && result.doctor_checks.is_none());
+        assert!(matches!(
+            result.live_execution.status,
+            UnknownStatus::Unknown
+        ));
+        assert!(result.wsl_vhd_footprint.is_none());
+    }
+
+    #[test]
+    fn readiness_v2_storage_is_typed_and_separate_from_host_prerequisites() {
+        let mut value = readiness_value();
+        let mount = json!({"mount_id": 1, "parent_id": 0, "device": "0:1", "root": "/",
+            "mount_point": "/mnt/project", "filesystem": "9p", "mount_options": ["rw"],
+            "superblock_options": ["aname=drvfs"]});
+        let location =
+            json!({"path": "/mnt/project", "exists": true, "mount": mount, "error": null});
+        value["result"]["storage"] = json!({"has_failures": true,
+        "checks": [{"id": "drvfs_permissions", "status": "FAIL", "reason": "metadata missing", "remedy": "verify separately"}],
+        "observations": {
+            "wsl_detected": true,
+            "repository_mount": {"repository": location, "common_dir": location},
+            "worktree_mount": {"location": location, "same_mount": true, "same_device": true},
+            "drvfs_permissions": {"mounts": [{"mount_id": 1, "metadata": false, "uid": null,
+                "gid": null, "umask": null, "fmask": null, "dmask": null}],
+                "modes": [{"path": "/mnt/project", "mode": 511, "error": null}]},
+            "repo_state_location": {"path": "/mnt/project/.git/maco", "exists": true,
+                "mount": mount, "error": null, "selection": "repository_local",
+                "external_state_path": null, "authoritative_on_drvfs": true},
+            "root_budget": {"budget_bytes": 5368709120u64, "used_bytes": 6000000000u64,
+                "total_bytes": null, "available_bytes": null, "exceeds_budget": true, "error": null},
+            "lingering_footprints": {"entries": [{"location": location, "count": 1,
+                "total_bytes": null, "observed_bytes_lower_bound": 10, "completeness": "permission_denied"}],
+                "count": 1, "total_bytes": null, "observed_bytes_lower_bound": 10,
+                "completeness": "permission_denied", "max_depth": 6, "max_entries": 4096},
+            "worktree_interop": {"linked": true, "links": [{"file": "/mnt/project/.git",
+                "target": "../main/.git/worktrees/project", "kind": "relative", "resolved": null,
+                "exists": false}], "errors": ["link unavailable"]},
+            "build_output_location": {"location": location, "source": "default", "consumes_root_budget": false}
+        }});
+        value["result"]["doctor_checks"] = json!([{"id": "delegated_cgroup", "status": "FAIL",
+            "reason": "not delegated", "remedy": "verify separately"}]);
+        value["result"]["storage_repo"] = "/mnt/project".into();
+        let result = decode_value(&value, Some(0)).unwrap();
+        assert!(result.ready);
+        assert!(matches!(
+            result.live_execution.status,
+            UnknownStatus::Unknown
+        ));
+        let storage = result.storage.unwrap();
+        assert!(storage.has_failures);
+        assert_eq!(
+            storage.observations.root_budget.unwrap().used_bytes,
+            Some(6000000000)
+        );
+        assert!(matches!(storage.checks[0].status, DoctorStatus::Fail));
+        assert!(matches!(
+            result.doctor_checks.unwrap()[0].status,
+            DoctorStatus::Fail
+        ));
+        value["result"]["storage"]["observations"]["root_budget"]["used_bytes"] = "invalid".into();
+        assert!(decode_value(&value, Some(0)).is_err());
+    }
+
+    #[test]
+    fn vhd_evidence_is_selected_distribution_only_and_partial_is_unknown() {
+        let value = json!({"distribution": "Chosen Guest", "status": "complete", "file_bytes": 100,
+            "allocated_bytes": 64, "sparse": true, "reason": "host file query"});
+        assert!(decode_vhd(&serde_json::to_vec(&value).unwrap(), "Other Guest").is_none());
+        assert!(decode_vhd(&serde_json::to_vec(&value).unwrap(), "Chosen Guest").is_some());
+        let mut partial = value;
+        partial["allocated_bytes"] = serde_json::Value::Null;
+        assert!(decode_vhd(&serde_json::to_vec(&partial).unwrap(), "Chosen Guest").is_none());
+        partial["status"] = "unknown".into();
+        let result = decode_vhd(&serde_json::to_vec(&partial).unwrap(), "Chosen Guest").unwrap();
+        assert_eq!(result.file_bytes, Some(100));
+        assert!(result.allocated_bytes.is_none());
+        let absent = VhdFootprint::unknown("Chosen Guest");
+        assert!(absent.file_bytes.is_none() && absent.allocated_bytes.is_none());
+        assert!(decode_vhd(b"denied", "Chosen Guest").is_none());
+    }
+
+    #[test]
+    fn running_guard_never_matches_another_or_stopped_distribution() {
+        assert!(running_distribution(b"Chosen Guest\r\n", "Chosen Guest"));
+        assert!(!running_distribution(b"Other Guest\r\n", "Chosen Guest"));
+        assert!(!running_distribution(b"", "Chosen Guest"));
+        let bytes: Vec<_> = "Chosen Guest\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(running_distribution(&bytes, "Chosen Guest"));
+        assert!(!running_distribution(&[255, 254, 1], "Chosen Guest"));
+        // The probe has no preparation input or mutation dispatch surface.
+        assert!(!READINESS_PROBE.contains("--apply-root"));
+        assert!(!READINESS_PROBE.contains("os.chmod("));
+        assert!(!READINESS_PROBE.contains("os.mkdir("));
+    }
+
+    #[test]
+    fn running_guard_uses_strict_shared_parser_for_the_entire_list() {
+        let distribution = "Distro-日本";
+        let text = format!("{distribution}\r\nOther\r\n");
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big_endian: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for bytes in [
+            text.as_bytes().to_vec(),
+            utf16.clone(),
+            [vec![255, 254], utf16].concat(),
+            [vec![254, 255], big_endian].concat(),
+        ] {
+            assert!(running_distribution(&bytes, distribution));
+        }
+        for bytes in [
+            format!("{distribution}\n{distribution}\n").into_bytes(),
+            format!("{distribution}\n-invalid\n").into_bytes(),
+            [text.as_bytes(), &[255]].concat(),
+            [text.as_bytes(), &[0]].concat(),
+            vec![255, 254, 0, 216],
+            vec![b'x'; 64 * 1024 + 1],
+        ] {
+            assert!(!running_distribution(&bytes, distribution));
+        }
+    }
+
+    #[test]
+    fn vhd_probe_sets_strict_utf8_before_reading_unicode_request() {
+        let input_encoding = VHD_PROBE.find("[Console]::InputEncoding").unwrap();
+        let read = VHD_PROBE.find("[Console]::In.ReadToEnd()").unwrap();
+        assert!(input_encoding < read);
+        assert!(VHD_PROBE.contains("[Text.UTF8Encoding]::new($false, $true)"));
+        let value = json!({"distribution": "Distro-日本", "status": "complete",
+            "file_bytes": 100, "allocated_bytes": 64, "sparse": true, "reason": "証拠"});
+        let result = decode_vhd(&serde_json::to_vec(&value).unwrap(), "Distro-日本").unwrap();
+        assert_eq!(result.distribution, "Distro-日本");
+        assert_eq!(result.reason, "証拠");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vhd_powershell_transport_round_trips_unicode_under_legacy_input_encoding() {
+        let wsl = crate::authority_client::system_wsl_path().unwrap();
+        let shell = wsl
+            .parent()
+            .unwrap()
+            .join("WindowsPowerShell/v1.0/powershell.exe");
+        let mut command = Command::new(shell);
+        let probe =
+            format!("[Console]::InputEncoding = [Text.Encoding]::GetEncoding(932)\n{VHD_PROBE}");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &probe]);
+        let input = serde_json::to_vec(&json!({
+            "distribution": "Distro-日本",
+            "source": "function Get-WslVhdFootprint($Distribution) { @{ distribution = $Distribution; status = 'complete'; file_bytes = 100; allocated_bytes = 64; sparse = $true; reason = '証拠' } }"
+        })).unwrap();
+        let output = capture(command, input, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.exit, Some(0));
+        let result = decode_vhd(&output.stdout, "Distro-日本").unwrap();
+        assert_eq!(result.distribution, "Distro-日本");
+        assert_eq!(result.reason, "証拠");
     }
 }

@@ -16,6 +16,7 @@ struct Snapshot {
     linux: bool,
     repository: Result<PathBuf, String>,
     runtime_executable: Result<PathBuf, String>,
+    catalog: Option<Check>,
     helpers_available: [bool; STRICT_CONTAINMENT_HELPERS.len()],
     delegated_cgroup: Result<PathBuf, String>,
     runtime_directory: Result<PathBuf, String>,
@@ -47,11 +48,86 @@ fn collect(repo: &Path) -> Snapshot {
         linux: cfg!(target_os = "linux"),
         repository,
         runtime_executable,
+        catalog: collect_catalog(repo),
         helpers_available,
         delegated_cgroup,
         runtime_directory,
         storage: crate::host_storage::collect(repo),
     }
+}
+
+pub(crate) fn collect_catalog(repo: &Path) -> Option<Check> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        if let Some(data) = CATALOG_DATA_DIR.with(|slot| slot.borrow().clone()) {
+            return collect_catalog_snapshot(repo, &data);
+        }
+        let dirs = coding_agent_manager_lib::paths::project_dirs()?;
+        collect_catalog_snapshot(repo, dirs.data_dir())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = repo;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_catalog_snapshot(repo: &Path, data_dir: &Path) -> Option<Check> {
+    use coding_agent_manager_lib::{
+        account_authority::StoredAccountRegistry,
+        paths::stored_accounts_path,
+        providers::{codex_cli::CodexCliAdapter, ProviderAdapter},
+    };
+
+    let read = || {
+        let registry = StoredAccountRegistry::new(stored_accounts_path(data_dir));
+        let Some(account) = registry.selected_account_snapshot("codex-cli")? else {
+            return Ok(None);
+        };
+        CodexCliAdapter::default()
+            .with_data_dir(data_dir)
+            .observe_models_for_account(&account)
+            .map(Some)
+    };
+    let observation =
+        match read() {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return None,
+            Err(_error) => return Some(check(
+                "catalogs",
+                Status::Warn,
+                "managed Codex catalog unavailable; fetched_at=unknown; client_version=unknown",
+                "inspect the managed account metadata and catalog file safety before refreshing",
+            )),
+        };
+    let provenance = observation
+        .content
+        .as_ref()
+        .and_then(|models| models.provenance.as_ref());
+    Some(crate::codex_catalog::metadata_check(
+        provenance.and_then(|source| source.fetched_at.as_deref()),
+        provenance.and_then(|source| source.client_version.as_deref()),
+        crate::codex_catalog::trusted_version(repo).as_deref(),
+    ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static CATALOG_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_catalog_data_dir<T>(data_dir: &Path, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CATALOG_DATA_DIR.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(CATALOG_DATA_DIR.with(|slot| slot.replace(Some(data_dir.to_path_buf()))));
+    body()
 }
 
 #[cfg(target_os = "linux")]
@@ -267,6 +343,12 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             "not checked: custom runtime binaries, machine-global configuration and admission",
         ),
     ] {
+        if id == "catalogs" {
+            if let Some(catalog) = &snapshot.catalog {
+                checks.push(catalog.clone());
+                continue;
+            }
+        }
         checks.push(check(id, Status::Warn, reason, "verify separately"));
     }
     Report {
@@ -340,6 +422,35 @@ pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_catalog_snapshot_never_migrates_or_creates_account_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("missing/data");
+        with_catalog_data_dir(&data, || {
+            assert!(collect_catalog(root.path()).is_none());
+        });
+        assert!(!root.path().join("missing").exists());
+
+        std::fs::create_dir(data.parent().unwrap()).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        with_catalog_data_dir(&data, || {
+            assert!(collect_catalog(root.path()).is_none());
+        });
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        let metadata = data.join("stored-accounts.json");
+        let v1 = br#"{"schemaVersion":1,"accounts":[]}"#;
+        std::fs::write(&metadata, v1).unwrap();
+        with_catalog_data_dir(&data, || {
+            let mut snapshot = healthy_doctor_snapshot();
+            snapshot.catalog = collect_catalog(root.path());
+            assert_eq!(snapshot.catalog.as_ref().unwrap().status, Status::Warn);
+            write_report(&snapshot, true, &mut Vec::new()).unwrap();
+        });
+        assert_eq!(std::fs::read(&metadata).unwrap(), v1);
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+    }
+
     const DOCTOR_IDS: [&str; 11] = [
         "platform",
         "repository",
@@ -359,6 +470,7 @@ pub(crate) mod tests {
             linux: true,
             repository: Ok(PathBuf::from("/checkout")),
             runtime_executable: Ok(PathBuf::from("/usr/bin/codex")),
+            catalog: None,
             helpers_available: [true; STRICT_CONTAINMENT_HELPERS.len()],
             delegated_cgroup: Ok(PathBuf::from("/sys/fs/cgroup/user.slice/user@1000.service")),
             runtime_directory: Ok(PathBuf::from("/run/user/1000")),
@@ -400,6 +512,38 @@ pub(crate) mod tests {
         assert!(report.checks[2].reason.contains("file policy only"));
         assert!(write_report(&snapshot, false, &mut Vec::new()).is_ok());
         assert!(write_report(&snapshot, true, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn managed_catalog_metadata_reuses_the_existing_text_and_json_row() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.catalog = Some(crate::codex_catalog::metadata_check(
+            Some("2026-12-03T00:00:00Z"),
+            Some("0.162.0"),
+            Some("0.200.0"),
+        ));
+        let mut json = Vec::new();
+        write_report(&snapshot, true, &mut json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["checks"].as_array().unwrap().len(), DOCTOR_IDS.len());
+        assert_eq!(json["checks"][9]["id"], "catalogs");
+        assert_eq!(json["checks"][9]["status"], "WARN");
+        let reason = json["checks"][9]["reason"].as_str().unwrap();
+        for expected in [
+            "fetched_at=2026-12-03T00:00:00Z",
+            "client_version=0.162.0",
+            "trusted_client_version=0.200.0",
+            "client_version_status=stale_or_mismatched",
+        ] {
+            assert!(reason.contains(expected));
+        }
+        let mut text = Vec::new();
+        write_report(&snapshot, false, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(reason));
+        assert_eq!(text.lines().count(), 24);
+        assert!(!evaluate(&snapshot).has_failures);
     }
 
     #[test]

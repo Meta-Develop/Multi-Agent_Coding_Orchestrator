@@ -4,7 +4,6 @@ use crate::session_client::capture;
 use crate::session_client::{failure, ssh_program, SessionError, SSH_ARGS};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
-#[cfg(any(windows, test))]
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
@@ -15,7 +14,6 @@ use std::time::Duration;
 
 #[cfg(any(windows, test))]
 const WSL_LIST: &[&str] = &["--list", "--quiet"];
-#[cfg(any(windows, test))]
 const MAX_LIST: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -181,7 +179,6 @@ fn parse_listing(output: crate::session_client::Captured) -> Result<Vec<String>,
     }
     parse_distributions(&output.stdout)
 }
-#[cfg(any(windows, test))]
 fn valid_distribution(name: &str) -> bool {
     !name.is_empty()
         && name.encode_utf16().count() <= 256
@@ -191,8 +188,7 @@ fn valid_distribution(name: &str) -> bool {
             .chars()
             .all(|c| !c.is_control() && !"\\/:*?\"<>|".contains(c))
 }
-#[cfg(any(windows, test))]
-fn parse_distributions(bytes: &[u8]) -> Result<Vec<String>, SessionError> {
+pub(crate) fn parse_distributions(bytes: &[u8]) -> Result<Vec<String>, SessionError> {
     if bytes.len() > MAX_LIST {
         return Err(unavailable());
     }
