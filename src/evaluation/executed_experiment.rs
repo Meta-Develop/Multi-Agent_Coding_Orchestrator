@@ -325,15 +325,52 @@ pub fn run_held_out_real_provider_experiment(
     request: HeldOutRealProviderExperimentRequest,
     artifact_repo: &Path,
 ) -> Result<ExecutedExperimentResults> {
-    run_held_out_real_provider_experiment_with_dispatch(
+    run_held_out_real_provider_experiment_with_admission(
+        manifest,
+        request,
+        artifact_repo,
+        || Ok(()),
+    )
+}
+
+pub(crate) fn run_held_out_real_provider_experiment_with_admission<F>(
+    manifest: &ExperimentManifest,
+    request: HeldOutRealProviderExperimentRequest,
+    artifact_repo: &Path,
+    before_reservation: F,
+) -> Result<ExecutedExperimentResults>
+where
+    F: FnOnce() -> Result<()>,
+{
+    run_held_out_real_provider_experiment_with_dispatch_and_admission(
         manifest,
         request,
         artifact_repo,
         supervise::run_held_out_production_experiment,
+        before_reservation,
     )
 }
 
 pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
+    manifest: &ExperimentManifest,
+    request: HeldOutRealProviderExperimentRequest,
+    artifact_repo: &Path,
+    dispatch: impl FnMut(
+        supervise::SupervisorRunOptions,
+        ParentValidationAuthority,
+        supervise::FrozenHeldOutRuntimeAllowlist,
+    ) -> Result<supervise::HeldOutProductionExperimentOutcome>,
+) -> Result<ExecutedExperimentResults> {
+    run_held_out_real_provider_experiment_with_dispatch_and_admission(
+        manifest,
+        request,
+        artifact_repo,
+        dispatch,
+        || Ok(()),
+    )
+}
+
+fn run_held_out_real_provider_experiment_with_dispatch_and_admission<F>(
     manifest: &ExperimentManifest,
     request: HeldOutRealProviderExperimentRequest,
     artifact_repo: &Path,
@@ -342,7 +379,11 @@ pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
         ParentValidationAuthority,
         supervise::FrozenHeldOutRuntimeAllowlist,
     ) -> Result<supervise::HeldOutProductionExperimentOutcome>,
-) -> Result<ExecutedExperimentResults> {
+    before_reservation: F,
+) -> Result<ExecutedExperimentResults>
+where
+    F: FnOnce() -> Result<()>,
+{
     manifest.validate_for_observation()?;
     refuse_incomplete_real_provider_request(&request)?;
     if manifest.held_out_validation.is_empty() {
@@ -411,6 +452,7 @@ pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
         &source_tree,
         &runtime_allowlist.artifact_value(),
     )?;
+    before_reservation()?;
     crate::git_repository::configure_libgit2_repository_extensions()?;
     let repo = artifacts::discover_repo_root(artifact_repo)?;
     let family = RunArtifactFamily::Supervise;
