@@ -881,6 +881,305 @@ fn blocked_terms_in_titles_extend_privacy_reasons() {
 }
 
 #[test]
+fn public_path_redaction_preserves_urls_and_relative_paths() {
+    let text = r#"https://example.test/project https://example.test//project http://example.test/project src/inbox.rs ../repo/file.rs {"url":"https://example.test//project"}"#;
+    assert_eq!(redact_local_absolute_paths(text), text);
+    assert_eq!(sanitize_public_field(text, usize::MAX), text);
+    assert!(privacy_scan(text, &InboxPrivacyPolicy::default()).safe);
+}
+
+#[test]
+fn public_path_redaction_preserves_complete_network_url_spans() {
+    for text in [
+        "https://example.test/a;/b",
+        "https://[::1]:8080/a;/b",
+        "https://[::1]:8080/a/b",
+        "http://[::1]:8080/a;/b",
+        "https://example.test/a,/b",
+        "https://example.test/a]/b",
+        "https://example.test/a(b)/c",
+        "https://en.wikipedia.org/wiki/Function_(mathematics)",
+        "https://en.wikipedia.org/wiki/Foo_(bar)",
+        "https://example.test/a'/b",
+        "HTTPS://example.test/a;/b",
+        "ftp://example.test/project",
+        "wss://example.test/events",
+        "git://example.test/project",
+        "path://fileserver/private/candidate",
+        "a1+git-v2.0://example.test/project",
+        "g://example.test/project",
+        "WSS://[::1]:8080/events",
+        "[https://[::1]:8080/a(b)/c]",
+        "(https://en.wikipedia.org/wiki/Function_(mathematics))",
+        "(https://example.test/a_(b))",
+        "[https://[::1]:8080/docs](https://example.test/ok)",
+        "[https://example.test/docs](git://example.test/project)",
+        "'https://example.test/a;/b'",
+        r#"{"url":"https://[::1]:8080/a;/b","other":"http://example.test/a,/b"}"#,
+    ] {
+        assert_eq!(redact_local_absolute_paths(text), text);
+        assert_eq!(sanitize_public_field(text, usize::MAX), text);
+        assert!(privacy_scan(text, &InboxPrivacyPolicy::default()).safe);
+    }
+}
+
+#[test]
+fn doubled_relative_separators_are_not_unc_paths() {
+    for text in [
+        "src//inbox.rs",
+        "a//b",
+        "prefix//fileserver/private/candidate",
+        "../src//inbox.rs",
+        "//",
+        "///share",
+        "//fileserver",
+        "//fileserver/",
+        "//fileserver//candidate",
+        "//./share",
+        "//../share",
+        "//fileserver/../candidate",
+        r#"{"path":"src//inbox.rs","url":"https://example.test/a;/b"}"#,
+    ] {
+        assert_eq!(redact_local_absolute_paths(text), text);
+        assert_eq!(sanitize_public_field(text, usize::MAX), text);
+        let scan = privacy_scan(text, &InboxPrivacyPolicy::default());
+        assert!(scan.safe, "incorrectly blocked {text}");
+        assert!(!scan.reasons.contains(&"local_absolute_path".to_string()));
+    }
+}
+
+#[test]
+fn unc_paths_are_detected_and_redacted() {
+    for path in [
+        r"\\fileserver\private\candidate",
+        "//fileserver/private/candidate",
+        "//fileserver/C$/candidate",
+        "file:///private/candidate",
+        "file://fileserver/share/candidate",
+        "FILE:///C:/private/candidate",
+    ] {
+        let scan = privacy_scan(path, &InboxPrivacyPolicy::default());
+
+        assert!(!scan.safe);
+        assert!(scan.reasons.contains(&"local_absolute_path".to_string()));
+        assert_eq!(scan.body_summary, "<redacted:local-path>");
+        assert_eq!(
+            sanitize_public_field(path, usize::MAX),
+            "<redacted:local-path>"
+        );
+    }
+}
+
+#[test]
+fn embedded_unc_paths_are_redacted_independently_of_urls() {
+    for (text, expected) in [
+        (
+            r#"{"url":"https://example.test","path":"//fileserver/private/candidate"}"#,
+            r#"{"url":"https://example.test","path":"<redacted:local-path>"}"#,
+        ),
+        (
+            "path=//fileserver/private/candidate",
+            "<redacted:local-path>",
+        ),
+        (
+            "1path://fileserver/private/candidate",
+            "<redacted:local-path>",
+        ),
+        (
+            r#""https://example.test",//fileserver/private/candidate"#,
+            r#""https://example.test",<redacted:local-path>"#,
+        ),
+        (
+            r#""https://example.test";'//fileserver/private/candidate'"#,
+            r#""https://example.test";'<redacted:local-path>'"#,
+        ),
+        (
+            r#""https://example.test"(//fileserver/private/candidate)"#,
+            r#""https://example.test"(<redacted:local-path>)"#,
+        ),
+        (
+            "https://example.test|//fileserver/private/candidate",
+            "https://example.test|<redacted:local-path>",
+        ),
+        (
+            r#"{"path":"//fileserver/private/candidate","url":"https://example.test//project"}"#,
+            r#"{"path":"<redacted:local-path>","url":"https://example.test//project"}"#,
+        ),
+        (
+            r#"{"url":"https://[::1]:8080/a;/b","path":"//fileserver/private/candidate"}"#,
+            r#"{"url":"https://[::1]:8080/a;/b","path":"<redacted:local-path>"}"#,
+        ),
+        (
+            "'https://example.test/a;/b',//fileserver/private/candidate",
+            "'https://example.test/a;/b',<redacted:local-path>",
+        ),
+        (
+            r#"{"url":"ftp://example.test/project","path":"//fileserver/private/candidate"}"#,
+            r#"{"url":"ftp://example.test/project","path":"<redacted:local-path>"}"#,
+        ),
+    ] {
+        let scan = privacy_scan(text, &InboxPrivacyPolicy::default());
+
+        assert!(!scan.safe, "missed UNC path in {text}");
+        assert!(scan.reasons.contains(&"local_absolute_path".to_string()));
+        assert_eq!(scan.body_summary, expected);
+        assert_eq!(sanitize_public_field(text, usize::MAX), expected);
+    }
+}
+
+#[test]
+fn markdown_url_spans_do_not_hide_private_paths() {
+    for (text, expected) in [
+        (
+            "[https://example.test/docs](//fileserver/private/candidate)",
+            "[https://example.test/docs](<redacted:local-path>)",
+        ),
+        (
+            "[https://example.test/docs](/private/candidate)",
+            "[https://example.test/docs](<redacted:local-path>)",
+        ),
+        (
+            r"[https://example.test/docs](C:\private\candidate)",
+            "[https://example.test/docs](<redacted:local-path>)",
+        ),
+        (
+            "[https://example.test/docs]//fileserver/private/candidate",
+            "[https://example.test/docs]<redacted:local-path>",
+        ),
+        (
+            "(https://example.test/docs)//fileserver/private/candidate",
+            "(https://example.test/docs)<redacted:local-path>",
+        ),
+        (
+            "[link](https://example.test/docs)(//fileserver/private/candidate)",
+            "[link](https://example.test/docs)(<redacted:local-path>)",
+        ),
+        (
+            "[https://[::1]:8080/a(b)/c](//fileserver/private/candidate)",
+            "[https://[::1]:8080/a(b)/c](<redacted:local-path>)",
+        ),
+        (
+            "[git://example.test/project](file:///private/candidate)",
+            "[git://example.test/project](<redacted:local-path>)",
+        ),
+    ] {
+        let scan = privacy_scan(text, &InboxPrivacyPolicy::default());
+
+        assert!(!scan.safe, "missed private path in {text}");
+        assert!(scan.reasons.contains(&"local_absolute_path".to_string()));
+        assert_eq!(scan.body_summary, expected);
+        assert_eq!(sanitize_public_field(text, usize::MAX), expected);
+    }
+}
+
+#[test]
+fn unmatched_url_delimiters_do_not_hide_markdown_private_paths() {
+    for (text, expected) in [
+        (
+            "[https://example.test/search?q=(](//fileserver/private/candidate)",
+            "[https://example.test/search?q=(](<redacted:local-path>)",
+        ),
+        (
+            "[https://example.test/search?q=[](//fileserver/private/candidate)",
+            "[https://example.test/search?q=[](<redacted:local-path>)",
+        ),
+        (
+            "[https://[::1]:8080/search?q=(](//fileserver/private/candidate)",
+            "[https://[::1]:8080/search?q=(](<redacted:local-path>)",
+        ),
+        (
+            "[https://[::1]:8080/search?q=[](//fileserver/private/candidate)",
+            "[https://[::1]:8080/search?q=[](<redacted:local-path>)",
+        ),
+        (
+            "[https://example.test/search?q=(]//fileserver/private/candidate",
+            "[https://example.test/search?q=(]<redacted:local-path>",
+        ),
+        (
+            "(https://example.test/search?q=[)//fileserver/private/candidate",
+            "(https://example.test/search?q=[)<redacted:local-path>",
+        ),
+        (
+            "(https://example.test/search?q=()//fileserver/private/candidate",
+            "(https://example.test/search?q=()<redacted:local-path>",
+        ),
+        (
+            "[https://example.test/search?q=[]//fileserver/private/candidate",
+            "[https://example.test/search?q=[]<redacted:local-path>",
+        ),
+        (
+            "(https://example.test/search?q=()//fileserver/private/candidate)",
+            "(https://example.test/search?q=()<redacted:local-path>)",
+        ),
+        (
+            "[https://example.test/search?q=[]//fileserver/private/candidate]",
+            "[https://example.test/search?q=[]<redacted:local-path>]",
+        ),
+        (
+            "(https://example.test/search?q=()/private/candidate",
+            "(https://example.test/search?q=()<redacted:local-path>",
+        ),
+        (
+            "[https://example.test/search?q=[]/private/candidate",
+            "[https://example.test/search?q=[]<redacted:local-path>",
+        ),
+        (
+            "https://example.test/docs,//fileserver/private/candidate",
+            "https://example.test/docs,<redacted:local-path>",
+        ),
+        (
+            r"url=https://example.test/docs;path=C:\private\candidate",
+            "url=https://example.test/docs;<redacted:local-path>",
+        ),
+        (
+            "url=https://example.test/docs;path=//fileserver/private/candidate",
+            "url=https://example.test/docs;<redacted:local-path>",
+        ),
+        (
+            "url=https://example.test/docs;path=file:///private/candidate",
+            "url=https://example.test/docs;<redacted:local-path>",
+        ),
+        (
+            "url=https://example.test/docs;path=/private/candidate",
+            "url=https://example.test/docs;<redacted:local-path>",
+        ),
+        (
+            "https://example.test/docs?p=file:///private/candidate",
+            "https://example.test/docs?p=<redacted:local-path>",
+        ),
+    ] {
+        let scan = privacy_scan(text, &InboxPrivacyPolicy::default());
+
+        assert!(!scan.safe, "missed private path in {text}");
+        assert!(scan.reasons.contains(&"local_absolute_path".to_string()));
+        assert_eq!(scan.body_summary, expected);
+        assert_eq!(redact_local_absolute_paths(text), expected);
+        assert_eq!(sanitize_public_field(text, usize::MAX), expected);
+    }
+
+    let repeated_closers = format!("(https://example.test/docs{}", ")".repeat(4096));
+    let repeated_unc_prefixes = "=//:".repeat(32_768);
+    let repeated_malformed_urls = "=bad://[".repeat(16_384);
+    let repeated_markdown_links = "[https://x.test](x)".repeat(6_000);
+    for safe in [
+        "https://example.test/project",
+        "https://[::1]:8080/a;/b",
+        "(https://en.wikipedia.org/wiki/Foo_(bar)/baz)",
+        "(https://en.wikipedia.org/wiki/Foo_(bar))",
+        repeated_closers.as_str(),
+        repeated_unc_prefixes.as_str(),
+        repeated_malformed_urls.as_str(),
+        repeated_markdown_links.as_str(),
+    ] {
+        let scan = privacy_scan(safe, &InboxPrivacyPolicy::default());
+
+        assert!(scan.safe, "false positive in {safe}: {:?}", scan.reasons);
+        assert_eq!(redact_local_absolute_paths(safe), safe);
+        assert_eq!(sanitize_public_field(safe, usize::MAX), safe);
+    }
+}
+
+#[test]
 fn sanitize_public_text_rewrites_repo_paths_without_leaking_absolutes() {
     let repo = Path::new("/mnt/d/home/project/repo");
 
