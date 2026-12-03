@@ -136,6 +136,37 @@ fn tree_deletion_bounds_verified_isolation_wrappers() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn prepared_quarantine_ignores_missing_and_ordinary_directories() -> Result<()> {
+    for mode in [None, Some(0o755), Some(0o700)] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let source = root.reserve_direct_child_directory("source")?;
+        let quarantine = root.path().join("quarantine");
+        if let Some(mode) = mode {
+            fs::create_dir(&quarantine)?;
+            fs::set_permissions(&quarantine, fs::Permissions::from_mode(mode))?;
+        }
+        let before = root.direct_child_names_bounded(2)?;
+        assert!(!prepared_directory_quarantine(
+            &root,
+            OsStr::new("source"),
+            OsStr::new("quarantine"),
+            source.identity(),
+        )?);
+        assert_eq!(root.direct_child_names_bounded(2)?, before);
+        if let Some(mode) = mode {
+            assert_eq!(
+                fs::metadata(&quarantine)?.permissions().mode() & 0o777,
+                mode
+            );
+            assert_eq!(fs::read_dir(&quarantine)?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn prepared_quarantine_requires_exact_sentinel_binding_and_no_payload() -> Result<()> {
     for conflict in [
         "empty",
@@ -192,6 +223,17 @@ fn prepared_quarantine_requires_exact_sentinel_binding_and_no_payload() -> Resul
                     &serde_json::to_vec(&sentinel)?,
                 )?;
             }
+        }
+        let prepared = prepared_directory_quarantine(
+            &root,
+            OsStr::new("source"),
+            OsStr::new("quarantine"),
+            child.identity(),
+        );
+        if matches!(conflict, "empty" | "file" | "symlink") {
+            assert!(!prepared?, "{conflict}");
+        } else {
+            assert!(prepared.is_err(), "{conflict}");
         }
         let _errno = inject_rename_noreplace_errno(libc::EINVAL);
         assert!(
@@ -2110,7 +2152,8 @@ fn private_scavenging_recovers_fallback_containers_with_payload_budgets() -> Res
         let _lock = KernelStateLock::acquire_direct(&root, "bounded-status.lock")?;
         let residue = root.reserve_random_direct_child_directory("git-status")?;
         let payload = SafeRoot::open_existing(residue.path())?;
-        AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+        let sub = payload.reserve_direct_child_directory("sub")?;
+        AtomicStateWriter::write_direct(&SafeRoot::open_existing(sub.path())?, "data", b"payload")?;
         let _errno = inject_rename_noreplace_errno(libc::EINVAL);
         let limits = PrivateDirectoryScavengeLimits {
             max_root_entries: 16,
@@ -2135,22 +2178,24 @@ fn private_scavenging_recovers_fallback_containers_with_payload_budgets() -> Res
         drop(deadline_guard);
         let mut too_small = limits;
         too_small.max_total_bytes = 6; // The seven-byte payload exceeds the limit.
-        assert!(scavenge_private_random_directories(
+        let error = scavenge_private_random_directories(
             &root,
             "bounded-status.lock",
             "git-status",
-            too_small
+            too_small,
         )
-        .is_err());
+        .expect_err("payload must exceed the byte budget");
+        assert!(format!("{error:#}").contains("byte cleanup budget"));
         too_small = limits;
-        too_small.max_tree_entries = 1; // The payload directory and file need two entries.
-        assert!(scavenge_private_random_directories(
+        too_small.max_tree_entries = 1; // The subdirectory and file need two entries.
+        let error = scavenge_private_random_directories(
             &root,
             "bounded-status.lock",
             "git-status",
-            too_small
+            too_small,
         )
-        .is_err());
+        .expect_err("payload must exceed the tree entry budget");
+        assert!(format!("{error:#}").contains("global entry budget"));
         let exact = PrivateDirectoryScavengeLimits {
             max_tree_entries: 2,
             max_total_bytes: 7,
@@ -2173,7 +2218,8 @@ fn private_scavenging_retries_nested_isolation_with_exact_payload_limits() -> Re
     let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
     let residue = root.reserve_random_direct_child_directory("git-status")?;
     let payload = SafeRoot::open_existing(residue.path())?;
-    AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+    let sub = payload.reserve_direct_child_directory("sub")?;
+    AtomicStateWriter::write_direct(&SafeRoot::open_existing(sub.path())?, "data", b"payload")?;
     let limits = PrivateDirectoryScavengeLimits {
         max_root_entries: 2,
         max_directories: 1,
@@ -2193,25 +2239,36 @@ fn private_scavenging_retries_nested_isolation_with_exact_payload_limits() -> Re
     let names = payload.direct_child_names_bounded(1)?;
     assert_eq!(names.len(), 1);
     assert!(entry_quarantine_identity(&names[0])?.is_some());
+    let sub = SafeRoot::open_existing(payload.path().join(&names[0]).join("payload"))?;
+    let nested_names = sub.direct_child_names_bounded(1)?;
+    assert_eq!(nested_names.len(), 1);
+    assert!(entry_quarantine_identity(&nested_names[0])?.is_some());
     assert_eq!(
-        fs::read(payload.path().join(&names[0]).join("payload"))?,
+        fs::read(sub.path().join(&nested_names[0]).join("payload"))?,
         b"payload"
     );
-    for too_small in [
-        PrivateDirectoryScavengeLimits {
-            max_tree_entries: 1,
-            ..limits
-        },
-        PrivateDirectoryScavengeLimits {
-            max_total_bytes: 6,
-            ..limits
-        },
+    for (too_small, message) in [
+        (
+            PrivateDirectoryScavengeLimits {
+                max_tree_entries: 1,
+                ..limits
+            },
+            "global entry budget",
+        ),
+        (
+            PrivateDirectoryScavengeLimits {
+                max_total_bytes: 6,
+                ..limits
+            },
+            "byte cleanup budget",
+        ),
     ] {
-        assert!(
+        let error =
             scavenge_private_random_directories(&root, "status.lock", "git-status", too_small)
-                .is_err()
-        );
+                .expect_err("payload must exceed the selected budget");
+        assert!(format!("{error:#}").contains(message));
         assert_eq!(payload.direct_child_names_bounded(1)?, names);
+        assert_eq!(sub.direct_child_names_bounded(1)?, nested_names);
     }
     scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
     assert_eq!(
@@ -2237,7 +2294,7 @@ fn private_scavenging_recovers_interrupted_isolation_at_maximum_depth() -> Resul
     let limits = PrivateDirectoryScavengeLimits {
         max_root_entries: 2,
         max_directories: 1,
-        max_tree_entries: MAX_TREE_DEPTH + 2, // Root payload, nested directories, one file.
+        max_tree_entries: MAX_TREE_DEPTH + 1, // Nested directories and one file.
         max_total_bytes: 7,
         max_duration: Duration::from_secs(5),
     };
@@ -2267,7 +2324,7 @@ fn private_scavenging_resumes_nested_isolation_after_two_interruptions() -> Resu
     let limits = PrivateDirectoryScavengeLimits {
         max_root_entries: 2,
         max_directories: 1,
-        max_tree_entries: 2,
+        max_tree_entries: 1,
         max_total_bytes: 7,
         max_duration: Duration::from_secs(5),
     };
@@ -2315,7 +2372,7 @@ fn private_scavenging_recovers_earlier_siblings_after_two_interruptions() -> Res
     let limits = PrivateDirectoryScavengeLimits {
         max_root_entries: 2,
         max_directories: 1,
-        max_tree_entries: 3,
+        max_tree_entries: 2,
         max_total_bytes: 14,
         max_duration: Duration::from_secs(5),
     };
@@ -2420,7 +2477,7 @@ fn private_scavenging_caps_isolation_headroom_across_the_entire_tree() -> Result
     let limits = PrivateDirectoryScavengeLimits {
         max_root_entries: 2,
         max_directories: 1,
-        max_tree_entries: MAX_ISOLATION_WRAPPERS + 2,
+        max_tree_entries: MAX_ISOLATION_WRAPPERS + 1,
         max_total_bytes: 1,
         max_duration: Duration::from_secs(5),
     };
@@ -2572,7 +2629,7 @@ fn private_fallback_cleanup_fits_exact_payload_limits_at_every_recovery_boundary
         let limits = PrivateDirectoryScavengeLimits {
             max_root_entries: 2,
             max_directories: 1,
-            max_tree_entries: 2,
+            max_tree_entries: 1,
             max_total_bytes: 7,
             max_duration: Duration::from_secs(5),
         };

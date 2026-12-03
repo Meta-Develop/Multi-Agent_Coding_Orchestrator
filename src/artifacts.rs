@@ -3838,7 +3838,7 @@ fn open_or_create_quarantine(root: &SafeRoot) -> Result<SafeRoot> {
 fn ensure_quarantine_empty(quarantine: &SafeRoot) -> Result<()> {
     quarantine.verify()?;
     let mut count = 0usize;
-    for entry in fs::read_dir(quarantine.path())? {
+    fs::read_dir(quarantine.path())?.try_for_each(|entry| -> Result<()> {
         observe_marker_scan_entry(&mut count)?;
         let entry = entry.context("failed to inspect artifact quarantine entry")?;
         #[cfg(target_os = "linux")]
@@ -3849,18 +3849,18 @@ fn ensure_quarantine_empty(quarantine: &SafeRoot) -> Result<()> {
                     &entry.file_name(),
                 )?
             {
-                continue;
+                return Ok(());
             }
             if crate::safe_state::inspect_quarantine_payload_root(quarantine, &entry.file_name())?
                 .is_none()
             {
-                continue;
+                return Ok(());
             }
         }
         #[cfg(not(target_os = "linux"))]
         quarantine.bind_existing_managed_direct_child_directory(entry.file_name())?;
         bail!("artifact quarantine contains crash residue; refusing automatic deletion until its finalization marker and contents are inspected: {}", entry.path().display());
-    }
+    })?;
     quarantine.verify()
 }
 

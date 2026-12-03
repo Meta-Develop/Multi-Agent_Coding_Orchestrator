@@ -1366,6 +1366,8 @@ pub(crate) fn prepared_directory_quarantine(
 ) -> Result<bool> {
     // Worktree reconciliation calls this during read-only inspection too.
     // Validate incomplete preparation without repairing it until mutation.
+    validate_single_component(source)?;
+    validate_single_component(name)?;
     let proof_name = preparation_proof_name(name);
     if root.direct_child_exists(&proof_name)? {
         let proof = inspect_preparation_proof(root, &proof_name)?.context("preparation proof")?;
@@ -1377,6 +1379,36 @@ pub(crate) fn prepared_directory_quarantine(
         }
         inspect_prepared_slot(root, &proof)?;
         return Ok(true);
+    }
+    // Ordinary source/quarantine collisions are not prepared containers. Leave
+    // them for the caller's ambiguity check without opening or repairing them.
+    let name_c = c_string(name)?;
+    let parent_fd = root.directory.as_raw_fd();
+    let Some(stat) = fstatat_optional_no_follow(parent_fd, &name_c)? else {
+        return Ok(false);
+    };
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || stat.st_uid != unsafe { libc::geteuid() }
+        || stat.st_mode & 0o777 != 0o700
+        || stat.st_dev != fstat(parent_fd)?.st_dev
+    {
+        return Ok(false);
+    }
+    let mount = linux_mount_identity_for_fd(parent_fd)?.mount_id;
+    verify_linux_mount_at(parent_fd, &name_c, &stat, mount, "prepared quarantine candidate")?;
+    let directory = openat_directory(parent_fd, &name_c)?;
+    if identity_from_stat(&fstat(directory.as_raw_fd())?) != identity_from_stat(&stat) {
+        bail!("prepared quarantine candidate changed while opening");
+    }
+    verify_linux_mount_for_fd(directory.as_raw_fd(), mount, "prepared quarantine candidate")?;
+    let candidate = SafeRoot {
+        path: root.path().join(name),
+        identity: identity_from_stat(&stat),
+        directory: Arc::new(directory),
+        policy: RootPolicy::OwnerPrivate,
+    };
+    if !candidate.direct_child_exists(QUARANTINE_SENTINEL)? {
+        return Ok(false);
     }
     let slot = open_container(root, name, Some(source), expected)?;
     Ok(slot.payload.is_none())
