@@ -3449,6 +3449,7 @@ fn projected_home_hardlinks_resolve_with_separately_mounted_repository() -> io::
             return Err(io::Error::last_os_error());
         }
         assert_ne!(fs::metadata(&home)?.dev(), fs::metadata(&workspace)?.dev());
+        let _runtime = git_metadata_projection::TestRuntimeRoot::new()?;
         return assert_projected_home_hardlink_resolution(&home);
     }
 
@@ -3491,6 +3492,7 @@ fn projected_home_hardlinks_resolve_with_separately_mounted_repository() -> io::
 #[cfg(target_os = "linux")]
 #[test]
 fn projected_home_scaffolding_preserves_host_mount_authority_checks() -> io::Result<()> {
+    let _runtime = git_metadata_projection::TestRuntimeRoot::new()?;
     for (device_minor, backing) in [(2, "/"), (1, "/repositories/project")] {
         for host_home_authority in [false, true] {
             let temp = tempfile::tempdir()?;
