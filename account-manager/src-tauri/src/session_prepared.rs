@@ -743,6 +743,7 @@ pub(crate) fn readiness(
             }
         })?;
     }
+    let command = wsl_readiness_command(&execution)?;
     let mut listing = Command::new(execution.command().get_program());
     listing.args(["--list", "--running", "--quiet"]);
     let running = capture(listing, Vec::new(), Duration::from_secs(5))?;
@@ -758,7 +759,6 @@ pub(crate) fn readiness(
         "repo": coord.as_ref().map(|coordinate| &coordinate.linux_path)
     }))
     .map_err(|_| readiness_invalid())?;
-    let command = wsl_readiness_command(&execution)?;
     // wsl.exe has no kernel attach-only flag. This immediate pre-exec guard
     // holds no attach lock: a concurrent stop can still race the guest launch.
     // Keep the slow, independent registry/disk probe after the guest check.
