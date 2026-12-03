@@ -249,19 +249,7 @@ fn rename_noreplace_fd(
     source: &std::ffi::CStr,
     destination: &std::ffi::CStr,
 ) -> std::io::Result<()> {
-    if unsafe {
-        libc::renameat2(
-            fd,
-            source.as_ptr(),
-            fd,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+    rename_noreplace_between(fd, source, fd, destination)
 }
 
 #[cfg(target_os = "linux")]
@@ -276,15 +264,35 @@ fn quarantine_regular_file(
     let source_stat = fstatat_optional_no_follow(root.directory.as_raw_fd(), &source_name)?;
     let quarantine_stat = fstatat_optional_no_follow(root.directory.as_raw_fd(), &quarantine_name)?;
     match (source_stat, quarantine_stat) {
-        (Some(_), Some(_)) => bail!("state temp source and quarantine both exist"),
+        (Some(stat), Some(_)) => {
+            validate_private_regular_quarantine(&stat, expected)?;
+            let slot = open_container(root, quarantine, Some(source), expected)?;
+            move_into_container(root, source, &slot, expected, false)
+        }
         (None, None) => bail!("state temp source and quarantine are both absent"),
         (None, Some(stat)) => {
-            validate_private_regular_quarantine(&stat, expected)?;
+            if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let slot = open_container(root, quarantine, Some(source), expected)?;
+                validate_private_regular_quarantine(
+                    slot.payload
+                        .as_ref()
+                        .context("regular quarantine payload missing")?,
+                    expected,
+                )?;
+            } else {
+                validate_private_regular_quarantine(&stat, expected)?;
+            }
             Ok(())
         }
         (Some(stat), None) => {
             validate_private_regular_quarantine(&stat, expected)?;
-            rename_noreplace_at(root, source, quarantine)?;
+            if let Err(error) = rename_noreplace_at(root, source, quarantine) {
+                if !is_rename_noreplace_unsupported(&error) {
+                    return Err(error);
+                }
+                let slot = prepare_container(root, quarantine, source, expected)?;
+                return move_into_container(root, source, &slot, expected, false);
+            }
             let rebound = fstatat_no_follow(root.directory.as_raw_fd(), &quarantine_name)?;
             validate_private_regular_quarantine(&rebound, expected)?;
             if fstatat_optional_no_follow(root.directory.as_raw_fd(), &source_name)?.is_some() {
@@ -308,7 +316,7 @@ fn validate_private_regular_quarantine(stat: &libc::stat, expected: &FileIdentit
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn component_checksum(name: &OsStr) -> String {
     stable_checksum(name.as_bytes())
 }
@@ -411,6 +419,7 @@ struct PrivateRandomDirectoryResidue {
     name: OsString,
     identity: FileIdentity,
     already_quarantined: bool,
+    payload_identity: FileIdentity,
 }
 
 #[cfg(target_os = "linux")]
@@ -432,7 +441,7 @@ fn scavenge_private_random_directories_linux(
     root.verify()?;
     let root_stat = fstat(root.directory.as_raw_fd())?;
     let mut root_budget = TreeBudget {
-        remaining_entries: limits.max_root_entries,
+        remaining_entries: limits.max_root_entries.saturating_add(4),
     };
     let names =
         directory_entries_until(root.directory.as_raw_fd(), &mut root_budget, Some(deadline))
@@ -445,46 +454,95 @@ fn scavenge_private_random_directories_linux(
     let mut saw_lock = false;
     let mut residues = Vec::new();
     let mut identities = BTreeMap::new();
+    let mut proofs = Vec::new();
+    let mut preparations = Vec::new();
 
-    for name in names {
+    for name in &names {
         ensure_before_deadline(Some(deadline), "during private residue root scan")?;
-        let name_c = c_string(&name)?;
+        let name_c = c_string(name)?;
         let stat = fstatat_no_follow(root.directory.as_raw_fd(), &name_c)?;
         if name == stable_lock_file {
-            validate_private_scavenge_lock(root, &name, &stat, root_stat.st_dev)?;
+            validate_private_scavenge_lock(root, name, &stat, root_stat.st_dev)?;
             saw_lock = true;
             continue;
         }
 
-        let live = is_canonical_random_temp_name(random_name_seed, &name);
-        let quarantined = deletion_quarantine_binding(&name)?;
+        if let Some(proof) = inspect_empty_container_proof(root, name, &names)? {
+            let source = OsStr::from_bytes(&proof.sentinel.source);
+            if !is_canonical_random_temp_name(random_name_seed, source) {
+                bail!("private residue cleanup proof has a noncanonical source");
+            }
+            let container = deletion_quarantine_name(source, &proof.sentinel.expected);
+            if empty_container_proof_name(&container, &proof.sentinel) != *name {
+                bail!("private residue cleanup proof namespace mismatch");
+            }
+            proofs.push(name.clone());
+            continue;
+        }
+        if let Some(proof) = inspect_preparation_proof_with_entries(root, name, &names)? {
+            let source = OsStr::from_bytes(&proof.source);
+            if !is_canonical_random_temp_name(random_name_seed, source)
+                || deletion_quarantine_name(source, &proof.expected).as_bytes() != proof.container
+            {
+                bail!("private residue preparation proof namespace mismatch");
+            }
+            inspect_prepared_slot(root, &proof)?;
+            let source_stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(source)?)?;
+            inspect_private_quarantine_directory_read_only(
+                root,
+                source,
+                &source_stat,
+                &proof.expected,
+            )?;
+            preparations.push((name.clone(), proof));
+            continue;
+        }
+        let live = is_canonical_random_temp_name(random_name_seed, name);
+        let quarantined = deletion_quarantine_binding(name)?;
         if !live && quarantined.is_none() {
             bail!(
                 "unexpected entry in private residue root requires manual inspection: {}",
-                root.path().join(&name).display()
+                root.path().join(name).display()
             );
         }
-        validate_private_scavenge_directory(root, &name, &stat, root_stat.st_dev)?;
+        validate_private_scavenge_directory(root, name, &stat, root_stat.st_dev)?;
         let identity = identity_from_stat(&stat);
+        let mut payload_identity = identity.clone();
         if let Some(encoded) = quarantined {
             if !is_canonical_random_temp_name(random_name_seed, &encoded.source) {
                 bail!(
                     "private residue quarantine does not encode a canonical source name: {}",
-                    root.path().join(&name).display()
+                    root.path().join(name).display()
                 );
             }
             if encoded.identity != identity {
-                bail!(
-                    "private residue quarantine identity is malformed or changed: {}",
-                    root.path().join(&name).display()
-                );
+                let preparation = preparation_proof_name(name);
+                if root.direct_child_exists(&preparation)? {
+                    let proof = inspect_preparation_proof(root, &preparation)?
+                        .context("preparation proof")?;
+                    if proof.source != encoded.source.as_bytes()
+                        || proof.expected != encoded.identity
+                    {
+                        bail!("private residue preparation binding mismatch");
+                    }
+                    inspect_prepared_slot(root, &proof)?;
+                } else {
+                    open_container_with_entries(
+                        root,
+                        name,
+                        Some(&encoded.source),
+                        &encoded.identity,
+                        &names,
+                    )?;
+                }
+                payload_identity = encoded.identity;
             }
         }
-        let binding = root.bind_existing_direct_child_directory(&name)?;
+        let binding = root.bind_existing_direct_child_directory(name)?;
         if binding.identity() != &identity {
             bail!(
                 "private residue directory identity changed while binding: {}",
-                root.path().join(&name).display()
+                root.path().join(name).display()
             );
         }
         if identities
@@ -494,28 +552,82 @@ fn scavenge_private_random_directories_linux(
             bail!("private residue root contains duplicate directory identities");
         }
         residues.push(PrivateRandomDirectoryResidue {
-            name,
+            name: name.clone(),
             identity,
             already_quarantined: !live,
+            payload_identity,
         });
     }
 
     if !saw_lock {
         bail!("private residue root is missing its held stable lock file");
     }
-    if residues.len() > limits.max_directories {
+    // A verified empty prepared wrapper and its still-live source represent
+    // one residue. Permit only one such in-flight pair in the recovery headroom.
+    let mut paired_containers = BTreeSet::new();
+    for residue in &residues {
+        if !residue.already_quarantined || residue.identity == residue.payload_identity {
+            continue;
+        }
+        let binding = deletion_quarantine_binding(&residue.name)?.context("quarantine binding")?;
+        let Some(source) = residues.iter().find(|source| source.name == binding.source) else {
+            continue;
+        };
+        if source.already_quarantined || source.identity != residue.payload_identity {
+            bail!("prepared container does not match its live source");
+        }
+        let preparation = preparation_proof_name(&residue.name);
+        if let Some((_, proof)) = preparations.iter().find(|(name, _)| *name == preparation) {
+            inspect_prepared_slot(root, proof)?;
+        } else {
+            let slot = open_container_with_entries(
+                root,
+                &residue.name,
+                Some(&source.name),
+                &source.identity,
+                &names,
+            )?;
+            if slot.payload.is_some() || slot.cleanup_authorized {
+                bail!("in-flight container is not an empty prepared slot");
+            }
+        }
+        paired_containers.insert(residue.name.clone());
+    }
+    if paired_containers.len() > 1 {
+        bail!("private residue root has multiple in-flight preparation pairs");
+    }
+    let logical_directories = residues.len().saturating_sub(paired_containers.len());
+    let non_protocol_entries = names
+        .len()
+        .saturating_sub(proofs.len())
+        .saturating_sub(preparations.len())
+        .saturating_sub(paired_containers.len());
+    if non_protocol_entries > limits.max_root_entries {
+        bail!("private residue root exceeded its non-protocol entry budget");
+    }
+    if logical_directories > limits.max_directories {
         bail!(
             "private residue root contains {} directories, exceeding its cleanup limit of {}",
-            residues.len(),
+            logical_directories,
             limits.max_directories
         );
     }
 
-    let mut tree_budget = TreeBudget {
-        remaining_entries: limits.max_tree_entries,
+    let mut tree_budget = PrivateResidueTreeBudget {
+        entries: TreeBudget {
+            remaining_entries: limits.max_tree_entries,
+        },
+        remaining_bytes: limits.max_total_bytes,
+        remaining_isolation_wrappers: MAX_ISOLATION_WRAPPERS,
     };
-    let mut remaining_bytes = limits.max_total_bytes;
+    // Protocol entries have their own bounded validation: root headroom,
+    // exact wrapper contents and canonical proofs of at most 4096 bytes each.
+    // Audit only user payloads against the caller's tree and byte limits.
+    let authorized_links = BTreeSet::new();
     for residue in &residues {
+        if paired_containers.contains(&residue.name) {
+            continue;
+        }
         ensure_before_deadline(Some(deadline), "before private residue tree audit")?;
         let name_c = c_string(&residue.name)?;
         let directory = openat_directory(root.directory.as_raw_fd(), &name_c)?;
@@ -526,12 +638,37 @@ fn scavenge_private_random_directories_linux(
                 root.path().join(&residue.name).display()
             );
         }
+        let directory = if residue.identity != residue.payload_identity {
+            let slot = open_container_with_entries(
+                root,
+                &residue.name,
+                None,
+                &residue.payload_identity,
+                &names,
+            )?;
+            let Some(payload) = &slot.payload else {
+                continue;
+            };
+            inspect_private_quarantine_directory_read_only(
+                &slot.root,
+                OsStr::new(PAYLOAD_ENTRY_NAME),
+                payload,
+                &residue.payload_identity,
+            )?;
+            let payload = openat_directory(slot.root.directory.as_raw_fd(), c"payload")?;
+            if identity_from_stat(&fstat(payload.as_raw_fd())?) != residue.payload_identity {
+                bail!("private residue payload changed before bounded audit");
+            }
+            payload
+        } else {
+            directory
+        };
         audit_private_residue_tree(
             directory.as_raw_fd(),
             root_stat.st_dev,
             0,
             &mut tree_budget,
-            &mut remaining_bytes,
+            &authorized_links,
             Some(deadline),
         )
         .with_context(|| {
@@ -544,6 +681,14 @@ fn scavenge_private_random_directories_linux(
 
     let mut removed = 0usize;
     for residue in residues {
+        // The live source transaction below owns both coordinates regardless
+        // of root enumeration order; never delete its wrapper first.
+        if paired_containers.contains(&residue.name) {
+            continue;
+        }
+        if !root.direct_child_exists(&residue.name)? {
+            continue;
+        }
         ensure_before_deadline(Some(deadline), "before top-level residue quarantine")?;
         let cleanup_name = if residue.already_quarantined {
             residue.name
@@ -557,14 +702,48 @@ fn scavenge_private_random_directories_linux(
             )?;
             cleanup_name
         };
+        // Reuse the root scan for sentinel-less cleanup containers. A complete
+        // slot with payload can continue through the ordinary tree walker.
+        let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(&cleanup_name)?)?;
+        if identity_from_stat(&stat) != residue.payload_identity {
+            let slot = open_container_with_entries(
+                root,
+                &cleanup_name,
+                None,
+                &residue.payload_identity,
+                &names,
+            )?;
+            if slot.payload.is_none() {
+                remove_empty_container(root, &cleanup_name, slot)?;
+                removed = removed.saturating_add(1);
+                continue;
+            }
+        }
         remove_tree_at_name_linux_with_deadline(
             root,
             &cleanup_name,
-            &residue.identity,
+            &residue.payload_identity,
             TreeLinkPolicy::UnlinkLinks,
             Some(deadline),
         )?;
         removed = removed.saturating_add(1);
+    }
+    for proof in proofs {
+        ensure_before_deadline(Some(deadline), "during empty-container proof cleanup")?;
+        if root.direct_child_exists(&proof)? {
+            remove_empty_container_proof(root, &proof, &names)?;
+        }
+    }
+    for (name, proof) in preparations {
+        ensure_before_deadline(Some(deadline), "during preparation proof cleanup")?;
+        if root.direct_child_exists(&name)? {
+            inspect_prepared_slot(root, &proof)?;
+            // A slot is completed/removed by its residue transaction above.
+            if root.direct_child_exists(OsStr::from_bytes(&proof.container))? {
+                bail!("preparation container was not recovered");
+            }
+            remove_preparation_proof(root, &proof)?;
+        }
     }
     ensure_before_deadline(Some(deadline), "after private residue cleanup")?;
     root.verify()?;
@@ -717,19 +896,32 @@ fn parse_fixed_lower_hex_u64(bytes: &[u8]) -> Result<u64> {
 }
 
 #[cfg(target_os = "linux")]
+struct PrivateResidueTreeBudget {
+    entries: TreeBudget,
+    remaining_bytes: u64,
+    remaining_isolation_wrappers: usize,
+}
+
+#[cfg(target_os = "linux")]
 fn audit_private_residue_tree(
     fd: RawFd,
     device: libc::dev_t,
     depth: usize,
-    entry_budget: &mut TreeBudget,
-    remaining_bytes: &mut u64,
+    budget: &mut PrivateResidueTreeBudget,
+    authorized_links: &BTreeSet<(u64, u64)>,
     deadline: Option<Instant>,
 ) -> Result<()> {
     ensure_before_deadline(deadline, "during private residue tree audit")?;
     if depth > MAX_TREE_DEPTH {
         bail!("private residue tree exceeded its maximum depth of {MAX_TREE_DEPTH}");
     }
-    for name in directory_entries_until(fd, entry_budget, deadline)? {
+    // Enumeration gets only one provisional protocol entry per directory.
+    // It is exempted only after its complete isolation binding is checked.
+    let mut enumeration_budget = TreeBudget {
+        remaining_entries: budget.entries.remaining_entries.saturating_add(1),
+    };
+    let mut isolation_wrapper_seen = false;
+    for name in directory_entries_until(fd, &mut enumeration_budget, deadline)? {
         ensure_before_deadline(deadline, "during private residue tree audit")?;
         let name_c = c_string(&name)?;
         let stat = fstatat_no_follow(fd, &name_c)?;
@@ -740,6 +932,15 @@ fn audit_private_residue_tree(
             );
         }
         let kind = stat.st_mode & libc::S_IFMT;
+        // With working no-replace rename the encoded inode is the entry
+        // itself, so it receives no wrapper exemption.
+        let isolation_identity = entry_quarantine_identity(&name)?
+            .filter(|expected| *expected != identity_from_stat(&stat));
+        if isolation_identity.is_none() {
+            budget.entries.consume()?;
+        } else if kind != libc::S_IFDIR || isolation_wrapper_seen {
+            bail!("private residue has an invalid or duplicate entry isolation wrapper");
+        }
         match kind {
             libc::S_IFDIR => {
                 if stat.st_mode & 0o777 != 0o700 {
@@ -756,23 +957,56 @@ fn audit_private_residue_tree(
                         name.to_string_lossy()
                     );
                 }
+                let child_depth = if let Some(expected) = isolation_identity {
+                    if expected.device != identity_from_stat(&stat).device {
+                        bail!("private residue entry isolation device mismatch");
+                    }
+                    let mut slot_budget = TreeBudget {
+                        remaining_entries: 1,
+                    };
+                    let entries =
+                        directory_entries_until(child.as_raw_fd(), &mut slot_budget, deadline)?;
+                    if let Some(payload) = entries.first() {
+                        if payload != PAYLOAD_ENTRY_NAME
+                            || identity_from_stat(&fstatat_no_follow(
+                                child.as_raw_fd(),
+                                c"payload",
+                            )?) != expected
+                        {
+                            bail!("private residue entry isolation payload binding mismatch");
+                        }
+                    }
+                    budget.remaining_isolation_wrappers =
+                        budget.remaining_isolation_wrappers.checked_sub(1).context(
+                            "private residue exceeded its tree-wide isolation wrapper limit",
+                        )?;
+                    isolation_wrapper_seen = true;
+                    // The payload itself and its descendants still consume
+                    // the ordinary entry, byte and logical depth budgets.
+                    depth
+                } else {
+                    depth.saturating_add(1)
+                };
                 audit_private_residue_tree(
                     child.as_raw_fd(),
                     device,
-                    depth.saturating_add(1),
-                    entry_budget,
-                    remaining_bytes,
+                    child_depth,
+                    budget,
+                    authorized_links,
                     deadline,
                 )?;
             }
             libc::S_IFREG => {
-                if stat.st_nlink != 1 || stat.st_mode & 0o777 != 0o600 {
+                let identity = identity_from_stat(&stat);
+                let authorized_pair = stat.st_nlink == 2
+                    && authorized_links.contains(&(identity.device, identity.file));
+                if (stat.st_nlink != 1 && !authorized_pair) || stat.st_mode & 0o777 != 0o600 {
                     bail!(
                         "private residue file is not owner-private and single-link: {}",
                         name.to_string_lossy()
                     );
                 }
-                consume_private_residue_bytes(stat.st_size, remaining_bytes)?;
+                consume_private_residue_bytes(stat.st_size, &mut budget.remaining_bytes)?;
             }
             libc::S_IFLNK => {
                 if stat.st_nlink != 1 {
@@ -781,7 +1015,7 @@ fn audit_private_residue_tree(
                         name.to_string_lossy()
                     );
                 }
-                consume_private_residue_bytes(stat.st_size, remaining_bytes)?;
+                consume_private_residue_bytes(stat.st_size, &mut budget.remaining_bytes)?;
             }
             _ => bail!(
                 "private residue contains a special file: {}",
@@ -790,6 +1024,35 @@ fn audit_private_residue_tree(
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn entry_quarantine_identity(name: &OsStr) -> Result<Option<FileIdentity>> {
+    let Some(suffix) = name
+        .as_bytes()
+        .strip_prefix(ENTRY_QUARANTINE_PREFIX.as_bytes())
+    else {
+        return Ok(None);
+    };
+    let fields: Vec<_> = suffix.split(|byte| *byte == b'-').collect();
+    // The original source name is gone after isolation. Validate the canonical
+    // checksum encoding (including source length), then bind the payload inode.
+    if fields.len() != 6
+        || fields[0] != b"maco"
+        || fields[1] != b"v1"
+        || fields[2].len() != 32
+        || !fields[2]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        || !canonical_decimal_u64(fields[3])
+        || !(1..=255).contains(&std::str::from_utf8(fields[3])?.parse::<u64>()?)
+    {
+        bail!("private residue entry isolation name is malformed");
+    }
+    Ok(Some(FileIdentity {
+        device: parse_fixed_lower_hex_u64(fields[4])?,
+        file: parse_fixed_lower_hex_u64(fields[5])?,
+    }))
 }
 
 #[cfg(target_os = "linux")]
@@ -825,7 +1088,7 @@ fn temp_quarantine_name(file_name: &OsStr, source: &OsStr, identity: &FileIdenti
     ))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn component_checksum_tag(name: &OsStr) -> String {
     component_checksum(name)[8..40].to_string()
 }
@@ -890,6 +1153,7 @@ fn is_canonical_decimal_u64(value: &str) -> bool {
 #[cfg(unix)]
 struct TempQuarantineBinding {
     target: OsString,
+    #[cfg(target_os = "linux")]
     identity: FileIdentity,
 }
 
@@ -941,7 +1205,11 @@ fn canonical_temp_quarantine_binding(name: &OsStr) -> Result<Option<TempQuaranti
     if expected_binding.as_bytes() != binding {
         bail!("state temp quarantine target/source/identity binding does not match");
     }
-    Ok(Some(TempQuarantineBinding { target, identity }))
+    Ok(Some(TempQuarantineBinding {
+        target,
+        #[cfg(target_os = "linux")]
+        identity,
+    }))
 }
 
 #[cfg(unix)]
@@ -981,21 +1249,54 @@ fn quarantine_direct_child_directory_linux(
     let source_stat = fstatat_optional_no_follow(parent_fd, &source)?;
     let quarantine_stat = fstatat_optional_no_follow(parent_fd, &quarantine)?;
     match (source_stat, quarantine_stat) {
-        (Some(_), Some(_)) => bail!(
-            "source and quarantine both exist; refusing ambiguous recovery for {}",
-            root.path().join(child_name).display()
-        ),
+        (Some(stat), Some(q_stat)) => {
+            if identity_from_stat(&stat) != *expected || identity_from_stat(&q_stat) == *expected {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory quarantine for {}",
+                    root.path().join(child_name).display()
+                );
+            }
+            validate_private_quarantine_directory(root, child_name, &stat, expected)?;
+            let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
+            if slot.payload.is_some() {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory quarantine for {}",
+                    root.path().join(child_name).display()
+                );
+            }
+            move_into_container(root, child_name, &slot, expected, true)?;
+            Ok(expected.clone())
+        }
         (None, None) => bail!(
             "source and quarantine are both absent; refusing ambiguous recovery for {}",
             root.path().join(child_name).display()
         ),
         (None, Some(stat)) => {
-            validate_private_quarantine_directory(root, quarantine_name, &stat, expected)?;
+            if identity_from_stat(&stat) == *expected {
+                validate_private_quarantine_directory(root, quarantine_name, &stat, expected)?;
+            } else {
+                let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
+                validate_private_quarantine_directory(
+                    &slot.root,
+                    OsStr::new(PAYLOAD_ENTRY_NAME),
+                    slot.payload
+                        .as_ref()
+                        .context("directory quarantine payload missing")?,
+                    expected,
+                )?;
+            }
             Ok(expected.clone())
         }
         (Some(stat), None) => {
             validate_private_quarantine_directory(root, child_name, &stat, expected)?;
-            rename_noreplace_at(root, child_name, quarantine_name)?;
+            if let Err(error) = rename_noreplace_at(root, child_name, quarantine_name) {
+                if !is_rename_noreplace_unsupported(&error) {
+                    return Err(error);
+                }
+                let slot = prepare_container(root, quarantine_name, child_name, expected)?;
+                move_into_container(root, child_name, &slot, expected, true)?;
+                return Ok(expected.clone());
+            }
             let rebound = fstatat_no_follow(parent_fd, &quarantine)?;
             if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
                 || identity_from_stat(&rebound) != *expected
@@ -1021,27 +1322,65 @@ fn restore_quarantined_direct_child_directory_linux(
     quarantine_name: &OsStr,
     expected: &FileIdentity,
 ) -> Result<FileIdentity> {
+    finish_container_cleanup_for_name(root, quarantine_name, expected)?;
     let parent_fd = root.directory.as_raw_fd();
     let source = c_string(child_name)?;
     let quarantine = c_string(quarantine_name)?;
     let source_stat = fstatat_optional_no_follow(parent_fd, &source)?;
     let quarantine_stat = fstatat_optional_no_follow(parent_fd, &quarantine)?;
     match (source_stat, quarantine_stat) {
-        (Some(_), Some(_)) => bail!(
-            "source and quarantine both exist; refusing ambiguous restore for {}",
-            root.path().join(child_name).display()
-        ),
+        (Some(stat), Some(q_stat)) => {
+            if identity_from_stat(&stat) != *expected || identity_from_stat(&q_stat) == *expected {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory restore for {}",
+                    root.path().join(child_name).display()
+                );
+            }
+            validate_private_quarantine_directory(root, child_name, &stat, expected)?;
+            let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
+            if slot.payload.is_some() {
+                bail!("source and quarantine payload both exist during restore");
+            }
+            remove_empty_container(root, quarantine_name, slot)?;
+            Ok(expected.clone())
+        }
         (None, None) => bail!(
             "source and quarantine are both absent; refusing ambiguous restore for {}",
             root.path().join(child_name).display()
         ),
         (Some(stat), None) => {
             validate_private_quarantine_directory(root, child_name, &stat, expected)?;
+            let proof = expected_preparation(child_name, expected, quarantine_name)?;
+            if root.direct_child_exists(preparation_proof_name(quarantine_name))? {
+                remove_preparation_proof(root, &proof)?;
+            }
             Ok(expected.clone())
         }
         (None, Some(stat)) => {
-            validate_private_quarantine_directory(root, quarantine_name, &stat, expected)?;
-            rename_noreplace_at(root, quarantine_name, child_name)?;
+            if identity_from_stat(&stat) == *expected {
+                validate_private_quarantine_directory(root, quarantine_name, &stat, expected)?;
+                rename_noreplace_at(root, quarantine_name, child_name)?;
+            } else {
+                let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
+                validate_private_quarantine_directory(
+                    &slot.root,
+                    OsStr::new(PAYLOAD_ENTRY_NAME),
+                    slot.payload
+                        .as_ref()
+                        .context("restore quarantine payload missing")?,
+                    expected,
+                )?;
+                rename_noreplace_between(
+                    slot.root.directory.as_raw_fd(),
+                    c"payload",
+                    parent_fd,
+                    &source,
+                )
+                .context("no-replace restore from quarantine container is unavailable")?;
+                slot.root.sync_directory_fenced()?;
+                sync_directory(root)?;
+                remove_empty_container(root, quarantine_name, slot)?;
+            }
             let rebound = fstatat_no_follow(parent_fd, &source)?;
             if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
                 || identity_from_stat(&rebound) != *expected
@@ -1067,12 +1406,36 @@ fn validate_private_quarantine_directory(
     stat: &libc::stat,
     expected: &FileIdentity,
 ) -> Result<()> {
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || identity_from_stat(stat) != *expected
-        || stat.st_uid != unsafe { libc::geteuid() }
-    {
+    validate_private_quarantine_directory_mode(root, name, stat, expected, true)
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_private_quarantine_directory_read_only(
+    root: &SafeRoot,
+    name: &OsStr,
+    stat: &libc::stat,
+    expected: &FileIdentity,
+) -> Result<()> {
+    validate_private_quarantine_directory_mode(root, name, stat, expected, false)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_private_quarantine_directory_mode(
+    root: &SafeRoot,
+    name: &OsStr,
+    stat: &libc::stat,
+    expected: &FileIdentity,
+    tighten_mode: bool,
+) -> Result<()> {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR || stat.st_uid != unsafe { libc::geteuid() } {
         bail!(
-            "quarantine directory binding is unsafe or changed: {}",
+            "quarantine directory binding is unsafe: {}",
+            root.path().join(name).display()
+        );
+    }
+    if identity_from_stat(stat) != *expected {
+        bail!(
+            "quarantine directory identity changed: {}",
             root.path().join(name).display()
         );
     }
@@ -1096,6 +1459,9 @@ fn validate_private_quarantine_directory(
         "opened quarantine directory",
     )?;
     if opened.st_mode & 0o777 != 0o700 {
+        if !tighten_mode {
+            bail!("read-only quarantine inspection requires owner-private mode 0700");
+        }
         if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
             return Err(std::io::Error::last_os_error()).with_context(|| {
                 format!(
@@ -1130,13 +1496,13 @@ fn remove_quarantined_direct_child_tree_linux(
     let cleanup_exists =
         fstatat_optional_no_follow(root.directory.as_raw_fd(), &cleanup)?.is_some();
     if !source_exists && !cleanup_exists {
-        return Ok(false);
-    }
-    if source_exists && cleanup_exists {
-        bail!(
-            "quarantine and cleanup residue both exist; refusing ambiguous removal for {}",
-            root.path().join(quarantine_name).display()
-        );
+        let completed_cleanup = finish_container_cleanup_for_name(root, quarantine_name, expected)?;
+        if fstatat_optional_no_follow(root.directory.as_raw_fd(), &quarantine)?.is_some()
+            || fstatat_optional_no_follow(root.directory.as_raw_fd(), &cleanup)?.is_some()
+        {
+            bail!("completed quarantine deletion coordinate reappeared");
+        }
+        return Ok(completed_cleanup);
     }
     let expected_mount_id = linux_mount_identity_for_fd(root.directory.as_raw_fd())?.mount_id;
     let preaudit_name = if source_exists {
@@ -1144,16 +1510,81 @@ fn remove_quarantined_direct_child_tree_linux(
     } else {
         cleanup_name.as_os_str()
     };
-    audit_tree_at_name_linux_on_mount(
-        root,
-        preaudit_name,
-        expected,
-        policy,
-        None,
-        expected_mount_id,
-    )?;
-    quarantine_direct_child_directory_linux(root, quarantine_name, &cleanup_name, expected)?;
+    if let Some(payload) = quarantined_payload_root(root, preaudit_name, expected)? {
+        let (parent, leaf) = if payload.identity() == expected
+            && payload.path() == root.path().join(preaudit_name)
+        {
+            (root.clone(), preaudit_name.to_os_string())
+        } else {
+            (
+                open_container(root, preaudit_name, None, expected)?.root,
+                OsString::from(PAYLOAD_ENTRY_NAME),
+            )
+        };
+        audit_tree_at_name_linux_on_mount(
+            &parent,
+            &leaf,
+            expected,
+            policy,
+            None,
+            expected_mount_id,
+        )?;
+    }
+    if source_exists {
+        let stat = fstatat_no_follow(root.directory.as_raw_fd(), &quarantine)?;
+        if identity_from_stat(&stat) == *expected {
+            quarantine_direct_child_directory_linux(
+                root,
+                quarantine_name,
+                &cleanup_name,
+                expected,
+            )?;
+        } else {
+            let old = open_container(root, quarantine_name, None, expected)?;
+            if !cleanup_exists {
+                if old.payload.is_none() {
+                    remove_empty_container(root, quarantine_name, old)?;
+                    return Ok(true);
+                }
+                match rename_noreplace_at(root, quarantine_name, &cleanup_name) {
+                    Ok(()) => {
+                        sync_directory(root)?;
+                    }
+                    Err(error) if is_rename_noreplace_unsupported(&error) => {
+                        let new =
+                            prepare_container(root, &cleanup_name, quarantine_name, expected)?;
+                        move_into_container(
+                            &old.root,
+                            OsStr::new(PAYLOAD_ENTRY_NAME),
+                            &new,
+                            expected,
+                            true,
+                        )?;
+                        remove_empty_container(root, quarantine_name, old)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                let new = open_container(root, &cleanup_name, Some(quarantine_name), expected)?;
+                match (old.payload.is_some(), new.payload.is_some()) {
+                    (true, false) => move_into_container(
+                        &old.root,
+                        OsStr::new(PAYLOAD_ENTRY_NAME),
+                        &new,
+                        expected,
+                        true,
+                    )?,
+                    (false, true) => {}
+                    _ => bail!("ambiguous quarantine container cleanup transaction"),
+                }
+                remove_empty_container(root, quarantine_name, old)?;
+            }
+        }
+    }
     remove_tree_at_name_linux(root, &cleanup_name, expected, policy)?;
+    // A preceding wrapper may have reached rmdir before its proof unlink,
+    // while the payload was already in the deterministic cleanup coordinate.
+    finish_container_cleanup_for_name(root, quarantine_name, expected)?;
     Ok(true)
 }
 
@@ -1168,12 +1599,35 @@ fn remove_direct_child_tree_unix(
         Some(expected) => expected.clone(),
         None => {
             let name = c_string(child_name)?;
-            let stat = fstatat_no_follow(root.directory.as_raw_fd(), &name)?;
-            identity_from_stat(&stat)
+            if let Some(stat) = fstatat_optional_no_follow(root.directory.as_raw_fd(), &name)? {
+                identity_from_stat(&stat)
+            } else {
+                missing_deletion_identity(root, child_name)?
+                    .context("missing source has no bound deletion recovery evidence")?
+            }
         }
     };
     let quarantine_name = deletion_quarantine_name(child_name, &expected);
-    quarantine_direct_child_directory_linux(root, child_name, &quarantine_name, &expected)?;
+    let source = c_string(child_name)?;
+    let source_exists = fstatat_optional_no_follow(root.directory.as_raw_fd(), &source)?.is_some();
+    if !source_exists
+        && fstatat_optional_no_follow(root.directory.as_raw_fd(), &c_string(&quarantine_name)?)?
+            .is_none()
+        && finish_orphaned_direct_deletion(root, child_name, &quarantine_name, &expected)?
+    {
+        // Check both coordinates with no-follow ENOENT observations, including
+        // after unlinking the exact identity-bound orphan authorization.
+        if fstatat_optional_no_follow(root.directory.as_raw_fd(), &source)?.is_some()
+            || fstatat_optional_no_follow(root.directory.as_raw_fd(), &c_string(&quarantine_name)?)?
+                .is_some()
+        {
+            bail!("completed deletion coordinate reappeared");
+        }
+        return root.sync_directory_fenced();
+    }
+    if source_exists {
+        quarantine_direct_child_directory_linux(root, child_name, &quarantine_name, &expected)?;
+    }
     remove_tree_at_name_linux(root, &quarantine_name, &expected, policy)
 }
 
@@ -1251,7 +1705,7 @@ fn audit_tree_at_name_linux_on_mount(
             root.path().join(name).display()
         );
     }
-    let mut audit_budget = TreeBudget::new();
+    let mut audit_budget = DeletionTreeBudget::new();
     audit_directory_unix(
         child.as_raw_fd(),
         child_stat.st_dev,
@@ -1273,6 +1727,27 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
     expected_mount_id: u64,
 ) -> Result<()> {
     ensure_before_deadline(deadline, "before opening quarantined tree")?;
+    let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(name)?)?;
+    if identity_from_stat(&stat) != *expected {
+        let slot = open_container(root, name, None, expected)?;
+        if let Some(stat) = &slot.payload {
+            validate_private_quarantine_directory(
+                &slot.root,
+                OsStr::new(PAYLOAD_ENTRY_NAME),
+                stat,
+                expected,
+            )?;
+            remove_tree_at_name_linux_with_deadline_on_mount(
+                &slot.root,
+                OsStr::new(PAYLOAD_ENTRY_NAME),
+                expected,
+                policy,
+                deadline,
+                expected_mount_id,
+            )?;
+        }
+        return remove_empty_container(root, name, slot);
+    }
     let directory = root.directory.as_ref();
     verify_linux_mount_for_fd(
         directory.as_raw_fd(),
@@ -1309,7 +1784,7 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
             root.path().join(name).display()
         );
     }
-    let mut audit_budget = TreeBudget::new();
+    let mut audit_budget = DeletionTreeBudget::new();
     audit_directory_unix(
         child.as_raw_fd(),
         child_stat.st_dev,
@@ -1319,7 +1794,7 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
         &mut audit_budget,
         deadline,
     )?;
-    let mut removal_budget = TreeBudget::new();
+    let mut removal_budget = DeletionTreeBudget::new();
     remove_directory_contents_unix(
         child.as_raw_fd(),
         child_stat.st_dev,
@@ -1569,9 +2044,7 @@ where
         let names = match inventory_directory_entries(directory_fd, self.budget) {
             Ok(names) => names,
             Err(error) => {
-                if self.budget.allow_unreadable_directories
-                    && is_permission_denied_error(&error)
-                {
+                if self.budget.allow_unreadable_directories && is_permission_denied_error(&error) {
                     self.budget
                         .unreadable_directories
                         .push(relative_directory.to_path_buf());
@@ -1684,8 +2157,7 @@ where
                     }
                     #[cfg(target_os = "linux")]
                     if let Some(root_mount_id) = self.root_mount_id {
-                        if linux_mount_identity_for_fd(child.as_raw_fd())?.mount_id
-                            != root_mount_id
+                        if linux_mount_identity_for_fd(child.as_raw_fd())?.mount_id != root_mount_id
                         {
                             bail!(
                                 "repository directory crossed a mount boundary while opening: {}",
@@ -1821,13 +2293,123 @@ impl TreeBudget {
 }
 
 #[cfg(target_os = "linux")]
+// One active isolation wrapper at each inclusive logical depth, 0..=MAX_TREE_DEPTH.
+const MAX_ISOLATION_WRAPPERS: usize = MAX_TREE_DEPTH + 1;
+
+#[cfg(target_os = "linux")]
+struct DeletionTreeBudget {
+    entries: TreeBudget,
+    remaining_isolation_wrappers: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl DeletionTreeBudget {
+    fn new() -> Self {
+        Self {
+            entries: TreeBudget::new(),
+            remaining_isolation_wrappers: MAX_ISOLATION_WRAPPERS,
+        }
+    }
+
+    fn consume_isolation_wrapper(&mut self, seen: &mut bool) -> Result<()> {
+        if *seen {
+            bail!("recursive deletion has duplicate entry isolation wrappers");
+        }
+        self.remaining_isolation_wrappers = self
+            .remaining_isolation_wrappers
+            .checked_sub(1)
+            .context("recursive deletion exceeded its tree-wide isolation wrapper limit")?;
+        *seen = true;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct VerifiedEntryIsolation {
+    directory: File,
+    payload_identity: FileIdentity,
+    has_payload: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn verified_entry_isolation(
+    fd: RawFd,
+    name: &OsStr,
+    stat: &libc::stat,
+    expected_mount_id: u64,
+    deadline: Option<Instant>,
+) -> Result<Option<VerifiedEntryIsolation>> {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || stat.st_mode & 0o777 != 0o700
+        || stat.st_uid != unsafe { libc::geteuid() }
+    {
+        return Ok(None);
+    }
+    // Arbitrary payload names are not protocol errors. Keep the strict parser
+    // for private residue auditing, but grant exemptions only to verified slots.
+    let Some(payload_identity) = entry_quarantine_identity(name).ok().flatten() else {
+        return Ok(None);
+    };
+    let expected = identity_from_stat(stat);
+    if payload_identity == expected || payload_identity.device != expected.device {
+        return Ok(None);
+    }
+    let directory = openat_directory(fd, &c_string(name)?)?;
+    let opened = fstat(directory.as_raw_fd())?;
+    if identity_from_stat(&opened) != expected
+        || opened.st_uid != unsafe { libc::geteuid() }
+        || opened.st_mode & 0o777 != 0o700
+    {
+        bail!("entry isolation container changed during verification");
+    }
+    verify_linux_mount_for_fd(
+        directory.as_raw_fd(),
+        expected_mount_id,
+        "verified entry isolation",
+    )?;
+    let mut slot_budget = TreeBudget {
+        remaining_entries: 2,
+    };
+    let entries = directory_entries_prefix_until(
+        directory.as_raw_fd(),
+        &mut slot_budget,
+        deadline,
+        2,
+    )?;
+    if entries.len() > 1 {
+        return Ok(None);
+    }
+    if let Some(payload) = entries.first() {
+        if payload != PAYLOAD_ENTRY_NAME {
+            return Ok(None);
+        }
+        let payload_stat = fstatat_no_follow(directory.as_raw_fd(), c"payload")?;
+        if identity_from_stat(&payload_stat) != payload_identity {
+            return Ok(None);
+        }
+        verify_linux_mount_at(
+            directory.as_raw_fd(),
+            c"payload",
+            &payload_stat,
+            expected_mount_id,
+            "verified entry isolation payload",
+        )?;
+    }
+    Ok(Some(VerifiedEntryIsolation {
+        directory,
+        payload_identity,
+        has_payload: !entries.is_empty(),
+    }))
+}
+
+#[cfg(target_os = "linux")]
 fn audit_directory_unix(
     fd: RawFd,
     device: libc::dev_t,
     expected_mount_id: u64,
     policy: TreeLinkPolicy,
     depth: usize,
-    budget: &mut TreeBudget,
+    budget: &mut DeletionTreeBudget,
     deadline: Option<Instant>,
 ) -> Result<()> {
     ensure_before_deadline(deadline, "during recursive deletion audit")?;
@@ -1835,7 +2417,8 @@ fn audit_directory_unix(
     if depth > MAX_TREE_DEPTH {
         bail!("recursive deletion exceeded its maximum depth of {MAX_TREE_DEPTH}");
     }
-    for name in directory_entries_until(fd, budget, deadline)? {
+    let mut isolation_wrapper_seen = false;
+    for name in directory_entries_until(fd, &mut budget.entries, deadline)? {
         ensure_before_deadline(deadline, "during recursive deletion audit")?;
         let cname = c_string(&name)?;
         let stat = fstatat_no_follow(fd, &cname)?;
@@ -1852,6 +2435,21 @@ fn audit_directory_unix(
             expected_mount_id,
             "quarantine tree entry during deletion audit",
         )?;
+        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)? {
+            budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
+            // The wrapper is protocol structure; its payload consumes the
+            // ordinary logical directory depth when visited below it.
+            audit_directory_unix(
+                slot.directory.as_raw_fd(),
+                device,
+                expected_mount_id,
+                policy,
+                depth,
+                budget,
+                deadline,
+            )?;
+            continue;
+        }
         let kind = stat.st_mode & libc::S_IFMT;
         if kind == libc::S_IFDIR {
             let child = openat_directory(fd, &cname)?;
@@ -1907,7 +2505,7 @@ fn remove_directory_contents_unix(
     expected_mount_id: u64,
     policy: TreeLinkPolicy,
     depth: usize,
-    budget: &mut TreeBudget,
+    budget: &mut DeletionTreeBudget,
     deadline: Option<Instant>,
 ) -> Result<()> {
     ensure_before_deadline(deadline, "during recursive deletion")?;
@@ -1915,7 +2513,26 @@ fn remove_directory_contents_unix(
     if depth > MAX_TREE_DEPTH {
         bail!("recursive deletion exceeded its maximum depth of {MAX_TREE_DEPTH}");
     }
-    for name in directory_entries_until(fd, budget, deadline)? {
+    let mut recovery_entries = Vec::new();
+    let mut ordinary_entries = Vec::new();
+    for name in directory_entries_until(fd, &mut budget.entries, deadline)? {
+        ensure_before_deadline(deadline, "before child recovery classification")?;
+        let is_recovery = if name.as_bytes().starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes()) {
+            let stat = fstatat_no_follow(fd, &c_string(&name)?)?;
+            verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?.is_some()
+        } else {
+            false
+        };
+        if is_recovery {
+            recovery_entries.push(name);
+        } else {
+            ordinary_entries.push(name);
+        }
+    }
+    // Finish verified recovery slots before an ordinary sibling can create a
+    // second slot, even when that sibling sorts before the protocol prefix.
+    let mut isolation_wrapper_seen = false;
+    for name in recovery_entries.into_iter().chain(ordinary_entries) {
         ensure_before_deadline(deadline, "before child quarantine")?;
         let source_name = c_string(&name)?;
         let stat = fstatat_no_follow(fd, &source_name)?;
@@ -1933,14 +2550,97 @@ fn remove_directory_contents_unix(
             "quarantine tree entry before child rename",
         )?;
         let expected = identity_from_stat(&stat);
+        // A fallback isolation slot survives an interrupted unlink. Reuse its
+        // verified payload binding rather than nesting another slot around it.
+        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)? {
+            budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
+            if slot.has_payload {
+                remove_isolated_child_unix(
+                    slot.directory.as_raw_fd(),
+                    (OsStr::new(PAYLOAD_ENTRY_NAME), &slot.payload_identity),
+                    expected_mount_id,
+                    policy,
+                    depth,
+                    budget,
+                    deadline,
+                )?;
+            }
+            drop(slot);
+            let rebound = fstatat_no_follow(fd, &source_name)?;
+            if identity_from_stat(&rebound) != expected
+                || rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
+                || rebound.st_mode & 0o777 != 0o700
+                || rebound.st_uid != unsafe { libc::geteuid() }
+            {
+                bail!("entry isolation container changed before cleanup");
+            }
+            verify_linux_mount_at(
+                fd,
+                &source_name,
+                &rebound,
+                expected_mount_id,
+                "resumed entry isolation cleanup",
+            )?;
+            if unsafe { libc::unlinkat(fd, source_name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to remove resumed entry isolation container");
+            }
+            continue;
+        }
         let quarantine_name = entry_quarantine_name(&name, &expected);
         let quarantine_c = c_string(&quarantine_name)?;
-        rename_noreplace_fd(fd, &source_name, &quarantine_c).with_context(|| {
-            format!(
-                "failed to quarantine child entry {} before deletion",
-                name.to_string_lossy()
-            )
-        })?;
+        let parent_fd = fd;
+        let slot = match rename_noreplace_fd(fd, &source_name, &quarantine_c) {
+            Ok(()) => None,
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                let slot = private_slot(fd, &quarantine_c, true)?;
+                let before = fstatat_no_follow(fd, &source_name)?;
+                if identity_from_stat(&before) != expected
+                    || before.st_mode & libc::S_IFMT != stat.st_mode & libc::S_IFMT
+                {
+                    bail!("child entry changed before exclusive-slot isolation");
+                }
+                verify_linux_mount_at(
+                    fd,
+                    &source_name,
+                    &before,
+                    expected_mount_id,
+                    "child before isolation",
+                )?;
+                if unsafe {
+                    libc::renameat(
+                        fd,
+                        source_name.as_ptr(),
+                        slot.as_raw_fd(),
+                        c"payload".as_ptr(),
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to isolate deletion entry");
+                }
+                slot.sync_all()?;
+                if fstatat_optional_no_follow(fd, &source_name)?.is_some() {
+                    bail!("isolated entry source reappeared");
+                }
+                Some(slot)
+            }
+            Err(error) => {
+                return Err(error).context("failed to quarantine child entry before deletion")
+            }
+        };
+        let slot_identity = slot
+            .as_ref()
+            .map(|file| fstat(file.as_raw_fd()).map(|stat| identity_from_stat(&stat)))
+            .transpose()?;
+        let fd = slot.as_ref().map_or(fd, AsRawFd::as_raw_fd);
+        let isolated_name = if slot.is_some() {
+            OsStr::new(PAYLOAD_ENTRY_NAME)
+        } else {
+            quarantine_name.as_os_str()
+        };
+        let isolated_c = c_string(isolated_name)?;
+        let quarantine_c = isolated_c;
         let rebound = fstatat_no_follow(fd, &quarantine_c)?;
         if identity_from_stat(&rebound) != expected
             || rebound.st_mode & libc::S_IFMT != stat.st_mode & libc::S_IFMT
@@ -1957,99 +2657,141 @@ fn remove_directory_contents_unix(
             expected_mount_id,
             "quarantined child after rename",
         )?;
-        if fstatat_optional_no_follow(fd, &source_name)?.is_some() {
+        if fstatat_optional_no_follow(parent_fd, &source_name)?.is_some() {
             bail!("child source name reappeared during quarantine");
         }
-        let cname = c_string(&quarantine_name)?;
-        let quarantined = fstatat_no_follow(fd, &cname)?;
-        if identity_from_stat(&quarantined) != expected {
-            bail!("quarantined child identity changed before deletion");
+        remove_isolated_child_unix(
+            fd,
+            (isolated_name, &expected),
+            expected_mount_id,
+            policy,
+            depth,
+            budget,
+            deadline,
+        )?;
+        if let Some(identity) = slot_identity {
+            let container_c = c_string(&quarantine_name)?;
+            let rebound = fstatat_no_follow(parent_fd, &container_c)?;
+            if identity_from_stat(&rebound) != identity {
+                bail!("entry isolation container changed before cleanup");
+            }
+            verify_linux_mount_at(
+                parent_fd,
+                &container_c,
+                &rebound,
+                expected_mount_id,
+                "entry isolation cleanup",
+            )?;
+            drop(slot);
+            if unsafe { libc::unlinkat(parent_fd, container_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to remove entry isolation container");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn remove_isolated_child_unix(
+    fd: RawFd,
+    binding: (&OsStr, &FileIdentity),
+    expected_mount_id: u64,
+    policy: TreeLinkPolicy,
+    depth: usize,
+    budget: &mut DeletionTreeBudget,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let (name, expected) = binding;
+    let cname = c_string(name)?;
+    let quarantined = fstatat_no_follow(fd, &cname)?;
+    if identity_from_stat(&quarantined) != *expected {
+        bail!("quarantined child identity changed before deletion");
+    }
+    verify_linux_mount_at(
+        fd,
+        &cname,
+        &quarantined,
+        expected_mount_id,
+        "quarantined child before deletion",
+    )?;
+    let kind = quarantined.st_mode & libc::S_IFMT;
+    if kind == libc::S_IFDIR {
+        let child = openat_directory(fd, &cname)?;
+        let opened = fstat(child.as_raw_fd())?;
+        if identity_from_stat(&opened) != *expected {
+            bail!(
+                "directory entry changed during deletion: {}",
+                name.to_string_lossy()
+            );
+        }
+        verify_linux_mount_for_fd(
+            child.as_raw_fd(),
+            expected_mount_id,
+            "opened quarantine child during deletion",
+        )?;
+        remove_directory_contents_unix(
+            child.as_raw_fd(),
+            quarantined.st_dev,
+            expected_mount_id,
+            policy,
+            depth.saturating_add(1),
+            budget,
+            deadline,
+        )?;
+        drop(child);
+        ensure_before_deadline(deadline, "before child directory unlink")?;
+        let rebound = fstatat_no_follow(fd, &cname)?;
+        if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || identity_from_stat(&rebound) != *expected
+        {
+            bail!(
+                "child directory binding changed immediately before removal: {}",
+                name.to_string_lossy()
+            );
         }
         verify_linux_mount_at(
             fd,
             &cname,
-            &quarantined,
+            &rebound,
             expected_mount_id,
-            "quarantined child before deletion",
+            "quarantine child directory before removal",
         )?;
-        let kind = quarantined.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFDIR {
-            let child = openat_directory(fd, &cname)?;
-            let opened = fstat(child.as_raw_fd())?;
-            if identity_from_stat(&opened) != expected {
-                bail!(
-                    "directory entry changed during deletion: {}",
+        if unsafe { libc::unlinkat(fd, cname.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to remove child directory {}",
                     name.to_string_lossy()
-                );
-            }
-            verify_linux_mount_for_fd(
-                child.as_raw_fd(),
-                expected_mount_id,
-                "opened quarantine child during deletion",
-            )?;
-            remove_directory_contents_unix(
-                child.as_raw_fd(),
-                device,
-                expected_mount_id,
-                policy,
-                depth.saturating_add(1),
-                budget,
-                deadline,
-            )?;
-            drop(child);
-            ensure_before_deadline(deadline, "before child directory unlink")?;
-            let rebound = fstatat_no_follow(fd, &cname)?;
-            if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
-                || identity_from_stat(&rebound) != expected
-            {
-                bail!(
-                    "child directory binding changed immediately before removal: {}",
-                    name.to_string_lossy()
-                );
-            }
-            verify_linux_mount_at(
-                fd,
-                &cname,
-                &rebound,
-                expected_mount_id,
-                "quarantine child directory before removal",
-            )?;
-            if unsafe { libc::unlinkat(fd, cname.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-                return Err(std::io::Error::last_os_error()).with_context(|| {
-                    format!(
-                        "failed to remove child directory {}",
-                        name.to_string_lossy()
-                    )
-                });
-            }
-        } else {
-            if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
-                && (kind == libc::S_IFLNK || kind != libc::S_IFREG || quarantined.st_nlink != 1)
-            {
-                bail!(
-                    "artifact entry changed to an unsafe type: {}",
-                    name.to_string_lossy()
-                );
-            }
-            let rebound = fstatat_no_follow(fd, &cname)?;
-            if identity_from_stat(&rebound) != expected || rebound.st_mode & libc::S_IFMT != kind {
-                bail!(
-                    "child entry binding changed immediately before unlink: {}",
-                    name.to_string_lossy()
-                );
-            }
-            verify_linux_mount_at(
-                fd,
-                &cname,
-                &rebound,
-                expected_mount_id,
-                "quarantine child entry before unlink",
-            )?;
-            ensure_before_deadline(deadline, "before child unlink")?;
-            if unsafe { libc::unlinkat(fd, cname.as_ptr(), 0) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("failed to unlink child {}", name.to_string_lossy()));
-            }
+                )
+            });
+        }
+    } else {
+        if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
+            && (kind == libc::S_IFLNK || kind != libc::S_IFREG || quarantined.st_nlink != 1)
+        {
+            bail!(
+                "artifact entry changed to an unsafe type: {}",
+                name.to_string_lossy()
+            );
+        }
+        let rebound = fstatat_no_follow(fd, &cname)?;
+        if identity_from_stat(&rebound) != *expected || rebound.st_mode & libc::S_IFMT != kind {
+            bail!(
+                "child entry binding changed immediately before unlink: {}",
+                name.to_string_lossy()
+            );
+        }
+        verify_linux_mount_at(
+            fd,
+            &cname,
+            &rebound,
+            expected_mount_id,
+            "quarantine child entry before unlink",
+        )?;
+        ensure_before_deadline(deadline, "before child unlink")?;
+        if unsafe { libc::unlinkat(fd, cname.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to unlink child {}", name.to_string_lossy()));
         }
     }
     Ok(())
@@ -2065,6 +2807,16 @@ fn directory_entries_until(
     fd: RawFd,
     budget: &mut TreeBudget,
     deadline: Option<Instant>,
+) -> Result<Vec<OsString>> {
+    directory_entries_prefix_until(fd, budget, deadline, usize::MAX)
+}
+
+#[cfg(unix)]
+fn directory_entries_prefix_until(
+    fd: RawFd,
+    budget: &mut TreeBudget,
+    deadline: Option<Instant>,
+    limit: usize,
 ) -> Result<Vec<OsString>> {
     ensure_before_deadline(deadline, "before directory enumeration")?;
     let dot = c".";
@@ -2110,6 +2862,10 @@ fn directory_entries_until(
             return Err(error);
         }
         entries.push(OsString::from_vec(name.to_bytes().to_vec()));
+        if entries.len() >= limit {
+            unsafe { libc::closedir(directory) };
+            break;
+        }
     }
     entries.sort();
     Ok(entries)
