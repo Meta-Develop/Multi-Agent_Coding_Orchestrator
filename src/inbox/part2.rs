@@ -1475,13 +1475,13 @@ fn network_url_span_end(token: &str, enclosing: &[char], bounds: UrlSpanBounds) 
     for (offset, character) in token[start..hard_end].char_indices() {
         let index = start + offset;
         let full_after = &token[index + character.len_utf8()..];
-        if Some(index) != ipv6_host_end
-            && index >= authority_prefix_end
-            && ((is_path_token_boundary(character)
-                && starts_with_assigned_private_path(full_after))
-                || (character == '=' && starts_with_unambiguous_private_path(full_after)))
-        {
-            return index;
+        if Some(index) != ipv6_host_end && index >= authority_prefix_end {
+            if is_path_token_boundary(character) && starts_with_assigned_private_path(full_after) {
+                return index;
+            }
+            if character == '=' && starts_with_unambiguous_private_path(full_after) {
+                return index + 1;
+            }
         }
         match character {
             '(' => inner_parens += 1,
