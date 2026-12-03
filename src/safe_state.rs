@@ -2382,6 +2382,12 @@ impl KernelStateLock {
         Ok(())
     }
 
+    /// The exact descriptor carrying the kernel lock, for mount confinement.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn held_file(&self) -> &File {
+        &self.file
+    }
+
     /// Unlinks the exact pathname named by this exclusively held descriptor
     /// and durably records the parent-directory change. A rebound pathname is
     /// refused before unlink and the opened inode remains locked until return.

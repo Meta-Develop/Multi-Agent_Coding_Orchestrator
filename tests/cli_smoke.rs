@@ -172,7 +172,7 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
     assert!(help.status.success());
     let help_stdout = String::from_utf8(help.stdout).context("decode top-level help")?;
     assert!(
-        help_stdout.contains("Usage: maco <COMMAND>"),
+        help_stdout.contains("Usage: maco [OPTIONS] <COMMAND>"),
         "{help_stdout}"
     );
     for guidance in [
@@ -459,7 +459,10 @@ fn cli_binaries_report_their_own_names_and_shared_build_identity() -> Result<()>
         assert!(output.status.success(), "{name} --help: {output:?}");
         let help = String::from_utf8(output.stdout)?;
         assert!(help.contains("Multi-Agent Runtime System"), "{help}");
-        assert!(help.contains(&format!("Usage: {name} <COMMAND>")), "{help}");
+        assert!(
+            help.contains(&format!("Usage: {name} [OPTIONS] <COMMAND>")),
+            "{help}"
+        );
     }
     Ok(())
 }
