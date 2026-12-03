@@ -1,0 +1,317 @@
+const ARTIFACT_CONTROL_DIRECTORY: &str = "artifacts-control-v1";
+
+fn artifact_context(
+    repository: &ArtifactRepository,
+    write: bool,
+) -> Result<Option<crate::repository_state::RepositoryStateContext>> {
+    let repo = reopen_bound_artifact_repository(repository)?;
+    let context = if write {
+        Some(crate::repository_state::RepositoryStateContext::establish_or_open(&repo, None)?)
+    } else {
+        crate::repository_state::RepositoryStateContext::open_existing(&repo, None)?
+    };
+    if let Some(context) = &context {
+        context.revalidate()?;
+    }
+    Ok(context)
+}
+
+fn control_family_root(
+    repository: &ArtifactRepository,
+    family: ArtifactRetentionFamily,
+    write: bool,
+) -> Result<Option<SafeRoot>> {
+    let Some(context) = artifact_context(repository, write)? else {
+        return Ok(None);
+    };
+    let Some(worktree) = context.worktree_state_path() else {
+        if write
+            && matches!(
+                context,
+                crate::repository_state::RepositoryStateContext::External { .. }
+            )
+        {
+            bail!("external artifact worktree control namespace is missing");
+        }
+        return Ok(None);
+    };
+    let root = SafeRoot::open_existing(worktree)?;
+    let mut names = vec![ARTIFACT_CONTROL_DIRECTORY];
+    if family.authenticated().is_none() {
+        names.push("retention");
+    }
+    names.push(family.label());
+    let result = descend_artifact_control(root, &names, write)?;
+    context.revalidate()?;
+    Ok(result)
+}
+
+fn descend_artifact_control(
+    mut root: SafeRoot,
+    names: &[&str],
+    write: bool,
+) -> Result<Option<SafeRoot>> {
+    for name in names {
+        let binding = if root.direct_child_exists(name)? {
+            root.bind_existing_direct_child_directory(name)?
+        } else if write {
+            root.reserve_direct_child_directory(name)?
+        } else {
+            return Ok(None);
+        };
+        let child = SafeRoot::open_existing(binding.path())?;
+        if child.identity() != binding.identity() {
+            bail!("artifact control directory changed while opening");
+        }
+        binding.verify(&root)?;
+        root = child;
+    }
+    Ok(Some(root))
+}
+
+fn open_artifact_control(
+    repository: &ArtifactRepository,
+    family: RunArtifactFamily,
+    run_id: &str,
+    write: bool,
+) -> Result<Option<ArtifactControl>> {
+    let Some(root) = control_family_root(repository, family.into(), write)? else {
+        return Ok(None);
+    };
+    let Some(runs) = descend_artifact_control(root.clone(), &["runs"], write)? else {
+        return Ok(None);
+    };
+    let Some(run) = descend_artifact_control(runs.clone(), &[run_id], write)? else {
+        return Ok(None);
+    };
+    let context =
+        artifact_context(repository, write)?.context("artifact control context missing")?;
+    Ok(Some(ArtifactControl {
+        root,
+        runs,
+        run,
+        context,
+    }))
+}
+
+impl ArtifactControl {
+    fn placement(&self) -> Result<ArtifactControlPlacement> {
+        self.context.revalidate()?;
+        self.root.verify()?;
+        self.runs.verify()?;
+        self.run.verify()?;
+        Ok(ArtifactControlPlacement {
+            control_root_identity: self.root.identity().clone(),
+            control_run_root_identity: self.runs.identity().clone(),
+            control_run_identity: self.run.identity().clone(),
+            control_run_path_checksum: stable_checksum(&filesystem_path_bytes(self.run.path())),
+        })
+    }
+
+    fn verify(&self, expected: &ArtifactControlPlacement) -> Result<()> {
+        if self.placement()? != *expected {
+            bail!("artifact authoritative control placement changed");
+        }
+        Ok(())
+    }
+}
+
+impl ArtifactRunWriter {
+    fn verify_lock(&self) -> Result<()> {
+        self.run_lock.verify(self.lock_root())?;
+        if let Some(control) = &self.control {
+            control.placement()?;
+        }
+        Ok(())
+    }
+    fn lock_root(&self) -> &SafeRoot {
+        self.control
+            .as_ref()
+            .map_or(&self.run, |control| &control.run)
+    }
+    fn control_placement(&self) -> Result<Option<ArtifactControlPlacement>> {
+        self.control
+            .as_ref()
+            .map(ArtifactControl::placement)
+            .transpose()
+    }
+    fn audit_payload(&self) -> Result<BTreeSet<PathBuf>> {
+        audit_artifact_payload(&self.run, self.control.is_some())
+    }
+    fn verify_evidence(&self) -> Result<()> {
+        verify_writer_evidence_at(
+            &self.writer_evidence,
+            &self.run_root,
+            &self.run,
+            self.lock_root(),
+        )?;
+        if let Some(control) = &self.control {
+            control.placement()?;
+        }
+        Ok(())
+    }
+}
+
+fn audit_artifact_payload(run: &SafeRoot, external: bool) -> Result<BTreeSet<PathBuf>> {
+    if external
+        && (run.direct_child_exists(RUN_LOCK_FILE)?
+            || run.direct_child_exists(FINALIZATION_MARKER)?)
+    {
+        bail!("external artifact payload contains unexpected unmanifested control files");
+    }
+    audit_artifact_tree(run, true)
+}
+
+fn artifact_marker_exists(
+    repository: &ArtifactRepository,
+    family: RunArtifactFamily,
+    run_id: &str,
+    payload: &SafeRoot,
+) -> Result<bool> {
+    match open_artifact_control(repository, family, run_id, false)? {
+        Some(control) => control.run.direct_child_exists(FINALIZATION_MARKER),
+        None => payload.direct_child_exists(FINALIZATION_MARKER),
+    }
+}
+
+fn retention_run_lock_root(
+    repository: &ArtifactRepository,
+    family: ArtifactRetentionFamily,
+    run_id: &str,
+    payload: &SafeRoot,
+) -> Result<SafeRoot> {
+    if let Some(family_root) = control_family_root(repository, family, false)? {
+        if let Some(run) = descend_artifact_control(family_root, &["runs", run_id], false)? {
+            return Ok(run);
+        }
+    }
+    Ok(payload.clone())
+}
+
+const RETENTION_INTENT: &str = ".artifact-retention-pending-v1.json";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactRetentionIntent {
+    run_id: String,
+    payload_root: FileIdentity,
+    payload: FileIdentity,
+    control_runs: FileIdentity,
+    control_run: FileIdentity,
+    quarantine: String,
+}
+
+fn finish_retention_intent(
+    payload_root: &SafeRoot,
+    quarantine: &SafeRoot,
+    control_runs: &SafeRoot,
+    intent: &ArtifactRetentionIntent,
+) -> Result<()> {
+    if intent.payload_root != *payload_root.identity()
+        || intent.control_runs != *control_runs.identity()
+    {
+        bail!("artifact retention intent directory identities changed");
+    }
+    let run_id = RunId::new(&intent.run_id)?;
+    if run_id.as_str() != intent.run_id {
+        bail!("noncanonical retention intent run id");
+    }
+    let quarantine_name = OsStr::new(&intent.quarantine);
+    if Path::new(quarantine_name).components().count() != 1
+        || !matches!(
+            Path::new(quarantine_name).components().next(),
+            Some(Component::Normal(_))
+        )
+    {
+        bail!("invalid retention quarantine name");
+    }
+    if payload_root.direct_child_exists(run_id.as_str())? {
+        rename_bound_directory(
+            payload_root,
+            OsStr::new(run_id.as_str()),
+            &intent.payload,
+            quarantine,
+            quarantine_name,
+        )?;
+    }
+    crate::safe_state::remove_quarantined_direct_child_tree(
+        quarantine,
+        quarantine_name,
+        &intent.payload,
+        TreeLinkPolicy::RejectLinksAndSpecialFiles,
+    )?;
+    // The family-level intent survives every unlink inside the control run.
+    // Consult cleanup authorization even when both directory coordinates have
+    // disappeared. The family intent still owns the expected run identity.
+    crate::safe_state::remove_quarantined_direct_child_tree(
+        control_runs,
+        run_id.as_str(),
+        &intent.control_run,
+        TreeLinkPolicy::RejectLinksAndSpecialFiles,
+    )?;
+    Ok(())
+}
+
+fn write_retention_intent(
+    family: &SafeRoot,
+    lock: &BoundArtifactLock,
+    intent: Option<&ArtifactRetentionIntent>,
+) -> Result<()> {
+    AtomicStateWriter::scavenge_direct_temps(family, RETENTION_INTENT)?;
+    AtomicStateWriter::write_direct_fenced(
+        family,
+        RETENTION_INTENT,
+        &serde_json::to_vec(&intent)?,
+        || lock.verify(family),
+    )
+}
+
+fn recover_external_artifact_retention(
+    repository: &ArtifactRepository,
+    family: ArtifactRetentionFamily,
+    payload_root: &SafeRoot,
+    control_family: &SafeRoot,
+    family_lock: &BoundArtifactLock,
+) -> Result<()> {
+    family_lock.verify(control_family)?;
+    AtomicStateWriter::scavenge_direct_temps(control_family, RETENTION_INTENT)?;
+    if !control_family.direct_child_exists(RETENTION_INTENT)? {
+        return Ok(());
+    }
+    let bytes = BoundedRegularReader::read_direct(
+        control_family,
+        RETENTION_INTENT,
+        MAX_FINALIZATION_BYTES,
+    )?;
+    let Some(intent): Option<ArtifactRetentionIntent> = serde_json::from_slice(&bytes)? else {
+        return Ok(());
+    };
+    let runs = descend_artifact_control(control_family.clone(), &["runs"], false)?
+        .context("retention control runs disappeared")?;
+    // A source that still exists may have a live holder. Never infer quiescence
+    // from the Windows payload's absence alone.
+    let held = if runs.direct_child_exists(&intent.run_id)? {
+        let binding = runs.bind_existing_direct_child_directory(&intent.run_id)?;
+        if binding.identity() != &intent.control_run {
+            bail!("retention control run identity changed");
+        }
+        let run = SafeRoot::open_existing(binding.path())?;
+        let name = if family.authenticated().is_some() {
+            RUN_LOCK_FILE
+        } else {
+            RETENTION_LOCK_FILE
+        };
+        let lock = BoundArtifactLock::acquire(&run, name)?;
+        lock.verify(&run)?;
+        Some((run, lock))
+    } else {
+        None
+    };
+    let quarantine =
+        open_or_create_named_quarantine(payload_root, retention_quarantine_name(family))?;
+    finish_retention_intent(payload_root, &quarantine, &runs, &intent)?;
+    write_retention_intent(control_family, family_lock, None)?;
+    drop(held);
+    artifact_context(repository, false)?;
+    family_lock.verify(control_family)
+}

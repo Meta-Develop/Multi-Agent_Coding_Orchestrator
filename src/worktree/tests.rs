@@ -2,6 +2,43 @@ use super::*;
 use git2::{Oid, Signature};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_worktree_removal_uses_drvfs_safe_quarantine() -> Result<()> {
+    for phase in [
+        "after authorization",
+        "after mkdir",
+        "after sentinel creation",
+        "partial sentinel",
+        "after sentinel sync",
+        "complete",
+    ] {
+        let temp = TempDir::new()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        commit_readme(&repo)?;
+        let manager = WorktreeManager::new(&repo_path);
+        let created = manager.create_for_test(WorktreeCreateOptions {
+            agent_id: "lifecycle-slot".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(temp.path().join("worktrees")),
+        })?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        if phase == "complete" {
+            crate::safe_state::interrupt_after_quarantine_container_prepare();
+        } else {
+            crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        }
+        assert!(manager.remove("lifecycle-slot", true, false).is_err());
+        manager.remove("lifecycle-slot", true, false)?;
+        assert!(!created.path.exists());
+        assert!(manager.list()?.is_empty());
+    }
+    Ok(())
+}
+
 fn renamed_manual_worktree(temp: &TempDir) -> (PathBuf, PathBuf) {
     let repo_path = temp.path().join("repo");
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");

@@ -4,17 +4,18 @@ pub(crate) mod state_auth;
 use self::state_auth::{
     sha256_hex, AuthenticationTag, RepositoryAuthWriter, RepositoryAuthenticator,
 };
-#[cfg(unix)]
-use crate::safe_state::device_id_to_u64;
 use crate::{
     orchestrator::RunId,
     safe_state::{
-        identity_for_path, remove_direct_child_tree, stable_checksum, unsigned_to_u64,
-        AtomicStateWriter, BoundedRegularReader, BoundedTreeEntryKind, BoundedTreeWalkAction,
-        BoundedTreeWalkLimits, BoundedTreeWalker, ExistingExclusiveLock, FileIdentity,
-        KernelStateLock, ReservedDirectory, SafeRoot, TreeLinkPolicy,
+        identity_for_path, stable_checksum, AtomicStateWriter, BoundedRegularReader,
+        BoundedTreeEntryKind, BoundedTreeWalkAction, BoundedTreeWalkLimits, BoundedTreeWalker,
+        ExistingExclusiveLock, FileIdentity, KernelStateLock, ReservedDirectory, SafeRoot,
+        TreeLinkPolicy,
     },
 };
+
+#[cfg(target_os = "linux")]
+use crate::safe_state::remove_direct_child_tree;
 
 #[cfg(test)]
 use self::state_auth::{
@@ -39,7 +40,7 @@ use std::{
 
 #[cfg(unix)]
 use std::{
-    ffi::{CStr, CString},
+    ffi::CString,
     fs::OpenOptions,
     os::unix::{
         ffi::OsStrExt,
@@ -415,6 +416,24 @@ pub struct ArtifactFileRecord {
     /// verified by `ArtifactRunReader`.
     pub sha256: String,
     pub disposition: ArtifactFileDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<FileIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactControlPlacement {
+    control_root_identity: FileIdentity,
+    control_run_root_identity: FileIdentity,
+    control_run_identity: FileIdentity,
+    control_run_path_checksum: String,
+}
+
+struct ArtifactControl {
+    root: SafeRoot,
+    runs: SafeRoot,
+    run: SafeRoot,
+    context: crate::repository_state::RepositoryStateContext,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -454,6 +473,8 @@ pub struct ArtifactFinalization {
     pub run_id: String,
     pub provenance: ArtifactProvenance,
     pub writer_evidence: ArtifactWriterEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_placement: Option<ArtifactControlPlacement>,
     pub mac_key_id: String,
     pub mac_key_identity: FileIdentity,
     pub final_report: PathBuf,
@@ -480,6 +501,7 @@ pub struct ArtifactRunWriter {
     poisoned_appends: BTreeSet<PathBuf>,
     total_bytes: u64,
     run_lock: BoundArtifactLock,
+    control: Option<ArtifactControl>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -508,6 +530,8 @@ pub(crate) struct ArtifactRunResumeBinding {
     run_id: String,
     provenance: ArtifactProvenance,
     writer_evidence: ArtifactWriterEvidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_placement: Option<ArtifactControlPlacement>,
     files: Vec<ArtifactFileRecord>,
 }
 
@@ -556,6 +580,7 @@ impl ArtifactScratchDirectory {
 pub struct ArtifactRunReader {
     run: SafeRoot,
     finalization: ArtifactFinalization,
+    control: Option<ArtifactControl>,
 }
 
 /// A kernel lock plus the inode that its pathname named at acquisition. MACO
@@ -719,10 +744,14 @@ impl ArtifactRunWriter {
         ensure_private_directory(run_root.path()).context(
             "ArtifactRunWriter requires an owner-private 0700 run root; legacy roots remain readable/nonpublishable but must be inspected and migrated before finalized writes",
         )?;
-        let root_lock = BoundArtifactLock::acquire(&run_root, ROOT_LOCK_FILE)?;
-        root_lock.verify(&run_root)?;
+        let control_family = control_family_root(&repository, family.into(), true)?;
+        let family_lock_root = control_family.as_ref().unwrap_or(&run_root);
+        let root_lock = BoundArtifactLock::acquire(family_lock_root, ROOT_LOCK_FILE)?;
+        root_lock.verify(family_lock_root)?;
         let result = (|| -> Result<Self> {
-            if run_root.direct_child_exists(run_id.as_str())? {
+            if run_root.direct_child_exists(run_id.as_str())?
+                || open_artifact_control(&repository, family, run_id.as_str(), false)?.is_some()
+            {
                 bail!(
                     "{} run id '{}' already exists at {}; choose a new --run-id or prune old artifacts first",
                     family.label(),
@@ -732,14 +761,16 @@ impl ArtifactRunWriter {
             }
             let reserved = run_root.reserve_direct_child_directory(run_id.as_str())?;
             let run = SafeRoot::open_or_create(reserved.path())?;
-            let run_lock = BoundArtifactLock::acquire(&run, RUN_LOCK_FILE)?;
+            let control = open_artifact_control(&repository, family, run_id.as_str(), true)?;
+            let lock_root = control.as_ref().map_or(&run, |control| &control.run);
+            let run_lock = BoundArtifactLock::acquire(lock_root, RUN_LOCK_FILE)?;
             let writer_evidence = ArtifactWriterEvidence {
                 run_root_identity: run_root.identity().clone(),
                 run_identity: run.identity().clone(),
                 writer_lock_identity: run_lock.lock_identity.clone(),
                 reservation_id: reservation_evidence_id(run_id.as_str(), run.identity()),
             };
-            run_lock.verify(&run)?;
+            run_lock.verify(lock_root)?;
 
             Ok(Self {
                 repository,
@@ -754,17 +785,18 @@ impl ArtifactRunWriter {
                 poisoned_appends: BTreeSet::new(),
                 total_bytes: 0,
                 run_lock,
+                control,
             })
         })();
-        finish_with_artifact_lock_verification(result, root_lock.verify(&run_root))
+        finish_with_artifact_lock_verification(result, root_lock.verify(family_lock_root))
     }
 
     pub(crate) fn resume_binding(&self) -> Result<ArtifactRunResumeBinding> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         if !self.outstanding_scratches.is_empty() || !self.poisoned_appends.is_empty() {
             bail!("artifact run is not at a resumable manifest boundary");
         }
-        let audited = audit_artifact_tree(&self.run, true)?;
+        let audited = self.audit_payload()?;
         verify_manifest_paths(&self.files, &audited)?;
         verify_manifest_contents(&self.run, self.files.values())?;
         Ok(ArtifactRunResumeBinding {
@@ -774,6 +806,7 @@ impl ArtifactRunWriter {
             run_id: self.run_id.as_str().to_string(),
             provenance: self.provenance.clone(),
             writer_evidence: self.writer_evidence.clone(),
+            control_placement: self.control_placement()?,
             files: self.files.values().cloned().collect(),
         })
     }
@@ -801,25 +834,47 @@ impl ArtifactRunWriter {
         }
         let run_root = open_existing_run_root(&repository, binding.family)?;
         ensure_private_directory(run_root.path())?;
-        let root_lock = BoundArtifactLock::acquire(&run_root, ROOT_LOCK_FILE)?;
-        root_lock.verify(&run_root)?;
+        if matches!(
+            artifact_context(&repository, true)?,
+            Some(crate::repository_state::RepositoryStateContext::External { .. })
+        ) && binding.control_placement.is_none()
+        {
+            bail!("legacy unfinalized artifact cannot resume into external control placement");
+        }
+        let control = open_artifact_control(&repository, binding.family, run_id.as_str(), false)?;
+        if control.is_some() != binding.control_placement.is_some() {
+            bail!("artifact resume control placement changed");
+        }
+        if let Some(control) = &control {
+            control.verify(
+                binding
+                    .control_placement
+                    .as_ref()
+                    .context("missing control placement")?,
+            )?;
+        }
+        let control_family = control_family_root(&repository, binding.family.into(), false)?;
+        let family_lock_root = control_family.as_ref().unwrap_or(&run_root);
+        let root_lock = BoundArtifactLock::acquire(family_lock_root, ROOT_LOCK_FILE)?;
+        root_lock.verify(family_lock_root)?;
         let result = (|| -> Result<Self> {
             let reserved = run_root
                 .bind_existing_direct_child_directory(run_id.as_str())
                 .context("artifact resume run directory is missing or unsafe")?;
             let run = SafeRoot::open_existing(reserved.path())?;
             ensure_private_directory(run.path())?;
-            if run.direct_child_exists(FINALIZATION_MARKER)? {
+            let lock_root = control.as_ref().map_or(&run, |control| &control.run);
+            if lock_root.direct_child_exists(FINALIZATION_MARKER)? {
                 bail!("artifact resume run is already finalized");
             }
-            let run_lock = BoundArtifactLock::acquire(&run, RUN_LOCK_FILE)?;
+            let run_lock = BoundArtifactLock::acquire(lock_root, RUN_LOCK_FILE)?;
             if binding.writer_evidence.run_root_identity != *run_root.identity()
                 || binding.writer_evidence.run_identity != *run.identity()
                 || binding.writer_evidence.writer_lock_identity != run_lock.lock_identity
             {
                 bail!("artifact resume writer identity binding changed");
             }
-            verify_writer_evidence(&binding.writer_evidence, &run_root, &run)?;
+            verify_writer_evidence_at(&binding.writer_evidence, &run_root, &run, lock_root)?;
 
             let mut files = binding
                 .files
@@ -844,7 +899,7 @@ impl ArtifactRunWriter {
                     bail!("artifact recovery file conflicts with the authenticated manifest");
                 }
             }
-            let audited = audit_artifact_tree(&run, true)?;
+            let audited = audit_artifact_payload(&run, control.is_some())?;
             let manifested = files.keys().cloned().collect::<BTreeSet<_>>();
             if !audited.is_superset(&manifested)
                 || !audited
@@ -867,6 +922,7 @@ impl ArtifactRunWriter {
                 poisoned_appends: BTreeSet::new(),
                 total_bytes,
                 run_lock,
+                control,
             };
             for recovery in recoverable_files {
                 let relative = validate_artifact_relative_path(recovery.relative)?;
@@ -892,7 +948,7 @@ impl ArtifactRunWriter {
             writer.resume_binding()?;
             Ok(writer)
         })();
-        finish_with_artifact_lock_verification(result, root_lock.verify(&run_root))
+        finish_with_artifact_lock_verification(result, root_lock.verify(family_lock_root))
     }
 
     pub fn run_dir(&self) -> &Path {
@@ -904,7 +960,7 @@ impl ArtifactRunWriter {
         relative: &Path,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let relative = validate_artifact_relative_path(relative)?;
         if !self.files.contains_key(&relative) {
             return Ok(None);
@@ -918,7 +974,7 @@ impl ArtifactRunWriter {
     /// Run-wide checkpoint/resume/finalization boundaries still use their full
     /// tree audits and require every scratch and poisoned append to be resolved.
     pub(crate) fn read_authenticated(&self, relative: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<Vec<u8>> {
             let relative = validate_artifact_relative_path(relative)?;
             if self
@@ -942,16 +998,16 @@ impl ArtifactRunWriter {
 
             // Preserve the selected path's privacy and directory/lock identity
             // checks without auditing unrelated, actively written scratch trees.
-            verify_writer_evidence(&self.writer_evidence, &self.run_root, &self.run)?;
+            self.verify_evidence()?;
             let before = verify_private_artifact_read_path(&self.run, &relative)?;
             let contents = read_and_verify_record_with_limit(&self.run, record, max_bytes)?;
             if verify_private_artifact_read_path(&self.run, &relative)? != before {
                 bail!("artifact file identity changed during authenticated read");
             }
-            verify_writer_evidence(&self.writer_evidence, &self.run_root, &self.run)?;
+            self.verify_evidence()?;
             Ok(contents)
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     /// Reserves one owner-private, child-writable scratch directory directly
@@ -992,7 +1048,7 @@ impl ArtifactRunWriter {
         name: impl AsRef<Path>,
         kind: ArtifactScratchKind,
     ) -> Result<ArtifactScratchDirectory> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<ArtifactScratchDirectory> {
             let name = validate_artifact_scratch_name(name.as_ref())?;
             if self.outstanding_scratches.contains_key(&name) {
@@ -1037,7 +1093,7 @@ impl ArtifactRunWriter {
                 reservation,
             })
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     /// Safely discards a previously reserved scratch tree. The caller must
@@ -1046,7 +1102,7 @@ impl ArtifactRunWriter {
     /// and never followed; filesystem-boundary and tree-budget violations fail
     /// closed and leave the reservation outstanding.
     pub fn discard_scratch(&mut self, scratch: &ArtifactScratchDirectory) -> Result<()> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<()> {
             self.verify_scratch_capability(scratch)?;
             if self.run.direct_child_exists(scratch.name.as_os_str())? {
@@ -1054,7 +1110,7 @@ impl ArtifactRunWriter {
             }
             self.discard_tracked_scratch(&scratch.name, &scratch.identity)
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     /// Discards only this supervise writer's identity-bound invocation scratch
@@ -1065,7 +1121,7 @@ impl ArtifactRunWriter {
         &mut self,
         _quiescence: ArtifactScratchQuiescence,
     ) -> Result<usize> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<usize> {
             if self.family != RunArtifactFamily::Supervise {
                 bail!("supervisor invocation scratch cleanup requires a supervise artifact run");
@@ -1083,7 +1139,7 @@ impl ArtifactRunWriter {
             }
             Ok(invocation_scratches.len())
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     fn discard_tracked_scratch(&mut self, name: &Path, identity: &FileIdentity) -> Result<()> {
@@ -1134,7 +1190,7 @@ impl ArtifactRunWriter {
         contents: &[u8],
         disposition: ArtifactFileDisposition,
     ) -> Result<ArtifactFileRecord> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<ArtifactFileRecord> {
             let relative = validate_artifact_relative_path(relative.as_ref())?;
             if let Some(scratch) = self
@@ -1188,14 +1244,14 @@ impl ArtifactRunWriter {
             let (parent, file_name) = artifact_parent_and_name(&self.run, &relative, true)?;
             AtomicStateWriter::scavenge_direct_temps(&parent, file_name)?;
             AtomicStateWriter::write_direct_fenced(&parent, file_name, contents, || {
-                self.run_lock.verify(&self.run)?;
+                self.verify_lock()?;
                 parent.verify()
             })
             .with_context(|| format!("failed to write artifact file {}", relative.display()))?;
             ensure_private_regular_file(&self.run.path().join(&relative))?;
-            let observed = BoundedRegularReader::read_relative(
-                self.run.path(),
-                &relative,
+            let (observed, opened_identity) = BoundedRegularReader::read_direct_with_identity(
+                &parent,
+                file_name,
                 MAX_ARTIFACT_FILE_BYTES,
             )?;
             if observed != contents {
@@ -1209,13 +1265,14 @@ impl ArtifactRunWriter {
                 path: relative.clone(),
                 bytes: u64::try_from(contents.len()).context("artifact length overflow")?,
                 sha256: sha256_hex(contents),
+                identity: self.control.is_some().then_some(opened_identity),
                 disposition,
             };
             self.files.insert(relative, record.clone());
             self.total_bytes = proposed_total;
             Ok(record)
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     pub fn write_json<T: Serialize>(
@@ -1250,7 +1307,7 @@ impl ArtifactRunWriter {
         contents: &[u8],
         disposition: ArtifactFileDisposition,
     ) -> Result<ArtifactFileRecord> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = (|| -> Result<ArtifactFileRecord> {
             let relative = validate_artifact_relative_path(relative)?;
             if self.poisoned_appends.contains(&relative) {
@@ -1388,6 +1445,7 @@ impl ArtifactRunWriter {
                     path: relative.clone(),
                     bytes: new_file_bytes,
                     sha256: sha256_hex(&observed),
+                    identity: self.control.is_some().then_some(opened_identity.clone()),
                     disposition,
                 })
             })();
@@ -1422,7 +1480,7 @@ impl ArtifactRunWriter {
                 }
             }
         })();
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     /// Completes and durably verifies the exact attempted line after any
@@ -1535,6 +1593,7 @@ impl ArtifactRunWriter {
             path: relative.to_path_buf(),
             bytes: new_file_bytes,
             sha256: sha256_hex(&verified),
+            identity: self.control.is_some().then_some(opened_identity.clone()),
             disposition,
         };
         self.files.insert(relative.to_path_buf(), record);
@@ -1548,9 +1607,9 @@ impl ArtifactRunWriter {
         final_report: impl AsRef<Path>,
         publish_requested: bool,
     ) -> Result<ArtifactFinalization> {
-        self.run_lock.verify(&self.run)?;
+        self.verify_lock()?;
         let result = self.finalize_locked(final_report.as_ref(), publish_requested);
-        finish_with_artifact_lock_verification(result, self.run_lock.verify(&self.run))
+        finish_with_artifact_lock_verification(result, self.verify_lock())
     }
 
     fn finalize_locked(
@@ -1591,7 +1650,7 @@ impl ArtifactRunWriter {
                 final_report.display()
             );
         }
-        let audited = audit_artifact_tree(&self.run, true)?;
+        let audited = self.audit_payload()?;
         verify_manifest_paths(&self.files, &audited)?;
         verify_manifest_contents(&self.run, self.files.values())?;
         let mac_key = open_artifact_auth_writer(&self.repository)?;
@@ -1611,6 +1670,7 @@ impl ArtifactRunWriter {
                 run_id: self.run_id.as_str().to_string(),
                 provenance: self.provenance.clone(),
                 writer_evidence: self.writer_evidence.clone(),
+                control_placement: self.control_placement()?,
                 mac_key_id: mac_key.authenticator().binding().repository_id.clone(),
                 mac_key_identity: mac_key.authenticator().binding().key_identity.clone(),
                 final_report,
@@ -1619,7 +1679,7 @@ impl ArtifactRunWriter {
                 publishable,
                 hmac_sha256: String::new(),
             };
-            verify_writer_evidence(&finalization.writer_evidence, &self.run_root, &self.run)?;
+            self.verify_evidence()?;
             finalization.checksum = finalization_checksum(&finalization)?;
             finalization.hmac_sha256 = finalization_hmac(mac_key.authenticator(), &finalization)?;
             validate_finalization(&finalization)?;
@@ -1630,22 +1690,22 @@ impl ArtifactRunWriter {
             if u64::try_from(marker.len()).unwrap_or(u64::MAX) > MAX_FINALIZATION_BYTES {
                 bail!("artifact finalization marker exceeds its bounded size");
             }
-            AtomicStateWriter::scavenge_direct_temps(&self.run, FINALIZATION_MARKER)?;
+            AtomicStateWriter::scavenge_direct_temps(self.lock_root(), FINALIZATION_MARKER)?;
             AtomicStateWriter::write_direct_fenced(
-                &self.run,
+                self.lock_root(),
                 FINALIZATION_MARKER,
                 &marker,
                 || {
-                    self.run_lock.verify(&self.run)?;
+                    self.verify_lock()?;
                     mac_key.verify()
                 },
             )?;
-            ensure_private_regular_file(&self.run.path().join(FINALIZATION_MARKER))?;
-            let post_audit = audit_artifact_tree(&self.run, true)?;
+            ensure_private_regular_file(&self.lock_root().path().join(FINALIZATION_MARKER))?;
+            let post_audit = self.audit_payload()?;
             verify_manifest_paths_with_marker(&finalization.files, &post_audit)?;
             self.run.verify()?;
             self.run_root.verify()?;
-            self.run_lock.verify(&self.run)?;
+            self.verify_lock()?;
             Ok(finalization)
         })();
         finish_with_artifact_lock_verification(result, mac_key.verify())
@@ -1655,21 +1715,27 @@ impl ArtifactRunWriter {
 impl ArtifactRunReader {
     pub fn open(repo: impl AsRef<Path>, family: RunArtifactFamily, run_id: &RunId) -> Result<Self> {
         let repository = discover_artifact_repository(repo.as_ref())?;
+        artifact_context(&repository, false)?;
         let run_root = open_existing_run_root(&repository, family)?;
         ensure_private_directory(run_root.path())?;
         let reserved = run_root.bind_existing_direct_child_directory(run_id.as_str())?;
         let run = SafeRoot::open_existing(reserved.path())?;
         ensure_private_directory(run.path())?;
-        if !run.direct_child_exists(FINALIZATION_MARKER)? {
+        let control = open_artifact_control(&repository, family, run_id.as_str(), false)?;
+        let marker_root = control.as_ref().map_or(&run, |control| &control.run);
+        if !marker_root.direct_child_exists(FINALIZATION_MARKER)? {
             bail!(
                 "artifact run '{}' is unfinalized; marker {} is missing",
                 run_id.as_str(),
                 FINALIZATION_MARKER
             );
         }
-        ensure_private_regular_file(&run.path().join(FINALIZATION_MARKER))?;
-        let marker =
-            BoundedRegularReader::read_direct(&run, FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)?;
+        ensure_private_regular_file(&marker_root.path().join(FINALIZATION_MARKER))?;
+        let marker = BoundedRegularReader::read_direct(
+            marker_root,
+            FINALIZATION_MARKER,
+            MAX_FINALIZATION_BYTES,
+        )?;
         let finalization: ArtifactFinalization = serde_json::from_slice(&marker)
             .context("failed to parse artifact finalization marker")?;
         if finalization.version != ARTIFACT_FORMAT_VERSION {
@@ -1688,6 +1754,11 @@ impl ArtifactRunReader {
             bail!("artifact finalization checksum mismatch");
         }
         validate_finalization(&finalization)?;
+        match (&control, &finalization.control_placement) {
+            (Some(control), Some(placement)) => control.verify(placement)?,
+            (None, None) => {}
+            _ => bail!("artifact marker authority/control placement mismatch"),
+        }
         let mac_key = repository_authenticator_key_only_for(&repository)?;
         mac_key.verify_epoch()?;
         if finalization.mac_key_id != mac_key.binding().repository_id
@@ -1696,14 +1767,26 @@ impl ArtifactRunReader {
             bail!("artifact finalization MAC key binding does not match repository state");
         }
         verify_finalization_hmac(&mac_key, &finalization)?;
-        verify_writer_evidence(&finalization.writer_evidence, &run_root, &run)?;
-        let audited = audit_artifact_tree(&run, true)?;
+        verify_writer_evidence_at(&finalization.writer_evidence, &run_root, &run, marker_root)?;
+        let audited = audit_artifact_payload(&run, control.is_some())?;
         verify_manifest_paths_with_marker(&finalization.files, &audited)?;
         verify_manifest_contents(&run, finalization.files.iter())?;
         run.verify()?;
         run_root.verify()?;
         mac_key.verify_epoch()?;
-        Ok(Self { run, finalization })
+        if let Some(control) = &control {
+            control.verify(
+                finalization
+                    .control_placement
+                    .as_ref()
+                    .context("missing control placement")?,
+            )?;
+        }
+        Ok(Self {
+            run,
+            finalization,
+            control,
+        })
     }
 
     pub fn finalization(&self) -> &ArtifactFinalization {
@@ -1711,6 +1794,19 @@ impl ArtifactRunReader {
     }
 
     pub fn read(&self, relative: impl AsRef<Path>) -> Result<Vec<u8>> {
+        if let Some(control) = &self.control {
+            control.verify(
+                self.finalization
+                    .control_placement
+                    .as_ref()
+                    .context("missing control placement")?,
+            )?;
+            if ensure_private_regular_file(&control.run.path().join(RUN_LOCK_FILE))?
+                != self.finalization.writer_evidence.writer_lock_identity
+            {
+                bail!("artifact writer lock identity changed during reader access");
+            }
+        }
         let relative = validate_artifact_relative_path(relative.as_ref())?;
         let record = self
             .finalization
@@ -1796,10 +1892,14 @@ pub fn ensure_run_dir_available(
 ) -> Result<()> {
     let repository = discover_artifact_repository(repo)?;
     let root = open_or_create_run_root(&repository, family)?;
-    let lock = BoundArtifactLock::acquire(&root, ROOT_LOCK_FILE)?;
-    lock.verify(&root)?;
+    let control_family = control_family_root(&repository, family.into(), true)?;
+    let lock_root = control_family.as_ref().unwrap_or(&root);
+    let lock = BoundArtifactLock::acquire(lock_root, ROOT_LOCK_FILE)?;
+    lock.verify(lock_root)?;
     let result = (|| -> Result<()> {
-        if root.direct_child_exists(run_id.as_str())? {
+        if root.direct_child_exists(run_id.as_str())?
+            || open_artifact_control(&repository, family, run_id.as_str(), false)?.is_some()
+        {
             bail!(
                 "{} run id '{}' already exists at {}; choose a new --run-id or prune old artifacts first",
                 family.label(),
@@ -1810,7 +1910,7 @@ pub fn ensure_run_dir_available(
         let reserved = root.reserve_direct_child_directory(run_id.as_str())?;
         reserved.verify(&root)
     })();
-    finish_with_artifact_lock_verification(result, lock.verify(&root))
+    finish_with_artifact_lock_verification(result, lock.verify(lock_root))
 }
 
 pub fn resolve_run_id(
@@ -1851,7 +1951,9 @@ pub fn generate_run_id(repo: &Path, family: RunArtifactFamily) -> Result<RunId> 
             Some(root) => root.direct_child_exists(candidate.as_str())?,
             None => false,
         };
-        if !exists {
+        if !exists
+            && open_artifact_control(&repository, family, candidate.as_str(), false)?.is_none()
+        {
             return Ok(candidate);
         }
     }
@@ -1867,6 +1969,7 @@ pub fn list_runs(
     family: RunArtifactFamily,
 ) -> Result<RunArtifactListReport> {
     let repository = discover_artifact_repository(repo.as_ref())?;
+    artifact_context(&repository, false)?;
     let runs = match open_optional_run_root(&repository, family)? {
         Some(root) => sorted_run_summaries(&repository, &root, family)?,
         None => Vec::new(),
@@ -1947,11 +2050,14 @@ fn prune_artifacts_at<F: Copy>(
     now: SystemTime,
 ) -> Result<RunArtifactPruneReport<F>> {
     let repository = discover_artifact_repository(repo)?;
+    artifact_context(&repository, !dry_run)?;
     let Some(root) = open_optional_retention_root(&repository, family)? else {
         return Ok(empty_prune_report(family, report_family, policy, dry_run));
     };
     // Dry-run is strictly read-only, including coordination metadata. Apply
     // creates/acquires the family lock before taking its inventory.
+    let control_family = control_family_root(&repository, family, !dry_run)?;
+    let family_lock_root = control_family.as_ref().unwrap_or(&root);
     let root_lock = if dry_run {
         None
     } else {
@@ -1960,10 +2066,32 @@ fn prune_artifacts_at<F: Copy>(
         } else {
             ROOT_LOCK_FILE
         };
-        Some(BoundArtifactLock::acquire(&root, lock_name)?)
+        Some(BoundArtifactLock::acquire(family_lock_root, lock_name)?)
     };
-    verify_optional_artifact_lock(root_lock.as_ref(), &root)?;
+    verify_optional_artifact_lock(root_lock.as_ref(), family_lock_root)?;
     let result = (|| -> Result<RunArtifactPruneReport<F>> {
+        if let (Some(control), Some(lock)) = (&control_family, &root_lock) {
+            recover_external_artifact_retention(&repository, family, &root, control, lock)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Interrupted legacy deletions have no remaining inventory item.
+            // Recover proofs and sentinel-bound terminal transactions while the
+            // family lock is held, or validate the quarantine read-only during
+            // dry-run before reporting retention results.
+            let name = retention_quarantine_name(family);
+            if root.direct_child_exists(name)? {
+                let binding = root.bind_existing_direct_child_directory(name)?;
+                let quarantine = SafeRoot::open_existing(binding.path())?;
+                if let Some(lock) = &root_lock {
+                    lock.verify(family_lock_root)?;
+                    recover_retention_quarantine_proofs(&root, &quarantine)?;
+                    lock.verify(family_lock_root)?;
+                } else {
+                    inspect_retention_quarantine_read_only(&quarantine)?;
+                }
+            }
+        }
         let items = retention_items(&repository, &root, family)?;
         let scanned_bytes = items.iter().try_fold(0u64, |total, item| {
             total
@@ -2134,7 +2262,9 @@ fn prune_artifacts_at<F: Copy>(
 
                     let mut held_unfinalized_lock = None;
                     if item.state != RetentionItemState::External {
-                        let run = SafeRoot::open_existing(&item.absolute_path)?;
+                        let payload = SafeRoot::open_existing(&item.absolute_path)?;
+                        let run =
+                            retention_run_lock_root(&repository, family, &item.run_id, &payload)?;
                         match KernelStateLock::try_acquire_existing_exclusive_direct(
                             &run,
                             RUN_LOCK_FILE,
@@ -2186,7 +2316,7 @@ fn prune_artifacts_at<F: Copy>(
                     }
 
                     if let Some(root_lock) = root_lock.as_ref() {
-                        root_lock.verify(&root)?;
+                        root_lock.verify(family_lock_root)?;
                     }
                     let rebound =
                         root.bind_existing_managed_direct_child_directory(&item.run_id)?;
@@ -2197,25 +2327,38 @@ fn prune_artifacts_at<F: Copy>(
                         );
                     }
                     let rebound_root = SafeRoot::open_existing(rebound.path())?;
+                    let run_lock_root =
+                        retention_run_lock_root(&repository, family, &item.run_id, &rebound_root)?;
                     if let Some(lock) = &held_unfinalized_lock {
-                        lock.verify_direct_binding(&rebound_root)?;
+                        lock.verify_direct_binding(&run_lock_root)?;
                     }
                     let finalization_state_changed = match item.state {
-                        RetentionItemState::MissingFinalization => {
-                            rebound_root.direct_child_exists(FINALIZATION_MARKER)?
-                        }
+                        RetentionItemState::MissingFinalization => artifact_marker_exists(
+                            &repository,
+                            family
+                                .authenticated()
+                                .context("missing authenticated retention family")?,
+                            &item.run_id,
+                            &rebound_root,
+                        )?,
                         RetentionItemState::InvalidFinalization => {
                             let authenticated = family.authenticated().context(
                                 "unverifiable retention item lacks an authenticated family",
                             )?;
                             let run_id = RunId::new(&item.run_id)?;
-                            !rebound_root.direct_child_exists(FINALIZATION_MARKER)?
-                                || ArtifactRunReader::open(
-                                    &repository.worktree,
-                                    authenticated,
-                                    &run_id,
-                                )
-                                .is_ok()
+                            !artifact_marker_exists(
+                                &repository,
+                                family
+                                    .authenticated()
+                                    .context("missing authenticated retention family")?,
+                                &item.run_id,
+                                &rebound_root,
+                            )? || ArtifactRunReader::open(
+                                &repository.worktree,
+                                authenticated,
+                                &run_id,
+                            )
+                            .is_ok()
                         }
                         RetentionItemState::External | RetentionItemState::Finalized => false,
                     };
@@ -2295,12 +2438,17 @@ fn prune_artifacts_at<F: Copy>(
                         .as_ref()
                         .context("apply retention is missing its root lock")?;
                     delete_retention_item(
-                        &root,
-                        root_lock,
+                        ArtifactRetentionDeletion {
+                            repository: &repository,
+                            family,
+                            family_lock_root,
+                            root: &root,
+                            root_lock,
+                            quarantine_directory: retention_quarantine_name(family),
+                            item: &item,
+                            run_lock: held_unfinalized_lock.as_ref(),
+                        },
                         &mut quarantine,
-                        retention_quarantine_name(family),
-                        &item,
-                        held_unfinalized_lock.as_ref(),
                     )?;
                     reclaimed_bytes = reclaimed_bytes
                         .checked_add(item.bytes)
@@ -2365,7 +2513,7 @@ fn prune_artifacts_at<F: Copy>(
                     let root_lock = root_lock
                         .as_ref()
                         .context("apply retention is missing its root lock")?;
-                    root_lock.verify(&root)?;
+                    root_lock.verify(family_lock_root)?;
                     let rebound =
                         root.bind_existing_managed_direct_child_directory(&item.run_id)?;
                     if rebound.identity() != &item.identity {
@@ -2375,13 +2523,15 @@ fn prune_artifacts_at<F: Copy>(
                         );
                     }
                     let rebound_root = SafeRoot::open_existing(rebound.path())?;
-                    let run_lock = BoundArtifactLock::acquire(&rebound_root, RUN_LOCK_FILE)?;
-                    run_lock.verify(&rebound_root)?;
+                    let run_lock_root =
+                        retention_run_lock_root(&repository, family, &item.run_id, &rebound_root)?;
+                    let run_lock = BoundArtifactLock::acquire(&run_lock_root, RUN_LOCK_FILE)?;
+                    run_lock.verify(&run_lock_root)?;
                     let validation =
                         ArtifactRunReader::open(&repository.worktree, authenticated, &run_id);
                     let validation = finish_with_artifact_lock_verification(
                         validation,
-                        run_lock.verify(&rebound_root),
+                        run_lock.verify(&run_lock_root),
                     );
                     if let Err(error) = validation {
                         kept_count = kept_count.saturating_add(1);
@@ -2401,12 +2551,17 @@ fn prune_artifacts_at<F: Copy>(
                         continue;
                     }
                     delete_retention_item(
-                        &root,
-                        root_lock,
+                        ArtifactRetentionDeletion {
+                            repository: &repository,
+                            family,
+                            family_lock_root,
+                            root: &root,
+                            root_lock,
+                            quarantine_directory: retention_quarantine_name(family),
+                            item: &item,
+                            run_lock: Some(&run_lock.lock),
+                        },
                         &mut quarantine,
-                        retention_quarantine_name(family),
-                        &item,
-                        Some(&run_lock.lock),
                     )?;
                     reclaimed_bytes = reclaimed_bytes
                         .checked_add(item.bytes)
@@ -2423,7 +2578,7 @@ fn prune_artifacts_at<F: Copy>(
             }
         }
 
-        verify_optional_artifact_lock(root_lock.as_ref(), &root)?;
+        verify_optional_artifact_lock(root_lock.as_ref(), family_lock_root)?;
         let planned_reclaimed_bytes = if dry_run {
             would_reclaim_bytes
         } else {
@@ -2458,7 +2613,9 @@ fn prune_artifacts_at<F: Copy>(
         })
     })();
     match root_lock.as_ref() {
-        Some(root_lock) => finish_with_artifact_lock_verification(result, root_lock.verify(&root)),
+        Some(root_lock) => {
+            finish_with_artifact_lock_verification(result, root_lock.verify(family_lock_root))
+        }
         None => result,
     }
 }
@@ -2554,7 +2711,7 @@ fn authenticated_retention_items(
             );
         }
         let run = SafeRoot::open_existing(binding.path())?;
-        let marker_exists = run.direct_child_exists(FINALIZATION_MARKER)?;
+        let marker_exists = artifact_marker_exists(repository, family, &summary.run_id, &run)?;
         let inventory = retention_inventory(&run)?;
         let state = if summary.finalized {
             RetentionItemState::Finalized
@@ -2774,24 +2931,76 @@ fn open_or_create_named_quarantine(root: &SafeRoot, name: &str) -> Result<SafeRo
     SafeRoot::open_or_create(binding.path())
 }
 
+struct ArtifactRetentionDeletion<'a> {
+    repository: &'a ArtifactRepository,
+    family: ArtifactRetentionFamily,
+    family_lock_root: &'a SafeRoot,
+    root: &'a SafeRoot,
+    root_lock: &'a BoundArtifactLock,
+    quarantine_directory: &'a str,
+    item: &'a RetentionItem,
+    run_lock: Option<&'a KernelStateLock>,
+}
+
 fn delete_retention_item(
-    root: &SafeRoot,
-    root_lock: &BoundArtifactLock,
+    deletion: ArtifactRetentionDeletion<'_>,
     quarantine: &mut Option<SafeRoot>,
-    quarantine_directory: &str,
-    item: &RetentionItem,
-    run_lock: Option<&KernelStateLock>,
 ) -> Result<()> {
-    root_lock.verify(root)?;
+    let ArtifactRetentionDeletion {
+        repository,
+        family,
+        family_lock_root,
+        root,
+        root_lock,
+        quarantine_directory,
+        item,
+        run_lock,
+    } = deletion;
+    root_lock.verify(family_lock_root)?;
     if quarantine.is_none() {
         let created = open_or_create_named_quarantine(root, quarantine_directory)?;
-        ensure_quarantine_empty(&created)?;
         *quarantine = Some(created);
     }
     let quarantine = quarantine
         .as_ref()
         .context("artifact quarantine unavailable")?;
-    let quarantine_name = quarantine.random_direct_child_name(&item.run_id)?;
+    #[cfg(target_os = "linux")]
+    recover_retention_quarantine_proofs(root, quarantine)?;
+    ensure_quarantine_empty(quarantine)?;
+    root_lock.verify(family_lock_root)?;
+    let quarantine_name = retention_item_quarantine_name(&item.run_id, &item.identity)?;
+    if let Some(control_family) = control_family_root(repository, family, true)? {
+        let runs = descend_artifact_control(control_family.clone(), &["runs"], true)?
+            .context("retention control runs missing")?;
+        let run = descend_artifact_control(runs.clone(), &[&item.run_id], true)?
+            .context("retention control run missing")?;
+        let intent = ArtifactRetentionIntent {
+            run_id: item.run_id.clone(),
+            payload_root: root.identity().clone(),
+            payload: item.identity.clone(),
+            control_runs: runs.identity().clone(),
+            control_run: run.identity().clone(),
+            quarantine: quarantine_name
+                .to_str()
+                .context("quarantine name is not UTF-8")?
+                .to_string(),
+        };
+        if let Some(lock) = run_lock {
+            let payload = SafeRoot::open_existing(&item.absolute_path)?;
+            let lock_root = if lock.path().parent() == Some(payload.path()) {
+                &payload
+            } else if lock.path().parent() == Some(run.path()) {
+                &run
+            } else {
+                bail!("artifact retention writer lock is outside payload/control placement");
+            };
+            lock.verify_direct_binding(lock_root)?;
+        }
+        write_retention_intent(&control_family, root_lock, Some(&intent))?;
+        finish_retention_intent(root, quarantine, &runs, &intent)?;
+        write_retention_intent(&control_family, root_lock, None)?;
+        return root_lock.verify(family_lock_root);
+    }
     rename_bound_directory(
         root,
         item.run_id.as_ref(),
@@ -2799,14 +3008,19 @@ fn delete_retention_item(
         quarantine,
         &quarantine_name,
     )?;
+    #[cfg(target_os = "linux")]
+    let quarantined_item =
+        crate::safe_state::quarantined_payload_root(quarantine, &quarantine_name, &item.identity)?
+            .context("artifact quarantine payload missing")?;
+    #[cfg(not(target_os = "linux"))]
     let quarantined_item = SafeRoot::open_existing(quarantine.path().join(&quarantine_name))?;
     if let Some(lock) = run_lock {
         lock.verify_direct_binding(&quarantined_item)?;
     }
-    remove_direct_child_tree(
+    crate::safe_state::remove_quarantined_direct_child_tree(
         quarantine,
         &quarantine_name,
-        Some(&item.identity),
+        &item.identity,
         TreeLinkPolicy::RejectLinksAndSpecialFiles,
     )
     .with_context(|| {
@@ -2816,11 +3030,15 @@ fn delete_retention_item(
             quarantine.path().join(&quarantine_name).display()
         )
     })?;
-    root_lock.verify(root)
+    root_lock.verify(family_lock_root)
 }
 
 fn check_run_dir_available(repo: &Path, family: RunArtifactFamily, run_id: &RunId) -> Result<()> {
     let repository = discover_artifact_repository(repo)?;
+    artifact_context(&repository, false)?;
+    if open_artifact_control(&repository, family, run_id.as_str(), false)?.is_some() {
+        bail!("artifact run id already exists in authoritative control store");
+    }
     if let Some(root) = open_optional_run_root(&repository, family)? {
         if root.direct_child_exists(run_id.as_str())? {
             bail!(
@@ -2864,8 +3082,13 @@ fn scan_registered_finalization_markers(
     repository: &ArtifactRepository,
     key: Option<&RepositoryAuthenticator>,
 ) -> Result<usize> {
-    let markers = registered_finalization_markers(repository)?;
     let mut marker_bytes = 0u64;
+    let markers = registered_finalization_markers_with_control(
+        repository,
+        true,
+        key.is_some(),
+        &mut marker_bytes,
+    )?;
     if let Some(key) = key {
         for (registered, family, run) in &markers {
             let finalization = read_finalization_marker(run, &mut marker_bytes)?;
@@ -2876,8 +3099,19 @@ fn scan_registered_finalization_markers(
     Ok(markers.len())
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn registered_finalization_markers(
     repository: &ArtifactRepository,
+    marker_bytes: &mut u64,
+) -> Result<Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>> {
+    registered_finalization_markers_with_control(repository, true, false, marker_bytes)
+}
+
+fn registered_finalization_markers_with_control(
+    repository: &ArtifactRepository,
+    include_control: bool,
+    require_parse: bool,
+    marker_bytes: &mut u64,
 ) -> Result<Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>> {
     let mut entries = 0usize;
     let mut markers = Vec::new();
@@ -2888,51 +3122,77 @@ fn registered_finalization_markers(
             RunArtifactFamily::Inbox,
             RunArtifactFamily::Supervise,
         ] {
-            let Some(root) = open_optional_run_root(&registered, family)? else {
-                continue;
-            };
-            root.verify()?;
-            for entry in fs::read_dir(root.path()).with_context(|| {
-                format!(
-                    "failed to scan {} artifacts before MAC-key use",
-                    family.label()
-                )
-            })? {
-                observe_marker_scan_entry(&mut entries)?;
-                let entry = entry.context("failed to inspect artifact marker-scan entry")?;
-                let name = entry.file_name();
-                if name == ROOT_LOCK_FILE {
-                    ensure_private_regular_file(&entry.path())?;
-                    continue;
+            let mut roots = open_optional_run_root(&registered, family)?
+                .into_iter()
+                .map(|root| (root, false))
+                .collect::<Vec<_>>();
+            if include_control {
+                if let Some(control) = control_family_root(&registered, family.into(), false)? {
+                    roots.extend(
+                        descend_artifact_control(control, &["runs"], false)?
+                            .map(|root| (root, true)),
+                    );
                 }
-                if name == QUARANTINE_DIRECTORY {
-                    let quarantine = root.bind_existing_direct_child_directory(&name)?;
-                    let quarantine = SafeRoot::open_existing(quarantine.path())?;
-                    scan_markers_in_quarantine(
+            }
+            for (root, authoritative_control) in roots {
+                root.verify()?;
+                for entry in fs::read_dir(root.path()).with_context(|| {
+                    format!(
+                        "failed to scan {} artifacts before MAC-key use",
+                        family.label()
+                    )
+                })? {
+                    observe_marker_scan_entry(&mut entries)?;
+                    let entry = entry.context("failed to inspect artifact marker-scan entry")?;
+                    let name = entry.file_name();
+                    if name == ROOT_LOCK_FILE {
+                        ensure_private_regular_file(&entry.path())?;
+                        continue;
+                    }
+                    if name == QUARANTINE_DIRECTORY {
+                        let quarantine = root.bind_existing_direct_child_directory(&name)?;
+                        let quarantine = SafeRoot::open_existing(quarantine.path())?;
+                        scan_markers_in_quarantine(
+                            &registered,
+                            family,
+                            &quarantine,
+                            &mut entries,
+                            &mut markers,
+                            marker_bytes,
+                            authoritative_control,
+                            require_parse,
+                        )?;
+                        continue;
+                    }
+                    let run = root.bind_existing_managed_direct_child_directory(&name)?;
+                    let run = SafeRoot::open_existing(run.path())?;
+                    observe_finalization_marker(
                         &registered,
                         family,
-                        &quarantine,
-                        &mut entries,
+                        &run,
                         &mut markers,
+                        marker_bytes,
+                        authoritative_control,
+                        require_parse,
                     )?;
-                    continue;
                 }
-                let run = root.bind_existing_managed_direct_child_directory(&name)?;
-                let run = SafeRoot::open_existing(run.path())?;
-                observe_finalization_marker(&registered, family, &run, &mut markers)?;
+                root.verify()?;
             }
-            root.verify()?;
         }
     }
     Ok(markers)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_markers_in_quarantine(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
     quarantine: &SafeRoot,
     entries: &mut usize,
     markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
+    marker_bytes: &mut u64,
+    authoritative_control: bool,
+    require_parse: bool,
 ) -> Result<()> {
     quarantine.verify()?;
     for entry in fs::read_dir(quarantine.path()).with_context(|| {
@@ -2943,12 +3203,57 @@ fn scan_markers_in_quarantine(
     })? {
         observe_marker_scan_entry(entries)?;
         let entry = entry.context("failed to inspect quarantined artifact run")?;
+        #[cfg(target_os = "linux")]
+        if crate::safe_state::is_empty_container_cleanup_proof(quarantine, &entry.file_name())?
+            || crate::safe_state::is_container_preparation_proof(quarantine, &entry.file_name())?
+        {
+            continue;
+        }
+        #[cfg(not(target_os = "linux"))]
         let run = quarantine.bind_existing_managed_direct_child_directory(entry.file_name())?;
+        #[cfg(not(target_os = "linux"))]
         let run = SafeRoot::open_existing(run.path())?;
-        observe_finalization_marker(repository, family, &run, markers)?;
+        #[cfg(target_os = "linux")]
+        let Some(run) =
+            crate::safe_state::inspect_quarantine_payload_root(quarantine, &entry.file_name())?
+        else {
+            continue;
+        };
+        observe_finalization_marker(
+            repository,
+            family,
+            &run,
+            markers,
+            marker_bytes,
+            authoritative_control,
+            require_parse,
+        )?;
     }
     quarantine.verify()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_retention_quarantine_read_only(quarantine: &SafeRoot) -> Result<()> {
+    quarantine.verify()?;
+    let mut entries = 0usize;
+    for entry in fs::read_dir(quarantine.path()).with_context(|| {
+        format!(
+            "failed to inspect retention quarantine {} read-only",
+            quarantine.path().display()
+        )
+    })? {
+        observe_marker_scan_entry(&mut entries)?;
+        let entry = entry.context("failed to inspect retention quarantine entry")?;
+        let name = entry.file_name();
+        if crate::safe_state::is_empty_container_cleanup_proof(quarantine, &name)?
+            || crate::safe_state::is_container_preparation_proof(quarantine, &name)?
+        {
+            continue;
+        }
+        crate::safe_state::inspect_quarantine_payload_root(quarantine, &name)?;
+    }
+    quarantine.verify()
 }
 
 fn observe_marker_scan_entry(entries: &mut usize) -> Result<()> {
@@ -2966,18 +3271,44 @@ fn observe_finalization_marker(
     family: RunArtifactFamily,
     run: &SafeRoot,
     markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
+    marker_bytes: &mut u64,
+    authoritative_control: bool,
+    require_parse: bool,
 ) -> Result<()> {
     if !run.direct_child_exists(FINALIZATION_MARKER)? {
         return Ok(());
+    }
+    let bytes = read_finalization_marker_bytes(run, marker_bytes)?;
+    match serde_json::from_slice::<ArtifactFinalization>(&bytes) {
+        Ok(finalization) => {
+            if authoritative_control != finalization.control_placement.is_some() {
+                bail!("artifact marker is outside its declared authority placement");
+            }
+            if let Some(placement) = &finalization.control_placement {
+                let control =
+                    open_artifact_control(repository, family, &finalization.run_id, false)?
+                        .context("external marker has no authoritative control run")?;
+                control.verify(placement)?;
+                if run.path() != control.run.path() || run.identity() != control.run.identity() {
+                    bail!(
+                        "external artifact marker was copied outside its authoritative control store"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            if require_parse || authoritative_control {
+                return Err(error).context(
+                    "failed to parse existing artifact finalization marker during key validation",
+                );
+            }
+        }
     }
     markers.push((repository.clone(), family, run.clone()));
     Ok(())
 }
 
-fn read_finalization_marker(
-    run: &SafeRoot,
-    marker_bytes: &mut u64,
-) -> Result<ArtifactFinalization> {
+fn read_finalization_marker_bytes(run: &SafeRoot, marker_bytes: &mut u64) -> Result<Vec<u8>> {
     ensure_private_regular_file(&run.path().join(FINALIZATION_MARKER))?;
     let marker =
         BoundedRegularReader::read_direct(run, FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)?;
@@ -2990,6 +3321,14 @@ fn read_finalization_marker(
             MAX_MARKER_SCAN_TOTAL_BYTES
         );
     }
+    Ok(marker)
+}
+
+fn read_finalization_marker(
+    run: &SafeRoot,
+    marker_bytes: &mut u64,
+) -> Result<ArtifactFinalization> {
+    let marker = read_finalization_marker_bytes(run, marker_bytes)?;
     serde_json::from_slice(&marker)
         .context("failed to parse existing artifact finalization marker during key validation")
 }
@@ -3090,7 +3429,17 @@ fn with_verified_migration_finalization_markers(
     }
     let mut locks = Vec::new();
     let mut marker_bytes = 0;
-    for (registered, family, run) in registered_finalization_markers(&repository)? {
+    // A legacy import must remain readable while external registration is
+    // intentionally incomplete. An already external epoch scans both stores.
+    let legacy_maco_dir = repository.common_dir.join("maco");
+    let include_control =
+        source.is_some_and(|source| !source.state_root().path().starts_with(&legacy_maco_dir));
+    for (registered, family, run) in registered_finalization_markers_with_control(
+        &repository,
+        include_control,
+        true,
+        &mut marker_bytes,
+    )? {
         let lock = state_auth::BoundStateLock::try_acquire_existing_exclusive(&run, RUN_LOCK_FILE)?;
         let mut finalization = read_finalization_marker(&run, &mut marker_bytes)?;
         let key = [target, source]
@@ -3103,7 +3452,15 @@ fn with_verified_migration_finalization_markers(
             .context("artifact finalization does not belong to either pinned migration epoch")?;
         verify_finalization_marker_key_binding(&registered, family, &finalization, key)?;
         let root = open_existing_run_root(&registered, family)?;
-        verify_writer_evidence(&finalization.writer_evidence, &root, &run)?;
+        if finalization.control_placement.is_some() {
+            let payload = SafeRoot::open_existing(root.path().join(&finalization.run_id))?;
+            verify_writer_evidence_at(&finalization.writer_evidence, &root, &payload, &run)?;
+            let audited = audit_artifact_payload(&payload, true)?;
+            verify_manifest_paths_with_marker(&finalization.files, &audited)?;
+            verify_manifest_contents(&payload, finalization.files.iter())?;
+        } else {
+            verify_writer_evidence(&finalization.writer_evidence, &root, &run)?;
+        }
         with_verified(&mut finalization, key, &root, &run, &lock)?;
         lock.verify(&run)?;
         locks.push((run, lock));
@@ -3261,9 +3618,7 @@ fn open_or_create_run_root(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
 ) -> Result<SafeRoot> {
-    // Artifact locks and finalization markers still accompany the payload.
-    let selection = crate::repository_state::control_selection(&repository.common_dir)?;
-    crate::repository_state::ensure_legacy_allowed(&repository.common_dir, selection.as_ref())?;
+    artifact_context(repository, true)?;
     let path = repository.worktree.join(family.run_root());
     match fs::symlink_metadata(&path) {
         Ok(_) => SafeRoot::open_existing(&path).with_context(|| {
@@ -3375,7 +3730,7 @@ fn summarize_run(
     let run_id_value = RunId::new(&run_id)?;
     let run = SafeRoot::open_existing(&absolute_run_dir)?;
     let final_report_exists = metadata_only_report_exists(&run, &final_relative);
-    let marker_exists = run.direct_child_exists(FINALIZATION_MARKER)?;
+    let marker_exists = artifact_marker_exists(repository, family, &run_id, &run)?;
 
     match marker_exists
         .then(|| ArtifactRunReader::open(&repository.worktree, family, &run_id_value))
@@ -3543,20 +3898,30 @@ fn open_or_create_quarantine(root: &SafeRoot) -> Result<SafeRoot> {
 
 fn ensure_quarantine_empty(quarantine: &SafeRoot) -> Result<()> {
     quarantine.verify()?;
-    let mut entries = fs::read_dir(quarantine.path()).with_context(|| {
-        format!(
-            "failed to inspect artifact quarantine {}",
-            quarantine.path().display()
-        )
-    })?;
-    if let Some(entry) = entries.next() {
+    let mut count = 0usize;
+    fs::read_dir(quarantine.path())?.try_for_each(|entry| -> Result<()> {
+        observe_marker_scan_entry(&mut count)?;
         let entry = entry.context("failed to inspect artifact quarantine entry")?;
+        #[cfg(target_os = "linux")]
+        {
+            if crate::safe_state::is_empty_container_cleanup_proof(quarantine, &entry.file_name())?
+                || crate::safe_state::is_container_preparation_proof(
+                    quarantine,
+                    &entry.file_name(),
+                )?
+            {
+                return Ok(());
+            }
+            if crate::safe_state::inspect_quarantine_payload_root(quarantine, &entry.file_name())?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         quarantine.bind_existing_managed_direct_child_directory(entry.file_name())?;
-        bail!(
-            "artifact quarantine contains crash residue; refusing automatic deletion until its finalization marker and contents are inspected: {}",
-            entry.path().display()
-        );
-    }
+        bail!("artifact quarantine contains crash residue; refusing automatic deletion until its finalization marker and contents are inspected: {}", entry.path().display());
+    })?;
     quarantine.verify()
 }
 
@@ -3775,6 +4140,9 @@ fn validate_artifact_resume_binding(binding: &ArtifactRunResumeBinding) -> Resul
     let mut seen = BTreeSet::new();
     let mut total = 0_u64;
     for record in &binding.files {
+        if binding.control_placement.is_some() != record.identity.is_some() {
+            bail!("artifact resume file identity/control placement mismatch");
+        }
         let path = validate_artifact_relative_path(&record.path)?;
         if path != record.path || !seen.insert(path) {
             bail!("artifact resume binding contains a duplicate or noncanonical path");
@@ -3793,6 +4161,7 @@ fn validate_artifact_resume_binding(binding: &ArtifactRunResumeBinding) -> Resul
 }
 
 include!("artifacts/part2.rs");
+include!("artifacts/control.rs");
 
 #[cfg(test)]
 mod tests;

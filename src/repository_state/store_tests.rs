@@ -273,6 +273,8 @@ fn external_key_loss_and_unmigrated_payload_operations_fail_closed() -> Result<(
         assert!(crate::worktree::WorktreeManager::new(fixture.path())
             .list()
             .is_err());
+        // A missing draft still fails; external live claims are admitted and
+        // their separate projection contract is exercised below.
         assert!(crate::live_claim::apply(fixture.path(), "draft.md", "owner").is_err());
         assert_eq!(
             crate::state_migration::migrate_repository_state(fixture.path(), true)?.status,
@@ -291,6 +293,201 @@ fn external_key_loss_and_unmigrated_payload_operations_fail_closed() -> Result<(
         assert!(repository_auth_writer(fixture.path()).is_err());
         assert!(!fixture.path().join(".maco").exists());
         assert!(!fixture.repo.commondir().join("maco").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn external_live_claim_projection_round_trip_and_tampering_refusal() -> Result<()> {
+    for tamper in ["modified", "extra", "missing", "identity"] {
+        let Some(fixture) = Fixture::new(true) else {
+            return Ok(());
+        };
+        fixture.run(|| -> Result<()> {
+            let now = crate::live_claim::LiveClock::now();
+            let before = inventory(fixture.temp.path())?;
+            assert_eq!(crate::live_claim::status(fixture.path(), &now)?.claim_count, 0);
+            assert!(crate::live_claim::validate(fixture.path(), &now)?.valid);
+            assert_eq!(inventory(fixture.temp.path())?, before);
+            let draft = fixture.temp.path().join("draft.md");
+            fs::write(&draft, format!("# Claim: external-claim\n\n- Claim ID: external-claim\n- Owner: owner\n- Status: active\n- Created: {}\n- Updated: {}\n- Heartbeat: {}\n- Stale after minutes: 60\n- Owned files, regions, devices, or services:\n  - source.rs: bounded surface\n", now.raw(), now.raw(), now.raw()))?;
+            crate::live_claim::apply(fixture.path(), &draft, "owner")?;
+            crate::live_claim::heartbeat(fixture.path(), "external-claim", "owner")?;
+            crate::live_claim::release(fixture.path(), "external-claim", "owner", "done", "finished")?;
+            let context = RepositoryStateContext::open_existing(&fixture.repo, None)?.context("external context")?;
+            let control = context.worktree_state_path().context("worktree state")?.join("live-claims-v1");
+            let projection = fixture.path().join(".agents/live/claims");
+            let projected = projection.join("external-claim.md");
+            assert!(control.join(".maco-live-claims.lock").is_file());
+            assert!(control.join(".maco-live-projection-v1.json").is_file());
+            assert!(!projection.join(".maco-live-claims.lock").exists());
+            assert_eq!(fs::read(&projected)?, fs::read(control.join("external-claim.md"))?);
+            let before = inventory(fixture.temp.path())?;
+            assert_eq!(crate::live_claim::status(fixture.path(), &now)?.claims[0].status.as_deref(), Some("done"));
+            assert!(crate::live_claim::validate(fixture.path(), &now)?.valid);
+            assert_eq!(inventory(fixture.temp.path())?, before);
+            match tamper {
+                "modified" => fs::write(&projected, "untrusted")?,
+                "extra" => fs::write(projection.join("unexpected.md"), "untrusted")?,
+                "missing" => fs::remove_file(&projected)?,
+                "identity" => {
+                    let bytes = fs::read(&projected)?;
+                    AtomicStateWriter::write_direct(&SafeRoot::open_existing(&projection)?, "external-claim.md", &bytes)?;
+                }
+                _ => unreachable!(),
+            }
+            let before = inventory(fixture.temp.path())?;
+            assert!(crate::live_claim::status(fixture.path(), &now).is_err());
+            assert!(crate::live_claim::validate(fixture.path(), &now).is_err());
+            assert_eq!(inventory(fixture.temp.path())?, before);
+            assert!(crate::live_claim::heartbeat(fixture.path(), "external-claim", "owner").is_err());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn external_artifacts_keep_control_off_payload_and_bind_file_identities() -> Result<()> {
+    use crate::artifacts::{
+        ArtifactFileDisposition, ArtifactRunReader, ArtifactRunWriter, RunArtifactFamily,
+    };
+    use crate::orchestrator::RunId;
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("external-artifact")?;
+        let before = inventory(fixture.temp.path())?;
+        assert!(ArtifactRunReader::open(fixture.path(), family, &run_id).is_err());
+        crate::artifacts::resolve_run_id(fixture.path(), family, Some(run_id.as_str()))?;
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        let mut writer =
+            ArtifactRunWriter::reserve(fixture.path(), family, run_id.clone(), "consult")?;
+        let report = family.final_report_relative_path();
+        let record =
+            writer.write_bytes(&report, b"{}", ArtifactFileDisposition::PrivateEvidence)?;
+        assert!(record.identity.is_some());
+        let payload = writer.run_dir().to_path_buf();
+        let binding = writer.resume_binding()?;
+        drop(writer);
+        let writer = ArtifactRunWriter::reopen_unfinalized(fixture.path(), &binding)?;
+        let marker = writer.finalize(&report, false)?;
+        assert!(marker.control_placement.is_some());
+        let reader = ArtifactRunReader::open(fixture.path(), family, &run_id)?;
+        assert_eq!(reader.read(&report)?, b"{}");
+        assert!(!payload.join(".artifact.lock").exists());
+        assert!(!payload.join(".maco-artifact-final.json").exists());
+        assert!(!payload
+            .parent()
+            .context("payload root")?
+            .join(".runs.lock")
+            .exists());
+        let context = RepositoryStateContext::open_existing(&fixture.repo, None)?
+            .context("external context")?;
+        let control = context
+            .worktree_state_path()
+            .context("worktree state")?
+            .join("artifacts-control-v1/consult/runs/external-artifact");
+        assert!(control.join(".artifact.lock").is_file());
+        assert!(control.join(".maco-artifact-final.json").is_file());
+        let before = inventory(fixture.temp.path())?;
+        ArtifactRunReader::open(fixture.path(), family, &run_id)?;
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        AtomicStateWriter::write_direct(
+            &SafeRoot::open_existing(payload.join("trusted"))?,
+            "consultant-report.json",
+            b"{}",
+        )?;
+        assert!(reader.read(&report).is_err());
+        assert!(ArtifactRunReader::open(fixture.path(), family, &run_id).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn external_artifact_control_authority_never_falls_back_to_a_planted_marker() -> Result<()> {
+    use crate::artifacts::{
+        ArtifactFileDisposition, ArtifactRunReader, ArtifactRunWriter, RunArtifactFamily,
+    };
+    use crate::orchestrator::RunId;
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("authority-selection")?;
+        let mut writer =
+            ArtifactRunWriter::reserve(fixture.path(), family, run_id.clone(), "consult")?;
+        let payload = writer.run_dir().to_path_buf();
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        let marker = writer.finalize(family.final_report_relative_path(), false)?;
+        let context = RepositoryStateContext::open_existing(&fixture.repo, None)?
+            .context("external context")?;
+        let control = context
+            .worktree_state_path()
+            .context("worktree state")?
+            .join("artifacts-control-v1/consult/runs/authority-selection");
+        AtomicStateWriter::write_direct(
+            &SafeRoot::open_existing(&payload)?,
+            ".maco-artifact-final.json",
+            &serde_json::to_vec(&marker)?,
+        )?;
+        assert!(ArtifactRunReader::open(fixture.path(), family, &run_id).is_err());
+        fs::rename(
+            control.join(".maco-artifact-final.json"),
+            control.join("retained-marker"),
+        )?;
+        let error = ArtifactRunReader::open(fixture.path(), family, &run_id)
+            .err()
+            .context("unfinalized control run must fail")?;
+        assert!(error.to_string().contains("unfinalized"));
+        fs::rename(&control, fixture.temp.path().join("retained-control"))?;
+        assert!(ArtifactRunReader::open(fixture.path(), family, &run_id).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn external_artifact_retention_recovers_after_payload_deletion_before_control_deletion(
+) -> Result<()> {
+    use crate::artifacts::{ArtifactFileDisposition, ArtifactRunWriter, RunArtifactFamily};
+    use crate::orchestrator::RunId;
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("retention-recovery")?;
+        let mut writer = ArtifactRunWriter::reserve(fixture.path(), family, run_id.clone(), "consult")?;
+        let payload = writer.run_dir().to_path_buf();
+        writer.write_bytes(family.final_report_relative_path(), b"{}", ArtifactFileDisposition::PrivateEvidence)?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let context = RepositoryStateContext::open_existing(&fixture.repo, None)?.context("external context")?;
+        let control_runs = SafeRoot::open_existing(context.worktree_state_path().context("worktree state")?.join("artifacts-control-v1/consult/runs"))?;
+        let control_run = SafeRoot::open_existing(control_runs.path().join(run_id.as_str()))?;
+        let root = SafeRoot::open_existing(payload.parent().context("payload parent")?)?;
+        let identity = crate::safe_state::identity_for_path(&payload)?;
+        let pending = serde_json::json!({ "run_id": run_id.as_str(), "payload_root": root.identity(), "payload": identity,
+            "control_runs": control_runs.identity(), "control_run": control_run.identity(), "quarantine": "retention-slot" });
+        AtomicStateWriter::write_direct(&SafeRoot::open_existing(control_runs.path().parent().context("control family")?)?, ".artifact-retention-pending-v1.json", &serde_json::to_vec(&pending)?)?;
+        crate::safe_state::remove_direct_child_tree(&root, run_id.as_str(), Some(&identity), crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles)?;
+        crate::artifacts::prune_runs(fixture.path(), family, 0, false)?;
+        assert!(!control_run.path().exists());
+        assert!(!payload.exists());
+        let next_id = RunId::new("retention-complete")?;
+        let mut writer = ArtifactRunWriter::reserve(fixture.path(), family, next_id.clone(), "consult")?;
+        writer.write_bytes(family.final_report_relative_path(), b"{}", ArtifactFileDisposition::PrivateEvidence)?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        assert_eq!(crate::artifacts::prune_runs(fixture.path(), family, 0, false)?.deleted_count, 1);
+        assert!(!root.path().join(next_id.as_str()).exists());
+        assert!(!control_runs.path().join(next_id.as_str()).exists());
         Ok(())
     })
 }
