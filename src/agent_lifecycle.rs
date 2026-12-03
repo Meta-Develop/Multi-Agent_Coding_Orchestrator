@@ -1429,7 +1429,10 @@ fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()>
         bail!("registered worktree inventory exceeds the process registry bound");
     }
     for name in names.iter() {
-        let worktree = primary.find_worktree(name.context("non-UTF-8 worktree name")?)?;
+        let name = name
+            .context("non-UTF-8 worktree name")?
+            .context("worktree name is missing")?;
+        let worktree = primary.find_worktree(name)?;
         worktrees.push(worktree.path().to_path_buf());
     }
     for worktree in worktrees {

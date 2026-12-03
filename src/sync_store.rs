@@ -27,7 +27,6 @@ use git2::Repository;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -38,6 +37,9 @@ pub(crate) mod remote_coordination;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(test)]
+use std::fs;
 
 #[cfg(all(test, unix))]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
