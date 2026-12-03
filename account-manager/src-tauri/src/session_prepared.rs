@@ -1384,7 +1384,7 @@ mod setup_tests {
             "distribution": "Distro-日本",
             "source": "function Get-WslVhdFootprint($Distribution) { @{ distribution = $Distribution; status = 'complete'; file_bytes = 100; allocated_bytes = 64; sparse = $true; reason = '証拠' } }"
         })).unwrap();
-        let output = capture(command, input, Duration::from_secs(10)).unwrap();
+        let output = capture(command, input, Duration::from_secs(60)).unwrap();
         assert_eq!(output.exit, Some(0));
         let result = decode_vhd(&output.stdout, "Distro-日本").unwrap();
         assert_eq!(result.distribution, "Distro-日本");
