@@ -457,11 +457,10 @@ fn refuse_missing_binding_key_with_existing_transactions(state_directory: &Path)
 }
 
 fn refuse_legacy_publication_journals(repository: &Repository) -> Result<()> {
-    let legacy_root = repository
-        .commondir()
-        .join("maco")
-        .join("state")
-        .join("publication-transactions");
+    let Some(state_root) = crate::repository_state::existing_shared_path(repository)? else {
+        return Ok(());
+    };
+    let legacy_root = state_root.join("publication-transactions");
     let metadata = match fs::symlink_metadata(&legacy_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

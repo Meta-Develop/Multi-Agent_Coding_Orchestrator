@@ -504,6 +504,7 @@ where
     D: FnMut(&Path) -> Result<()>,
     P: FnMut(&Path) -> Result<()>,
 {
+    require_live_mutation_runtime(repo)?;
     let claims_path = claims_dir(repo);
     let root = open_claims_root(&claims_path)?.context("claim board does not exist")?;
     let lock = acquire_claim_board_lock(&root)?;
@@ -801,6 +802,7 @@ where
     F: FnMut(&Path) -> Result<()>,
 {
     validate_claim_id(claim_id, "requested claim id")?;
+    require_live_mutation_runtime(repo)?;
     let claims_path = claims_dir(repo);
     let root = open_claims_root(&claims_path)?.context("claim board does not exist")?;
     let lock = acquire_claim_board_lock(&root)?;
@@ -1737,6 +1739,23 @@ fn claim_c_string(value: &OsStr) -> Result<std::ffi::CString> {
 
 fn claims_dir(repo: &Path) -> PathBuf {
     repo.join(CLAIMS_DIR)
+}
+
+fn require_live_mutation_runtime(path: &Path) -> Result<()> {
+    if let Ok(repo) = crate::git_repository::discover(path) {
+        let selection = crate::repository_state::control_selection(repo.commondir())?;
+        return crate::repository_state::ensure_legacy_allowed(
+            repo.commondir(),
+            selection.as_ref(),
+        );
+    }
+    if crate::machine_global::default_repository_state_selection()?
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some())
+    {
+        bail!("live claim mutation requires payload transaction migration");
+    }
+    Ok(())
 }
 
 fn load_claims(claims_dir: &Path, now: &LiveClock) -> Result<Vec<LiveClaimSummary>> {

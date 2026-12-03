@@ -4,8 +4,8 @@
 //!
 //! One OS-account-scoped registry pins the trusted config, root, and completed
 //! namespace identities. Config/XDG overrides cannot establish another domain.
-//! Direct library-level `SyncStore::open` routing migrates in PR-B2; PR-B1 gates
-//! CLI dispatch and legacy authentication but does not migrate store callers.
+//! Shared control stores retain this context throughout protected operations.
+//! Payload staging, confinement, and managed lifecycle execution remain gated.
 
 use crate::{
     artifacts::state_auth::{
@@ -21,6 +21,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 #[cfg(all(test, target_os = "linux"))]
 use tempfile::TempDir;
@@ -101,6 +102,7 @@ pub struct ExternalRepositoryState {
     descriptor: BindingDescriptor,
     worktree_descriptor: Option<WorktreeDescriptor>,
     worktree_registration: Option<WorktreeRegistration>,
+    migration_access: bool,
 }
 
 /// External mode never initializes or falls back to `C/maco/state`.
@@ -130,6 +132,28 @@ struct Registration {
     config_authority: (Vec<u8>, FileIdentity),
     epoch: String,
     completed: Option<NamespaceCompletion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migration: Option<MigrationBinding>,
+}
+
+/// Immutable source pin. It survives completion and prevents importing a
+/// different legacy tree or epoch into an interrupted external namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigrationBinding {
+    pub source_identity: FileIdentity,
+    pub source_sha256: String,
+    pub plan_sha256: String,
+    pub source_auth: Option<crate::artifacts::state_auth::RepositoryAuthBinding>,
+}
+
+const MIGRATION_COMPLETION: &str = "repository-state-migration-completed-v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationCompletion {
+    registration: Registration,
+    target_auth: crate::artifacts::state_auth::RepositoryAuthBinding,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -235,9 +259,76 @@ impl RepositoryStateContext {
         repo: &Repository,
         selection: Option<&RepositoryStateSelection>,
     ) -> Result<Self> {
-        let default_selection = default_selection_when_unset(selection)?;
-        let selection = selection.or(default_selection.as_ref());
+        Self::establish(repo, selection, None)
+    }
+
+    pub(crate) fn establish_for_migration(
+        repo: &Repository,
+        selection: &RepositoryStateSelection,
+        migration: &MigrationBinding,
+    ) -> Result<Self> {
+        Self::establish(repo, Some(selection), Some(migration))
+    }
+
+    /// Validate the source pin without recovery or writes, returning only an
+    /// existing destination authenticator whose epoch is pinned by the registry.
+    pub(crate) fn validate_migration_selection(
+        repo: &Repository,
+        selection: &RepositoryStateSelection,
+        migration: &MigrationBinding,
+    ) -> Result<Option<crate::artifacts::state_auth::RepositoryAuthenticator>> {
+        let mut target = None;
+        selection.revalidate()?;
+        let (common, _) = repository_directories(repo)?;
+        let root = open_control_root(selection.root().context("missing external state root")?)?;
+        let registry_path = selection.registry_path()?;
+        open_registry_parent(&registry_path)?;
+        if let Some(authority) = existing_directory(&registry_path)? {
+            verify_control_root(&authority)?;
+            let name = registration_name(&DirectoryBinding::from_root(&common))?;
+            if authority.direct_child_exists(&name)? {
+                let auth = RepositoryBindingAuthenticator::open(&authority, false)?;
+                let registration: Registration = read_authenticated(&authority, &name, &auth)?;
+                registration.verify_selection(&common, &root, &authority, selection)?;
+                if registration.migration.as_ref() != Some(migration) {
+                    bail!("external migration source or key epoch differs from its durable pin");
+                }
+                if authority
+                    .direct_child_exists(migration_completion_name(&registration.common)?)?
+                {
+                    bail!("legacy source reappeared after completed external migration; refusing replay");
+                }
+                if registration.completed.is_some() {
+                    let context = Self::inspect(repo, Some(selection), Some(migration))?
+                        .context("pinned migration disappeared")?;
+                    context.revalidate()?;
+                    let target_name = migration_target_name(&registration.common)?;
+                    if authority.direct_child_exists(&target_name)? {
+                        let binding = read_authenticated(&authority, &target_name, &auth)?;
+                        let authenticator = crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_context(Arc::new(context))?;
+                        authenticator.verify_repository_binding(&binding)?;
+                        authenticator.verify_epoch()?;
+                        target = Some(authenticator);
+                    }
+                }
+            } else if root.direct_child_exists(DirectoryBinding::from_root(&common).namespace()?)? {
+                bail!("external namespace has no trusted registration");
+            }
+        } else if root.direct_child_exists(DirectoryBinding::from_root(&common).namespace()?)? {
+            bail!("external namespace has no trusted registration");
+        }
+        selection.revalidate()?;
+        Ok(target)
+    }
+
+    fn establish(
+        repo: &Repository,
+        selection: Option<&RepositoryStateSelection>,
+        migration: Option<&MigrationBinding>,
+    ) -> Result<Self> {
         let (common, worktree) = repository_directories(repo)?;
+        let default_selection = selection_when_unset(common.path(), selection)?;
+        let selection = selection.or(default_selection.as_ref());
         let Some(selection) = selection else {
             ensure_legacy_allowed(common.path(), None)?;
             return legacy(common, worktree);
@@ -249,7 +340,7 @@ impl RepositoryStateContext {
         };
         require_linux()?;
         // No new authoritative domain may coexist with an unmigrated store.
-        if legacy_state_exists(&common)? {
+        if migration.is_none() && legacy_state_exists(&common)? {
             bail!("legacy repository state exists; explicit authenticated migration is required");
         }
         let root = open_control_root(root_path)?;
@@ -261,7 +352,15 @@ impl RepositoryStateContext {
         let authority = create_registry(&parent, &registry_path)?;
         parent.verify_linux_mount_id(parent_mount)?;
         let lock = BoundStateLock::acquire_mount_fenced(&authority, REGISTRY_LOCK)?;
-        let auth = RepositoryBindingAuthenticator::open(&authority, !registry_existed)?;
+        // A crash may leave only the freshly created authority and bootstrap
+        // lock/key temp. Recover that empty bootstrap only while the selected
+        // root has no namespace; existing domains never get a replacement key.
+        let initialize = !registry_existed
+            || (RepositoryBindingAuthenticator::is_interrupted_bootstrap(
+                &authority,
+                REGISTRY_LOCK,
+            )? && root.direct_child_names_bounded(1)?.is_empty());
+        let auth = RepositoryBindingAuthenticator::open(&authority, initialize)?;
         let mut registration = Registration {
             version: VERSION,
             common: DirectoryBinding::from_root(&common),
@@ -270,11 +369,26 @@ impl RepositoryStateContext {
             config_authority: selection.config_authority(),
             epoch: random_identifier()?,
             completed: None,
+            migration: migration.cloned(),
         };
         let name = registration_name(&registration.common)?;
         if authority.direct_child_exists(&name)? {
             let recorded: Registration = read_authenticated(&authority, &name, &auth)?;
             recorded.verify_selection(&common, &root, &authority, selection)?;
+            if migration.is_some() && recorded.migration.as_ref() != migration {
+                bail!("external migration source or key epoch differs from its durable pin");
+            }
+            if migration.is_none() && recorded.migration.is_some() {
+                let completion: MigrationCompletion = read_authenticated(
+                    &authority,
+                    &migration_completion_name(&recorded.common)?,
+                    &auth,
+                )
+                .context("external migration is incomplete; rerun state migrate --apply")?;
+                if completion.registration != recorded {
+                    bail!("external migration completion epoch mismatch");
+                }
+            }
             registration = recorded;
         } else {
             if root.direct_child_exists(registration.common.namespace()?)? {
@@ -400,7 +514,7 @@ impl RepositoryStateContext {
         lock.verify(&authority)?;
         selection.revalidate()?;
         drop(lock);
-        Self::open_existing(repo, Some(selection))?
+        Self::inspect(repo, Some(selection), migration)?
             .context("established repository binding disappeared")
     }
 
@@ -410,9 +524,17 @@ impl RepositoryStateContext {
         repo: &Repository,
         selection: Option<&RepositoryStateSelection>,
     ) -> Result<Option<Self>> {
-        let default_selection = default_selection_when_unset(selection)?;
-        let selection = selection.or(default_selection.as_ref());
+        Self::inspect(repo, selection, None)
+    }
+
+    fn inspect(
+        repo: &Repository,
+        selection: Option<&RepositoryStateSelection>,
+        migration: Option<&MigrationBinding>,
+    ) -> Result<Option<Self>> {
         let (common, worktree) = repository_directories(repo)?;
+        let default_selection = selection_when_unset(common.path(), selection)?;
+        let selection = selection.or(default_selection.as_ref());
         let Some(selection) = selection else {
             ensure_legacy_allowed(common.path(), None)?;
             return if legacy_state_exists(&common)? {
@@ -464,7 +586,11 @@ impl RepositoryStateContext {
         let auth = RepositoryBindingAuthenticator::open(&authority, false)?;
         let registration: Registration = read_authenticated(&authority, &name, &auth)?;
         registration.verify_selection(&common, &root, &authority, selection)?;
-        if legacy_state_exists(&common)? {
+        let migration_access = migration.is_some();
+        if migration_access && registration.migration.as_ref() != migration {
+            bail!("external migration source differs from its durable pin");
+        }
+        if !migration_access && legacy_state_exists(&common)? {
             bail!("external binding conflicts with legacy repository state");
         }
         let shared = open_control_child(&root, &key)?;
@@ -534,6 +660,7 @@ impl RepositoryStateContext {
                 descriptor,
                 worktree_descriptor,
                 worktree_registration,
+                migration_access,
             }),
         };
         context.revalidate()?;
@@ -553,7 +680,7 @@ impl RepositoryStateContext {
         self.execution_gate().require_runtime()
     }
 
-    /// Inspection only: the returned path is not a runtime authorization.
+    /// Shared control-store location; payload execution needs separate admission.
     pub fn shared_state_path(&self) -> PathBuf {
         match self {
             Self::LegacyRepoLocal { common, .. } => common.path().join("maco/state"),
@@ -565,6 +692,13 @@ impl RepositoryStateContext {
         match self {
             Self::LegacyRepoLocal { .. } => None,
             Self::External { root, .. } => root.per_worktree.as_ref().map(SafeRoot::path),
+        }
+    }
+
+    pub(crate) fn common_dir(&self) -> &Path {
+        match self {
+            Self::LegacyRepoLocal { common, .. } => common.path(),
+            Self::External { root, .. } => root.common.path(),
         }
     }
 
@@ -635,13 +769,130 @@ impl RepositoryStateContext {
                 {
                     bail!("external repository-state binding changed");
                 }
-                if legacy_state_exists(&root.common)? {
+                if !root.migration_access && legacy_state_exists(&root.common)? {
                     bail!("legacy state appeared beside an external binding");
+                }
+                if root.registration.migration.is_some() {
+                    let target_name = migration_target_name(common_binding)?;
+                    if root.authority.direct_child_exists(&target_name)? {
+                        let target_binding: crate::artifacts::state_auth::RepositoryAuthBinding =
+                            read_authenticated(&root.authority, &target_name, &auth)?;
+                        let target = crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_root(
+                            root.common.path(), root.shared.path(),
+                        )?;
+                        target.verify_repository_binding(&target_binding)?;
+                        target.verify_epoch()?;
+                    } else if !root.migration_access {
+                        bail!("external migration target epoch pin is missing");
+                    }
+                }
+                if root.registration.migration.is_some() && !root.migration_access {
+                    let completion: MigrationCompletion = read_authenticated(
+                        &root.authority,
+                        &migration_completion_name(common_binding)?,
+                        &auth,
+                    ).context("external repository-state migration is incomplete; rerun state migrate --apply")?;
+                    if completion.registration != root.registration {
+                        bail!("external migration completion belongs to a different epoch");
+                    }
+                    let target =
+                        crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_root(
+                            root.common.path(),
+                            root.shared.path(),
+                        )?;
+                    target.verify_repository_binding(&completion.target_auth)?;
+                    target.verify_epoch()?;
+                }
+                if root.registration.migration.is_none() {
+                    for consumer in crate::artifacts::state_auth::authenticated_state_consumers() {
+                        if root.shared.direct_child_exists(consumer.root_name)? {
+                            // Ordinary external stores have no migration receipt.
+                            // Their presence still requires an existing MAC key
+                            // and epoch; inspection must never bootstrap either.
+                            crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_root(
+                                root.common.path(), root.shared.path(),
+                            )?.verify_epoch()?;
+                            break;
+                        }
+                    }
                 }
                 root.selection.revalidate()
             }
         }
     }
+
+    pub(crate) fn complete_migration(
+        &self,
+        target_auth: &crate::artifacts::state_auth::RepositoryAuthBinding,
+    ) -> Result<()> {
+        self.revalidate()?;
+        let Self::External {
+            root,
+            common_binding,
+            ..
+        } = self
+        else {
+            bail!("migration completion requires an external binding");
+        };
+        if !root.migration_access || root.registration.migration.is_none() {
+            bail!("migration completion requires its pinned migration capability");
+        }
+        if legacy_state_exists(&root.common)? {
+            bail!("legacy state must be retired before migration completion");
+        }
+        let lock = BoundStateLock::acquire_mount_fenced(&root.authority, REGISTRY_LOCK)?;
+        let auth = RepositoryBindingAuthenticator::open(&root.authority, false)?;
+        let completion = MigrationCompletion {
+            registration: root.registration.clone(),
+            target_auth: target_auth.clone(),
+        };
+        ensure_descriptor(
+            &root.authority,
+            &migration_completion_name(common_binding)?,
+            &completion,
+            &auth,
+            &root.authority,
+            &lock,
+        )?;
+        self.revalidate()
+    }
+
+    pub(crate) fn pin_migration_target(
+        &self,
+        target: &crate::artifacts::state_auth::RepositoryAuthBinding,
+    ) -> Result<()> {
+        self.revalidate()?;
+        let Self::External {
+            root,
+            common_binding,
+            ..
+        } = self
+        else {
+            bail!("migration target requires external state");
+        };
+        if !root.migration_access {
+            bail!("migration target requires a pinned migration capability");
+        }
+        let lock = BoundStateLock::acquire_mount_fenced(&root.authority, REGISTRY_LOCK)?;
+        let auth = RepositoryBindingAuthenticator::open(&root.authority, false)?;
+        ensure_descriptor(
+            &root.authority,
+            &migration_target_name(common_binding)?,
+            target,
+            &auth,
+            &root.authority,
+            &lock,
+        )?;
+        self.revalidate()
+    }
+}
+
+fn migration_completion_name(common: &DirectoryBinding) -> Result<String> {
+    Ok(format!("{}-{MIGRATION_COMPLETION}", common.namespace()?))
+}
+
+fn migration_target_name(common: &DirectoryBinding) -> Result<String> {
+    Ok(format!("{}-migration-target-v1.json", common.namespace()?))
 }
 
 fn require_linux() -> Result<()> {
@@ -651,13 +902,107 @@ fn require_linux() -> Result<()> {
     Ok(())
 }
 
-fn default_selection_when_unset(
+fn selection_when_unset(
+    common: &Path,
     selection: Option<&RepositoryStateSelection>,
 ) -> Result<Option<RepositoryStateSelection>> {
     if selection.is_none() {
-        return crate::machine_global::default_repository_state_selection();
+        return control_selection(common);
     }
     Ok(None)
+}
+
+/// Subprocesses recover selection from the authenticated account registry, not
+/// from mutable process-global flags. An override cannot create a second domain.
+pub(crate) fn control_selection(common: &Path) -> Result<Option<RepositoryStateSelection>> {
+    let default = crate::machine_global::default_repository_state_selection()?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let common = SafeRoot::open_existing(common)?;
+        let registry = match &default {
+            Some(selection) => selection.registry_path()?,
+            None => crate::machine_global::repository_state_registry_path()?,
+        };
+        if let Some(authority) = existing_directory(&registry)? {
+            verify_control_root(&authority)?;
+            let name = registration_name(&DirectoryBinding::from_root(&common))?;
+            if authority.direct_child_exists(&name)? {
+                read_mount_fenced(&authority, REGISTRY_LOCK, 0)?;
+                let auth = RepositoryBindingAuthenticator::open(&authority, false)?;
+                let pin: Registration = read_authenticated(&authority, &name, &auth)?;
+                let path = PathBuf::from(std::ffi::OsString::from_vec(pin.config_authority.0));
+                let selection = RepositoryStateSelection::load(&path)?;
+                #[cfg(test)]
+                let selection = selection.with_test_registry(registry);
+                selection.revalidate()?;
+                return Ok(Some(selection));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = common;
+    Ok(default)
+}
+
+/// Central store opener. Legacy callers need not reopen Git (including offline
+/// authentication fixtures); external callers retain the completed binding.
+pub(crate) fn open_shared_control(
+    common: &Path,
+    create: bool,
+) -> Result<(SafeRoot, Option<Arc<RepositoryStateContext>>)> {
+    let selection = control_selection(common)?;
+    if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+        let repo = crate::git_repository::open(common)?;
+        return open_shared_control_for(&repo, create);
+    }
+    ensure_legacy_allowed(common, selection.as_ref())?;
+    let common = SafeRoot::open_existing(common)?;
+    let path = common.path().join("maco/state");
+    let root = if create {
+        SafeRoot::open_or_create(path)?
+    } else {
+        SafeRoot::open_existing(path)?
+    };
+    common.verify()?;
+    Ok((root, None))
+}
+
+/// Retain the selected worktree's completion evidence even for shared stores.
+pub(crate) fn open_shared_control_for(
+    repo: &Repository,
+    create: bool,
+) -> Result<(SafeRoot, Option<Arc<RepositoryStateContext>>)> {
+    let selection = control_selection(repo.commondir())?;
+    if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+        let context = if create {
+            RepositoryStateContext::establish_or_open(repo, selection.as_ref())?
+        } else {
+            RepositoryStateContext::open_existing(repo, selection.as_ref())?
+                .context("external repository-state binding is absent")?
+        };
+        let root = SafeRoot::open_existing(context.shared_state_path())?;
+        context.revalidate()?;
+        return Ok((root, Some(Arc::new(context))));
+    }
+    open_shared_control(repo.commondir(), create)
+}
+
+/// Existing-only presence checks must distinguish an absent unbound namespace
+/// from a deleted completed one, and must never initialize or recover state.
+pub(crate) fn existing_shared_path(repo: &Repository) -> Result<Option<PathBuf>> {
+    let selection = control_selection(repo.commondir())?;
+    if selection.as_ref().is_none_or(|s| s.root().is_none()) {
+        ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
+        let common = SafeRoot::open_existing(repo.commondir())?;
+        return Ok(legacy_state_exists(&common)?.then(|| common.path().join("maco/state")));
+    }
+    RepositoryStateContext::open_existing(repo, selection.as_ref())?
+        .map(|context| {
+            context.revalidate()?;
+            Ok(context.shared_state_path())
+        })
+        .transpose()
 }
 
 fn repository_directories(repo: &Repository) -> Result<(SafeRoot, SafeRoot)> {
@@ -1635,6 +1980,7 @@ mod tests {
                 config_authority: selection.config_authority(),
                 epoch: random_identifier().expect("epoch"),
                 completed: None,
+                migration: None,
             };
             let name = registration_name(&registration.common).expect("registration name");
             write_authenticated(&authority, &name, &registration, &auth, &authority, &lock)
@@ -1899,3 +2245,15 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "repository_state/store_tests.rs"]
+mod store_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "repository_state/query_tests.rs"]
+mod query_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "repository_state/coordination_query_tests.rs"]
+mod coordination_query_tests;

@@ -2,9 +2,8 @@
 //!
 //! The key bytes never leave this module. Consumers receive only repository
 //! binding evidence and domain-separated sign/verify operations.
-//! Direct library-level `SyncStore::open` routing is completed in PR-B2.
-//! Until then CLI dispatch and this legacy authentication gate refuse external
-//! selection, including configured external selection on non-Linux platforms.
+//! External control stores retain the completed repository-state context;
+//! payload execution and confinement have separate admission gates.
 
 #[cfg(not(target_os = "linux"))]
 use crate::safe_state::BoundedRegularReader;
@@ -19,7 +18,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 #[cfg(unix)]
 use std::os::unix::{
@@ -49,6 +48,19 @@ pub(crate) struct AuthenticatedStateConsumerSource {
 }
 
 const AUTHENTICATED_STATE_CONSUMERS: &[AuthenticatedStateConsumerSource] = &[
+    AuthenticatedStateConsumerSource {
+        root_name: crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME,
+        state_root_lock_names: &[crate::budget_ledger::BUDGET_LEDGER_ROOT_LOCK],
+        description: "authenticated rolling consumption ledger",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: crate::decision_store::DECISION_STORE_STATE_NAMESPACE,
+        state_root_lock_names: &[
+            crate::decision_store::DECISION_STORE_ROOT_LOCK,
+            crate::decision_store::DECISION_STORE_OPERATION_LOCK,
+        ],
+        description: "authenticated decision registry",
+    },
     AuthenticatedStateConsumerSource {
         root_name: "orchestration-checkpoints-v3",
         state_root_lock_names: &[".journals.lock"],
@@ -104,6 +116,29 @@ const AUTHENTICATED_STATE_CONSUMERS: &[AuthenticatedStateConsumerSource] = &[
         state_root_lock_names: &[".supervised-ssh.lock"],
         description: "authenticated supervised SSH receipts and collections",
     },
+    AuthenticatedStateConsumerSource {
+        root_name: "authenticated-steering-state-v1",
+        state_root_lock_names: &[".authenticated-steering.lock", "steering-operation-v1.lock"],
+        description: "authenticated steering history",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "inbox-pr-repair-attempts-v1",
+        state_root_lock_names: &[".inbox-pr-repair-attempts.lock"],
+        description: "authenticated repair attempt reservations",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "inbox-pr-repair-pending-v1",
+        state_root_lock_names: &[".inbox-pr-repair-pending.lock"],
+        description: "authenticated pending repair history",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "authenticated-coordination-mode-v1",
+        state_root_lock_names: &[
+            ".authenticated-coordination-mode.lock",
+            "coordination-mode.lock",
+        ],
+        description: "authenticated coordination selection",
+    },
 ];
 
 pub(crate) fn authenticated_state_consumers() -> &'static [AuthenticatedStateConsumerSource] {
@@ -135,17 +170,10 @@ pub(crate) fn random_identifier() -> Result<String> {
 /// be hidden from every untrusted child process. The returned path is only a
 /// mount/confinement target; consumers receive no key material.
 pub(crate) fn sensitive_state_root(common_dir: &Path) -> Result<std::path::PathBuf> {
-    require_legacy_state(common_dir)?;
-    let common_root = SafeRoot::open_existing(common_dir)
-        .context("Git common directory is not safely reachable for state masking")?;
-    let state_path = common_root.path().join("maco").join("state");
-    let state_root = SafeRoot::open_existing(&state_path).with_context(|| {
-        format!(
-            "repository sensitive state root is missing or unsafe: {}",
-            state_path.display()
-        )
-    })?;
-    common_root.verify()?;
+    let (state_root, context) = crate::repository_state::open_shared_control(common_dir, false)?;
+    if let Some(context) = context {
+        context.revalidate()?;
+    }
     state_root.verify()?;
     Ok(state_root.path().to_path_buf())
 }
@@ -203,8 +231,10 @@ impl AuthenticationDomain {
 pub(crate) struct RepositoryAuthenticator {
     common_root: SafeRoot,
     state_root: SafeRoot,
+    context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
     key: SecretKey,
     binding: RepositoryAuthBinding,
+    migration_pre_epoch: bool,
 }
 
 struct SecretKey([u8; AUTH_KEY_BYTES]);
@@ -376,6 +406,23 @@ pub(crate) fn read_mount_fenced(root: &SafeRoot, name: &str, limit: u64) -> Resu
 impl RepositoryBindingAuthenticator {
     const KEY: &'static str = "repository-state-binding-v1.key";
 
+    pub(crate) fn is_interrupted_bootstrap(root: &SafeRoot, lock_name: &str) -> Result<bool> {
+        if root.direct_child_exists(Self::KEY)? {
+            return Ok(false);
+        }
+        for name in root.direct_child_names_bounded(64)? {
+            if name == lock_name {
+                continue;
+            }
+            if AtomicStateWriter::canonical_direct_temp_target(&name)?.as_deref()
+                != Some(std::ffi::OsStr::new(Self::KEY))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn open(root: &SafeRoot, initialize: bool) -> Result<Self> {
         crate::repository_state::validate_control_mount(root)?;
         if !root.direct_child_exists(Self::KEY)? {
@@ -384,6 +431,7 @@ impl RepositoryBindingAuthenticator {
             }
             let mut key = SecretKey([0; AUTH_KEY_BYTES]);
             fill_os_random(&mut key.0)?;
+            AtomicStateWriter::scavenge_direct_temps(root, Self::KEY)?;
             AtomicStateWriter::write_direct(root, Self::KEY, &key.0)?;
         }
         let key_identity = ensure_private_auth_file(&root.direct_child(Self::KEY)?)?;
@@ -438,11 +486,6 @@ impl RepositoryBindingAuthenticator {
         }
         self.root.verify()
     }
-}
-
-fn require_legacy_state(common_dir: &Path) -> Result<()> {
-    let selection = crate::machine_global::default_repository_state_selection()?;
-    crate::repository_state::ensure_legacy_allowed(common_dir, selection.as_ref())
 }
 
 impl Drop for SecretKey {
@@ -567,7 +610,7 @@ impl BoundStateLock {
         }
     }
 
-    fn from_lock(root: &SafeRoot, lock: KernelStateLock) -> Result<Self> {
+    pub(crate) fn from_lock(root: &SafeRoot, lock: KernelStateLock) -> Result<Self> {
         let bound = Self {
             #[cfg(target_os = "linux")]
             mount: root.linux_mount_id()?,
@@ -648,21 +691,53 @@ impl BoundStateLock {
 }
 
 impl RepositoryAuthenticator {
-    pub(crate) fn open_existing(common_dir: &Path) -> Result<Self> {
-        require_legacy_state(common_dir)?;
-        let common_root = SafeRoot::open_existing(common_dir)
-            .context("Git common directory is not safely reachable for authentication")?;
-        let state_path = common_root.path().join("maco").join("state");
-        let state_root = SafeRoot::open_existing(&state_path).with_context(|| {
-            format!(
-                "repository authentication state is missing or unsafe: {}",
-                state_path.display()
-            )
-        })?;
-        Self::load(common_root, state_root)
+    /// Offline migration is the only caller allowed to address a source root
+    /// directly. Ordinary stores must resolve the registered external context.
+    pub(crate) fn open_migration_root(common: &Path, state: &Path) -> Result<Self> {
+        Self::load(
+            SafeRoot::open_existing(common)?,
+            SafeRoot::open_existing(state)?,
+            None,
+        )
     }
 
-    fn load(common_root: SafeRoot, state_root: SafeRoot) -> Result<Self> {
+    pub(crate) fn open_migration_source(common: &Path, state: &Path) -> Result<Self> {
+        let mut auth = Self::open_migration_root(common, state)?;
+        // Existing legacy keys predate the sentinel. The migration's immutable
+        // source inventory pins its absence; the target always gets a new epoch.
+        auth.migration_pre_epoch = !auth.state_root.direct_child_exists(AUTH_EPOCH_FILE)?;
+        Ok(auth)
+    }
+
+    pub(crate) fn open_migration_context(
+        context: Arc<crate::repository_state::RepositoryStateContext>,
+    ) -> Result<Self> {
+        Self::load(
+            SafeRoot::open_existing(context.common_dir())?,
+            SafeRoot::open_existing(context.shared_state_path())?,
+            Some(context),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn open_existing(common_dir: &Path) -> Result<Self> {
+        let common_root = SafeRoot::open_existing(common_dir)
+            .context("Git common directory is not safely reachable for authentication")?;
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(common_root.path(), false)?;
+        Self::load(common_root, state_root, context)
+    }
+
+    pub(crate) fn open_existing_for_repository(repo: &git2::Repository) -> Result<Self> {
+        let common_root = SafeRoot::open_existing(repo.commondir())?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(repo, false)?;
+        Self::load(common_root, state_root, context)
+    }
+
+    fn load(
+        common_root: SafeRoot,
+        state_root: SafeRoot,
+        context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
+    ) -> Result<Self> {
         common_root.verify()?;
         state_root.verify()?;
         if !state_root.direct_child_exists(AUTH_KEY_FILE)? {
@@ -694,8 +769,10 @@ impl RepositoryAuthenticator {
         let authenticator = Self {
             common_root,
             state_root,
+            context,
             key,
             binding,
+            migration_pre_epoch: false,
         };
         authenticator.verify()?;
         Ok(authenticator)
@@ -780,6 +857,9 @@ impl RepositoryAuthenticator {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         self.common_root.verify()?;
         self.state_root.verify()?;
         let observed = ensure_private_auth_file(&self.state_root.direct_child(AUTH_KEY_FILE)?)?;
@@ -803,6 +883,9 @@ impl RepositoryAuthenticator {
         if observed_binding != self.binding {
             bail!("repository authentication binding changed");
         }
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         Ok(())
     }
 
@@ -812,6 +895,9 @@ impl RepositoryAuthenticator {
     pub(crate) fn verify_epoch(&self) -> Result<()> {
         self.verify()?;
         if !self.state_root.direct_child_exists(AUTH_EPOCH_FILE)? {
+            if self.migration_pre_epoch {
+                return self.verify();
+            }
             bail!(
                 "repository authentication epoch sentinel is missing; refusing ambiguous key state"
             );
@@ -835,26 +921,55 @@ impl RepositoryAuthenticator {
 }
 
 impl RepositoryAuthWriter {
+    pub(crate) fn open_migration_target(
+        context: Arc<crate::repository_state::RepositoryStateContext>,
+    ) -> Result<Self> {
+        let common = SafeRoot::open_existing(context.common_dir())?;
+        let state = SafeRoot::open_existing(context.shared_state_path())?;
+        Self::open_bound(common, state, Some(context), |_| Ok(()))
+    }
+    #[cfg(test)]
     pub(super) fn open_or_create<F>(common_dir: &Path, before_first_key: F) -> Result<Self>
     where
         F: FnOnce(&SafeRoot) -> Result<()>,
     {
-        require_legacy_state(common_dir)?;
         let common_root = SafeRoot::open_existing(common_dir)
             .context("Git common directory is not safely reachable for authentication")?;
-        let state_path = common_root.path().join("maco").join("state");
-        let existed = fs::symlink_metadata(&state_path).is_ok();
-        let state_root = match SafeRoot::open_or_create(&state_path) {
-            Ok(root) => root,
-            Err(error) if existed => {
-                bail!("existing repository authentication root is not owner-private: {error:#}")
-            }
-            Err(error) => {
-                return Err(error).context("failed to create repository authentication root")
-            }
-        };
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(common_root.path(), true)?;
+        Self::open_bound(common_root, state_root, context, before_first_key)
+    }
+
+    pub(super) fn open_or_create_for_repository<F>(
+        repo: &git2::Repository,
+        before_first_key: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&SafeRoot) -> Result<()>,
+    {
+        let common_root = SafeRoot::open_existing(repo.commondir())?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(repo, true)?;
+        Self::open_bound(common_root, state_root, context, before_first_key)
+    }
+
+    fn open_bound<F>(
+        common_root: SafeRoot,
+        state_root: SafeRoot,
+        context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
+        before_first_key: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&SafeRoot) -> Result<()>,
+    {
         let lock = BoundStateLock::acquire(&state_root, AUTH_KEY_LOCK)?;
-        lock.verify(&state_root)?;
+        let verify = || -> Result<()> {
+            lock.verify(&state_root)?;
+            if let Some(context) = &context {
+                context.revalidate()?;
+            }
+            Ok(())
+        };
+        verify()?;
         let key_exists = state_root.direct_child_exists(AUTH_KEY_FILE)?;
         let epoch_exists = state_root.direct_child_exists(AUTH_EPOCH_FILE)?;
         if !key_exists {
@@ -872,9 +987,7 @@ impl RepositoryAuthWriter {
             let mut key = SecretKey([0_u8; AUTH_KEY_BYTES]);
             fill_os_random(&mut key.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_KEY_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_KEY_FILE, &key.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_KEY_FILE, &key.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterKey)?;
 
             // The key is authoritative and must become durable before the
@@ -884,9 +997,7 @@ impl RepositoryAuthWriter {
             let mut epoch = SecretKey([0_u8; AUTH_EPOCH_BYTES]);
             fill_os_random(&mut epoch.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_EPOCH_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterEpoch)?;
         } else if !epoch_exists {
             // One-time migration for repositories whose key predates the
@@ -894,12 +1005,10 @@ impl RepositoryAuthWriter {
             let mut epoch = SecretKey([0_u8; AUTH_EPOCH_BYTES]);
             fill_os_random(&mut epoch.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_EPOCH_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterEpoch)?;
         }
-        let authenticator = RepositoryAuthenticator::load(common_root, state_root)?;
+        let authenticator = RepositoryAuthenticator::load(common_root, state_root, context)?;
         let writer = Self {
             authenticator,
             lock,

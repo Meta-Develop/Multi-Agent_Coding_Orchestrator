@@ -3,6 +3,26 @@ use crate::worktree::{WorktreeCreateOptions, WorktreeManager};
 use git2::{Oid, Signature};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn authentication_reopen_refuses_replaced_repository_binding_before_key_access() -> Result<()> {
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    git2::Repository::init(&first)?;
+    git2::Repository::init(&second)?;
+    let binding = discover_artifact_repository(&first)?;
+    fs::rename(first.join(".git"), first.join("retained-git"))?;
+    fs::rename(second.join(".git"), first.join(".git"))?;
+    assert!(repository_authenticator_key_only_for(&binding).is_err());
+    assert!(open_artifact_auth_writer(&binding).is_err());
+    assert!(!first.join(".git/maco").exists());
+    assert!(!first.join("retained-git/maco").exists());
+    Ok(())
+}
+
 #[test]
 fn sha256_matches_standard_vector() {
     assert_eq!(

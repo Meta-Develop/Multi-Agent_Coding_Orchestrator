@@ -16,7 +16,9 @@ use super::{
     InboxReadOnlyAuditorLaunchInput, InboxSourceProvider,
 };
 use crate::artifacts::{
-    repository_auth_writer, state_auth::sha256_hex, ArtifactRunReader, RunArtifactFamily,
+    repository_auth_writer,
+    state_auth::{sha256_hex, RepositoryAuthenticator},
+    ArtifactRunReader, RunArtifactFamily,
 };
 use crate::autopilot::{AutopilotFinalReport, AutopilotValidationStatus};
 use crate::merge::{
@@ -28,12 +30,14 @@ use crate::optimizer::merge_authority::{
 use crate::orchestrator::RunId;
 use crate::publication::forge_transport::ForgeTimestamp;
 use crate::publication::pr_original_update::{OriginalPrUpdateReceipt, PrOriginalUpdateOptions};
-use crate::state_journal::{AuthenticatedStateJournal, CheckpointJournalSpec, JournalSpec};
+use crate::state_journal::{
+    AuthenticatedStateJournal, CheckpointJournalSpec, JournalSpec, MigratedJournalRecord,
+};
 use crate::worktree::WorktreeManager;
 use anyhow::{bail, Context, Result};
 use git2::{Commit, Oid, Repository};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -44,7 +48,7 @@ const PHASE_OBSERVATION: &str = "pending_repair_post_update_observation";
 const PHASE_ADVANCED: &str = "pending_repair_advanced";
 const KEY_DOMAIN: &[u8] = b"MACO\0inbox-pr-repair-pending-key\0v1\0";
 
-enum PendingRepairJournalSpec {}
+pub(crate) enum PendingRepairJournalSpec {}
 
 impl JournalSpec for PendingRepairJournalSpec {
     const FORMAT_VERSION: u32 = PENDING_FORMAT_VERSION;
@@ -70,6 +74,241 @@ impl JournalSpec for PendingRepairJournalSpec {
 }
 
 type PendingRepairJournal = AuthenticatedStateJournal<PendingRepairJournalSpec>;
+
+pub(crate) fn migration_export(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+) -> Result<Vec<MigratedJournalRecord>> {
+    let records = PendingRepairJournal::migration_export(authenticator, instance)?;
+    validate_migration_records(instance, &records)?;
+    Ok(records)
+}
+
+pub(crate) fn migration_import(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+    records: &[MigratedJournalRecord],
+) -> Result<()> {
+    validate_migration_records(instance, records)?;
+    PendingRepairJournal::migration_import(authenticator, instance, records)
+}
+
+fn migration_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn validate_migration_records(instance: &str, records: &[MigratedJournalRecord]) -> Result<()> {
+    // These are offline transition checks only. In particular migration never
+    // invokes the update provider, audit runner, artifact writer or review loop.
+    let mut bindings = BTreeMap::<String, PendingRepairBinding>::new();
+    let mut updated = BTreeSet::new();
+    let mut observed = BTreeMap::<String, String>::new();
+    let mut advanced = BTreeSet::new();
+    if records.is_empty() || records.len() > PendingRepairJournalSpec::MAX_RECORDS {
+        bail!("pending-repair migration has an invalid record count");
+    }
+    for record in records {
+        let run = record
+            .subject
+            .as_deref()
+            .context("pending-repair migration has no run subject")?;
+        RunId::new(run)?;
+        match record.phase.as_str() {
+            PHASE_PENDING => {
+                let binding: PendingRepairBinding = serde_json::from_value(record.payload.clone())?;
+                crate::publication::forge_transport::ProviderObjectId::new(
+                    "github",
+                    crate::publication::forge_transport::ProviderObjectKind::Repository,
+                    &binding.provider_repository_id,
+                )?;
+                if binding.version != PENDING_FORMAT_VERSION
+                    || binding.inbox_run_id != run
+                    || binding.item_index == 0
+                    || binding.pr_number == 0
+                    || pending_instance_id(&binding.provider_repository_id, binding.pr_number)?
+                        != instance
+                    || pending_binding_digest(&binding)? != binding.pending_admission_digest
+                    || binding.candidate_binding.clone().canonicalized()?
+                        != binding.candidate_binding
+                    || binding.candidate_binding.agent_head.is_none()
+                    || bindings.contains_key(run)
+                {
+                    bail!("pending-repair migration has an inconsistent admission binding");
+                }
+                RunId::new(&binding.autopilot_run_id)?;
+                RunId::new(&binding.repair_execution.supervisor_run_id)?;
+                RunId::new(&binding.repair_execution.child_autopilot_run_id)?;
+                Oid::from_str(&binding.prior_head_oid)?;
+                Oid::from_str(&binding.prior_base_oid)?;
+                for digest in [
+                    &binding.source_snapshot_sha256,
+                    &binding.raw_policy_sha256,
+                    &binding.policy_sha256,
+                    &binding.prior_state_sha256,
+                    &binding.prior_snapshot_sha256,
+                    &binding.verified_proof_sha256,
+                    &binding.validation_evidence_sha256,
+                    &binding.pending_admission_digest,
+                ] {
+                    if !migration_sha256(digest) {
+                        bail!("pending-repair migration has a malformed digest");
+                    }
+                }
+                bindings.insert(run.to_string(), binding);
+            }
+            PHASE_UPDATE => {
+                let binding = bindings
+                    .get(run)
+                    .context("repair update has no admission")?;
+                let payload: PendingRepairUpdateReceipt =
+                    serde_json::from_value(record.payload.clone())?;
+                let receipt = payload.receipt;
+                if payload.version != PENDING_FORMAT_VERSION
+                    || receipt.version != 1
+                    || receipt.repository.provider_repository_id().stable_id()
+                        != binding.provider_repository_id
+                    || receipt.pull_request_number != binding.pr_number
+                    || Some(receipt.updated_oid.as_str())
+                        != binding.candidate_binding.agent_head.as_deref()
+                    || receipt.previous_oid != binding.prior_head_oid
+                    || receipt.candidate_binding != binding.candidate_binding
+                    || !migration_sha256(&receipt.grant_raw_sha256)
+                    || !migration_sha256(&receipt.validation_sha256)
+                    || !updated.insert(run.to_string())
+                {
+                    bail!("pending-repair migration has an inconsistent update receipt");
+                }
+            }
+            PHASE_OBSERVATION => {
+                let binding = bindings
+                    .get(run)
+                    .context("repair observation has no admission")?;
+                let payload: PendingRepairObservationPayload =
+                    serde_json::from_value(record.payload.clone())?;
+                let cutoff = ForgeTimestamp::new(&payload.record.collection_started_at)?;
+                let snapshot = restore_frozen_snapshot(&payload.snapshot, &cutoff)?;
+                if payload.record.version != PENDING_FORMAT_VERSION
+                    || !updated.contains(run)
+                    || payload.record.snapshot_sha256 != snapshot.canonical_sha256()
+                    || Some(payload.record.expected_head_oid.as_str())
+                        != binding.candidate_binding.agent_head.as_deref()
+                    || snapshot.item().head_oid() != Some(payload.record.expected_head_oid.as_str())
+                    || snapshot.item().number() != binding.pr_number
+                    || snapshot
+                        .item()
+                        .repository()
+                        .provider_repository_id()
+                        .stable_id()
+                        != binding.provider_repository_id
+                    || observed
+                        .insert(run.to_string(), payload.record.collection_started_at)
+                        .is_some()
+                {
+                    bail!("pending-repair migration has an inconsistent observation");
+                }
+            }
+            PHASE_ADVANCED => {
+                let payload: PendingRepairAdvancedRecord =
+                    serde_json::from_value(record.payload.clone())?;
+                ForgeTimestamp::new(&payload.collection_started_at)?;
+                if payload.version != PENDING_FORMAT_VERSION
+                    || !payload.source_bound_completion
+                    || !migration_sha256(&payload.advanced_state_sha256)
+                    || !updated.contains(run)
+                    || observed
+                        .get(run)
+                        .is_some_and(|cutoff| cutoff != &payload.collection_started_at)
+                    || !advanced.insert(run.to_string())
+                {
+                    bail!("pending-repair migration has an inconsistent completion");
+                }
+            }
+            _ => bail!("pending-repair migration contains an unknown transition"),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
+    let repository_id = "node:sha256:pending-migration".to_string();
+    let instance = pending_instance_id(&repository_id, 42)?;
+    let mut binding = PendingRepairBinding {
+        version: PENDING_FORMAT_VERSION,
+        inbox_run_id: "pending-migration".into(),
+        item_index: 1,
+        autopilot_run_id: "autopilot-migration".into(),
+        review_policy_file: PathBuf::from("review-policy.json"),
+        provider_repository_id: repository_id,
+        pr_number: 42,
+        source_snapshot_sha256: "1".repeat(64),
+        raw_policy_sha256: "2".repeat(64),
+        policy_sha256: "3".repeat(64),
+        prior_state_sha256: "4".repeat(64),
+        prior_snapshot_sha256: "5".repeat(64),
+        prior_head_oid: "a".repeat(40),
+        prior_base_oid: "b".repeat(40),
+        candidate_binding: CandidateValidationBinding {
+            version: 1,
+            agent_id: "repair".into(),
+            primary_head: Some("a".repeat(40)),
+            agent_head: Some("c".repeat(40)),
+            merge_base: Some("b".repeat(40)),
+            diff_oid: "d".repeat(40),
+        },
+        from_branch: "repair-branch".into(),
+        repair_producer: ProducerFingerprint {
+            actor: MergeActor {
+                agent: AgentIdentity {
+                    stable_id: "repair".into(),
+                },
+                session: SessionId {
+                    id: "repair-session".into(),
+                },
+                model_label: "fixture".into(),
+            },
+            commit_authors: vec!["author".into()],
+            commit_committers: vec!["committer".into()],
+        },
+        verified_proof_sha256: "6".repeat(64),
+        validation_evidence_sha256: "7".repeat(64),
+        pending_admission_digest: String::new(),
+        repair_execution: RepairProducerExecutionRecord {
+            agent_id: "repair".into(),
+            supervisor_run_id: "supervisor-migration".into(),
+            child_autopilot_run_id: "autopilot-migration".into(),
+            model_label: "fixture".into(),
+        },
+    };
+    binding.pending_admission_digest = pending_binding_digest(&binding)?;
+    let mut journal = PendingRepairJournal::open_or_initialize(
+        repository_auth_writer(repo)?.into_authenticator()?,
+        &instance,
+    )?;
+    journal.append(PHASE_PENDING, Some(&binding.inbox_run_id), &binding)?;
+    Ok(journal
+        .root()
+        .path()
+        .join(instance)
+        .join("00000000000000000001.json"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn verify_migration_test_history(repo: &Path) -> Result<()> {
+    let instance = pending_instance_id("node:sha256:pending-migration", 42)?;
+    let records = migration_export(
+        crate::artifacts::repository_authenticator_key_only(repo)?,
+        &instance,
+    )?;
+    if records.len() != 1 {
+        bail!("pending repair migration lost its admission");
+    }
+    Ok(())
+}
+
 type ApplyOriginalUpdateFn<'a> = dyn FnMut(PrOriginalUpdateOptions, ValidationEvidenceBundle) -> Result<OriginalPrUpdateReceipt>
     + 'a;
 type PostUpdateObservationFn<'a> = dyn FnMut(&Path, &BoundReviewPolicy, u64, &str) -> Result<(FrozenReviewSnapshot, ForgeTimestamp)>
@@ -143,7 +382,7 @@ struct PendingRepairAdvancedRecord {
 }
 
 /// Production resume dependencies (update + post-update observation).
-pub(crate) struct RepairResumeServices<'a> {
+pub(super) struct RepairResumeServices<'a> {
     pub apply_original_update: &'a mut ApplyOriginalUpdateFn<'a>,
     pub observe_post_update: &'a mut PostUpdateObservationFn<'a>,
 }
@@ -479,7 +718,7 @@ pub fn resume_inbox_repair(options: InboxResumeRepairOptions) -> Result<InboxRes
     )
 }
 
-pub(crate) fn resume_inbox_repair_with_services(
+pub(super) fn resume_inbox_repair_with_services(
     options: InboxResumeRepairOptions,
     services: &mut RepairResumeServices<'_>,
 ) -> Result<InboxResumeRepairReport> {
