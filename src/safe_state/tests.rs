@@ -3,6 +3,346 @@ use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unsupported_noreplace_quarantines_and_removes_nested_payloads() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+    let child = root.reserve_direct_child_directory("source")?;
+    let nested = SafeRoot::open_existing(child.path())?;
+    let inner = nested.reserve_direct_child_directory("nested")?;
+    AtomicStateWriter::write_direct(&SafeRoot::open_existing(inner.path())?, "data", b"payload")?;
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+    assert!(!root.direct_child_exists("source")?);
+    let slot = open_container(
+        &root,
+        OsStr::new("quarantine"),
+        Some(OsStr::new("source")),
+        child.identity(),
+    )?;
+    assert!(slot.payload.is_some());
+    quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+    assert!(restore_quarantined_direct_child_directory(
+        &root,
+        "source",
+        "quarantine",
+        child.identity()
+    )
+    .is_err());
+    assert!(remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        child.identity(),
+        TreeLinkPolicy::RejectLinksAndSpecialFiles
+    )?);
+    assert!(!remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        child.identity(),
+        TreeLinkPolicy::RejectLinksAndSpecialFiles
+    )?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_deletion_accepts_entry_quarantine_filename_collisions() -> Result<()> {
+    for fallback in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let payload = SafeRoot::open_existing(child.path())?;
+        AtomicStateWriter::write_direct(
+            &payload,
+            ".maco-entry-quarantine-report.txt",
+            b"ordinary artifact",
+        )?;
+        let directory = payload.reserve_direct_child_directory(".maco-entry-quarantine-user")?;
+        AtomicStateWriter::write_direct(
+            &SafeRoot::open_existing(directory.path())?,
+            "data",
+            b"ordinary directory",
+        )?;
+        // Canonical-looking names also remain ordinary directories when their
+        // contents do not bind the encoded payload identity.
+        for contents in ["extra", "mismatched-payload", "multiple"] {
+            let name = entry_quarantine_name(OsStr::new(contents), child.identity());
+            let directory = payload.reserve_direct_child_directory(name)?;
+            let directory = SafeRoot::open_existing(directory.path())?;
+            AtomicStateWriter::write_direct(&directory, "payload", b"ordinary payload")?;
+            if contents != "mismatched-payload" {
+                AtomicStateWriter::write_direct(&directory, "extra", b"ordinary entry")?;
+            }
+            if contents == "extra" {
+                fs::remove_file(directory.path().join("payload"))?;
+            }
+        }
+        let _errno = fallback.then(|| inject_rename_noreplace_errno(libc::EINVAL));
+        quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::RejectLinksAndSpecialFiles,
+        )?);
+        assert!(root.direct_child_names_bounded(1)?.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tree_deletion_bounds_verified_isolation_wrappers() -> Result<()> {
+    for (distributed, count, failure) in [
+        (false, 2, Some("duplicate")),
+        (true, MAX_ISOLATION_WRAPPERS, None),
+        (
+            true,
+            MAX_ISOLATION_WRAPPERS + 1,
+            Some("tree-wide isolation wrapper limit"),
+        ),
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let payload = SafeRoot::open_existing(child.path())?;
+        for index in 0..count {
+            let parent = if distributed {
+                let directory = payload.reserve_direct_child_directory(format!("child-{index}"))?;
+                SafeRoot::open_existing(directory.path())?
+            } else {
+                SafeRoot::open_existing(child.path())?
+            };
+            let name =
+                entry_quarantine_name(OsStr::new(&format!("entry-{index}")), child.identity());
+            parent.reserve_direct_child_directory(name)?;
+        }
+        let result = remove_tree_at_name_linux(
+            &root,
+            OsStr::new("source"),
+            child.identity(),
+            TreeLinkPolicy::RejectLinksAndSpecialFiles,
+        );
+        if let Some(message) = failure {
+            let error = result.expect_err("wrapper limits must fail before deletion");
+            assert!(format!("{error:#}").contains(message));
+            assert_eq!(payload.direct_child_names_bounded(count)?.len(), count);
+        } else {
+            result?;
+            assert!(root.direct_child_names_bounded(1)?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_quarantine_requires_exact_sentinel_binding_and_no_payload() -> Result<()> {
+    for conflict in [
+        "empty",
+        "source",
+        "identity",
+        "container",
+        "extra",
+        "payload",
+        "file",
+        "symlink",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        if conflict == "file" {
+            AtomicStateWriter::write_direct(&root, "quarantine", b"foreign")?;
+        } else if conflict == "symlink" {
+            std::os::unix::fs::symlink(child.path(), root.path().join("quarantine"))?;
+        } else if conflict == "empty" {
+            root.reserve_direct_child_directory("quarantine")?;
+        } else {
+            let wrong = FileIdentity {
+                device: child.identity().device,
+                file: child.identity().file.wrapping_add(1),
+            };
+            let slot = prepare_container(
+                &root,
+                OsStr::new("quarantine"),
+                OsStr::new(if conflict == "source" {
+                    "foreign"
+                } else {
+                    "source"
+                }),
+                if conflict == "identity" {
+                    &wrong
+                } else {
+                    child.identity()
+                },
+            )?;
+            if conflict == "extra" {
+                AtomicStateWriter::write_direct(&slot.root, "extra", b"unbound")?;
+            }
+            if conflict == "payload" {
+                slot.root
+                    .reserve_direct_child_directory(PAYLOAD_ENTRY_NAME)?;
+            }
+            if conflict == "container" {
+                let mut sentinel = slot.sentinel;
+                sentinel.container.file = sentinel.container.file.wrapping_add(1);
+                sentinel.checksum = sentinel.checksum()?;
+                AtomicStateWriter::write_direct(
+                    &slot.root,
+                    QUARANTINE_SENTINEL,
+                    &serde_json::to_vec(&sentinel)?,
+                )?;
+            }
+        }
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        assert!(
+            quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())
+                .is_err(),
+            "{conflict}"
+        );
+        assert_eq!(identity_for_path(child.path())?, *child.identity());
+    }
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+    let child = root.reserve_direct_child_directory("source")?;
+    prepare_container(
+        &root,
+        OsStr::new("quarantine"),
+        OsStr::new("source"),
+        child.identity(),
+    )?;
+    let _errno = inject_rename_noreplace_errno(libc::ENOSYS);
+    assert!(prepared_directory_quarantine(
+        &root,
+        OsStr::new("source"),
+        OsStr::new("quarantine"),
+        child.identity()
+    )?);
+    quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+    assert!(remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        child.identity(),
+        TreeLinkPolicy::UnlinkLinks
+    )?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_resumes_after_payload_transfer_and_after_payload_unlink() -> Result<()> {
+    for after_unlink in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+        let old = open_container(
+            &root,
+            OsStr::new("quarantine"),
+            Some(OsStr::new("source")),
+            child.identity(),
+        )?;
+        let cleanup = quarantined_direct_child_cleanup_name("quarantine", child.identity())?;
+        let new = prepare_container(&root, &cleanup, OsStr::new("quarantine"), child.identity())?;
+        move_into_container(
+            &old.root,
+            OsStr::new(PAYLOAD_ENTRY_NAME),
+            &new,
+            child.identity(),
+            true,
+        )?;
+        if after_unlink {
+            remove_empty_container(&root, OsStr::new("quarantine"), old)?;
+            remove_tree_at_name_linux(
+                &new.root,
+                OsStr::new(PAYLOAD_ENTRY_NAME),
+                child.identity(),
+                TreeLinkPolicy::UnlinkLinks,
+            )?;
+        }
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks
+        )?);
+        assert!(!root.direct_child_exists("quarantine")?);
+        assert!(!root.direct_child_exists(&cleanup)?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn temp_container_scavenging_recovers_prepared_and_moved_regular_files() -> Result<()> {
+    for prepared in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let target = OsStr::new("state.json");
+        let source = OsStr::new(".state.json.123-456.tmp");
+        AtomicStateWriter::write_direct(&root, source, b"partial")?;
+        let identity = identity_for_path(root.path().join(source))?;
+        let quarantine = temp_quarantine_name(target, source, &identity);
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        if prepared {
+            prepare_container(&root, &quarantine, source, &identity)?;
+        } else {
+            quarantine_regular_file(&root, source, &quarantine, &identity)?;
+        }
+        assert_eq!(AtomicStateWriter::scavenge_direct_temps(&root, target)?, 1);
+        assert!(!root.direct_child_exists(&quarantine)?);
+        assert!(!root.direct_child_exists(source)?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quarantine_fallback_is_never_entered_for_other_errno() -> Result<()> {
+    for errno in [libc::EACCES, libc::EEXIST, libc::ENOENT, libc::EXDEV] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(errno);
+        assert!(
+            quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())
+                .is_err()
+        );
+        assert!(root.direct_child_exists("source")?);
+        assert!(!root.direct_child_exists("quarantine")?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn regular_temp_container_recovers_after_move_and_after_payload_unlink() -> Result<()> {
+    for after_unlink in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let target = OsStr::new("state.json");
+        AtomicStateWriter::write_direct(&root, ".state.json.1-2.tmp", b"partial")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        set_temp_scavenge_after_quarantine_fault();
+        assert!(AtomicStateWriter::scavenge_direct_temps(&root, target).is_err());
+        let entry = fs::read_dir(root.path())?
+            .next()
+            .context("quarantine residue")??
+            .file_name();
+        let binding = canonical_temp_quarantine_binding(&entry)?.context("temp binding")?;
+        if after_unlink {
+            let slot = open_container(&root, &entry, None, &binding.identity)?;
+            fs::remove_file(slot.root.path().join(PAYLOAD_ENTRY_NAME))?;
+            slot.root.sync_directory_fenced()?;
+        }
+        assert_eq!(AtomicStateWriter::scavenge_direct_temps(&root, target)?, 1);
+        assert!(fs::read_dir(root.path())?.next().is_none());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn repository_reader_enosys_preserves_no_follow_and_escape_refusals() {
     use std::os::unix::fs::symlink;
     let _error = LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
@@ -1759,4 +2099,1226 @@ fn optional_relative_reader_preserves_scopes_and_rejects_unsafe_files() {
     for path in ["src/lib.rs", "hardlink.rs", "link.rs", "socket"] {
         assert!(BoundedRegularReader::read_relative_optional_utf8(&root, path, 64).is_err());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_recovers_fallback_containers_with_payload_budgets() -> Result<()> {
+    for prepared in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "bounded-status.lock")?;
+        let residue = root.reserve_random_direct_child_directory("git-status")?;
+        let payload = SafeRoot::open_existing(residue.path())?;
+        AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: 16,
+            max_directories: 4,
+            max_tree_entries: 32,
+            max_total_bytes: 8192,
+            max_duration: Duration::from_secs(5),
+        };
+        if prepared {
+            interrupt_after_quarantine_container_prepare();
+        }
+        let deadline_guard = set_scavenge_deadline_hook(move |phase| {
+            !prepared && phase == "before opening quarantined tree"
+        });
+        assert!(scavenge_private_random_directories(
+            &root,
+            "bounded-status.lock",
+            "git-status",
+            limits
+        )
+        .is_err());
+        drop(deadline_guard);
+        let mut too_small = limits;
+        too_small.max_total_bytes = 6; // The seven-byte payload exceeds the limit.
+        assert!(scavenge_private_random_directories(
+            &root,
+            "bounded-status.lock",
+            "git-status",
+            too_small
+        )
+        .is_err());
+        too_small = limits;
+        too_small.max_tree_entries = 1; // The payload directory and file need two entries.
+        assert!(scavenge_private_random_directories(
+            &root,
+            "bounded-status.lock",
+            "git-status",
+            too_small
+        )
+        .is_err());
+        let exact = PrivateDirectoryScavengeLimits {
+            max_tree_entries: 2,
+            max_total_bytes: 7,
+            ..limits
+        };
+        scavenge_private_random_directories(&root, "bounded-status.lock", "git-status", exact)?;
+        assert_eq!(
+            root.direct_child_names_bounded(16)?,
+            vec![OsString::from("bounded-status.lock")]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_retries_nested_isolation_with_exact_payload_limits() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let payload = SafeRoot::open_existing(residue.path())?;
+    AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: 2,
+        max_total_bytes: 7,
+        max_duration: Duration::from_secs(5),
+    };
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    let deadline = set_scavenge_deadline_hook(|phase| phase == "before child unlink");
+    let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+        .expect_err("interrupt after the nested entry has been isolated");
+    assert!(format!("{error:#}").contains("before child unlink"));
+    drop(deadline);
+    let quarantine = deletion_quarantine_name(&residue.name, residue.identity());
+    let payload = quarantined_payload_root(&root, &quarantine, residue.identity())?
+        .context("interrupted private payload")?;
+    let names = payload.direct_child_names_bounded(1)?;
+    assert_eq!(names.len(), 1);
+    assert!(entry_quarantine_identity(&names[0])?.is_some());
+    assert_eq!(
+        fs::read(payload.path().join(&names[0]).join("payload"))?,
+        b"payload"
+    );
+    for too_small in [
+        PrivateDirectoryScavengeLimits {
+            max_tree_entries: 1,
+            ..limits
+        },
+        PrivateDirectoryScavengeLimits {
+            max_total_bytes: 6,
+            ..limits
+        },
+    ] {
+        assert!(
+            scavenge_private_random_directories(&root, "status.lock", "git-status", too_small)
+                .is_err()
+        );
+        assert_eq!(payload.direct_child_names_bounded(1)?, names);
+    }
+    scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+    assert_eq!(
+        root.direct_child_names_bounded(4)?,
+        vec![OsString::from("status.lock")]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_recovers_interrupted_isolation_at_maximum_depth() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let mut payload = SafeRoot::open_existing(residue.path())?;
+    for _ in 0..MAX_TREE_DEPTH {
+        let directory = payload.reserve_direct_child_directory("d")?;
+        payload = SafeRoot::open_existing(directory.path())?;
+    }
+    AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: MAX_TREE_DEPTH + 2, // Root payload, nested directories, one file.
+        max_total_bytes: 7,
+        max_duration: Duration::from_secs(5),
+    };
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    let deadline = set_scavenge_deadline_hook(|phase| phase == "before child unlink");
+    let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+        .expect_err("interrupt at the leaf after isolating the maximum logical directory depth");
+    assert!(format!("{error:#}").contains("before child unlink"));
+    drop(deadline);
+    scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+    assert_eq!(
+        root.direct_child_names_bounded(2)?,
+        vec![OsString::from("status.lock")]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_resumes_nested_isolation_after_two_interruptions() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let payload = SafeRoot::open_existing(residue.path())?;
+    AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: 2,
+        max_total_bytes: 7,
+        max_duration: Duration::from_secs(5),
+    };
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    let quarantine = deletion_quarantine_name(&residue.name, residue.identity());
+    let mut previous_wrapper = None;
+    for _ in 0..2 {
+        let deadline = set_scavenge_deadline_hook(|phase| phase == "before child unlink");
+        let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+            .expect_err("interrupt before unlink on each of two consecutive attempts");
+        assert!(format!("{error:#}").contains("before child unlink"));
+        drop(deadline);
+        let payload = quarantined_payload_root(&root, &quarantine, residue.identity())?
+            .context("interrupted private payload")?;
+        let names = payload.direct_child_names_bounded(1)?;
+        assert_eq!(names.len(), 1);
+        assert!(entry_quarantine_identity(&names[0])?.is_some());
+        let wrapper = payload.bind_existing_direct_child_directory(&names[0])?;
+        let binding = (names[0].clone(), wrapper.identity().clone());
+        if let Some(previous) = &previous_wrapper {
+            assert_eq!(&binding, previous);
+        }
+        previous_wrapper = Some(binding);
+        assert_eq!(fs::read(wrapper.path().join("payload"))?, b"payload");
+    }
+    scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+    assert_eq!(
+        root.direct_child_names_bounded(4)?,
+        vec![OsString::from("status.lock")]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_recovers_earlier_siblings_after_two_interruptions() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let payload = SafeRoot::open_existing(residue.path())?;
+    for name in [".a", ".b"] {
+        AtomicStateWriter::write_direct(&payload, name, b"payload")?;
+    }
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: 3,
+        max_total_bytes: 14,
+        max_duration: Duration::from_secs(5),
+    };
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    let quarantine = deletion_quarantine_name(&residue.name, residue.identity());
+    let mut previous_wrapper = None;
+    for _ in 0..2 {
+        let deadline = set_scavenge_deadline_hook(|phase| phase == "before child unlink");
+        let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+            .expect_err("interrupt before unlink on each of two consecutive attempts");
+        assert!(format!("{error:#}").contains("before child unlink"));
+        drop(deadline);
+        let payload = quarantined_payload_root(&root, &quarantine, residue.identity())?
+            .context("interrupted private payload")?;
+        let names = payload.direct_child_names_bounded(2)?;
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0], OsStr::new(".b"));
+        assert!(entry_quarantine_identity(&names[1])?.is_some());
+        let wrapper = payload.bind_existing_direct_child_directory(&names[1])?;
+        let binding = (names[1].clone(), wrapper.identity().clone());
+        if let Some(previous) = &previous_wrapper {
+            assert_eq!(&binding, previous);
+        }
+        previous_wrapper = Some(binding);
+        assert_eq!(fs::read(wrapper.path().join("payload"))?, b"payload");
+        assert_eq!(fs::read(payload.path().join(".b"))?, b"payload");
+    }
+    scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+    assert_eq!(
+        root.direct_child_names_bounded(2)?,
+        vec![OsString::from("status.lock")]
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_rejects_duplicate_and_mismatched_isolation_wrappers() -> Result<()> {
+    for duplicate in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        let residue = root.reserve_random_direct_child_directory("git-status")?;
+        let payload = SafeRoot::open_existing(residue.path())?;
+        let names: &[&str] = if duplicate {
+            &["first", "second"]
+        } else {
+            &["first"]
+        };
+        for &name in names {
+            AtomicStateWriter::write_direct(&payload, name, b"payload")?;
+            let mut expected = identity_for_path(payload.path().join(name))?;
+            if !duplicate {
+                expected.file ^= 1_u64 << 63;
+            }
+            let wrapper = entry_quarantine_name(OsStr::new(name), &expected);
+            let slot = payload.reserve_direct_child_directory(&wrapper)?;
+            assert_ne!(slot.identity(), &expected);
+            fs::rename(payload.path().join(name), slot.path().join("payload"))?;
+        }
+        let before = payload.direct_child_names_bounded(4)?;
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: 2,
+            max_directories: 1,
+            max_tree_entries: 16,
+            max_total_bytes: 32,
+            max_duration: Duration::from_secs(5),
+        };
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+            .expect_err("unverified isolation headroom must fail closed");
+        assert!(format!("{error:#}").contains(if duplicate {
+            "duplicate"
+        } else {
+            "binding mismatch"
+        }));
+        assert_eq!(payload.direct_child_names_bounded(4)?, before);
+        assert!(root.direct_child_exists(&residue.name)?);
+        for wrapper in before {
+            assert_eq!(
+                fs::read(payload.path().join(wrapper).join("payload"))?,
+                b"payload"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_scavenging_caps_isolation_headroom_across_the_entire_tree() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let payload = SafeRoot::open_existing(residue.path())?;
+    let wrapper = entry_quarantine_name(OsStr::new("unlinked"), payload.identity());
+    for index in 0..=MAX_ISOLATION_WRAPPERS {
+        let directory = payload.reserve_direct_child_directory(format!("child-{index}"))?;
+        SafeRoot::open_existing(directory.path())?.reserve_direct_child_directory(&wrapper)?;
+    }
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: MAX_ISOLATION_WRAPPERS + 2,
+        max_total_bytes: 1,
+        max_duration: Duration::from_secs(5),
+    };
+    let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+        .expect_err("one wrapper per directory cannot bypass the tree-wide cap");
+    assert!(format!("{error:#}").contains("tree-wide isolation wrapper limit"));
+    assert!(root.direct_child_exists(&residue.name)?);
+    assert_eq!(
+        payload
+            .direct_child_names_bounded(MAX_ISOLATION_WRAPPERS + 1)?
+            .len(),
+        MAX_ISOLATION_WRAPPERS + 1
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovered_cleanup_proof_is_synced_before_sentinel_unlink() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+    let child = root.reserve_direct_child_directory("source")?;
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+    let slot = open_container(&root, OsStr::new("quarantine"), None, child.identity())?;
+    remove_tree_at_name_linux(
+        &slot.root,
+        OsStr::new(PAYLOAD_ENTRY_NAME),
+        child.identity(),
+        TreeLinkPolicy::UnlinkLinks,
+    )?;
+    for phase in ["after proof link", "after proof sync"] {
+        SAFE_STATE_TEST_CONTAINER_CLEANUP_CHECKPOINT.with(|slot| slot.set(Some(phase)));
+        let slot = open_container(&root, OsStr::new("quarantine"), None, child.identity())?;
+        let error = remove_empty_container(&root, OsStr::new("quarantine"), slot)
+            .expect_err("interrupt cleanup before sentinel unlink");
+        assert!(format!("{error:#}").contains(phase));
+        let entries = root.direct_child_names_bounded(4)?;
+        assert_eq!(entries.len(), 2);
+        let slot = open_container(&root, OsStr::new("quarantine"), None, child.identity())?;
+        assert!(slot.cleanup_authorized);
+        assert!(slot.root.direct_child_exists(QUARANTINE_SENTINEL)?);
+        let proof_name = empty_container_proof_name(OsStr::new("quarantine"), &slot.sentinel);
+        assert!(is_empty_container_cleanup_proof(&root, &proof_name)?);
+    }
+    remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        child.identity(),
+        TreeLinkPolicy::UnlinkLinks,
+    )?;
+    assert!(root.is_empty()?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_temp_recovery_fits_exact_root_budget() -> Result<()> {
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "partial sentinel",
+        "prepared",
+        "cleanup",
+        "removed",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        AtomicStateWriter::write_direct(&root, ".state.json.1-2.tmp", b"residue")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        match phase {
+            "prepared" => interrupt_after_quarantine_container_prepare(),
+            "cleanup" | "removed" => interrupt_quarantine_container_cleanup(phase == "removed"),
+            _ => interrupt_quarantine_container_preparation(phase),
+        }
+        assert!(AtomicStateWriter::scavenge_direct_temps_bounded(&root, "state.json", 1).is_err());
+        assert_eq!(
+            AtomicStateWriter::scavenge_direct_temps_bounded(&root, "state.json", 1)?,
+            1,
+            "{phase}"
+        );
+        assert!(root.is_empty()?, "{phase}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_temp_headroom_rejects_extra_entries_and_multiple_pairs_before_mutation() -> Result<()> {
+    for kind in [
+        "root budget",
+        "multiple pairs",
+        "unverified wrapper",
+        "invalid proof",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let first = OsStr::new(".state.json.1-2.tmp");
+        AtomicStateWriter::write_direct(&root, first, b"first")?;
+        let identity = identity_for_path(root.path().join(first))?;
+        let container = temp_quarantine_name(OsStr::new("state.json"), first, &identity);
+        if kind == "unverified wrapper" {
+            root.reserve_direct_child_directory(&container)?;
+        } else if kind == "invalid proof" {
+            AtomicStateWriter::write_direct(&root, preparation_proof_name(&container), b"invalid")?;
+        } else {
+            let second = OsStr::new(".state.json.3-4.tmp");
+            AtomicStateWriter::write_direct(&root, second, b"second")?;
+            if kind == "multiple pairs" {
+                prepare_container(&root, &container, first, &identity)?;
+                let identity = identity_for_path(root.path().join(second))?;
+                let container = temp_quarantine_name(OsStr::new("state.json"), second, &identity);
+                prepare_container(&root, &container, second, &identity)?;
+            }
+        }
+        let before = root.direct_child_names_bounded(8)?;
+        let budget = if kind == "multiple pairs" { 2 } else { 1 };
+        assert!(
+            AtomicStateWriter::scavenge_direct_temps_bounded(&root, "state.json", budget).is_err()
+        );
+        assert_eq!(root.direct_child_names_bounded(8)?, before, "{kind}");
+        assert_eq!(fs::read(root.path().join(first))?, b"first");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_fallback_cleanup_fits_exact_payload_limits_at_every_recovery_boundary() -> Result<()> {
+    for phase in [
+        "fresh",
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "partial sentinel",
+        "prepared",
+        "cleanup",
+        "removed",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        let residue = root.reserve_random_direct_child_directory("git-status")?;
+        let payload = SafeRoot::open_existing(residue.path())?;
+        AtomicStateWriter::write_direct(&payload, "data", b"payload")?;
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: 2,
+            max_directories: 1,
+            max_tree_entries: 2,
+            max_total_bytes: 7,
+            max_duration: Duration::from_secs(5),
+        };
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        if phase != "fresh" {
+            match phase {
+                "prepared" => interrupt_after_quarantine_container_prepare(),
+                "cleanup" | "removed" => interrupt_quarantine_container_cleanup(phase == "removed"),
+                _ => interrupt_quarantine_container_preparation(phase),
+            }
+            assert!(scavenge_private_random_directories(
+                &root,
+                "status.lock",
+                "git-status",
+                limits
+            )
+            .is_err());
+        }
+        scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+        assert_eq!(
+            root.direct_child_names_bounded(8)?,
+            vec![OsString::from("status.lock")],
+            "{phase}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_container_cleanup_recovers_before_and_after_rmdir_without_accepting_unknown_empty_slots(
+) -> Result<()> {
+    for after_rmdir in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+        SAFE_STATE_TEST_CONTAINER_CLEANUP_CRASH.with(|fault| fault.set(Some(after_rmdir)));
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks
+        )
+        .is_err());
+        let entries = root.direct_child_names_bounded(16)?;
+        let proofs = entries
+            .iter()
+            .filter(|name| {
+                name.as_bytes()
+                    .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(proofs.len(), 1);
+        assert!(is_empty_container_cleanup_proof(&root, proofs[0])?);
+        if !after_rmdir {
+            let proof =
+                inspect_empty_container_proof(&root, proofs[0], &entries)?.context("proof")?;
+            let name = proof.container_name.context("empty slot")?;
+            assert!(inspect_quarantine_payload_root(&root, &name)?.is_none());
+            assert!(!SafeRoot::open_existing(root.path().join(name))?
+                .direct_child_exists(QUARANTINE_SENTINEL)?);
+        }
+        remove_quarantined_direct_child_tree(
+            &root,
+            "quarantine",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )?;
+        assert!(root.is_empty()?);
+        root.reserve_direct_child_directory("unproven")?;
+        assert!(open_container(&root, OsStr::new("unproven"), None, child.identity()).is_err());
+        assert!(root.direct_child_exists("unproven")?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_and_regular_scavengers_recognize_empty_container_cleanup_proofs() -> Result<()> {
+    for regular in [false, true] {
+        for after_rmdir in [false, true] {
+            let temp = TempDir::new()?;
+            let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+            let _lock = KernelStateLock::acquire_direct(&root, "bounded-status.lock")?;
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            if regular {
+                AtomicStateWriter::write_direct(&root, ".state.json.1-2.tmp", b"residue")?;
+                SAFE_STATE_TEST_CONTAINER_CLEANUP_CRASH.with(|fault| fault.set(Some(after_rmdir)));
+                assert!(AtomicStateWriter::scavenge_direct_temps(&root, "state.json").is_err());
+                AtomicStateWriter::scavenge_direct_temps(&root, "state.json")?;
+            } else {
+                root.reserve_random_direct_child_directory("git-status")?;
+                let limits = PrivateDirectoryScavengeLimits {
+                    max_root_entries: 16,
+                    max_directories: 4,
+                    max_tree_entries: 32,
+                    max_total_bytes: 8192,
+                    max_duration: Duration::from_secs(5),
+                };
+                SAFE_STATE_TEST_CONTAINER_CLEANUP_CRASH.with(|fault| fault.set(Some(after_rmdir)));
+                assert!(scavenge_private_random_directories(
+                    &root,
+                    "bounded-status.lock",
+                    "git-status",
+                    limits
+                )
+                .is_err());
+                scavenge_private_random_directories(
+                    &root,
+                    "bounded-status.lock",
+                    "git-status",
+                    limits,
+                )?;
+            }
+            assert_eq!(
+                root.direct_child_names_bounded(16)?,
+                vec![OsString::from("bounded-status.lock")]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_quarantine_inspection_never_tightens_container_or_payload_permissions() -> Result<()> {
+    for container_mode in [true, false] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        quarantine_direct_child_directory(&root, "source", "quarantine", child.identity())?;
+        let path = if container_mode {
+            root.path().join("quarantine")
+        } else {
+            root.path().join("quarantine/payload")
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        assert!(inspect_quarantine_payload_root(&root, OsStr::new("quarantine")).is_err());
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o755);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_container_cleanup_proofs_refuse_replacement_extra_entries_and_corruption() -> Result<()> {
+    for tamper in ["replacement", "extra", "proof"] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("private"))?;
+        let child = root.reserve_direct_child_directory("source")?;
+        let slot = prepare_container(
+            &root,
+            OsStr::new("quarantine"),
+            OsStr::new("source"),
+            child.identity(),
+        )?;
+        interrupt_quarantine_container_cleanup(false);
+        assert!(remove_empty_container(&root, OsStr::new("quarantine"), slot).is_err());
+        let proof = root
+            .direct_child_names_bounded(16)?
+            .into_iter()
+            .find(|name| {
+                name.as_bytes()
+                    .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
+            })
+            .context("cleanup proof")?;
+        match tamper {
+            "replacement" => {
+                fs::rename(
+                    root.path().join("quarantine"),
+                    root.path().join("retained-container"),
+                )?;
+                root.reserve_direct_child_directory("quarantine")?;
+            }
+            "extra" => {
+                AtomicStateWriter::write_direct(
+                    &SafeRoot::open_existing(root.path().join("quarantine"))?,
+                    "unexpected",
+                    b"keep",
+                )?;
+            }
+            _ => {
+                fs::write(root.path().join(&proof), b"corrupt")?;
+            }
+        }
+        assert!(
+            is_empty_container_cleanup_proof(&root, &proof).is_err(),
+            "{tamper}"
+        );
+        assert!(
+            remove_empty_container_proof(&root, &proof, &root.direct_child_names_bounded(16)?)
+                .is_err(),
+            "{tamper}"
+        );
+        assert!(root.direct_child_exists("quarantine")?);
+        assert!(root.direct_child_exists(&proof)?);
+        assert_eq!(identity_for_path(child.path())?, *child.identity());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preparation_authorization_recovers_every_sentinel_write_boundary() -> Result<()> {
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "after sentinel creation",
+        "partial sentinel",
+        "after sentinel sync",
+    ] {
+        for kind in ["directory", "regular", "private"] {
+            let temp = TempDir::new()?;
+            let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            interrupt_quarantine_container_preparation(phase);
+            match kind {
+                "regular" => {
+                    AtomicStateWriter::write_direct(&root, ".state.json.1-2.tmp", b"residue")?;
+                    assert!(
+                        AtomicStateWriter::scavenge_direct_temps(&root, "state.json").is_err(),
+                        "{phase}"
+                    );
+                    AtomicStateWriter::scavenge_direct_temps(&root, "state.json")?;
+                    assert!(root.is_empty()?, "{phase}");
+                }
+                "private" => {
+                    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+                    root.reserve_random_direct_child_directory("git-status")?;
+                    let limits = PrivateDirectoryScavengeLimits {
+                        max_root_entries: 32,
+                        max_directories: 8,
+                        max_tree_entries: 64,
+                        max_total_bytes: 16384,
+                        max_duration: Duration::from_secs(5),
+                    };
+                    assert!(
+                        scavenge_private_random_directories(
+                            &root,
+                            "status.lock",
+                            "git-status",
+                            limits
+                        )
+                        .is_err(),
+                        "{phase}"
+                    );
+                    scavenge_private_random_directories(
+                        &root,
+                        "status.lock",
+                        "git-status",
+                        limits,
+                    )?;
+                    assert_eq!(
+                        root.direct_child_names_bounded(32)?,
+                        vec![OsString::from("status.lock")],
+                        "{phase}"
+                    );
+                }
+                _ => {
+                    let source = root.reserve_direct_child_directory("source")?;
+                    assert!(
+                        quarantine_direct_child_directory(
+                            &root,
+                            "source",
+                            "quarantine",
+                            source.identity()
+                        )
+                        .is_err(),
+                        "{phase}"
+                    );
+                    quarantine_direct_child_directory(
+                        &root,
+                        "source",
+                        "quarantine",
+                        source.identity(),
+                    )?;
+                    let payload = quarantined_payload_root(
+                        &root,
+                        OsStr::new("quarantine"),
+                        source.identity(),
+                    )?
+                    .context("recovered payload")?;
+                    assert_eq!(payload.identity(), source.identity());
+                    assert!(!root
+                        .direct_child_exists(preparation_proof_name(OsStr::new("quarantine")))?);
+                    remove_quarantined_direct_child_tree(
+                        &root,
+                        "quarantine",
+                        source.identity(),
+                        TreeLinkPolicy::UnlinkLinks,
+                    )?;
+                    assert!(root.is_empty()?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_preparation_proofs_recover_only_the_selected_temp_namespace() -> Result<()> {
+    for phase in ["after proof creation", "partial proof"] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        let mut proofs = Vec::new();
+        for target in ["state.json", "foreign.json"] {
+            let source = OsString::from(format!(".{target}.1-2.tmp"));
+            AtomicStateWriter::write_direct(&root, &source, b"residue")?;
+            let identity = identity_for_path(root.path().join(&source))?;
+            let container = temp_quarantine_name(OsStr::new(target), &source, &identity);
+            interrupt_quarantine_container_preparation(phase);
+            assert!(AtomicStateWriter::scavenge_direct_temps_bounded(&root, target, 16).is_err());
+            let proof = preparation_proof_name(&container);
+            let bytes = fs::read(root.path().join(&proof))?;
+            assert_eq!(bytes.is_empty(), phase == "after proof creation");
+            assert_eq!(
+                AtomicStateWriter::canonical_direct_temp_target_in(&root, &proof)?,
+                Some(OsString::from(target))
+            );
+            assert!(!root.direct_child_exists(&container)?);
+            proofs.push((proof, bytes, source));
+        }
+        // Namespace derivation must receive live temp coordinates, even when
+        // the corresponding proof has no JSON fields yet.
+        assert_eq!(
+            AtomicStateWriter::scavenge_direct_temp_namespaces_bounded(&root, 16, |entries| {
+                assert!(entries
+                    .iter()
+                    .all(|name| canonical_random_temp_target(name).is_some()));
+                Ok(BTreeSet::from([OsString::from("state.json")]))
+            })?,
+            1
+        );
+        assert!(!root.direct_child_exists(&proofs[0].0)?);
+        assert!(!root.direct_child_exists(&proofs[0].2)?);
+        assert_eq!(fs::read(root.path().join(&proofs[1].0))?, proofs[1].1);
+        assert_eq!(fs::read(root.path().join(&proofs[1].2))?, b"residue");
+        assert_eq!(
+            AtomicStateWriter::scavenge_direct_temps_bounded(&root, "foreign.json", 16)?,
+            1
+        );
+        assert!(root.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_preparation_proofs_reject_existing_containers_and_invalid_metadata() -> Result<()> {
+    for phase in ["after proof creation", "partial proof"] {
+        for regular in [false, true] {
+            for tamper in ["container", "prefix", "mode", "special mode", "link"] {
+                let temp = TempDir::new()?;
+                let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+                let source = OsStr::new(".state.json.1-2.tmp");
+                let identity = if regular {
+                    AtomicStateWriter::write_direct(&root, source, b"residue")?;
+                    identity_for_path(root.path().join(source))?
+                } else {
+                    root.reserve_direct_child_directory(source)?
+                        .identity()
+                        .clone()
+                };
+                let container = if regular {
+                    temp_quarantine_name(OsStr::new("state.json"), source, &identity)
+                } else {
+                    OsString::from("quarantine")
+                };
+                let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+                interrupt_quarantine_container_preparation(phase);
+                assert!(prepare_container(&root, &container, source, &identity).is_err());
+                let proof = preparation_proof_name(&container);
+                match tamper {
+                    "container" => {
+                        root.reserve_direct_child_directory(&container)?;
+                    }
+                    "prefix" => fs::write(root.path().join(&proof), b"foreign")?,
+                    "mode" => fs::set_permissions(
+                        root.path().join(&proof),
+                        fs::Permissions::from_mode(0o644),
+                    )?,
+                    "special mode" => fs::set_permissions(
+                        root.path().join(&proof),
+                        fs::Permissions::from_mode(0o4600),
+                    )?,
+                    _ => fs::hard_link(root.path().join(&proof), root.path().join("linked"))?,
+                }
+                let bytes = fs::read(root.path().join(&proof))?;
+                let names = root.direct_child_names_bounded(16)?;
+                if regular {
+                    assert!(
+                        AtomicStateWriter::scavenge_direct_temps_bounded(&root, "state.json", 16)
+                            .is_err(),
+                        "{phase}/{tamper}"
+                    );
+                } else {
+                    assert!(
+                        quarantine_direct_child_directory(&root, source, &container, &identity)
+                            .is_err(),
+                        "{phase}/{tamper}"
+                    );
+                }
+                assert_eq!(root.direct_child_names_bounded(16)?, names);
+                assert_eq!(fs::read(root.path().join(&proof))?, bytes);
+                assert_eq!(identity_for_path(root.path().join(source))?, identity);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_residue_preparation_recovers_at_exact_inventory_limits() -> Result<()> {
+    const COUNT: usize = 4;
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "prepared",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        for _ in 0..COUNT {
+            root.reserve_random_direct_child_directory("git-status")?;
+        }
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: COUNT + 1,
+            max_directories: COUNT,
+            max_tree_entries: 64,
+            max_total_bytes: 16384,
+            max_duration: Duration::from_secs(5),
+        };
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        if phase == "prepared" {
+            interrupt_after_quarantine_container_prepare();
+        } else {
+            interrupt_quarantine_container_preparation(phase);
+        }
+        assert!(
+            scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+                .is_err(),
+            "{phase}"
+        );
+        assert_eq!(
+            root.direct_child_names_bounded(16)?.len(),
+            COUNT + 1 + if phase == "after mkdir" { 2 } else { 1 }
+        );
+        assert_eq!(
+            scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?,
+            COUNT,
+            "{phase}"
+        );
+        assert_eq!(
+            root.direct_child_names_bounded(16)?,
+            vec![OsString::from("status.lock")]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_classification_recovers_direct_protocol_proofs() -> Result<()> {
+    let key = "repository-state-binding-v1.key";
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "cleanup",
+        "removed",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "registry.lock")?;
+        let source = OsString::from(format!(".{key}.1-2.tmp"));
+        AtomicStateWriter::write_direct(&root, &source, b"residue")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        if matches!(phase, "cleanup" | "removed") {
+            interrupt_quarantine_container_cleanup(phase == "removed");
+        } else {
+            interrupt_quarantine_container_preparation(phase);
+        }
+        assert!(AtomicStateWriter::scavenge_direct_temps_bounded(&root, key, 16).is_err());
+        assert!(
+            crate::artifacts::state_auth::RepositoryBindingAuthenticator::is_interrupted_bootstrap(
+                &root,
+                "registry.lock"
+            )?,
+            "{phase}"
+        );
+        AtomicStateWriter::scavenge_direct_temps_bounded(&root, key, 16)?;
+        assert_eq!(
+            root.direct_child_names_bounded(16)?,
+            vec![OsString::from("registry.lock")]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_residue_recovery_headroom_rejects_extra_entries_and_multiple_pairs() -> Result<()> {
+    for kind in [
+        "root budget",
+        "directory budget",
+        "multiple pairs",
+        "unverified container",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        let first = root.reserve_random_direct_child_directory("git-status")?;
+        let second = root.reserve_random_direct_child_directory("git-status")?;
+        if kind == "multiple pairs" {
+            for source in [&first, &second] {
+                let container = deletion_quarantine_name(&source.name, source.identity());
+                prepare_container(&root, &container, &source.name, source.identity())?;
+            }
+        } else if kind == "unverified container" {
+            let container = deletion_quarantine_name(&first.name, first.identity());
+            root.reserve_direct_child_directory(&container)?;
+        }
+        let names = root.direct_child_names_bounded(16)?;
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: if kind == "root budget" { 2 } else { 3 },
+            max_directories: if kind == "directory budget" { 1 } else { 2 },
+            max_tree_entries: 64,
+            max_total_bytes: 16384,
+            max_duration: Duration::from_secs(5),
+        };
+        assert!(
+            scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+                .is_err(),
+            "{kind}"
+        );
+        assert_eq!(root.direct_child_names_bounded(16)?, names, "{kind}");
+        assert_eq!(identity_for_path(first.path())?, *first.identity());
+        assert_eq!(identity_for_path(second.path())?, *second.identity());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_removes_bound_pre_mkdir_preparation_proof() -> Result<()> {
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+    ] {
+        for mismatch in [false, true] {
+            let temp = TempDir::new()?;
+            let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+            let source = root.reserve_direct_child_directory("source")?;
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            interrupt_quarantine_container_preparation(phase);
+            assert!(quarantine_direct_child_directory(
+                &root,
+                "source",
+                "quarantine",
+                source.identity()
+            )
+            .is_err());
+            let proof = preparation_proof_name(OsStr::new("quarantine"));
+            if mismatch {
+                fs::write(root.path().join(&proof), b"foreign")?;
+            }
+            let restored = restore_quarantined_direct_child_directory(
+                &root,
+                "source",
+                "quarantine",
+                source.identity(),
+            );
+            if mismatch {
+                assert!(restored.is_err(), "{phase}");
+                assert_eq!(fs::read(root.path().join(&proof))?, b"foreign");
+            } else {
+                assert_eq!(restored?, *source.identity());
+                assert_eq!(
+                    root.direct_child_names_bounded(8)?,
+                    vec![OsString::from("source")]
+                );
+            }
+            assert_eq!(identity_for_path(source.path())?, *source.identity());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preparation_recovery_requires_exact_authorization_and_an_unpopulated_slot() -> Result<()> {
+    for tamper in [
+        "missing proof",
+        "checksum",
+        "source",
+        "identity",
+        "name",
+        "sentinel",
+        "payload",
+        "extra",
+        "mode",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let source = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        interrupt_quarantine_container_preparation("partial sentinel");
+        assert!(quarantine_direct_child_directory(
+            &root,
+            "source",
+            "quarantine",
+            source.identity()
+        )
+        .is_err());
+        let proof_name = preparation_proof_name(OsStr::new("quarantine"));
+        let slot = SafeRoot::open_existing(root.path().join("quarantine"))?;
+        match tamper {
+            "missing proof" => fs::remove_file(root.path().join(&proof_name))?,
+            "checksum" => fs::write(root.path().join(&proof_name), b"{}")?,
+            "source" | "identity" | "name" => {
+                let mut proof = inspect_preparation_proof(&root, &proof_name)?.context("proof")?;
+                match tamper {
+                    "source" => proof.source = b"other".to_vec(),
+                    "identity" => proof.expected.file ^= 1,
+                    _ => proof.container = b"other".to_vec(),
+                }
+                proof.checksum = proof.checksum()?;
+                fs::write(root.path().join(&proof_name), serde_json::to_vec(&proof)?)?;
+            }
+            "sentinel" => fs::write(slot.path().join(QUARANTINE_SENTINEL), b"foreign")?,
+            "mode" => fs::set_permissions(slot.path(), fs::Permissions::from_mode(0o755))?,
+            entry => AtomicStateWriter::write_direct(&slot, entry, b"preserve")?,
+        }
+        assert!(
+            quarantine_direct_child_directory(&root, "source", "quarantine", source.identity())
+                .is_err(),
+            "{tamper}"
+        );
+        assert_eq!(
+            identity_for_path(source.path())?,
+            *source.identity(),
+            "{tamper}"
+        );
+        assert!(root.direct_child_exists("quarantine")?, "{tamper}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_deletion_recovers_orphan_authorization_with_or_without_expected_identity() -> Result<()> {
+    for explicit_identity in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let source = root.reserve_direct_child_directory("source")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        interrupt_quarantine_container_cleanup(true);
+        assert!(remove_direct_child_tree(
+            &root,
+            "source",
+            Some(source.identity()),
+            TreeLinkPolicy::UnlinkLinks
+        )
+        .is_err());
+        assert!(!root.direct_child_exists("source")?);
+        assert_eq!(root.direct_child_names_bounded(8)?.len(), 1);
+        remove_direct_child_tree(
+            &root,
+            "source",
+            explicit_identity.then_some(source.identity()),
+            TreeLinkPolicy::UnlinkLinks,
+        )?;
+        assert!(root.is_empty()?);
+        assert!(remove_direct_child_tree(
+            &root,
+            "missing",
+            Some(source.identity()),
+            TreeLinkPolicy::UnlinkLinks
+        )
+        .is_err());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn caller_bounded_temp_scavenge_reuses_large_scan_for_empty_container_proofs() -> Result<()> {
+    for after_rmdir in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        AtomicStateWriter::write_direct(&root, ".state.json.1-2.tmp", b"residue")?;
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        interrupt_quarantine_container_cleanup(after_rmdir);
+        assert!(AtomicStateWriter::scavenge_direct_temps(&root, "state.json").is_err());
+        for index in 0..4097 {
+            fs::write(root.path().join(format!("unrelated-{index}")), b"")?;
+        }
+        AtomicStateWriter::scavenge_direct_temps_bounded(&root, "state.json", 8192)?;
+        let entries = root.direct_child_names_bounded(8192)?;
+        assert_eq!(entries.len(), 4097);
+        assert!(entries
+            .iter()
+            .all(|name| name.to_string_lossy().starts_with("unrelated-")));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quarantined_deletion_recovers_proof_after_both_coordinates_are_removed() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let source = root.reserve_direct_child_directory("quarantine")?;
+    let cleanup = quarantined_direct_child_cleanup_name("quarantine", source.identity())?;
+    let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+    quarantine_direct_child_directory(&root, "quarantine", &cleanup, source.identity())?;
+    interrupt_quarantine_container_cleanup(true);
+    assert!(remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        source.identity(),
+        TreeLinkPolicy::UnlinkLinks
+    )
+    .is_err());
+    assert!(!root.direct_child_exists("quarantine")?);
+    assert!(!root.direct_child_exists(&cleanup)?);
+    assert_eq!(root.direct_child_names_bounded(8)?.len(), 1);
+    assert!(remove_quarantined_direct_child_tree(
+        &root,
+        "quarantine",
+        source.identity(),
+        TreeLinkPolicy::UnlinkLinks
+    )?);
+    assert!(root.is_empty()?);
+    Ok(())
 }

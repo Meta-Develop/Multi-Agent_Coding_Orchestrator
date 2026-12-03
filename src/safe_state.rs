@@ -167,16 +167,7 @@ impl DirectChildBinding {
                 bail!("direct child source name reappeared after quarantine");
             }
             let quarantine = c_string(&quarantine_name)?;
-            let quarantined = fstatat_no_follow(root.directory.as_raw_fd(), &quarantine)?;
-            validate_private_regular_quarantine(&quarantined, &self.identity)?;
-            if unsafe { libc::unlinkat(root.directory.as_raw_fd(), quarantine.as_ptr(), 0) } != 0 {
-                return Err(std::io::Error::last_os_error()).with_context(|| {
-                    format!(
-                        "failed to unlink quarantined direct child {}",
-                        root.path().join(&quarantine_name).display()
-                    )
-                });
-            }
+            unlink_quarantined_regular(root, &quarantine_name, &self.identity)?;
             if fstatat_optional_no_follow(root.directory.as_raw_fd(), &quarantine)?.is_some() {
                 bail!("quarantined direct child pathname still exists after unlink");
             }
@@ -1674,6 +1665,28 @@ impl BoundedRegularReader {
         Ok(contents)
     }
 
+    /// Returns bytes and identity from the same verified opened generation.
+    pub(crate) fn read_direct_with_identity(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, FileIdentity)> {
+        let file_name = file_name.as_ref();
+        validate_single_component(file_name)?;
+        root.verify()?;
+        let path = root.direct_child(file_name)?;
+        let mut file = open_regular_file_at(root, file_name, false)?;
+        let identity = identity_from_file(&file, &path)?;
+        let contents = read_bounded_file_with_reopen(&mut file, &path, max_bytes, || {
+            open_regular_file_at(root, file_name, false)
+        })?;
+        if identity_from_file(&file, &path)? != identity {
+            bail!("bounded file identity changed during read");
+        }
+        root.verify()?;
+        Ok((contents, identity))
+    }
+
     /// Reads a journal publication interrupted between hard-linking its final
     /// name and removing its temp. Both distinct names must account for exactly
     /// two links to the same owner-private inode, before and after the read.
@@ -1884,6 +1897,50 @@ fn read_relative_optional_portable(
 pub struct AtomicStateWriter;
 
 impl AtomicStateWriter {
+    pub(crate) fn canonical_direct_temp_target_in(
+        root: &SafeRoot,
+        name: &OsStr,
+    ) -> Result<Option<OsString>> {
+        #[cfg(target_os = "linux")]
+        if name
+            .as_bytes()
+            .starts_with(EMPTY_CONTAINER_PROOF_PREFIX.as_bytes())
+        {
+            let proof = inspect_empty_container_proof(
+                root,
+                name,
+                &root.direct_child_names_bounded(MAX_TREE_ENTRIES)?,
+            )?
+            .context("missing cleanup proof")?;
+            let source = OsStr::from_bytes(&proof.sentinel.source);
+            let Some(target) = canonical_random_temp_target(source) else {
+                return Ok(None);
+            };
+            let container = temp_quarantine_name(&target, source, &proof.sentinel.expected);
+            if empty_container_proof_name(&container, &proof.sentinel) != name {
+                bail!("cleanup proof namespace mismatch");
+            }
+            return Ok(Some(target));
+        }
+        #[cfg(target_os = "linux")]
+        if name
+            .as_bytes()
+            .starts_with(PREPARATION_PROOF_PREFIX.as_bytes())
+        {
+            let proof = inspect_preparation_proof_with_entries(
+                root,
+                name,
+                &root.direct_child_names_bounded(MAX_TREE_ENTRIES)?,
+            )?
+            .context("missing preparation proof")?;
+            inspect_prepared_slot(root, &proof)?;
+            return preparation_temp_namespace(&proof);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = root;
+        Self::canonical_direct_temp_target(name)
+    }
+
     pub(crate) fn canonical_direct_temp_target(name: &OsStr) -> Result<Option<OsString>> {
         #[cfg(unix)]
         {
@@ -2008,18 +2065,157 @@ impl AtomicStateWriter {
         #[cfg(target_os = "linux")]
         {
             let mut budget = TreeBudget {
-                remaining_entries: max_root_entries,
+                remaining_entries: max_root_entries.saturating_add(4),
             };
             let entries = directory_entries(root.directory.as_raw_fd(), &mut budget)?;
-            let file_names = derive_file_names(&entries)?;
+            // Namespace discovery also sees the original temp coordinate for
+            // each verified proof, including proofs whose slot is already gone.
+            let mut namespace_entries = Vec::with_capacity(entries.len());
+            let mut preparations = BTreeMap::new();
+            let mut protocol_proofs = BTreeSet::new();
+            for entry in &entries {
+                if let Some(proof) = inspect_empty_container_proof(root, entry, &entries)? {
+                    let source = OsStr::from_bytes(&proof.sentinel.source);
+                    if let Some(target) = canonical_random_temp_target(source) {
+                        let container =
+                            temp_quarantine_name(&target, source, &proof.sentinel.expected);
+                        if empty_container_proof_name(&container, &proof.sentinel) != *entry {
+                            bail!("cleanup proof namespace mismatch");
+                        }
+                        protocol_proofs.insert(entry.clone());
+                        namespace_entries.push(OsString::from_vec(proof.sentinel.source));
+                    } else {
+                        namespace_entries.push(entry.clone());
+                    }
+                } else if let Some(proof) =
+                    inspect_preparation_proof_with_entries(root, entry, &entries)?
+                {
+                    inspect_prepared_slot(root, &proof)?;
+                    if preparation_temp_namespace(&proof)?.is_some() {
+                        let source = c_string(OsStr::from_bytes(&proof.source))?;
+                        let stat = fstatat_no_follow(root.directory.as_raw_fd(), &source)?;
+                        validate_private_regular_quarantine(&stat, &proof.expected)?;
+                        protocol_proofs.insert(entry.clone());
+                        namespace_entries.push(OsString::from_vec(proof.source.clone()));
+                    } else {
+                        namespace_entries.push(entry.clone());
+                    }
+                    preparations.insert(entry.clone(), proof);
+                } else {
+                    namespace_entries.push(entry.clone());
+                }
+            }
+            // Only a verified empty wrapper paired with its still-live temp
+            // represents overhead rather than another root entry. Validate
+            // all headroom before completing preparations or deleting temps.
+            let mut paired_containers = BTreeSet::new();
+            for entry in &entries {
+                let Some(binding) = canonical_temp_quarantine_binding(entry)? else {
+                    continue;
+                };
+                let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(entry)?)?;
+                if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                    continue;
+                }
+                let proof_name = preparation_proof_name(entry);
+                let source = if let Some(proof) = preparations.get(&proof_name) {
+                    if preparation_temp_namespace(proof)?.as_ref() != Some(&binding.target)
+                        || proof.expected != binding.identity
+                        || proof.container != entry.as_bytes()
+                    {
+                        bail!("prepared temp container namespace mismatch");
+                    }
+                    inspect_prepared_slot(root, proof)?;
+                    OsString::from_vec(proof.source.clone())
+                } else {
+                    let slot = open_container_with_entries(
+                        root,
+                        entry,
+                        None,
+                        &binding.identity,
+                        &entries,
+                    )?;
+                    let source = OsStr::from_bytes(&slot.sentinel.source);
+                    if temp_quarantine_name(&binding.target, source, &binding.identity) != *entry {
+                        bail!("temp container namespace mismatch");
+                    }
+                    if !root.direct_child_exists(source)? {
+                        continue;
+                    }
+                    if slot.payload.is_some() || slot.cleanup_authorized {
+                        bail!("in-flight temp container is not an empty prepared slot");
+                    }
+                    source.to_os_string()
+                };
+                let source_stat =
+                    fstatat_no_follow(root.directory.as_raw_fd(), &c_string(&source)?)?;
+                validate_private_regular_quarantine(&source_stat, &binding.identity)?;
+                paired_containers.insert(entry.clone());
+            }
+            if paired_containers.len() > 1 {
+                bail!("state temp root has multiple in-flight preparation pairs");
+            }
+            let non_protocol_entries = entries
+                .len()
+                .saturating_sub(protocol_proofs.len())
+                .saturating_sub(paired_containers.len());
+            if non_protocol_entries > max_root_entries {
+                bail!("state temp root exceeded its non-protocol entry budget");
+            }
+            let file_names = derive_file_names(&namespace_entries)?;
             for file_name in &file_names {
                 validate_single_component(file_name)?;
             }
+            // Recover only selected namespaces, before their live sources can
+            // be removed. A partial proof requires its source for exact binding.
+            for proof in preparations.values() {
+                if !preparation_temp_namespace(proof)?
+                    .is_some_and(|target| file_names.contains(&target))
+                {
+                    continue;
+                }
+                let container = OsStr::from_bytes(&proof.container);
+                if root.direct_child_exists(container)? {
+                    open_container_with_entries(
+                        root,
+                        container,
+                        Some(OsStr::from_bytes(&proof.source)),
+                        &proof.expected,
+                        &entries,
+                    )?;
+                } else {
+                    remove_preparation_proof(root, proof)?;
+                }
+            }
             let mut removed = 0usize;
-            for entry in entries {
-                let live_target = canonical_random_temp_target(&entry)
+            let mut completed_entries = BTreeSet::new();
+            for entry in &entries {
+                if completed_entries.contains(entry) || !root.direct_child_exists(entry)? {
+                    continue;
+                }
+                if preparations.contains_key(entry) {
+                    continue;
+                }
+                if let Some(proof) = inspect_empty_container_proof(root, entry, &entries)? {
+                    let source = OsStr::from_bytes(&proof.sentinel.source);
+                    let Some(target) = canonical_random_temp_target(source) else {
+                        continue;
+                    };
+                    if !file_names.contains(&target) {
+                        continue;
+                    }
+                    let container = temp_quarantine_name(&target, source, &proof.sentinel.expected);
+                    if empty_container_proof_name(&container, &proof.sentinel) != *entry {
+                        bail!("cleanup proof is outside its state temp namespace");
+                    }
+                    remove_empty_container_proof(root, entry, &entries)?;
+                    completed_entries.insert(container);
+                    removed = removed.saturating_add(1);
+                    continue;
+                }
+                let live_target = canonical_random_temp_target(entry)
                     .filter(|target| file_names.contains(target));
-                let quarantine_binding = canonical_temp_quarantine_binding(&entry)?;
+                let quarantine_binding = canonical_temp_quarantine_binding(entry)?;
                 let quarantine_target = quarantine_binding
                     .as_ref()
                     .map(|binding| &binding.target)
@@ -2027,8 +2223,44 @@ impl AtomicStateWriter {
                 let Some(file_name) = live_target.as_ref().or(quarantine_target) else {
                     continue;
                 };
-                let name = c_string(&entry)?;
+                let name = c_string(entry)?;
                 let stat = fstatat_no_follow(root.directory.as_raw_fd(), &name)?;
+                if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                    let binding = quarantine_binding
+                        .as_ref()
+                        .context("unbound directory in state temp namespace")?;
+                    let slot = open_container_with_entries(
+                        root,
+                        entry,
+                        None,
+                        &binding.identity,
+                        &entries,
+                    )?;
+                    if temp_quarantine_name(
+                        &binding.target,
+                        OsStr::from_bytes(&slot.sentinel.source),
+                        &binding.identity,
+                    ) != *entry
+                    {
+                        bail!(
+                            "state temp container sentinel does not match its quarantine namespace"
+                        );
+                    }
+                    let source = OsStr::from_bytes(&slot.sentinel.source);
+                    let source_present = root.direct_child_exists(source)?;
+                    if source_present {
+                        quarantine_regular_file(root, source, entry, &binding.identity)?;
+                        completed_entries.insert(source.to_os_string());
+                    }
+                    if !source_present && slot.payload.is_none() {
+                        remove_empty_container(root, entry, slot)?;
+                    } else {
+                        unlink_quarantined_regular(root, entry, &binding.identity)?;
+                    }
+                    completed_entries.insert(entry.clone());
+                    removed = removed.saturating_add(1);
+                    continue;
+                }
                 if stat.st_mode & libc::S_IFMT != libc::S_IFREG
                     || stat.st_nlink != 1
                     || stat.st_uid != unsafe { libc::geteuid() }
@@ -2036,7 +2268,7 @@ impl AtomicStateWriter {
                 {
                     bail!(
                         "unsafe matching state temp residue requires manual inspection: {}",
-                        root.path().join(&entry).display()
+                        root.path().join(entry).display()
                     );
                 }
                 let expected = identity_from_stat(&stat);
@@ -2046,35 +2278,17 @@ impl AtomicStateWriter {
                 {
                     bail!(
                         "state temp quarantine identity is malformed or changed: {}",
-                        root.path().join(&entry).display()
+                        root.path().join(entry).display()
                     );
                 }
-                let quarantine = temp_quarantine_name(file_name, &entry, &expected);
-                quarantine_regular_file(root, &entry, &quarantine, &expected)?;
+                let quarantine = temp_quarantine_name(file_name, entry, &expected);
+                quarantine_regular_file(root, entry, &quarantine, &expected)?;
                 sync_directory(root)?;
                 if take_temp_scavenge_after_quarantine_fault() {
                     bail!("injected state temp scavenging crash after quarantine");
                 }
-                let quarantine_c = c_string(&quarantine)?;
-                let rebound = fstatat_no_follow(root.directory.as_raw_fd(), &quarantine_c)?;
-                if identity_from_stat(&rebound) != expected
-                    || rebound.st_mode & libc::S_IFMT != libc::S_IFREG
-                    || rebound.st_nlink != 1
-                    || rebound.st_uid != unsafe { libc::geteuid() }
-                    || rebound.st_mode & 0o777 != 0o600
-                {
-                    bail!("state temp quarantine changed immediately before cleanup");
-                }
-                if unsafe { libc::unlinkat(root.directory.as_raw_fd(), quarantine_c.as_ptr(), 0) }
-                    != 0
-                {
-                    return Err(std::io::Error::last_os_error()).with_context(|| {
-                        format!(
-                            "failed to remove state temp residue {}",
-                            root.path().join(&quarantine).display()
-                        )
-                    });
-                }
+                unlink_quarantined_regular(root, &quarantine, &expected)?;
+                completed_entries.insert(quarantine);
                 removed = removed.saturating_add(1);
             }
             if removed > 0 {
@@ -2083,7 +2297,10 @@ impl AtomicStateWriter {
             Ok(removed)
         }
         #[cfg(not(target_os = "linux"))]
-        bail!("safe state temp scavenging is unsupported on this platform")
+        {
+            let _ = derive_file_names;
+            bail!("safe state temp scavenging is unsupported on this platform")
+        }
     }
 
     pub fn write_json<T: Serialize>(path: impl AsRef<Path>, value: &T) -> Result<()> {
@@ -2104,12 +2321,12 @@ pub(crate) fn set_temp_scavenge_after_quarantine_fault() {
     TEMP_SCAVENGE_AFTER_QUARANTINE_FAULT.with(|fault| fault.set(true));
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn take_temp_scavenge_after_quarantine_fault() -> bool {
     TEMP_SCAVENGE_AFTER_QUARANTINE_FAULT.with(|fault| fault.replace(false))
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "linux"))]
 fn take_temp_scavenge_after_quarantine_fault() -> bool {
     false
 }
@@ -2650,15 +2867,18 @@ pub(crate) fn scavenge_private_random_directories_until(
 }
 
 /// Moves an identity-bound direct-child directory to a caller-supplied
-/// quarantine name using an atomic no-replace rename. The source process must
+/// quarantine name using a no-replace move. The source process must
 /// already be stopped and no writer may mutate the tree during quarantine or
-/// cleanup. Linux provides the required `renameat2(RENAME_NOREPLACE)`
-/// primitive; other platforms fail closed.
+/// cleanup. Linux first tries `renameat2(RENAME_NOREPLACE)`. On `EINVAL` or
+/// `ENOSYS`, it exclusively reserves a private container, persists a sentinel,
+/// and moves the source into its `payload` slot. Other platforms fail closed.
 ///
-/// Recovery is explicit: exactly one of `child_name` and `quarantine_name`
-/// must exist. If the source is absent and the quarantine entry has the
-/// expected identity, the prior rename is adopted. Both-present, both-absent,
-/// and identity-mismatch states are refused.
+/// `expected` and the returned identity always describe the payload, never
+/// the container inode. A direct quarantine retains that identity at its
+/// top-level name. `ContainerPrepared` has a verified sentinel and no payload;
+/// the original source may still exist and the move can resume. A populated
+/// container has the expected payload and an absent original source. Only
+/// these identity-bound states are adopted; conflicting states fail closed.
 pub fn quarantine_direct_child_directory(
     root: &SafeRoot,
     child_name: impl AsRef<OsStr>,
@@ -2692,11 +2912,15 @@ pub fn quarantine_direct_child_directory(
 /// Restores an identity-bound direct-child directory from a caller-supplied
 /// quarantine name using an atomic no-replace rename.
 ///
-/// Exactly one of `child_name` and `quarantine_name` must exist before the
-/// restore. An already-restored source with the expected identity is accepted
-/// idempotently. Both-present, both-absent, and identity-mismatch states fail
-/// closed. Linux provides the required `renameat2(RENAME_NOREPLACE)` primitive;
-/// other platforms refuse without mutating either name.
+/// An already-restored source with the expected identity is accepted
+/// idempotently, including cleanup of its verified empty container. Conflicting
+/// payloads, both-absent states, and identity mismatches fail closed. Restore
+/// requires `renameat2(RENAME_NOREPLACE)` support even for container payloads.
+/// `expected` and the returned identity refer to the restored payload. A
+/// `ContainerPrepared` slot can be removed while accepting its still-present
+/// source; a populated container must first move `payload` back to that source.
+/// Durable parent proofs allow empty-container cleanup to resume after its
+/// sentinel or directory has been removed.
 pub fn restore_quarantined_direct_child_directory(
     root: &SafeRoot,
     child_name: impl AsRef<OsStr>,
@@ -2736,6 +2960,12 @@ pub fn restore_quarantined_direct_child_directory(
 /// the durable name and its deterministic cleanup name means cleanup already
 /// completed. The stopped-child/no-active-writer precondition from
 /// [`quarantine_direct_child_directory`] continues to apply.
+/// Both direct quarantines and fallback containers are supported. `expected`
+/// identifies the payload, whose inode differs from a container's inode.
+/// `ContainerPrepared` has no payload to delete; populated containers are
+/// audited and emptied before their sentinel and container are removed.
+/// A durable parent proof authorizes only the identity-bound empty-container
+/// cleanup and is removed after successful directory removal.
 pub fn remove_quarantined_direct_child_tree(
     root: &SafeRoot,
     quarantine_name: impl AsRef<OsStr>,
@@ -4231,6 +4461,8 @@ fn validate_empty_coordination_lock_metadata(path: &Path, metadata: &fs::Metadat
 }
 
 include!("safe_state/part2.rs");
+#[cfg(target_os = "linux")]
+include!("safe_state/quarantine.rs");
 
 #[cfg(test)]
 mod tests;
