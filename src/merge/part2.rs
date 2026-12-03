@@ -222,7 +222,17 @@ impl TemporaryIndex {
         common_dir: &Path,
         runtime_directory: Option<PrivateRuntimeDirectory>,
     ) -> std::io::Result<Self> {
-        let alternate_object_directory = fs::canonicalize(common_dir.join("objects"))?;
+        let common_dir = fs::canonicalize(common_dir)?;
+        let source_common_directory = crate::safe_state::SafeRoot::open_existing(&common_dir)
+            .map_err(std::io::Error::other)?;
+        let expected_objects = common_dir.join("objects");
+        let alternate_object_directory = fs::canonicalize(&expected_objects)?;
+        if alternate_object_directory != expected_objects {
+            return Err(std::io::Error::other(
+                "isolated Git index refuses a redirected source object directory",
+            ));
+        }
+        source_common_directory.verify().map_err(std::io::Error::other)?;
         let result = (|| -> Result<()> {
             let object_directory = directory.join("objects");
             let refs_heads = directory.join("refs/heads");
@@ -271,6 +281,7 @@ impl TemporaryIndex {
         match result {
             Ok(()) => Ok(Self {
                 directory: directory.to_path_buf(),
+                source_common_directory,
                 alternate_object_directory,
                 _runtime_directory: runtime_directory,
             }),

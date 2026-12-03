@@ -445,7 +445,7 @@ while True:
         fs::create_dir_all(workspace)?;
         let repository = Repository::init(workspace)?;
         for name in ["maco", "maco-state-migration-v1"] {
-            fs::create_dir_all(repository.commondir().join(name))?;
+            crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
         }
         for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
             fs::create_dir_all(workspace.join(root))?;

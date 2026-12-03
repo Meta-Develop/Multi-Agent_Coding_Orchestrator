@@ -16,6 +16,7 @@ impl Fixture {
             return Ok(None);
         };
         let base = fs::canonicalize(temp.path())?;
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
         let repo = Repository::init(base.join("repo"))?;
         let config_root = SafeRoot::open_or_create(base.join("config"))?;
         let control = SafeRoot::open_or_create(base.join("private/control"))?;
@@ -127,6 +128,26 @@ fn absent_control_masks_are_existing_only_and_do_not_disappear() -> Result<()> {
 }
 
 #[test]
+fn uninitialized_external_binding_rejects_legacy_state_even_when_root_is_absent() -> Result<()> {
+    for absent_root in [false, true] {
+        let Some(fixture) = Fixture::new()? else {
+            return Ok(());
+        };
+        if absent_root {
+            fs::remove_dir(fixture.selection.root().context("external root")?)?;
+        }
+        SafeRoot::open_or_create(fixture.repo.commondir().join("maco/state"))?;
+        fixture.run(|| -> Result<()> {
+            assert!(RepositoryStateContext::open_existing(&fixture.repo, None).is_err());
+            assert!(ConfinementStateBinding::bind(&fixture.repo).is_err());
+            assert!(!fixture.selection.registry_path()?.exists());
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn uninitialized_external_root_is_masked_without_creating_legacy_state() -> Result<()> {
     let Some(fixture) = Fixture::new()? else {
         return Ok(());
@@ -215,7 +236,10 @@ fn check_roots_created_after_child_start(registry_layout: Option<&str>) -> Resul
         assert!(!registry.exists());
         let spec = ProcessSpec::direct(
             "post-start control mask probe",
-            crate::merge::resolve_trusted_executable("sh")?,
+            crate::process_runner::trusted_system_executable(
+                "sh",
+                &["/run/current-system/sw/bin/sh", "/usr/bin/sh", "/bin/sh"],
+            )?,
             vec![
                 "-c".into(),
                 concat!(

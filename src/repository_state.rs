@@ -555,6 +555,12 @@ impl RepositoryStateContext {
             };
         };
         require_linux()?;
+        // An external selection must never hide a revived legacy domain behind
+        // an uninitialized root or a missing registration. Migration alone may
+        // inspect the source state while establishing its authenticated pin.
+        if migration.is_none() && legacy_state_exists(&common)? {
+            bail!("external binding conflicts with legacy repository state");
+        }
         let key = DirectoryBinding::from_root(&common).namespace()?;
         let authority = existing_directory(&selection.registry_path()?)?;
         if let Some(authority) = &authority {

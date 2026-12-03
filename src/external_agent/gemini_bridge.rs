@@ -2043,7 +2043,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         let candidate = temp.path().join("candidate");
-        for name in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+        git2::Repository::init(&candidate)?;
+        for name in [".maco", ".maco-cache", ".codex", ".agents"] {
             fs::create_dir_all(candidate.join(name))?;
         }
         let primary = temp.path().join("primary");

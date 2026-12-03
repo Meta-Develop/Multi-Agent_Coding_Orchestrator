@@ -524,16 +524,11 @@ fn configure_isolated_git_workspace_profile(
     worktree_path: &Path,
     profile: StrictOfflineWorkspaceProfile,
 ) -> Result<StrictOfflineWorkspaceProfile> {
-    let common_dir = context
-        .alternate_object_directory
-        .parent()
-        .context("alternate object directory omitted its Git common directory")?;
-    let common_dir = fs::canonicalize(common_dir).with_context(|| {
-        format!(
-            "failed to resolve Git common directory {}",
-            common_dir.display()
-        )
-    })?;
+    context.source_common_directory.verify()?;
+    let common_dir = context.source_common_directory.path();
+    if fs::canonicalize(common_dir.join("objects"))? != context.alternate_object_directory {
+        bail!("isolated Git source object directory changed its repository association");
+    }
     let repository_root = common_dir
         .parent()
         .context("Git common directory omitted its parent repository root")?;
@@ -548,11 +543,18 @@ fn configure_isolated_git_workspace_profile(
     let mut profile = profile
         .with_writable_artifact_root(&context.directory)
         .with_visible_read_only_root(&context.alternate_object_directory)
-        .with_visible_read_only_root(&common_dir);
+        .with_visible_read_only_root(common_dir);
     if repository_root != worktree_root {
         profile = profile.with_visible_read_only_root(&repository_root);
     }
-    let repository = crate::git_repository::open(worktree_path)?;
+    // The writable index is disposable Git metadata, not the repository's
+    // control-state domain. Bind masks to the retained source repository;
+    // binding the candidate would project over its writable index directory.
+    let repository = crate::git_repository::open(common_dir)?;
+    if fs::canonicalize(repository.commondir())? != common_dir {
+        bail!("isolated Git source common directory changed its repository association");
+    }
+    context.source_common_directory.verify()?;
     crate::repository_state::hide_control_state(profile, &repository)
 }
 

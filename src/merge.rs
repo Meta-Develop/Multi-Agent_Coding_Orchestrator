@@ -2515,6 +2515,7 @@ struct CandidateRepositorySnapshot {
 
 struct TemporaryIndex {
     directory: PathBuf,
+    source_common_directory: crate::safe_state::SafeRoot,
     alternate_object_directory: PathBuf,
     _runtime_directory: Option<PrivateRuntimeDirectory>,
 }
