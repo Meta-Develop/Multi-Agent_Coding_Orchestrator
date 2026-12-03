@@ -135,8 +135,13 @@ fn external_checkpoint_migration_preserves_the_authenticated_linked_worktree() -
     fixture.run(|| -> Result<()> {
         let source_reference: serde_json::Value =
             serde_json::from_slice(fixture.export.source_reference())?;
+        let expected_worktree = Repository::open(&fixture.repo)?
+            .workdir()
+            .ok_or_else(|| anyhow::anyhow!("linked worktree workdir"))?
+            .to_path_buf();
+        assert_eq!(expected_worktree, fixture.repo);
         let expected_hint = serde_json::to_value(crate::checkpoint_wire::LosslessPath::from_path(
-            &fixture.repo,
+            &expected_worktree,
         )?)?;
         assert_eq!(source_reference["repository_hint"], expected_hint);
         assert_eq!(

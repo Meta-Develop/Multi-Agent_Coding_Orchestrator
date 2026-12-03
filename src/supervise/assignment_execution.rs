@@ -1574,26 +1574,8 @@ fn dispatch_isolated_parent_workers_inner(
     }
     let mut completed = Vec::new();
     let mut errors = Vec::new();
-    for (result, mut child) in results.drain(..) {
-        outcome.command_records.append(&mut child.command_records);
-        outcome.usage_samples.append(&mut child.usage_samples);
-        outcome.usage_incomplete |= child.usage_incomplete;
-        outcome.findings.append(&mut child.findings);
-        outcome.claim_tokens.append(&mut child.claim_tokens);
-        outcome.semantic_tokens.append(&mut child.semantic_tokens);
-        outcome.health_signals.append(&mut child.health_signals);
-        outcome
-            .pre_action_review_metrics
-            .append(&mut child.pre_action_review_metrics);
-        outcome.gate_denials.append(&mut child.gate_denials);
-        if let Some(mut tracker) = child.gate_tracker.take() {
-            outcome.gate_denials.append(&mut tracker.denials);
-            outcome
-                .gate_correction_outcomes
-                .append(&mut tracker.outcomes);
-        }
-        outcome.budget_dispatch_stopped |= child.budget_dispatch_stopped;
-        outcome.external_containment_failed |= child.external_containment_failed;
+    for (result, child) in results.drain(..) {
+        merge_isolated_worker_outcome(outcome, child);
         match result {
             Ok(worker) => completed.push(worker),
             Err(error) => errors.push(error),
@@ -1605,6 +1587,34 @@ fn dispatch_isolated_parent_workers_inner(
         return Err(worker_completion::incomplete_set(errors));
     }
     Ok(completed)
+}
+
+fn merge_isolated_worker_outcome(
+    outcome: &mut AssignmentExecutionOutcome,
+    mut child: AssignmentExecutionOutcome,
+) {
+    outcome.command_records.append(&mut child.command_records);
+    outcome
+        .selection_decisions
+        .append(&mut child.selection_decisions);
+    outcome.usage_samples.append(&mut child.usage_samples);
+    outcome.usage_incomplete |= child.usage_incomplete;
+    outcome.findings.append(&mut child.findings);
+    outcome.claim_tokens.append(&mut child.claim_tokens);
+    outcome.semantic_tokens.append(&mut child.semantic_tokens);
+    outcome.health_signals.append(&mut child.health_signals);
+    outcome
+        .pre_action_review_metrics
+        .append(&mut child.pre_action_review_metrics);
+    outcome.gate_denials.append(&mut child.gate_denials);
+    if let Some(mut tracker) = child.gate_tracker.take() {
+        outcome.gate_denials.append(&mut tracker.denials);
+        outcome
+            .gate_correction_outcomes
+            .append(&mut tracker.outcomes);
+    }
+    outcome.budget_dispatch_stopped |= child.budget_dispatch_stopped;
+    outcome.external_containment_failed |= child.external_containment_failed;
 }
 
 fn refuse_stopped_isolated_worker(
@@ -1686,81 +1696,118 @@ fn execute_isolated_worker_capture(
     if candidate_before.inspection_problem().is_some() {
         bail!("isolated candidate snapshot is incomplete");
     }
-    let prepared = match prepare_child_attempt(
-        child,
-        outcome,
-        policy,
-        &preflight,
-        &parent_preflight.assignment.id,
-        parent_attempt,
-        parent_attempt,
-        &None,
-        &child
-            .dirs
-            .schemas
-            .join("orchestrator-review-report.schema.json"),
-        &child.dirs.schemas.join("worker-report.schema.json"),
-        &child.dirs.schemas.join("auditor-report.schema.json"),
-        None,
-    )? {
-        AssignmentExecutionDisposition::Continue(prepared) => prepared,
-        AssignmentExecutionDisposition::Complete => {
-            bail!("isolated Worker preparation refused before dispatch")
+    let mut capacity_retry_used = false;
+    let mut active_policy = policy.clone();
+    let (capture, journals, candidate_after) = loop {
+        grant.revalidate(parent, parent_preflight)?;
+        let prepared = match prepare_child_attempt_with_purpose(
+            child,
+            outcome,
+            &active_policy,
+            &preflight,
+            &parent_preflight.assignment.id,
+            parent_attempt,
+            parent_attempt,
+            &None,
+            &child
+                .dirs
+                .schemas
+                .join("orchestrator-review-report.schema.json"),
+            &child.dirs.schemas.join("worker-report.schema.json"),
+            &child.dirs.schemas.join("auditor-report.schema.json"),
+            if capacity_retry_used {
+                ChildAttemptPurpose::CapacityRetry
+            } else {
+                ChildAttemptPurpose::Ordinary
+            },
+        )? {
+            AssignmentExecutionDisposition::Continue(prepared) => prepared,
+            AssignmentExecutionDisposition::Complete => {
+                bail!("isolated Worker preparation refused before dispatch")
+            }
+        };
+        let capture_result = dispatch_and_capture_child_attempt_with_release_state(
+            child,
+            outcome,
+            &preflight,
+            &parent_preflight.assignment.id,
+            parent_attempt,
+            prepared,
+            Some(release_state),
+        );
+        if capture_result.is_err() && release_state.load(Ordering::Acquire) == 2 {
+            child.cancellation.cancel();
+            outcome.external_containment_failed = true;
+            std::mem::forget(preflight);
+            return capture_result.map(|_| unreachable!());
         }
+        let mut capture = capture_result?;
+        if capture.post_return_error.is_some() && release_state.load(Ordering::Acquire) == 2 {
+            child.cancellation.cancel();
+            outcome.external_containment_failed = true;
+            let error = capture.post_return_error.take().unwrap();
+            // A diagnostic failure must not release an unknown-containment return.
+            std::mem::forget(capture);
+            std::mem::forget(preflight);
+            return Err(error);
+        }
+        if !capture.external_run.scratch_quiescence_verified() {
+            child.cancellation.cancel();
+            outcome.external_containment_failed = true;
+            // Keep descriptor captures, scratch and sibling locks in quarantine.
+            // Durable claims stay active; no release, continuation or replay follows.
+            std::mem::forget(capture);
+            std::mem::forget(preflight);
+            bail!(
+                "isolated Worker returned without verified scratch quiescence; resources retained"
+            );
+        }
+        // Retention is independent of report validity, cancellation and continued
+        // dispatch authority. It cannot turn a stopped/partial result into acceptance.
+        let retention = isolated_worker_evidence::retain(
+            child,
+            &preflight,
+            &parent_preflight.assignment.id,
+            parent_attempt,
+            capacity_retry_used,
+            &capture,
+        );
+        if let Some(error) = capture.post_return_error.take() {
+            return Err(match retention {
+                Ok(_) => error,
+                Err(retention_error) => error.context(format!(
+                    "isolated Worker evidence retention also failed: {retention_error:#}"
+                )),
+            });
+        }
+        let (journals, candidate_after) = retention?;
+        let primary_after = primary_worktree_snapshot(child.repo, child.execution_runtime)?;
+        if candidate_before == candidate_after
+            && capture.primary_before == primary_after
+            && vibe_worker::retry_capacity_failure(
+                child,
+                outcome,
+                &child.assignment.id,
+                &parent_preflight.assignment.id,
+                parent_attempt,
+                &capture.external_run,
+                &capture.command,
+                true,
+                &mut capacity_retry_used,
+            )?
+        {
+            vibe_worker::reselect_capacity_worker(
+                child,
+                outcome,
+                &mut active_policy,
+                &child.assignment.id,
+                parent_attempt,
+            )?;
+            continue;
+        }
+        worker_completion::require_completed(child, &capture)?;
+        break (capture, journals, candidate_after);
     };
-    let capture_result = dispatch_and_capture_child_attempt_with_release_state(
-        child,
-        outcome,
-        &preflight,
-        &parent_preflight.assignment.id,
-        parent_attempt,
-        prepared,
-        Some(release_state),
-    );
-    if capture_result.is_err() && release_state.load(Ordering::Acquire) == 2 {
-        child.cancellation.cancel();
-        outcome.external_containment_failed = true;
-        std::mem::forget(preflight);
-        return capture_result.map(|_| unreachable!());
-    }
-    let mut capture = capture_result?;
-    if capture.post_return_error.is_some() && release_state.load(Ordering::Acquire) == 2 {
-        child.cancellation.cancel();
-        outcome.external_containment_failed = true;
-        let error = capture.post_return_error.take().unwrap();
-        // A diagnostic failure must not release an unknown-containment return.
-        std::mem::forget(capture);
-        std::mem::forget(preflight);
-        return Err(error);
-    }
-    if !capture.external_run.scratch_quiescence_verified() {
-        child.cancellation.cancel();
-        outcome.external_containment_failed = true;
-        // Keep descriptor captures, scratch and sibling locks in quarantine.
-        // Durable claims stay active; no release, continuation or replay follows.
-        std::mem::forget(capture);
-        std::mem::forget(preflight);
-        bail!("isolated Worker returned without verified scratch quiescence; resources retained");
-    }
-    // Retention is independent of report validity, cancellation and continued
-    // dispatch authority. It cannot turn a stopped/partial result into acceptance.
-    let retention = isolated_worker_evidence::retain(
-        child,
-        &preflight,
-        &parent_preflight.assignment.id,
-        parent_attempt,
-        &capture,
-    );
-    if let Some(error) = capture.post_return_error.take() {
-        return Err(match retention {
-            Ok(_) => error,
-            Err(retention_error) => error.context(format!(
-                "isolated Worker evidence retention also failed: {retention_error:#}"
-            )),
-        });
-    }
-    let (journals, candidate_after) = retention?;
-    worker_completion::require_completed(child, &capture)?;
     if child.cancellation.is_cancelled() {
         bail!("isolated Worker was cancelled after its returned dispatch settled; no continuation authorized");
     }
@@ -1782,12 +1829,13 @@ fn execute_isolated_worker_capture(
         .worktree_write_lease
         .take()
         .context("isolated Worker lost its owned lease")?;
-    bound_parent_turn::IsolatedWorkerAttemptEvidence::seal(
+    let evidence = bound_parent_turn::IsolatedWorkerAttemptEvidence::seal(
         parent,
         parent_preflight,
         grant,
         lease,
         parent_attempt,
+        capacity_retry_used,
         preflight.semantic_token,
         parsed.report,
         journals,
@@ -1800,7 +1848,11 @@ fn execute_isolated_worker_capture(
         candidate_after,
         &capture.budget_reservation,
         capture.usage_settlement,
-    )
+    )?;
+    // The seal has already checked technical completion, scope, journals and
+    // safety. Raw Worker acceptance is reserved for the later parent review.
+    vibe_worker::resolve_capacity_retry(outcome, evidence.run(), evidence.command());
+    Ok(evidence)
 }
 
 fn prepare_assignment_execution_with_claim<'a>(
@@ -2522,21 +2574,12 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
                 .run()
                 .output_last_message()
                 .context("continuation requires a descriptor-held Worker result")?;
-            let expected_artifact = PathBuf::from("nested")
-                .join(parent_id)
-                .join(format!("attempt-{source_attempt}"))
-                .join(worker_id)
-                .join("report.json");
+            let expected_root = evidence.artifact_root(parent_id, source_attempt, worker_id);
+            let expected_artifact = expected_root.join("report.json");
             if report_bytes.len() > MAX_PARENT_CONTINUATION_BYTES
                 || evidence.artifacts().raw_report_relative != expected_artifact
                 || evidence.artifacts().prompt_path
-                    != context
-                        .run_dir
-                        .join("nested")
-                        .join(parent_id)
-                        .join(format!("attempt-{source_attempt}"))
-                        .join(worker_id)
-                        .join("prompt.md")
+                    != context.run_dir.join(&expected_root).join("prompt.md")
                 || !evidence.run().stdout.target_launch_attempted
                 || evidence.run().cwd != preflight.worktree.path
                 || !evidence.run().scratch_quiescence_verified()
@@ -2722,6 +2765,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
 
 enum ChildAttemptPurpose<'a, 'e> {
     Ordinary,
+    CapacityRetry,
     ManagedParentInitial,
     ManagedParentContinuation(&'a ParentContinuationLaunch<'e>),
 }
@@ -2818,7 +2862,9 @@ fn prepare_child_attempt_with_purpose<'a>(
 ) -> Result<AssignmentExecutionDisposition<Box<PreparedChildAttempt<'a>>>> {
     let continuation = match purpose {
         ChildAttemptPurpose::ManagedParentContinuation(launch) => Some(launch),
-        ChildAttemptPurpose::Ordinary | ChildAttemptPurpose::ManagedParentInitial => None,
+        ChildAttemptPurpose::Ordinary
+        | ChildAttemptPurpose::CapacityRetry
+        | ChildAttemptPurpose::ManagedParentInitial => None,
     };
     let managed_parent = purpose.is_managed_parent();
     let AssignmentExecutionContext {
@@ -2902,14 +2948,27 @@ fn prepare_child_attempt_with_purpose<'a>(
         invocation_scratch_names(*index, attempt, false, *concurrent_mode || managed_parent);
     let incoming_path = run_dir.join(&incoming_name);
     let capture_path = run_dir.join(&capture_name);
-    let attempt_artifacts = child_attempt_artifacts(
+    let capacity_retry = matches!(purpose, ChildAttemptPurpose::CapacityRetry);
+    let mut attempt_artifacts = child_attempt_artifacts(
         dirs,
         &incoming_path,
         &capture_path,
         &assignment.id,
         attempt,
+        // Keep the rejected attempt's stem: the pending retry binding applies
+        // this same directory helper to the original command's prompt path.
         max_attempts > 1 || managed_parent,
     );
+    if capacity_retry {
+        attempt_artifacts.prompt_path =
+            vibe_worker::capacity_retry_artifact_path(&attempt_artifacts.prompt_path);
+        attempt_artifacts.raw_report_relative =
+            vibe_worker::capacity_retry_artifact_path(&attempt_artifacts.raw_report_relative);
+        attempt_artifacts.raw_stdout_relative =
+            vibe_worker::capacity_retry_artifact_path(&attempt_artifacts.raw_stdout_relative);
+        attempt_artifacts.command_record_relative =
+            vibe_worker::capacity_retry_artifact_path(&attempt_artifacts.command_record_relative);
+    }
     let corrective_retry_used = retry_feedback.is_some();
     let budget_plan = budget_policy.apply(plan);
     if assignment.role == AgentRole::Researcher && execution_target.is_some() {
@@ -5997,11 +6056,22 @@ fn collect_captured_child_attempt<'a>(
         Ok(journals)
     } else {
         with_supervisor_artifacts(artifacts, |writer, journal| {
-            let evidence = import_worker_execution_journals(
+            // Every direct attempt retains its own journal. In particular, the
+            // capacity retry must not replace the rejected attempt's trusted log.
+            let evidence_root = if assignment.role == AgentRole::Worker {
+                command
+                    .assignment_process_launch_attempt
+                    .filter(|attempt| *attempt > 1)
+                    .and_then(|attempt| direct_worker_attempt_journal_root(&assignment.id, attempt))
+            } else {
+                None
+            };
+            let evidence = import_worker_execution_journals_at(
                 writer,
                 assignment,
                 &incoming_scratch,
                 &external_run,
+                evidence_root.as_deref(),
             )?;
             record_worker_journal_events(journal, writer, assignment, &evidence);
             Ok(evidence)
@@ -6484,6 +6554,7 @@ fn decide_child_attempt(
     retry_feedback: &mut Option<ChildAttemptCorrection>,
     attempt_history: &mut Vec<ChildAttemptHistory>,
     warning_streak: &mut Option<crate::loop_guard::LoopGuardTracker>,
+    capacity_retry_used: &mut bool,
     collected: CollectedChildAttempt<'_>,
 ) -> Result<ChildAttemptDisposition> {
     let mut warning_streak_state = warning_streak.take();
@@ -6513,7 +6584,7 @@ fn decide_child_attempt(
         _primary_before,
         _primary_scope_after,
         _primary_scope_before,
-        _command,
+        _command: command,
     } = collected;
     let pre_action_refused = !pre_action_refusals.is_empty();
     if pre_action_refused {
@@ -6658,6 +6729,24 @@ fn decide_child_attempt(
         });
     }
     if terminal_reason == Some(ChildGateTerminalReason::Environment) {
+        let capacity_retry = if !pre_action_refused
+            && external_side_effect_state.is_none()
+            && assignment.role == AgentRole::Worker
+        {
+            vibe_worker::retry_capacity_failure(
+                context,
+                outcome,
+                &assignment.id,
+                journal_parent_id,
+                attempt,
+                &external_run,
+                &command,
+                false,
+                capacity_retry_used,
+            )?
+        } else {
+            false
+        };
         attempt_history.push(ChildAttemptHistory {
             attempt,
             report_path: attempt_artifacts.raw_report_relative.clone(),
@@ -6665,6 +6754,9 @@ fn decide_child_attempt(
             structural_problems: Vec::new(),
             corrective_retry_used,
         });
+        if capacity_retry {
+            return Ok(ChildAttemptDisposition::Retry);
+        }
         return Ok(ChildAttemptDisposition::Finish {
             report: attempt_report,
             containment_verified: true,
@@ -6897,6 +6989,30 @@ fn decide_child_attempt(
             message: format!("child report accepted after corrective retry attempt {attempt}"),
             paths: vec![attempt_artifacts.raw_report_relative.clone()],
         });
+    }
+    if assignment.role == AgentRole::Worker
+        && report_shape_problems.is_empty()
+        && !attempt_report.rejected
+        && attempt_report.status == ReviewStatus::Succeeded
+        && attempt_report.environment_failures.is_empty()
+        && attempt_report.gate_denials.is_empty()
+        && !attempt_report
+            .validation_results
+            .iter()
+            .any(validation_failed)
+        && !attempt_report
+            .findings
+            .iter()
+            .any(|finding| finding.severity == FindingSeverity::Error)
+    {
+        if let [worker] = attempt_report.worker_reports.as_slice() {
+            vibe_worker::resolve_capacity_retry_for_worker_report(
+                outcome,
+                &external_run,
+                &command,
+                worker,
+            );
+        }
     }
     Ok(ChildAttemptDisposition::Finish {
         report: attempt_report,
@@ -7885,6 +8001,7 @@ fn dispatch_and_collect_parent_auditor(
             || auditor_sandbox_denied
             || auditor_environment_blocked,
     )?;
+    record_review_lens_structural_findings(&lens, &auditor_id, &auditor_report, child_report);
     child_report.audit_reports.push(auditor_report);
     enforce_orchestrator_environment_failure_outcome(child_report);
     Ok(ParentAuditorCollection {
@@ -8655,7 +8772,8 @@ fn execute_supervisor_assignment_inner(
         let mut review_worker_journals = WorkerExecutionJournalEvidenceSet::new();
         let mut structural_attempt = 1usize;
         let mut warning_streak: Option<crate::loop_guard::LoopGuardTracker> = None;
-        let max_attempts = usize::from(plan.max_child_retries)
+        let mut capacity_retry_used = false;
+        let base_max_attempts = usize::from(plan.max_child_retries)
             .saturating_add(usize::from(plan.max_gate_corrections))
             .saturating_add(1);
         let mut next_attempt = 1usize;
@@ -8670,10 +8788,21 @@ fn execute_supervisor_assignment_inner(
             let mut child_result = None;
             let mut child_containment_verified = false;
             let mut child_gate_terminal = false;
-            let first_attempt = next_attempt;
-            let (attempt_step, last_attempt) =
-                gate_loop_attempts(managed_parent_cycle, max_attempts);
-            for attempt in (first_attempt..=last_attempt).step_by(attempt_step) {
+            loop {
+                // Keep initial artifact naming (`<id>.json`) when no retries are
+                // configured; expand the loop only if a live Vibe capacity retry
+                // actually triggers (`capacity_retry_used == true`).
+                let max_attempts = base_max_attempts.saturating_add(usize::from(
+                    !managed_parent_cycle
+                        && assignment.role == AgentRole::Worker
+                        && capacity_retry_used,
+                ));
+                let (attempt_step, last_attempt) =
+                    gate_loop_attempts(managed_parent_cycle, max_attempts);
+                if next_attempt > last_attempt {
+                    break;
+                }
+                let attempt = next_attempt;
                 next_attempt = attempt.saturating_add(attempt_step);
                 if attempt > 1 {
                     let retry_count = u32::try_from(attempt.saturating_sub(1) / attempt_step)
@@ -8797,6 +8926,7 @@ fn execute_supervisor_assignment_inner(
                     &mut retry_feedback,
                     &mut attempt_history,
                     &mut warning_streak,
+                    &mut capacity_retry_used,
                     collected,
                 ) {
                     Ok(disposition) => disposition,
@@ -10783,6 +10913,13 @@ mod decomposition_tests {
         exercise_captured_child_boundary("lens-evidence");
     }
 
+    #[test]
+    fn capacity_controller_retries_once_then_finishes_with_environment_failure() {
+        exercise_captured_child_boundary("capacity-retry");
+        exercise_captured_child_boundary("capacity-exhausted");
+        exercise_captured_child_boundary("capacity-gate-denial");
+    }
+
     fn exercise_captured_child_boundary(case: &str) {
         let temp = tempfile::tempdir().expect("temporary phase fixture");
         let repo = temp.path().join("repo");
@@ -10790,7 +10927,7 @@ mod decomposition_tests {
         fs::write(repo.join("README.md"), "baseline\n").expect("write fixture file");
         commit_fixture_repository(&repo);
 
-        let assignment = OrchestratorAssignment {
+        let mut assignment = OrchestratorAssignment {
             assignment_shape: None,
             id: "phase-child".to_string(),
             phase: AssignmentPhase::Execution,
@@ -10808,6 +10945,10 @@ mod decomposition_tests {
             notes: None,
             decision_refs: Vec::new(),
         };
+        if case.starts_with("capacity-") {
+            assignment.role = AgentRole::Worker;
+            assignment.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        }
         let plan = SupervisorPlan {
             version: SUPERVISOR_SCHEMA_VERSION,
             task: "direct phase exercise".to_string(),
@@ -11023,7 +11164,7 @@ mod decomposition_tests {
         if case == "malformed" {
             captured.external_run.output_last_message = Some(b"not a report".to_vec());
         }
-        let collected =
+        let mut collected =
             collect_ordinary_child_attempt(&context, &mut outcome, &preflight, captured)
                 .expect("ordinary collection after capture");
         assert_eq!(
@@ -11047,6 +11188,96 @@ mod decomposition_tests {
         assert!(collected.attempt_containment_verified);
         assert_eq!(outcome.command_records.len(), 1);
 
+        if case.starts_with("capacity-") {
+            let command = collected
+                ._command
+                .clone()
+                .with_runtime_adapter(
+                    SupervisorRuntime::Vibe,
+                    crate::runtime_adapter::RuntimeAdapterConfig::defaults(SupervisorRuntime::Vibe),
+                )
+                .with_model_selection(Some("fixture-model".into()), None);
+            let run = &mut collected.external_run;
+            run.exit_code = Some(2);
+            run.process_tree = Some(ProcessTreeEvidence::VerifiedEmpty(
+                crate::process_runner::ContainmentBackend::SystemdUserService,
+            ));
+            run.side_effects = Some(SideEffectConfinementEvidence::Verified(
+                crate::process_runner::SideEffectConfinementProfileKind::ExternalCodex,
+            ));
+            run.retain_vibe_fixture_for_test(&command, None, b"")
+                .unwrap();
+            run.retain_provider_capacity_fixture_for_test(
+                br#"{"raw_status_code":429,"code":"3505","error":"backend_out_of_capacity"}"#,
+            );
+            if case == "capacity-gate-denial" {
+                run.retain_gate_denial_for_test(
+                    GateDenial::from_destructive_active_claim_intersection(
+                        "capacity-cleanup",
+                        &assignment.id,
+                        crate::protected_path::DeclaredPathCoordinate::new(
+                            "runtime",
+                            Path::new("output").join("staging"),
+                        )
+                        .unwrap(),
+                        crate::protected_path::DeclaredPathCoordinate::new("runtime", "output")
+                            .unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            collected.attempt_report = environment_blocked_child_report(
+                &assignment,
+                &assignment_metadata,
+                Path::new("capacity-report.json"),
+                run,
+                &command,
+                SupervisorRuntime::Vibe,
+            );
+            collected.environment_blocked = true;
+            // The fixture replaces the captured fake run above; retain the
+            // corresponding supervisor record just as a real dispatch does.
+            outcome.command_records[0] = command_record_from_external_for_runtime(
+                &collected.external_run,
+                &command,
+                SupervisorRuntime::Vibe,
+            );
+            collected._command = command;
+            let mut used = case == "capacity-exhausted";
+            let disposition = decide_child_attempt(
+                &context,
+                &mut outcome,
+                &preflight,
+                options.run_id.as_str(),
+                if used { 2 } else { 1 },
+                &mut 1,
+                &mut None,
+                &mut Vec::new(),
+                &mut None,
+                &mut used,
+                collected,
+            )
+            .unwrap();
+            match disposition {
+                ChildAttemptDisposition::Retry => assert_eq!(case, "capacity-retry"),
+                ChildAttemptDisposition::Finish {
+                    report,
+                    gate_terminal,
+                    ..
+                } => {
+                    assert!(matches!(
+                        case,
+                        "capacity-exhausted" | "capacity-gate-denial"
+                    ));
+                    assert!(gate_terminal);
+                    assert!(report_failed(&report));
+                    assert!(report.environment_failures[0].summary.contains("3505"));
+                }
+            }
+            assert_eq!(used, case != "capacity-gate-denial");
+            return;
+        }
+
         let mut structural_attempt = 1;
         let mut retry_feedback = None;
         let mut attempt_history = Vec::new();
@@ -11061,6 +11292,7 @@ mod decomposition_tests {
             &mut retry_feedback,
             &mut attempt_history,
             &mut warning_streak,
+            &mut false,
             collected,
         )
         .expect("direct child gate invocation")
@@ -11924,6 +12156,7 @@ mod decomposition_tests {
             &mut retry_feedback,
             &mut attempt_history,
             &mut warning_streak,
+            &mut false,
             collected,
         )
         .expect("child gate")
@@ -14323,6 +14556,7 @@ mod decomposition_tests {
             &mut retry_feedback,
             &mut attempt_history,
             &mut warning_streak,
+            &mut false,
             collected,
         )
         .expect("direct child gate invocation")

@@ -1189,7 +1189,7 @@ fn existing_control_root(path: &Path) -> Result<Option<SafeRoot>> {
     match existing_directory(path)? {
         Some(_) => open_control_root(path).map(Some),
         None => {
-            open_control_root(path.parent().context("state root has no physical parent")?)?;
+            open_registry_parent(path)?;
             Ok(None)
         }
     }

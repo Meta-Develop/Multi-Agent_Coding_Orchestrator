@@ -835,7 +835,7 @@ struct MergeCommand {
 }
 
 impl MergeCommand {
-    fn run(self) -> Result<()> {
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
         match self.command {
             MergeSubcommand::Preview(args) => {
                 let megafile_policy = args.megafile_policy()?;
@@ -864,7 +864,7 @@ impl MergeCommand {
                     arbitration_side_from_cli(args.first_side, args.first_claim, "first")?;
                 let second_side =
                     arbitration_side_from_cli(args.second_side, args.second_claim, "second")?;
-                let report = merge::arbitrate_merge(MergeArbitrationOptions {
+                let options = merge::validate_arbitration_options(MergeArbitrationOptions {
                     repo: args.repo,
                     run_id: RunId::new(args.run_id)?,
                     arbiter_agent_id: args.arbiter_id,
@@ -883,6 +883,12 @@ impl MergeCommand {
                     decision_refs: args.decision_ref,
                     source_run_id: args.source_run_id.as_deref().map(RunId::new).transpose()?,
                 })?;
+                admit_single_repository_state(
+                    &options.repo,
+                    Some(options.machine_global_config.as_path()),
+                    state_dir,
+                )?;
+                let report = merge::arbitrate_merge(options)?;
                 print_merge_arbitration_report(&report, args.json)
             }
         }

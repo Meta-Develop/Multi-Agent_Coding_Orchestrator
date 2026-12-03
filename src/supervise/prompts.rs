@@ -3446,6 +3446,23 @@ mod regression_tests {
         assert!(researcher_diff_prompt.contains("The expected diff is empty"));
         assert!(researcher_report_prompt.contains("The command stdout is intentionally empty"));
         assert!(!researcher_diff_prompt.contains("does not show the required change"));
+        for prompt in [&diff_prompt, &researcher_diff_prompt] {
+            let validation_rule = prompt
+                .lines()
+                .find(|line| {
+                    line.starts_with("- validation_results must contain at least one entry")
+                })
+                .expect("rendered diff-only prompt requires a scoped validation check");
+            assert!(validation_rule.contains("including the diff-only and output-only scopes"));
+            assert!(validation_rule.contains("name each check you actually performed"));
+            assert!(validation_rule.contains("set its command to [] when you ran no command"));
+            assert!(validation_rule.contains("Never report a command that you did not run"));
+            assert!(validation_rule
+                .contains("an empty validation_results list as a procedural failure"));
+            assert!(prompt.contains("Judge only the supplied diff"));
+            assert!(!prompt.contains("REPORT_VISIBLE_ONLY_TO_REPORT_LENS"));
+            assert!(!prompt.contains("TRANSCRIPT_MUST_NOT_CROSS_NARROW_LENSES"));
+        }
 
         let catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs([
             "model-alpha",

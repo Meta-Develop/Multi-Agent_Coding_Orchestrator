@@ -320,6 +320,44 @@ fn evaluate(
     diagnostic
 }
 
+fn append_catalog_diagnostics(
+    diagnostic: &mut SelectionPreflightDiagnostic,
+    input: &SelectionInput,
+    current_version: Option<&str>,
+) {
+    if let Some((message, _)) = diagnostic.message.split_once("; managed Codex catalog:") {
+        diagnostic.message = message.to_string();
+    }
+    for catalog in input
+        .catalogs
+        .iter()
+        .filter(|catalog| catalog.runtime == "codex")
+    {
+        if let Some(check) =
+            crate::codex_catalog::revision_check(&catalog.revision, current_version)
+        {
+            diagnostic.message.push_str("; ");
+            diagnostic.message.push_str(&check.reason);
+        }
+    }
+}
+
+/// Append diagnostic-only comparison data without changing frozen inputs.
+pub(in crate::supervise) fn annotate_current_catalog_version(
+    report: &mut SupervisorSelectionPreflightReport,
+    version: Option<&str>,
+) {
+    for diagnostic in &mut report.diagnostics {
+        if let Some(entry) = report.frozen_inputs.roles.get(&diagnostic.role) {
+            append_catalog_diagnostics(
+                diagnostic,
+                &entry.input,
+                Some(version.unwrap_or("unknown")),
+            );
+        }
+    }
+}
+
 /// Evaluate an exact plan and frozen evidence. This function performs no I/O,
 /// selection sealing, budget reservation, or workload dispatch.
 pub fn evaluate_supervisor_selection_preflight(
@@ -491,6 +529,11 @@ pub fn evaluate_supervisor_selection_preflight(
             diagnostics.push(diagnostic);
         }
     }
+    for diagnostic in &mut diagnostics {
+        if let Some(entry) = frozen.roles.get(&diagnostic.role) {
+            append_catalog_diagnostics(diagnostic, &entry.input, None);
+        }
+    }
     Ok(SupervisorSelectionPreflightReport {
         schema_version: 1,
         compatible: diagnostics
@@ -501,8 +544,8 @@ pub fn evaluate_supervisor_selection_preflight(
     })
 }
 
-/// Read only the supplied plan and optional frozen inputs. Missing live data
-/// remains unknown; this entrypoint never acquires catalogs or account data.
+/// Evaluate supplied plan/frozen inputs; current account metadata is diagnostic
+/// only and cannot supply missing selection authority. Never refresh or start a turn.
 pub fn supervisor_selection_preflight_file(
     plan_file: &Path,
     runtime: SupervisorRuntime,
@@ -521,5 +564,34 @@ pub fn supervisor_selection_preflight_file(
             unavailable: BTreeMap::new(),
         },
     };
-    evaluate_supervisor_selection_preflight(&plan, runtime, frozen)
+    let mut report = evaluate_supervisor_selection_preflight(&plan, runtime, frozen)?;
+    let has_managed_catalog = report.frozen_inputs.roles.values().any(|entry| {
+        entry.input.catalogs.iter().any(|catalog| {
+            catalog.runtime == "codex"
+                && crate::codex_catalog::revision_check(&catalog.revision, None).is_some()
+        })
+    });
+    let repo = plan_file.parent().unwrap_or(Path::new("."));
+    if has_managed_catalog {
+        let version = crate::codex_catalog::trusted_version(repo);
+        annotate_current_catalog_version(&mut report, version.as_deref());
+    } else if runtime == SupervisorRuntime::Codex
+        || report.frozen_inputs.roles.values().any(|entry| {
+            entry
+                .input
+                .catalogs
+                .iter()
+                .any(|catalog| catalog.runtime == "codex")
+        })
+    {
+        let current = crate::doctor::collect_catalog(repo)
+            .unwrap_or_else(|| crate::codex_catalog::metadata_check(None, None, None));
+        for diagnostic in &mut report.diagnostics {
+            diagnostic
+                .message
+                .push_str("; current account metadata (diagnostic only): ");
+            diagnostic.message.push_str(&current.reason);
+        }
+    }
+    Ok(report)
 }
