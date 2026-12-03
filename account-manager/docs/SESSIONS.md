@@ -90,6 +90,13 @@ project setup**. Preview can start that selected distro to verify local facts bu
 writes no installation/configuration, launches no models, and contacts no account
 or network service. Every origin URL must match your entered scope.
 
+The setup form and readiness check also accept local Windows drive repository
+paths (`I:\projects\project` or `\\?\I:\projects\project`). The native host
+translates these read-only inside the selected WSL distribution using
+`scripts/workbench-wsl-path.py`, then uses the canonical Linux path. UNC/network
+paths and junctions that resolve to a different drive are refused. Same-drive
+junctions are resolved, and the preview shows both repository coordinates.
+
 Review the chosen distro, repository, GitHub scope, installed MARS, permanent entry,
 configuration, data, runtime and claims paths. **Confirm project setup** rechecks
 the same facts and preview ID, then writes the private persistent entry and its
