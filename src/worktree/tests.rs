@@ -3,6 +3,12 @@ use git2::{Oid, Signature};
 use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
+mod relative_tests {
+    use super::*;
+    include!("relative_tests.rs");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn managed_worktree_removal_uses_drvfs_safe_quarantine() -> Result<()> {
     for phase in [
@@ -1822,6 +1828,7 @@ fn pending_inspection_is_read_only_and_force_cleanup_is_explicit() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreateIntent,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -5575,6 +5582,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -6083,6 +6091,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -6243,6 +6252,7 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
         create_name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: create_name.clone(),
             root: root.path().to_path_buf(),
@@ -6518,6 +6528,7 @@ fn intent_bystander(
 ) -> ManagedWorktreeOperation {
     ManagedWorktreeOperation {
         kind: ManagedWorktreeOperationKind::Create,
+        relative_paths: false,
         phase: ManagedWorktreeOperationPhase::CreateIntent,
         name: GAP_BYSTANDER.to_string(),
         root: root.to_path_buf(),

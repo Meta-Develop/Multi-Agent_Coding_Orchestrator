@@ -845,6 +845,7 @@ pub(crate) fn worktree_report_path_text(path: &Path) -> String {
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
     repo_path: PathBuf,
+    relative_paths: bool,
 }
 
 /// Opaque evidence that a specific primary repository was bound and observed
@@ -1356,6 +1357,8 @@ enum ManagedGcTargetSnapshot {
 #[serde(deny_unknown_fields)]
 struct ManagedWorktreeOperation {
     kind: ManagedWorktreeOperationKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    relative_paths: bool,
     phase: ManagedWorktreeOperationPhase,
     name: String,
     #[serde(with = "persisted_path")]
@@ -2421,7 +2424,14 @@ impl WorktreeManager {
     pub fn new(repo_path: impl Into<PathBuf>) -> Self {
         Self {
             repo_path: repo_path.into(),
+            relative_paths: false,
         }
+    }
+
+    /// Publishes portable relative links. Requires Git 2.48.0 or later.
+    pub fn with_relative_paths(mut self, relative_paths: bool) -> Self {
+        self.relative_paths = relative_paths;
+        self
     }
 
     pub fn init_repository(path: impl AsRef<Path>, initial_branch: &str) -> Result<RepositoryInfo> {
@@ -2652,6 +2662,30 @@ impl WorktreeManager {
         #[cfg(test)]
         let _create_gap_hook_guard = CreateCheckoutGapHookGuard;
         let repo = self.open_repository()?;
+        let use_relative_paths = self.relative_paths
+            || crate::git_repository::repository_has_relative_worktrees_enabled(&repo)?;
+        if use_relative_paths {
+            // Preflight before opening any writable registry or reserving paths.
+            let repository = managed_repository_binding(&repo)?;
+            let name = normalize_agent_id(&options.agent_id)?;
+            let requested_root = options
+                .worktree_root
+                .clone()
+                .unwrap_or_else(|| default_worktree_root(&repo));
+            let requested_root = if requested_root.is_absolute() {
+                requested_root
+            } else {
+                repository.repository_workdir.join(requested_root)
+            };
+            let final_path = requested_root.join(&name);
+            let expected_metadata_dir = repository.common_dir.join("worktrees").join(&name);
+            relative_links::compute_relative_git_path(&final_path, &expected_metadata_dir)?;
+            relative_links::compute_relative_git_path(
+                &expected_metadata_dir,
+                &final_path.join(".git"),
+            )?;
+            crate::git_repository::verify_host_git_supports_relative_worktrees()?;
+        }
         let registry_store = ManagedWorktreeRegistryStore::open(&repo)?;
         cleanliness.require_clean_for_repository(&registry_store.repository)?;
         let registry_lock = registry_store.lock()?;
@@ -2716,6 +2750,9 @@ impl WorktreeManager {
                 );
             }
         }
+        if use_relative_paths {
+            crate::git_repository::ensure_relative_worktrees_extension_enabled(&repo)?;
+        }
         let default_exclude = if options.worktree_root.is_none() {
             Some(ensure_default_worktree_exclude(
                 &repo,
@@ -2766,6 +2803,7 @@ impl WorktreeManager {
             name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Create,
+                relative_paths: use_relative_paths,
                 phase: ManagedWorktreeOperationPhase::CreateIntent,
                 name: name.clone(),
                 root: root.path().to_path_buf(),
@@ -3305,6 +3343,7 @@ impl WorktreeManager {
             name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::RemovePrepared,
                 name: name.clone(),
                 root: binding.root.clone(),
@@ -4932,6 +4971,8 @@ fn resolve_retry_supersession(
         detail,
     })
 }
+
+mod relative_links;
 
 include!("worktree/part2.rs");
 include!("worktree/part3.rs");
