@@ -415,7 +415,9 @@ impl RepositoryBindingAuthenticator {
             if name == lock_name {
                 continue;
             }
-            if AtomicStateWriter::canonical_direct_temp_target(&name)?.as_deref()
+            // Classify protocol proofs through their verified bootstrap temp
+            // binding, including a direct proof interrupted before mkdir.
+            if AtomicStateWriter::canonical_direct_temp_target_in(root, &name)?.as_deref()
                 != Some(std::ffi::OsStr::new(Self::KEY))
             {
                 return Ok(false);
