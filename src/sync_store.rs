@@ -1352,6 +1352,15 @@ fn persist_exact_owner_heartbeat_locked(held: &mut HeldClaimsPersist, now: u64) 
         store.commit(revision, next)?;
     }
     validate_existing_authenticated_claims_snapshot(store.current())?;
+    finalize_legacy_retirement::<ClaimsSnapshotSpec>(
+        &held.repo_path,
+        "claims",
+        "claims.json",
+        LEGACY_RETIREMENT_DOMAIN,
+        store.identity(),
+        store.current().generation,
+        &|| held.state.verify_lock(&held.lock),
+    )?;
     held.frozen = store.current().value.clone();
     held.state.verify_lock(&held.lock)?;
     drop(store);

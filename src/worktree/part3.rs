@@ -580,8 +580,15 @@ impl ManagedWorktreeRegistryStore {
             crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
                 .require_runtime()?;
         }
+        let legacy_state_root = repository.common_dir.join("maco").join("state");
         let (state_root, context) =
-            crate::repository_state::open_shared_control(&repository.common_dir, true)?;
+            crate::repository_state::open_shared_control(&repository.common_dir, true)
+                .with_context(|| {
+                    format!(
+                        "cannot safely open managed worktree state directory {}; refusing symbolic links and non-directory paths",
+                        legacy_state_root.display()
+                    )
+                })?;
         // Recheck after opening to preserve the gate if selection changes.
         if let Some(context) = &context {
             context.require_runtime()?;
