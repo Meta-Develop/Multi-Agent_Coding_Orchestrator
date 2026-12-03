@@ -137,6 +137,8 @@ pub enum ModelAccessBasis {
 pub struct ModelCatalogProvenance {
     pub source_kind: ModelCatalogSourceKind,
     pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
     pub stale: bool,
     pub principal_binding: Option<SelectedAccountBinding>,
     pub access_basis: Option<ModelAccessBasis>,
@@ -315,6 +317,7 @@ mod tests {
         models.provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::ManagedHomeCache,
             fetched_at: None,
+            client_version: None,
             stale: true,
             principal_binding: None,
             access_basis: None,
@@ -349,6 +352,7 @@ mod tests {
             provenance: Some(ModelCatalogProvenance {
                 source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
                 fetched_at: Some("2026-10-03T00:00:00Z".into()),
+                client_version: None,
                 stale: false,
                 principal_binding: Some(binding.clone()),
                 access_basis: None,
@@ -380,6 +384,7 @@ mod tests {
             provenance: Some(ModelCatalogProvenance {
                 source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
                 fetched_at: Some("2026-10-03T00:00:00Z".into()),
+                client_version: None,
                 stale: false,
                 principal_binding: Some(SelectedAccountBinding {
                     provider_id: "runtime-cli".into(),

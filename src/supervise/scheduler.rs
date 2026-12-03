@@ -5049,6 +5049,7 @@ pub(super) fn install_selected_grok_review_fixture<'a>(
         provenance: Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some("2026-09-19T00:00:00Z".to_string()),
+            client_version: None,
             stale: false,
             principal_binding: Some(binding),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -5518,6 +5519,7 @@ fn install_concurrent_fixture_observations(
         provenance: Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some("2026-09-19T00:00:00Z".to_string()),
+            client_version: None,
             stale: false,
             principal_binding: Some(binding),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -7452,6 +7454,29 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
     // Before run preparation, provider reservation, or the external runner.
+    #[cfg(target_os = "linux")]
+    let _catalog_guard = {
+        #[cfg(test)]
+        let test_data_dir = CAM_OBSERVE_TEST_OVERRIDE.with(|slot| {
+            slot.borrow().as_ref().and_then(|harness| {
+                harness
+                    .registry
+                    .metadata_path()
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+        });
+        #[cfg(not(test))]
+        let test_data_dir: Option<PathBuf> = None;
+        let data_dir = test_data_dir
+            .or_else(|| project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
+            .context("catalog exclusion requires the managed account data directory")?;
+        crate::codex_catalog::RunCatalogGuard::acquire(
+            &data_dir,
+            &options.repo,
+            options.runtime != SupervisorRuntime::Fake,
+        )?
+    };
     // Launch still rechecks these conditions on the child workspace.
     // The evaluator opens without searching, so discover the worktree root the same way preparation does.
     if super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan) {
