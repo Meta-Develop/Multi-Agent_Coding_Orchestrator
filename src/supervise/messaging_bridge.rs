@@ -5,6 +5,13 @@
 //! An explicitly attached Worker inbox accepts durable intent, never execution authority.
 
 mod persistence;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::seed_base_worker_inbox_test_history;
+pub(crate) use persistence::{
+    migration_export, migration_import, migration_verify_source, MessagingMigrationHistory,
+};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::{seed_migration_test_history, verify_migration_test_history};
 pub(super) mod worker_request_ipc;
 pub(super) mod worker_requests;
 
@@ -603,7 +610,7 @@ pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
     Ok(())
 }
 
-pub(crate) fn with_supervisor_messaging_session<T>(
+pub(super) fn with_supervisor_messaging_session<T>(
     run_directory: &Path,
     operation: impl FnOnce(&SupervisorMessagingSessionFactory) -> Result<T>,
 ) -> Result<T> {

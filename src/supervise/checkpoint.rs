@@ -1084,6 +1084,14 @@ pub(super) fn authenticated_child_dispatch_started(repo: &Path, run_id: &RunId) 
         .any(|record| record.phase == PHASE_CHILD_DISPATCH_STARTED))
 }
 
+pub(crate) fn validate_supervisor_checkpoint_migration(
+    records: &[JournalRecord],
+    instance_id: &str,
+) -> Result<()> {
+    let run_id = RunId::new(instance_id)?;
+    analyze_checkpoint_records(records, &run_id).map(|_| ())
+}
+
 fn analyze_checkpoint_records(
     records: &[JournalRecord],
     run_id: &RunId,

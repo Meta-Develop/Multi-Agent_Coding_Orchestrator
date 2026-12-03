@@ -24,7 +24,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
 };
 
 use super::persistence::{MESSAGING_ROOT_LOCK, MESSAGING_STATE_NAMESPACE};
@@ -50,6 +50,412 @@ use crate::{
 const MAX_ID_BYTES: usize = 128;
 const MAX_WORKERS: usize = 256;
 const DOMAIN: AuthenticationDomain = AuthenticationDomain::new(b"MACO\0worker-request-inbox\0v1\0");
+const LOCATOR_DOMAIN: AuthenticationDomain =
+    AuthenticationDomain::new(b"MACO\0worker-request-inbox-locator\0v1\0");
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxBindingWire {
+    state_instance: String,
+    run: String,
+    parent: String,
+    attempt: usize,
+    generation: String,
+    workers: BTreeSet<String>,
+}
+
+impl InboxBindingWire {
+    fn into_binding(self) -> WorkerRequestBinding {
+        WorkerRequestBinding {
+            state_instance: self.state_instance,
+            run: self.run,
+            parent: self.parent,
+            attempt: self.attempt,
+            generation: self.generation,
+            workers: self.workers,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InboxLocator {
+    repository: RepositoryAuthBinding,
+    binding: InboxBindingWire,
+    mac: crate::artifacts::state_auth::AuthenticationTag,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct InboxMigrationHistory {
+    inboxes: Vec<MigratedInbox>,
+}
+
+#[derive(Serialize)]
+struct MigratedInbox {
+    binding: WorkerRequestBinding,
+    events: Vec<StoreEvent>,
+    #[serde(skip)]
+    _source_lock: MessagingStore,
+}
+
+fn binding_wire(binding: &WorkerRequestBinding) -> InboxBindingWire {
+    InboxBindingWire {
+        state_instance: binding.state_instance.clone(),
+        run: binding.run.clone(),
+        parent: binding.parent.clone(),
+        attempt: binding.attempt,
+        generation: binding.generation.clone(),
+        workers: binding.workers.clone(),
+    }
+}
+
+fn inbox_key(
+    auth: &RepositoryAuthenticator,
+    binding: &WorkerRequestBinding,
+) -> Result<StoreIntegrityKey> {
+    let tag = auth.sign(DOMAIN, &serde_json::to_vec(binding)?)?;
+    let mut key = [0_u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&tag.as_str()[index * 2..index * 2 + 2], 16)?;
+    }
+    Ok(StoreIntegrityKey::new(key))
+}
+
+fn locator_bytes(
+    auth: &RepositoryAuthenticator,
+    binding: &WorkerRequestBinding,
+) -> Result<Vec<u8>> {
+    let binding = binding_wire(binding);
+    let repository = auth.binding().clone();
+    let mac = auth.sign(
+        LOCATOR_DOMAIN,
+        &serde_json::to_vec(&(&repository, &binding))?,
+    )?;
+    Ok(serde_json::to_vec(&InboxLocator {
+        repository,
+        binding,
+        mac,
+    })?)
+}
+
+fn persist_locator(
+    root: &SafeRoot,
+    auth: &RepositoryAuthenticator,
+    binding: &WorkerRequestBinding,
+) -> Result<()> {
+    let name = format!("{}.binding.json", binding.identity()?);
+    let bytes = locator_bytes(auth, binding)?;
+    crate::safe_state::AtomicStateWriter::scavenge_direct_temps(root, &name)?;
+    if root.direct_child_exists(&name)? {
+        if BoundedRegularReader::read_direct(root, &name, 128 * 1024)? != bytes {
+            bail!("worker inbox signed locator differs from its authenticated binding");
+        }
+    } else {
+        crate::safe_state::AtomicStateWriter::write_direct_fenced(root, &name, &bytes, || {
+            auth.verify()
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn is_inbox_entry(name: &str) -> bool {
+    name.strip_prefix("worker-inbox-").is_some_and(|suffix| {
+        let Some((digest, extension)) = suffix.split_once('.') else {
+            return false;
+        };
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && matches!(extension, "binding.json" | "jsonl" | "jsonl.tail-anchor")
+    })
+}
+
+pub(super) fn migration_export(
+    auth: &RepositoryAuthenticator,
+    sessions: &BTreeMap<String, crate::hierarchy_ledger::HierarchyLedgerSnapshot>,
+    binding_paths: &[std::path::PathBuf],
+) -> Result<InboxMigrationHistory> {
+    if binding_paths.len() > 4096 {
+        bail!("worker inbox migration exceeds its original-binding input bound");
+    }
+    let root = SafeRoot::open_existing(auth.state_root().direct_child(MESSAGING_STATE_NAMESPACE)?)?;
+    let mut remaining = BTreeSet::new();
+    let mut locators = Vec::new();
+    for name in root.direct_child_names_bounded(16384)? {
+        let name = name
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid worker inbox filename"))?;
+        if is_inbox_entry(&name) {
+            if name.ends_with(".binding.json") {
+                locators.push(name.clone());
+            }
+            remaining.insert(name);
+        }
+    }
+    let mut bindings = BTreeMap::new();
+    for name in locators {
+        let bytes = BoundedRegularReader::read_direct(&root, &name, 128 * 1024)?;
+        let locator: InboxLocator = serde_json::from_slice(&bytes)?;
+        if bytes != serde_json::to_vec(&locator)? {
+            bail!("noncanonical worker inbox locator");
+        }
+        auth.verify_repository_binding(&locator.repository)?;
+        auth.verify_tag(
+            LOCATOR_DOMAIN,
+            &serde_json::to_vec(&(&locator.repository, &locator.binding))?,
+            &locator.mac,
+        )?;
+        let binding = locator.binding.into_binding();
+        let identity = binding.identity()?;
+        if name != format!("{identity}.binding.json") {
+            bail!("worker inbox locator names a different instance");
+        }
+        bindings.insert(identity, binding);
+    }
+    // Base-format journals contain no recoverable binding preimage. Explicit
+    // original bindings are untrusted locators, never a replacement for the
+    // repository-derived journal key, authenticated chain, or tail anchor.
+    // Export is read-only: do not create locators or append recovery events.
+    for path in binding_paths {
+        let wire: InboxBindingWire =
+            serde_json::from_slice(&BoundedRegularReader::read(path, 128 * 1024)?)?;
+        let binding = wire.into_binding();
+        let identity = binding.identity()?;
+        if !remaining.contains(&format!("{identity}.jsonl")) {
+            bail!("original worker inbox binding has no matching source journal");
+        }
+        match bindings.entry(identity) {
+            Entry::Occupied(previous) => {
+                if previous.get() != &binding {
+                    bail!("original worker inbox binding differs from its signed locator");
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(binding);
+            }
+        }
+    }
+    let mut history = InboxMigrationHistory::default();
+    for (identity, binding) in bindings {
+        for id in [
+            &binding.state_instance,
+            &binding.run,
+            &binding.parent,
+            &binding.generation,
+        ] {
+            validate_id(id)?;
+        }
+        if binding.attempt == 0 || binding.workers.is_empty() || binding.workers.len() > MAX_WORKERS
+        {
+            bail!("invalid worker inbox migration binding");
+        }
+        for worker in &binding.workers {
+            validate_id(worker)?;
+        }
+        let hierarchy = sessions
+            .get(&binding.state_instance)
+            .context("worker inbox has no authenticated session")?;
+        if hierarchy.effective_categories.get(&binding.parent)
+            != Some(&RoleCategory::DelegatingCoordinator)
+            || binding.workers.iter().any(|worker| {
+                hierarchy.effective_categories.get(worker)
+                    != Some(&RoleCategory::NonDelegatingTerminalWorker)
+            })
+        {
+            bail!("worker inbox migration binding has foreign authority");
+        }
+        let file = format!("{identity}.jsonl");
+        let authority =
+            BTreeMap::from([(binding.parent.clone(), RoleCategory::DelegatingCoordinator)]);
+        let store = MessagingStore::open_migration_source(
+            &root.direct_child(&file)?,
+            &identity,
+            &authority,
+            &limits(),
+            inbox_key(auth, &binding)?,
+        )?;
+        let mut records = BTreeMap::new();
+        for event in store.events().iter().skip(1) {
+            let StoreEvent::MessageSent { envelope } = event else {
+                bail!("unexpected worker inbox migration event");
+            };
+            if envelope.sender_id != binding.parent
+                || envelope.address
+                    != (MessageAddress::Direct {
+                        recipient_id: binding.parent.clone(),
+                    })
+            {
+                bail!("worker inbox migration event has foreign authority");
+            }
+            let record: WorkerRequestRecord = serde_json::from_value(envelope.payload.clone())?;
+            validate_record(&binding, &records, &record)?;
+            records.insert(record.request_id.clone(), record);
+        }
+        remaining.remove(&format!("{identity}.binding.json"));
+        remaining.remove(&file);
+        remaining.remove(&format!("{file}.tail-anchor"));
+        history.inboxes.push(MigratedInbox {
+            binding,
+            events: store.events().to_vec(),
+            _source_lock: store,
+        });
+    }
+    if !remaining.is_empty() {
+        bail!("worker inbox history lacks its authenticated binding locator; supply its original binding with --worker-inbox-binding");
+    }
+    auth.verify_epoch()?;
+    Ok(history)
+}
+
+pub(super) fn migration_import(
+    auth: &RepositoryAuthenticator,
+    history: &InboxMigrationHistory,
+    instances: &BTreeMap<String, String>,
+) -> Result<()> {
+    let root = SafeRoot::open_existing(auth.state_root().direct_child(MESSAGING_STATE_NAMESPACE)?)?;
+    for inbox in &history.inboxes {
+        let mut binding = inbox.binding.clone();
+        binding.state_instance = instances
+            .get(&binding.state_instance)
+            .context("worker inbox target session missing")?
+            .clone();
+        let identity = binding.identity()?;
+        let mut events = inbox.events.clone();
+        let old_broker = match events.first() {
+            Some(StoreEvent::Created {
+                broker_instance_id, ..
+            }) => broker_instance_id.clone(),
+            _ => bail!("worker inbox migration lacks authenticated creation"),
+        };
+        let generation = old_broker
+            .rsplit_once('-')
+            .context("worker inbox broker has no generation")?
+            .1;
+        let broker = format!("{identity}-{generation}");
+        for event in &mut events {
+            match event {
+                StoreEvent::Created {
+                    broker_instance_id, ..
+                } => *broker_instance_id = broker.clone(),
+                StoreEvent::MessageSent { envelope } => {
+                    envelope.id = MessageId::new(format!("{broker}-{:020}", envelope.sequence))?;
+                }
+                _ => bail!("unexpected worker inbox migration event"),
+            }
+        }
+        persist_locator(&root, auth, &binding)?;
+        MessagingStore::migration_import(
+            &root.direct_child(format!("{identity}.jsonl"))?,
+            &events,
+            inbox_key(auth, &binding)?,
+        )?;
+    }
+    auth.verify_epoch()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn migration_test_binding(instance: &str) -> Result<WorkerRequestBinding> {
+    let parent: OrchestratorAssignment = serde_json::from_value(serde_json::json!({
+        "id": "coordinator", "phase": "execution", "role": "child_orchestrator",
+        "worker_assignments": [{"id": "worker", "role": "worker"}],
+    }))?;
+    WorkerRequestBinding::new(
+        instance,
+        &RunId::new("messaging-migration")?,
+        &parent,
+        1,
+        "migration-inbox",
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn write_base_format_test_history(
+    auth: &RepositoryAuthenticator,
+    binding: &WorkerRequestBinding,
+) -> Result<()> {
+    // Reproduce 76b33710's wire format directly, without the newer inbox
+    // constructor/recovery path (which would publish a signed locator).
+    let (root, root_lock) = inbox_root(auth, true)?;
+    let identity = binding.identity()?;
+    let broker = format!("{identity}-{}", random_identifier()?);
+    let tag = auth.sign(DOMAIN, &serde_json::to_vec(binding)?)?;
+    let mut key = [0_u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&tag.as_str()[index * 2..index * 2 + 2], 16)?;
+    }
+    let mut store = MessagingStore::create(
+        root.direct_child(format!("{identity}.jsonl"))?,
+        &broker,
+        BTreeMap::from([(binding.parent.clone(), RoleCategory::DelegatingCoordinator)]),
+        limits(),
+        StoreIntegrityKey::new(key),
+    )?;
+    for status in [WorkerRequestStatus::Queued, WorkerRequestStatus::Reserved] {
+        let sequence = store.events().len() as u64;
+        let envelope = MessageEnvelope::new(
+            MessageId::new(format!("{broker}-{sequence:020}"))?,
+            MessageAddress::Direct {
+                recipient_id: binding.parent.clone(),
+            },
+            binding.parent.clone(),
+            RoleCategory::DelegatingCoordinator,
+            sequence,
+            serde_json::to_value(WorkerRequestRecord {
+                request_id: "request".into(),
+                worker_id: "worker".into(),
+                status,
+            })?,
+            BTreeSet::from([binding.parent.clone()]),
+            &limits(),
+        )?;
+        store.append(StoreEvent::MessageSent { envelope })?;
+    }
+    assert!(!root.direct_child_exists(format!("{identity}.binding.json"))?);
+    root_lock.verify(auth.state_root())?;
+    auth.verify_epoch()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn seed_base_migration_test_history(
+    auth: &RepositoryAuthenticator,
+    instance: &str,
+    binding_path: &std::path::Path,
+) -> Result<()> {
+    let binding = migration_test_binding(instance)?;
+    write_base_format_test_history(auth, &binding)?;
+    std::fs::write(binding_path, serde_json::to_vec(&binding)?)?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn seed_migration_test_history(
+    auth: &RepositoryAuthenticator,
+    instance: &str,
+) -> Result<()> {
+    let mut inbox = WorkerRequestInbox::create(auth, migration_test_binding(instance)?)?;
+    inbox.submit("request", "worker")?;
+    inbox.transition("request", WorkerRequestStatus::Reserved)?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn verify_migration_test_history(
+    auth: &RepositoryAuthenticator,
+    instance: &str,
+) -> Result<()> {
+    let mut inbox = WorkerRequestInbox::recover(auth, migration_test_binding(instance)?)?;
+    assert!(inbox.requires_reconciliation());
+    assert_eq!(
+        inbox.status("request")?.status,
+        WorkerRequestStatus::RecoveryRequired
+    );
+    assert!(inbox.submit("request", "worker").is_err());
+    assert!(inbox
+        .transition("request", WorkerRequestStatus::Reserved)
+        .is_err());
+    Ok(())
+}
 
 pub(in crate::supervise) mod frozen;
 
@@ -254,6 +660,10 @@ impl<A: Borrow<RepositoryAuthenticator>> WorkerRequestInbox<A> {
             records.insert(record.request_id.clone(), record);
         }
         let journal_digest = journal_digest(&root, &file_name)?;
+        // An authenticated recovery with the original in-memory binding can
+        // establish the missing locator for pre-locator histories. Migration
+        // itself must never guess that authority from event payloads.
+        persist_locator(&root, auth, &binding)?;
         root_lock.verify(auth.state_root())?;
         Ok(Self {
             authenticator,
@@ -519,6 +929,126 @@ mod tests {
             .path()
             .join(MESSAGING_STATE_NAMESPACE)
             .join(format!("{}.jsonl", binding.identity().unwrap()))
+    }
+
+    #[test]
+    fn original_binding_input_authenticates_base_format_journal_without_creating_a_locator(
+    ) -> Result<()> {
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let repo = temp.path().join("repo");
+        git2::Repository::init(&repo)?;
+        let auth = repository_auth_writer(&repo)?.into_authenticator()?;
+        let original = binding();
+        write_base_format_test_history(&auth, &original)?;
+        let journal = path(&auth, &original);
+        let locator = journal.with_extension("binding.json");
+        let journal_bytes = std::fs::read(&journal)?;
+        let anchor = journal.with_extension("jsonl.tail-anchor");
+        let anchor_bytes = std::fs::read(&anchor)?;
+        let input = temp.path().join("original-binding.json");
+        let inputs = [input.clone()];
+        let hierarchy = crate::hierarchy_ledger::HierarchyLedgerSnapshot {
+            effective_categories: BTreeMap::from([
+                ("parent".into(), RoleCategory::DelegatingCoordinator),
+                ("worker".into(), RoleCategory::NonDelegatingTerminalWorker),
+                ("other".into(), RoleCategory::NonDelegatingTerminalWorker),
+            ]),
+            ..Default::default()
+        };
+        let sessions = BTreeMap::from([("instance".into(), hierarchy)]);
+        let mut wrong = original.clone();
+        wrong.workers.remove("other");
+        assert_eq!(wrong.identity()?, original.identity()?);
+        std::fs::write(&input, serde_json::to_vec(&wrong)?)?;
+        assert!(migration_export(&auth, &sessions, &inputs).is_err());
+        std::fs::write(&input, serde_json::to_vec(&original)?)?;
+        let history = migration_export(&auth, &sessions, &inputs)?;
+        assert_eq!(history.inboxes.len(), 1);
+        assert_eq!(history.inboxes[0].binding, original);
+        assert_eq!(history.inboxes[0].events.len(), 3);
+        assert!(!locator.exists());
+        assert_eq!(std::fs::read(&journal)?, journal_bytes);
+        assert_eq!(std::fs::read(&anchor)?, anchor_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rebinds_inbox_authority_preserves_recovery_fence_and_rejects_replay() -> Result<()>
+    {
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let source_repo = temp.path().join("source");
+        let target_repo = temp.path().join("target");
+        git2::Repository::init(&source_repo)?;
+        git2::Repository::init(&target_repo)?;
+        let source = repository_auth_writer(&source_repo)?.into_authenticator()?;
+        let target = repository_auth_writer(&target_repo)?.into_authenticator()?;
+        assert_ne!(source.binding().key_identity, target.binding().key_identity);
+        let binding = binding();
+        let mut inbox = WorkerRequestInbox::create(&source, binding.clone())?;
+        inbox.submit("request", "worker")?;
+        inbox.transition("request", WorkerRequestStatus::Reserved)?;
+        drop(inbox);
+        let source_path = path(&source, &binding);
+        let source_bytes = std::fs::read(&source_path)?;
+        let mut hierarchy = crate::hierarchy_ledger::HierarchyLedgerSnapshot::default();
+        hierarchy
+            .effective_categories
+            .insert("parent".into(), RoleCategory::DelegatingCoordinator);
+        for worker in ["worker", "other"] {
+            hierarchy
+                .effective_categories
+                .insert(worker.into(), RoleCategory::NonDelegatingTerminalWorker);
+        }
+        let sessions = BTreeMap::from([("instance".into(), hierarchy)]);
+        let history = migration_export(&source, &sessions, &[])?;
+        assert!(WorkerRequestInbox::recover(&source, binding.clone()).is_err());
+        SafeRoot::open_or_create(
+            target
+                .state_root()
+                .direct_child(MESSAGING_STATE_NAMESPACE)?,
+        )?;
+        let instances = BTreeMap::from([("instance".into(), "target-instance".into())]);
+        migration_import(&target, &history, &instances)?;
+        let mut target_binding = binding.clone();
+        target_binding.state_instance = "target-instance".into();
+        let target_path = path(&target, &target_binding);
+        let target_bytes = std::fs::read(&target_path)?;
+        assert_ne!(source_bytes, target_bytes);
+        std::fs::remove_file(target_path.with_extension("jsonl.tail-anchor"))?;
+        migration_import(&target, &history, &instances)?;
+        migration_import(&target, &history, &instances)?;
+        let inbox = WorkerRequestInbox::recover(&target, target_binding.clone())?;
+        assert!(inbox.requires_reconciliation());
+        assert_eq!(
+            inbox.status("request")?.status,
+            WorkerRequestStatus::RecoveryRequired
+        );
+        drop(inbox);
+        std::fs::write(&target_path, &source_bytes)?;
+        assert!(WorkerRequestInbox::recover(&target, target_binding).is_err());
+        assert!(migration_import(&target, &history, &instances).is_err());
+        drop(history);
+        let locator = source_path.with_extension("binding.json");
+        let locator_bytes = std::fs::read(&locator)?;
+        std::fs::write(&locator, b"tampered")?;
+        assert!(migration_export(&source, &sessions, &[]).is_err());
+        std::fs::remove_file(&locator)?;
+        assert!(migration_export(&source, &sessions, &[]).is_err());
+        let mut wrong_binding = binding.clone();
+        wrong_binding.workers.remove("other");
+        assert!(WorkerRequestInbox::recover(&source, wrong_binding).is_err());
+        assert!(!locator.exists());
+        assert_eq!(std::fs::read(&source_path)?, source_bytes);
+        // Only an authenticated typed recovery with the original binding may
+        // establish evidence missing from histories written before locators.
+        drop(WorkerRequestInbox::recover(&source, binding)?);
+        assert_eq!(std::fs::read(&locator)?, locator_bytes);
+        migration_export(&source, &sessions, &[])?;
+        Ok(())
     }
 
     #[test]

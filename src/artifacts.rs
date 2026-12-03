@@ -643,9 +643,19 @@ pub(crate) fn validate_repository_authenticated_state(
 fn repository_authenticator_key_only_for(
     repository: &ArtifactRepository,
 ) -> Result<RepositoryAuthenticator> {
-    let authenticator = RepositoryAuthenticator::open_existing(&repository.common_dir)?;
+    let repo = reopen_bound_artifact_repository(repository)?;
+    let authenticator = RepositoryAuthenticator::open_existing_for_repository(&repo)?;
     authenticator.verify()?;
+    reopen_bound_artifact_repository(repository)?;
     Ok(authenticator)
+}
+
+fn reopen_bound_artifact_repository(repository: &ArtifactRepository) -> Result<Repository> {
+    let repo = crate::git_repository::open(&repository.worktree)?;
+    if artifact_repository_from_open(&repo)?.binding != repository.binding {
+        bail!("artifact repository binding changed before authentication access");
+    }
+    Ok(repo)
 }
 
 fn validate_repository_authenticated_state_for(
@@ -658,7 +668,8 @@ fn validate_repository_authenticated_state_for(
 }
 
 fn open_artifact_auth_writer(repository: &ArtifactRepository) -> Result<RepositoryAuthWriter> {
-    let writer = RepositoryAuthWriter::open_or_create(&repository.common_dir, |state_root| {
+    let repo = reopen_bound_artifact_repository(repository)?;
+    let writer = RepositoryAuthWriter::open_or_create_for_repository(&repo, |state_root| {
         if scan_registered_finalization_markers(repository, None)? > 0 {
             bail!(
                 "repository authentication key is missing while an existing final marker is present; refusing to establish a replacement key epoch"
@@ -674,6 +685,7 @@ fn open_artifact_auth_writer(repository: &ArtifactRepository) -> Result<Reposito
     writer.verify()?;
     scan_registered_finalization_markers(repository, Some(writer.authenticator()))?;
     writer.verify()?;
+    reopen_bound_artifact_repository(repository)?;
     Ok(writer)
 }
 
@@ -1676,7 +1688,7 @@ impl ArtifactRunReader {
             bail!("artifact finalization checksum mismatch");
         }
         validate_finalization(&finalization)?;
-        let mac_key = RepositoryAuthenticator::open_existing(&repository.common_dir)?;
+        let mac_key = repository_authenticator_key_only_for(&repository)?;
         mac_key.verify_epoch()?;
         if finalization.mac_key_id != mac_key.binding().repository_id
             || finalization.mac_key_identity != mac_key.binding().key_identity
@@ -2852,9 +2864,23 @@ fn scan_registered_finalization_markers(
     repository: &ArtifactRepository,
     key: Option<&RepositoryAuthenticator>,
 ) -> Result<usize> {
-    let mut entries = 0usize;
-    let mut markers = 0usize;
+    let markers = registered_finalization_markers(repository)?;
     let mut marker_bytes = 0u64;
+    if let Some(key) = key {
+        for (registered, family, run) in &markers {
+            let finalization = read_finalization_marker(run, &mut marker_bytes)?;
+            verify_finalization_marker_key_binding(registered, *family, &finalization, key)?;
+            run.verify()?;
+        }
+    }
+    Ok(markers.len())
+}
+
+fn registered_finalization_markers(
+    repository: &ArtifactRepository,
+) -> Result<Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>> {
+    let mut entries = 0usize;
+    let mut markers = Vec::new();
     for registered in registered_artifact_repositories(repository)? {
         for family in [
             RunArtifactFamily::Autopilot,
@@ -2886,23 +2912,14 @@ fn scan_registered_finalization_markers(
                         &registered,
                         family,
                         &quarantine,
-                        key,
                         &mut entries,
                         &mut markers,
-                        &mut marker_bytes,
                     )?;
                     continue;
                 }
                 let run = root.bind_existing_managed_direct_child_directory(&name)?;
                 let run = SafeRoot::open_existing(run.path())?;
-                observe_finalization_marker(
-                    &registered,
-                    family,
-                    &run,
-                    key,
-                    &mut markers,
-                    &mut marker_bytes,
-                )?;
+                observe_finalization_marker(&registered, family, &run, &mut markers)?;
             }
             root.verify()?;
         }
@@ -2914,10 +2931,8 @@ fn scan_markers_in_quarantine(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
     quarantine: &SafeRoot,
-    key: Option<&RepositoryAuthenticator>,
     entries: &mut usize,
-    markers: &mut usize,
-    marker_bytes: &mut u64,
+    markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
 ) -> Result<()> {
     quarantine.verify()?;
     for entry in fs::read_dir(quarantine.path()).with_context(|| {
@@ -2930,7 +2945,7 @@ fn scan_markers_in_quarantine(
         let entry = entry.context("failed to inspect quarantined artifact run")?;
         let run = quarantine.bind_existing_managed_direct_child_directory(entry.file_name())?;
         let run = SafeRoot::open_existing(run.path())?;
-        observe_finalization_marker(repository, family, &run, key, markers, marker_bytes)?;
+        observe_finalization_marker(repository, family, &run, markers)?;
     }
     quarantine.verify()?;
     Ok(())
@@ -2950,29 +2965,19 @@ fn observe_finalization_marker(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
     run: &SafeRoot,
-    key: Option<&RepositoryAuthenticator>,
-    markers: &mut usize,
-    marker_bytes: &mut u64,
+    markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
 ) -> Result<()> {
     if !run.direct_child_exists(FINALIZATION_MARKER)? {
         return Ok(());
     }
-    *markers = markers
-        .checked_add(1)
-        .context("artifact finalization marker count overflow")?;
-    if let Some(key) = key {
-        verify_finalization_marker_key_binding(repository, family, run, key, marker_bytes)?;
-    }
+    markers.push((repository.clone(), family, run.clone()));
     Ok(())
 }
 
-fn verify_finalization_marker_key_binding(
-    repository: &ArtifactRepository,
-    family: RunArtifactFamily,
+fn read_finalization_marker(
     run: &SafeRoot,
-    key: &RepositoryAuthenticator,
     marker_bytes: &mut u64,
-) -> Result<()> {
+) -> Result<ArtifactFinalization> {
     ensure_private_regular_file(&run.path().join(FINALIZATION_MARKER))?;
     let marker =
         BoundedRegularReader::read_direct(run, FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)?;
@@ -2985,8 +2990,16 @@ fn verify_finalization_marker_key_binding(
             MAX_MARKER_SCAN_TOTAL_BYTES
         );
     }
-    let finalization: ArtifactFinalization = serde_json::from_slice(&marker)
-        .context("failed to parse existing artifact finalization marker during key validation")?;
+    serde_json::from_slice(&marker)
+        .context("failed to parse existing artifact finalization marker during key validation")
+}
+
+fn verify_finalization_marker_key_binding(
+    repository: &ArtifactRepository,
+    family: RunArtifactFamily,
+    finalization: &ArtifactFinalization,
+    key: &RepositoryAuthenticator,
+) -> Result<()> {
     if finalization.version != ARTIFACT_FORMAT_VERSION {
         bail!(
             "existing artifact finalization marker has unsupported version {}",
@@ -2996,17 +3009,110 @@ fn verify_finalization_marker_key_binding(
     if finalization.repository != repository.binding || finalization.family != family {
         bail!("existing artifact finalization marker has the wrong repository/family binding");
     }
-    if finalization.checksum != finalization_checksum(&finalization)? {
+    if finalization.checksum != finalization_checksum(finalization)? {
         bail!("existing artifact finalization marker checksum mismatch");
     }
-    validate_finalization(&finalization)?;
+    validate_finalization(finalization)?;
     if finalization.mac_key_id != key.binding().repository_id
         || finalization.mac_key_identity != key.binding().key_identity
     {
         bail!("artifact finalization MAC key does not match existing marker binding");
     }
-    verify_finalization_hmac(key, &finalization)?;
-    run.verify()
+    verify_finalization_hmac(key, finalization)
+}
+
+/// Offline migration retains these existing run locks through source retirement
+/// and completion. Each atomic replacement is independently authenticated, so a
+/// crash may leave a mixture of source and pinned-target markers, never an
+/// unauthenticated intermediate format. No normal reader accepts both epochs.
+pub(crate) fn migrate_finalization_markers(
+    repo: &Path,
+    source: Option<&RepositoryAuthenticator>,
+    target: &RepositoryAuthenticator,
+    mut after_rebind: impl FnMut() -> Result<()>,
+) -> Result<Vec<(SafeRoot, state_auth::BoundStateLock)>> {
+    with_verified_migration_finalization_markers(
+        repo,
+        source,
+        Some(target),
+        |finalization, key, root, run, lock| {
+            // Only scavenge this writer's residue with its existing lock held.
+            AtomicStateWriter::scavenge_direct_temps(run, FINALIZATION_MARKER)?;
+            if key.binding() != target.binding() {
+                finalization.mac_key_id = target.binding().repository_id.clone();
+                finalization.mac_key_identity = target.binding().key_identity.clone();
+                finalization.checksum = finalization_checksum(finalization)?;
+                finalization.hmac_sha256 = finalization_hmac(target, finalization)?;
+                let mut bytes = serde_json::to_vec_pretty(finalization)?;
+                bytes.push(b'\n');
+                if bytes.len() as u64 > MAX_FINALIZATION_BYTES {
+                    bail!("migrated artifact finalization marker exceeds its bounded size");
+                }
+                AtomicStateWriter::write_direct_fenced(run, FINALIZATION_MARKER, &bytes, || {
+                    lock.verify(run)?;
+                    root.verify()?;
+                    key.verify_epoch()?;
+                    target.verify_epoch()
+                })?;
+                after_rebind()?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Verify either pinned epoch using existing files and locks only. Supplying a
+/// target authenticator here never authorizes rewriting or scavenging markers.
+pub(crate) fn verify_migration_finalization_markers(
+    repo: &Path,
+    source: Option<&RepositoryAuthenticator>,
+    target: Option<&RepositoryAuthenticator>,
+) -> Result<()> {
+    with_verified_migration_finalization_markers(repo, source, target, |_, _, _, _, _| Ok(()))?;
+    Ok(())
+}
+
+fn with_verified_migration_finalization_markers(
+    repo: &Path,
+    source: Option<&RepositoryAuthenticator>,
+    target: Option<&RepositoryAuthenticator>,
+    mut with_verified: impl FnMut(
+        &mut ArtifactFinalization,
+        &RepositoryAuthenticator,
+        &SafeRoot,
+        &SafeRoot,
+        &state_auth::BoundStateLock,
+    ) -> Result<()>,
+) -> Result<Vec<(SafeRoot, state_auth::BoundStateLock)>> {
+    let repository = discover_artifact_repository(repo)?;
+    for auth in [source, target].into_iter().flatten() {
+        auth.verify_epoch()?;
+    }
+    let mut locks = Vec::new();
+    let mut marker_bytes = 0;
+    for (registered, family, run) in registered_finalization_markers(&repository)? {
+        let lock = state_auth::BoundStateLock::try_acquire_existing_exclusive(&run, RUN_LOCK_FILE)?;
+        let mut finalization = read_finalization_marker(&run, &mut marker_bytes)?;
+        let key = [target, source]
+            .into_iter()
+            .flatten()
+            .find(|key| {
+                finalization.mac_key_id == key.binding().repository_id
+                    && finalization.mac_key_identity == key.binding().key_identity
+            })
+            .context("artifact finalization does not belong to either pinned migration epoch")?;
+        verify_finalization_marker_key_binding(&registered, family, &finalization, key)?;
+        let root = open_existing_run_root(&registered, family)?;
+        verify_writer_evidence(&finalization.writer_evidence, &root, &run)?;
+        with_verified(&mut finalization, key, &root, &run, &lock)?;
+        lock.verify(&run)?;
+        locks.push((run, lock));
+    }
+    for auth in [source, target].into_iter().flatten() {
+        auth.verify_epoch()?;
+    }
+    reopen_bound_artifact_repository(&repository)?;
+    Ok(locks)
 }
 
 fn registered_artifact_repositories(
@@ -3155,6 +3261,9 @@ fn open_or_create_run_root(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
 ) -> Result<SafeRoot> {
+    // Artifact locks and finalization markers still accompany the payload.
+    let selection = crate::repository_state::control_selection(&repository.common_dir)?;
+    crate::repository_state::ensure_legacy_allowed(&repository.common_dir, selection.as_ref())?;
     let path = repository.worktree.join(family.run_root());
     match fs::symlink_metadata(&path) {
         Ok(_) => SafeRoot::open_existing(&path).with_context(|| {

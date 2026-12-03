@@ -16,7 +16,7 @@ use crate::{
         ProcessSpec, Shell, SideEffectConfinementProfile, StdinMode, StrictOfflineWorkspaceProfile,
         WorkspaceAccess,
     },
-    safe_state::BoundedRegularReader,
+    safe_state::{BoundedRegularReader, SafeRoot},
     secure_output::{ReservedOutputFile, SecureOutputRoot},
     semantic_coord::{
         SemanticConflict, SemanticCoordinationReport, SemanticIntent, SemanticIntentRequest,

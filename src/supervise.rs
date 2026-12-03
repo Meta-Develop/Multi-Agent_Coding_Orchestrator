@@ -346,7 +346,7 @@ pub(crate) use runtime_executables::{
     bind_resume as bind_frozen_runtime_executables_for_run, require_only_runtime_binding,
 };
 
-mod messaging_bridge;
+pub(crate) mod messaging_bridge;
 
 pub(crate) mod cam_authority_child_env;
 
@@ -466,6 +466,7 @@ mod journal_command;
 use journal::*;
 
 mod checkpoint;
+pub(crate) use checkpoint::validate_supervisor_checkpoint_migration;
 use checkpoint::*;
 
 mod acceptance;

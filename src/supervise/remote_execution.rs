@@ -10,6 +10,7 @@ use crate::{
         InputManifest, LaunchSpec, Nonce, OutputPolicy, SshTransport, SupervisedAttemptId,
         SupervisedCheckpoint, SupervisedEvent, SupervisedSshExecutor, TerminationPolicy,
     },
+    safe_state::SafeRoot,
     state_journal::{AuthenticatedStateJournal, JournalSpec},
 };
 use std::{num::NonZeroU32, time::Instant};
@@ -229,6 +230,309 @@ impl JournalSpec for RemoteJournalSpec {
     const MAX_INSTANCE_ID_BYTES: usize = 128;
 }
 type RemoteJournal = AuthenticatedStateJournal<RemoteJournalSpec>;
+
+/// Source-authenticated SSH recovery histories, pinned by the migration intent.
+#[derive(Default, Serialize)]
+pub(crate) struct SshMigrationHistory {
+    instances: BTreeMap<String, Vec<crate::state_journal::MigratedJournalRecord>>,
+}
+
+pub(crate) fn migration_export(
+    authenticator: &crate::artifacts::state_auth::RepositoryAuthenticator,
+) -> Result<SshMigrationHistory> {
+    let root = SafeRoot::open_existing(
+        authenticator
+            .state_root()
+            .direct_child(RemoteJournalSpec::ROOT_NAME)?,
+    )?;
+    let mut history = SshMigrationHistory::default();
+    for name in root.direct_child_names_bounded(4096)? {
+        let name = name
+            .into_string()
+            .map_err(|_| anyhow!("invalid SSH history name"))?;
+        if name == RemoteJournalSpec::ROOT_LOCK_NAME {
+            continue;
+        }
+        root.bind_existing_direct_child_directory(&name)?;
+        let records = RemoteJournal::migration_export(
+            crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_source(
+                authenticator.common_dir(),
+                authenticator.state_root().path(),
+            )?,
+            &name,
+        )?;
+        validate_migration_history(&name, &records)?;
+        history.instances.insert(name, records);
+    }
+    authenticator.verify_epoch()?;
+    Ok(history)
+}
+
+pub(crate) fn migration_import(
+    context: &Arc<crate::repository_state::RepositoryStateContext>,
+    history: &SshMigrationHistory,
+) -> Result<()> {
+    for (instance, records) in &history.instances {
+        validate_migration_history(instance, records)?;
+        RemoteJournal::migration_import(
+            crate::artifacts::state_auth::RepositoryAuthenticator::open_migration_context(
+                Arc::clone(context),
+            )?,
+            instance,
+            records,
+        )?;
+    }
+    context.revalidate()
+}
+
+fn validate_migration_history(
+    instance: &str,
+    records: &[crate::state_journal::MigratedJournalRecord],
+) -> Result<()> {
+    let first = records
+        .first()
+        .context("SSH history has no initial intent")?;
+    if first.phase != "intent" || first.subject.is_some() {
+        bail!("SSH history has an invalid initial intent");
+    }
+    let intent: Intent = serde_json::from_value(first.payload.clone())?;
+    if instance != crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&intent.identity)?)
+    {
+        bail!("SSH history identity differs from its authenticated instance");
+    }
+    intent.termination.policy()?;
+    if intent.checkpoint.binding.run_id.as_str() != intent.identity.run_id
+        || intent.checkpoint.binding.assignment_id.as_str()
+            != intent
+                .identity
+                .worker_id
+                .as_deref()
+                .unwrap_or(&intent.identity.assignment_id)
+        || intent.checkpoint.binding.attempt != intent.identity.attempt
+    {
+        bail!("SSH intent checkpoint differs from its signed dispatch identity");
+    }
+    crate::external_agent::executor::Digest::new(intent.command_digest.clone())?;
+    if intent.selection.ssh_target().is_none() {
+        bail!("SSH history has no SSH target");
+    }
+    let mut chunks = Vec::new();
+    let mut chunk_count = 0_usize;
+    let mut collection_digest = None;
+    let mut collection_workspace = None;
+    let mut imported = false;
+    let mut recaptured = false;
+    for record in &records[1..] {
+        if record.subject.is_some() {
+            bail!("SSH history has an unexpected subject");
+        }
+        let checkpoint = match record.phase.as_str() {
+            "before_effect" | "receipt" | "not_started" => {
+                Some(serde_json::from_value::<Progress>(record.payload.clone())?.checkpoint)
+            }
+            "collection_started" => {
+                if record.payload != json!({}) {
+                    bail!("SSH collection start is malformed");
+                }
+                chunks.clear();
+                chunk_count = 0;
+                collection_digest = None;
+                collection_workspace = None;
+                None
+            }
+            "collection_chunk" => {
+                let chunk: Vec<u8> = serde_json::from_value(record.payload.clone())?;
+                if chunks.len().saturating_add(chunk.len())
+                    > RemoteJournalSpec::MAX_TOTAL_BYTES as usize
+                {
+                    bail!("SSH collection exceeds its migration bound");
+                }
+                chunks.extend_from_slice(&chunk);
+                chunk_count += 1;
+                None
+            }
+            "collection_committed" => {
+                let commit: CollectionCommit = serde_json::from_value(record.payload.clone())?;
+                if commit.chunks != chunk_count
+                    || commit.digest != crate::artifacts::state_auth::sha256_hex(&chunks)
+                {
+                    bail!("SSH collection differs from its authenticated commit");
+                }
+                let _: DurableCollection = serde_json::from_slice(&chunks)?;
+                collection_digest = Some(commit.digest);
+                collection_workspace = Some(
+                    commit
+                        .checkpoint
+                        .migration_collected_workspace()
+                        .context("SSH committed collection lacks a collected checkpoint")?
+                        .clone(),
+                );
+                Some(commit.checkpoint)
+            }
+            "before_import"
+            | "candidate_imported"
+            | "candidate_recaptured"
+            | "before_cleanup"
+            | "cleanup_uncertain"
+            | "cleanup_receipt" => {
+                let digest = match record.phase.as_str() {
+                    "cleanup_receipt" => {
+                        let receipt: MigratedCleanupReceipt =
+                            serde_json::from_value(record.payload.clone())?;
+                        if Some(&receipt.workspace) != collection_workspace.as_ref() {
+                            bail!("SSH cleanup receipt changes its committed workspace");
+                        }
+                        receipt.collection_digest
+                    }
+                    "cleanup_uncertain" => {
+                        serde_json::from_value::<MigratedCleanupUncertain>(record.payload.clone())?
+                            .collection_digest
+                    }
+                    _ => {
+                        serde_json::from_value::<MigratedCollectionBarrier>(record.payload.clone())?
+                            .collection_digest
+                    }
+                };
+                if Some(digest) != collection_digest {
+                    bail!("SSH history barrier has no authenticated collection");
+                }
+                if record.phase == "candidate_imported" {
+                    imported = true;
+                }
+                if !matches!(
+                    record.phase.as_str(),
+                    "before_import" | "candidate_imported"
+                ) && !imported
+                {
+                    bail!("SSH history recapture precedes import");
+                }
+                if record.phase == "candidate_recaptured" {
+                    recaptured = true;
+                }
+                if matches!(
+                    record.phase.as_str(),
+                    "before_cleanup" | "cleanup_uncertain" | "cleanup_receipt"
+                ) && !recaptured
+                {
+                    bail!("SSH history cleanup precedes recapture");
+                }
+                None
+            }
+            phase => bail!("unknown SSH migration phase: {phase}"),
+        };
+        if checkpoint
+            .is_some_and(|checkpoint| !checkpoint.migration_matches_reference(&intent.checkpoint))
+        {
+            bail!("SSH history checkpoint changes its signed attempt reference");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigratedCollectionBarrier {
+    collection_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigratedCleanupUncertain {
+    collection_digest: String,
+    #[serde(rename = "receipt")]
+    _receipt: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigratedCleanupReceipt {
+    collection_digest: String,
+    #[serde(rename = "key")]
+    _key: crate::external_agent::executor::IdempotencyKey,
+    workspace: crate::external_agent::executor::WorkspaceId,
+    #[serde(rename = "receipt")]
+    _receipt: String,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
+    let identity = SshDispatchIdentity {
+        run_id: "ssh-migration".into(),
+        assignment_id: "assignment".into(),
+        worker_id: None,
+        attempt: NonZeroU32::new(1).context("nonzero attempt")?,
+    };
+    let instance = crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&identity)?);
+    let checkpoint: SupervisedCheckpoint = serde_json::from_value(json!({
+        "binding": {"run_id": "ssh-migration", "assignment_id": "assignment", "attempt": 1, "nonce": "migration-nonce"},
+        "stage_key": "0".repeat(64), "state": "Prepared",
+    }))?;
+    let selection = ExecutorSelection::ssh(serde_json::from_value(json!({
+        "host_id": "migration-host", "endpoint": "migration.invalid", "user": "runner", "port": 22,
+        "helper": "/opt/helper", "root": "/srv/workspaces",
+    }))?);
+    let mut journal = RemoteJournal::open_or_initialize(
+        repository_auth_writer(repo)?.into_authenticator()?,
+        &instance,
+    )?;
+    append_remote(
+        &mut journal,
+        "intent",
+        None,
+        &Intent {
+            identity,
+            selection,
+            command_digest: "1".repeat(64),
+            scopes: vec![PathBuf::from("src")],
+            checkpoint: checkpoint.clone(),
+            termination: DurableTermination {
+                term_grace_ms: 100,
+                kill_wait_ms: 100,
+            },
+        },
+    )?;
+    append_remote(
+        &mut journal,
+        "before_effect",
+        None,
+        &Progress {
+            checkpoint,
+            receipt: "intent".into(),
+            cancelled: false,
+        },
+    )?;
+    Ok(journal
+        .root()
+        .direct_child(&instance)?
+        .join("00000000000000000001.json"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn verify_migration_test_history(repo: &Path) -> Result<()> {
+    let auth = crate::artifacts::repository_authenticator_key_only(repo)?;
+    let root = SafeRoot::open_existing(
+        auth.state_root()
+            .direct_child(RemoteJournalSpec::ROOT_NAME)?,
+    )?;
+    let mut count = 0;
+    for name in root.direct_child_names_bounded(4096)? {
+        if name == RemoteJournalSpec::ROOT_LOCK_NAME {
+            continue;
+        }
+        let name = name
+            .into_string()
+            .map_err(|_| anyhow!("invalid SSH test instance"))?;
+        let journal = RemoteJournal::open_instance_read_only(
+            crate::artifacts::repository_authenticator_key_only(repo)?,
+            &name,
+        )?;
+        assert_eq!(journal.records().len(), 2);
+        assert_eq!(journal.records()[0].phase, "intent");
+        count += 1;
+    }
+    assert_eq!(count, 1);
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

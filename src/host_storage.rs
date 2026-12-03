@@ -1,4 +1,4 @@
-//! Bounded, read-only storage observations. No readiness probes or state stores are opened.
+//! Bounded, read-only storage observations. No readiness probes or state stores are created.
 
 // Linux collectors are exercised through portable fixtures on other targets.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -118,6 +118,9 @@ struct StateLocation {
     #[serde(serialize_with = "serialize_opt_path")]
     external_state_path: Option<PathBuf>,
     authoritative_on_drvfs: Option<bool>,
+    legacy_state: Location,
+    binding_status: &'static str,
+    binding_error: Option<String>,
 }
 #[derive(Debug, Clone, Serialize)]
 struct ModeObservation {
@@ -1220,6 +1223,56 @@ fn posix_mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
 }
 
+fn inspect_state_location(repo: &Path, common: &Path, mounts: &[Mount]) -> StateLocation {
+    let legacy_state = location(&common.join("maco/state"), mounts);
+    let mut state = StateLocation {
+        location: legacy_state.clone(),
+        selection: "repository_local",
+        external_state_path: None,
+        authoritative_on_drvfs: None,
+        legacy_state,
+        binding_status: "not_configured",
+        binding_error: None,
+    };
+    let validation = (|| -> anyhow::Result<()> {
+        let Some(selection) = crate::repository_state::control_selection(common)? else {
+            return Ok(());
+        };
+        let Some(external_root) = selection.root() else {
+            return Ok(());
+        };
+        state.selection = "external";
+        state.external_state_path = Some(external_root.to_path_buf());
+        state.location = location(external_root, mounts);
+        let repo = crate::git_repository::open(repo)?;
+        // Existing-only inspection also validates registration/key/epoch and
+        // mount identities. Never establish a domain or repair missing state.
+        match crate::repository_state::RepositoryStateContext::open_existing(
+            &repo,
+            Some(&selection),
+        )? {
+            Some(context) => {
+                context.revalidate()?;
+                state.location = location(&context.shared_state_path(), mounts);
+                state.external_state_path = Some(state.location.path.clone());
+                state.binding_status = "validated";
+            }
+            None => state.binding_status = "unbound",
+        }
+        Ok(())
+    })();
+    if let Err(error) = validation {
+        state.binding_status = "invalid";
+        state.binding_error = Some(format!("{error:#}"));
+    }
+    state.authoritative_on_drvfs = state
+        .location
+        .exists
+        .zip(state.location.mount.as_ref())
+        .map(|(exists, mount)| exists && mount.drvfs());
+    state
+}
+
 fn inspect(
     repo: &Path,
     mount_result: io::Result<Vec<Mount>>,
@@ -1347,21 +1400,32 @@ fn inspect(
         observed_permissions
     };
     checks.push(check(STORAGE_IDS[3], p_status, &if permissions.mounts.is_empty() && p_status == Status::Pass { "not applicable: repository and worktree are on native Linux filesystem (non-DrvFs)".to_owned() } else { format!("DrvFs requires metadata and no group/other write bits; restrictive defaults require umask=077 or fmask/dmask=077; observations={permissions:?}") }, "enable DrvFs metadata, remove unsafe write bits and set restrictive mount defaults"));
-    let state = location(&common.join("maco/state"), mounts);
-    let state_status =
-        if state.exists == Some(true) && state.mount.as_ref().is_some_and(Mount::drvfs) {
-            Status::Fail
-        } else if state.exists == Some(true) && state.mount.is_some() && state.error.is_none() {
-            Status::Pass
-        } else {
-            Status::Warn
-        };
+    let state = inspect_state_location(&root, &common, mounts);
+    let state_status = if state.binding_error.is_some()
+        || state.authoritative_on_drvfs == Some(true)
+        || (state.legacy_state.exists == Some(true)
+            && state.legacy_state.mount.as_ref().is_some_and(Mount::drvfs))
+    {
+        Status::Fail
+    } else if state.binding_status != "unbound"
+        && state.location.exists == Some(true)
+        && state.location.mount.is_some()
+        && state.location.error.is_none()
+    {
+        Status::Pass
+    } else {
+        Status::Warn
+    };
     checks.push(check(
         STORAGE_IDS[4],
         state_status,
         &format!(
-            "authoritative repo-local control state (external state selection not configured): {}",
-            location_reason(&state)
+            "authoritative control state: {}; selection={}; binding={}; binding_error={}; legacy state: {}",
+            location_reason(&state.location),
+            state.selection,
+            state.binding_status,
+            state.binding_error.as_deref().unwrap_or("none"),
+            location_reason(&state.legacy_state)
         ),
         "place authoritative control state on a native Linux filesystem",
     ));
@@ -1465,15 +1529,7 @@ fn inspect(
                 same_device,
             }),
             drvfs_permissions: Some(permissions),
-            repo_state_location: Some(StateLocation {
-                authoritative_on_drvfs: state
-                    .exists
-                    .zip(state.mount.as_ref())
-                    .map(|(exists, m)| exists && m.drvfs()),
-                location: state,
-                selection: "repository_local",
-                external_state_path: None,
-            }),
+            repo_state_location: Some(state),
             root_budget: Some(root_budget),
             lingering_footprints: Some(footprints),
             worktree_interop: Some(interop),
@@ -1493,6 +1549,213 @@ fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn state_inventory(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut inventory = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let content = if metadata.is_dir() {
+                for entry in fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+                None
+            } else {
+                Some(fs::read(&path).unwrap())
+            };
+            inventory.push((path, content));
+        }
+        inventory.sort();
+        inventory
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_storage_external_binding_validation_is_existing_only() {
+        use crate::{
+            machine_global::{
+                with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+            },
+            repository_state::{eligible_control_tempdir, RepositoryStateContext},
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        for damage in [
+            "unbound",
+            "deleted_namespace",
+            "deleted_root",
+            "tampered",
+            "incomplete",
+        ] {
+            let Some(temp) = eligible_control_tempdir() else {
+                return;
+            };
+            let base = fs::canonicalize(temp.path()).unwrap();
+            let path = base.join("repo");
+            let repo = git2::Repository::init(&path).unwrap();
+            let external = base.join("control");
+            let config = base.join("machine-global.json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&MachineGlobalConfig {
+                    version: 1,
+                    state_root: base.join("machine-state"),
+                    repository_state_root: Some(external.clone()),
+                    roots: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            let selection = RepositoryStateSelection::load(&config)
+                .unwrap()
+                .with_test_registry(base.join("registrations"));
+            with_test_repository_state_selection(selection.clone(), || {
+                let observe = || {
+                    inspect(
+                        &path,
+                        Ok(vec![mount("ext4", "rw")]),
+                        false,
+                        budget(1, 0, 0, 1),
+                        Some(base.join("home")),
+                        base.join("runtime"),
+                        None,
+                    )
+                };
+                if damage != "unbound" {
+                    crate::safe_state::SafeRoot::open_or_create(&external).unwrap();
+                    let context =
+                        RepositoryStateContext::establish_or_open(&repo, Some(&selection)).unwrap();
+                    let shared = context.shared_state_path();
+                    drop(context);
+                    let before = state_inventory(&base);
+                    let valid = observe();
+                    assert_eq!(valid.checks[4].status, Status::Pass);
+                    assert_eq!(state_inventory(&base), before);
+                    match damage {
+                        "deleted_namespace" => fs::remove_dir_all(&shared).unwrap(),
+                        "deleted_root" => fs::remove_dir_all(&external).unwrap(),
+                        "tampered" => {
+                            let descriptor = shared.join("repository-state-binding-v1.json");
+                            let mut value: serde_json::Value =
+                                serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
+                            value["payload"]["registration"]["epoch"] =
+                                serde_json::Value::String("tampered".to_owned());
+                            fs::write(descriptor, serde_json::to_vec(&value).unwrap()).unwrap();
+                        }
+                        "incomplete" => {
+                            fs::remove_file(shared.join("repository-state-binding-v1.json"))
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let before = state_inventory(&base);
+                let report = observe();
+                assert_eq!(state_inventory(&base), before, "{damage}");
+                let json = serde_json::to_value(&report).unwrap();
+                let state = &json["observations"]["repo_state_location"];
+                assert_eq!(state["selection"], "external");
+                if damage == "unbound" {
+                    assert!(!external.exists());
+                    assert!(!base.join("registrations").exists());
+                    assert!(!repo.path().join("maco").exists());
+                    assert_eq!(report.checks[4].status, Status::Warn);
+                    assert_eq!(state["binding_status"], "unbound");
+                    assert!(state["binding_error"].is_null());
+                } else {
+                    assert!(report.has_failures);
+                    assert_eq!(report.checks[4].status, Status::Fail, "{damage}");
+                    assert_eq!(state["binding_status"], "invalid");
+                    assert!(!state["binding_error"].as_str().unwrap().is_empty());
+                    assert!(report.checks[4].reason.contains("binding_error="));
+                }
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_detects_ordinary_external_store_key_and_epoch_damage_without_repair() {
+        use crate::{
+            machine_global::{
+                with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+            },
+            repository_state::{eligible_control_tempdir, RepositoryStateContext},
+            sync_store::SyncStore,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        for file in [
+            crate::artifacts::state_auth::authentication_key_file_name(),
+            "repository_auth_epoch_v1",
+        ] {
+            for truncate in [false, true] {
+                let Some(temp) = eligible_control_tempdir() else {
+                    return;
+                };
+                let base = fs::canonicalize(temp.path()).unwrap();
+                let path = base.join("repo");
+                let repo = git2::Repository::init(&path).unwrap();
+                let external = base.join("control");
+                crate::safe_state::SafeRoot::open_or_create(&external).unwrap();
+                let config = base.join("machine-global.json");
+                fs::write(
+                    &config,
+                    serde_json::to_vec(&MachineGlobalConfig {
+                        version: 1,
+                        state_root: base.join("machine-state"),
+                        repository_state_root: Some(external),
+                        roots: Vec::new(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+                fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+                let selection = RepositoryStateSelection::load(&config)
+                    .unwrap()
+                    .with_test_registry(base.join("registrations"));
+                with_test_repository_state_selection(selection.clone(), || {
+                    drop(SyncStore::open(&path).unwrap());
+                    let context = RepositoryStateContext::open_existing(&repo, Some(&selection))
+                        .unwrap()
+                        .unwrap();
+                    let shared = context.shared_state_path();
+                    let observe = || {
+                        inspect(
+                            &path,
+                            Ok(vec![mount("ext4", "rw")]),
+                            false,
+                            budget(1, 0, 0, 1),
+                            Some(base.join("home")),
+                            base.join("runtime"),
+                            None,
+                        )
+                    };
+                    let before = state_inventory(&base);
+                    assert_eq!(observe().checks[4].status, Status::Pass);
+                    assert_eq!(state_inventory(&base), before);
+                    let damaged = shared.join(file);
+                    if truncate {
+                        fs::write(&damaged, b"short").unwrap();
+                    } else {
+                        fs::remove_file(&damaged).unwrap();
+                    }
+                    let before = state_inventory(&base);
+                    assert!(context.revalidate().is_err());
+                    let report = observe();
+                    assert!(report.has_failures, "{file} truncate={truncate}");
+                    assert_eq!(report.checks[4].status, Status::Fail);
+                    let json = serde_json::to_value(report).unwrap();
+                    let state = &json["observations"]["repo_state_location"];
+                    assert_eq!(state["binding_status"], "invalid");
+                    assert!(!state["binding_error"].as_str().unwrap().is_empty());
+                    assert_eq!(state_inventory(&base), before);
+                });
+            }
+        }
+    }
 
     fn mount(filesystem: &str, opts: &str) -> Mount {
         parse_mountinfo(format!("1 0 0:1 / / rw - {filesystem} source {opts}\n").as_bytes())
