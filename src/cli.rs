@@ -522,6 +522,7 @@ fn gate_repository_state_selection(
         }
     }
     admit_repository_state_paths(
+        &command,
         &common_directories,
         path_arg("machine_global_config"),
         path_arg("workspace"),
@@ -538,7 +539,14 @@ fn admit_single_repository_state(
     let repo = crate::git_repository::discover(repo_path)
         .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
     let common = std::fs::canonicalize(repo.commondir())?;
-    admit_repository_state_paths(&[common], machine_global_config, None, false, requested)
+    admit_repository_state_paths(
+        &["merge", "arbitrate"],
+        &[common],
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
 }
 
 fn admit_evaluation_repository_state(
@@ -554,6 +562,7 @@ fn admit_evaluation_repository_state(
         }
     }
     admit_repository_state_paths(
+        &["evaluation", "experiment"],
         &common_directories,
         machine_global_config,
         None,
@@ -563,6 +572,7 @@ fn admit_evaluation_repository_state(
 }
 
 fn admit_repository_state_paths(
+    command: &[&str],
     common_directories: &[PathBuf],
     machine_global_config: Option<&Path>,
     workspace: Option<&Path>,
@@ -573,14 +583,14 @@ fn admit_repository_state_paths(
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
         None => crate::machine_global::default_repository_state_selection()?,
     };
-    if matches!(command.as_slice(), ["state", "migrate"]) {
+    if matches!(command, ["state", "migrate"]) {
         // Migration owns its authenticated source preflight and pending-domain
         // recovery. Runtime admission would reject the very legacy tree it is
         // explicitly authorized to retire.
         require_repository_state_selection(selection.as_ref(), requested)?;
         return Ok(());
     }
-    if migrated_control_command(&command) {
+    if migrated_control_command(command) {
         require_repository_state_selection(selection.as_ref(), requested)?;
         for common in common_directories {
             let repo = crate::git_repository::open(&common)?;
