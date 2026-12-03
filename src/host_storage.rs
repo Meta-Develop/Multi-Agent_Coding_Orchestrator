@@ -63,15 +63,15 @@ pub(crate) struct StorageObservations {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct Mount {
-    mount_id: u64,
+pub(crate) struct Mount {
+    pub(crate) mount_id: u64,
     parent_id: u64,
-    device: String,
+    pub(crate) device: String,
     #[serde(serialize_with = "serialize_path")]
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     #[serde(serialize_with = "serialize_path")]
     mount_point: PathBuf,
-    filesystem: String,
+    pub(crate) filesystem: String,
     mount_options: Vec<String>,
     superblock_options: Vec<String>,
 }
@@ -82,7 +82,7 @@ impl Mount {
             .chain(&self.superblock_options)
             .map(String::as_str)
     }
-    fn drvfs(&self) -> bool {
+    pub(crate) fn drvfs(&self) -> bool {
         self.filesystem == "drvfs"
             || (self.filesystem == "9p"
                 && self
@@ -315,7 +315,7 @@ fn decode_path(field: &[u8]) -> io::Result<PathBuf> {
     }
     Ok(path)
 }
-fn parse_mountinfo(bytes: &[u8]) -> io::Result<Vec<Mount>> {
+pub(crate) fn parse_mountinfo(bytes: &[u8]) -> io::Result<Vec<Mount>> {
     if bytes.len() > MAX_READ {
         return Err(invalid());
     }
@@ -332,7 +332,7 @@ fn parse_mountinfo(bytes: &[u8]) -> io::Result<Vec<Mount>> {
         }
         let text = |n: usize| std::str::from_utf8(f[n]).map_err(|_| invalid());
         let mount_id = text(0)?.parse().map_err(|_| invalid())?;
-        if !ids.insert(mount_id) {
+        if mount_id == 0 || !ids.insert(mount_id) {
             return Err(invalid());
         }
         let device = text(2)?;
@@ -355,7 +355,7 @@ fn parse_mountinfo(bytes: &[u8]) -> io::Result<Vec<Mount>> {
     }
     Ok(mounts)
 }
-fn mount_for<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+pub(crate) fn mount_for<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
     // Cross mount boundaries from the namespace root. A child belongs to its
     // parent mount ID, not merely to a pathname: an ancestor overmount hides
     // children attached to the covered mount, even at longer path prefixes.
