@@ -368,6 +368,7 @@ impl Cli {
 
         match self.command {
             Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
+            Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
                 let info = WorktreeManager::init_repository(args.repo, &args.initial_branch)?;
                 print_repository_info(&info, args.json)
@@ -403,8 +404,10 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Report default Codex host prerequisites without launching a runtime.
+    /// Report read-only host prerequisites and managed catalog metadata.
     Doctor(DoctorArgs),
+    /// Explicit catalog-only refresh for a complete managed account; no model turn.
+    RefreshCodexModels(CodexModelRefreshArgs),
     /// Initialize a Git repository for orchestrated agent work.
     Init(InitArgs),
     /// Inspect repository structure.
@@ -467,6 +470,50 @@ struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CodexModelRefreshArgs {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long)]
+    account_id: String,
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+fn run_codex_model_refresh(args: CodexModelRefreshArgs) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        AgentRegistry::open(&args.repo)?.refuse_live_supervise_catalog_refresh()?;
+        let mut setup_args = vec![
+            "--repo".to_string(),
+            args.repo
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("repository must be UTF-8"))?,
+        ];
+        if let Some(data_dir) = args.data_dir {
+            setup_args.push("--data-dir".to_string());
+            setup_args.push(
+                data_dir
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("data directory must be UTF-8"))?,
+            );
+        }
+        setup_args.extend(["refresh-models".to_string(), args.account_id]);
+        let output =
+            coding_agent_manager_lib::providers::codex_cli::device_setup::run_trusted(&setup_args)
+                .map_err(|message| anyhow::anyhow!(message))?;
+        print!("{output}");
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        bail!("managed catalog refresh requires Linux")
+    }
 }
 
 #[derive(Debug, Args)]
@@ -5344,6 +5391,27 @@ fn expect_supervise_command(command: Command) -> SuperviseCommand {
 #[cfg(test)]
 mod cli_integration_tests {
     use super::*;
+    #[test]
+    fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
+        let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;
+        let Command::RefreshCodexModels(args) = parsed.command else {
+            panic!("expected catalog-only refresh");
+        };
+        assert_eq!(args.account_id, "work");
+        assert!(args.data_dir.is_none());
+        assert_eq!(args.repo, Path::new("."));
+        assert!(Cli::try_parse_from(["mars", "refresh-codex-models"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mars",
+            "refresh-codex-models",
+            "--account-id",
+            "work",
+            "--model",
+            "gpt-6.2-sol"
+        ])
+        .is_err());
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     use std::fs;
 

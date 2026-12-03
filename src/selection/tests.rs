@@ -304,6 +304,71 @@ fn single_current_prior_input() -> SelectionInput {
 }
 
 #[test]
+fn refreshed_catalog_cannot_revive_shipped_ineligible_models_or_debug_override(
+) -> anyhow::Result<()> {
+    let receipt = loaded_policy_test_receipt()?;
+    let policy = crate::supervise::default_model_capability_policy();
+    for forbidden in policy.models.iter().filter(|entry| !entry.eligible) {
+        for routing in [None, Some(&receipt)] {
+            let mut input = single_current_prior_input();
+            let original_model = input.catalogs[0].models[0].model.clone();
+            let prior = input
+                .priors
+                .models
+                .iter()
+                .find(|prior| prior.runtime == "codex" && prior.model == original_model)
+                .unwrap()
+                .clone();
+            let mut permitted = input.catalogs[0].models[0].clone();
+            permitted.model = "gpt-6.2-sol".into();
+            let mut banned = permitted.clone();
+            banned.model.clone_from(&forbidden.model);
+            input.catalogs[0].models = vec![permitted, banned];
+            input.priors.models.retain(|prior| {
+                prior.runtime != "codex"
+                    || (prior.model != "gpt-6.2-sol" && prior.model != forbidden.model)
+            });
+            for model in ["gpt-6.2-sol", forbidden.model.as_str()] {
+                let mut supplied = prior.clone();
+                supplied.model = model.into();
+                supplied.prohibited = false;
+                supplied.prohibited_authority_roles.clear();
+                input.priors.models.push(supplied);
+            }
+            let decision = select_with_loaded_routing_policy(&input, &[], routing)?;
+            assert_eq!(
+                decision.choice.as_ref().unwrap().candidate.model,
+                "gpt-6.2-sol"
+            );
+            let rejected = decision
+                .candidate_set
+                .iter()
+                .find(|candidate| candidate.candidate.model == forbidden.model)
+                .unwrap();
+            assert!(!rejected.eligible);
+            assert!(rejected.score.is_none());
+            assert!(rejected
+                .ineligibility_reasons
+                .iter()
+                .any(|reason| reason.code == IneligibilityCode::PolicyProhibited));
+            input.constraints.allow_debug_override = true;
+            input.debug_override = Some(DebugOverride {
+                candidate: rejected.candidate.clone(),
+                requested_by: "regression-test".into(),
+                reason: "regression attempt to override a shipped prohibition".into(),
+            });
+            let attempted = select_with_loaded_routing_policy(&input, &[], routing)?;
+            assert!(attempted.choice.is_none());
+            assert_eq!(
+                attempted.debug_override.unwrap().disposition,
+                DebugOverrideDisposition::Rejected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loaded_policy_preserves_current_model_wide_prohibition() -> anyhow::Result<()> {
     let receipt = loaded_policy_test_receipt()?;
     for routing in [None, Some(&receipt)] {

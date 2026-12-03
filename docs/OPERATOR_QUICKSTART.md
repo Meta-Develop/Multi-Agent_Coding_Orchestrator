@@ -65,8 +65,49 @@ six-level depth cap. Incomplete scans report WARN and `total_bytes: null`
 actually observed. Each inventory entry follows the same total/lower-bound
 contract. Linked-worktree permission checks include the metadata directory
 itself and its mount, in addition to the checkout, common directory, and indexes.
-No locks, state initialization, journal recovery, pruning, probe
-files, or repairs occur. Review warnings separately before a writable launch.
+Storage inspection creates no locks or probe files and performs no state
+initialization, journal recovery, pruning, or repairs. Review warnings separately
+before a writable launch.
+
+For a selected managed Codex account, the existing `catalogs` row reports
+`fetched_at`, `client_version`, and the resolved trusted executable's version.
+A mismatch warns with `client_version_status=stale_or_mismatched`; missing
+metadata or an unavailable bounded `--version` probe reports `unknown`.
+The probe uses an isolated private home and a cleared credential-free environment.
+Diagnostics read existing account JSON directly, without registry or use locks,
+file creation, or migration. Legacy v1 metadata reports unavailable until an
+explicit migration. Diagnostics never refresh or rewrite `models_cache.json`.
+The eleven rows and JSON `schema_version: 2` are retained.
+
+After stopping supervise runs, explicitly refresh one complete managed account:
+
+```sh
+mars refresh-codex-models --account-id ACCOUNT_ID
+# The standalone setup entrypoint is also supported:
+cam-codex-setup refresh-models ACCOUNT_ID
+```
+
+Both commands accept `--data-dir` for an explicit managed account directory.
+The standalone command accepts a leading `--repo PATH` to inspect an explicit
+repository's lifecycle registry; otherwise it uses the current repository.
+Refresh runs only trusted `codex debug models`, with no model turn. It verifies
+a private `models_cache.json.backup` before removing the old cache to force a
+vendor fetch. Failure or invalid vendor output restores the previous bytes and
+permissions; the backup remains available. Unsafe cache or backup paths refuse
+before the vendor runs. A UID-scoped cross-process lease excludes refresh while
+any supervise run is active, including gaps between children and runs with
+different home or account-data environments. Both entrypoints fence legacy live
+or uncertain coordinator records without pruning them. The shared refresh path
+also inspects same-user supervisor processes for runs in other repositories.
+
+Account-observed selection retains the cache timestamp and client version in
+the existing catalog revision string in normalized input and provenance.
+Selection preflight reports these values and their trusted-client comparison;
+file preflight compares against the currently resolved executable. Supervisor
+report schemas are unchanged. Advertisement never overrides shipped model
+ineligibility, access requirements, or effort and capability gates.
+Without a cache receipt in frozen inputs, file preflight reports current account
+metadata as diagnostic-only data; it cannot fill missing selection authority.
 
 Writable runs use the Linux systemd and cgroup v2 backend. Before spawn,
 `delegated_systemd_user_manager_cgroup` reads `/proc/self/cgroup` and accepts

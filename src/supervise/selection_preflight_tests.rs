@@ -2,6 +2,35 @@ use super::*;
 use crate::selection;
 use selection_bridge::tests::{bind_fixture_routing_policy, frozen_preflight_fixture};
 
+#[cfg(target_os = "linux")]
+#[test]
+fn file_preflight_never_migrates_or_creates_account_files() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let root = tempfile::tempdir()?;
+    let plan_file = root.path().join("plan.json");
+    std::fs::write(&plan_file, serde_json::to_vec(&plan()?)?)?;
+    let data = root.path().join("missing/data");
+    crate::doctor::with_catalog_data_dir(&data, || {
+        supervisor_selection_preflight_file(&plan_file, SupervisorRuntime::Codex, None)
+    })?;
+    assert!(!root.path().join("missing").exists());
+
+    std::fs::create_dir_all(&data)?;
+    crate::doctor::with_catalog_data_dir(&data, || {
+        supervisor_selection_preflight_file(&plan_file, SupervisorRuntime::Codex, None)
+    })?;
+    assert_eq!(std::fs::read_dir(&data)?.count(), 0);
+    let metadata = data.join("stored-accounts.json");
+    let v1 = br#"{"schemaVersion":1,"accounts":[]}"#;
+    std::fs::write(&metadata, v1)?;
+    crate::doctor::with_catalog_data_dir(&data, || {
+        supervisor_selection_preflight_file(&plan_file, SupervisorRuntime::Codex, None)
+    })?;
+    assert_eq!(std::fs::read(&metadata)?, v1);
+    assert_eq!(std::fs::read_dir(&data)?.count(), 1);
+    Ok(())
+}
+
 fn plan() -> Result<SupervisorPlan> {
     Ok(serde_json::from_value(json!({
         "task": "inspect bounded source input", "assignments": [{
@@ -69,6 +98,44 @@ fn collects_researcher_auditor_and_lens_rejections_from_one_snapshot() -> Result
         seals,
         crate::selection::routing_policy::captured_selected_authorizations()
     );
+    Ok(())
+}
+
+#[test]
+fn frozen_preflight_reports_cache_timestamp_client_version_and_mismatch() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let mut inputs = frozen_preflight_fixture(&plan)?;
+    let revision =
+        "account-observe-sha256:abc;fetched_at=2026-12-03T00:00:00Z;client_version=0.162.0";
+    for entry in inputs.roles.values_mut() {
+        for catalog in entry
+            .input
+            .catalogs
+            .iter_mut()
+            .filter(|catalog| catalog.runtime == "codex")
+        {
+            catalog.revision = revision.into();
+        }
+    }
+    let original = serde_json::to_vec(&inputs)?;
+    let mut report =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::Codex, inputs)?;
+    selection_bridge::selection_preflight::annotate_current_catalog_version(
+        &mut report,
+        Some("0.200.0"),
+    );
+    assert_eq!(report.schema_version, 1);
+    assert_eq!(serde_json::to_vec(&report.frozen_inputs)?, original);
+    for diagnostic in &report.diagnostics {
+        assert!(diagnostic
+            .message
+            .contains("fetched_at=2026-12-03T00:00:00Z"));
+        assert!(diagnostic.message.contains("client_version=0.162.0"));
+        assert!(diagnostic
+            .message
+            .contains("client_version_status=stale_or_mismatched"));
+    }
     Ok(())
 }
 

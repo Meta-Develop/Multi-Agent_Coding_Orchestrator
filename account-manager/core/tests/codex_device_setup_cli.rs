@@ -4,8 +4,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::Mutex;
 
 use coding_agent_manager_lib::model::StoredAccountMetadata;
+
+static CATALOG_REFRESH_SERIAL: Mutex<()> = Mutex::new(());
 
 #[test]
 fn default_data_directory_is_cam_xdg_directory_not_ordinary_codex_home() {
@@ -32,12 +35,17 @@ fn default_data_directory_is_cam_xdg_directory_not_ordinary_codex_home() {
 
 #[test]
 fn binary_owner_flow_never_launches_login_and_uses_only_managed_home() {
+    let _serial = CATALOG_REFRESH_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let user = root.path().join("user");
     let bin = root.path().join("bin");
     let data = root.path().join("data");
     fs::create_dir_all(user.join(".codex")).unwrap();
     fs::create_dir(&bin).unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
     let default_auth = user.join(".codex/auth.json");
     fs::write(&default_auth, b"FAKE-default-credential").unwrap();
     let marker = root.path().join("unexpected-login");
@@ -116,6 +124,9 @@ impl FakeCodex {
         let record = root.path().join("record");
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&record).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o700)).unwrap();
         let mode = record.join("mode");
         let env_file = record.join("env");
         let argv_file = record.join("argv");
@@ -255,6 +266,9 @@ fn observe_count(fake: &FakeCodex) -> usize {
 
 #[test]
 fn catalog_success_reports_observed_model_count_without_vendor_secrets() {
+    let _serial = CATALOG_REFRESH_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let fake = FakeCodex::new();
     fs::write(&fake.mode, b"success").unwrap();
     let incarnation = prepared_account(&fake);
@@ -286,6 +300,9 @@ fn catalog_success_reports_observed_model_count_without_vendor_secrets() {
 
 #[test]
 fn catalog_failure_warns_and_refresh_models_can_recover() {
+    let _serial = CATALOG_REFRESH_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let fake = FakeCodex::new();
     let incarnation = prepared_account(&fake);
     let completed = fake.run(&["complete", "work", "--incarnation", &incarnation]);
