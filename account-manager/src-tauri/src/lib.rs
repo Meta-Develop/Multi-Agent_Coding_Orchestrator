@@ -25,6 +25,8 @@ pub mod session_routes;
 pub mod workbench;
 #[cfg(feature = "desktop")]
 mod workbench_commands;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod wsl_path;
 
 #[cfg(feature = "desktop")]
 pub mod commands;

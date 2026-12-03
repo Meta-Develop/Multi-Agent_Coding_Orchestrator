@@ -70,7 +70,7 @@ fn inbox_path(value: &str) -> bool {
 impl SetupRequest {
     fn valid(&self) -> bool {
         let scope: Vec<_> = self.github_repo.split('/').collect();
-        linux_path(&self.repo)
+        crate::wsl_path::parse_declared_repo_input(&self.repo).is_ok()
             && self.maco.as_deref().is_none_or(linux_path)
             && self.validation_policy.as_deref().is_none_or(linux_path)
             && self.apply_branch.as_deref().is_none_or(apply_branch)
@@ -90,6 +90,8 @@ impl SetupRequest {
 pub struct SetupResult {
     pub preview_id: String,
     pub repo: String,
+    #[serde(skip_deserializing, default, skip_serializing_if = "Option::is_none")]
+    pub windows_repo: Option<String>,
     pub github_repo: String,
     pub maco: String,
     pub validation_policy: Option<String>,
@@ -125,7 +127,7 @@ fn invalid() -> SessionError {
     failure("invalid_setup", "Setup returned invalid or unconfirmed evidence. Preserve existing data and repeat the same preview and confirmation before reconnecting.", true)
 }
 fn input(request: &SetupRequest) -> Result<Vec<u8>, SessionError> {
-    if !request.valid() {
+    if !request.valid() || !linux_path(&request.repo) {
         return Err(failure("invalid_setup", "Enter an absolute Linux project path, exact GitHub owner/repository and valid optional installed paths, workbench branch or Windows Inbox coordinate, then preview setup.", false));
     }
     // Renderer input can supply only SetupRequest. All executable sources and
@@ -238,13 +240,31 @@ pub(crate) fn exchange(
     route: RouteHandle,
     state: &SessionState,
 ) -> Result<SetupResult, SessionError> {
-    let bytes = input(&request)?;
+    if let Err(error) = crate::wsl_path::parse_declared_repo_input(&request.repo) {
+        if error.code == "unsupported_network_path" {
+            return Err(error);
+        }
+    }
+    if !request.valid() {
+        return Err(failure("invalid_setup", "Enter an absolute Linux or local Windows drive project path, exact GitHub owner/repository and valid optional installed paths, workbench branch or Windows Inbox coordinate, then preview setup.", false));
+    }
     let execution = state.resolve(Some(&route))?;
+    let coord = crate::wsl_path::resolve_repo_path_in_wsl(&execution, &request.repo)?;
+    let mut translated_request = request;
+    translated_request.repo = coord.linux_path;
+    let bytes = input(&translated_request)?;
     let command = execution.setup_command()?;
     let output = capture(command, bytes, Duration::from_secs(90))?;
     // Setup never changes or remembers the active route. The first real list
     // verifies the confirmed service domain through normal session exchange.
-    decode(&output.stdout, output.exit, &request, execution.identity)
+    let mut result = decode(
+        &output.stdout,
+        output.exit,
+        &translated_request,
+        execution.identity,
+    )?;
+    result.windows_repo = coord.windows_path;
+    Ok(result)
 }
 #[cfg(feature = "desktop")]
 #[tauri::command]
@@ -307,6 +327,8 @@ pub struct WslReadinessResult {
     pub missing: Vec<String>,
     pub storage: Option<StorageReport>,
     pub storage_repo: Option<String>,
+    #[serde(skip_deserializing, default, skip_serializing_if = "Option::is_none")]
+    pub storage_repo_windows: Option<String>,
     pub doctor_checks: Option<Vec<DoctorCheck>>,
     #[serde(default)]
     pub live_execution: LiveExecution,
@@ -702,9 +724,6 @@ pub(crate) fn readiness(
     repo: Option<String>,
 ) -> Result<WslReadinessResult, SessionError> {
     let execution = state.resolve(Some(&route))?;
-    if repo.as_deref().is_some_and(|path| !linux_path(path)) {
-        return Err(readiness_invalid());
-    }
     let distribution = match &execution.identity {
         Identity::Wsl { distribution } => distribution,
         Identity::Ssh => {
@@ -715,15 +734,31 @@ pub(crate) fn readiness(
             ))
         }
     };
-    let command = wsl_readiness_command(&execution)?;
-    let input =
-        serde_json::to_vec(&serde_json::json!({"repo": repo})).map_err(|_| readiness_invalid())?;
+    if let Some(raw) = repo.as_deref() {
+        crate::wsl_path::parse_declared_repo_input(raw).map_err(|error| {
+            if error.code == "unsupported_network_path" {
+                error
+            } else {
+                readiness_invalid()
+            }
+        })?;
+    }
     let mut listing = Command::new(execution.command().get_program());
     listing.args(["--list", "--running", "--quiet"]);
     let running = capture(listing, Vec::new(), Duration::from_secs(5))?;
     if running.exit != Some(0) || !running_distribution(&running.stdout, distribution) {
         return Err(failure("distribution_not_running", "The selected WSL distribution is stopped or its running state is unknown. Nothing was started; start it explicitly before checking guest readiness.", false));
     }
+    // This single guard precedes both the optional translator and readiness exec.
+    let coord = repo
+        .as_deref()
+        .map(|raw| crate::wsl_path::resolve_repo_path_in_wsl(&execution, raw))
+        .transpose()?;
+    let input = serde_json::to_vec(&serde_json::json!({
+        "repo": coord.as_ref().map(|coordinate| &coordinate.linux_path)
+    }))
+    .map_err(|_| readiness_invalid())?;
+    let command = wsl_readiness_command(&execution)?;
     // wsl.exe has no kernel attach-only flag. This immediate pre-exec guard
     // holds no attach lock: a concurrent stop can still race the guest launch.
     // Keep the slow, independent registry/disk probe after the guest check.
@@ -736,6 +771,7 @@ pub(crate) fn readiness(
     })?;
     let footprint = vhd_footprint(distribution);
     let mut result = decode_readiness(&output.stdout, output.exit, execution.identity)?;
+    result.storage_repo_windows = coord.and_then(|coordinate| coordinate.windows_path);
     result.wsl_vhd_footprint = Some(footprint);
     result.running_state_guard = Some("Immediate pre-exec --list --running guard; wsl.exe has no kernel attach-only flag and no attach lock is held; a concurrent stop can still race guest launch.".into());
     Ok(result)
@@ -808,6 +844,49 @@ mod setup_tests {
         invalid = request();
         invalid.repo = "relative/project".into();
         assert!(!invalid.valid());
+    }
+    #[test]
+    fn windows_repo_is_valid_declared_input_but_never_a_guest_setup_path() {
+        for path in [r"I:\projects\project", r"\\?\I:\projects\project"] {
+            let mut request = request();
+            request.repo = path.into();
+            assert!(request.valid());
+            assert_eq!(input(&request).unwrap_err().code, "invalid_setup");
+        }
+        let mut request = request();
+        request.repo = r"\\server\share\repo".into();
+        assert!(!request.valid());
+        assert!(input(&request).is_err());
+    }
+    #[test]
+    fn setup_windows_coordinate_is_native_only_and_serializes_when_present() {
+        let mut value = result();
+        let mut decoded = decode(
+            &serde_json::to_vec(&value).unwrap(),
+            Some(0),
+            &request(),
+            route(),
+        )
+        .unwrap();
+        assert!(decoded.windows_repo.is_none());
+        assert!(serde_json::to_value(&decoded)
+            .unwrap()
+            .get("windows_repo")
+            .is_none());
+        decoded.windows_repo = Some(r"I:\projects\project".into());
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap()["windows_repo"],
+            r"I:\projects\project"
+        );
+        // deny_unknown_fields also refuses guest attempts to supply host fields.
+        value["result"]["windows_repo"] = json!(r"I:\spoofed");
+        assert!(decode(
+            &serde_json::to_vec(&value).unwrap(),
+            Some(0),
+            &request(),
+            route()
+        )
+        .is_err());
     }
     #[test]
     fn preview_and_confirmation_project_only_verified_domain_and_retain_identity_on_repeat() {
@@ -980,6 +1059,23 @@ mod setup_tests {
         exit: Option<i32>,
     ) -> Result<WslReadinessResult, SessionError> {
         decode_readiness(&serde_json::to_vec(value).unwrap(), exit, route())
+    }
+    #[test]
+    fn readiness_windows_coordinate_is_native_only_and_serializes_when_present() {
+        let mut value = readiness_value();
+        let mut result = decode_value(&value, Some(0)).unwrap();
+        assert!(result.storage_repo_windows.is_none());
+        assert!(serde_json::to_value(&result)
+            .unwrap()
+            .get("storage_repo_windows")
+            .is_none());
+        result.storage_repo_windows = Some(r"I:\projects\project".into());
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["storage_repo_windows"],
+            r"I:\projects\project"
+        );
+        value["result"]["storage_repo_windows"] = json!(r"I:\spoofed");
+        assert!(decode_value(&value, Some(0)).is_err());
     }
     #[test]
     fn readiness_decodes_valid_payload_and_projects_only_native_route() {
