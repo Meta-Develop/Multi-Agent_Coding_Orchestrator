@@ -836,15 +836,33 @@ fn migrated_cli_commands_use_external_stores_and_keep_execution_gated() -> Resul
             vec!["coord", "claim", "owner", "--path", "source.rs"],
             vec!["coord", "status"],
             vec!["coord", "release", "1"],
-            vec!["repo", "megafile", "seed"],
-            vec!["repo", "megafile", "query"],
-            vec!["repo", "query", "risk", "--path", "source.rs"],
             vec!["agents", "list"],
             vec!["worktree", "list"],
             vec!["worktree", "pending"],
             vec!["state", "migrate"],
         ] {
             run_cli(&fixture, &args)?;
+        }
+        let store = MegafileStore::open(fixture.path())?;
+        store.record_file_samples([crate::megafile::FileSizeSample {
+            path: "source.rs".into(),
+            bytes: fs::metadata(fixture.path().join("source.rs"))?.len(),
+            lines: 1,
+        }])?;
+        run_cli(&fixture, &["repo", "megafile", "query"])?;
+        assert!(store.assess_path(Path::new("source.rs"))?.is_some());
+        // Store-only queries are available, but these commands also spawn a
+        // trusted-best-effort Git scan. External state requires verified
+        // containment; migrating the store does not authorize that execution.
+        for args in [
+            vec!["repo", "megafile", "seed"],
+            vec!["repo", "query", "risk", "--path", "source.rs"],
+        ] {
+            let before = inventory(fixture.temp.path())?;
+            let error = run_cli(&fixture, &args).expect_err("Git scan remains gated");
+            assert!(format!("{error:#}")
+                .contains("external bounded status requires verified containment"));
+            assert_eq!(inventory(fixture.temp.path())?, before);
         }
         let before = inventory(fixture.temp.path())?;
         let error = run_cli(&fixture, &["supervise", "status", "run"])

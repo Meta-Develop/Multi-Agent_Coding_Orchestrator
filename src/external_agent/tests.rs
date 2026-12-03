@@ -2716,7 +2716,7 @@ fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
     fs::create_dir_all(workspace)?;
     let repository = git2::Repository::init(workspace)?;
     for name in ["maco", "maco-state-migration-v1"] {
-        fs::create_dir_all(repository.commondir().join(name))?;
+        crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
     }
     for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
         fs::create_dir_all(workspace.join(root))?;
@@ -2727,7 +2727,7 @@ fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
 fn create_linked_control_roots(root: &Path) -> Result<PathBuf> {
     let repository = git2::Repository::init(root.join("primary"))?;
     for name in ["maco", "maco-state-migration-v1"] {
-        fs::create_dir_all(repository.commondir().join(name))?;
+        crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
     }
     let tree_id = repository.index()?.write_tree()?;
     let tree = repository.find_tree(tree_id)?;
@@ -2797,8 +2797,8 @@ fn create_linked_git_metadata_fixture(root: &Path) -> Result<(PathBuf, PathBuf, 
         common.join("packed-refs"),
         "# pack-refs with: peeled fully-peeled sorted\n",
     )?;
-    fs::create_dir_all(common.join("maco/state"))?;
-    fs::create_dir_all(common.join("maco-state-migration-v1"))?;
+    crate::safe_state::SafeRoot::open_or_create(common.join("maco/state"))?;
+    crate::safe_state::SafeRoot::open_or_create(common.join("maco-state-migration-v1"))?;
     let child_repository = crate::git_repository::open(&child)?;
     let child_git_dir = fs::canonicalize(child_repository.path())?;
     Ok((primary, child, common, child_git_dir))
@@ -3828,6 +3828,9 @@ fn managed_git_metadata_is_private_gitdir_write_and_shared_components_read_in_bo
         .with_visible_read_only_root(&git.worktree_git_dir)
         .with_visible_read_write_root(&git.private_git_dir)
         .with_writable_artifact_root(&incoming);
+    for root in &controls.control_hidden_roots {
+        expected = expected.with_hidden_root(root);
+    }
     assert_eq!(actual, expected);
     assert!(actual.visible_read_only_roots().contains(&child_git_dir));
     assert!(actual
@@ -5050,6 +5053,9 @@ fn planning_and_execution_profiles_reach_actual_inner_argv_and_outer_systemd_pro
         let mut paths = arguments
             .iter()
             .filter_map(|argument| argument.strip_prefix(&prefix))
+            // Bind properties can carry source:destination projections. The
+            // access properties describe their child-visible destinations.
+            .map(|path| path.split_once(':').map_or(path, |(_, target)| target))
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         paths.sort();
@@ -14309,8 +14315,7 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
         Duration::from_secs(1),
     )
     .with_worktree_control_exception(&exception);
-    let controls =
-        protected_worktree_controls_for(&command.cwd, &command.worktree_control_exceptions)?;
+    let controls = protected_worktree_controls(&command)?;
     let permissions = codex_filesystem_permissions(&command, &controls);
 
     assert!(permissions.contains("\":minimal\"=\"read\""));

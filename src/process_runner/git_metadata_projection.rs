@@ -24,6 +24,20 @@ impl GitMetadataProjection {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RUNTIME_ROOT: std::cell::RefCell<Option<SafeRoot>> = const { std::cell::RefCell::new(None) };
+}
+
+fn projection_runtime_root() -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_RUNTIME_ROOT.with(|slot| slot.borrow().clone()) {
+        root.verify().map_err(io::Error::other)?;
+        return Ok(root.path().to_path_buf());
+    }
+    trusted_linux_runtime_root()
+}
+
 pub(super) fn prepare(
     workspace: &Path,
     hidden: &[PathBuf],
@@ -105,7 +119,9 @@ pub(super) fn prepare(
         }
         let backing = tempfile::Builder::new()
             .prefix("git-metadata-view-")
-            .tempdir()?;
+            // Ambient TMPDIR may be inside the writable repository. Keep the
+            // carrier in the trusted containment runtime, outside that input.
+            .tempdir_in(projection_runtime_root()?)?;
         if backing.path().starts_with(workspace)
             || writable.iter().any(|path| backing.path().starts_with(path))
         {
@@ -228,9 +244,74 @@ pub(super) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Scoped and thread-local so parallel unit tests need neither /run/user
+    // nor process-wide environment changes. Production keeps its strict root.
+    struct TestRuntimeRoot {
+        previous: Option<SafeRoot>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl TestRuntimeRoot {
+        fn new() -> io::Result<Self> {
+            let directory = tempfile::tempdir()?;
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+            let path = fs::canonicalize(directory.path())?;
+            let root = SafeRoot::open_existing(path).map_err(io::Error::other)?;
+            root.verify().map_err(io::Error::other)?;
+            let previous = TEST_RUNTIME_ROOT.with(|slot| slot.replace(Some(root)));
+            Ok(Self {
+                previous,
+                _directory: directory,
+            })
+        }
+    }
+
+    impl Drop for TestRuntimeRoot {
+        fn drop(&mut self) {
+            TEST_RUNTIME_ROOT.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+        }
+    }
+
+    #[test]
+    fn prepare_preserves_the_production_runtime_prerequisite() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = fs::canonicalize(temp.path())?.join("workspace");
+        let repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
+        let common = fs::canonicalize(repository.commondir())?;
+        let hidden = vec![common.join("maco"), common.join("maco-state-migration-v1")];
+        let projections = prepare(
+            &workspace,
+            &hidden,
+            &mut vec![common],
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            std::iter::empty(),
+        );
+        match trusted_linux_runtime_root() {
+            Ok(root) => {
+                let projections = projections?;
+                assert_eq!(projections.len(), 1);
+                assert_eq!(projections[0].backing.path().parent(), Some(root.as_path()));
+            }
+            Err(expected) => {
+                let error = projections
+                    .err()
+                    .expect("untrusted runtime must be refused");
+                assert_eq!(error.kind(), expected.kind());
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn absent_private_children_use_an_independent_read_only_carrier() -> io::Result<()> {
+        let _runtime = TestRuntimeRoot::new()?;
         for existing in [None, Some("maco"), Some("maco-state-migration-v1")] {
             let temp = tempfile::tempdir()?;
             let workspace = temp.path().join("workspace");
@@ -276,6 +357,7 @@ mod tests {
 
     #[test]
     fn exact_git_inputs_do_not_expose_unrequested_siblings() -> io::Result<()> {
+        let _runtime = TestRuntimeRoot::new()?;
         let temp = tempfile::tempdir()?;
         let home = fs::canonicalize(temp.path())?;
         let workspace = home.join("workspace");
@@ -315,6 +397,7 @@ mod tests {
 
     #[test]
     fn absent_account_registry_preserves_workspace_mounts_and_later_masking() -> io::Result<()> {
+        let _runtime = TestRuntimeRoot::new()?;
         for layout in [
             "repository-under-home",
             "home-outside-workspace",
@@ -397,6 +480,7 @@ mod tests {
 
     #[test]
     fn resolved_git_carrier_verifies_the_projected_source_and_inode() -> io::Result<()> {
+        let _runtime = TestRuntimeRoot::new()?;
         let temp = tempfile::tempdir()?;
         let workspace = temp.path().join("workspace");
         let repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;

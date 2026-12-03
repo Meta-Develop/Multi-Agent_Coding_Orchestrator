@@ -1597,12 +1597,30 @@ fn registered_authenticated_consumer_roots_and_state_locks_migrate_across_all_mo
     make_legacy_permissions(state.path());
     let repository = crate::git_repository::open(&path).expect("repository");
     let transaction_path = repository.commondir().join(TRANSACTION_ROOT_NAME);
+    let carrier_identity =
+        identity_for_path(&transaction_path).expect("reserved migration carrier");
+    assert_eq!(mode(&transaction_path), 0o700);
+    assert_eq!(
+        fs::read_dir(&transaction_path)
+            .expect("carrier entries")
+            .count(),
+        0
+    );
 
     let dry = migrate_repository_state(&path, false).expect("registered-source dry run");
     assert_eq!(dry.status, StateMigrationStatus::Ready);
     assert_eq!(dry.mode, StateMigrationMode::DryRun);
     assert!(!dry.hardened);
-    assert!(!transaction_path.exists());
+    assert_eq!(
+        identity_for_path(&transaction_path).expect("unchanged migration carrier"),
+        carrier_identity
+    );
+    assert_eq!(
+        fs::read_dir(&transaction_path)
+            .expect("carrier entries")
+            .count(),
+        0
+    );
     assert_eq!(mode(state.path()), 0o755);
     assert_consumers(0o755, 0o644);
 
@@ -1743,11 +1761,31 @@ fn checksumless_semantic_requires_offline_manifest_then_adopts_authenticated_sna
         .to_string()
         .contains("signed migration manifest"));
     assert!(!state.join(SemanticSnapshotSpec::ROOT_NAME).exists());
+    // Opening a trusted legacy store reserves the confinement carrier even
+    // when its payload is refused. Dry-run must preserve that empty directory.
+    let carrier_identity =
+        identity_for_path(&transaction_root).expect("reserved migration carrier");
+    assert_eq!(mode(&transaction_root), 0o700);
+    assert_eq!(
+        fs::read_dir(&transaction_root)
+            .expect("carrier entries")
+            .count(),
+        0
+    );
 
     let dry = migrate_repository_state(&path, false).expect("checksum-less dry run");
     assert_eq!(dry.status, StateMigrationStatus::Ready);
     assert_eq!(dry.mode, StateMigrationMode::DryRun);
-    assert!(!transaction_root.exists());
+    assert_eq!(
+        identity_for_path(&transaction_root).expect("unchanged migration carrier"),
+        carrier_identity
+    );
+    assert_eq!(
+        fs::read_dir(&transaction_root)
+            .expect("carrier entries")
+            .count(),
+        0
+    );
     assert!(!state.join(MANIFEST_ROOT_NAME).exists());
 
     let applied = migrate_repository_state(&path, true).expect("offline migration apply");

@@ -7124,12 +7124,16 @@ fn external_side_effect_profile_with_claude_relay(
                     profile = profile.with_visible_read_only_root(root);
                 }
                 for root in state.hidden_roots() {
-                    profile = profile.with_hidden_root(root);
+                    if !protected_controls.control_hidden_roots.contains(root) {
+                        profile = profile.with_hidden_root(root);
+                    }
                 }
                 state.verify()?;
             } else {
                 for root in crate::repository_state::unbound_control_masks()? {
-                    profile = profile.with_hidden_root(root);
+                    if !protected_controls.control_hidden_roots.contains(&root) {
+                        profile = profile.with_hidden_root(root);
+                    }
                 }
             }
             Ok(profile.finish())
