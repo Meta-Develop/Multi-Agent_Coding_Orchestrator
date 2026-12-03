@@ -633,12 +633,12 @@ mod external_migration {
                 "missing-head" => fs::remove_file(instance.direct_child(".head.json")?)?,
                 "record-temp" => AtomicStateWriter::write_direct(
                     &instance,
-                    &format!(".record-00000000000000000001-{}.tmp", "a".repeat(64)),
+                    format!(".record-00000000000000000001-{}.tmp", "a".repeat(64)),
                     b"unpublished",
                 )?,
                 "head-temp" => AtomicStateWriter::write_direct(
                     &instance,
-                    &format!(".head-{}.tmp", "a".repeat(64)),
+                    format!(".head-{}.tmp", "a".repeat(64)),
                     b"unpublished",
                 )?,
                 "missing-lock" => fs::remove_file(instance.direct_child(".budget-ledger.lock")?)?,

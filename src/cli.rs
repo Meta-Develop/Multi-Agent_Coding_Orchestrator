@@ -593,10 +593,10 @@ fn admit_repository_state_paths(
     if migrated_control_command(command) {
         require_repository_state_selection(selection.as_ref(), requested)?;
         for common in common_directories {
-            let repo = crate::git_repository::open(&common)?;
+            let repo = crate::git_repository::open(common)?;
             let effective = match &selection {
                 Some(selection) => Some(selection.clone()),
-                None => crate::repository_state::control_selection(&common)?,
+                None => crate::repository_state::control_selection(common)?,
             };
             // Admission inspects only. Store writers establish a new binding;
             // queries must never initialize or recover an absent namespace.
@@ -609,7 +609,7 @@ fn admit_repository_state_paths(
                     effective.as_ref(),
                 )?;
             } else {
-                crate::repository_state::ensure_legacy_allowed(&common, effective.as_ref())?;
+                crate::repository_state::ensure_legacy_allowed(common, effective.as_ref())?;
             }
         }
         return Ok(());

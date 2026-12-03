@@ -375,6 +375,16 @@ where
         Ok(store)
     }
 
+    /// Read-only diagnostic for already-failing missing-lock paths so unanchored
+    /// physical journals surface their root-cause error without creating locks.
+    pub(crate) fn diagnose_unlocked_root_inventory(
+        authenticator: &RepositoryAuthenticator,
+    ) -> Result<()> {
+        let store_root = AuthenticatedStateJournal::<S>::existing_root(authenticator)?;
+        verify_root_inventory_inner::<S>(authenticator, &store_root, None, false)?;
+        Ok(())
+    }
+
     /// Reads an already-initialized logical snapshot using only existing
     /// locks and exact durable state. No crash recovery, migration,
     /// scavenging, lock creation, or publication is permitted.
@@ -384,20 +394,35 @@ where
     ) -> Result<AuthenticatedSnapshot<T>> {
         validate_logical_id::<S>(logical_id)?;
         let store_root = AuthenticatedStateJournal::<S>::existing_root(&authenticator)?;
-        let store_lock = BoundStateLock::try_acquire_existing_exclusive(
+        let store_lock_name = snapshot_lock_name(logical_id);
+        let store_lock = match BoundStateLock::try_acquire_existing_exclusive(
             &store_root,
-            &snapshot_lock_name(logical_id),
-        )
-        .context(
-            "authenticated snapshot store is active, incomplete, or missing its stable lock",
-        )?;
-        let root_lock = BoundStateLock::try_acquire_existing_exclusive(
+            &store_lock_name,
+        ) {
+            Ok(lock) => lock,
+            Err(error) => {
+                if !store_root.direct_child_exists(&store_lock_name)? {
+                    verify_root_inventory_inner::<S>(&authenticator, &store_root, None, false)?;
+                }
+                return Err(error).context(
+                        "authenticated snapshot store is active, incomplete, or missing its stable lock",
+                    );
+            }
+        };
+        let root_lock = match BoundStateLock::try_acquire_existing_exclusive(
             &store_root,
             S::ROOT_LOCK_NAME,
-        )
-        .context(
-            "authenticated snapshot namespace is active, incomplete, or missing its stable lock",
-        )?;
+        ) {
+            Ok(lock) => lock,
+            Err(error) => {
+                if !store_root.direct_child_exists(S::ROOT_LOCK_NAME)? {
+                    verify_root_inventory_inner::<S>(&authenticator, &store_root, None, false)?;
+                }
+                return Err(error).context(
+                        "authenticated snapshot namespace is active, incomplete, or missing its stable lock",
+                    );
+            }
+        };
         if store_root.direct_child_exists(snapshot_init_name(logical_id))? {
             let _ = read_init_intent::<S>(&authenticator, &store_root, logical_id)?;
             bail!("authenticated snapshot initialization is transitional; recovery is required");
@@ -1466,7 +1491,7 @@ fn verify_root_inventory<S: SnapshotSpec>(
     root: &SafeRoot,
     root_lock: &BoundStateLock,
 ) -> Result<SnapshotRootUsage> {
-    verify_root_inventory_inner::<S>(authenticator, root, root_lock, false)
+    verify_root_inventory_inner::<S>(authenticator, root, Some(root_lock), false)
 }
 
 fn verify_root_inventory_allowing_metadata_temps<S: SnapshotSpec>(
@@ -1474,19 +1499,21 @@ fn verify_root_inventory_allowing_metadata_temps<S: SnapshotSpec>(
     root: &SafeRoot,
     root_lock: &BoundStateLock,
 ) -> Result<SnapshotRootUsage> {
-    verify_root_inventory_inner::<S>(authenticator, root, root_lock, true)
+    verify_root_inventory_inner::<S>(authenticator, root, Some(root_lock), true)
 }
 
 fn verify_root_inventory_inner<S: SnapshotSpec>(
     authenticator: &RepositoryAuthenticator,
     root: &SafeRoot,
-    root_lock: &BoundStateLock,
+    root_lock: Option<&BoundStateLock>,
     allow_metadata_temps: bool,
 ) -> Result<SnapshotRootUsage> {
     if S::MAX_LOGICAL_STORES == 0 || S::MAX_ROOT_ENTRIES == 0 || S::MAX_PHYSICAL_INSTANCES == 0 {
         bail!("authenticated snapshot namespace capacity must be non-zero");
     }
-    root_lock.verify(root)?;
+    if let Some(lock) = root_lock {
+        lock.verify(root)?;
+    }
     let mut entries = 0_usize;
     let mut observed = BTreeMap::<String, FileIdentity>::new();
     let mut expected = BTreeMap::<String, FileIdentity>::new();
@@ -1654,7 +1681,9 @@ fn verify_root_inventory_inner<S: SnapshotSpec>(
     if owners.len() > S::MAX_PHYSICAL_INSTANCES {
         bail!("authenticated snapshot root reached its physical retention capacity");
     }
-    root_lock.verify(root)?;
+    if let Some(lock) = root_lock {
+        lock.verify(root)?;
+    }
     if observed != expected {
         let unexpected = observed
             .keys()

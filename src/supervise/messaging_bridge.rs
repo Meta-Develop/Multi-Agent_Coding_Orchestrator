@@ -610,7 +610,7 @@ pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
     Ok(())
 }
 
-pub(crate) fn with_supervisor_messaging_session<T>(
+pub(super) fn with_supervisor_messaging_session<T>(
     run_directory: &Path,
     operation: impl FnOnce(&SupervisorMessagingSessionFactory) -> Result<T>,
 ) -> Result<T> {
