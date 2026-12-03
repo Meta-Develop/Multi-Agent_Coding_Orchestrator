@@ -4002,19 +4002,7 @@ struct ReviewRepositoryBinding {
     worktree_root: SafeRoot,
     git_dir_root: SafeRoot,
     common_dir_root: SafeRoot,
-    state: ReviewStateBinding,
-}
-
-#[derive(Debug)]
-enum ReviewStateBinding {
-    MissingMaco,
-    MissingState {
-        maco_root: SafeRoot,
-    },
-    Bound {
-        maco_root: SafeRoot,
-        state_root: SafeRoot,
-    },
+    state: crate::repository_state::ConfinementStateBinding,
 }
 
 impl ReviewRepositoryBinding {
@@ -4030,7 +4018,7 @@ impl ReviewRepositoryBinding {
             .map_err(|_| anyhow::anyhow!("review Git directory binding is unsafe"))?;
         let common_dir_root = SafeRoot::open_existing(repository.commondir())
             .map_err(|_| anyhow::anyhow!("review Git common directory binding is unsafe"))?;
-        let state = bind_review_state(&common_dir_root)?;
+        let state = crate::repository_state::ConfinementStateBinding::bind(&repository)?;
         let binding = Self {
             worktree_root,
             git_dir_root,
@@ -4051,7 +4039,7 @@ impl ReviewRepositoryBinding {
         self.common_dir_root
             .verify()
             .map_err(|_| anyhow::anyhow!("review Git common directory identity changed"))?;
-        self.state.verify(&self.common_dir_root)?;
+        self.state.verify()?;
 
         let rebound = crate::git_repository::open(self.worktree_root.path())
             .context("review repository could not be rebound")?;
@@ -4070,13 +4058,11 @@ impl ReviewRepositoryBinding {
     #[cfg(test)]
     fn confinement_profile(&self) -> Result<StrictOfflineWorkspaceProfile> {
         self.verify()?;
-        let profile = StrictOfflineWorkspaceProfile::read_only(self.worktree_root.path());
-        Ok(match &self.state {
-            ReviewStateBinding::Bound { state_root, .. } => {
-                profile.with_hidden_root(state_root.path())
-            }
-            ReviewStateBinding::MissingMaco | ReviewStateBinding::MissingState { .. } => profile,
-        })
+        let mut profile = StrictOfflineWorkspaceProfile::read_only(self.worktree_root.path());
+        for root in self.state.hidden_roots() {
+            profile = profile.with_hidden_root(root);
+        }
+        Ok(profile)
     }
 
     fn sanitized_confinement_profile(
@@ -4096,8 +4082,8 @@ impl ReviewRepositoryBinding {
                 hidden.insert(parent.to_path_buf());
             }
         }
-        if let ReviewStateBinding::Bound { state_root, .. } = &self.state {
-            hidden.insert(state_root.path().to_path_buf());
+        for root in self.state.hidden_roots() {
+            hidden.insert(root.to_path_buf());
         }
         let hidden = minimal_sanitized_hidden_roots(hidden);
         let mut profile = StrictOfflineWorkspaceProfile::read_only(view_root)
@@ -4272,7 +4258,7 @@ impl ReviewRepositoryBinding {
             git_dir_identity: self.git_dir_root.identity().clone(),
             common_dir_identity: self.common_dir_root.identity().clone(),
             git_backlink,
-            state_identity: self.state.identity(),
+            state_identity: self.state.state_identity(),
         })
     }
 }

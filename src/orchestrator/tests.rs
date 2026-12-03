@@ -3642,6 +3642,7 @@ fn authenticated_checkpoint_reference_tamper_is_rejected() {
         .contains(&missing_plan.display().to_string()));
 }
 
+#[cfg(unix)]
 #[test]
 fn orchestration_profile_binds_git_common_and_hides_sensitive_state() {
     let temp = TempDir::new().expect("tempdir");
@@ -3663,7 +3664,7 @@ fn orchestration_profile_binds_git_common_and_hides_sensitive_state() {
         orchestration_sandbox_roots(&worktree.path).expect("resolve sandbox roots");
     let linked = crate::git_repository::open(&worktree.path).expect("open linked worktree");
     assert_eq!(common, linked.commondir());
-    assert_eq!(sensitive, linked.commondir().join("maco/state"));
+    assert!(sensitive.contains(&linked.commondir().join("maco/state")));
     let spec = CommandRunSpec {
         command: "true".to_string(),
         workspace_root: worktree.path.clone(),
@@ -3672,7 +3673,7 @@ fn orchestration_profile_binds_git_common_and_hides_sensitive_state() {
         timeout: None,
         visible_read_only_roots: Vec::new(),
         visible_read_write_roots: vec![common.clone()],
-        hidden_roots: vec![sensitive.clone()],
+        hidden_roots: sensitive.clone(),
         runtime: OrchestrationExecutionRuntime::Verified,
         process_cancellation: crate::process_runner::ProcessCancellation::new(),
     };
@@ -3682,7 +3683,9 @@ fn orchestration_profile_binds_git_common_and_hides_sensitive_state() {
         "orchestrate agent commands must write the linked Git common dir so commits can persist objects and refs"
     );
     assert!(
-        profile.hidden_roots().contains(&sensitive),
+        sensitive
+            .iter()
+            .all(|root| profile.hidden_roots().contains(root)),
         "orchestrate agent commands must hide repository sensitive state"
     );
 }
