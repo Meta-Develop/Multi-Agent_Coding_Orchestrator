@@ -1775,8 +1775,8 @@
         let temp = TempDir::new().expect("tempdir");
         let first = temp.path().join("first");
         let second = temp.path().join("second");
-        fs::create_dir(&first).expect("first worktree");
-        fs::create_dir(&second).expect("second worktree");
+        Repository::init(&first).expect("first repository");
+        Repository::init(&second).expect("second repository");
         let configured = temp.path().join("explicit-root");
         let config = BoundedStatusRuntimeRootConfig {
             explicit_root: Some(configured.clone()),

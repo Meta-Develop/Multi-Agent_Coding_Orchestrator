@@ -579,8 +579,10 @@ fn runtime_environment_passthrough_allowed(invocation: ExternalAgentInvocation, 
         ExternalAgentInvocation::Vibe => {
             // The private Vibe home, credential, and privacy pins are set only
             // by the parent; no inherited owner variable may override them.
-            !matches!(key, "HOME" | "TMPDIR" | "MISTRAL_API_KEY" | "MACO_VIBE_CREDENTIAL_FILE")
-                && !key.starts_with("VIBE_")
+            !matches!(
+                key,
+                "HOME" | "TMPDIR" | "MISTRAL_API_KEY" | "MACO_VIBE_CREDENTIAL_FILE"
+            ) && !key.starts_with("VIBE_")
                 && !key.starts_with("XDG_")
         }
         _ => true,
@@ -1895,7 +1897,10 @@ fn trusted_codex_pin_target(pin: &Path) -> Result<Option<PathBuf>> {
     }
     for ancestor in pin.ancestors().skip(1) {
         let ancestor_metadata = fs::symlink_metadata(ancestor).with_context(|| {
-            format!("failed to inspect trusted Codex pin file ancestor {}", ancestor.display())
+            format!(
+                "failed to inspect trusted Codex pin file ancestor {}",
+                ancestor.display()
+            )
         })?;
         if ancestor_metadata.file_type().is_symlink() {
             bail!(
@@ -1985,7 +1990,12 @@ fn resolve_external_program(program: &Path, cwd: &Path) -> Result<PathBuf> {
         })?
     } else if program.is_absolute() {
         if fs::symlink_metadata(program)
-            .with_context(|| format!("failed to inspect external executable {}", program.display()))?
+            .with_context(|| {
+                format!(
+                    "failed to inspect external executable {}",
+                    program.display()
+                )
+            })?
             .file_type()
             .is_symlink()
         {
@@ -2419,6 +2429,7 @@ struct ProtectedWorktreeControls {
     read_write_roots: Vec<ProtectedWorktreeControl>,
     read_write_files: Vec<ProtectedWorktreeControl>,
     managed_git: Option<ManagedWorktreeGitMetadata>,
+    control_hidden_roots: Vec<PathBuf>,
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
     writable_artifact_root: Option<PathBuf>,
@@ -2467,6 +2478,7 @@ impl Eq for ExactWritableArtifactFile {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedWorktreeGitMetadata {
+    storage_binding: ManagedChildGitStorageBinding,
     worktree_git_dir: PathBuf,
     private_git_dir: PathBuf,
     private_object_dir: PathBuf,
@@ -2476,6 +2488,126 @@ struct ManagedWorktreeGitMetadata {
     fixed_private_read_only_files: Vec<PathBuf>,
     common_read_only_roots: Vec<PathBuf>,
     common_read_only_files: Vec<PathBuf>,
+}
+
+/// Retained directory capabilities distinguish replacement from equal path spelling.
+/// Only `private` is projected into the child; its external parent contains the
+/// authenticated descriptor and must never become a child-visible root.
+#[derive(Debug, Clone)]
+struct ManagedChildGitStorageBinding {
+    workspace: crate::safe_state::SafeRoot,
+    common: crate::safe_state::SafeRoot,
+    worktree: crate::safe_state::SafeRoot,
+    parent: crate::safe_state::SafeRoot,
+    private: crate::safe_state::SafeRoot,
+    shared_objects: crate::safe_state::SafeRoot,
+    private_objects: crate::safe_state::SafeRoot,
+    external: Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
+    #[cfg(target_os = "linux")]
+    mounts: Vec<(crate::safe_state::SafeRoot, u64)>,
+}
+
+impl PartialEq for ManagedChildGitStorageBinding {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self
+            .mounts
+            .iter()
+            .map(|(root, mount)| (root.path(), mount))
+            .eq(other
+                .mounts
+                .iter()
+                .map(|(root, mount)| (root.path(), mount)))
+        {
+            return false;
+        }
+        [
+            (&self.workspace, &other.workspace),
+            (&self.common, &other.common),
+            (&self.worktree, &other.worktree),
+            (&self.parent, &other.parent),
+            (&self.private, &other.private),
+            (&self.shared_objects, &other.shared_objects),
+            (&self.private_objects, &other.private_objects),
+        ]
+        .into_iter()
+        .all(|(left, right)| left.path() == right.path() && left.identity() == right.identity())
+            && self.external.is_some() == other.external.is_some()
+    }
+}
+
+impl Eq for ManagedChildGitStorageBinding {}
+
+impl ManagedChildGitStorageBinding {
+    fn bind(
+        workspace: crate::safe_state::SafeRoot,
+        git_directories: (crate::safe_state::SafeRoot, crate::safe_state::SafeRoot),
+        parent: crate::safe_state::SafeRoot,
+        private: crate::safe_state::SafeRoot,
+        shared_objects: crate::safe_state::SafeRoot,
+        private_objects: crate::safe_state::SafeRoot,
+        external: Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
+    ) -> Result<Self> {
+        let (common, worktree) = git_directories;
+        #[cfg(target_os = "linux")]
+        let mounts = [
+            &workspace,
+            &common,
+            &worktree,
+            &parent,
+            &private,
+            &shared_objects,
+            &private_objects,
+        ]
+        .into_iter()
+        .map(|root| Ok((root.clone(), root.linux_mount_id()?)))
+        .collect::<Result<_>>()?;
+        let binding = Self {
+            workspace,
+            common,
+            worktree,
+            parent,
+            private,
+            shared_objects,
+            private_objects,
+            external,
+            #[cfg(target_os = "linux")]
+            mounts,
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.workspace.verify()?;
+        self.common.verify()?;
+        self.worktree.verify()?;
+        if let Some(context) = &self.external {
+            context.revalidate()?;
+            if context.worktree_state_path() != Some(self.parent.path()) {
+                bail!("managed child private Git storage lost its external worktree binding");
+            }
+        } else if self.parent.path() != self.worktree.path() {
+            bail!("managed child private Git storage lost its legacy worktree binding");
+        }
+        self.parent.verify()?;
+        self.private.verify()?;
+        self.shared_objects.verify()?;
+        self.private_objects.verify()?;
+        #[cfg(target_os = "linux")]
+        for (root, mount) in &self.mounts {
+            root.verify_linux_mount_id(*mount)?;
+        }
+        if self.private.path().parent() != Some(self.parent.path())
+            || self.private.identity().device != self.parent.identity().device
+            || self.shared_objects.path().parent() != Some(self.common.path())
+            || self.private_objects.path().parent() != Some(self.private.path())
+            || self.private_objects.identity().device != self.private.identity().device
+        {
+            bail!("managed child private Git storage escaped its bound parent filesystem");
+        }
+        Ok(())
+    }
 }
 
 /// A collection-time binding to an already-created managed child Git boundary.
@@ -2531,6 +2663,7 @@ impl ManagedChildGitBoundary {
     }
 
     pub(crate) fn revalidate(&self) -> Result<Oid> {
+        self.metadata.storage_binding.verify()?;
         let observed = managed_worktree_git_metadata_with_mode(&self.workspace, false, false)?
             .context("managed child collection requires an existing linked Git boundary")?;
         if observed != self.metadata {
@@ -3038,6 +3171,10 @@ fn run_managed_child_git_command_allow_status(
 fn managed_child_materialization_git_profile(
     boundary: &ManagedChildGitBoundary,
 ) -> Result<StrictOfflineWorkspaceProfile> {
+    boundary.metadata.storage_binding.verify()?;
+    if let Some(context) = &boundary.metadata.storage_binding.external {
+        context.require_runtime()?;
+    }
     let mut profile = StrictOfflineWorkspaceProfile::read_only(&boundary.workspace)
         .with_writable_artifact_root(boundary.private_git_dir())
         .with_visible_read_only_root(boundary.shared_object_dir());
@@ -3739,6 +3876,12 @@ fn protected_worktree_controls_with_worker_settings(
 ) -> Result<ProtectedWorktreeControls> {
     let mut controls =
         protected_worktree_controls_for(&spec.cwd, &spec.worktree_control_exceptions)?;
+    if let Some(state) = external_control_state_binding(&spec.cwd)? {
+        controls.control_hidden_roots = state.hidden_roots().to_vec();
+        state.verify()?;
+    } else {
+        controls.control_hidden_roots = crate::repository_state::unbound_control_masks()?;
+    }
     let managed_git_runtime = spec
         .invocation
         .adapter_id()
@@ -3770,10 +3913,35 @@ fn protected_worktree_controls_with_worker_settings(
     controls.exact_writable_artifact_files =
         validate_exact_writable_artifact_files(spec, &controls)?;
     controls.writable_artifact_root = Some(validate_artifact_parent_disjoint(spec, &controls)?);
-    controls.worker_read_only_roots = validate_worker_read_only_roots(spec, &controls, worker_roots)?;
-    controls.worker_memory_max_bytes = validate_worker_memory_max_bytes(spec, worker_memory_max_bytes)?;
+    controls.worker_read_only_roots =
+        validate_worker_read_only_roots(spec, &controls, worker_roots)?;
+    controls.worker_memory_max_bytes =
+        validate_worker_memory_max_bytes(spec, worker_memory_max_bytes)?;
     controls.worker_tasks_max = validate_worker_tasks_max(spec, worker_tasks_max)?;
     Ok(controls)
+}
+
+fn external_control_state_binding(
+    workspace: &Path,
+) -> Result<Option<crate::repository_state::ConfinementStateBinding>> {
+    match crate::git_repository::open(workspace) {
+        Ok(repository) => {
+            crate::repository_state::ConfinementStateBinding::bind(&repository).map(Some)
+        }
+        Err(error) if error.code() == git2::ErrorCode::NotFound => {
+            match fs::symlink_metadata(workspace.join(".git")) {
+                Err(marker_error) if marker_error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(marker_error) => {
+                    Err(marker_error).context("cannot inspect external-agent Git marker")
+                }
+                Ok(_) => Err(error)
+                    .context("present external-agent Git marker has no valid repository binding"),
+            }
+        }
+        Err(error) => Err(error).context("external-agent confinement Git binding failed"),
+    }
 }
 
 fn receives_worker_launch_settings(spec: &ExternalAgentCommand) -> bool {
@@ -3842,6 +4010,7 @@ fn validate_worker_read_only_roots(
     let mut protected = vec![workspace];
     protected.extend(controls.iter().map(|control| control.absolute.clone()));
     protected.extend(spec.hidden_roots.iter().cloned());
+    protected.extend(controls.control_hidden_roots.iter().cloned());
     protected.extend(controls.writable_artifact_root.iter().cloned());
     for artifact in &controls.exact_writable_artifact_files {
         // The inner Codex permission covers the carrier, even though the outer
@@ -3878,20 +4047,26 @@ fn validate_worker_read_only_roots(
                     match fs::canonicalize(ancestor) {
                         Ok(resolved) => {
                             let resolved = resolved.join(normalized.strip_prefix(ancestor)?);
-                            if canonical.starts_with(&resolved) || resolved.starts_with(&canonical) {
+                            if canonical.starts_with(&resolved) || resolved.starts_with(&canonical)
+                            {
                                 bail!("root overlaps protected path {}", path.display());
                             }
                             break;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(error) => return Err(error).context("protected root could not be resolved"),
+                        Err(error) => {
+                            return Err(error).context("protected root could not be resolved")
+                        }
                     }
                 }
             }
             Ok(canonical)
         };
         validated.insert(validate().with_context(|| {
-            format!("MACO_WORKER_READ_ONLY_ROOTS entry {:?}", declared.as_os_str())
+            format!(
+                "MACO_WORKER_READ_ONLY_ROOTS entry {:?}",
+                declared.as_os_str()
+            )
         })?);
     }
     Ok(validated.into_iter().collect())
@@ -3953,7 +4128,11 @@ fn validate_exact_read_only_input_files(
                 }
             }
         }
-        for hidden in &spec.hidden_roots {
+        for hidden in spec
+            .hidden_roots
+            .iter()
+            .chain(&controls.control_hidden_roots)
+        {
             let hidden = normalized_absolute_path(hidden, "hidden root")?;
             if canonical.starts_with(&hidden) || hidden.starts_with(&canonical) {
                 bail!("exact read-only input file overlaps a hidden root");
@@ -4076,7 +4255,11 @@ fn validate_exact_writable_artifact_files(
                 }
             }
         }
-        for hidden in &spec.hidden_roots {
+        for hidden in spec
+            .hidden_roots
+            .iter()
+            .chain(&controls.control_hidden_roots)
+        {
             let hidden = normalized_absolute_path(hidden, "hidden root")?;
             if canonical.starts_with(&hidden) || hidden.starts_with(&canonical) {
                 bail!("exact writable artifact file overlaps a hidden root");
@@ -4366,6 +4549,7 @@ fn managed_worktree_git_metadata_with_mode(
 
     let canonical_workspace =
         fs::canonicalize(workspace).context("managed child worktree root could not be resolved")?;
+    let workspace_binding = crate::safe_state::SafeRoot::open_existing(&canonical_workspace)?;
     let marker_target = parse_git_path_file(&marker, Some("gitdir: "), "worktree .git marker")?;
     let worktree_git_dir = canonicalize_git_path(&canonical_workspace, &marker_target)
         .context("managed child worktree .git marker target could not be resolved")?;
@@ -4380,6 +4564,8 @@ fn managed_worktree_git_metadata_with_mode(
         .context("managed child Git directory could not be resolved")?;
     let common_dir = fs::canonicalize(repository.commondir())
         .context("managed child Git common directory could not be resolved")?;
+    let common_binding = crate::safe_state::SafeRoot::open_existing(&common_dir)?;
+    let worktree_binding = crate::safe_state::SafeRoot::open_existing(&worktree_git_dir)?;
     if repository_workdir != canonical_workspace || repository_git_dir != worktree_git_dir {
         bail!("managed child .git marker does not match the libgit2 repository binding");
     }
@@ -4478,9 +4664,12 @@ fn managed_worktree_git_metadata_with_mode(
         .peel_to_commit()
         .context("managed child Git HEAD is not a commit")?
         .id();
+    let (private_parent, external) =
+        managed_child_private_git_parent(&repository, &worktree_binding, prepare_private_storage)?;
     let private_git_dir = prepare_managed_child_private_git_dir(
         &canonical_workspace,
         &worktree_git_dir,
+        &private_parent,
         &config,
         base_oid,
         prepare_private_storage,
@@ -4490,7 +4679,19 @@ fn managed_worktree_git_metadata_with_mode(
         &private_git_dir.join("objects"),
         "managed child private Git object directory",
     )?;
-    if private_git_dir.starts_with(&common_dir) && !private_git_dir.starts_with(&worktree_git_dir) {
+    let storage_binding = ManagedChildGitStorageBinding::bind(
+        workspace_binding,
+        (common_binding, worktree_binding),
+        private_parent,
+        crate::safe_state::SafeRoot::open_existing(&private_git_dir)?,
+        crate::safe_state::SafeRoot::open_existing(common_dir.join("objects"))?,
+        crate::safe_state::SafeRoot::open_existing(&private_object_dir)?,
+        external,
+    )?;
+    if storage_binding.external.is_none()
+        && private_git_dir.starts_with(&common_dir)
+        && !private_git_dir.starts_with(&worktree_git_dir)
+    {
         bail!("managed child private Git directory escaped its per-worktree Git directory");
     }
     for read_only in common_read_only_roots
@@ -4505,6 +4706,7 @@ fn managed_worktree_git_metadata_with_mode(
     let fixed_private_read_only_files =
         vec![private_git_dir.join("HEAD"), private_git_dir.join("config")];
     Ok(Some(ManagedWorktreeGitMetadata {
+        storage_binding,
         worktree_git_dir,
         private_git_dir,
         private_object_dir,
@@ -4515,6 +4717,57 @@ fn managed_worktree_git_metadata_with_mode(
         common_read_only_roots,
         common_read_only_files,
     }))
+}
+
+fn managed_child_private_git_parent(
+    repository: &git2::Repository,
+    worktree: &crate::safe_state::SafeRoot,
+    create: bool,
+) -> Result<(
+    crate::safe_state::SafeRoot,
+    Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
+)> {
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    managed_child_private_git_parent_with_selection(
+        repository,
+        worktree,
+        create,
+        selection.as_ref(),
+    )
+}
+
+fn managed_child_private_git_parent_with_selection(
+    repository: &git2::Repository,
+    worktree: &crate::safe_state::SafeRoot,
+    create: bool,
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+) -> Result<(
+    crate::safe_state::SafeRoot,
+    Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
+)> {
+    use crate::repository_state::RepositoryStateContext;
+
+    if selection.is_some_and(|selection| selection.root().is_some()) {
+        // Never adopt or fall back to the old context after external selection.
+        worktree.ensure_direct_child_absent(MANAGED_CHILD_PRIVATE_GIT_DIR)?;
+        let context = if create {
+            RepositoryStateContext::establish_or_open(repository, selection)?
+        } else {
+            RepositoryStateContext::open_existing(repository, selection)?
+                .context("managed child external repository-state binding is absent")?
+        };
+        let parent = crate::safe_state::SafeRoot::open_existing(
+            context
+                .worktree_state_path()
+                .context("managed child external worktree-state binding is absent")?,
+        )?;
+        context.revalidate()?;
+        worktree.verify()?;
+        return Ok((parent, Some(std::sync::Arc::new(context))));
+    }
+    crate::repository_state::ensure_legacy_allowed(repository.commondir(), selection)?;
+    worktree.verify()?;
+    Ok((worktree.clone(), None))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -4789,6 +5042,7 @@ fn retained_private_git_config_matches(
 fn prepare_managed_child_private_git_dir(
     workspace: &Path,
     worktree_git_dir: &Path,
+    private_parent: &crate::safe_state::SafeRoot,
     common_config: &Path,
     base_oid: Oid,
     create_if_missing: bool,
@@ -4820,13 +5074,16 @@ fn prepare_managed_child_private_git_dir(
 
     let expected_config =
         expected_managed_child_private_config(common_config, require_attribution)?;
-    let private_git_dir = worktree_git_dir.join(MANAGED_CHILD_PRIVATE_GIT_DIR);
+    private_parent.verify()?;
+    let private_git_dir = private_parent.direct_child(MANAGED_CHILD_PRIVATE_GIT_DIR)?;
     match fs::symlink_metadata(&private_git_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create_if_missing => {
             bail!("managed child private Git directory is missing at collection time")
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            create_private_directory(&private_git_dir)?;
+            let reserved =
+                private_parent.reserve_direct_child_directory(MANAGED_CHILD_PRIVATE_GIT_DIR)?;
+            reserved.verify(private_parent)?;
             for relative in [
                 "objects",
                 "objects/info",
@@ -4865,8 +5122,9 @@ fn prepare_managed_child_private_git_dir(
 
     let private_git_dir = fs::canonicalize(&private_git_dir)
         .context("managed child private Git directory could not be resolved")?;
-    if private_git_dir.parent() != Some(worktree_git_dir) {
-        bail!("managed child private Git directory is not an exact child of its worktree Git directory");
+    private_parent.verify()?;
+    if private_git_dir.parent() != Some(private_parent.path()) {
+        bail!("managed child private Git directory is not an exact child of its bound control directory");
     }
     let metadata = fs::symlink_metadata(&private_git_dir)
         .context("failed to rebind managed child private Git directory")?;
@@ -4916,6 +5174,7 @@ fn prepare_managed_child_private_git_dir(
 fn prepare_managed_child_private_git_dir(
     _workspace: &Path,
     _worktree_git_dir: &Path,
+    _private_parent: &crate::safe_state::SafeRoot,
     _common_config: &Path,
     _base_oid: Oid,
     _create_if_missing: bool,
@@ -4982,6 +5241,7 @@ fn managed_git_environment(git: &ManagedWorktreeGitMetadata) -> Result<BTreeMap<
 fn verify_managed_git_boundary_after_launch(git: &ManagedWorktreeGitMetadata) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+    git.storage_binding.verify()?;
     let worktree_git_dir = fs::canonicalize(&git.worktree_git_dir)
         .context("managed child linked-worktree Git directory disappeared after launch")?;
     if worktree_git_dir != git.worktree_git_dir {
@@ -4990,7 +5250,8 @@ fn verify_managed_git_boundary_after_launch(git: &ManagedWorktreeGitMetadata) ->
     let private_git_dir = fs::canonicalize(&git.private_git_dir)
         .context("managed child private Git directory disappeared after launch")?;
     if private_git_dir != git.private_git_dir
-        || private_git_dir.parent() != Some(git.worktree_git_dir.as_path())
+        || private_git_dir != git.storage_binding.private.path()
+        || private_git_dir.parent() != Some(git.storage_binding.parent.path())
     {
         bail!("managed child private Git directory changed after launch");
     }
@@ -5065,7 +5326,7 @@ fn verify_managed_git_boundary_after_launch(git: &ManagedWorktreeGitMetadata) ->
             bail!("managed child active commit-msg hook changed after launch");
         }
     }
-    Ok(())
+    git.storage_binding.verify()
 }
 
 #[cfg(not(unix))]
@@ -5413,15 +5674,40 @@ fn unix_static_repository_conditions(repo: &Path) -> Result<Vec<StaticRepository
         }
     }
 
-    let stale = if let Some(expected_config) = expected_config.as_deref() {
+    let selection = crate::repository_state::control_selection(&common_dir)?;
+    let external = selection
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some());
+    let state = if external {
+        crate::repository_state::RepositoryStateContext::open_existing(
+            &repository,
+            selection.as_ref(),
+        )?
+    } else {
+        crate::repository_state::ensure_legacy_allowed(&common_dir, selection.as_ref())?;
+        None
+    };
+    let retained_worktrees = if external {
+        state
+            .as_ref()
+            .map(|state| state.shared_state_path().join("worktrees"))
+    } else {
+        Some(common_dir.join("worktrees"))
+    };
+    let stale = if let (Some(expected_config), Some(worktrees)) =
+        (expected_config.as_deref(), retained_worktrees)
+    {
         scan_stale_retained_private_git_configs(
-            &common_dir,
+            &worktrees,
             expected_config,
             MAX_RETAINED_WORKTREES,
         )?
     } else {
         None
     };
+    if let Some(state) = state {
+        state.revalidate()?;
+    }
 
     let mut findings = Vec::new();
     if let Some((message, paths)) = identity {
@@ -5472,12 +5758,11 @@ fn push_static_condition(
 
 #[cfg(unix)]
 fn scan_stale_retained_private_git_configs(
-    common_dir: &Path,
+    worktrees: &Path,
     expected_config: &[u8],
     max_entries: usize,
 ) -> Result<Option<StaticRepositoryCondition>> {
-    let worktrees = common_dir.join("worktrees");
-    let metadata = match fs::symlink_metadata(&worktrees) {
+    let metadata = match fs::symlink_metadata(worktrees) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).context("failed to inspect retained managed child worktrees")
@@ -5490,11 +5775,11 @@ fn scan_stale_retained_private_git_configs(
                 "managed child private Git path is not a non-symlink directory. {}",
                 stale_retained_private_git_remediation()
             ),
-            paths: vec![worktrees],
+            paths: vec![worktrees.to_path_buf()],
         }));
     }
     let entries =
-        fs::read_dir(&worktrees).context("failed to inspect retained managed child worktrees")?;
+        fs::read_dir(worktrees).context("failed to inspect retained managed child worktrees")?;
     let mut messages = Vec::new();
     let mut paths = Vec::new();
     let mut policy_changed = false;
@@ -5734,6 +6019,16 @@ fn validate_artifact_parent_disjoint(
             if parent.starts_with(&protected) || protected.starts_with(&parent) {
                 bail!("external-agent output parent overlaps managed Git metadata");
             }
+        }
+    }
+    for hidden in spec
+        .hidden_roots
+        .iter()
+        .chain(&controls.control_hidden_roots)
+    {
+        let hidden = normalized_absolute_path(hidden, "hidden root")?;
+        if parent.starts_with(&hidden) || hidden.starts_with(&parent) {
+            bail!("external-agent output parent overlaps a hidden control-state root");
         }
     }
     Ok(parent)
@@ -6614,6 +6909,7 @@ fn external_side_effect_profile_with_claude_relay(
         | ExternalAgentInvocation::DeepSeek
         | ExternalAgentInvocation::Vibe => {
             let mut profile = ExternalProviderProfile::for_command(spec, claude)?;
+            let state = external_control_state_binding(&spec.cwd)?;
             if protected_controls.worker_memory_max_bytes.is_some()
                 || protected_controls.worker_tasks_max.is_some()
             {
@@ -6677,6 +6973,13 @@ fn external_side_effect_profile_with_claude_relay(
                 profile = profile.with_visible_read_write_file(&control.absolute);
             }
             if let Some(git) = &protected_controls.managed_git {
+                git.storage_binding.verify()?;
+                if let Some(context) = &git.storage_binding.external {
+                    // PR-B4 must provide an approved projection before opening
+                    // execution: a private child bind must never override the
+                    // inaccessible external authority/root ancestor mask.
+                    context.require_runtime()?;
+                }
                 for root in &git.common_read_only_roots {
                     profile = profile.with_visible_read_only_root(root);
                 }
@@ -6812,6 +7115,26 @@ fn external_side_effect_profile_with_claude_relay(
             }
             for root in &spec.hidden_roots {
                 profile = profile.with_hidden_root(root);
+            }
+            for root in &protected_controls.control_hidden_roots {
+                profile = profile.with_hidden_root(root);
+            }
+            if let Some(state) = &state {
+                for root in state.public_read_only_roots() {
+                    profile = profile.with_visible_read_only_root(root);
+                }
+                for root in state.hidden_roots() {
+                    if !protected_controls.control_hidden_roots.contains(root) {
+                        profile = profile.with_hidden_root(root);
+                    }
+                }
+                state.verify()?;
+            } else {
+                for root in crate::repository_state::unbound_control_masks()? {
+                    if !protected_controls.control_hidden_roots.contains(&root) {
+                        profile = profile.with_hidden_root(root);
+                    }
+                }
             }
             Ok(profile.finish())
         }

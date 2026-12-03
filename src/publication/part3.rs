@@ -217,9 +217,8 @@ impl GhCommandContext {
                 capture_private_config_file(&hosts_path)?,
             ];
 
-            let common_state =
-                fs::canonicalize(merge::ensure_repo_common_state_directory(&source)?)
-                    .context("failed to resolve gh repository state directory")?;
+            merge::ensure_repo_common_state_directory(&source)?;
+            let state_binding = crate::repository_state::ConfinementStateBinding::bind(&source)?;
             let common_directory = fs::canonicalize(source.commondir())
                 .context("failed to resolve gh common Git directory")?;
             let primary_worktree = common_directory
@@ -251,31 +250,38 @@ impl GhCommandContext {
             );
             environment.insert("GH_PROMPT_DISABLED".to_string(), "1".to_string());
             validate_gh_environment(&environment, &directory)?;
-            let profile = TrustedFixedNetworkProfile::read_write(&directory)
+            let mut profile = TrustedFixedNetworkProfile::read_write(&directory)
                 .with_resource_limits(Default::default())
                 .with_visible_read_only_file(&config_path)
                 .with_visible_read_only_file(&hosts_path)
                 .with_hidden_root(&primary_worktree)
-                .with_hidden_root(&source_worktree)
-                .with_hidden_root(&common_state);
+                .with_hidden_root(&source_worktree);
+            for root in state_binding.hidden_roots() {
+                profile = profile.with_hidden_root(root);
+            }
+            state_binding.verify()?;
             Ok((
                 environment,
                 profile,
                 config_files,
                 token,
                 source.commondir().join("config"),
+                state_binding,
             ))
         })();
         match result {
-            Ok((environment, profile, config_files, token, source_config_path)) => Ok(Self {
-                runtime_directory,
-                environment,
-                profile,
-                config_files,
-                repository: repository.clone(),
-                token,
-                source_config_path,
-            }),
+            Ok((environment, profile, config_files, token, source_config_path, state_binding)) => {
+                Ok(Self {
+                    runtime_directory,
+                    environment,
+                    profile,
+                    config_files,
+                    repository: repository.clone(),
+                    token,
+                    source_config_path,
+                    state_binding,
+                })
+            }
             Err(error) => {
                 let erase = erase_private_config_paths_if_present(&[
                     directory.join("config.yml"),
@@ -391,6 +397,7 @@ impl GhCommandContext {
         stdin: StdinMode,
         process_cancellation: Option<&crate::process_runner::ProcessCancellation>,
     ) -> Result<merge::RequiredCommandOutput> {
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private gh runtime changed before command execution")?;
@@ -441,6 +448,7 @@ impl GhCommandContext {
             .context("private gh runtime changed during command execution")?;
         verify_private_config_files(&self.config_files)?;
         let mut output = output;
+        self.state_binding.verify()?;
         redact_private_bytes(&mut output.stdout, &self.token.bytes);
         redact_private_bytes(&mut output.stderr, &self.token.bytes);
         redact_private_bytes(&mut output.stdout, &self.token.basic);
@@ -644,15 +652,14 @@ fn classify_gh_operation(
 fn capture_approved_github_actor_binding(
     source_config_path: &Path,
 ) -> Result<ApprovedGithubActorBinding> {
-    let source_config = capture_bound_config_file(source_config_path, false).with_context(|| {
-        format!(
-            "failed to bind repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
-        )
-    })?;
+    let source_config =
+        capture_bound_config_file(source_config_path, false).with_context(|| {
+            format!(
+                "failed to bind repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
+            )
+        })?;
     let config = git2::Config::open(source_config_path).with_context(|| {
-        format!(
-            "failed to read repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
-        )
+        format!("failed to read repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration")
     })?;
     let mut values = Vec::new();
     match config.multivar(APPROVED_GITHUB_LOGIN_CONFIG_KEY, None) {
@@ -668,9 +675,7 @@ fn capture_approved_github_actor_binding(
             }
         }
         Err(error) if error.code() == git2::ErrorCode::NotFound => {}
-        Err(error) => {
-            return Err(error).context("failed to enumerate approved GitHub login pins")
-        }
+        Err(error) => return Err(error).context("failed to enumerate approved GitHub login pins"),
     }
     if values.len() != 1 || values[0].is_empty() {
         bail!(
@@ -1922,7 +1927,11 @@ pub(crate) fn validate_feedback_marker(value: &str) -> Result<()> {
         .strip_prefix("<!-- maco-feedback:")
         .and_then(|rest| rest.strip_suffix(" -->"))
         .context("feedback marker was malformed")?;
-    if hex.len() != 64 || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
         bail!("feedback marker fingerprint was malformed");
     }
     Ok(())
@@ -1934,8 +1943,8 @@ pub(crate) fn search_open_github_issues_for_feedback_marker(
     marker: &str,
 ) -> Result<Option<String>> {
     validate_feedback_marker(marker)?;
-    let repository = crate::git_repository::discover(repo)
-        .context("failed to discover the issue repository")?;
+    let repository =
+        crate::git_repository::discover(repo).context("failed to discover the issue repository")?;
     let remote = remote_url(&repository, "origin")
         .context("GitHub feedback lookup requires an 'origin' remote")?;
     let github_repository = github_repository_identity(&remote)?;

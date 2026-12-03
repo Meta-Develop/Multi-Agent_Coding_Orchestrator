@@ -169,6 +169,7 @@ pub(crate) fn random_identifier() -> Result<String> {
 /// Resolves and revalidates the owner-private repository state root that must
 /// be hidden from every untrusted child process. The returned path is only a
 /// mount/confinement target; consumers receive no key material.
+#[cfg(all(test, unix))]
 pub(crate) fn sensitive_state_root(common_dir: &Path) -> Result<std::path::PathBuf> {
     let (state_root, context) = crate::repository_state::open_shared_control(common_dir, false)?;
     if let Some(context) = context {

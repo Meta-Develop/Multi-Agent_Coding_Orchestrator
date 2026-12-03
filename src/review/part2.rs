@@ -1,42 +1,3 @@
-impl ReviewStateBinding {
-    fn verify(&self, common_root: &SafeRoot) -> Result<()> {
-        match self {
-            Self::MissingMaco => {
-                if common_root.direct_child_exists("maco")? {
-                    bail!("review Git state root appeared during review");
-                }
-            }
-            Self::MissingState { maco_root } => {
-                maco_root
-                    .verify()
-                    .map_err(|_| anyhow::anyhow!("review Git state parent changed"))?;
-                if maco_root.direct_child_exists("state")? {
-                    bail!("review Git state root appeared during review");
-                }
-            }
-            Self::Bound {
-                maco_root,
-                state_root,
-            } => {
-                maco_root
-                    .verify()
-                    .map_err(|_| anyhow::anyhow!("review Git state parent changed"))?;
-                state_root
-                    .verify()
-                    .map_err(|_| anyhow::anyhow!("review Git state root changed"))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn identity(&self) -> Option<FileIdentity> {
-        match self {
-            Self::Bound { state_root, .. } => Some(state_root.identity().clone()),
-            Self::MissingMaco | Self::MissingState { .. } => None,
-        }
-    }
-}
-
 fn minimal_sanitized_hidden_roots(roots: BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let mut roots = roots.into_iter().collect::<Vec<_>>();
     roots.sort_by(|left, right| {
@@ -53,29 +14,6 @@ fn minimal_sanitized_hidden_roots(roots: BTreeSet<PathBuf>) -> Vec<PathBuf> {
         minimal.push(root);
     }
     minimal
-}
-
-fn bind_review_state(common_root: &SafeRoot) -> Result<ReviewStateBinding> {
-    if !common_root.direct_child_exists("maco")? {
-        return Ok(ReviewStateBinding::MissingMaco);
-    }
-    let maco = common_root
-        .bind_existing_managed_direct_child_directory("maco")
-        .map_err(|_| anyhow::anyhow!("review Git state parent is unsafe"))?;
-    let maco_root = SafeRoot::open_existing(maco.path())
-        .map_err(|_| anyhow::anyhow!("review Git state parent binding is unsafe"))?;
-    if !maco_root.direct_child_exists("state")? {
-        return Ok(ReviewStateBinding::MissingState { maco_root });
-    }
-    let state = maco_root
-        .bind_existing_managed_direct_child_directory("state")
-        .map_err(|_| anyhow::anyhow!("review Git state root is unsafe"))?;
-    let state_root = SafeRoot::open_existing(state.path())
-        .map_err(|_| anyhow::anyhow!("review Git state root binding is unsafe"))?;
-    Ok(ReviewStateBinding::Bound {
-        maco_root,
-        state_root,
-    })
 }
 
 #[derive(Debug, Default, Clone, Copy)]

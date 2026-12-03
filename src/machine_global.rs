@@ -109,6 +109,10 @@ impl RepositoryStateSelection {
         self.root.as_deref()
     }
 
+    pub(crate) fn config_path(&self) -> &Path {
+        &self.config_path
+    }
+
     /// A CLI path selects the registered root, never registers an arbitrary path.
     pub fn require_registered_root(&self, requested: &Path) -> Result<()> {
         self.revalidate()?;

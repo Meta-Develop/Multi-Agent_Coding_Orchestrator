@@ -643,6 +643,7 @@ struct RepositoryPathBindings {
     worktree: DirectoryBindingGuard,
     git_dir: DirectoryBindingGuard,
     common_dir: DirectoryBindingGuard,
+    control: crate::repository_state::ConfinementStateBinding,
 }
 
 impl RepositoryPathBindings {
@@ -656,6 +657,7 @@ impl RepositoryPathBindings {
             worktree: DirectoryBindingGuard::bind(worktree)?,
             git_dir: DirectoryBindingGuard::bind(repository.path())?,
             common_dir: DirectoryBindingGuard::bind(repository.commondir())?,
+            control: crate::repository_state::ConfinementStateBinding::bind(&repository)?,
         };
         bindings.verify()?;
         Ok(bindings)
@@ -670,7 +672,8 @@ impl RepositoryPathBindings {
             .context("repository Git directory changed")?;
         self.common_dir
             .verify()
-            .context("repository common directory changed")
+            .context("repository common directory changed")?;
+        self.control.verify()
     }
 }
 
@@ -873,6 +876,13 @@ fn sanitize_text(repo: &Path, text: &str) -> String {
         Redactor::new().with_private_value("repository-path", repo.display().to_string());
     if let Some(parent) = repo.parent() {
         redactor = redactor.with_private_value("repository-parent", parent.display().to_string());
+    }
+    let hidden = match crate::repository_state::unbound_control_masks() {
+        Ok(hidden) => hidden,
+        Err(_) => return "<redacted:repository-state-binding-unavailable>".to_string(),
+    };
+    for root in hidden {
+        redactor = redactor.with_private_value("control-state-path", root.display().to_string());
     }
     if let Ok(repository) = crate::git_repository::open(repo) {
         redactor = redactor
