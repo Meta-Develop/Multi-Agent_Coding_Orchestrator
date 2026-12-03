@@ -471,18 +471,16 @@ fn gate_repository_state_selection(
     };
     let mut common_directories = Vec::new();
     let mut discover_repo = |path: &Path| -> Result<()> {
-        let repo = crate::git_repository::discover(path)
-            .with_context(|| format!("failed to discover repository from {}", path.display()))?;
-        common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
         Ok(())
     };
     if matches!(command.as_slice(), ["inbox", "workspace", ..]) {
         let config = path_arg("config").context("inbox workspace configuration is missing")?;
         for repo in inbox::load_workspace_repositories(config)? {
             if repo.enabled {
-                if let Ok(discovered) = crate::git_repository::discover(&repo.path) {
-                    common_directories.push(std::fs::canonicalize(discovered.commondir())?);
-                }
+                discover_repo(&repo.path)?;
             }
         }
     } else if matches!(command.as_slice(), ["scope", "serve"]) {
