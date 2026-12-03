@@ -459,7 +459,10 @@ fn service_from_stored<R: CoordinationGithubRunner>(
 
 fn optional_read_only_authenticator(repo_path: &Path) -> Result<Option<RepositoryAuthenticator>> {
     let repo = git_repository::discover(repo_path)?;
-    if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+    if crate::repository_state::existing_shared_path(&repo)
+        .context("MACO state parent directory is unsafe")?
+        .is_none()
+    {
         return Ok(None);
     }
     Ok(Some(repository_authenticator_key_only(repo_path)?))
