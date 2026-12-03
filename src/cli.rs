@@ -418,7 +418,7 @@ impl Cli {
             Command::Agent(command) => command.run(),
             Command::Agents(command) => command.run(),
             Command::Llm(command) => command.run(),
-            Command::Evaluation(command) => command.run(),
+            Command::Evaluation(command) => command.run(self.state_dir.as_deref()),
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
@@ -448,17 +448,18 @@ fn gate_repository_state_selection(
             | ["optimizer", ..]
             | ["orchestrate", "validate"]
             | ["eval-harness", ..]
+            | ["evaluation", "run" | "rescore"]
             | ["supervise", "selection-preflight"]
             | ["autopilot", "plan" | "run"]
     ) {
         return Ok(());
     }
-    // Run and merge-arbitrate run pure operand validation before opening
-    // repository state; each enforces repository-state admission after validating
-    // operands and before accessing repository or runner state.
+    // Run, merge-arbitrate, and evaluation experiment run pure operand or
+    // preflight validation before opening repository state; each enforces
+    // repository-state admission before accessing repository or runner state.
     if matches!(
         command.as_slice(),
-        ["supervise", "run"] | ["merge", "arbitrate"]
+        ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
     ) {
         return Ok(());
     }
@@ -536,6 +537,27 @@ fn admit_single_repository_state(
         .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
     let common = std::fs::canonicalize(repo.commondir())?;
     admit_repository_state_paths(&[common], machine_global_config, None, false, requested)
+}
+
+fn admit_evaluation_repository_state(
+    repo_path: &Path,
+    source_repo: Option<&Path>,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let mut common_directories = Vec::new();
+    for path in std::iter::once(repo_path).chain(source_repo) {
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
+    }
+    admit_repository_state_paths(
+        &common_directories,
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
 }
 
 fn admit_repository_state_paths(
@@ -623,6 +645,46 @@ mod repository_state_admission_tests {
                 "repositories": [{ "id": "repository", "path": repository }]
             }))?,
         )?;
+        let source_repo = config.with_file_name("source-repository");
+        let source_git = git2::Repository::init(&source_repo)?;
+        fs::write(source_repo.join("README.md"), "evaluated source tree\n")?;
+        let commit_id = {
+            let mut index = source_git.index()?;
+            index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = source_git.find_tree(tree_id)?;
+            let signature = git2::Signature::now("Test", "test@example.com")?;
+            source_git.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?
+        };
+        let base_commit = commit_id.to_string();
+        let manifest_path = config.with_file_name("manifest.json");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/model_mix_evaluation/experiment-manifest-v1.json"),
+            &manifest_path,
+        )?;
+        let plan_path = config.with_file_name("provider-plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "task": "cli real-provider caller plan",
+                "max_depth": 2,
+                "max_child_assignments": 1,
+                "max_child_retries": 0,
+                "child_timeout_seconds": 10,
+                "assignments": [{
+                    "id": "docs-child",
+                    "phase": "execution",
+                    "assigned_paths": ["README.md"],
+                    "worker_assignments": [{"id": "worker-a", "assigned_paths": ["README.md"]}]
+                }]
+            }))?,
+        )?;
+        let runtime_bin = config.with_file_name("runtime-bin");
+        fs::write(&runtime_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o700))?;
         let cases = [
             vec![
                 "supervise",
@@ -688,16 +750,38 @@ mod repository_state_admission_tests {
                 "--machine-global-runtime-root-id",
                 "runtime",
             ],
-            vec!["evaluation", "experiment", "manifest.json"],
+            vec![
+                "evaluation",
+                "experiment",
+                "manifest.json",
+                "--execute-held-out",
+                "--execution",
+                "real-provider",
+                "--allow-real-provider",
+                "--source-repo",
+                "source-repo",
+                "--base-commit",
+                "base-commit",
+                "--provider-plan",
+                "provider-plan",
+                "--runtime",
+                "codex",
+                "--runtime-bin",
+                "runtime-bin",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
         ];
         for case in cases {
             let mut argv = vec![OsString::from("maco")];
-            argv.extend(case.iter().map(|arg| {
-                if *arg == "workspace.json" {
-                    workspace_config.clone().into_os_string()
-                } else {
-                    OsString::from(*arg)
-                }
+            argv.extend(case.iter().map(|arg| match *arg {
+                "workspace.json" => workspace_config.clone().into_os_string(),
+                "manifest.json" => manifest_path.clone().into_os_string(),
+                "source-repo" => source_repo.clone().into_os_string(),
+                "base-commit" => OsString::from(base_commit.as_str()),
+                "provider-plan" => plan_path.clone().into_os_string(),
+                "runtime-bin" => runtime_bin.clone().into_os_string(),
+                _ => OsString::from(*arg),
             }));
             if !case.starts_with(&["inbox", "workspace"]) {
                 argv.push("--repo".into());
@@ -709,7 +793,10 @@ mod repository_state_admission_tests {
             argv.push(state.clone().into_os_string());
             let cli = Cli::try_parse_from(argv)?;
             let admission = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref());
-            let result = if case.starts_with(&["supervise", "run"]) {
+            let deferred = case.starts_with(&["supervise", "run"])
+                || case.starts_with(&["merge", "arbitrate"])
+                || case.starts_with(&["evaluation", "experiment"]);
+            let result = if deferred {
                 admission?;
                 cli.run()
             } else {
@@ -723,6 +810,7 @@ mod repository_state_admission_tests {
                 "{case:?}: {error:#}"
             );
             assert!(!state.exists());
+            assert!(!repository.join(".maco").exists());
         }
         Ok(())
     }
@@ -5213,7 +5301,7 @@ struct EvaluationCommand {
 }
 
 impl EvaluationCommand {
-    fn run(self) -> Result<()> {
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
         match self.command {
             EvaluationSubcommand::Run(args) => run_evaluation_command(args),
             EvaluationSubcommand::Rescore(args) => run_evaluation_rescore_command(
@@ -5227,7 +5315,9 @@ impl EvaluationCommand {
                 args.repo,
                 args.json,
             ),
-            EvaluationSubcommand::Experiment(args) => run_evaluation_experiment_command(args),
+            EvaluationSubcommand::Experiment(args) => {
+                run_evaluation_experiment_command(args, state_dir)
+            }
         }
     }
 }
@@ -5411,7 +5501,10 @@ fn resolve_held_out_explicit_source_cli(
     }
 }
 
-fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
+fn run_evaluation_experiment_command(
+    args: RunExperimentArgs,
+    state_dir: Option<&Path>,
+) -> Result<()> {
     if args.validate_only {
         if args.execute_held_out
             || args.allow_real_provider
@@ -5472,12 +5565,32 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         })?
     };
     if let Some(request) = real_provider {
-        let results = crate::evaluation::run_held_out_real_provider_experiment(
-            &manifest, request, &args.repo,
+        let source_repo = request.source.source_repo.clone();
+        let machine_global_config = request.machine_global_retention.config.clone();
+        let results = crate::evaluation::run_held_out_real_provider_experiment_with_admission(
+            &manifest,
+            request,
+            &args.repo,
+            || {
+                admit_evaluation_repository_state(
+                    &args.repo,
+                    Some(&source_repo),
+                    Some(&machine_global_config),
+                    state_dir,
+                )
+            },
         )?;
         return print_query_report(&results, args.json);
     }
     if args.execute_held_out {
+        admit_evaluation_repository_state(
+            &args.repo,
+            held_out_explicit_source_baseline
+                .as_ref()
+                .map(|baseline| baseline.source_repo.as_path()),
+            None,
+            state_dir,
+        )?;
         let results = crate::evaluation::run_experiment_with_held_out_and_source(
             &manifest,
             crate::evaluation::ExperimentRunRequest {
@@ -5489,6 +5602,7 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         )?;
         return print_query_report(&results, args.json);
     }
+    admit_evaluation_repository_state(&args.repo, None, None, state_dir)?;
     let results = crate::evaluation::run_fake_supervise_experiment(
         &manifest,
         crate::evaluation::ExperimentRunRequest {
