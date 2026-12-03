@@ -71,7 +71,7 @@ fn linked_claim_creation_recovers_only_identical_two_link_generations() -> Resul
         if conflict {
             let _fault = ClaimAtomicTestFaultGuard::install(
                 None,
-                Some(ClaimFallbackCrashPoint::AfterLinkPublication),
+                Some(ClaimFallbackCrashPoint::LinkPublication),
             );
             CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
             assert!(
@@ -89,7 +89,7 @@ fn linked_claim_creation_recovers_only_identical_two_link_generations() -> Resul
         } else {
             let _fault = ClaimAtomicTestFaultGuard::install(
                 Some(libc::EINVAL),
-                Some(ClaimFallbackCrashPoint::AfterLinkPublication),
+                Some(ClaimFallbackCrashPoint::LinkPublication),
             );
             CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
             assert!(
@@ -145,14 +145,14 @@ fn linked_existing_claim_recovers_displacement_and_publication_interruptions() -
                 libc::RENAME_NOREPLACE,
             )?;
             CLAIM_TEST_FALLBACK_CRASH
-                .with(|value| value.set(Some(ClaimFallbackCrashPoint::AfterLinkPublication)));
+                .with(|value| value.set(Some(ClaimFallbackCrashPoint::LinkPublication)));
             assert!(
                 rename_claim_entry(&directory, &staged.name, target, libc::RENAME_NOREPLACE)
                     .is_err()
             );
         } else {
             CLAIM_TEST_FALLBACK_CRASH
-                .with(|value| value.set(Some(ClaimFallbackCrashPoint::AfterLinkPublication)));
+                .with(|value| value.set(Some(ClaimFallbackCrashPoint::LinkPublication)));
             assert!(rename_claim_entry(
                 &directory,
                 target,
@@ -1065,12 +1065,12 @@ fn noreplace_fallback_recovers_crashes_before_and_after_new_publication() -> Res
     for (claim_id, crash, expected_heartbeats) in [
         (
             "fallback-crash-old",
-            ClaimFallbackCrashPoint::AfterOldDisplacement,
+            ClaimFallbackCrashPoint::OldDisplacement,
             0,
         ),
         (
             "fallback-crash-new",
-            ClaimFallbackCrashPoint::AfterNewPublication,
+            ClaimFallbackCrashPoint::NewPublication,
             1,
         ),
     ] {
@@ -1113,7 +1113,7 @@ fn fallback_recovery_preserves_tampered_duplicate_and_unsafe_residue() -> Result
         {
             let _fault = ClaimAtomicTestFaultGuard::install(
                 Some(libc::EINVAL),
-                Some(ClaimFallbackCrashPoint::AfterOldDisplacement),
+                Some(ClaimFallbackCrashPoint::OldDisplacement),
             );
             heartbeat_with_clock(
                 repo,

@@ -139,7 +139,7 @@ fn move_regular_noreplace(directory: &File, source: &OsStr, target: &OsStr) -> R
         bail!("claim link fallback identity/content changed; preserving both entries");
     }
     directory.sync_all()?;
-    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::AfterLinkPublication)?;
+    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::LinkPublication)?;
     let rebound = claim_entry_stat(directory, source)?;
     if claim_stat_identity(&rebound) != expected.identity
         || rebound.st_mode & libc::S_IFMT != libc::S_IFREG

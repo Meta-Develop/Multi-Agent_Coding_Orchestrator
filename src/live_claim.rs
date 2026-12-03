@@ -1052,9 +1052,9 @@ struct ClaimFallbackTransaction {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimFallbackCrashPoint {
-    AfterOldDisplacement,
-    AfterNewPublication,
-    AfterLinkPublication,
+    OldDisplacement,
+    NewPublication,
+    LinkPublication,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1237,7 +1237,7 @@ fn publish_existing_claim_noreplace_fallback(
     directory
         .sync_all()
         .context("failed to flush old claim displacement")?;
-    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::AfterOldDisplacement)?;
+    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::OldDisplacement)?;
 
     let transaction_result = (|| -> Result<()> {
         let displaced = read_entry_generation(root, &transaction.name, MAX_CLAIM_BYTES)
@@ -1261,7 +1261,7 @@ fn publish_existing_claim_noreplace_fallback(
         directory
             .sync_all()
             .context("failed to flush no-replace claim publication")?;
-        maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::AfterNewPublication)?;
+        maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::NewPublication)?;
 
         let published_board =
             capture_claim_board_snapshot_excluding(root, &[(&transaction.name, initial_target)])?;

@@ -663,11 +663,6 @@ fn scavenge_private_random_directories_linux(
         } else {
             directory
         };
-        tree_budget.entries.remaining_entries = tree_budget
-            .entries
-            .remaining_entries
-            .checked_sub(1)
-            .context("private residue payloads exceed tree entry budget")?;
         audit_private_residue_tree(
             directory.as_raw_fd(),
             root_stat.st_dev,
