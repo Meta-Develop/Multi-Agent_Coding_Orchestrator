@@ -7,6 +7,178 @@
 //! The raw export (effective config/transcript) is never published.
 use super::*;
 
+/// A transient provider rejection, separate from task or completion quality.
+/// Only bounded protocol identifiers are retained; provider message bodies are private.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ProviderCapacityFailure {
+    pub raw_http_status: Option<u16>,
+    pub provider_error_code: Option<String>,
+}
+
+fn capacity_failure(text: &str) -> Option<ProviderCapacityFailure> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            return structured_capacity_failure(&value);
+        }
+        // This is the Mistral SDK exception envelope. Do not scan arbitrary
+        // prose for status numbers or JSON quoted by tests and tool diagnostics.
+        sdk_capacity_failure(line)
+    })
+}
+
+fn sdk_capacity_failure(text: &str) -> Option<ProviderCapacityFailure> {
+    let envelope = text.trim().strip_prefix("API error occurred: Status ")?;
+    let (status, body) = envelope.split_once(". Body: ")?;
+    let status = status.parse::<u16>().ok()?;
+    let mut body: serde_json::Value = serde_json::from_str(body).ok()?;
+    body.as_object_mut()?
+        .entry("status")
+        .or_insert(serde_json::json!(status));
+    structured_capacity_failure(&body)
+}
+
+fn provider_identifier(value: &serde_json::Value) -> Option<String> {
+    let text = match value {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    (!text.is_empty()
+        && text.len() <= 64
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))
+    .then_some(text)
+}
+
+/// Inspect protocol fields only, never recursively search message/tool text.
+fn structured_capacity_failure(value: &serde_json::Value) -> Option<ProviderCapacityFailure> {
+    let object = value.as_object()?;
+    if object
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| {
+            matches!(
+                kind,
+                "message"
+                    | "tool_result"
+                    | "tool_call"
+                    | "tool.stdout"
+                    | "tool.stderr"
+                    | "turn.completed"
+                    | "turn.failed"
+            )
+        })
+    {
+        return None;
+    }
+    let error = object.get("error").and_then(serde_json::Value::as_object);
+    let field = |key| {
+        error
+            .and_then(|error| error.get(key))
+            .or_else(|| object.get(key))
+    };
+    let raw_http_status = ["raw_status_code", "status_code", "status", "http_status"]
+        .into_iter()
+        .find_map(|key| {
+            field(key)
+                .and_then(provider_identifier)?
+                .parse::<u16>()
+                .ok()
+        });
+    let provider_error_code = ["code", "error_code"]
+        .into_iter()
+        .find_map(|key| field(key).and_then(provider_identifier));
+    let capacity_type = ["type", "error"]
+        .into_iter()
+        .filter_map(|key| field(key).and_then(serde_json::Value::as_str))
+        .any(|kind| {
+            matches!(
+                kind,
+                "backend_out_of_capacity"
+                    | "rate_limit_exceeded"
+                    | "rate_limited"
+                    | "rate_limit_error"
+                    | "rate_limit"
+            )
+        });
+    if raw_http_status == Some(429)
+        || capacity_type
+        || provider_error_code.as_deref() == Some("3505")
+    {
+        return Some(ProviderCapacityFailure {
+            raw_http_status,
+            provider_error_code,
+        });
+    }
+    // Runtime error events may carry the SDK exception as their error/message.
+    ["error", "message"]
+        .into_iter()
+        .find_map(|key| object.get(key)?.as_str().and_then(sdk_capacity_failure))
+}
+
+/// Called on parent-held failure captures only. Completed assistant/tool content
+/// in stdout is never searched for provider errors.
+pub(super) fn retain_capacity_failure(
+    report: &mut ExternalAgentRun,
+    invocation: ExternalAgentInvocation,
+) {
+    if invocation != ExternalAgentInvocation::Vibe
+        || report.exit_code == Some(0)
+        || !report.stdout.target_launch_attempted
+        || report
+            .stdout
+            .run_metadata
+            .provider_capacity_failure
+            .is_some()
+    {
+        return;
+    }
+    let mut failure = capacity_failure(&String::from_utf8_lossy(&report.stderr.bytes));
+    let runtime_failure = report.error.as_deref().and_then(capacity_failure);
+    let stream_failures = report
+        .stdout
+        .bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+            let kind = value.get("type").and_then(serde_json::Value::as_str)?;
+            if !matches!(kind, "error" | "runtime.error" | "runtime.failure") {
+                return None;
+            }
+            structured_capacity_failure(&value)
+        });
+    for additional in runtime_failure.into_iter().chain(stream_failures) {
+        if let Some(failure) = &mut failure {
+            failure.raw_http_status = failure.raw_http_status.or(additional.raw_http_status);
+            if failure.provider_error_code.is_none() {
+                failure.provider_error_code = additional.provider_error_code;
+            }
+        } else {
+            failure = Some(additional);
+        }
+    }
+    let Some(failure) = failure else { return };
+    let summary = format!(
+        "transient provider capacity rejection: HTTP status {:?}, provider error code {:?}",
+        failure.raw_http_status, failure.provider_error_code
+    );
+    report
+        .stdout
+        .run_metadata
+        .environment_failures
+        .push(environment_failure(
+            EnvironmentFailureCategory::NetworkUnavailable,
+            None,
+            summary.clone(),
+        ));
+    report.stdout.run_metadata.provider_capacity_failure = Some(failure);
+    report.stdout.run_metadata.held_provider_capacity_failure = true;
+    report.error = append_external_error(report.error.take(), Some(summary));
+    report.publishable = false;
+}
+
 /// Child environment key carrying the Mistral credential. Never argv/prompt/report.
 pub(super) const CREDENTIAL_ENV: &str = "MISTRAL_API_KEY";
 /// Operator-only dotenv source for the Mistral credential.

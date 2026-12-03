@@ -24,6 +24,7 @@ TOOLS = tuple('/usr/bin/' + name for name in
               ('python3', 'git', 'bwrap', 'systemctl', 'systemd-run', 'loginctl'))
 SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 STORE_ROOT = re.compile(r'/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+')
+MAX_DOCTOR_OUTPUT = 256 * 1024
 
 
 class Refusal(ValueError):
@@ -148,13 +149,13 @@ def command(argv, env, timeout=10):
     result = subprocess.run([str(value) for value in argv], env=env, cwd='/',
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, timeout=timeout, check=True)
-    return result.stdout.decode('utf-8', errors='replace').strip()
+    return result.stdout.decode('utf-8').strip()
 
 
 def try_command(run, argv, env):
     try:
         return run(argv, env=env, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
         return ''
 
 
@@ -206,7 +207,7 @@ def maco_candidates(home, store=Path('/nix/store')):
 
 def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/wsl.conf'),
                         runtime_dir=None, tools=TOOLS, candidates=None, run=command,
-                        validate=trusted_executable, runtime_stat=os.lstat):
+                        validate=trusted_executable, runtime_stat=os.lstat, repo=None):
     if uid is None:
         uid = os.getuid()
     home = Path.home() if home is None else Path(home)
@@ -270,6 +271,38 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
         match = re.search(r'\b(\d+)\.(\d+)\.(\d+)', item['version'])
         return tuple(map(int, match.groups())) if match else (0, 0, 0)
     result['recommended_maco'] = max(compatible, key=version_key)['path'] if compatible else None
+    require(repo is None or (isinstance(repo, str) and repo.startswith('/')
+            and not any(ord(c) < 32 for c in repo)), 'Storage repository must be an absolute Linux path')
+    result['storage_repo'] = str(home if repo is None else repo)
+    result['storage'] = None
+    result['doctor_checks'] = None
+    result['live_execution'] = {'status': 'unknown', 'reason': 'not tested by read-only readiness'}
+    if result['recommended_maco']:
+        # Doctor may exit 1 for an observed failure; that is still valid evidence.
+        try:
+            try:
+                raw = run([result['recommended_maco'], 'doctor', '--json', '--repo',
+                           result['storage_repo']], env=env, timeout=10)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1:
+                    raise
+                raw = error.stdout
+            if isinstance(raw, bytes):
+                require(len(raw) <= MAX_DOCTOR_OUTPUT, 'Doctor output too large')
+                raw = raw.decode('utf-8')
+            require(isinstance(raw, str) and len(raw.encode('utf-8')) <= MAX_DOCTOR_OUTPUT,
+                    'Invalid doctor output')
+            report = json.loads(raw)
+            if isinstance(report, dict) and report.get('schema_version') in (1, 2):
+                storage = report.get('storage') if report['schema_version'] == 2 else None
+                if storage is None or (isinstance(storage, dict)
+                        and type(storage.get('has_failures')) is bool
+                        and isinstance(storage.get('checks'), list)
+                        and isinstance(storage.get('observations'), dict)):
+                    result['storage'] = storage
+                    result['doctor_checks'] = report.get('checks')
+        except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
+            pass
     config = home / '.config/maco/machine-global.json'
     config_result = {'exists': config.exists(), 'tmpfs_warning': False}
     try:
@@ -282,7 +315,7 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
                 return any(tmpfs(child, key) for child in value)
             return isinstance(value, str) and value.startswith('/run/user/') and ('root' in key or key == 'path')
         config_result['tmpfs_warning'] = tmpfs(data)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     result['machine_global'] = config_result
     result['workbench_prepared'] = (home / '.local/share/maco/workbench/prepared.json').is_file()
@@ -533,6 +566,7 @@ def main(argv=None):
     modes.add_argument('--probe-user-manager', action='store_true')
     modes.add_argument('--apply-root', action='store_true')
     parser.add_argument('--user')
+    parser.add_argument('--repo', help='Existing Linux repository to observe during --check')
     parser.add_argument('--runtime-closure')
     parser.add_argument('--mars-binary', '--maco-binary', dest='maco_binary')
     parser.add_argument('--mars-sha256', '--maco-sha256', dest='maco_sha256')
@@ -548,7 +582,7 @@ def main(argv=None):
             require(os.getuid() != 0 and os.geteuid() == os.getuid(), '--check requires the ordinary non-root WSL user')
             import pwd
             user = pwd.getpwuid(os.getuid())
-            result = inspect_environment(home=user.pw_dir, uid=user.pw_uid, username=user.pw_name)
+            result = inspect_environment(home=user.pw_dir, uid=user.pw_uid, username=user.pw_name, repo=args.repo)
         else:
             if args.user is None:
                 args.user = os.environ.get('SUDO_USER')

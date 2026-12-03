@@ -2,6 +2,9 @@
 //! cross-process registry locking, and active-use leases.
 
 mod binding;
+#[cfg(target_os = "linux")]
+pub(crate) mod catalog_fence;
+mod catalog_lease;
 mod document;
 mod incarnation;
 mod launch_operation;
@@ -20,6 +23,7 @@ mod peer;
 pub mod test_worker;
 
 pub use binding::SelectedAccountBinding;
+pub use catalog_lease::ModelCatalogLease;
 pub use incarnation::new_account_incarnation;
 pub use launch_operation::{LaunchOperationState, LaunchOperationStatus};
 pub(crate) use observe::model_has_selectable_efforts;

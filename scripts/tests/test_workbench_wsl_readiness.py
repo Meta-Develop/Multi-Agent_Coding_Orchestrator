@@ -205,6 +205,97 @@ def run(host):
 
 
 class ReadyTests(unittest.TestCase):
+    def test_corrupt_deep_oversized_and_non_object_doctor_are_unknown(self):
+        valid = json.dumps({'schema_version': 2, 'checks': [], 'storage': {
+            'has_failures': False, 'checks': [], 'observations': {'note': 'valid'}}})
+        for raw in (valid.replace('valid', '\ufffd').encode('utf-8').replace(b'\xef\xbf\xbd', b'\xff'),
+                    '{"nested":' + '[' * 10000 + '0' + ']' * 10000 + '}',
+                    valid + ' ' * PROBE.MAX_OUTPUT, '[]', 'null', 'false', '1'):
+            with self.subTest(raw=repr(raw)[:80]):
+                host = FakeHost()
+                host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, raw)
+                result = PROBE.probe(host)
+                self.assertTrue(result['ready'])
+                self.assertIsNone(result['storage'])
+                self.assertIsNone(result['doctor_checks'])
+
+    def test_v1_cannot_supply_v2_storage_evidence(self):
+        host = FakeHost()
+        host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, json.dumps({
+            'schema_version': 1, 'checks': [],
+            'storage': {'has_failures': False, 'checks': [], 'observations': {}}}))
+        self.assertIsNone(PROBE.probe(host)['storage'])
+
+    def test_stdin_rejects_invalid_json_without_probing_or_tracebacks(self):
+        for raw in (b'\xff', b'{', b'[]', b'null', b'true', b'1', b'"text"',
+                    b'{"repo":[]}', b'{"repo":"relative"}',
+                    b'{"nested":' + b'[' * 10000 + b'0' + b']' * 10000 + b'}',
+                    b'{}' + b' ' * PROBE.MAX_REQUEST,
+                    b'{"repo":"/' + b'a' * PROBE.MAX_REQUEST + b'"}'):
+            with self.subTest(raw=repr(raw)[:80]):
+                host, stdout = FakeHost(), io.StringIO()
+                code = PROBE.main(host, stdout, stdin=io.BytesIO(raw))
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    'version': 1, 'ok': False, 'error': {'code': 'probe_failed'}})
+                self.assertEqual(stdout.getvalue().count('\n'), 1)
+                self.assertEqual(host.calls, [])
+
+    def test_json_recursion_failure_is_caught_at_stdin_and_doctor_boundaries(self):
+        host, stdout = FakeHost(), io.StringIO()
+        host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = (0, '{}')
+        with mock.patch.object(PROBE.json, 'loads', side_effect=RecursionError) as loads:
+            code = PROBE.main(host, stdout, stdin=io.BytesIO(b'{}'))
+            self.assertEqual(PROBE.inspect_doctor(host, MACO, {}, HOME), {
+                'storage': None, 'doctor_checks': None})
+            self.assertEqual(loads.call_count, 2)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(stdout.getvalue())['ok'], False)
+
+    def test_stdin_utf8_repository_is_preserved_and_empty_request_is_supported(self):
+        for request, expected in (({}, HOME), ({'repo': '/project-\u65e5\u672c'}, '/project-\u65e5\u672c')):
+            host, stdout = FakeHost(), io.StringIO()
+            raw = json.dumps(request, ensure_ascii=False).encode('utf-8')
+            self.assertEqual(PROBE.main(host, stdout, stdin=io.BytesIO(raw)), 0)
+            self.assertEqual(json.loads(stdout.getvalue())['result']['storage_repo'], expected)
+        self.assertEqual(PROBE.main(FakeHost(), io.StringIO(), stdin=io.BytesIO()), 0)
+
+    def test_v2_storage_failures_do_not_change_host_or_live_qualification(self):
+        host = FakeHost()
+        storage = {"has_failures": True, "checks": [
+            {"id": "drvfs_permissions", "status": "FAIL", "reason": "metadata missing", "remedy": "verify separately"}],
+            "observations": {"wsl_detected": True, "root_budget": {"budget_bytes": 5368709120,
+                "used_bytes": 6000000000, "total_bytes": None, "available_bytes": None,
+                "exceeds_budget": True, "error": None}}}
+        host.outputs[(MACO, "doctor", "--json", "--repo", "/project space")] = (
+            1, json.dumps({"schema_version": 2, "storage": storage, "checks": []}))
+        with mock.patch.object(os, 'chmod', side_effect=AssertionError('mutation')), \
+                mock.patch.object(os, 'mkdir', side_effect=AssertionError('mutation')):
+            result = PROBE.probe(host, "/project space")
+        self.assertTrue(result['ready'])
+        self.assertEqual(result['storage'], storage)
+        self.assertEqual(result['storage_repo'], '/project space')
+        self.assertEqual(result['live_execution']['status'], 'unknown')
+        # This is the complete command allowlist: no prepare, live run or repair.
+        for argv, _, _ in host.calls:
+            self.assertTrue(argv[1:] in (
+                ('--version',), ('--help',), ('supervise', 'run', '--help'),
+                ('merge', 'apply', '--help'), ('doctor', '--json', '--repo', '/project space'),
+                ('--user', 'show', '--property=Version'),
+                ('show-user', '1000', '--property=Linger', '--value')))
+
+    def test_v1_unsupported_and_incomplete_doctor_are_unknown(self):
+        for output in ((0, '{"schema_version":1,"checks":[]}'),
+                       (0, '{"schema_version":3,"storage":{}}'),
+                       (1, 'older binary has no doctor'),
+                       (0, '{"schema_version":2,"storage":{}}'), None):
+            host = FakeHost()
+            host.outputs[(MACO, 'doctor', '--json', '--repo', HOME)] = output
+            result = PROBE.probe(host)
+            self.assertTrue(result['ready'])
+            self.assertIsNone(result['storage'])
+            self.assertEqual(result['live_execution']['status'], 'unknown')
+
     def test_ready_host_emits_one_strict_json_line_and_recommends_physical_maco(self):
         host = FakeHost()
         code, raw, envelope = run(host)
@@ -217,7 +308,8 @@ class ReadyTests(unittest.TestCase):
         self.assertEqual(set(result), {
             "ready", "user", "uid", "wsl_conf_systemd", "systemd_user_manager", "linger",
             "runtime_dir_private", "tools", "recommended_maco", "maco_candidates",
-            "machine_global_tmpfs_warning", "workbench_prepared", "missing"})
+            "machine_global_tmpfs_warning", "workbench_prepared", "missing",
+            "storage", "storage_repo", "doctor_checks", "live_execution"})
         self.assertTrue(result["ready"])
         self.assertEqual(result["missing"], [])
         self.assertEqual((result["user"], result["uid"]), ("testuser", UID))
@@ -244,10 +336,10 @@ class ReadyTests(unittest.TestCase):
             self.assertEqual(candidate["version"], "maco 0.3.0")
             self.assertEqual(candidate["source_revision"], REVISION)
             self.assertTrue(candidate["has_steer"] and candidate["has_merge_preview"])
-        # Four documented read-only invocations, once for the shared physical file.
+        # Identity/help probes and doctor run once for the selected physical file.
         self.assertEqual(sorted(c[0][1:] for c in host.executed(MACO)),
                          sorted([("--version",), ("--help",), ("supervise", "run", "--help"),
-                                 ("merge", "apply", "--help")]))
+                                 ("merge", "apply", "--help"), ("doctor", "--json", "--repo", HOME)]))
         for argv, env, timeout in host.calls:
             self.assertEqual(env["LC_ALL"], "C.UTF-8")
             self.assertEqual(env["PATH"], "/usr/bin:/bin")
@@ -711,6 +803,19 @@ class RefusalTests(unittest.TestCase):
         else:
             self.assertEqual((completed.returncode, envelope["error"]["code"]), (1, "operator_required"))
 
+    def test_embedded_stdin_errors_emit_one_json_envelope_without_traceback(self):
+        source = SOURCE.read_text(encoding='utf-8')
+        for raw in (b'\xff', b'[]', b'{', b'{}' + b' ' * PROBE.MAX_REQUEST):
+            with self.subTest(raw=repr(raw)[:40]):
+                completed = subprocess.run([sys.executable, '-I', '-c', source], input=raw,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+                self.assertEqual(completed.returncode, 1)
+                self.assertEqual(completed.stderr, b'')
+                self.assertEqual(completed.stdout.count(b'\n'), 1)
+                self.assertEqual(json.loads(completed.stdout.decode('utf-8')), {
+                    'version': 1, 'ok': False, 'error': {'code': 'probe_failed'}})
+
     def test_source_is_stdlib_only_never_writes_and_fits_one_windows_command_line(self):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"(?<![\w.])open\(", source))
@@ -795,6 +900,8 @@ class RealHostTests(unittest.TestCase):
         self.assertLess(PROBE.time.monotonic() - started, 5)
         noisy = self.script("noisy", "sys.stdout.write('x' * (%d + 1))" % PROBE.MAX_OUTPUT)
         self.assertIsNone(self.host.run([str(noisy)], env, 5))
+        corrupt = self.script("corrupt", "sys.stdout.buffer.write(b'\\xff')")
+        self.assertIsNone(self.host.run([str(corrupt)], env, 5))
         self.assertIsNone(self.host.run([str(self.base / "absent")], env, 5))
 
     def test_real_files_are_read_without_following_final_links(self):
