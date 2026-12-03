@@ -241,40 +241,44 @@ pub(super) fn prepare(
     Ok(projections)
 }
 
+// Scoped and thread-local so parallel unit tests need neither /run/user
+// nor process-wide environment changes. Production keeps its strict root.
+#[cfg(test)]
+pub(super) struct TestRuntimeRoot {
+    previous: Option<SafeRoot>,
+    _directory: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl TestRuntimeRoot {
+    pub(super) fn new() -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+        let path = fs::canonicalize(directory.path())?;
+        let root = SafeRoot::open_existing(path).map_err(io::Error::other)?;
+        root.verify().map_err(io::Error::other)?;
+        let previous = TEST_RUNTIME_ROOT.with(|slot| slot.replace(Some(root)));
+        Ok(Self {
+            previous,
+            _directory: directory,
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestRuntimeRoot {
+    fn drop(&mut self) {
+        TEST_RUNTIME_ROOT.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    // Scoped and thread-local so parallel unit tests need neither /run/user
-    // nor process-wide environment changes. Production keeps its strict root.
-    struct TestRuntimeRoot {
-        previous: Option<SafeRoot>,
-        _directory: tempfile::TempDir,
-    }
-
-    impl TestRuntimeRoot {
-        fn new() -> io::Result<Self> {
-            let directory = tempfile::tempdir()?;
-            fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
-            let path = fs::canonicalize(directory.path())?;
-            let root = SafeRoot::open_existing(path).map_err(io::Error::other)?;
-            root.verify().map_err(io::Error::other)?;
-            let previous = TEST_RUNTIME_ROOT.with(|slot| slot.replace(Some(root)));
-            Ok(Self {
-                previous,
-                _directory: directory,
-            })
-        }
-    }
-
-    impl Drop for TestRuntimeRoot {
-        fn drop(&mut self) {
-            TEST_RUNTIME_ROOT.with(|slot| {
-                *slot.borrow_mut() = self.previous.take();
-            });
-        }
-    }
 
     #[test]
     fn prepare_preserves_the_production_runtime_prerequisite() -> io::Result<()> {
