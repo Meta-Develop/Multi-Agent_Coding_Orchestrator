@@ -901,6 +901,64 @@ pub(crate) fn authenticated_legacy_adoption(
     if manifest.repository != manifest_store.identity().repository {
         bail!("signed migration manifest repository binding is inconsistent");
     }
+    verify_authenticated_legacy_entry(&state_root, manifest, store_name, file_name, legacy_exists)
+}
+
+/// Strictly read-only counterpart to `authenticated_legacy_adoption` for
+/// query paths: verifies the signed migration manifest and legacy file
+/// digest without creating locks, scavenging, or adopting state.
+pub(crate) fn authenticated_legacy_adoption_read_only(
+    repo_path: &Path,
+    store_name: &str,
+    file_name: &str,
+) -> Result<LegacyAdoption> {
+    let repository = crate::git_repository::discover(repo_path)?;
+    let common_root = SafeRoot::open_existing(repository.commondir())?;
+    let Some(state_path) = crate::repository_state::existing_shared_path(&repository)? else {
+        return Ok(LegacyAdoption::Missing);
+    };
+    common_root.verify()?;
+    let state_root = match SafeRoot::open_existing(&state_path) {
+        Ok(root) => root,
+        Err(error) if fs::symlink_metadata(&state_path).is_err() => {
+            let _ = error;
+            return Ok(LegacyAdoption::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let legacy_exists = state_root.direct_child_exists(file_name)?;
+    if !state_root.direct_child_exists(MANIFEST_ROOT_NAME)? {
+        if legacy_exists {
+            bail!("legacy {store_name} require migration before read-only inspection");
+        }
+        return Ok(LegacyAdoption::Missing);
+    }
+    let authenticator = repository_authenticator_key_only(repo_path)?;
+    authenticator.verify_epoch()?;
+    let expected_binding = authenticator.binding().clone();
+    let snapshot = AuthenticatedSnapshotStore::<
+        StateMigrationManifestSpec,
+        StateMigrationManifest,
+    >::read_existing_current(authenticator, MANIFEST_INSTANCE_ID)?;
+    if snapshot.value.repository != expected_binding {
+        bail!("signed migration manifest repository binding is inconsistent");
+    }
+    verify_authenticated_legacy_entry(
+        &state_root,
+        &snapshot.value,
+        store_name,
+        file_name,
+        legacy_exists,
+    )
+}
+
+fn verify_authenticated_legacy_entry(
+    state_root: &SafeRoot,
+    manifest: &StateMigrationManifest,
+    store_name: &str,
+    file_name: &str,
+    legacy_exists: bool,
+) -> Result<LegacyAdoption> {
     let entry = manifest
         .entries
         .iter()
@@ -915,7 +973,7 @@ pub(crate) fn authenticated_legacy_adoption(
     if !legacy_exists {
         bail!("signed migration entry refers to a missing legacy state file");
     }
-    let bytes = BoundedRegularReader::read_direct(&state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
+    let bytes = BoundedRegularReader::read_direct(state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
     let identity = identity_for_path(state_root.direct_child(file_name)?)?;
     let digest = sha256_hex(&bytes);
     if entry.file_identity.as_ref() != Some(&identity)
