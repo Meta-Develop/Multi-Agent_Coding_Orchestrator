@@ -60,6 +60,435 @@ fn candidate_failure_messages_keep_the_cause_chain() {
     );
 }
 
+#[test]
+fn candidate_failure_messages_redact_each_cause_without_losing_later_causes() {
+    for path in [
+        "/srv/private/candidate",
+        "/Users/example/private/candidate",
+        r"C:\Users\example\private\candidate",
+        r"D:\private\candidate",
+        "E:/private/candidate",
+        r"\\fileserver\private\candidate",
+        "//fileserver/private/candidate",
+    ] {
+        let error = anyhow::anyhow!("failed to wait for child at {path}")
+            .context(format!(
+                "candidate path '{path}' API_TOKEN=candidate-secret-sentinel"
+            ))
+            .context(format!(
+                "failed to capture candidate untracked paths at {path}"
+            ));
+        let message = candidate_failure_message("failed to finalize bound candidate", &error);
+        assert_eq!(
+            message,
+            "failed to finalize bound candidate: failed to capture candidate untracked paths at <redacted:local-path>: candidate path <redacted:local-path> API_TOKEN=<redacted:secret>: failed to wait for child at <redacted:local-path>"
+        );
+        assert_candidate_failure_sanitized(
+            &internal_repo_validation_failure("capture", &message),
+            &[path, "candidate-secret-sentinel"],
+            &["API_TOKEN=<redacted:secret>", "failed to wait for child"],
+        );
+    }
+}
+
+#[test]
+fn candidate_failure_messages_redact_embedded_unc_paths_and_preserve_urls() {
+    let error = anyhow::anyhow!("child wait failure sentinel")
+        .context(r#"{"url":"https://example.test","path":"//fileserver/private/candidate"}"#)
+        .context("failed to capture candidate untracked paths");
+    let message = candidate_failure_message("failed to finalize bound candidate", &error);
+
+    assert_eq!(
+        message,
+        r#"failed to finalize bound candidate: failed to capture candidate untracked paths: {"url":"https://example.test","path":"<redacted:local-path>"}: child wait failure sentinel"#
+    );
+    assert_candidate_failure_sanitized(
+        &internal_repo_validation_failure("capture", &message),
+        &["//fileserver/private/candidate", "fileserver"],
+        &[
+            "https://example.test",
+            "<redacted:local-path>",
+            "child wait failure sentinel",
+        ],
+    );
+}
+
+fn assert_candidate_failure_sanitized(
+    summary: &ValidationRunSummary,
+    private_values: &[&str],
+    expected_details: &[&str],
+) {
+    let message = summary.error.as_deref().expect("candidate failure");
+    let json = serde_json::to_string(summary).expect("serialize caller failure");
+    for value in private_values {
+        assert!(!message.contains(*value));
+        assert!(!json.contains(&value.replace('\\', "\\\\")));
+    }
+    for detail in expected_details {
+        assert!(message.contains(*detail), "missing diagnostic: {detail}");
+        assert!(
+            json.contains(*detail),
+            "missing serialized diagnostic: {detail}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn candidate_validation_binding_failures_preserve_and_redact_causes_at_every_checkpoint() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path().join("repo");
+    WorktreeManager::init_repository(&root, "main").expect("init repo");
+    SyncStore::open(&root).expect("create sensitive state root");
+    let repo = crate::git_repository::open(&root).expect("open repo");
+    fs::write(root.join("tracked.txt"), "base\n").expect("write tracked file");
+    let base_oid = commit_all(&repo, "initial commit").expect("commit");
+    let runtime = OrchestrationExecutionRuntime::NonpublishableSimulation;
+    let expected = capture_consistent_candidate_state(&root, &base_oid, runtime)
+        .expect("capture expected candidate");
+    let validation = ValidationCommandPlan {
+        name: Some("binding checkpoints".to_string()),
+        command: "exit 0".to_string(),
+        env: BTreeMap::new(),
+        timeout: Some(Duration::from_secs(5)),
+        working_directory: None,
+    };
+
+    for (checkpoint, prefix) in [
+        "managed worktree binding is invalid before validation",
+        "managed worktree binding changed during validation",
+        "managed worktree binding changed after validation capture",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut calls = 0;
+        let (summary, intact) = run_candidate_bound_validation_command(
+            &validation,
+            &root,
+            &base_oid,
+            &expected,
+            runtime,
+            &crate::process_runner::ProcessCancellation::new(),
+            || {
+                calls += 1;
+                if calls == checkpoint + 1 {
+                    let error =
+                        anyhow::anyhow!("backlink read failure sentinel at /srv/private/candidate")
+                            .context("-----BEGIN PRIVATE KEY-----\npem-material-sentinel\n-----END PRIVATE KEY-----")
+                            .context("observed value abc123456789012345678901234567890xyz")
+                            .context("API_TOKEN=binding-secret-sentinel")
+                            .context(
+                                r"managed registry verification failed at D:\private\candidate",
+                            );
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(calls, checkpoint + 1);
+        assert!(!intact);
+        assert_eq!(summary.status, AgentRunStatus::Failed);
+        if checkpoint == 0 {
+            assert!(summary.duration_ms.is_none());
+        } else {
+            assert_eq!(summary.exit_code, Some(0));
+        }
+        assert_eq!(
+            summary.error.as_deref().expect("binding failure"),
+            format!(
+                "{prefix}: managed registry verification failed at <redacted:local-path>: API_TOKEN=<redacted:secret>: observed value <redacted:token>: <redacted:private-key-material>: backlink read failure sentinel at <redacted:local-path>"
+            )
+        );
+        assert_candidate_failure_sanitized(
+            &summary,
+            &[
+                "/srv/private/candidate",
+                r"D:\private\candidate",
+                "binding-secret-sentinel",
+                "abc123456789012345678901234567890xyz",
+                "pem-material-sentinel",
+                "PRIVATE KEY",
+            ],
+            &[
+                "API_TOKEN=<redacted:secret>",
+                "observed value <redacted:token>",
+                "<redacted:private-key-material>",
+                "backlink read failure sentinel",
+            ],
+        );
+    }
+}
+
+#[test]
+fn validation_spawn_failure_sanitizes_paths_and_preserves_the_os_cause() {
+    let validation = ValidationCommandPlan {
+        name: Some("spawn failure".to_string()),
+        command: "exit 0".to_string(),
+        env: BTreeMap::new(),
+        timeout: None,
+        working_directory: None,
+    };
+    let summary = validation_summary_from_result(
+        &validation,
+        Err(ProcessRunError::Spawn {
+            label: "validation".to_string(),
+            command: validation.command.clone(),
+            current_dir: PathBuf::from("/srv/private/candidate"),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied at D:\\private\\candidate\nAPI_TOKEN=spawn-secret-sentinel",
+            ),
+        }),
+    );
+    assert_eq!(summary.status, AgentRunStatus::Failed);
+    assert_candidate_failure_sanitized(
+        &summary,
+        &[
+            "/srv/private/candidate",
+            r"D:\private\candidate",
+            "spawn-secret-sentinel",
+        ],
+        &[
+            "API_TOKEN=<redacted:secret>",
+            "permission denied",
+            "failed to spawn",
+        ],
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_validation_construction_failure_preserves_and_redacts_nested_causes() {
+    let temp = TempDir::new().expect("tempdir");
+    let primary = temp.path().join("primary");
+    WorktreeManager::init_repository(&primary, "main").expect("init primary");
+    SyncStore::open(&primary).expect("create sensitive state root");
+    let repo = crate::git_repository::open(&primary).expect("open primary");
+    fs::write(primary.join("tracked.txt"), "base\n").expect("write tracked file");
+    let base_oid = commit_all(&repo, "initial commit").expect("commit");
+
+    // A real repository-open failure supplies nested context without a global hook.
+    let invalid = temp.path().join("API_TOKEN=construction-secret-sentinel");
+    fs::create_dir(&invalid).expect("create non-repository directory");
+    let root_error = crate::git_repository::open(&invalid)
+        .map(|_| ())
+        .expect_err("non-repository must fail to open");
+    // Preserve libgit2's reason without accepting its quoted absolute path.
+    let root_reason = root_error
+        .message()
+        .split(['\'', '"'])
+        .next()
+        .expect("repository-open diagnostic");
+    assert!(!root_reason.is_empty());
+    let outcome = run_repo_validation_commands(
+        &schedule_test_plan(Vec::new()),
+        &primary,
+        &WorktreeManager::new(&invalid),
+        &[],
+        &base_oid,
+        &[],
+        OrchestrationExecutionRuntime::NonpublishableSimulation,
+    );
+
+    assert!(outcome.target.is_none());
+    assert_eq!(outcome.summaries.len(), 1);
+    let summary = &outcome.summaries[0];
+    assert_eq!(
+        summary.name.as_deref(),
+        Some("combined candidate construction")
+    );
+    assert_eq!(summary.status, AgentRunStatus::Failed);
+    let message = summary.error.as_deref().expect("construction failure");
+    assert!(message.starts_with(
+        "could not construct combined candidate: combined candidate managed worktree creation failed: failed to open repository "
+    ));
+    let private_root = temp.path().display().to_string();
+    assert_candidate_failure_sanitized(
+        summary,
+        &[
+            &private_root,
+            &private_root.replace('\\', "/"),
+            "construction-secret-sentinel",
+        ],
+        &[root_reason, "<redacted:local-path>"],
+    );
+}
+
+#[test]
+fn candidate_cleanup_failure_preserves_and_redacts_both_cause_chains() {
+    let error = anyhow::anyhow!("backlink read failure sentinel")
+        .context("API_TOKEN=binding-secret-sentinel");
+    let cleanup_error = anyhow::anyhow!("secure removal failure sentinel")
+        .context("API_TOKEN=cleanup-secret-sentinel");
+    let error = candidate_error_with_cleanup_failure(
+        error,
+        &cleanup_error,
+        "combined candidate verification cleanup failed",
+    );
+    assert_eq!(
+        candidate_failure_message("could not construct combined candidate", &error),
+        "could not construct combined candidate: combined candidate verification cleanup failed: API_TOKEN=<redacted:secret>: secure removal failure sentinel: API_TOKEN=<redacted:secret>: backlink read failure sentinel"
+    );
+}
+
+#[cfg(any(unix, windows))]
+fn fixed_git_test_status(code: u8) -> ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        ExitStatus::from_raw(i32::from(code) << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        ExitStatus::from_raw(u32::from(code))
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn fixed_git_test_output() -> crate::process_runner::ProcessOutput {
+    use crate::process_runner::{
+        ContainmentBackend, ProcessOutput, ProcessTreeEvidence, SideEffectConfinementEvidence,
+        SideEffectConfinementProfileKind,
+    };
+    ProcessOutput {
+        status: Some(fixed_git_test_status(0)),
+        duration: Duration::from_millis(12),
+        timed_out: false,
+        process_tree: ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::DirectChild),
+        side_effects: SideEffectConfinementEvidence::Verified(
+            SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+        ),
+        stdout: CapturedBytes::from_bytes_for_test(b"new-file\0"),
+        stderr: CapturedBytes::default(),
+        process_error: None,
+        stdin_error: None,
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fixed_git_capture_reports_each_unsafe_output_condition() {
+    use crate::process_runner::{ContainmentBackend, ProcessTreeEvidence};
+
+    for expected in [
+        "timed_out=true",
+        "stdout_truncated=true",
+        "stderr_truncated=true",
+        "wait failure sentinel",
+        "stdin failure sentinel",
+        "process_tree=Unverified",
+        "side_effects=Unverified",
+    ] {
+        let mut output = fixed_git_test_output();
+        match expected {
+            "timed_out=true" => {
+                output.timed_out = true;
+                output.duration = GIT_COMMAND_TIMEOUT;
+            }
+            "stdout_truncated=true" => {
+                output.stdout = CapturedBytes::from_bytes_with_truncation_for_test(b"paths", true);
+            }
+            "stderr_truncated=true" => {
+                output.stderr = CapturedBytes::from_bytes_with_truncation_for_test(b"error", true);
+            }
+            "wait failure sentinel" => output.process_error = Some(expected.to_string()),
+            "stdin failure sentinel" => output.stdin_error = Some(expected.to_string()),
+            "process_tree=Unverified" => {
+                output.process_tree =
+                    ProcessTreeEvidence::Unverified(ContainmentBackend::DirectChild);
+            }
+            "side_effects=Unverified" => {
+                output.side_effects = crate::process_runner::SideEffectConfinementEvidence::Unverified(
+                    crate::process_runner::SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+                );
+            }
+            _ => unreachable!("unknown fixture"),
+        }
+        let error = fixed_git_stdout(
+            bounded_git_output(output, OrchestrationExecutionRuntime::Verified),
+            "candidate untracked paths",
+        )
+        .expect_err("unsafe capture must fail closed even with a successful exit status");
+        let message = candidate_failure_message("failed to finalize bound candidate", &error);
+        assert!(message.starts_with(
+            "failed to finalize bound candidate: failed to capture candidate untracked paths: orchestrator Git command was not safely bounded:"
+        ));
+        assert!(message.contains(expected), "missing {expected}: {message}");
+        assert!(message.contains("timeout_ms=30000"));
+        assert!(message.contains("duration_ms="));
+        assert!(message.contains("capture_limit_bytes=67108864"));
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fixed_git_capture_requires_status_and_preserves_complete_stdout() {
+    let stdout = fixed_git_stdout(
+        bounded_git_output(
+            fixed_git_test_output(),
+            OrchestrationExecutionRuntime::Verified,
+        ),
+        "candidate untracked paths",
+    )
+    .expect("safe successful capture");
+    assert_eq!(stdout, b"new-file\0");
+
+    let mut output = fixed_git_test_output();
+    output.status = None;
+    let error = fixed_git_stdout(
+        bounded_git_output(output, OrchestrationExecutionRuntime::Verified),
+        "candidate untracked paths",
+    )
+    .expect_err("missing status must fail closed");
+    assert!(
+        candidate_failure_message("failed to finalize bound candidate", &error)
+            .ends_with("orchestrator Git command terminated without status")
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn fixed_git_capture_preserves_exit_status_with_or_without_stderr() {
+    for stderr in [b"".as_slice(), b"fatal: index unavailable\n".as_slice()] {
+        let output = std::process::Output {
+            status: fixed_git_test_status(128),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        };
+        let status = output.status.to_string();
+        let error = fixed_git_stdout(Ok(output), "candidate untracked paths")
+            .expect_err("nonzero Git exit must fail closed");
+        let message = candidate_failure_message("failed to finalize bound candidate", &error);
+        assert!(
+            message.contains(&format!("Git command {status}")),
+            "{message}"
+        );
+        assert!(message.contains(String::from_utf8_lossy(stderr).trim()));
+    }
+}
+
+#[test]
+fn fixed_git_capture_preserves_spawn_and_wait_causes() {
+    for operation in ["spawn", "wait"] {
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "operating system failure sentinel",
+        ))
+        .context(format!("failed to {operation} Git child"));
+        let error = fixed_git_stdout(Err(error), "candidate untracked paths")
+            .expect_err("process failure must fail closed");
+        assert_eq!(
+            candidate_failure_message("failed to finalize bound candidate", &error),
+            format!(
+                "failed to finalize bound candidate: failed to capture candidate untracked paths: failed to {operation} Git child: operating system failure sentinel"
+            )
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn collect_status_paths_fails_closed_on_non_utf8_path() -> Result<()> {

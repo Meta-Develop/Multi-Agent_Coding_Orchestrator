@@ -1210,7 +1210,7 @@ fn sanitize_public_text(repo: &Path, text: &str, limit: usize) -> BoundedText {
     summarize_text(&sanitized, limit)
 }
 
-fn sanitize_public_field(text: &str, limit: usize) -> String {
+pub(crate) fn sanitize_public_field(text: &str, limit: usize) -> String {
     let redacted = Redactor::new().redact(text);
     summarize_text(&sanitize_redacted_public_text(text, &redacted.text), limit).text
 }
@@ -1256,6 +1256,36 @@ fn redact_local_absolute_paths(text: &str) -> String {
 }
 
 fn push_redacted_path_token(output: &mut String, token: &str) {
+    let spans = collect_network_url_spans(token);
+    if spans.is_empty() {
+        push_redacted_path_segment(output, token);
+        return;
+    }
+
+    let mut last_end = 0;
+    for (start, end) in spans {
+        push_redacted_non_url_segments(output, &token[last_end..start]);
+        output.push_str(&token[start..end]);
+        last_end = end;
+    }
+    push_redacted_non_url_segments(output, &token[last_end..]);
+}
+
+fn push_redacted_non_url_segments(output: &mut String, token: &str) {
+    // Preserve structured diagnostics around URL spans while checking each
+    // remaining value independently for private paths.
+    let mut start = 0;
+    for (index, character) in token.char_indices() {
+        if is_path_token_boundary(character) {
+            push_redacted_path_segment(output, &token[start..index]);
+            output.push(character);
+            start = index + character.len_utf8();
+        }
+    }
+    push_redacted_path_segment(output, &token[start..]);
+}
+
+fn push_redacted_path_segment(output: &mut String, token: &str) {
     if token_contains_local_absolute_path(token) {
         output.push_str("<redacted:local-path>");
     } else {
@@ -1264,12 +1294,352 @@ fn push_redacted_path_token(output: &mut String, token: &str) {
 }
 
 fn token_contains_local_absolute_path(token: &str) -> bool {
-    contains_windows_home_path(token) || contains_unix_absolute_path(token)
+    let mut last_end = 0;
+    for (start, end) in collect_network_url_spans(token) {
+        if non_url_contains_local_absolute_path(&token[last_end..start]) {
+            return true;
+        }
+        last_end = end;
+    }
+    non_url_contains_local_absolute_path(&token[last_end..])
 }
 
-fn contains_windows_home_path(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lower.contains("c:\\users\\") || lower.contains("c:/users/")
+fn collect_network_url_spans(token: &str) -> Vec<(usize, usize)> {
+    if !token.contains("://") {
+        return Vec::new();
+    }
+    let mut paren_prefix = Vec::with_capacity(token.len() + 1);
+    let mut bracket_prefix = Vec::with_capacity(token.len() + 1);
+    let (mut p_count, mut b_count) = (0u32, 0u32);
+    paren_prefix.push(0);
+    bracket_prefix.push(0);
+    for &byte in token.as_bytes() {
+        p_count += u32::from(byte == b')');
+        b_count += u32::from(byte == b']');
+        paren_prefix.push(p_count);
+        bracket_prefix.push(b_count);
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let mut enclosing_pos = 0usize;
+    let mut enclosing = Vec::new();
+    let mut next_base_hard: Option<usize> = None;
+    let mut next_quote: Option<usize> = None;
+    for (marker, _) in token.match_indices("://") {
+        if marker < cursor {
+            continue;
+        }
+        let Some(start) = url_scheme_start(&token[cursor..], marker - cursor).map(|rel| cursor + rel)
+        else {
+            continue;
+        };
+        if token[start..marker].eq_ignore_ascii_case("file") {
+            continue;
+        }
+        let authority_start = marker + 3;
+        let authority_end = network_url_authority_end(token, authority_start);
+        if !url::Url::parse(&token[start..authority_end]).is_ok_and(|url| url.has_host()) {
+            continue;
+        }
+        for character in token[enclosing_pos..start].chars() {
+            match character {
+                '(' | '[' => enclosing.push(character),
+                ')' if enclosing.last() == Some(&'(') => {
+                    enclosing.pop();
+                }
+                ']' if enclosing.last() == Some(&'[') => {
+                    enclosing.pop();
+                }
+                _ => {}
+            }
+        }
+        let single_quoted = start > cursor && token[cursor..start].ends_with('\'');
+        let base_hard = match next_base_hard {
+            Some(end) if end > start => end,
+            _ => {
+                let end = token[start..]
+                    .find(|character: char| {
+                        character.is_whitespace()
+                            || matches!(character, '"' | '`' | '{' | '}' | '<' | '>' | '|' | '\\')
+                    })
+                    .map_or(token.len(), |offset| start + offset);
+                next_base_hard = Some(end);
+                end
+            }
+        };
+        let hard_end = if single_quoted {
+            let quote_hard = match next_quote {
+                Some(end) if end > start => end,
+                _ => {
+                    let end = token[start..]
+                        .find('\'')
+                        .map_or(token.len(), |offset| start + offset);
+                    next_quote = Some(end);
+                    end
+                }
+            };
+            base_hard.min(quote_hard)
+        } else {
+            base_hard
+        };
+        // Only an authority's opening bracket can introduce an IPv6 host. Brackets
+        // in the path, query or fragment must not hide a Markdown link boundary.
+        let ipv6_host_end = token[authority_start..authority_end.min(hard_end)]
+            .strip_prefix('[')
+            .and_then(|host| {
+                let end = host.find(['/', '?', '#', ']'])?;
+                (host.as_bytes()[end] == b']').then_some(authority_start + 1 + end)
+            });
+        let remaining_parens = (paren_prefix[hard_end] - paren_prefix[start]) as usize;
+        let remaining_brackets = ((bracket_prefix[hard_end] - bracket_prefix[start]) as usize)
+            .saturating_sub(usize::from(ipv6_host_end.is_some()));
+        let end = network_url_span_end(
+            token,
+            &enclosing,
+            UrlSpanBounds {
+                start,
+                authority_prefix_end: authority_start,
+                hard_end,
+                ipv6_host_end,
+                remaining_parens,
+                remaining_brackets,
+            },
+        );
+        if url::Url::parse(&token[start..end]).is_ok_and(|url| url.has_host()) {
+            spans.push((start, end));
+            cursor = end;
+        } else {
+            cursor = end.max(authority_start);
+        }
+        enclosing.clear();
+        enclosing_pos = cursor;
+    }
+    spans
+}
+
+fn network_url_authority_end(token: &str, authority_start: usize) -> usize {
+    let mut in_ipv6 = false;
+    for (offset, character) in token[authority_start..].char_indices() {
+        if offset == 0 && character == '[' {
+            in_ipv6 = true;
+            continue;
+        }
+        if in_ipv6 && character == ']' {
+            in_ipv6 = false;
+            continue;
+        }
+        if character.is_whitespace()
+            || matches!(
+                character,
+                '/' | '?' | '#' | '"' | '`' | '{' | '}' | '<' | '>' | '|' | '\\' | '\''
+            )
+            || (!in_ipv6 && is_path_token_boundary(character))
+        {
+            return authority_start + offset;
+        }
+    }
+    token.len()
+}
+
+fn url_scheme_start(token: &str, marker: usize) -> Option<usize> {
+    let start = token.as_bytes()[..marker]
+        .iter()
+        .rposition(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'+' | b'-' | b'.'))
+        .map_or(0, |index| index + 1);
+    (token.as_bytes().get(start)?.is_ascii_alphabetic() && is_path_value_start(token, start))
+        .then_some(start)
+}
+
+struct UrlSpanBounds {
+    start: usize,
+    authority_prefix_end: usize,
+    hard_end: usize,
+    ipv6_host_end: Option<usize>,
+    remaining_parens: usize,
+    remaining_brackets: usize,
+}
+
+fn network_url_span_end(token: &str, enclosing: &[char], bounds: UrlSpanBounds) -> usize {
+    let UrlSpanBounds {
+        start,
+        authority_prefix_end,
+        hard_end,
+        ipv6_host_end,
+        mut remaining_parens,
+        mut remaining_brackets,
+    } = bounds;
+    let enclosing_parens = enclosing.iter().filter(|&&c| c == '(').count();
+    let enclosing_brackets = enclosing.iter().filter(|&&c| c == '[').count();
+    let mut inner_parens = 0usize;
+    let mut inner_brackets = 0usize;
+    for (offset, character) in token[start..hard_end].char_indices() {
+        let index = start + offset;
+        let full_after = &token[index + character.len_utf8()..];
+        if Some(index) != ipv6_host_end
+            && index >= authority_prefix_end
+            && ((is_path_token_boundary(character)
+                && starts_with_assigned_private_path(full_after))
+                || (character == '=' && starts_with_unambiguous_private_path(full_after)))
+        {
+            return index;
+        }
+        match character {
+            '(' => inner_parens += 1,
+            ')' => {
+                if enclosing_parens > 0 {
+                    remaining_parens = remaining_parens.saturating_sub(1);
+                    if inner_parens == 0 || remaining_parens < enclosing_parens {
+                        return index;
+                    }
+                }
+                inner_parens = inner_parens.saturating_sub(1);
+            }
+            '[' => inner_brackets += 1,
+            ']' => {
+                if Some(index) != ipv6_host_end {
+                    let markdown_link_end = token[index..].starts_with("](");
+                    if enclosing_brackets > 0 {
+                        remaining_brackets = remaining_brackets.saturating_sub(1);
+                    }
+                    if (enclosing_brackets > 0
+                        && (inner_brackets == 0
+                            || markdown_link_end
+                            || remaining_brackets < enclosing_brackets))
+                        || (inner_brackets == 0 && markdown_link_end)
+                    {
+                        return index;
+                    }
+                }
+                inner_brackets = inner_brackets.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    hard_end
+}
+
+fn starts_with_assigned_private_path(tail: &str) -> bool {
+    let trimmed = strip_single_leading_wrapper(tail);
+    if starts_with_unambiguous_private_path(trimmed) {
+        return true;
+    }
+    let Some(eq_pos) = trimmed.as_bytes().iter().take(65).position(|&b| b == b'=') else {
+        return false;
+    };
+    let key = &trimmed[..eq_pos];
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let value = strip_single_leading_wrapper(&trimmed[eq_pos + 1..]);
+    if starts_with_unambiguous_private_path(value) {
+        return true;
+    }
+    value.starts_with('/')
+        && !value.starts_with("//")
+        && value[1..]
+            .chars()
+            .next()
+            .is_some_and(is_unix_path_component_char)
+}
+
+fn strip_single_leading_wrapper(text: &str) -> &str {
+    text.strip_prefix(['(', '[', '\'', '"', '`']).unwrap_or(text)
+}
+
+fn starts_with_unambiguous_private_path(tail: &str) -> bool {
+    let trimmed = strip_single_leading_wrapper(tail);
+    let bytes = trimmed.as_bytes();
+    trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        || trimmed.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+        || starts_with_forward_slash_unc_path(trimmed)
+}
+
+fn non_url_contains_local_absolute_path(token: &str) -> bool {
+    token.match_indices("://").any(|(marker, _)| {
+        url_scheme_start(token, marker)
+            .is_some_and(|start| token[start..marker].eq_ignore_ascii_case("file"))
+    }) || contains_windows_absolute_path(token)
+        || contains_unix_absolute_path(token)
+}
+
+fn contains_windows_absolute_path(token: &str) -> bool {
+    token.as_bytes().windows(3).enumerate().any(|(index, bytes)| {
+        bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+            && (index == 0 || !token.as_bytes()[index - 1].is_ascii_alphanumeric())
+    }) || token.contains(r"\\")
+        || contains_forward_slash_unc_path(token)
+}
+
+fn contains_forward_slash_unc_path(token: &str) -> bool {
+    token.split(is_path_token_boundary).any(|segment| {
+        segment.match_indices("//").any(|(index, _)| {
+            is_path_value_start(segment, index)
+                && starts_with_forward_slash_unc_path(&segment[index..])
+        })
+    })
+}
+
+fn starts_with_forward_slash_unc_path(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix("//") else {
+        return false;
+    };
+    let mut host_end = None;
+    let mut host_has_alnum = false;
+    for (index, character) in rest.char_indices() {
+        if character == '/' {
+            host_end = Some(index);
+            break;
+        }
+        if !is_unix_path_component_char(character) {
+            return false;
+        }
+        host_has_alnum |= character.is_ascii_alphanumeric();
+    }
+    let Some(host_end) = host_end else {
+        return false;
+    };
+    let host = &rest[..host_end];
+    if host.is_empty() || matches!(host, "." | "..") || !host_has_alnum {
+        return false;
+    }
+    let after_host = &rest[host_end + 1..];
+    let mut share_end = after_host.len();
+    for (index, character) in after_host.char_indices() {
+        if character == '/' || is_path_token_boundary(character) {
+            share_end = index;
+            break;
+        }
+        if character.is_control() || matches!(character, '\\' | ':' | '?' | '*') {
+            return false;
+        }
+    }
+    let share = &after_host[..share_end];
+    !share.is_empty() && !matches!(share, "." | "..")
+}
+
+fn is_path_value_start(token: &str, index: usize) -> bool {
+    token[..index].chars().next_back().is_none_or(|character| {
+        is_path_token_boundary(character) || matches!(character, '=' | ':')
+    })
+}
+
+fn is_path_token_boundary(character: char) -> bool {
+    matches!(
+        character,
+        '\'' | '"' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '|'
+    )
 }
 
 fn contains_unix_absolute_path(token: &str) -> bool {
@@ -1285,7 +1655,7 @@ fn contains_unix_absolute_path(token: &str) -> bool {
 }
 
 fn is_unix_absolute_path_start(token: &str, index: usize) -> bool {
-    if token[index..].starts_with("//") || token_url_prefix_start(token, index).is_some() {
+    if token[index..].starts_with("//") {
         return false;
     }
     let Some(next) = token[index..].chars().nth(1) else {
@@ -1296,13 +1666,8 @@ fn is_unix_absolute_path_start(token: &str, index: usize) -> bool {
     }
     let previous = token[..index].chars().next_back();
     !previous.is_some_and(|character| {
-        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '/' | '\\')
     })
-}
-
-fn token_url_prefix_start(token: &str, index: usize) -> Option<usize> {
-    let marker = token.find("://")?;
-    (index > marker).then_some(marker)
 }
 
 fn is_unix_path_component_char(character: char) -> bool {
