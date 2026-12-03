@@ -3710,6 +3710,7 @@ fn isolated_git_environment_pins_c_locale() {
     assert_eq!(environment.get("LANG").map(String::as_str), Some("C"));
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_git_workspace_profile_exposes_primary_common_dir() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3736,6 +3737,87 @@ fn isolated_git_workspace_profile_exposes_primary_common_dir() {
             "isolated git profile must hide repository sensitive state"
         );
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn isolated_git_profiles_reject_redirected_source_objects() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for redirect_before_initialization in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let source = Repository::init(temp.path().join("source"))?;
+        let other = Repository::init(temp.path().join("other"))?;
+        let common = fs::canonicalize(source.commondir())?;
+        let other_objects = fs::canonicalize(other.commondir().join("objects"))?;
+        let directory = temp.path().join("isolated");
+        create_private_directory(&directory)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            fs::create_dir(common.join(name))?;
+        }
+        let context = if redirect_before_initialization {
+            None
+        } else {
+            Some(TemporaryIndex::initialize_existing(
+                &directory, &common, None,
+            )?)
+        };
+        fs::rename(common.join("objects"), common.join("original-objects"))?;
+        symlink(&other_objects, common.join("objects"))?;
+        if let Some(context) = context {
+            for profile in [
+                isolated_git_workspace_profile(
+                    &context,
+                    source.workdir().context("source worktree")?,
+                ),
+                isolated_git_workspace_profile_with_writable_worktree(
+                    &context,
+                    source.workdir().context("source worktree")?,
+                ),
+            ] {
+                let error = profile
+                    .err()
+                    .context("redirected objects must reject the profile")?;
+                assert!(error.to_string().contains("repository association"));
+            }
+        } else {
+            let error = TemporaryIndex::initialize_existing(&directory, &common, None)
+                .err()
+                .context("redirected objects must reject index initialization")?;
+            assert!(error
+                .to_string()
+                .contains("redirected source object directory"));
+            assert!(!directory.join("objects").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn isolated_candidate_git_profiles_mask_source_controls_not_disposable_index() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = Repository::init(temp.path().join("source"))?;
+    let common = fs::canonicalize(repo.commondir())?;
+    let runtime =
+        PrivateRuntimeDirectory::create(&common, PrivateRuntimeKind::CandidateValidation)?;
+    let context = TemporaryIndex::create_in_managed(&runtime, &common)?;
+    for profile in [
+        isolated_git_workspace_profile(&context, runtime.path())?,
+        isolated_git_workspace_profile_with_writable_worktree(&context, runtime.path())?,
+    ] {
+        for name in ["maco", "maco-state-migration-v1"] {
+            assert!(profile.hidden_roots().contains(&common.join(name)));
+        }
+        assert!(profile.hidden_roots().iter().all(|mask| {
+            !mask.starts_with(&context.directory) && !context.directory.starts_with(mask)
+        }));
+        assert_eq!(
+            profile.writable_artifact_roots(),
+            std::slice::from_ref(&context.directory)
+        );
+    }
+    Ok(())
 }
 
 #[test]

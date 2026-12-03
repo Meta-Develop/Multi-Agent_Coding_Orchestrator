@@ -1259,26 +1259,7 @@ fn git_apply_workspace_profile(worktree_path: &Path) -> Result<StrictOfflineWork
     if git_dir != common_dir {
         profile = profile.with_visible_read_only_root(git_dir);
     }
-    hide_sensitive_state_if_present(profile, &common_dir)
-}
-
-fn hide_sensitive_state_if_present(
-    profile: StrictOfflineWorkspaceProfile,
-    common_dir: &Path,
-) -> Result<StrictOfflineWorkspaceProfile> {
-    let state_path = common_dir.join("maco").join("state");
-    match std::fs::symlink_metadata(&state_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(profile),
-        Err(error) => Err(error).context(format!(
-            "failed to inspect repository sensitive state {}",
-            state_path.display()
-        )),
-        Ok(_) => Ok(profile.with_hidden_root(
-            crate::artifacts::state_auth::sensitive_state_root(common_dir).context(
-                "repository sensitive state could not be bound for child-process masking",
-            )?,
-        )),
-    }
+    crate::repository_state::hide_control_state(profile, &repository)
 }
 
 #[cfg(test)]
@@ -1805,6 +1786,7 @@ diff --git a/README.md b/README.md
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_apply_workspace_profile_exposes_linked_primary_git_roots() -> Result<()> {
         let temp = TempDir::new().context("tempdir")?;

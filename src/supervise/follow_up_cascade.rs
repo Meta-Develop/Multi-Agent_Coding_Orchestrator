@@ -60,7 +60,7 @@ impl AuthenticatedGeneratedFollowUpTerminal {
 
 enum FollowUpPreparation {
     Ready {
-        plan_file: tempfile::NamedTempFile,
+        plan_file: Box<GeneratedPlanFile>,
         loaded: Box<LoadedSupervisorPlan>,
     },
     Refused(GateDenial),
@@ -350,6 +350,11 @@ pub(super) fn run_generated_follow_up_cascade(
             let plan_file = generated_plan_file(repo, &task.supervisor_plan)?;
             #[cfg(test)]
             run_before_generated_follow_up_plan_load_hook(plan_file.path());
+            if plan_file.verify().is_err() {
+                return Ok(FollowUpPreparation::Refused(permission_expansion_denial(
+                    &item_id,
+                )?));
+            }
             let Some(reloaded) =
                 load_exact_generated_plan_file(plan_file.path(), &task.supervisor_plan, repo)?
             else {
@@ -359,6 +364,11 @@ pub(super) fn run_generated_follow_up_cascade(
             };
             if reloaded.plan != effective {
                 bail!("generated follow-up ordinary plan file changed before dispatch");
+            }
+            if plan_file.verify().is_err() {
+                return Ok(FollowUpPreparation::Refused(permission_expansion_denial(
+                    &item_id,
+                )?));
             }
             if observe_caller_cancellation(caller_cancellation, cancellation_observed) {
                 return Ok(FollowUpPreparation::Cancelled);
@@ -411,11 +421,11 @@ pub(super) fn run_generated_follow_up_cascade(
                 return Ok(FollowUpPreparation::Cancelled);
             }
             Ok(FollowUpPreparation::Ready {
-                plan_file,
+                plan_file: Box::new(plan_file),
                 loaded: Box::new(reloaded),
             })
         })();
-        let (mut plan_file, reloaded) = match preparation {
+        let (plan_file, reloaded) = match preparation {
             Ok(FollowUpPreparation::Ready { plan_file, loaded }) => (plan_file, *loaded),
             Ok(FollowUpPreparation::Refused(denial)) => {
                 if graph_mode {
@@ -659,7 +669,7 @@ pub(super) fn run_generated_follow_up_cascade(
         interrupt_after_authenticated_follow_up_child_start(repo, &subordinate_run_id)?;
         // The loader no longer needs the private file once the ordinary call
         // returns; keeping the handle alive across the call prevents path reuse.
-        plan_file.as_file_mut().flush()?;
+        plan_file.verify()?;
         match result {
             Ok(report) => {
                 let child_started = match observe_and_acknowledge(
@@ -1562,19 +1572,73 @@ fn authenticated_subordinate_plan_matches(
     loaded_generated_plan_matches(&loaded, queued, Some(repo))
 }
 
-fn generated_plan_file(
-    repo: &Path,
-    plan: &GeneratedFollowUpSupervisorPlan,
-) -> Result<tempfile::NamedTempFile> {
+struct GeneratedPlanFile {
+    file: tempfile::NamedTempFile,
+    file_binding: crate::safe_state::RegularFileBindingGuard,
+    state_binding: crate::repository_state::ConfinementStateBinding,
+    directory: crate::safe_state::SafeRoot,
+    #[cfg(target_os = "linux")]
+    mount: u64,
+}
+
+impl GeneratedPlanFile {
+    fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.state_binding.verify()?;
+        self.directory.verify()?;
+        #[cfg(target_os = "linux")]
+        self.directory.verify_linux_mount_id(self.mount)?;
+        self.file_binding.verify()
+    }
+}
+
+fn generated_plan_file(repo: &Path, plan: &impl Serialize) -> Result<GeneratedPlanFile> {
     let repository = crate::git_repository::open(repo)?;
+    let state_binding = crate::repository_state::ConfinementStateBinding::bind(&repository)?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    let context = crate::repository_state::RepositoryStateContext::open_existing(
+        &repository,
+        selection.as_ref(),
+    )?;
+    let directory = if selection
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some())
+    {
+        let context = context
+            .as_ref()
+            .context("external follow-up state binding is absent")?;
+        context.revalidate()?;
+        let path = context
+            .worktree_state_path()
+            .context("external follow-up worktree state binding is absent")?;
+        crate::safe_state::SafeRoot::open_existing(path)?
+    } else {
+        crate::safe_state::SafeRoot::open_existing(repository.path())?
+    };
+    #[cfg(target_os = "linux")]
+    let mount = directory.linux_mount_id()?;
     let mut file = tempfile::Builder::new()
         .prefix("maco-generated-follow-up-")
         .suffix(".json")
-        .tempfile_in(repository.path())?;
+        .tempfile_in(directory.path())?;
     serde_json::to_writer(file.as_file_mut(), plan)?;
     file.as_file_mut().flush()?;
     file.as_file().sync_all()?;
-    Ok(file)
+    let max_bytes = file.as_file().metadata()?.len();
+    let file_binding = crate::safe_state::RegularFileBindingGuard::bind(file.path(), max_bytes)?;
+    let plan_file = GeneratedPlanFile {
+        file,
+        file_binding,
+        state_binding,
+        directory,
+        #[cfg(target_os = "linux")]
+        mount,
+    };
+    plan_file.verify()?;
+    Ok(plan_file)
 }
 
 fn load_exact_generated_plan_file(
@@ -1799,4 +1863,60 @@ fn permission_expansion_denial(correlation_id: &str) -> Result<GateDenial> {
             std::iter::empty::<&Path>(),
         )?,
     )?)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod external_plan_storage_tests {
+    use super::*;
+    use crate::{
+        machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        },
+        repository_state::{eligible_control_tempdir, RepositoryStateContext},
+        safe_state::SafeRoot,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn follow_up_file_stays_in_bound_external_control_and_rejects_replacement() -> Result<()> {
+        let Some(temp) = eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = fs::canonicalize(temp.path())?;
+        let repository = git2::Repository::init(base.join("repo"))?;
+        let control = SafeRoot::open_or_create(base.join("control"))?;
+        let config_dir = SafeRoot::open_or_create(base.join("configuration"))?;
+        let config = config_dir.path().join("machine-global.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: base.join("machine-state"),
+                repository_state_root: Some(control.path().to_path_buf()),
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let selection =
+            RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            let context = RepositoryStateContext::establish_or_open(&repository, None)?;
+            let worktree = repository.workdir().context("fixture worktree")?;
+            let file = generated_plan_file(worktree, &serde_json::json!({"private": "plan"}))?;
+            assert_eq!(file.path().parent(), context.worktree_state_path());
+            assert!(!file.path().starts_with(repository.path()));
+            file.verify()?;
+            let original = fs::read(file.path())?;
+            fs::rename(file.path(), file.path().with_extension("retained"))?;
+            fs::write(file.path(), original)?;
+            assert!(file.verify().is_err());
+            assert!(!repository.commondir().join("maco").exists());
+            assert!(crate::worktree::install_primary_worktree_guard(worktree).is_err());
+            assert!(!repository
+                .commondir()
+                .join("hooks/.maco-worktree-guard")
+                .exists());
+            Ok(())
+        })
+    }
 }

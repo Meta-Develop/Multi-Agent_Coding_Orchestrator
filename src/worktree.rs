@@ -1622,6 +1622,12 @@ struct InstalledPrePushGuard {
 /// shared hooks directory. The operation never sets `core.hooksPath`.
 #[cfg(unix)]
 pub fn install_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
+    let repository = crate::git_repository::open(repo_path.as_ref())?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    // The dispatcher and its preserved hooks are executable Git metadata. Do
+    // not relocate only the state: native Git and POSIX Git must agree on the
+    // hook layout. External installation awaits that cross-platform protocol.
+    crate::repository_state::ensure_legacy_allowed(repository.commondir(), selection.as_ref())?;
     let layout = primary_worktree_guard_layout(repo_path.as_ref())?;
     match fs::symlink_metadata(&layout.state_dir) {
         Ok(metadata) => {
@@ -1700,6 +1706,45 @@ pub fn verify_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Work
 #[cfg(not(unix))]
 pub fn verify_primary_worktree_guard(_repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
     bail!("the POSIX MACO worktree guard is unsupported on this platform")
+}
+
+/// The dispatcher's fixed protocol contains paths and hook hashes, never
+/// authenticated control state. Keep it readable, but only as validated,
+/// read-only Git metadata; no additional payload files may share this carrier.
+pub(crate) fn public_worktree_guard_metadata(common: &Path) -> Result<Option<PathBuf>> {
+    let state = common.join("hooks").join(WORKTREE_GUARD_STATE_DIRECTORY);
+    match fs::symlink_metadata(&state) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot inspect worktree guard metadata"),
+        Ok(_) => {}
+    }
+    #[cfg(unix)]
+    {
+        let root = SafeRoot::open_existing(&state)?;
+        let expected = [
+            "common-dir",
+            "git-dir",
+            "marker",
+            "pre-commit-previous",
+            "pre-merge-commit-previous",
+            "pre-push-previous",
+            "pre-push-target",
+        ];
+        let mut names = root.direct_child_names_bounded(expected.len() + 1)?;
+        names.sort();
+        if names != expected.map(std::ffi::OsString::from) {
+            bail!("worktree guard metadata contains unexpected payloads");
+        }
+        let repository = crate::git_repository::open(common)?;
+        let primary = repository
+            .workdir()
+            .context("guard has no primary worktree")?;
+        verify_primary_worktree_guard(primary)?;
+        root.verify()?;
+        Ok(Some(root.path().to_path_buf()))
+    }
+    #[cfg(not(unix))]
+    bail!("validated worktree guard metadata is unsupported on this platform")
 }
 
 /// Removes only an exactly verified guard and restores hooks that were
