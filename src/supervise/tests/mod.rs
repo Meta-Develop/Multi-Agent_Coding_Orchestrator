@@ -62,12 +62,26 @@ fn install_named_test_models(models: &[&str]) -> InstalledModelCapabilityPolicy 
 fn mandatory_control_test_workspace() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("temporary mandatory-control workspace");
     let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace).expect("create mandatory-control workspace");
-    fs::write(
-        workspace.join(".git"),
-        b"gitdir: /held/common/worktrees/test\n",
-    )
-    .expect("write linked-worktree marker fixture");
+    let repository = git2::Repository::init(temp.path().join("primary"))
+        .expect("initialize mandatory-control primary repository");
+    for name in ["maco", "maco-state-migration-v1"] {
+        fs::create_dir_all(repository.commondir().join(name)).expect("private mask carrier");
+    }
+    let tree_id = repository
+        .index()
+        .expect("fixture index")
+        .write_tree()
+        .expect("fixture tree");
+    let tree = repository.find_tree(tree_id).expect("find fixture tree");
+    let signature =
+        Signature::now("Fixture Owner", "fixture@example.invalid").expect("fixture signature");
+    repository
+        .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+        .expect("commit fixture tree");
+    repository
+        .worktree("child", &workspace, None)
+        .expect("create mandatory-control linked worktree");
+    assert!(workspace.join(".git").is_file());
     (temp, workspace)
 }
 

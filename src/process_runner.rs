@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod git_metadata_projection;
 mod input_snapshot;
 pub(crate) use input_snapshot::ReadOnlyInputSnapshot;
 #[cfg(target_os = "linux")]

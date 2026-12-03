@@ -23,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod confinement;
+pub(crate) use confinement::{hide_control_state, unbound_control_masks, ConfinementStateBinding};
 #[cfg(all(test, target_os = "linux"))]
 use tempfile::TempDir;
 
@@ -960,7 +962,16 @@ pub(crate) fn open_shared_control(
     let common = SafeRoot::open_existing(common)?;
     let path = common.path().join("maco/state");
     let root = if create {
-        SafeRoot::open_or_create(path)?
+        let state = SafeRoot::open_or_create(path)?;
+        // Trusted legacy initialization reserves an empty migration carrier so
+        // confinement can mount it inaccessible even before a migration starts.
+        // Existing-only inspection never creates carriers or initializes state.
+        let migration = SafeRoot::open_or_create(common.path().join("maco-state-migration-v1"))?;
+        common
+            .bind_existing_direct_child_directory("maco-state-migration-v1")?
+            .verify(&common)?;
+        migration.verify()?;
+        state
     } else {
         SafeRoot::open_existing(path)?
     };
@@ -2257,3 +2268,7 @@ mod query_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "repository_state/coordination_query_tests.rs"]
 mod coordination_query_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "repository_state/confinement_tests.rs"]
+mod confinement_tests;

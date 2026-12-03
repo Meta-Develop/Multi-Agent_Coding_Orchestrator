@@ -2714,11 +2714,32 @@ fn verified_contained_fake_app_server_proves_duplex_ordering_and_confinement() {
 
 fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
     fs::create_dir_all(workspace)?;
-    fs::create_dir_all(workspace.join(".git"))?;
+    let repository = git2::Repository::init(workspace)?;
+    for name in ["maco", "maco-state-migration-v1"] {
+        fs::create_dir_all(repository.commondir().join(name))?;
+    }
     for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
         fs::create_dir_all(workspace.join(root))?;
     }
     Ok(())
+}
+
+fn create_linked_control_roots(root: &Path) -> Result<PathBuf> {
+    let repository = git2::Repository::init(root.join("primary"))?;
+    for name in ["maco", "maco-state-migration-v1"] {
+        fs::create_dir_all(repository.commondir().join(name))?;
+    }
+    let tree_id = repository.index()?.write_tree()?;
+    let tree = repository.find_tree(tree_id)?;
+    let signature = git2::Signature::now("Fixture Owner", "fixture@example.invalid")?;
+    repository.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
+    let workspace = root.join("workspace");
+    repository.worktree("child", &workspace, Some(&git2::WorktreeAddOptions::new()))?;
+    assert!(fs::symlink_metadata(workspace.join(".git"))?.is_file());
+    for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
+        fs::create_dir_all(workspace.join(root))?;
+    }
+    Ok(workspace)
 }
 
 #[cfg(unix)]
@@ -2777,6 +2798,7 @@ fn create_linked_git_metadata_fixture(root: &Path) -> Result<(PathBuf, PathBuf, 
         "# pack-refs with: peeled fully-peeled sorted\n",
     )?;
     fs::create_dir_all(common.join("maco/state"))?;
+    fs::create_dir_all(common.join("maco-state-migration-v1"))?;
     let child_repository = crate::git_repository::open(&child)?;
     let child_git_dir = fs::canonicalize(child_repository.path())?;
     Ok((primary, child, common, child_git_dir))
@@ -4842,6 +4864,139 @@ fn read_only_codex_planning_prepares_private_git_boundary() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn managed_private_git_rejects_same_path_directory_replacement() -> Result<()> {
+    for target in ["workspace", "common", "worktree", "private"] {
+        let temp = tempfile::tempdir()?;
+        let (_primary, child, common, worktree) = create_linked_git_metadata_fixture(temp.path())?;
+        let git = managed_worktree_git_metadata(&child)?.context("managed child metadata")?;
+        let path = match target {
+            "workspace" => child,
+            "common" => common,
+            "worktree" => worktree,
+            "private" => git.private_git_dir.clone(),
+            _ => unreachable!("fixed replacement targets"),
+        };
+        let retained = path.with_extension("retained");
+        fs::rename(&path, &retained)?;
+        fs::create_dir(&path)?;
+        assert!(git.storage_binding.verify().is_err(), "{target}");
+        assert!(
+            verify_managed_git_boundary_after_launch(&git).is_err(),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_private_git_external_parent_is_identity_bound_and_never_falls_back() -> Result<()> {
+    use crate::{
+        machine_global::{MachineGlobalConfig, RepositoryStateSelection},
+        repository_state::RepositoryStateContext,
+        safe_state::SafeRoot,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let (primary, child, common, worktree) = create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_dir(common.join("maco/state"))?;
+    fs::remove_dir(common.join("maco"))?;
+    let root = SafeRoot::open_or_create(temp.path().join("control"))?;
+    let configuration = SafeRoot::open_or_create(temp.path().join("configuration"))?;
+    let config = configuration.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: temp.path().join("machine-state"),
+            repository_state_root: Some(root.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let selection = RepositoryStateSelection::load(&config)?.with_test_registry(
+        configuration
+            .path()
+            .join("repository-state-registrations-v1"),
+    );
+    let primary = crate::git_repository::open(&primary)?;
+    let primary_state = RepositoryStateContext::establish_or_open(&primary, Some(&selection))?;
+    let repository = crate::git_repository::open(&child)?;
+    let worktree = SafeRoot::open_existing(worktree)?;
+
+    let legacy_private = worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR);
+    fs::create_dir(&legacy_private)?;
+    assert!(managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        true,
+        Some(&selection),
+    )
+    .is_err());
+    fs::remove_dir(legacy_private)?;
+    // A shared namespace does not authorize an unregistered linked worktree.
+    assert!(managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        false,
+        Some(&selection),
+    )
+    .is_err());
+    assert!(!worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR).exists());
+    let (parent, context) = managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        true,
+        Some(&selection),
+    )?;
+    let context = context.context("external control capability")?;
+    assert_eq!(context.worktree_state_path(), Some(parent.path()));
+    assert_ne!(primary_state.worktree_state_path(), Some(parent.path()));
+    assert!(context.require_runtime().is_err());
+    let base = repository.head()?.peel_to_commit()?.id();
+    let private = prepare_managed_child_private_git_dir(
+        &fs::canonicalize(&child)?,
+        worktree.path(),
+        &parent,
+        &common.join("config"),
+        base,
+        true,
+        false,
+    )?;
+    assert_eq!(private.parent(), Some(parent.path()));
+    assert!(!private.join("worktree-state-binding-v1.json").exists());
+    assert!(!private.join("commondir").exists());
+    assert!(!private.join("objects/info/alternates").exists());
+    assert_eq!(read_managed_child_private_ref_oid(&private)?, base);
+    assert!(!worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR).exists());
+    let binding = ManagedChildGitStorageBinding::bind(
+        SafeRoot::open_existing(&child)?,
+        (SafeRoot::open_existing(&common)?, worktree),
+        parent,
+        SafeRoot::open_existing(&private)?,
+        SafeRoot::open_existing(common.join("objects"))?,
+        SafeRoot::open_existing(private.join("objects"))?,
+        Some(context),
+    )?;
+    let old = private.with_extension("retained");
+    fs::rename(&private, &old)?;
+    SafeRoot::open_or_create(&private)?;
+    assert!(binding.verify().is_err());
+    fs::remove_dir(&private)?;
+    fs::rename(old, &private)?;
+    binding.verify()?;
+    let parent = binding.parent.path();
+    fs::rename(parent, parent.with_extension("retained"))?;
+    SafeRoot::open_or_create(parent)?;
+    assert!(binding.verify().is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn managed_git_authority_requires_supported_adapter_managed_child_and_lifecycle() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (primary, child, _common, child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
@@ -5798,6 +5953,44 @@ fn exact_read_only_inputs_reject_alias_and_writable_overlap() -> Result<()> {
         .to_string()
         .contains("overlaps writable artifact staging"));
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_controls_reject_external_control_inputs_roots_and_artifacts() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let mut controls = protected_worktree_controls(&command)?;
+    let external = fs::canonicalize(temp.path())?.join("external-control");
+    fs::create_dir(&external)?;
+    let key = external.join("key");
+    fs::write(&key, b"private")?;
+    controls.control_hidden_roots.push(external.clone());
+    let input = command.clone().with_read_only_input_file(&key);
+    assert!(validate_exact_read_only_input_files(&input, &controls).is_err());
+    for root in [
+        &external,
+        external.parent().context("external control parent")?,
+    ] {
+        assert!(
+            validate_worker_read_only_roots(&command, &controls, Some(root.as_os_str())).is_err()
+        );
+    }
+    let mut output = command;
+    output.output_last_message = external.join("report.json");
+    assert!(validate_artifact_parent_disjoint(&output, &controls).is_err());
+    Ok(())
+}
+
+#[test]
+fn external_control_binding_distinguishes_absence_from_invalid_git_marker() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    assert!(external_control_state_binding(temp.path())?.is_none());
+    fs::write(temp.path().join(".git"), b"gitdir: missing\n")?;
+    assert!(external_control_state_binding(temp.path()).is_err());
+    fs::remove_file(temp.path().join(".git"))?;
+    fs::create_dir(temp.path().join(".git"))?;
+    assert!(external_control_state_binding(temp.path()).is_err());
     Ok(())
 }
 
@@ -8876,6 +9069,7 @@ while True:
         break
 "#;
 
+#[cfg(unix)]
 const MANAGED_GROK_ACP_SCHEMA: &str = r#"{"type":"object","required":["accepted","path"],"properties":{"accepted":{"type":"boolean"},"path":{"type":"string"}}}"#;
 
 fn write_fake_grok_acp_stdio_provider(workspace: &Path, mode: &str) -> Result<PathBuf> {
@@ -9002,6 +9196,7 @@ fn cursor_client_selection_is_not_actual_provider_identity() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_run_external_agent_parent_evidence() -> Result<()> {
     use crate::process_runner::ProcessTreeEvidence;
@@ -9059,6 +9254,7 @@ fn nonpublishable_managed_child_grok_acp_stdio_run_external_agent_parent_evidenc
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_incomplete_usage_not_complete() -> Result<()> {
     use crate::runtime_adapter::grok::GrokAcpNativeCostEquivalent;
@@ -9082,6 +9278,7 @@ fn nonpublishable_managed_child_grok_acp_stdio_incomplete_usage_not_complete() -
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_permission_escalation_refused() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -12081,6 +12278,7 @@ fn grok_runtime_boundary_uses_prompt_file_and_validates_terminal_stream_output()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn grok_prompt_file_is_an_exact_read_only_sandbox_input() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -12770,6 +12968,7 @@ fn development_codex_network_changes_only_the_named_profile_network() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn app_server_capability_uses_the_existing_external_codex_profile() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -13404,10 +13603,16 @@ fn explicit_custom_cannot_construct_provider_network_profile() {
 #[test]
 fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<()> {
     let temp = tempfile::tempdir()?;
+    let temp_root = fs::canonicalize(temp.path())?;
     for missing in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
         let workspace = temp.path().join(missing.trim_start_matches('.'));
         create_mandatory_control_roots(&workspace)?;
-        fs::remove_dir(workspace.join(missing))?;
+        let control = workspace.join(missing);
+        let metadata = fs::symlink_metadata(&control)?;
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        let control = fs::canonicalize(control)?;
+        assert!(control.starts_with(&temp_root) && control != temp_root);
+        fs::remove_dir_all(control)?;
 
         let error = protected_worktree_controls_for(&workspace, &[])
             .expect_err("missing mandatory control must fail closed");
@@ -13428,6 +13633,7 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -13563,18 +13769,11 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn protected_worktree_controls_use_exact_descendant_exceptions() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    fs::write(
-        workspace.join(".git"),
-        "gitdir: ../primary/.git/worktrees/child\n",
-    )?;
-    for root in [".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
+    let workspace = create_linked_control_roots(temp.path())?;
     fs::create_dir(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/worker.md"), "worker policy\n")?;
     for file in POLICY_CONTROL_FILES {
@@ -13927,10 +14126,7 @@ fn absent_policy_exception_rejects_symlinked_parent_and_workspace() -> Result<()
 fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    for root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
+    create_mandatory_control_roots(&workspace)?;
     fs::create_dir(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/policy.md"), "policy\n")?;
     fs::write(workspace.join(".gitignore"), "target\n")?;
@@ -14027,7 +14223,7 @@ fn structured_failed_command_denials_are_typed_deduplicated_and_redacted() -> Re
         workspace.join("incoming/report.json"),
         Duration::from_secs(1),
     );
-    let controls = protected_worktree_controls(&command)?;
+    let controls = protected_worktree_controls_for(&command.cwd, &[])?;
     let absolute = workspace.join("AGENTS.md");
     let event = serde_json::json!({
         "type": "item.completed",
@@ -14096,17 +14292,9 @@ fn codex_inner_permissions_project_workspace_root_access_exactly() {
 #[test]
 fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let workspace = temp.path().join("workspace");
+    let workspace = create_linked_control_roots(temp.path())?;
     let incoming = temp.path().join("incoming");
-    fs::create_dir(&workspace)?;
     fs::create_dir(&incoming)?;
-    fs::write(
-        workspace.join(".git"),
-        "gitdir: ../primary/.git/worktrees/child\n",
-    )?;
-    for root in [".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
     let exception = PathBuf::from(".agents/policy-portable.md");
     fs::write(workspace.join(&exception), "policy\n")?;
     fs::write(workspace.join(".gitattributes"), "* text=auto\n")?;
@@ -14121,7 +14309,8 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
         Duration::from_secs(1),
     )
     .with_worktree_control_exception(&exception);
-    let controls = protected_worktree_controls(&command)?;
+    let controls =
+        protected_worktree_controls_for(&command.cwd, &command.worktree_control_exceptions)?;
     let permissions = codex_filesystem_permissions(&command, &controls);
 
     assert!(permissions.contains("\":minimal\"=\"read\""));
@@ -14714,6 +14903,44 @@ fn outer_denial_evidence_uses_only_typed_process_errors() {
     ));
 }
 
+#[test]
+fn external_profile_without_git_exposes_only_the_designated_incoming_root() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let trusted = temp.path().join("trusted");
+    let incoming = temp.path().join("incoming");
+    for root in [&workspace, &trusted, &incoming] {
+        fs::create_dir(root)?;
+    }
+    let command = ExternalAgentCommand::codex(
+        workspace.join("codex"),
+        &workspace,
+        trusted.join("prompt.md"),
+        trusted.join("events.jsonl"),
+        incoming.join("report.json"),
+        Duration::from_secs(1),
+    );
+    let controls = ProtectedWorktreeControls {
+        writable_artifact_root: Some(incoming.clone()),
+        ..ProtectedWorktreeControls::default()
+    };
+    let SideEffectConfinementProfile::ExternalCodex(profile) = external_side_effect_profile(
+        &command,
+        &workspace.join("codex"),
+        ExternalProgramTrust::TrustedSystemCodex,
+        &controls,
+    )?
+    else {
+        bail!("expected external Codex profile");
+    };
+    assert_eq!(profile.writable_artifact_roots(), &[incoming]);
+    assert!(profile.visible_read_write_roots().is_empty());
+    assert!(profile.visible_read_write_files().is_empty());
+    assert!(!profile.visible_read_only_roots().contains(&trusted));
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn external_profile_exposes_only_incoming_output_root_as_writable() -> Result<()> {
     #[cfg(unix)]

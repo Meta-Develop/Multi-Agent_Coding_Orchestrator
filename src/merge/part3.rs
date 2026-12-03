@@ -434,8 +434,7 @@ fn run_isolated_git_process_with_writable_worktree(
     stdin: StdinMode,
     label: &str,
 ) -> Result<GitCommandOutput> {
-    let profile =
-        isolated_git_workspace_profile_with_writable_worktree(context, worktree_path)?;
+    let profile = isolated_git_workspace_profile_with_writable_worktree(context, worktree_path)?;
     run_isolated_git_process_os_with_profile(
         worktree_path,
         context.command_args(worktree_path, operation),
@@ -453,13 +452,7 @@ fn run_isolated_git_process_os(
     label: &str,
 ) -> Result<GitCommandOutput> {
     let profile = isolated_git_workspace_profile(context, worktree_path)?;
-    run_isolated_git_process_os_with_profile(
-        worktree_path,
-        command_args,
-        stdin,
-        label,
-        profile,
-    )
+    run_isolated_git_process_os_with_profile(worktree_path, command_args, stdin, label, profile)
 }
 
 fn run_isolated_git_process_os_with_profile(
@@ -550,12 +543,8 @@ fn configure_isolated_git_workspace_profile(
             repository_root.display()
         )
     })?;
-    let worktree_root = fs::canonicalize(worktree_path).with_context(|| {
-        format!(
-            "failed to resolve Git worktree {}",
-            worktree_path.display()
-        )
-    })?;
+    let worktree_root = fs::canonicalize(worktree_path)
+        .with_context(|| format!("failed to resolve Git worktree {}", worktree_path.display()))?;
     let mut profile = profile
         .with_writable_artifact_root(&context.directory)
         .with_visible_read_only_root(&context.alternate_object_directory)
@@ -563,26 +552,8 @@ fn configure_isolated_git_workspace_profile(
     if repository_root != worktree_root {
         profile = profile.with_visible_read_only_root(&repository_root);
     }
-    hide_sensitive_state_if_present(profile, &common_dir)
-}
-
-fn hide_sensitive_state_if_present(
-    profile: StrictOfflineWorkspaceProfile,
-    common_dir: &Path,
-) -> Result<StrictOfflineWorkspaceProfile> {
-    let state_path = common_dir.join("maco").join("state");
-    match fs::symlink_metadata(&state_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(profile),
-        Err(error) => Err(error).context(format!(
-            "failed to inspect repository sensitive state {}",
-            state_path.display()
-        )),
-        Ok(_) => Ok(profile.with_hidden_root(
-            crate::artifacts::state_auth::sensitive_state_root(common_dir).context(
-                "repository sensitive state could not be bound for child-process masking",
-            )?,
-        )),
-    }
+    let repository = crate::git_repository::open(worktree_path)?;
+    crate::repository_state::hide_control_state(profile, &repository)
 }
 
 fn initialize_isolated_index(

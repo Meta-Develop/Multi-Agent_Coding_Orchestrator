@@ -5100,6 +5100,7 @@ fn materialize_trusted_github_pull_request_objects(
         .context("open target repository for exact pull-request object materialization")?;
     let target_common = SafeRoot::open_existing(target.commondir())
         .context("bind target object database during pull-request materialization")?;
+    let state_binding = crate::repository_state::ConfinementStateBinding::bind(&target)?;
     let mut runtime = crate::merge::PrivateRuntimeDirectory::create(
         repo_path,
         crate::merge::PrivateRuntimeKind::PublicationGit,
@@ -5130,7 +5131,7 @@ fn materialize_trusted_github_pull_request_objects(
         .context("resolve primary worktree for pull-request fetch isolation")?;
         let source_worktree = fs::canonicalize(repo_path)
             .context("resolve source worktree for pull-request fetch isolation")?;
-        let profile = TrustedFixedNetworkProfile::read_write(&directory)
+        let mut profile = TrustedFixedNetworkProfile::read_write(&directory)
             .with_resource_limits(ProcessResourceLimits {
                 memory_max_bytes: 1024 * 1024 * 1024,
                 tasks_max: 64,
@@ -5142,6 +5143,10 @@ fn materialize_trusted_github_pull_request_objects(
             .with_visible_read_only_file(&global_config)
             .with_hidden_root(primary)
             .with_hidden_root(source_worktree);
+        for root in state_binding.hidden_roots() {
+            profile = profile.with_hidden_root(root);
+        }
+        state_binding.verify()?;
         let base_refspec = format!("+{}:refs/maco-inbox/base", request.base_remote_ref);
         let head_refspec = format!("+{}:refs/maco-inbox/head", request.head_remote_ref);
         let args = vec![
@@ -5176,6 +5181,7 @@ fn materialize_trusted_github_pull_request_objects(
             0,
             profile,
         )?;
+        state_binding.verify()?;
         if !output.success {
             bail!(
                 "exact pull-request object fetch failed: {}",
@@ -8463,7 +8469,10 @@ mod pr_intake_always_on_audit_tests {
         command.environment_requirements.clear();
         // Same mandatory control roots as create_mandatory_control_roots.
         fs::create_dir_all(&command.cwd).expect("inbox sink workspace");
-        fs::create_dir_all(command.cwd.join(".git")).expect("inbox sink git control");
+        let repository = git2::Repository::init(&command.cwd).expect("inbox sink Git repository");
+        for name in ["maco", "maco-state-migration-v1"] {
+            fs::create_dir_all(repository.commondir().join(name)).expect("private mask carrier");
+        }
         for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
             let path = command.cwd.join(protected_root);
             fs::create_dir_all(&path).expect("create inbox sink protected worktree control");

@@ -54,10 +54,7 @@ fn run_ready_agents(
             &worktrees[index],
         )?;
         let process_cancellation = wave_guard
-            .process_cancellation_for_managed_agent(
-                &plan.agents[index].id,
-                operator_cancellation,
-            )
+            .process_cancellation_for_managed_agent(&plan.agents[index].id, operator_cancellation)
             .with_context(|| {
                 format!(
                     "failed to bind managed-process cancellation for agent '{}'",
@@ -83,10 +80,7 @@ fn run_ready_agents(
             &worktrees[*index],
         )?;
         let process_cancellation = wave_guard
-            .process_cancellation_for_managed_agent(
-                &plan.agents[*index].id,
-                operator_cancellation,
-            )
+            .process_cancellation_for_managed_agent(&plan.agents[*index].id, operator_cancellation)
             .with_context(|| {
                 format!(
                     "failed to bind managed-process cancellation for agent '{}'",
@@ -1015,9 +1009,10 @@ fn run_fixed_git_with_stdin(
             };
             let repository = crate::git_repository::open(worktree_path)
                 .context("failed to resolve Git administration roots for fixed command")?;
-            let profile = profile
-                .with_visible_read_only_root(repository.commondir())
-                .with_hidden_root(sensitive_state_root(repository.commondir())?);
+            let profile = crate::repository_state::hide_control_state(
+                profile.with_visible_read_only_root(repository.commondir()),
+                &repository,
+            )?;
             process_spec
                 .with_private_runtime_home(true)
                 .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
@@ -1091,6 +1086,7 @@ fn command_spec(
         .map(|path| worktree.path().join(path))
         .unwrap_or_else(|| worktree.path().to_path_buf());
     let (git_common_root, sensitive_root) = orchestration_sandbox_roots(worktree.path())?;
+    let hook_metadata = crate::worktree::public_worktree_guard_metadata(&git_common_root)?;
 
     Ok(CommandRunSpec {
         command: agent.command.clone(),
@@ -1098,15 +1094,15 @@ fn command_spec(
         working_directory,
         env: agent.env.clone(),
         timeout: agent.timeout,
-        visible_read_only_roots: Vec::new(),
+        visible_read_only_roots: hook_metadata.into_iter().collect(),
         visible_read_write_roots: vec![git_common_root],
-        hidden_roots: vec![sensitive_root],
+        hidden_roots: sensitive_root,
         runtime,
         process_cancellation,
     })
 }
 
-fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
+fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     let repository = crate::git_repository::open(worktree).with_context(|| {
         format!(
             "failed to resolve the repository common directory for {}",
@@ -1114,9 +1110,9 @@ fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
         )
     })?;
     let common_dir = repository.commondir().to_path_buf();
-    let sensitive = sensitive_state_root(&common_dir)
+    let sensitive = crate::repository_state::ConfinementStateBinding::bind(&repository)
         .context("repository sensitive state could not be bound for child-process masking")?;
-    Ok((common_dir, sensitive))
+    Ok((common_dir, sensitive.hidden_roots().to_vec()))
 }
 
 struct AgentValidationCommandTarget<'a> {
@@ -1157,22 +1153,20 @@ fn run_agent_validation_commands(
         return false;
     }
     let worktree_path = worktree.path().to_path_buf();
-    let process_cancellation = match wave_guard.process_cancellation_for_managed_agent(
-        &agent.id,
-        None,
-    ) {
-        Ok(cancellation) => cancellation,
-        Err(error) => {
-            fail_summary(
-                summary,
-                format!(
-                    "failed to bind managed-process cancellation for agent '{}': {error:#}",
-                    agent.id
-                ),
-            );
-            return false;
-        }
-    };
+    let process_cancellation =
+        match wave_guard.process_cancellation_for_managed_agent(&agent.id, None) {
+            Ok(cancellation) => cancellation,
+            Err(error) => {
+                fail_summary(
+                    summary,
+                    format!(
+                        "failed to bind managed-process cancellation for agent '{}': {error:#}",
+                        agent.id
+                    ),
+                );
+                return false;
+            }
+        };
     let mut state_intact = true;
 
     for validation in &agent.validation_commands {
@@ -1222,8 +1216,7 @@ fn run_candidate_bound_validation_command(
             false,
         );
     }
-    let mut run_summary =
-        run_validation_command(validation, root, runtime, process_cancellation);
+    let mut run_summary = run_validation_command(validation, root, runtime, process_cancellation);
     if let Err(error) = verify_binding() {
         append_validation_error(
             &mut run_summary,
@@ -1809,7 +1802,7 @@ fn run_validation_command(
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.to_path_buf());
     let (visible_read_only_roots, hidden_roots) = match orchestration_sandbox_roots(root) {
-        Ok((common_dir, state_root)) => (vec![common_dir], vec![state_root]),
+        Ok((common_dir, state_roots)) => (vec![common_dir], state_roots),
         Err(error) => {
             let mut summary = validation_summary_from_result(
                 validation,
@@ -1952,9 +1945,9 @@ fn run_agent_command(spec: CommandRunSpec) -> Result<CommandRunResult, ProcessRu
         match spec.runtime {
             OrchestrationExecutionRuntime::Verified => process_spec
                 .with_private_runtime_home(true)
-                .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
-                    strict_profile,
-                )),
+                .with_side_effect_confinement(
+                    SideEffectConfinementProfile::StrictOfflineWorkspace(strict_profile),
+                ),
             #[cfg(test)]
             OrchestrationExecutionRuntime::NonpublishableSimulation => process_spec
                 .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),

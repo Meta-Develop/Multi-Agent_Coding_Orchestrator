@@ -3621,7 +3621,9 @@ pub(crate) fn ensure_repo_common_state_directory(repo: &Repository) -> Result<Pa
     let selection = crate::repository_state::control_selection(repo.commondir())?;
     if selection.as_ref().is_some_and(|s| s.root().is_some()) {
         let (root, context) = crate::repository_state::open_shared_control(repo.commondir(), true)?;
-        context.context("external repository-state context is missing")?.revalidate()?;
+        context
+            .context("external repository-state context is missing")?
+            .revalidate()?;
         return Ok(root.path().to_path_buf());
     }
     crate::repository_state::ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
@@ -3633,6 +3635,7 @@ pub(crate) fn ensure_repo_common_state_directory(repo: &Repository) -> Result<Pa
         )
     })?;
     let maco = ensure_private_managed_directory(common_dir, "maco")?;
+    ensure_private_managed_directory(common_dir, "maco-state-migration-v1")?;
     ensure_private_managed_directory(&maco, "state")
 }
 

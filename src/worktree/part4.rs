@@ -112,31 +112,38 @@ fn bounded_worktree_records_mode(
     let (_process_lock, deadline, process_queue_wait) =
         enter_bounded_status_process_scope(path, timeout)?;
     let mut timings = crate::process_runner::PhaseTimings::new(
-        deadline - timeout, Some(deadline), timeout, process_queue_wait, "runtime_root_setup",
+        deadline - timeout,
+        Some(deadline),
+        timeout,
+        process_queue_wait,
+        "runtime_root_setup",
     );
     let result = (|| {
-    ensure_worktree_status_deadline(deadline, "before bounded-status runtime-root setup")?;
-    let state_root = bounded_status_runtime_root(path)?;
-    ensure_worktree_status_deadline(deadline, "after bounded-status runtime-root setup")?;
-    let mut records = bounded_worktree_status_in_runtime_until_timed(
-        path,
-        max_entries,
-        max_output_bytes,
-        &state_root,
-        |_| Ok(()),
-        deadline,
-        collect_ignored,
-        isolation,
-        allow_unreadable_directories,
-        &mut timings,
-    )?;
-    records.process_queue_wait = process_queue_wait;
-    Ok(records)
+        ensure_worktree_status_deadline(deadline, "before bounded-status runtime-root setup")?;
+        let state_root = bounded_status_runtime_root(path)?;
+        ensure_worktree_status_deadline(deadline, "after bounded-status runtime-root setup")?;
+        let mut records = bounded_worktree_status_in_runtime_until_timed(
+            path,
+            max_entries,
+            max_output_bytes,
+            &state_root,
+            |_| Ok(()),
+            deadline,
+            collect_ignored,
+            isolation,
+            allow_unreadable_directories,
+            &mut timings,
+        )?;
+        records.process_queue_wait = process_queue_wait;
+        Ok(records)
     })();
     diagnose_bounded_status_result(result, &timings)
 }
 
-fn diagnose_bounded_status_result<T>(result: Result<T>, timings: &crate::process_runner::PhaseTimings) -> Result<T> {
+fn diagnose_bounded_status_result<T>(
+    result: Result<T>,
+    timings: &crate::process_runner::PhaseTimings,
+) -> Result<T> {
     let summary = timings.snapshot(worktree_status_now());
     tracing::debug!(timings = %summary, completed = result.is_ok(), "bounded-status main operation finished");
     result.map_err(|error| {
@@ -346,8 +353,25 @@ where
     F: FnOnce(&SafeRoot) -> Result<()>,
 {
     let now = worktree_status_now();
-    let mut timings = crate::process_runner::PhaseTimings::new(now, Some(deadline), deadline.saturating_duration_since(now), Duration::ZERO, "repository_binding");
-    let result = bounded_worktree_status_in_runtime_until_timed(path, max_entries, max_output_bytes, state_root, after_index_snapshot, deadline, collect_ignored, isolation, false, &mut timings);
+    let mut timings = crate::process_runner::PhaseTimings::new(
+        now,
+        Some(deadline),
+        deadline.saturating_duration_since(now),
+        Duration::ZERO,
+        "repository_binding",
+    );
+    let result = bounded_worktree_status_in_runtime_until_timed(
+        path,
+        max_entries,
+        max_output_bytes,
+        state_root,
+        after_index_snapshot,
+        deadline,
+        collect_ignored,
+        isolation,
+        false,
+        &mut timings,
+    );
     diagnose_bounded_status_result(result, &timings)
 }
 
@@ -370,13 +394,21 @@ where
     timings.enter("repository_binding", worktree_status_now());
     let repository_binding = RepositoryBindingGuard::bind(path)
         .context("failed to bind bounded-status repository association")?;
+    let external_context = bounded_status_external_context(path)?;
+    if external_context.is_some() && isolation != BoundedGitIsolation::Verified {
+        bail!("external bounded status requires verified containment");
+    }
+    if let Some(context) = &external_context {
+        let expected = external_bounded_status_runtime_root(context)?;
+        if expected.path() != state_root.path() || expected.identity() != state_root.identity() {
+            bail!("bounded-status runtime does not match its external worktree binding");
+        }
+    }
     let worktree_binding = repository_binding.worktree_binding();
     timings.enter("kernel_runtime_lock", worktree_status_now());
-    let lock_timeout = remaining_worktree_status_time(
-        deadline,
-        "before bounded-status runtime lock acquisition",
-    )?
-    .min(WORKTREE_STATUS_LOCK_TIMEOUT);
+    let lock_timeout =
+        remaining_worktree_status_time(deadline, "before bounded-status runtime lock acquisition")?
+            .min(WORKTREE_STATUS_LOCK_TIMEOUT);
     let status_lock = KernelStateLock::acquire_direct_with_timeout(
         state_root,
         WORKTREE_STATUS_RUNTIME_LOCK,
@@ -396,8 +428,11 @@ where
     let common_dir_binding = DirectoryBindingGuard::bind(repository_binding.common_dir())
         .context("failed to bind bounded-status Git common directory")?;
     verify_repository_status_bindings(worktree_binding, &git_dir_binding, &common_dir_binding)?;
-    let (git_text_inputs, unreadable_directories) =
-        validate_bounded_git_text_inputs_bound(&repository_binding, deadline, allow_unreadable_directories)?;
+    let (git_text_inputs, unreadable_directories) = validate_bounded_git_text_inputs_bound(
+        &repository_binding,
+        deadline,
+        allow_unreadable_directories,
+    )?;
     ensure_worktree_status_deadline(deadline, "after opening bounded-status repository")?;
     timings.enter("head_capture", worktree_status_now());
     let raw_head = repository_binding
@@ -421,16 +456,16 @@ where
     let runtime = state_root.reserve_random_direct_child_directory(WORKTREE_STATUS_RUNTIME_SEED)?;
     let result = (|| -> Result<BoundedWorktreeRecords> {
         ensure_worktree_status_deadline(deadline, "after reserving bounded-status runtime")?;
-    timings.enter("runtime_open", worktree_status_now());
+        timings.enter("runtime_open", worktree_status_now());
         let runtime_root = SafeRoot::open_existing(runtime.path())?;
         ensure_worktree_status_deadline(deadline, "after opening bounded-status runtime")?;
-    timings.enter("home_setup", worktree_status_now());
+        timings.enter("home_setup", worktree_status_now());
         runtime_root.reserve_direct_child_directory("home")?;
         ensure_worktree_status_deadline(deadline, "after bounded-status HOME setup")?;
-    timings.enter("tmp_setup", worktree_status_now());
+        timings.enter("tmp_setup", worktree_status_now());
         runtime_root.reserve_direct_child_directory("tmp")?;
         ensure_worktree_status_deadline(deadline, "after bounded-status TMP setup")?;
-    timings.enter("git_root_setup", worktree_status_now());
+        timings.enter("git_root_setup", worktree_status_now());
         let git_dir = runtime_root.reserve_direct_child_directory("git")?;
         let git_root = SafeRoot::open_existing(git_dir.path())?;
         git_root.reserve_direct_child_directory("refs")?;
@@ -440,41 +475,63 @@ where
             AtomicStateWriter::write_direct(&info_root, "exclude", exclude)?;
         }
         ensure_worktree_status_deadline(deadline, "after bounded-status Git root setup")?;
-    #[cfg(test)]
-    worktree_status_test_checkpoint("before_index_staging");
-    timings.enter("index_staging", worktree_status_now());
+        #[cfg(test)]
+        worktree_status_test_checkpoint("before_index_staging");
+        timings.enter("index_staging", worktree_status_now());
         if let Some(index) = &index {
             AtomicStateWriter::write_direct(&git_root, "index", index)?;
         }
         ensure_worktree_status_deadline(deadline, "after bounded-status index staging")?;
-    #[cfg(test)]
-    worktree_status_test_checkpoint("before_callback");
-    timings.enter("callback", worktree_status_now());
+        #[cfg(test)]
+        worktree_status_test_checkpoint("before_callback");
+        timings.enter("callback", worktree_status_now());
         after_index_snapshot(&runtime_root)?;
         ensure_worktree_status_deadline(deadline, "after bounded-status setup callback")?;
-    #[cfg(test)]
-    worktree_status_test_checkpoint("before_head_staging");
-    timings.enter("head_staging", worktree_status_now());
+        #[cfg(test)]
+        worktree_status_test_checkpoint("before_head_staging");
+        timings.enter("head_staging", worktree_status_now());
         AtomicStateWriter::write_direct(&git_root, "HEAD", &head)?;
         #[cfg(test)]
         worktree_status_test_checkpoint("after_head_staging");
         ensure_worktree_status_deadline(deadline, "after bounded-status HEAD staging")?;
-    timings.enter("object_link", worktree_status_now());
-        create_validated_object_link(&git_root, common_objects.path())?;
+        timings.enter("object_link", worktree_status_now());
+        if external_context.is_none() {
+            create_validated_object_link(&git_root, common_objects.path())?;
+        } else {
+            create_bounded_status_object_alternate(&git_root, common_objects.path())?;
+        }
         ensure_worktree_status_deadline(deadline, "after bounded-status object-link setup")?;
-    timings.enter("worktree_link", worktree_status_now());
-        let worktree_alias = create_bounded_status_worktree_link(&runtime_root, path)?;
+        timings.enter("worktree_link", worktree_status_now());
+        let worktree_alias = if external_context.is_some() {
+            repository_binding.worktree().to_path_buf()
+        } else {
+            create_bounded_status_worktree_link(&runtime_root, path)?
+        };
+        let external_visibility = external_context
+            .as_ref()
+            .map(|context| {
+                BoundedStatusExternalVisibility::bind(
+                    context,
+                    state_root,
+                    &runtime_root,
+                    repository_binding.worktree(),
+                    &common_objects,
+                )
+            })
+            .transpose()?;
         ensure_worktree_status_deadline(deadline, "after bounded-status worktree-link setup")?;
         let git_context = BoundedGitContext {
             worktree: &worktree_alias,
-            worktree_target: path,
+            worktree_target: repository_binding.worktree(),
             runtime_root: &runtime_root,
             git_dir: git_dir.path(),
             objects_target: common_objects.path(),
             core_filemode: git_text_inputs.core_filemode,
             isolation,
+            repository_binding: &repository_binding,
+            external_visibility: external_visibility.as_ref(),
         };
-    timings.enter("git_index_listing", worktree_status_now());
+        timings.enter("git_index_listing", worktree_status_now());
         let visible = run_bounded_git_records(
             &git_context,
             [
@@ -491,7 +548,7 @@ where
             "bounded managed-worktree index listing",
         )?;
         ensure_worktree_status_deadline(deadline, "after bounded managed-worktree index listing")?;
-    timings.enter("git_index_flag_validation", worktree_status_now());
+        timings.enter("git_index_flag_validation", worktree_status_now());
         let index_flags = run_bounded_git_records(
             &git_context,
             [
@@ -508,7 +565,7 @@ where
             "bounded managed-worktree index flag validation",
         )?;
         validate_bounded_git_index_records(&index_flags, max_entries)?;
-    timings.enter("git_fsmonitor_validation", worktree_status_now());
+        timings.enter("git_fsmonitor_validation", worktree_status_now());
         let fsmonitor_flags = run_bounded_git_records(
             &git_context,
             [
@@ -525,7 +582,7 @@ where
             "bounded managed-worktree fsmonitor flag validation",
         )?;
         validate_bounded_git_index_records(&fsmonitor_flags, max_entries)?;
-    timings.enter("git_status", worktree_status_now());
+        timings.enter("git_status", worktree_status_now());
         let bytes = run_bounded_git_records(
             &git_context,
             [
@@ -551,7 +608,7 @@ where
             .checked_sub(bytes.len())
             .context("bounded worktree status exceeded its combined output limit")?;
         let ignored = if collect_ignored {
-    timings.enter("git_ignored_listing", worktree_status_now());
+            timings.enter("git_ignored_listing", worktree_status_now());
             let ignored = run_bounded_git_records(
                 &git_context,
                 [
@@ -588,7 +645,7 @@ where
         } else {
             Vec::new()
         };
-    timings.enter("repository_verification", worktree_status_now());
+        timings.enter("repository_verification", worktree_status_now());
         verify_repository_status_bindings(worktree_binding, &git_dir_binding, &common_dir_binding)?;
         ensure_worktree_status_deadline(deadline, "after bounded-status repository verification")?;
         Ok(BoundedWorktreeRecords {
@@ -619,10 +676,27 @@ where
         finished,
         repository_binding.verify_status_generation(),
     );
+    let finished = finish_with_repository_binding_verification(
+        finished,
+        external_context
+            .as_ref()
+            .map_or(Ok(()), |context| context.revalidate()),
+    );
     let repository_elapsed = worktree_status_now().saturating_duration_since(repository_started);
-    tracing::debug!(lock_verification_ms = lock_elapsed.as_millis(), repository_verification_ms = repository_elapsed.as_millis(), "bounded-status final verification finished");
+    tracing::debug!(
+        lock_verification_ms = lock_elapsed.as_millis(),
+        repository_verification_ms = repository_elapsed.as_millis(),
+        "bounded-status final verification finished"
+    );
     finished.map_err(|error| {
-        append_bounded_status_diagnostics(error, format!("bounded-status final verification: lock_elapsed_ms={} repository_elapsed_ms={}", lock_elapsed.as_millis(), repository_elapsed.as_millis()))
+        append_bounded_status_diagnostics(
+            error,
+            format!(
+                "bounded-status final verification: lock_elapsed_ms={} repository_elapsed_ms={}",
+                lock_elapsed.as_millis(),
+                repository_elapsed.as_millis()
+            ),
+        )
     })
 }
 
@@ -668,7 +742,13 @@ fn finish_bounded_status_runtime<T>(
         )),
     };
     finished.map_err(|error| {
-        append_bounded_status_diagnostics(error, format!("bounded-status cleanup: elapsed_ms={} completed={cleanup_completed}", cleanup_elapsed.as_millis()))
+        append_bounded_status_diagnostics(
+            error,
+            format!(
+                "bounded-status cleanup: elapsed_ms={} completed={cleanup_completed}",
+                cleanup_elapsed.as_millis()
+            ),
+        )
     })
 }
 
@@ -1230,31 +1310,31 @@ fn validate_bounded_git_text_inputs_bound(
     }
     let mut prevalidation_action =
         |entry: &crate::safe_state::BoundedTreeEntry| -> Result<BoundedTreeWalkAction> {
-        if entry.relative_path == Path::new(".git") {
-            return Ok(BoundedTreeWalkAction::Skip);
-        }
-        // Treat managed-worktree stores and other runtime roots as walk
-        // boundaries so the walker never descends those trees.
-        if is_bounded_status_runtime_path(&entry.relative_path) {
-            return Ok(BoundedTreeWalkAction::Skip);
-        }
-        if entry.kind == BoundedTreeEntryKind::Directory {
-            return Ok(BoundedTreeWalkAction::RecordAndDescend);
-        }
-        let file_name = entry.relative_path.file_name();
-        let is_gitignore = file_name == Some(OsStr::new(".gitignore"));
-        let is_gitmodules = file_name == Some(OsStr::new(".gitmodules"));
-        if is_gitignore || is_gitmodules {
-            if !entry.is_safe_regular_file() {
-                if is_gitignore {
-                    bail!("Git ignore input is not a safe single-link regular file");
-                }
-                bail!("Git submodule metadata is not a safe single-link regular file");
+            if entry.relative_path == Path::new(".git") {
+                return Ok(BoundedTreeWalkAction::Skip);
             }
-            return Ok(BoundedTreeWalkAction::Record);
-        }
-        Ok(BoundedTreeWalkAction::Skip)
-    };
+            // Treat managed-worktree stores and other runtime roots as walk
+            // boundaries so the walker never descends those trees.
+            if is_bounded_status_runtime_path(&entry.relative_path) {
+                return Ok(BoundedTreeWalkAction::Skip);
+            }
+            if entry.kind == BoundedTreeEntryKind::Directory {
+                return Ok(BoundedTreeWalkAction::RecordAndDescend);
+            }
+            let file_name = entry.relative_path.file_name();
+            let is_gitignore = file_name == Some(OsStr::new(".gitignore"));
+            let is_gitmodules = file_name == Some(OsStr::new(".gitmodules"));
+            if is_gitignore || is_gitmodules {
+                if !entry.is_safe_regular_file() {
+                    if is_gitignore {
+                        bail!("Git ignore input is not a safe single-link regular file");
+                    }
+                    bail!("Git submodule metadata is not a safe single-link regular file");
+                }
+                return Ok(BoundedTreeWalkAction::Record);
+            }
+            Ok(BoundedTreeWalkAction::Skip)
+        };
     let prevalidation_limits = BoundedTreeWalkLimits {
         max_depth: 128,
         max_entries: MAX_WORKTREE_STATUS_ENTRIES,
@@ -1571,6 +1651,161 @@ struct BoundedGitContext<'a> {
     objects_target: &'a Path,
     core_filemode: bool,
     isolation: BoundedGitIsolation,
+    repository_binding: &'a RepositoryBindingGuard,
+    external_visibility: Option<&'a BoundedStatusExternalVisibility<'a>>,
+}
+
+/// Cross-filesystem status uses independent directory capabilities rather than
+/// a symlink crossing out of the writable runtime. Each projected root retains
+/// its own device/inode and mount identity; descendant NO_XDEV checks remain
+/// unchanged in the repository readers and process confinement backend.
+struct BoundedStatusExternalVisibility<'a> {
+    context: &'a crate::repository_state::RepositoryStateContext,
+    confinement: crate::repository_state::ConfinementStateBinding,
+    roots: Vec<(SafeRoot, u64)>,
+}
+
+impl<'a> BoundedStatusExternalVisibility<'a> {
+    fn bind(
+        context: &'a crate::repository_state::RepositoryStateContext,
+        state_root: &SafeRoot,
+        runtime_root: &SafeRoot,
+        worktree: &Path,
+        objects: &SafeRoot,
+    ) -> Result<Self> {
+        let expected = external_bounded_status_runtime_root(context)?;
+        if expected.path() != state_root.path() || expected.identity() != state_root.identity() {
+            bail!("bounded-status runtime does not match its external worktree binding");
+        }
+        let repository = crate::git_repository::open(worktree)?;
+        let confinement = crate::repository_state::ConfinementStateBinding::bind(&repository)?;
+        let worktree = SafeRoot::open_existing(worktree)?;
+        let crate::repository_state::RepositoryStateContext::External {
+            common_binding,
+            worktree_binding,
+            ..
+        } = context
+        else {
+            bail!("cross-filesystem status requires an external repository binding");
+        };
+        if worktree.identity() != worktree_binding.identity()
+            || crate::artifacts::state_auth::filesystem_path_bytes(worktree.path()).as_slice()
+                != worktree_binding.canonical_path_bytes()
+            || identity_for_path(repository.commondir())? != *common_binding.identity()
+            || fs::canonicalize(repository.commondir())?.as_path() != context.common_dir()
+            || objects.path() != fs::canonicalize(repository.commondir().join("objects"))?.as_path()
+        {
+            bail!("bounded-status visibility belongs to a different repository or worktree");
+        }
+        let roots = [
+            state_root.clone(),
+            runtime_root.clone(),
+            worktree,
+            objects.clone(),
+        ]
+        .into_iter()
+        .map(|root| {
+            let mount = root.linux_mount_id()?;
+            Ok((root, mount))
+        })
+        .collect::<Result<Vec<_>>>()?;
+        if runtime_root.path().parent() != Some(state_root.path())
+            || roots[0].1 != roots[1].1
+            || state_root.identity().device != runtime_root.identity().device
+        {
+            bail!("bounded-status runtime is outside its bound private runtime mount");
+        }
+        // A mask nested in the worktree remains a required inaccessible mount.
+        // Neither runtime storage nor the exact objects projection may overlap
+        // private control state in either direction.
+        for hidden in confinement.hidden_roots() {
+            for projected in [state_root.path(), runtime_root.path(), objects.path()] {
+                if hidden.starts_with(projected) || projected.starts_with(hidden) {
+                    bail!("bounded-status private projection overlaps a control-state mask");
+                }
+            }
+            if roots[2].0.path().starts_with(hidden) {
+                bail!("bounded-status worktree is hidden by a control-state mask");
+            }
+        }
+        let binding = Self {
+            context,
+            confinement,
+            roots,
+        };
+        binding.verify()?;
+        Ok(binding)
+    }
+
+    fn verify(&self) -> Result<()> {
+        self.context.revalidate()?;
+        self.confinement.verify()?;
+        for (root, mount) in &self.roots {
+            root.verify_linux_mount_id(*mount)?;
+        }
+        Ok(())
+    }
+
+    fn confine(&self, mut profile: StrictOfflineWorkspaceProfile) -> StrictOfflineWorkspaceProfile {
+        for hidden in self.confinement.hidden_roots() {
+            profile = profile.with_hidden_root(hidden);
+        }
+        profile
+    }
+}
+
+fn bounded_status_external_context(
+    worktree: &Path,
+) -> Result<Option<crate::repository_state::RepositoryStateContext>> {
+    let repository = crate::git_repository::open(worktree)?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    let external = selection
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some());
+    let context = crate::repository_state::RepositoryStateContext::open_existing(
+        &repository,
+        selection.as_ref(),
+    )?;
+    if external {
+        let context = context.context("external bounded-status repository binding is absent")?;
+        context.revalidate()?;
+        Ok(Some(context))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn external_bounded_status_runtime_root(
+    context: &crate::repository_state::RepositoryStateContext,
+) -> Result<SafeRoot> {
+    context.revalidate()?;
+    let namespace = context
+        .worktree_state_path()
+        .context("external bounded status requires a completed worktree-state binding")?;
+    let parent = SafeRoot::open_existing(crate::process_runner::trusted_linux_runtime_root()?)?;
+    let mount = parent.linux_mount_id()?;
+    let name = format!(
+        "maco-worktree-status-external-{}",
+        crate::artifacts::state_auth::sha256_hex(namespace.as_os_str().as_bytes())
+    );
+    let root = SafeRoot::open_or_create(parent.direct_child(&name)?)?;
+    if root.identity().device != parent.identity().device
+        || parent.direct_child_linux_mount_id(&name)? != Some(mount)
+    {
+        bail!("external bounded-status runtime crosses its private runtime mount");
+    }
+    root.verify_linux_mount_id(mount)?;
+    parent.verify_linux_mount_id(mount)?;
+    context.revalidate()?;
+    Ok(root)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn external_bounded_status_runtime_root(
+    _context: &crate::repository_state::RepositoryStateContext,
+) -> Result<SafeRoot> {
+    bail!("external bounded-status runtime requires verified Linux mount identities")
 }
 
 #[cfg(target_os = "linux")]
@@ -1782,6 +2017,12 @@ fn open_bounded_status_runtime_root(
     worktree: &Path,
     config: &BoundedStatusRuntimeRootConfig,
 ) -> Result<SafeRoot> {
+    if let Some(context) = bounded_status_external_context(worktree)? {
+        if config.explicit_root.is_some() {
+            bail!("external bounded-status runtime cannot be overridden by {BOUNDED_STATUS_RUNTIME_ROOT_ENV}");
+        }
+        return external_bounded_status_runtime_root(&context);
+    }
     let candidates = config.candidate_paths(worktree)?;
     let explicit = config.explicit_root.is_some();
     let mut last_error: Option<anyhow::Error> = None;
@@ -1865,6 +2106,37 @@ fn create_validated_object_link(_git_root: &SafeRoot, object_directory: &Path) -
     )
 }
 
+fn create_bounded_status_object_alternate(
+    git_root: &SafeRoot,
+    object_directory: &Path,
+) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        bail!("bounded-status cross-filesystem object projection requires Linux");
+    }
+    if !object_directory.is_absolute() {
+        bail!("bounded-status object projection requires an absolute path");
+    }
+    let objects = git_root.reserve_direct_child_directory("objects")?;
+    let objects_root = SafeRoot::open_existing(objects.path())?;
+    let info = objects_root.reserve_direct_child_directory("info")?;
+    let info_root = SafeRoot::open_existing(info.path())?;
+    // Git's C-quoted alternates syntax preserves every native path byte,
+    // including non-UTF-8 and newline bytes, without environment coercion.
+    // This is the sole generated alternate; repository-supplied alternates
+    // remain forbidden by the earlier bound metadata validation.
+    let mut alternate = vec![b'"'];
+    for byte in crate::artifacts::state_auth::filesystem_path_bytes(object_directory) {
+        alternate.extend_from_slice(&[
+            b'\\',
+            b'0' + (byte >> 6),
+            b'0' + ((byte >> 3) & 7),
+            b'0' + (byte & 7),
+        ]);
+    }
+    alternate.extend_from_slice(b"\"\n");
+    AtomicStateWriter::write_direct(&info_root, "alternates", &alternate)
+}
+
 fn run_bounded_git_records<const N: usize>(
     context: &BoundedGitContext<'_>,
     args: [&str; N],
@@ -1876,6 +2148,10 @@ fn run_bounded_git_records<const N: usize>(
     let git = crate::merge::resolve_trusted_executable("git")
         .context("failed to resolve trusted Git for bounded worktree status")?;
     context.runtime_root.verify()?;
+    context.repository_binding.verify_status_generation()?;
+    if let Some(visibility) = context.external_visibility {
+        visibility.verify()?;
+    }
     let mut environment = BTreeMap::new();
     environment.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
     environment.insert("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string());
@@ -1925,6 +2201,9 @@ fn run_bounded_git_records<const N: usize>(
     if !context.objects_target.starts_with(context.worktree_target) {
         side_effects = side_effects.with_visible_read_only_root(context.objects_target);
     }
+    if let Some(visibility) = context.external_visibility {
+        side_effects = visibility.confine(side_effects);
+    }
     // Spec preparation spends the caller's original budget, never a renewed duration.
     let remaining = remaining_worktree_status_time(deadline, "before bounded Git command")?
         .min(WORKTREE_STATUS_COMMAND_TIMEOUT);
@@ -1948,8 +2227,17 @@ fn run_bounded_git_records<const N: usize>(
         BoundedGitIsolation::Trusted => spec.with_containment(ContainmentPolicy::TrustedBestEffort),
     };
     ensure_worktree_status_deadline(deadline, "before bounded Git launch")?;
+    context.repository_binding.verify_status_generation()?;
+    if let Some(visibility) = context.external_visibility {
+        visibility.verify()?;
+    }
     let started = Instant::now();
     let output = run_process(spec);
+    context.runtime_root.verify()?;
+    context.repository_binding.verify_status_generation()?;
+    if let Some(visibility) = context.external_visibility {
+        visibility.verify()?;
+    }
     tracing::debug!(
         label,
         elapsed_ms = started.elapsed().as_millis(),

@@ -1,9 +1,7 @@
 use crate::{
     artifacts::{
         repository_auth_writer, repository_authenticator_key_only,
-        state_auth::{
-            sensitive_state_root, AuthenticationDomain, AuthenticationTag, RepositoryAuthenticator,
-        },
+        state_auth::{AuthenticationDomain, AuthenticationTag, RepositoryAuthenticator},
         validate_repository_authenticated_state,
     },
     checkpoint_wire::{

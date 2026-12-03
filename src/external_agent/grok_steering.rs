@@ -443,7 +443,10 @@ while True:
 
     fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
         fs::create_dir_all(workspace)?;
-        fs::create_dir_all(workspace.join(".git"))?;
+        let repository = Repository::init(workspace)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            fs::create_dir_all(repository.commondir().join(name))?;
+        }
         for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
             fs::create_dir_all(workspace.join(root))?;
         }

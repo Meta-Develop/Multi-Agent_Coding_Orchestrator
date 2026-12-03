@@ -3710,6 +3710,7 @@ fn isolated_git_environment_pins_c_locale() {
     assert_eq!(environment.get("LANG").map(String::as_str), Some("C"));
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_git_workspace_profile_exposes_primary_common_dir() {
     let temp = tempfile::tempdir().expect("tempdir");
