@@ -56,12 +56,32 @@ impl SelectedUseLease {
         metadata_path: &Path,
         binding: &SelectedAccountBinding,
     ) -> Result<Self> {
+        Self::acquire(metadata_path, binding, false)
+    }
+
+    pub(crate) fn acquire_exclusive_while_registry_held(
+        metadata_path: &Path,
+        binding: &SelectedAccountBinding,
+    ) -> Result<Self> {
+        Self::acquire(metadata_path, binding, true)
+    }
+
+    fn acquire(
+        metadata_path: &Path,
+        binding: &SelectedAccountBinding,
+        exclusive: bool,
+    ) -> Result<Self> {
         let path = use_lock_path(metadata_path, binding)?;
         if let Some(parent) = path.parent() {
             fsx::create_dir_all_private(parent)?;
         }
         let file = open_or_create_use_lock_file(&path)?;
-        FileExt::lock_shared(&file).map_err(|source| {
+        let result = if exclusive {
+            FileExt::try_lock_exclusive(&file)
+        } else {
+            FileExt::lock_shared(&file)
+        };
+        result.map_err(|source| {
             if is_lock_contention(&source) {
                 Error::AccountAuthorityBusy {
                     reason: format!(
