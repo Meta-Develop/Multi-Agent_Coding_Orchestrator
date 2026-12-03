@@ -2074,17 +2074,22 @@ fn prune_artifacts_at<F: Copy>(
             recover_external_artifact_retention(&repository, family, &root, control, lock)?;
         }
         #[cfg(target_os = "linux")]
-        if let Some(lock) = &root_lock {
+        {
             // Interrupted legacy deletions have no remaining inventory item.
-            // Recover proofs and sentinel-bound terminal transactions while
-            // the family lock is held, before readers inspect final markers.
+            // Recover proofs and sentinel-bound terminal transactions while the
+            // family lock is held, or validate the quarantine read-only during
+            // dry-run before reporting retention results.
             let name = retention_quarantine_name(family);
             if root.direct_child_exists(name)? {
                 let binding = root.bind_existing_direct_child_directory(name)?;
                 let quarantine = SafeRoot::open_existing(binding.path())?;
-                lock.verify(family_lock_root)?;
-                recover_retention_quarantine_proofs(&root, &quarantine)?;
-                lock.verify(family_lock_root)?;
+                if let Some(lock) = &root_lock {
+                    lock.verify(family_lock_root)?;
+                    recover_retention_quarantine_proofs(&root, &quarantine)?;
+                    lock.verify(family_lock_root)?;
+                } else {
+                    inspect_retention_quarantine_read_only(&quarantine)?;
+                }
             }
         }
         let items = retention_items(&repository, &root, family)?;
@@ -3078,7 +3083,12 @@ fn scan_registered_finalization_markers(
     key: Option<&RepositoryAuthenticator>,
 ) -> Result<usize> {
     let mut marker_bytes = 0u64;
-    let markers = registered_finalization_markers(repository, &mut marker_bytes)?;
+    let markers = registered_finalization_markers_with_control(
+        repository,
+        true,
+        key.is_some(),
+        &mut marker_bytes,
+    )?;
     if let Some(key) = key {
         for (registered, family, run) in &markers {
             let finalization = read_finalization_marker(run, &mut marker_bytes)?;
@@ -3089,16 +3099,18 @@ fn scan_registered_finalization_markers(
     Ok(markers.len())
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn registered_finalization_markers(
     repository: &ArtifactRepository,
     marker_bytes: &mut u64,
 ) -> Result<Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>> {
-    registered_finalization_markers_with_control(repository, true, marker_bytes)
+    registered_finalization_markers_with_control(repository, true, false, marker_bytes)
 }
 
 fn registered_finalization_markers_with_control(
     repository: &ArtifactRepository,
     include_control: bool,
+    require_parse: bool,
     marker_bytes: &mut u64,
 ) -> Result<Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>> {
     let mut entries = 0usize;
@@ -3148,6 +3160,7 @@ fn registered_finalization_markers_with_control(
                             &mut markers,
                             marker_bytes,
                             authoritative_control,
+                            require_parse,
                         )?;
                         continue;
                     }
@@ -3160,6 +3173,7 @@ fn registered_finalization_markers_with_control(
                         &mut markers,
                         marker_bytes,
                         authoritative_control,
+                        require_parse,
                     )?;
                 }
                 root.verify()?;
@@ -3169,6 +3183,7 @@ fn registered_finalization_markers_with_control(
     Ok(markers)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_markers_in_quarantine(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
@@ -3177,6 +3192,7 @@ fn scan_markers_in_quarantine(
     markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
     marker_bytes: &mut u64,
     authoritative_control: bool,
+    require_parse: bool,
 ) -> Result<()> {
     quarantine.verify()?;
     for entry in fs::read_dir(quarantine.path()).with_context(|| {
@@ -3210,10 +3226,34 @@ fn scan_markers_in_quarantine(
             markers,
             marker_bytes,
             authoritative_control,
+            require_parse,
         )?;
     }
     quarantine.verify()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_retention_quarantine_read_only(quarantine: &SafeRoot) -> Result<()> {
+    quarantine.verify()?;
+    let mut entries = 0usize;
+    for entry in fs::read_dir(quarantine.path()).with_context(|| {
+        format!(
+            "failed to inspect retention quarantine {} read-only",
+            quarantine.path().display()
+        )
+    })? {
+        observe_marker_scan_entry(&mut entries)?;
+        let entry = entry.context("failed to inspect retention quarantine entry")?;
+        let name = entry.file_name();
+        if crate::safe_state::is_empty_container_cleanup_proof(quarantine, &name)?
+            || crate::safe_state::is_container_preparation_proof(quarantine, &name)?
+        {
+            continue;
+        }
+        crate::safe_state::inspect_quarantine_payload_root(quarantine, &name)?;
+    }
+    quarantine.verify()
 }
 
 fn observe_marker_scan_entry(entries: &mut usize) -> Result<()> {
@@ -3233,30 +3273,42 @@ fn observe_finalization_marker(
     markers: &mut Vec<(ArtifactRepository, RunArtifactFamily, SafeRoot)>,
     marker_bytes: &mut u64,
     authoritative_control: bool,
+    require_parse: bool,
 ) -> Result<()> {
     if !run.direct_child_exists(FINALIZATION_MARKER)? {
         return Ok(());
     }
-    let finalization = read_finalization_marker(run, marker_bytes)?;
-    if authoritative_control != finalization.control_placement.is_some() {
-        bail!("artifact marker is outside its declared authority placement");
-    }
-    if let Some(placement) = &finalization.control_placement {
-        let control = open_artifact_control(repository, family, &finalization.run_id, false)?
-            .context("external marker has no authoritative control run")?;
-        control.verify(placement)?;
-        if run.path() != control.run.path() || run.identity() != control.run.identity() {
-            bail!("external artifact marker was copied outside its authoritative control store");
+    let bytes = read_finalization_marker_bytes(run, marker_bytes)?;
+    match serde_json::from_slice::<ArtifactFinalization>(&bytes) {
+        Ok(finalization) => {
+            if authoritative_control != finalization.control_placement.is_some() {
+                bail!("artifact marker is outside its declared authority placement");
+            }
+            if let Some(placement) = &finalization.control_placement {
+                let control =
+                    open_artifact_control(repository, family, &finalization.run_id, false)?
+                        .context("external marker has no authoritative control run")?;
+                control.verify(placement)?;
+                if run.path() != control.run.path() || run.identity() != control.run.identity() {
+                    bail!(
+                        "external artifact marker was copied outside its authoritative control store"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            if require_parse || authoritative_control {
+                return Err(error).context(
+                    "failed to parse existing artifact finalization marker during key validation",
+                );
+            }
         }
     }
     markers.push((repository.clone(), family, run.clone()));
     Ok(())
 }
 
-fn read_finalization_marker(
-    run: &SafeRoot,
-    marker_bytes: &mut u64,
-) -> Result<ArtifactFinalization> {
+fn read_finalization_marker_bytes(run: &SafeRoot, marker_bytes: &mut u64) -> Result<Vec<u8>> {
     ensure_private_regular_file(&run.path().join(FINALIZATION_MARKER))?;
     let marker =
         BoundedRegularReader::read_direct(run, FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)?;
@@ -3269,6 +3321,14 @@ fn read_finalization_marker(
             MAX_MARKER_SCAN_TOTAL_BYTES
         );
     }
+    Ok(marker)
+}
+
+fn read_finalization_marker(
+    run: &SafeRoot,
+    marker_bytes: &mut u64,
+) -> Result<ArtifactFinalization> {
+    let marker = read_finalization_marker_bytes(run, marker_bytes)?;
     serde_json::from_slice(&marker)
         .context("failed to parse existing artifact finalization marker during key validation")
 }
@@ -3371,12 +3431,13 @@ fn with_verified_migration_finalization_markers(
     let mut marker_bytes = 0;
     // A legacy import must remain readable while external registration is
     // intentionally incomplete. An already external epoch scans both stores.
-    let include_control = source.is_some_and(|source| {
-        source.state_root().path() != repository.common_dir.join("maco/state")
-    });
+    let legacy_maco_dir = repository.common_dir.join("maco");
+    let include_control =
+        source.is_some_and(|source| !source.state_root().path().starts_with(&legacy_maco_dir));
     for (registered, family, run) in registered_finalization_markers_with_control(
         &repository,
         include_control,
+        true,
         &mut marker_bytes,
     )? {
         let lock = state_auth::BoundStateLock::try_acquire_existing_exclusive(&run, RUN_LOCK_FILE)?;

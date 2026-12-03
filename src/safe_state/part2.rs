@@ -1249,9 +1249,21 @@ fn quarantine_direct_child_directory_linux(
     let source_stat = fstatat_optional_no_follow(parent_fd, &source)?;
     let quarantine_stat = fstatat_optional_no_follow(parent_fd, &quarantine)?;
     match (source_stat, quarantine_stat) {
-        (Some(stat), Some(_)) => {
+        (Some(stat), Some(q_stat)) => {
+            if identity_from_stat(&stat) != *expected || identity_from_stat(&q_stat) == *expected {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory quarantine for {}",
+                    root.path().join(child_name).display()
+                );
+            }
             validate_private_quarantine_directory(root, child_name, &stat, expected)?;
             let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
+            if slot.payload.is_some() {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory quarantine for {}",
+                    root.path().join(child_name).display()
+                );
+            }
             move_into_container(root, child_name, &slot, expected, true)?;
             Ok(expected.clone())
         }
@@ -1317,7 +1329,13 @@ fn restore_quarantined_direct_child_directory_linux(
     let source_stat = fstatat_optional_no_follow(parent_fd, &source)?;
     let quarantine_stat = fstatat_optional_no_follow(parent_fd, &quarantine)?;
     match (source_stat, quarantine_stat) {
-        (Some(stat), Some(_)) => {
+        (Some(stat), Some(q_stat)) => {
+            if identity_from_stat(&stat) != *expected || identity_from_stat(&q_stat) == *expected {
+                bail!(
+                    "source and quarantine both exist; refusing ambiguous directory restore for {}",
+                    root.path().join(child_name).display()
+                );
+            }
             validate_private_quarantine_directory(root, child_name, &stat, expected)?;
             let slot = open_container(root, quarantine_name, Some(child_name), expected)?;
             if slot.payload.is_some() {
@@ -1409,12 +1427,15 @@ fn validate_private_quarantine_directory_mode(
     expected: &FileIdentity,
     tighten_mode: bool,
 ) -> Result<()> {
-    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || identity_from_stat(stat) != *expected
-        || stat.st_uid != unsafe { libc::geteuid() }
-    {
+    if stat.st_mode & libc::S_IFMT != libc::S_IFDIR || stat.st_uid != unsafe { libc::geteuid() } {
         bail!(
-            "quarantine directory binding is unsafe or changed: {}",
+            "quarantine directory binding is unsafe: {}",
+            root.path().join(name).display()
+        );
+    }
+    if identity_from_stat(stat) != *expected {
+        bail!(
+            "quarantine directory identity changed: {}",
             root.path().join(name).display()
         );
     }
@@ -2745,9 +2766,8 @@ fn remove_isolated_child_unix(
             });
         }
     } else {
-        if !matches!(kind, libc::S_IFREG | libc::S_IFLNK)
-            || (policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
-                && (kind != libc::S_IFREG || quarantined.st_nlink != 1))
+        if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
+            && (kind == libc::S_IFLNK || kind != libc::S_IFREG || quarantined.st_nlink != 1)
         {
             bail!(
                 "artifact entry changed to an unsafe type: {}",

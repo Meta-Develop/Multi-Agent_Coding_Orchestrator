@@ -78,6 +78,8 @@ fn linked_claim_creation_recovers_only_identical_two_link_generations() -> Resul
                 move_regular_noreplace(&directory, &staged.name, OsStr::new("link-claim.md"))
                     .is_err()
             );
+            // Simulate a concurrent writer replacing the published claim with a new generation.
+            fs::remove_file(root.path().join("link-claim.md"))?;
             AtomicStateWriter::write_direct(&root, "link-claim.md", b"concurrent generation")?;
             assert_eq!(fs::metadata(root.path().join(&staged.name))?.nlink(), 1);
             assert!(recover_claim_fallback_transactions(&root, &lock).is_err());
