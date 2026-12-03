@@ -195,7 +195,10 @@ fn inspect_captured_agent_changes(
         match write_captured_agent_patch(patch_output, &captured.patch) {
             Ok(Some(path)) => summary.patch_path = Some(path),
             Ok(None) => {}
-            Err(error) => fail_summary(summary, format!("failed to write patch: {error}")),
+            Err(error) => fail_summary(
+                summary,
+                candidate_failure_message("failed to write patch", &error),
+            ),
         }
     }
 }
@@ -212,7 +215,7 @@ fn inspect_agent_paths_without_patch(
     if let Err(error) = verify_selected_worktree_binding(manager, agent, summary, worktree) {
         fail_summary(
             summary,
-            format!("refusing rejected-candidate inspection: {error}"),
+            candidate_failure_message("refusing rejected-candidate inspection", &error),
         );
         return;
     }
@@ -221,7 +224,7 @@ fn inspect_agent_paths_without_patch(
         Err(error) => {
             fail_summary(
                 summary,
-                format!("failed to inspect rejected candidate: {error}"),
+                candidate_failure_message("failed to inspect rejected candidate", &error.into()),
             );
             return;
         }
@@ -231,7 +234,7 @@ fn inspect_agent_paths_without_patch(
         Err(error) => {
             fail_summary(
                 summary,
-                format!("failed to collect rejected candidate paths: {error}"),
+                candidate_failure_message("failed to collect rejected candidate paths", &error),
             );
             return;
         }
@@ -239,7 +242,7 @@ fn inspect_agent_paths_without_patch(
     if let Err(error) = verify_selected_worktree_binding(manager, agent, summary, worktree) {
         fail_summary(
             summary,
-            format!("rejected candidate binding changed during inspection: {error}"),
+            candidate_failure_message("rejected candidate binding changed during inspection", &error),
         );
         return;
     }
@@ -426,11 +429,18 @@ fn capture_fixed_git_stdout(
     runtime: OrchestrationExecutionRuntime,
     label: &str,
 ) -> Result<Vec<u8>> {
-    let output = run_fixed_git(worktree_path, args, WorkspaceAccess::ReadOnly, runtime)
-        .with_context(|| format!("failed to capture {label}"))?;
+    fixed_git_stdout(
+        run_fixed_git(worktree_path, args, WorkspaceAccess::ReadOnly, runtime),
+        label,
+    )
+}
+
+fn fixed_git_stdout(output: Result<std::process::Output>, label: &str) -> Result<Vec<u8>> {
+    let output = output.with_context(|| format!("failed to capture {label}"))?;
     if !output.status.success() {
         bail!(
-            "failed to capture {label}: {}",
+            "failed to capture {label}: Git command {}: {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -1023,7 +1033,13 @@ fn run_fixed_git_with_stdin(
         OrchestrationExecutionRuntime::NonpublishableSimulation => process_spec
             .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
     });
-    let output = run_result?;
+    bounded_git_output(run_result?, runtime)
+}
+
+fn bounded_git_output(
+    output: crate::process_runner::ProcessOutput,
+    runtime: OrchestrationExecutionRuntime,
+) -> Result<std::process::Output> {
     if output.timed_out
         || output.process_error.is_some()
         || output.stdin_error.is_some()
@@ -1033,7 +1049,13 @@ fn run_fixed_git_with_stdin(
         || output.stderr.is_truncated()
     {
         bail!(
-            "orchestrator Git command was not safely bounded: process_tree={:?}; side_effects={:?}; process_error={:?}; stdin_error={:?}",
+            "orchestrator Git command was not safely bounded: timed_out={}; timeout_ms={}; duration_ms={}; stdout_truncated={}; stderr_truncated={}; capture_limit_bytes={}; process_tree={:?}; side_effects={:?}; process_error={:?}; stdin_error={:?}",
+            output.timed_out,
+            GIT_COMMAND_TIMEOUT.as_millis(),
+            output.duration.as_millis(),
+            output.stdout.is_truncated(),
+            output.stderr.is_truncated(),
+            GIT_COMMAND_CAPTURE_LIMIT_BYTES,
             output.process_tree,
             output.side_effects,
             output.process_error,
@@ -1153,20 +1175,25 @@ fn run_agent_validation_commands(
         return false;
     }
     let worktree_path = worktree.path().to_path_buf();
-    let process_cancellation =
-        match wave_guard.process_cancellation_for_managed_agent(&agent.id, None) {
-            Ok(cancellation) => cancellation,
-            Err(error) => {
-                fail_summary(
-                    summary,
-                    format!(
-                        "failed to bind managed-process cancellation for agent '{}': {error:#}",
+    let process_cancellation = match wave_guard.process_cancellation_for_managed_agent(
+        &agent.id,
+        None,
+    ) {
+        Ok(cancellation) => cancellation,
+        Err(error) => {
+            fail_summary(
+                summary,
+                candidate_failure_message(
+                    &format!(
+                        "failed to bind managed-process cancellation for agent '{}'",
                         agent.id
                     ),
-                );
-                return false;
-            }
-        };
+                    &error,
+                ),
+            );
+            return false;
+        }
+    };
     let mut state_intact = true;
 
     for validation in &agent.validation_commands {
@@ -1211,7 +1238,10 @@ fn run_candidate_bound_validation_command(
         return (
             internal_validation_failure(
                 validation,
-                format!("managed worktree binding is invalid before validation: {error}"),
+                candidate_failure_message(
+                    "managed worktree binding is invalid before validation",
+                    &error,
+                ),
             ),
             false,
         );
@@ -1220,7 +1250,7 @@ fn run_candidate_bound_validation_command(
     if let Err(error) = verify_binding() {
         append_validation_error(
             &mut run_summary,
-            format!("managed worktree binding changed during validation: {error}"),
+            candidate_failure_message("managed worktree binding changed during validation", &error),
         );
         return (run_summary, false);
     }
@@ -1234,7 +1264,7 @@ fn run_candidate_bound_validation_command(
         Err(error) => {
             append_validation_error(
                 &mut run_summary,
-                format!("failed to verify candidate immutability: {error}"),
+                candidate_failure_message("failed to verify candidate immutability", &error),
             );
             return (run_summary, false);
         }
@@ -1242,7 +1272,10 @@ fn run_candidate_bound_validation_command(
     if let Err(error) = verify_binding() {
         append_validation_error(
             &mut run_summary,
-            format!("managed worktree binding changed after validation capture: {error}"),
+            candidate_failure_message(
+                "managed worktree binding changed after validation capture",
+                &error,
+            ),
         );
         return (run_summary, false);
     }
@@ -1296,6 +1329,20 @@ struct DisposableValidationWorktree<'a> {
     removed: bool,
 }
 
+fn candidate_error_with_cleanup_failure(
+    error: anyhow::Error,
+    cleanup_error: &anyhow::Error,
+    context: &'static str,
+) -> anyhow::Error {
+    // Keep cleanup causes separate so redacting one cannot consume the next.
+    let cleanup_causes = cleanup_error.chain().map(ToString::to_string).collect::<Vec<_>>();
+    cleanup_causes
+        .into_iter()
+        .rev()
+        .fold(error, |error, cause| error.context(cause))
+        .context(context)
+}
+
 impl<'a> DisposableValidationWorktree<'a> {
     fn create(manager: &'a WorktreeManager, base_oid: &Oid) -> Result<Self> {
         let sequence = REPO_VALIDATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1326,9 +1373,11 @@ impl<'a> DisposableValidationWorktree<'a> {
                 return match cleanup {
                     Ok(_) => Err(error)
                         .context("combined candidate exclusive write lease acquisition failed"),
-                    Err(_) => bail!(
-                        "combined candidate exclusive write lease acquisition and cleanup failed"
-                    ),
+                    Err(cleanup_error) => Err(candidate_error_with_cleanup_failure(
+                        error,
+                        &cleanup_error,
+                        "combined candidate exclusive write lease acquisition and cleanup failed",
+                    )),
                 };
             }
         };
@@ -1358,7 +1407,11 @@ impl<'a> DisposableValidationWorktree<'a> {
                 let cleanup = guard.cleanup();
                 match cleanup {
                     Ok(()) => Err(error),
-                    Err(_) => Err(error.context("combined candidate verification cleanup failed")),
+                    Err(cleanup_error) => Err(candidate_error_with_cleanup_failure(
+                        error,
+                        &cleanup_error,
+                        "combined candidate verification cleanup failed",
+                    )),
                 }
             }
         }
@@ -1418,11 +1471,14 @@ fn run_repo_validation_commands(
 ) -> RepoValidationOutcome {
     let primary_before = match capture_consistent_candidate_state(repo, base_oid, runtime) {
         Ok(state) => state,
-        Err(_) => {
+        Err(error) => {
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "primary boundary capture",
-                    "could not bind the primary worktree before combined-candidate validation",
+                    &candidate_failure_message(
+                        "could not bind the primary worktree before combined-candidate validation",
+                        &error,
+                    ),
                 )],
                 target: None,
             }
@@ -1434,7 +1490,7 @@ fn run_repo_validation_commands(
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "combined candidate bounds",
-                    &error.to_string(),
+                    &candidate_failure_message("could not validate combined candidate bounds", &error),
                 )],
                 target: None,
             }
@@ -1446,7 +1502,7 @@ fn run_repo_validation_commands(
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "combined candidate construction",
-                    &error.to_string(),
+                    &candidate_failure_message("could not construct combined candidate", &error),
                 )],
                 target: None,
             }
@@ -1466,16 +1522,19 @@ fn run_repo_validation_commands(
         Err(error) => RepoValidationOutcome {
             summaries: vec![internal_repo_validation_failure(
                 "combined candidate construction",
-                &error.to_string(),
+                &candidate_failure_message("could not construct combined candidate", &error),
             )],
             target: None,
         },
     };
 
-    if validation_worktree.cleanup().is_err() {
+    if let Err(error) = validation_worktree.cleanup() {
         outcome.summaries.push(internal_repo_validation_failure(
             "combined candidate cleanup",
-            "exclusive removal of the disposable validation target failed",
+            &candidate_failure_message(
+                "exclusive removal of the disposable validation target failed",
+                &error,
+            ),
         ));
     }
 
@@ -1488,9 +1547,12 @@ fn run_repo_validation_commands(
                 ));
             }
         }
-        Err(_) => outcome.summaries.push(internal_repo_validation_failure(
+        Err(error) => outcome.summaries.push(internal_repo_validation_failure(
             "primary boundary verification",
-            "could not verify the primary worktree after repo validation",
+            &candidate_failure_message(
+                "could not verify the primary worktree after repo validation",
+                &error,
+            ),
         )),
     }
     verify_agent_worktrees_after_repo_validation(
@@ -1692,7 +1754,7 @@ fn run_bound_repo_validation_commands(
         Err(error) => {
             return vec![internal_repo_validation_failure(
                 "combined candidate lease",
-                &error.to_string(),
+                &candidate_failure_message("could not bind combined candidate lease", &error),
             )]
         }
     };
@@ -1764,10 +1826,13 @@ fn verify_agent_worktrees_after_repo_validation(
                 }
                 Ok(())
             });
-        if verified.is_err() {
+        if let Err(error) = verified {
             summaries.push(internal_repo_validation_failure(
                 "agent candidate verification",
-                "an agent worktree changed while the combined candidate was validated",
+                &candidate_failure_message(
+                    "an agent worktree changed while the combined candidate was validated",
+                    &error,
+                ),
             ));
             break;
         }
@@ -1804,19 +1869,13 @@ fn run_validation_command(
     let (visible_read_only_roots, hidden_roots) = match orchestration_sandbox_roots(root) {
         Ok((common_dir, state_roots)) => (vec![common_dir], state_roots),
         Err(error) => {
-            let mut summary = validation_summary_from_result(
+            return internal_validation_failure(
                 validation,
-                Err(ProcessRunError::Spawn {
-                    label: "validation state masking".to_string(),
-                    command: validation.command.clone(),
-                    current_dir: working_directory.clone(),
-                    source: std::io::Error::other(error.to_string()),
-                }),
+                candidate_failure_message(
+                    "failed to bind repository sensitive state before validation",
+                    &error,
+                ),
             );
-            summary.error = Some(format!(
-                "failed to bind repository sensitive state before validation: {error:#}"
-            ));
-            return summary;
         }
     };
     let result = run_agent_command(CommandRunSpec {
@@ -1882,7 +1941,10 @@ fn validation_summary_from_result(
         }
         Err(error) => {
             summary.status = AgentRunStatus::Failed;
-            summary.error = Some(format!("failed to run validation command: {error}"));
+            summary.error = Some(candidate_failure_message(
+                "failed to run validation command",
+                &error.into(),
+            ));
         }
     }
 

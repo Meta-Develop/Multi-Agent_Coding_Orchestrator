@@ -27,13 +27,12 @@ pub(crate) struct VendorCatalogCommand {
     pub home_env: &'static str,
 }
 
-pub(crate) fn codex_catalog_command() -> VendorCatalogCommand {
-    VendorCatalogCommand {
-        program_name: "codex",
-        args: &["debug", "models"],
-        home_env: "CODEX_HOME",
-    }
-}
+#[cfg(unix)]
+pub(crate) const CODEX_CATALOG_COMMAND: VendorCatalogCommand = VendorCatalogCommand {
+    program_name: "codex",
+    args: &["debug", "models"],
+    home_env: "CODEX_HOME",
+};
 
 pub(crate) fn grok_catalog_command() -> VendorCatalogCommand {
     VendorCatalogCommand {
@@ -125,6 +124,28 @@ pub(crate) fn vendor_catalog_exited_zero(command: &VendorCatalogCommand, home: &
     vendor_catalog_exited_zero_within(command, home, CATALOG_REFRESH_TIMEOUT)
 }
 
+#[cfg(unix)]
+pub(crate) fn vendor_catalog_exited_zero_trusted(
+    command: &VendorCatalogCommand,
+    home: &Path,
+) -> bool {
+    if !home.is_absolute() {
+        return false;
+    }
+    #[cfg(test)]
+    let program = resolve_vendor_program(command.program_name);
+    #[cfg(not(test))]
+    let program = if command.program_name == "codex" {
+        resolve_codex_catalog_program()
+    } else {
+        None
+    };
+    let Some(program) = program else {
+        return false;
+    };
+    run_vendor_catalog_program(&program, command, home, CATALOG_REFRESH_TIMEOUT)
+}
+
 fn vendor_catalog_exited_zero_within(
     command: &VendorCatalogCommand,
     home: &Path,
@@ -136,12 +157,21 @@ fn vendor_catalog_exited_zero_within(
     let Some(program) = resolve_vendor_program(command.program_name) else {
         return false;
     };
-    let mut child = Command::new(&program);
+    run_vendor_catalog_program(&program, command, home, timeout)
+}
+
+fn run_vendor_catalog_program(
+    program: &Path,
+    command: &VendorCatalogCommand,
+    home: &Path,
+    timeout: Duration,
+) -> bool {
+    let mut child = Command::new(program);
     child
         .args(command.args)
         .current_dir(home)
         .env_clear()
-        .env("PATH", contained_path(&program))
+        .env("PATH", contained_path(program))
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
         .env("TERM", "dumb")
@@ -226,6 +256,69 @@ fn resolve_allowlisted_vendor_program(name: &str) -> Option<PathBuf> {
     candidates
         .into_iter()
         .find_map(|candidate| validated_vendor_program(&candidate))
+}
+
+/// Match the orchestrator's fixed-path/pin policy. An ambient PATH entry must
+/// never select a different client for a managed Codex catalog refresh.
+#[cfg(all(unix, not(test)))]
+fn resolve_codex_catalog_program() -> Option<PathBuf> {
+    use std::io::Read;
+    use std::os::unix::{fs::MetadataExt, fs::OpenOptionsExt};
+
+    let pin = Path::new("/etc/maco/trusted-codex");
+    let target = match fs::symlink_metadata(pin) {
+        Ok(_) => {
+            for path in pin.ancestors() {
+                let metadata = fs::symlink_metadata(path).ok()?;
+                if metadata.file_type().is_symlink()
+                    || metadata.uid() != 0
+                    || metadata.mode() & 0o022 != 0
+                    || (path != pin && !metadata.is_dir())
+                {
+                    return None;
+                }
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(pin)
+                .ok()?;
+            let metadata = file.metadata().ok()?;
+            if !metadata.is_file()
+                || metadata.uid() != 0
+                || metadata.mode() & 0o022 != 0
+                || metadata.len() > 4096
+            {
+                return None;
+            }
+            let mut text = String::new();
+            file.take(4097).read_to_string(&mut text).ok()?;
+            if text.len() > 4096 {
+                return None;
+            }
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            if text.is_empty() || text.trim() != text || text.chars().any(char::is_control) {
+                return None;
+            }
+            let target = PathBuf::from(text);
+            if !target.is_absolute() {
+                return None;
+            }
+            target
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TRUSTED_VENDOR_DIRS
+            .iter()
+            .map(|directory| Path::new(directory).join("codex"))
+            .find(|candidate| candidate.exists())?,
+        Err(_) => return None,
+    };
+    let resolved = validated_vendor_program(&target)?;
+    for path in resolved.ancestors() {
+        if fs::symlink_metadata(path).ok()?.uid() != 0 {
+            return None;
+        }
+    }
+    Some(resolved)
 }
 
 fn validated_vendor_program(path: &Path) -> Option<PathBuf> {
@@ -482,7 +575,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         fs::create_dir(&home).unwrap();
-        assert!(!vendor_catalog_exited_zero(&codex_catalog_command(), &home));
+        assert!(!vendor_catalog_exited_zero(&CODEX_CATALOG_COMMAND, &home));
         assert!(!home.join("models_cache.json").exists());
     }
 
@@ -503,7 +596,7 @@ mod tests {
             ),
         );
         let _guard = override_vendor_program_for_test(program);
-        let exited = vendor_catalog_exited_zero(&codex_catalog_command(), &home);
+        let exited = vendor_catalog_exited_zero(&CODEX_CATALOG_COMMAND, &home);
         assert!(exited);
         assert!(!home.join("models_cache.json").exists());
         let argv = fs::read_to_string(argv_file).unwrap();
@@ -534,7 +627,7 @@ mod tests {
         let _guard = override_vendor_program_for_test(program);
         let started = Instant::now();
         let exited = vendor_catalog_exited_zero_within(
-            &codex_catalog_command(),
+            &CODEX_CATALOG_COMMAND,
             &home,
             Duration::from_secs(1),
         );

@@ -2538,7 +2538,7 @@ mod tests {
         let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let denied = temp.path().join("denied");
         fs::create_dir(&denied).unwrap();
-        fs::set_permissions(&denied, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o0)).unwrap();
         let mut f = empty_footprints();
         Scanner {
             remaining: 100,

@@ -15,6 +15,7 @@ pub mod artifacts;
 pub mod autopilot;
 pub mod build_identity;
 pub mod cli;
+pub(crate) mod codex_catalog;
 pub mod consult;
 #[doc(hidden)]
 pub mod containment_probe;

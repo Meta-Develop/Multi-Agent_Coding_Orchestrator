@@ -27,7 +27,6 @@ use git2::Repository;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -38,6 +37,9 @@ pub(crate) mod remote_coordination;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(test)]
+use std::fs;
 
 #[cfg(all(test, unix))]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1076,6 +1078,36 @@ pub(crate) fn lock_existing_authenticated_claims(
     })
 }
 
+fn decode_adopted_legacy_claims(
+    bytes: &[u8],
+    expected_binding: &RepositoryStateBinding,
+) -> Result<SyncSnapshot> {
+    let snapshot = match serde_json::from_slice::<PersistedSyncState>(bytes) {
+        Ok(legacy) => {
+            if legacy.version != STATE_VERSION
+                || legacy.repository != *expected_binding
+                || legacy.checksum != sync_state_checksum(&legacy)?
+            {
+                bail!("signed legacy claims state failed repository/checksum validation");
+            }
+            SyncSnapshot {
+                next_token: legacy.next_token,
+                claims: legacy.claims,
+            }
+        }
+        Err(_) => {
+            let legacy = decode_checksumless_legacy_claims_state(bytes)
+                .context("signed operator-attested claims-v1 state is malformed")?;
+            SyncSnapshot {
+                next_token: legacy.next_token,
+                claims: legacy.claims,
+            }
+        }
+    };
+    validate_sync_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
 fn read_existing_authenticated_claims(
     repo_path: &Path,
     state: &RepositoryStateRoot,
@@ -1320,6 +1352,15 @@ fn persist_exact_owner_heartbeat_locked(held: &mut HeldClaimsPersist, now: u64) 
         store.commit(revision, next)?;
     }
     validate_existing_authenticated_claims_snapshot(store.current())?;
+    finalize_legacy_retirement::<ClaimsSnapshotSpec>(
+        &held.repo_path,
+        "claims",
+        "claims.json",
+        LEGACY_RETIREMENT_DOMAIN,
+        store.identity(),
+        store.current().generation,
+        &|| held.state.verify_lock(&held.lock),
+    )?;
     held.frozen = store.current().value.clone();
     held.state.verify_lock(&held.lock)?;
     drop(store);
@@ -1520,19 +1561,56 @@ impl SyncStore {
             return Ok(None);
         }
         let state = RepositoryStateRoot::open_existing(&repo, "claims.json", "claims.lock")?;
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
         if !state
             .root()
             .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?
         {
             if state.root().direct_child_exists("claims.json")? {
-                bail!("legacy claims require migration before read-only inspection");
+                return match crate::state_migration::authenticated_legacy_adoption_read_only(
+                    repo_path,
+                    "claims",
+                    "claims.json",
+                )? {
+                    LegacyAdoption::Missing => {
+                        state.root().verify()?;
+                        state.verify_context()?;
+                        Ok(None)
+                    }
+                    LegacyAdoption::Present(bytes) => {
+                        let snapshot = decode_adopted_legacy_claims(&bytes, state.binding())?;
+                        let authenticator = repository_authenticator_key_only(repo_path)?;
+                        state.root().verify()?;
+                        state.verify_context()?;
+                        Ok(Some(AuthenticatedClaimsState {
+                            version: 1,
+                            snapshot_revision: 1,
+                            repository: authenticator.binding().clone(),
+                            next_token: snapshot.next_token,
+                            claims: snapshot.claims,
+                            subordinate_bindings: Vec::new(),
+                            run_owners: Vec::new(),
+                            liveness: Vec::new(),
+                            supersessions: Vec::new(),
+                            remote_owners: Vec::new(),
+                        }))
+                    }
+                };
             }
             state.root().verify()?;
             state.verify_context()?;
             return Ok(None);
         }
-        let lock = state.lock_existing()?;
-        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        let lock = match state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                if let Ok(authenticator) = repository_authenticator_key_only(repo_path) {
+                    AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, AuthenticatedClaimsState>::diagnose_unlocked_root_inventory(&authenticator)?;
+                }
+                return Err(ExistingClaimRevalidationError::LockMissing.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         read_existing_authenticated_claims(repo_path, &state, &lock).map(Some)
     }
 
@@ -3117,31 +3195,7 @@ impl SyncStore {
                 remote_owners: Vec::new(),
             },
             LegacyAdoption::Present(bytes) => {
-                let snapshot = match serde_json::from_slice::<PersistedSyncState>(&bytes) {
-                    Ok(legacy) => {
-                        if legacy.version != STATE_VERSION
-                            || legacy.repository != *self.state.binding()
-                            || legacy.checksum != sync_state_checksum(&legacy)?
-                        {
-                            bail!(
-                                "signed legacy claims state failed repository/checksum validation"
-                            );
-                        }
-                        SyncSnapshot {
-                            next_token: legacy.next_token,
-                            claims: legacy.claims,
-                        }
-                    }
-                    Err(_) => {
-                        let legacy = decode_checksumless_legacy_claims_state(&bytes)
-                            .context("signed operator-attested claims-v1 state is malformed")?;
-                        SyncSnapshot {
-                            next_token: legacy.next_token,
-                            claims: legacy.claims,
-                        }
-                    }
-                };
-                validate_sync_snapshot(&snapshot)?;
+                let snapshot = decode_adopted_legacy_claims(&bytes, self.state.binding())?;
                 AuthenticatedClaimsState {
                     version: 1,
                     snapshot_revision: 1,

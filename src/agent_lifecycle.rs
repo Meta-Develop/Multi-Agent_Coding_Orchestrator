@@ -1151,6 +1151,20 @@ impl AgentRegistry {
         Ok(inspections)
     }
 
+    /// Read-only compatibility fence for runs predating the catalog lease.
+    /// Uncertain liveness refuses just as a live coordinator does; never prune.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refuse_live_supervise_catalog_refresh(&self) -> Result<()> {
+        for inspection in self.inspect()? {
+            if matches!(inspection.process.role.as_str(), "supervise" | "autopilot")
+                && inspection.identity != AgentIdentityLiveness::Stale
+            {
+                bail!("catalog refresh refuses a live or uncertain supervise run");
+            }
+        }
+        Ok(())
+    }
+
     /// Keep native steering authorization and its transport write inside the
     /// same registry lock as registration/removal. This reader never prunes
     /// historical records or promotes their historical launch authority.
@@ -1415,7 +1429,10 @@ fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()>
         bail!("registered worktree inventory exceeds the process registry bound");
     }
     for name in names.iter() {
-        let worktree = primary.find_worktree(name.context("non-UTF-8 worktree name")?)?;
+        let name = name
+            .context("non-UTF-8 worktree name")?
+            .context("worktree name is missing")?;
+        let worktree = primary.find_worktree(name)?;
         worktrees.push(worktree.path().to_path_buf());
     }
     for worktree in worktrees {
@@ -2079,6 +2096,30 @@ mod tests {
         assert_eq!(live_inspection.identity, AgentIdentityLiveness::Live);
         assert_eq!(stale_inspection.identity, AgentIdentityLiveness::Stale);
         assert_eq!(registry.snapshot_all()?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_refresh_refuses_live_or_uncertain_coordinators_without_pruning() -> Result<()> {
+        let (_temp, registry) = registry()?;
+        let mut child = SleepChild::spawn()?;
+        let metadata =
+            AgentLaunchMetadata::new(registry.repo(), "supervise", "catalog-live", "coordinator")?;
+        let record =
+            registry.register(&metadata, child.pid(), vec!["sleep".into(), "60".into()])?;
+        let before = std::fs::read(registry.registry_path())?;
+        assert!(registry.refuse_live_supervise_catalog_refresh().is_err());
+        assert_eq!(std::fs::read(registry.registry_path())?, before);
+        child.0.kill()?;
+        child.0.wait()?;
+        registry.refuse_live_supervise_catalog_refresh()?;
+        assert_eq!(registry.snapshot_all()?.len(), 1);
+        let mut uncertain = record;
+        uncertain.process_start_time = "unsupported-incarnation".into();
+        registry.replace_records(vec![uncertain])?;
+        assert!(registry.refuse_live_supervise_catalog_refresh().is_err());
+        assert_eq!(registry.snapshot_all()?.len(), 1);
         Ok(())
     }
 

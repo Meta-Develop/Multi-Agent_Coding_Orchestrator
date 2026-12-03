@@ -81,7 +81,7 @@ use crate::{
     },
 };
 use anyhow::{bail, Context, Result};
-use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -393,6 +393,7 @@ impl Cli {
 
         match self.command {
             Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
+            Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
                 let info = WorktreeManager::init_repository(args.repo, &args.initial_branch)?;
                 print_repository_info(&info, args.json)
@@ -400,7 +401,7 @@ impl Cli {
             Command::Repo(command) => command.run(),
             Command::State(command) => command.run(),
             Command::Worktree(command) => command.run(),
-            Command::Merge(command) => command.run(),
+            Command::Merge(command) => command.run(self.state_dir.as_deref()),
             Command::Live(command) => command.run(),
             Command::Pr(command) => command.run(),
             Command::Issue(command) => command.run(),
@@ -418,7 +419,7 @@ impl Cli {
             Command::Agent(command) => command.run(),
             Command::Agents(command) => command.run(),
             Command::Llm(command) => command.run(),
-            Command::Evaluation(command) => command.run(),
+            Command::Evaluation(command) => command.run(self.state_dir.as_deref()),
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
@@ -455,10 +456,13 @@ fn gate_repository_state_selection(
     ) {
         return Ok(());
     }
-    // Run has its own admission point after normal config binding and repository
-    // discovery, before allocating any run state. Eager loading here changes
-    // both literal-default and missing-repository diagnostics.
-    if matches!(command.as_slice(), ["supervise", "run"]) {
+    // Run, merge-arbitrate, and evaluation experiment run pure operand or
+    // preflight validation before opening repository state; each enforces
+    // repository-state admission before accessing repository or runner state.
+    if matches!(
+        command.as_slice(),
+        ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
+    ) {
         return Ok(());
     }
     let path_arg = |id| {
@@ -469,9 +473,9 @@ fn gate_repository_state_selection(
     };
     let mut common_directories = Vec::new();
     let mut discover_repo = |path: &Path| -> Result<()> {
-        let repo = crate::git_repository::discover(path)
-            .with_context(|| format!("failed to discover repository from {}", path.display()))?;
-        common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
         Ok(())
     };
     if matches!(command.as_slice(), ["inbox", "workspace", ..]) {
@@ -517,24 +521,82 @@ fn gate_repository_state_selection(
             discover_repo(source)?;
         }
     }
-    let selection = match path_arg("machine_global_config") {
+    admit_repository_state_paths(
+        &command,
+        &common_directories,
+        path_arg("machine_global_config"),
+        path_arg("workspace"),
+        !matches!(command.as_slice(), ["scope", "serve"]),
+        requested,
+    )
+}
+
+fn admit_single_repository_state(
+    repo_path: &Path,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let repo = crate::git_repository::discover(repo_path)
+        .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
+    let common = std::fs::canonicalize(repo.commondir())?;
+    admit_repository_state_paths(
+        &["merge", "arbitrate"],
+        &[common],
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
+}
+
+fn admit_evaluation_repository_state(
+    repo_path: &Path,
+    source_repo: Option<&Path>,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let mut common_directories = Vec::new();
+    for path in std::iter::once(repo_path).chain(source_repo) {
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
+    }
+    admit_repository_state_paths(
+        &["evaluation", "experiment"],
+        &common_directories,
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
+}
+
+fn admit_repository_state_paths(
+    command: &[&str],
+    common_directories: &[PathBuf],
+    machine_global_config: Option<&Path>,
+    workspace: Option<&Path>,
+    check_workspace: bool,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let selection = match machine_global_config {
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
         None => crate::machine_global::default_repository_state_selection()?,
     };
-    if matches!(command.as_slice(), ["state", "migrate"]) {
+    if matches!(command, ["state", "migrate"]) {
         // Migration owns its authenticated source preflight and pending-domain
         // recovery. Runtime admission would reject the very legacy tree it is
         // explicitly authorized to retire.
         require_repository_state_selection(selection.as_ref(), requested)?;
         return Ok(());
     }
-    if migrated_control_command(&command) {
+    if migrated_control_command(command) {
         require_repository_state_selection(selection.as_ref(), requested)?;
         for common in common_directories {
-            let repo = crate::git_repository::open(&common)?;
+            let repo = crate::git_repository::open(common)?;
             let effective = match &selection {
                 Some(selection) => Some(selection.clone()),
-                None => crate::repository_state::control_selection(&common)?,
+                None => crate::repository_state::control_selection(common)?,
             };
             // Admission inspects only. Store writers establish a new binding;
             // queries must never initialize or recover an absent namespace.
@@ -547,17 +609,17 @@ fn gate_repository_state_selection(
                     effective.as_ref(),
                 )?;
             } else {
-                crate::repository_state::ensure_legacy_allowed(&common, effective.as_ref())?;
+                crate::repository_state::ensure_legacy_allowed(common, effective.as_ref())?;
             }
         }
         return Ok(());
     }
     require_repository_state_runtime(selection.as_ref(), requested)?;
     for common in common_directories {
-        crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
+        crate::repository_state::ensure_legacy_allowed(common, selection.as_ref())?;
     }
-    if let Some(workspace) = path_arg("workspace") {
-        if !matches!(command.as_slice(), ["scope", "serve"]) {
+    if let Some(workspace) = workspace {
+        if check_workspace {
             // Recheck the discovered scope after binding config, before dispatch.
             crate::repository_state::ensure_legacy_workspace_allowed(
                 workspace,
@@ -661,6 +723,46 @@ mod repository_state_admission_tests {
                 "repositories": [{ "id": "repository", "path": repository }]
             }))?,
         )?;
+        let source_repo = config.with_file_name("source-repository");
+        let source_git = git2::Repository::init(&source_repo)?;
+        fs::write(source_repo.join("README.md"), "evaluated source tree\n")?;
+        let commit_id = {
+            let mut index = source_git.index()?;
+            index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = source_git.find_tree(tree_id)?;
+            let signature = git2::Signature::now("Test", "test@example.com")?;
+            source_git.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?
+        };
+        let base_commit = commit_id.to_string();
+        let manifest_path = config.with_file_name("manifest.json");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/model_mix_evaluation/experiment-manifest-v1.json"),
+            &manifest_path,
+        )?;
+        let plan_path = config.with_file_name("provider-plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "task": "cli real-provider caller plan",
+                "max_depth": 2,
+                "max_child_assignments": 1,
+                "max_child_retries": 0,
+                "child_timeout_seconds": 10,
+                "assignments": [{
+                    "id": "docs-child",
+                    "phase": "execution",
+                    "assigned_paths": ["README.md"],
+                    "worker_assignments": [{"id": "worker-a", "assigned_paths": ["README.md"]}]
+                }]
+            }))?,
+        )?;
+        let runtime_bin = config.with_file_name("runtime-bin");
+        fs::write(&runtime_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o700))?;
         let cases = [
             vec![
                 "supervise",
@@ -726,16 +828,38 @@ mod repository_state_admission_tests {
                 "--machine-global-runtime-root-id",
                 "runtime",
             ],
-            vec!["evaluation", "experiment", "manifest.json"],
+            vec![
+                "evaluation",
+                "experiment",
+                "manifest.json",
+                "--execute-held-out",
+                "--execution",
+                "real-provider",
+                "--allow-real-provider",
+                "--source-repo",
+                "source-repo",
+                "--base-commit",
+                "base-commit",
+                "--provider-plan",
+                "provider-plan",
+                "--runtime",
+                "codex",
+                "--runtime-bin",
+                "runtime-bin",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
         ];
         for case in cases {
             let mut argv = vec![OsString::from("maco")];
-            argv.extend(case.iter().map(|arg| {
-                if *arg == "workspace.json" {
-                    workspace_config.clone().into_os_string()
-                } else {
-                    OsString::from(*arg)
-                }
+            argv.extend(case.iter().map(|arg| match *arg {
+                "workspace.json" => workspace_config.clone().into_os_string(),
+                "manifest.json" => manifest_path.clone().into_os_string(),
+                "source-repo" => source_repo.clone().into_os_string(),
+                "base-commit" => OsString::from(base_commit.as_str()),
+                "provider-plan" => plan_path.clone().into_os_string(),
+                "runtime-bin" => runtime_bin.clone().into_os_string(),
+                _ => OsString::from(*arg),
             }));
             if !case.starts_with(&["inbox", "workspace"]) {
                 argv.push("--repo".into());
@@ -747,7 +871,10 @@ mod repository_state_admission_tests {
             argv.push(state.clone().into_os_string());
             let cli = Cli::try_parse_from(argv)?;
             let admission = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref());
-            let result = if case.starts_with(&["supervise", "run"]) {
+            let deferred = case.starts_with(&["supervise", "run"])
+                || case.starts_with(&["merge", "arbitrate"])
+                || case.starts_with(&["evaluation", "experiment"]);
+            let result = if deferred {
                 admission?;
                 cli.run()
             } else {
@@ -761,6 +888,7 @@ mod repository_state_admission_tests {
                 "{case:?}: {error:#}"
             );
             assert!(!state.exists());
+            assert!(!repository.join(".maco").exists());
         }
         Ok(())
     }
@@ -819,8 +947,10 @@ mod repository_state_admission_tests {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Report default Codex host prerequisites without launching a runtime.
+    /// Report read-only host prerequisites and managed catalog metadata.
     Doctor(DoctorArgs),
+    /// Explicit catalog-only refresh for a complete managed account; no model turn.
+    RefreshCodexModels(CodexModelRefreshArgs),
     /// Initialize a Git repository for orchestrated agent work.
     Init(InitArgs),
     /// Inspect repository structure.
@@ -883,6 +1013,50 @@ struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CodexModelRefreshArgs {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long)]
+    account_id: String,
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+fn run_codex_model_refresh(args: CodexModelRefreshArgs) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        AgentRegistry::open(&args.repo)?.refuse_live_supervise_catalog_refresh()?;
+        let mut setup_args = vec![
+            "--repo".to_string(),
+            args.repo
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("repository must be UTF-8"))?,
+        ];
+        if let Some(data_dir) = args.data_dir {
+            setup_args.push("--data-dir".to_string());
+            setup_args.push(
+                data_dir
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("data directory must be UTF-8"))?,
+            );
+        }
+        setup_args.extend(["refresh-models".to_string(), args.account_id]);
+        let output =
+            coding_agent_manager_lib::providers::codex_cli::device_setup::run_trusted(&setup_args)
+                .map_err(|message| anyhow::anyhow!(message))?;
+        print!("{output}");
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        bail!("managed catalog refresh requires Linux")
+    }
 }
 
 #[derive(Debug, Args)]
@@ -5254,7 +5428,7 @@ struct EvaluationCommand {
 }
 
 impl EvaluationCommand {
-    fn run(self) -> Result<()> {
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
         match self.command {
             EvaluationSubcommand::Run(args) => run_evaluation_command(args),
             EvaluationSubcommand::Rescore(args) => run_evaluation_rescore_command(
@@ -5268,7 +5442,9 @@ impl EvaluationCommand {
                 args.repo,
                 args.json,
             ),
-            EvaluationSubcommand::Experiment(args) => run_evaluation_experiment_command(args),
+            EvaluationSubcommand::Experiment(args) => {
+                run_evaluation_experiment_command(args, state_dir)
+            }
         }
     }
 }
@@ -5452,7 +5628,10 @@ fn resolve_held_out_explicit_source_cli(
     }
 }
 
-fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
+fn run_evaluation_experiment_command(
+    args: RunExperimentArgs,
+    state_dir: Option<&Path>,
+) -> Result<()> {
     if args.validate_only {
         if args.execute_held_out
             || args.allow_real_provider
@@ -5513,12 +5692,32 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         })?
     };
     if let Some(request) = real_provider {
-        let results = crate::evaluation::run_held_out_real_provider_experiment(
-            &manifest, request, &args.repo,
+        let source_repo = request.source.source_repo.clone();
+        let machine_global_config = request.machine_global_retention.config.clone();
+        let results = crate::evaluation::run_held_out_real_provider_experiment_with_admission(
+            &manifest,
+            request,
+            &args.repo,
+            || {
+                admit_evaluation_repository_state(
+                    &args.repo,
+                    Some(&source_repo),
+                    Some(&machine_global_config),
+                    state_dir,
+                )
+            },
         )?;
         return print_query_report(&results, args.json);
     }
     if args.execute_held_out {
+        admit_evaluation_repository_state(
+            &args.repo,
+            held_out_explicit_source_baseline
+                .as_ref()
+                .map(|baseline| baseline.source_repo.as_path()),
+            None,
+            state_dir,
+        )?;
         let results = crate::evaluation::run_experiment_with_held_out_and_source(
             &manifest,
             crate::evaluation::ExperimentRunRequest {
@@ -5530,6 +5729,7 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         )?;
         return print_query_report(&results, args.json);
     }
+    admit_evaluation_repository_state(&args.repo, None, None, state_dir)?;
     let results = crate::evaluation::run_fake_supervise_experiment(
         &manifest,
         crate::evaluation::ExperimentRunRequest {
@@ -5773,6 +5973,27 @@ fn expect_supervise_command(command: Command) -> SuperviseCommand {
 #[cfg(test)]
 mod cli_integration_tests {
     use super::*;
+    #[test]
+    fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
+        let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;
+        let Command::RefreshCodexModels(args) = parsed.command else {
+            panic!("expected catalog-only refresh");
+        };
+        assert_eq!(args.account_id, "work");
+        assert!(args.data_dir.is_none());
+        assert_eq!(args.repo, Path::new("."));
+        assert!(Cli::try_parse_from(["mars", "refresh-codex-models"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mars",
+            "refresh-codex-models",
+            "--account-id",
+            "work",
+            "--model",
+            "gpt-6.2-sol"
+        ])
+        .is_err());
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     use std::fs;
 

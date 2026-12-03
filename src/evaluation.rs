@@ -3764,6 +3764,7 @@ pub use coordination_tokens::{
     COORDINATION_TOKENS_NOT_PROJECTED, SUPERVISOR_AGGREGATE_NOT_OWN_USAGE,
     SUPERVISOR_USAGE_NOT_RETAINED,
 };
+pub(crate) use executed_experiment::run_held_out_real_provider_experiment_with_admission;
 pub use executed_experiment::{
     run_experiment_with_held_out, run_experiment_with_held_out_and_source,
     run_held_out_real_provider_experiment, ExecutedExperimentResults, ObservedExperimentRun,
