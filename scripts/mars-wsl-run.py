@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Plan or launch MARS through an explicit WSL2 distro; Python 3.9+, stdlib only.
+
+Plans perform no host probes. Execution, Windows path translation and version
+probes are injectable so offline callers never need Windows, WSL or MARS.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+
+class Refusal(ValueError):
+    """An unsafe input or an unverified launch prerequisite."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refusal(message)
+
+
+def clean_text(value, empty=False):
+    return (isinstance(value, str) and (empty or bool(value)) and
+            len(value) <= 4096 and
+            not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
+
+
+def repo_path(value):
+    """Validate before normalization, which would otherwise hide traversal."""
+    require(clean_text(value), 'Repository path is empty or contains controls')
+    require(not value.startswith(('\\\\', '//')), 'UNC/network paths are refused')
+    if re.match(r'^[A-Za-z]:[\\/]', value):
+        parts = re.split(r'[\\/]', value[3:])
+        require(all(p not in ('.', '..') and not p.endswith((' ', '.'))
+                    for p in parts if p), 'Repository traversal or ambiguous path refused')
+        require(not any(c in value[2:] for c in ':*?"<>|'),
+                'Unsupported Windows repository path')
+        require(not any(re.fullmatch(r'(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?',
+                                     p, re.I) for p in parts),
+                'Reserved Windows repository path')
+        return 'windows', value[:2] + '\\' + '\\'.join(p for p in parts if p)
+    require(value.startswith('/') and '\\' not in value,
+            'Repository must be an absolute Windows drive path or Linux path')
+    require(all(p not in ('.', '..') for p in value.split('/')),
+            'Repository traversal refused')
+    return 'linux', value.rstrip('/') or '/'
+
+
+def executable(value, windows=False):
+    default = 'mars.exe' if windows else 'mars'
+    if value is None:
+        return default
+    kind, normalized = repo_path(value)
+    require(kind == ('windows' if windows else 'linux'),
+            'Executable override must use an absolute path on its own platform')
+    return normalized
+
+
+def command(argv, capture=False, timeout=None):
+    """Shell-free host runner; every Windows child is hidden and noninteractive."""
+    options = {'stdin': subprocess.DEVNULL, 'check': False,
+               'text': True, 'encoding': 'utf-8', 'timeout': timeout}
+    if capture:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if os.name == 'nt':
+        options['creationflags'] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(argv, **options)
+
+
+def probe_output(run, argv):
+    result = run(argv, capture=True, timeout=10)
+    require(result.returncode == 0, 'Probe failed: ' + json.dumps(argv))
+    require(isinstance(result.stdout, str), 'Probe returned no text')
+    return result.stdout
+
+
+def translate_windows(path, distro, run):
+    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--exec',
+                               '/usr/bin/wslpath', '-a', '-u', path])
+    # Remove only one line ending; extra lines and controls remain invalid paths.
+    return re.sub(r'\r?\n\Z', '', output)
+
+
+def probe_parity(distro, windows_mars, wsl_mars, run):
+    return (probe_output(run, [windows_mars, '--version']),
+            probe_output(run, ['wsl.exe', '--distribution', distro, '--exec',
+                               wsl_mars, '--version']))
+
+
+def version_identity(value):
+    require(isinstance(value, str) and 0 < len(value) <= 4096,
+            'MARS version is missing or too long')
+    # Accept LF/CRLF records and one terminal line ending, never bare CR or
+    # other controls. Do not strip whitespace or discard unexpected lines.
+    value = re.sub(r'\r?\n\Z', '', value).replace('\r\n', '\n')
+    lines = value.split('\n')
+    require(len(lines) == 4, 'MARS version requires a four-line structured build identity')
+    require(all(clean_text(line) for line in lines),
+            'MARS version is missing or contains controls')
+    semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
+              r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+              r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+    match = re.fullmatch(r'(?:mars|maco) (' + semver + ')', lines[0])
+    require(match is not None, 'Unrecognized MARS version output')
+    header = match[1]
+    package = re.fullmatch(r'package_version=(' + semver + ')', lines[1])
+    revision = re.fullmatch(r'source_revision=([0-9a-f]{40})', lines[2])
+    state = re.fullmatch(r'source_state=(clean)', lines[3])
+    require(package is not None and revision is not None and state is not None,
+            'MARS structured version requires valid identity fields, a known '
+            'source_revision and clean source_state')
+    require(header == package[1], 'MARS header and package_version differ')
+    return header, package[1], revision[1], state[1]
+
+
+SCOPE_SCRIPT = '''set -eu
+uid=$(/usr/bin/id -u)
+if [ "$uid" -eq 0 ]; then
+    printf '%s\\n' 'supervise requires an ordinary non-root WSL user' >&2
+    exit 1
+fi
+export XDG_RUNTIME_DIR="/run/user/$uid"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+repo=$1
+shift
+exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-directory="$repo" -- "$@"
+'''
+
+
+def launch_command(distro, repo, mars, arguments):
+    # The script is fixed. Repository, executable and every forwarded argument
+    # remain positional values, including spaces, quotes and shell metacharacters.
+    prefix = ['wsl.exe', '--distribution', distro, '--cd', repo, '--exec']
+    if arguments[:2] == ['supervise', 'run']:
+        return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-wsl-run',
+                         repo, mars] + arguments
+    return prefix + [mars] + arguments
+
+
+def check_arguments(arguments, repo):
+    require(bool(arguments) and (arguments[0] in ('--version', '--help') or
+                                bool(re.fullmatch(r'[a-z][a-z0-9-]*', arguments[0]))),
+            'Pass a MARS command after -- (for example supervise run or doctor)')
+    require(all(clean_text(value, empty=True) for value in arguments),
+            'Forwarded arguments contain controls or are too long')
+    for index, value in enumerate(arguments):
+        if value == '--repo':
+            require(index + 1 < len(arguments) and arguments[index + 1] in ('.', repo),
+                    'Forwarded --repo must be . or the declared Linux repository')
+        elif value.startswith('--repo='):
+            require(value[7:] in ('.', repo),
+                    'Forwarded --repo must be . or the declared Linux repository')
+
+
+def diagnostic_command(arguments):
+    if arguments in (['--version'], ['--help']):
+        return True
+    if not arguments or arguments[0] != 'doctor':
+        return False
+    # Only doctor options known to be read-only are eligible for the override.
+    index = 1
+    while index < len(arguments):
+        value = arguments[index]
+        if value == '--repo':
+            index += 2  # check_arguments validates the repository value.
+        elif value in ('--json', '--help') or value.startswith('--repo='):
+            index += 1
+        else:
+            return False
+    return True
+
+
+def emit_warning(stderr, code, message, **fields):
+    print(json.dumps(dict(schema=1, level='warning', code=code,
+                          message=message, **fields), sort_keys=True), file=stderr)
+
+
+def main(argv=None, run=None, translator=None, parity_probe=None,
+         stdout=None, stderr=None):
+    stdout = sys.stdout if stdout is None else stdout
+    stderr = sys.stderr if stderr is None else stderr
+    run = command if run is None else run
+    translator = translate_windows if translator is None else translator
+    parity_probe = probe_parity if parity_probe is None else parity_probe
+    argv = list(sys.argv[1:] if argv is None else argv)
+    separator = argv.index('--') if '--' in argv else len(argv)
+    arguments = argv[separator + 1:]
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--distro', required=True)
+    parser.add_argument('--repo', required=True)
+    parser.add_argument('--windows-mars')
+    parser.add_argument('--wsl-mars')
+    parser.add_argument('--allow-version-mismatch', action='store_true',
+                        help='Diagnostic only: allow differing valid clean build identities, never missing identity or failed probes')
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument('--plan', action='store_true')
+    modes.add_argument('--execute', action='store_true')
+    args = parser.parse_args(argv[:separator])
+    try:
+        require(bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', args.distro)),
+                'An explicit, simple WSL distro name is required')
+        kind, path = repo_path(args.repo)
+        windows_mars = executable(args.windows_mars, windows=True)
+        wsl_mars = executable(args.wsl_mars)
+        # Validate all arguments before permitting even a translation probe.
+        provisional = ('/mnt/' + path[0].lower() + '/' + path[3:].replace('\\', '/')) if kind == 'windows' else path
+        provisional = provisional.rstrip('/') or '/'
+        check_arguments(arguments, provisional)
+        require(not args.allow_version_mismatch or diagnostic_command(arguments),
+                '--allow-version-mismatch is restricted to read-only diagnostics '
+                '(doctor, --version, --help)')
+        if kind == 'windows' and args.execute:
+            path = translator(path, args.distro, run)
+            translated_kind, path = repo_path(path)
+            require(translated_kind == 'linux', 'Translator must return an absolute Linux path')
+        else:
+            path = provisional
+        check_arguments(arguments, path)
+        if re.match(r'^/mnt/[a-zA-Z](?:/|$)', path):
+            emit_warning(stderr, 'drvfs_9p_repository',
+                         "DrvFs/9p Git operations can be slow. Follow Option A's Windows NVMe "
+                         "repository layout; Option A' adds disposable ext4 Cargo targets only, "
+                         'never source or Git metadata. See docs/OPERATOR_QUICKSTART.md.', repo=path)
+        planned = launch_command(args.distro, path, wsl_mars, arguments)
+        if args.plan:
+            print(json.dumps({'schema': 1, 'mode': 'plan', 'distro': args.distro,
+                              'repo': path, 'argv': planned,
+                              'translation': 'unverified_standard_drive_mapping' if kind == 'windows' else 'declared_linux_path',
+                              'version_parity': 'unchecked; execute probes before launch'},
+                             sort_keys=True), file=stdout)
+            return 0
+        native, guest = parity_probe(args.distro, windows_mars, wsl_mars, run)
+        native_identity, guest_identity = version_identity(native), version_identity(guest)
+        matches = native_identity == guest_identity
+        require(matches or args.allow_version_mismatch,
+                'Native Windows and WSL MARS versions differ; install matching builds before launch')
+        if not matches:
+            emit_warning(stderr, 'version_mismatch_allowed',
+                         'Diagnostic version mismatch override is active', windows=native, wsl=guest)
+        return run(planned).returncode
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as error:
+        print(json.dumps({'schema': 1, 'level': 'error', 'error': str(error)},
+                         sort_keys=True), file=stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

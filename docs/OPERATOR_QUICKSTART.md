@@ -69,6 +69,90 @@ Storage inspection creates no locks or probe files and performs no state
 initialization, journal recovery, pruning, or repairs. Review warnings separately
 before a writable launch.
 
+### Windows + WSL2 End-to-End Route
+
+Use Python 3.9+ on Windows and an explicitly selected WSL2 distribution with an
+ordinary non-root default user. Check `wsl.exe --list --verbose`: the selected
+distribution must report version **2**. Install matching Windows and Linux MARS
+builds, including revision metadata. Windows account selection, runtime login
+state and executable qualification are separate from those inside WSL2; signing
+in on Windows does not sign in the guest. Inspect `mars doctor` in both contexts
+and qualify the intended guest account/runtime separately, using its supported
+login workflow. Do not copy Windows credentials into WSL2.
+
+From the checkout on Windows, inspect native host status with `mars doctor`
+and WSL2 prerequisites with `scripts/mars-wsl-setup.ps1`. Current `main` also
+provides prerequisite inspection through `scripts/workbench-wsl-readiness.py`;
+`scripts/mars-wsl-run.py` checks version parity and launches inside WSL2.
+Native Windows `mars doctor` reports Windows host status. Its WSL2 route
+diagnostics are added separately in PR #1165 (Ref #1116).
+
+```powershell
+mars doctor --repo 'C:\projects\example' --json
+powershell -NoProfile -File scripts/mars-wsl-setup.ps1 -Distro ExampleLinux -Check -Repo /mnt/c/projects/example -Json
+```
+
+The setup check only inspects an already running distribution; a stopped guest
+reports unknown readiness. Its `-Repo` takes a **Linux** path. If prerequisites
+are missing, review the setup helper's installation inputs and explicitly use
+`-Apply` instead of `-Check`. Apply may enable systemd/linger, install packages
+and terminate/restart the selected distro: first stop its active work. WSL
+installation, first-user setup and any Windows reboot are separate operator
+steps. Inside WSL2, `python3 /path/to/checkout/scripts/mars-wsl-bootstrap.py
+--check --repo /mnt/c/projects/example` provides the same prerequisite inspection
+as the ordinary user. Readiness alone does not qualify a live supervised run.
+
+Use the Windows launcher to review an offline plan, then execute diagnostics:
+
+```powershell
+$route = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example')
+python scripts/mars-wsl-run.py @route --plan -- doctor --repo . --json
+python scripts/mars-wsl-run.py @route --execute -- doctor --repo . --json
+```
+
+Plans print the exact argument array as JSON without starting WSL or probing
+versions. A Windows path uses an explicitly **unverified** standard drive mapping
+in the plan; execution translates it again with the selected distro's `wslpath`.
+Use an absolute Linux `--repo` for custom mounts. Execution compares native
+`mars.exe --version` with guest `mars --version`. Both must emit exactly four
+lines: `<bin> <semver>`, `package_version=<semver>` matching the header,
+`source_revision=<40 lowercase hex digits>`, and `source_state=clean`.
+One-line output and missing, malformed, dirty, or unknown build identities are refused. Use
+`--windows-mars 'C:\Tools\MARS\mars.exe'` and `--wsl-mars /usr/local/bin/mars`
+before `--` when either binary is outside its context's PATH. Mismatches fail
+closed; `--allow-version-mismatch` is restricted to read-only `doctor` options,
+standalone `--version`, or standalone `--help`. It only overrides differences
+between valid clean structured identities, emits a warning, and still refuses
+missing, malformed, or unclean identities and missing/failed version probes.
+
+Complete the [runtime session and control-state setup](#runtime-session-and-control-state)
+below, including the persistent Linux state mount, established machine-global
+config, account/catalog and trusted executable checks. Then set `$goal` and
+`$config` to the prepared **absolute Linux** goal/config paths and launch:
+
+```powershell
+$launch = @('supervise', 'run', '--repo', '.', '--run-id', 'windows-wsl-example-1', '--from-goal', $goal, '--machine-global-config', $config, '--machine-global-runtime-root-id', 'runtime', '--json')
+python scripts/mars-wsl-run.py @route --plan -- @launch
+python scripts/mars-wsl-run.py @route --execute -- @launch
+python scripts/mars-wsl-run.py @route --execute -- supervise collect windows-wsl-example-1 --repo . --json
+```
+
+The helper starts no visible console and closes child stdin. `supervise run`
+enters a delegated systemd user scope with the guest user's bus environment;
+the user manager and Linux containment/admission gates must already be ready.
+Arguments after `--` retain their boundaries and use Linux paths, relative to
+the declared repository when applicable. A forwarded `--repo` must be `.` or
+that same Linux repository. Retain run/collect reports and complete the live
+acceptance checks below before declaring this Windows-to-WSL2 route qualified.
+
+A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
+Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
+canonical repos/worktrees on Windows NVMe, persistent control state on a separate
+Linux filesystem. [Option A'](#optional-option-a-disposable-cargo-scratch-vhd)
+adds disposable ext4 storage for Cargo targets only; it does not move source or
+Git metadata into the distro root or scratch disk. Review the performance warning
+alongside `mars doctor` storage/permission results before a writable run.
+
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
 Keep the distro root VHD below 5 GiB: it holds only the OS, toolchains, `mars`,
