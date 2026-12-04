@@ -1788,14 +1788,21 @@ fn allow_recorded_gitdir_after_final_rename(
     let Some(recorded) = operation.staged_metadata.as_ref() else {
         return Ok(());
     };
-    if verify_staged_worktree_metadata(recorded, repository, branch, path)? {
-        return Ok(());
-    }
     let on_final_path = path == operation.path.as_path();
     let staging_gone = match operation.staging_path.as_ref() {
         Some(staging) => !path_entry_exists(staging)?,
         None => true,
     };
+    if verify_staged_worktree_metadata(
+        recorded,
+        repository,
+        branch,
+        path,
+        operation.staging_path.as_deref(),
+        operation.relative_paths && on_final_path && staging_gone,
+    )? {
+        return Ok(());
+    }
     if on_final_path && staging_gone {
         verify_gitdir_backlinks(
             &path.join(".git"),
@@ -2417,6 +2424,9 @@ fn recover_create_operation_in(
     mut operation: ManagedWorktreeOperation,
     cleanliness: CreationCleanliness<'_>,
 ) -> Result<()> {
+    if operation.relative_paths {
+        crate::git_repository::verify_host_git_supports_relative_worktrees()?;
+    }
     if ctx.is_owned()
         && !matches!(
             operation.phase,
@@ -2674,6 +2684,8 @@ fn recover_create_operation_in(
             &store.repository,
             &operation.branch,
             current_worktree_path,
+            Some(staging_path.as_path()),
+            operation.relative_paths && !staging_exists,
         )?;
         if !original_gitdir_identity {
             if staging_exists {
@@ -2702,6 +2714,8 @@ fn recover_create_operation_in(
                 &metadata_gitdir_file,
                 &staging_path,
             )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(RelativeLinkPublicationPoint::BeforeFinalRename)?;
             record_pre_worktree_bypass(
                 &operation.name,
                 "replace_empty_pre_worktree_reservation_with_staged_worktree",
@@ -2712,6 +2726,8 @@ fn recover_create_operation_in(
             if &moved_identity != staged_identity {
                 bail!("staged worktree identity changed during final rename");
             }
+            #[cfg(test)]
+            interrupt_relative_link_publication(RelativeLinkPublicationPoint::AfterFinalRename)?;
         } else {
             let final_worktree =
                 root.bind_existing_managed_direct_child_directory(&operation.name)?;
@@ -2721,8 +2737,49 @@ fn recover_create_operation_in(
         }
 
         let metadata_root = SafeRoot::open_existing(&metadata_dir)?;
-        let backlink = gitdir_backlink_bytes(&operation.path.join(".git"))?;
-        AtomicStateWriter::write_direct(&metadata_root, "gitdir", &backlink)?;
+        if operation.relative_paths {
+            let worktree_root = SafeRoot::open_existing(&operation.path)?;
+            if worktree_root.path() != operation.path
+                || worktree_root.identity() != staged_identity
+                || metadata_root.path() != staged_metadata.metadata_dir
+                || metadata_root.identity() != &staged_metadata.metadata_dir_identity
+            {
+                bail!("relative worktree publication directory binding changed");
+            }
+            verify_relative_worktree_common_dir(&metadata_dir, &store.repository)?;
+            let worktree_rel =
+                relative_links::compute_relative_git_path(&operation.path, &metadata_dir)?;
+            let metadata_rel = relative_links::compute_relative_git_path(
+                &metadata_dir,
+                &operation.path.join(".git"),
+            )?;
+            AtomicStateWriter::write_direct(
+                &worktree_root,
+                ".git",
+                &relative_links::format_worktree_git_file(&worktree_rel)?,
+            )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(
+                RelativeLinkPublicationPoint::AfterWorktreeGitRewrite,
+            )?;
+            AtomicStateWriter::write_direct(
+                &metadata_root,
+                "gitdir",
+                &relative_links::format_metadata_gitdir_file(&metadata_rel)?,
+            )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(
+                RelativeLinkPublicationPoint::AfterMetadataGitdirRewrite,
+            )?;
+            verify_exact_relative_link(&operation.path.join(".git"), true, &worktree_rel)?;
+            verify_exact_relative_link(&metadata_gitdir_file, false, &metadata_rel)?;
+            verify_relative_worktree_common_dir(&metadata_dir, &store.repository)?;
+            worktree_root.verify()?;
+            metadata_root.verify()?;
+        } else {
+            let backlink = gitdir_backlink_bytes(&operation.path.join(".git"))?;
+            AtomicStateWriter::write_direct(&metadata_root, "gitdir", &backlink)?;
+        }
         verify_gitdir_backlinks(
             &operation.path.join(".git"),
             &metadata_dir,
@@ -3779,8 +3836,15 @@ fn verify_metadata_binding_after_worktree_removal(
     }
     verify_metadata_branch(&head, &binding.branch)?;
     let backlink = read_git_metadata_path(&gitdir, false)?;
-    let backlink = resolve_metadata_path(&binding.metadata_dir, &backlink);
-    if backlink != binding.path.join(".git") {
+    if backlink.is_relative() {
+        // The worktree may already be gone, so validate the exact recorded
+        // relative target without following a now-missing destination.
+        let expected = relative_links::compute_relative_git_path(
+            &binding.metadata_dir,
+            &binding.path.join(".git"),
+        )?;
+        verify_exact_relative_link(&gitdir, false, &expected)?;
+    } else if backlink != binding.path.join(".git") {
         bail!("managed metadata gitdir backlink changed during remove recovery");
     }
     Ok(())
@@ -3850,6 +3914,8 @@ fn verify_staged_worktree_metadata(
     repository: &ManagedRepositoryBinding,
     branch: &str,
     current_worktree_path: &Path,
+    staging_path: Option<&Path>,
+    allow_relative_rewrite: bool,
 ) -> Result<bool> {
     let metadata_root = SafeRoot::open_existing(repository.common_dir.join("worktrees"))?;
     let name = expected
@@ -3866,15 +3932,113 @@ fn verify_staged_worktree_metadata(
     let worktree_git_file = current_worktree_path.join(".git");
     let metadata_gitdir_file = expected.metadata_dir.join("gitdir");
     let metadata_head_file = expected.metadata_dir.join("HEAD");
-    if BoundedRegularReader::identity(&worktree_git_file)? != expected.worktree_git_file_identity
+    let original_worktree_git =
+        BoundedRegularReader::identity(&worktree_git_file)? == expected.worktree_git_file_identity;
+    if (!original_worktree_git && !allow_relative_rewrite)
         || BoundedRegularReader::identity(&metadata_head_file)?
             != expected.metadata_head_file_identity
     {
         bail!("staged worktree metadata file identity changed");
     }
     verify_metadata_branch(&metadata_head_file, branch)?;
-    Ok(BoundedRegularReader::identity(&metadata_gitdir_file)?
-        == expected.metadata_gitdir_file_identity)
+    let original_metadata_gitdir = BoundedRegularReader::identity(&metadata_gitdir_file)?
+        == expected.metadata_gitdir_file_identity;
+    if allow_relative_rewrite {
+        verify_relative_worktree_common_dir(&expected.metadata_dir, repository)?;
+        if original_worktree_git {
+            let target = read_git_metadata_path(&worktree_git_file, true)?;
+            let resolved = fs::canonicalize(resolve_metadata_path(current_worktree_path, &target))
+                .context("failed to resolve pre-rewrite worktree .git link")?;
+            if resolved != expected.metadata_dir {
+                bail!("worktree .git link content changed before relative rewrite");
+            }
+        } else {
+            let target = relative_links::compute_relative_git_path(
+                current_worktree_path,
+                &expected.metadata_dir,
+            )?;
+            verify_exact_relative_link(&worktree_git_file, true, &target)?;
+            if fs::canonicalize(current_worktree_path.join(&target))? != expected.metadata_dir {
+                bail!("rewritten worktree .git link does not resolve to its recorded metadata");
+            }
+        }
+        if original_metadata_gitdir {
+            let target = read_git_metadata_path(&metadata_gitdir_file, false)?;
+            let resolved = resolve_metadata_path(&expected.metadata_dir, &target);
+            let matches_staging = staging_path.is_some_and(|staging| resolved == staging.join(".git"));
+            let matches_final = fs::canonicalize(&resolved).ok().as_ref() == Some(&worktree_git_file);
+            if !matches_staging && !matches_final {
+                bail!("metadata gitdir link content changed before relative rewrite");
+            }
+        } else {
+            let target = relative_links::compute_relative_git_path(
+                &expected.metadata_dir,
+                &worktree_git_file,
+            )?;
+            verify_exact_relative_link(&metadata_gitdir_file, false, &target)?;
+            if fs::canonicalize(expected.metadata_dir.join(&target))? != worktree_git_file {
+                bail!("rewritten metadata gitdir link does not resolve to its recorded worktree");
+            }
+        }
+    }
+    Ok(original_metadata_gitdir)
+}
+
+fn verify_exact_relative_link(path: &Path, worktree_git_file: bool, expected: &str) -> Result<()> {
+    let target = read_git_metadata_path(path, worktree_git_file)?;
+    let target_text = target.to_str().context("relative Git link is not UTF-8")?;
+    if target.is_absolute() || target_text.contains('\\') || target_text != expected {
+        bail!("Git link does not match the expected relative POSIX target");
+    }
+    let bytes = if worktree_git_file {
+        relative_links::format_worktree_git_file(expected)?
+    } else {
+        relative_links::format_metadata_gitdir_file(expected)?
+    };
+    if BoundedRegularReader::read(path, MAX_WORKTREE_METADATA_BYTES)? != bytes {
+        bail!("relative Git link is not in canonical format");
+    }
+    Ok(())
+}
+
+fn verify_relative_worktree_common_dir(
+    metadata_dir: &Path,
+    repository: &ManagedRepositoryBinding,
+) -> Result<()> {
+    let target = read_git_metadata_path(&metadata_dir.join("commondir"), false)?;
+    let resolved = fs::canonicalize(resolve_metadata_path(metadata_dir, &target))
+        .context("failed to resolve relative worktree commondir")?;
+    if resolved != repository.common_dir
+        || identity_for_path(&resolved)? != repository.common_dir_identity
+    {
+        bail!("relative worktree commondir does not match the bound repository");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelativeLinkPublicationPoint {
+    BeforeFinalRename,
+    AfterFinalRename,
+    AfterWorktreeGitRewrite,
+    AfterMetadataGitdirRewrite,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RELATIVE_LINK_PUBLICATION_INTERRUPT: std::cell::Cell<Option<RelativeLinkPublicationPoint>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt_relative_link_publication(point: RelativeLinkPublicationPoint) -> Result<()> {
+    RELATIVE_LINK_PUBLICATION_INTERRUPT.with(|pending| {
+        if pending.get() == Some(point) {
+            pending.set(None);
+            bail!("interrupted relative link publication at {point:?}");
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
