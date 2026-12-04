@@ -2507,6 +2507,7 @@ mod task_routing_lowering_tests {
         assert_eq!(recounted.complexity, assessment.features.complexity);
         assert_eq!(recounted.scope_paths, 2);
         assert_eq!(loaded.plan.assignments.len(), 1);
+        assert_eq!(loaded.plan.max_gate_corrections, 2);
         let parent = &loaded.plan.assignments[0];
         assert_eq!(parent.role, AgentRole::ChildOrchestrator);
         assert_eq!(parent.phase, AssignmentPhase::Execution);
@@ -8133,6 +8134,36 @@ pub(super) mod generated_terminal_worker_tests {
             );
         }
         plans
+    }
+
+    #[test]
+    fn generated_gate_budget_round_trips_but_omitted_document_budget_stays_zero() {
+        let loaded = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            "Update alpha behavior.",
+            None,
+            ordinary_proposal(),
+            None,
+        )
+        .expect("generate goal plan");
+        assert_eq!(loaded.plan.max_gate_corrections, 2);
+        assert!(loaded.plan.max_gate_corrections < MAX_GATE_CORRECTIONS_LIMIT);
+        assert_eq!(loaded.plan.max_child_retries, 0);
+
+        let mut document = serde_json::to_value(&loaded.plan).expect("serialize generated plan");
+        assert_eq!(document["max_gate_corrections"], 2);
+        let decoded: SupervisorPlan =
+            serde_json::from_value(document.clone()).expect("decode generated plan");
+        assert_eq!(decoded.max_gate_corrections, 2);
+
+        document
+            .as_object_mut()
+            .expect("plan object")
+            .remove("max_gate_corrections");
+        let decoded: SupervisorPlan =
+            serde_json::from_value(document).expect("decode hand-authored plan without budget");
+        assert_eq!(decoded.max_gate_corrections, 0);
+        assert_eq!(decoded.max_child_retries, 0);
     }
 
     #[test]
