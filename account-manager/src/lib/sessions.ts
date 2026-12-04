@@ -392,6 +392,7 @@ export interface SetupRequest {
 export interface SetupResult {
   preview_id: string
   repo: string
+  windows_repo?: string | null
   github_repo: string
   maco: string
   validation_policy?: string | null
@@ -412,6 +413,21 @@ export function setupSessionProject(
   route: RouteHandle,
 ): Promise<SetupResult> {
   return invoke<SetupResult>('session_setup', { request, route })
+}
+
+export function isValidRepoPathInput(value: string): boolean {
+  if (!value || value.length > 4096) return false
+  for (const character of value) {
+    const code = character.charCodeAt(0)
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return false
+  }
+  if (value.startsWith('/') && !value.startsWith('//')) return true
+  const local = value.startsWith('\\\\?\\') ? value.slice(4) : value
+  if (!/^[A-Za-z]:[\\/]/.test(local)) return false
+  return local
+    .slice(3)
+    .split(/[\\/]/)
+    .every((part) => part !== '.' && part !== '..')
 }
 
 export interface WslToolsStatus {
@@ -553,6 +569,7 @@ export interface WslReadinessResult {
   ready: boolean
   storage?: StorageReport | null
   storage_repo?: string | null
+  storage_repo_windows?: string | null
   doctor_checks?: DoctorCheck[] | null
   live_execution?: LiveExecutionQualification | null
   wsl_vhd_footprint?: WslVhdFootprint | null
@@ -579,7 +596,7 @@ export function checkWslReadiness(
 ): Promise<WslReadinessResult> {
   return invoke<WslReadinessResult>('session_wsl_readiness', {
     route,
-    ...(repo?.startsWith('/') ? { repo } : {}),
+    ...(repo !== undefined && isValidRepoPathInput(repo) ? { repo } : {}),
   })
 }
 

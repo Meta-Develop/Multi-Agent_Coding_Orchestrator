@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   checkWslReadiness,
+  isValidRepoPathInput,
   setupSessionProject,
   type RouteHandle,
   type SetupResult,
@@ -69,7 +70,7 @@ export default function SessionsSetup({
     }
   }, [])
   const valid =
-    repo.startsWith('/') &&
+    isValidRepoPathInput(repo) &&
     /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(scope) &&
     (!options.maco || options.maco.startsWith('/')) &&
     (!options.validation_policy || options.validation_policy.startsWith('/')) &&
@@ -105,7 +106,7 @@ export default function SessionsSetup({
           void perform(async () => {
             const result = await checkWslReadiness(
               route,
-              repo.startsWith('/') ? repo : undefined,
+              isValidRepoPathInput(repo) ? repo : undefined,
             )
             if (alive.current && generation === readinessGeneration.current) {
               setReadiness(result)
@@ -142,12 +143,12 @@ export default function SessionsSetup({
         }}
       >
         <label className="mt-3 block text-sm">
-          Existing Linux repository path
+          Existing repository path (Linux or local Windows drive)
           <input
             className="field mt-1"
             value={repo}
             disabled={disabled}
-            placeholder="/home/operator/projects/project"
+            placeholder="I:\projects\project or /mnt/i/projects/project"
             onChange={(event) => {
               setRepo(event.target.value)
               readinessGeneration.current += 1
@@ -238,6 +239,9 @@ export default function SessionsSetup({
             {(
               [
                 ['Repository', preview.repo],
+                ...(preview.windows_repo
+                  ? [['Windows repository path', preview.windows_repo]]
+                  : []),
                 ['GitHub scope', preview.github_repo],
                 ['Installed MARS', preview.maco],
                 ['Validation policy', preview.validation_policy ?? 'Disabled'],
@@ -544,6 +548,11 @@ function StorageReadiness({ readiness }: { readiness: WslReadinessResult }) {
         an existing repository and check again for project-specific
         observations.
       </p>
+      {readiness.storage_repo_windows && (
+        <p className="mt-1 text-sm">
+          Windows path: {readiness.storage_repo_windows}
+        </p>
+      )}
       {storage && (
         <ul className="mt-2 text-sm" aria-label="Storage-policy checks">
           {storage.checks?.map((check) => (
