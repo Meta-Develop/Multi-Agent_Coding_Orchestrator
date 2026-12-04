@@ -1203,13 +1203,27 @@ pub(crate) fn resolve_trusted_executable(name: &str) -> Result<PathBuf> {
     }
 }
 
-#[cfg(unix)]
-fn trusted_executable_entry_candidates(name: &str) -> [PathBuf; 3] {
-    [
-        Path::new("/run/current-system/sw/bin").join(name),
-        Path::new("/usr/bin").join(name),
-        Path::new("/bin").join(name),
-    ]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn trusted_executable_entry_candidates(name: &str) -> Vec<PathBuf> {
+    trusted_executable_entry_candidates_for_os(name, false)
+}
+
+#[cfg(target_os = "macos")]
+fn trusted_executable_entry_candidates(name: &str) -> Vec<PathBuf> {
+    trusted_executable_entry_candidates_for_os(name, true)
+}
+
+#[cfg(any(unix, test))]
+fn trusted_executable_entry_candidates_for_os(name: &str, macos: bool) -> Vec<PathBuf> {
+    let directories: &[&str] = if macos {
+        &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+    } else {
+        &["/run/current-system/sw/bin", "/usr/bin", "/bin"]
+    };
+    directories
+        .iter()
+        .map(|directory| Path::new(directory).join(name))
+        .collect()
 }
 
 #[cfg(unix)]
