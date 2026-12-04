@@ -4357,6 +4357,7 @@ fn supervisor_required_optional_and_vector_paths_share_reversible_serialization(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,

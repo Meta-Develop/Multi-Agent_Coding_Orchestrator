@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::{fs, process::Command};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 fn run(dir: &std::path::Path, args: &[&str]) -> Result<Value> {
     let output = Command::new(BIN)

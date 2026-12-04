@@ -1,0 +1,52 @@
+/* Keep the existing shell responsive only while Workbench is mounted. */
+.app-canvas:has(.workbench-page) {
+  min-width: 0;
+}
+
+.workbench-page {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workbench-page select,
+.workbench-page .btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  body:has(.workbench-page) nav[aria-label='Primary'] {
+    width: 3.5rem;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] > div {
+    justify-content: center;
+    padding-inline: 0.5rem;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] > div > div {
+    display: none;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] ul {
+    padding-inline: 0.375rem;
+  }
+
+  body:has(.workbench-page) nav[aria-label='Primary'] a {
+    justify-content: center;
+    gap: 0;
+    padding-inline: 0.5rem;
+    /* Keep the existing text in the accessible name and keyboard order. */
+    font-size: 0;
+    line-height: 1rem;
+  }
+
+  .app-page:has(.workbench-page) {
+    padding: 1rem 0.75rem;
+  }
+
+  .workbench-page header {
+    margin-bottom: 1rem;
+  }
+}

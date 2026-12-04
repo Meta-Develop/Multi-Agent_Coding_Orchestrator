@@ -20,10 +20,7 @@ use anyhow::{bail, Context, Result};
 #[cfg(test)]
 use git2::Repository;
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// Direct child of Git-common `maco/state` reserved for field-guide snapshots.
 pub const FIELD_GUIDE_STATE_NAMESPACE: &str = "authenticated-field-guide-state-v1";
@@ -91,7 +88,7 @@ impl DecodedFieldGuidePromptEntry {
     }
 }
 
-enum FieldGuideSnapshotSpec {}
+pub(crate) enum FieldGuideSnapshotSpec {}
 
 impl JournalSpec for FieldGuideSnapshotSpec {
     const FORMAT_VERSION: u32 = 1;
@@ -431,22 +428,14 @@ impl FieldGuideStore {
         })?;
         let common_root = SafeRoot::open_existing(repo.commondir())
             .context("Git common directory is not safely reachable for field-guide query")?;
-        let state_path = common_root.path().join("maco").join("state");
-        match fs::symlink_metadata(&state_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to inspect repository state root {}",
-                        state_path.display()
-                    )
-                });
-            }
+        if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+            return Ok(None);
         }
-        let state_root = SafeRoot::open_existing(&state_path)
-            .context("repository state root is unsafe for field-guide query")?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(&repo, false)?;
         if !state_root.direct_child_exists(FIELD_GUIDE_STATE_NAMESPACE)? {
+            if let Some(context) = &context {
+                context.revalidate()?;
+            }
             return Ok(None);
         }
         common_root.verify()?;
@@ -456,6 +445,9 @@ impl FieldGuideStore {
             limits,
         };
         store.read_state()?;
+        if let Some(context) = context {
+            context.revalidate()?;
+        }
         Ok(Some(store))
     }
 

@@ -576,10 +576,7 @@ impl CursorManagedAssignmentAuthority {
         if !common_dir.starts_with(&self.workspace) {
             profile = profile.with_visible_read_only_root(&common_dir);
         }
-        let private_state = common_dir.join("maco");
-        if private_state.exists() {
-            profile = profile.with_hidden_root(private_state);
-        }
+        let profile = crate::repository_state::hide_control_state(profile, &repository)?;
         let timeout = budget.remaining("offline check launch")?;
         let output = run_process_cancellable(
             ProcessSpec::direct(

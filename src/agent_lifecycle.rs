@@ -1,11 +1,11 @@
 use crate::{
-    artifacts::discover_repo_root,
+    artifacts::{discover_repo_root, state_auth::BoundStateLock},
     hierarchy_ledger::RoleCategory,
     mutation_taxonomy::{
         AssignmentProcessLaunchKind, ReservedMechanicalExecutorExecution,
         SealedMechanicalExecutorDuty, SealedMechanicalExecutorPhase, SealedMechanicalExecutorRole,
     },
-    safe_state::{AtomicStateWriter, BoundedRegularReader, KernelStateLock, SafeRoot},
+    safe_state::{AtomicStateWriter, BoundedRegularReader, SafeRoot},
     supervise::{
         authorize_known_executor_role_model, recorded_model_is_weak_mechanical,
         trusted_model_capability, validate_known_judgment_role_model, AgentRole,
@@ -16,6 +16,7 @@ use anyhow::{bail, Context, Result};
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -831,7 +832,7 @@ impl Default for RegistryState {
 }
 
 impl RegistryState {
-    fn validate(&self, expected_repo: &Path) -> Result<()> {
+    fn validate(&self, expected_repo: &Path, shared_common: Option<&Path>) -> Result<()> {
         if self.version != REGISTRY_VERSION {
             bail!(
                 "unsupported agent registry version {}; expected {}",
@@ -844,7 +845,22 @@ impl RegistryState {
         }
         let mut identities = std::collections::BTreeSet::new();
         for process in &self.processes {
-            process.validate(expected_repo)?;
+            if let Some(common) = shared_common {
+                process.validate(&process.repo)?;
+                // Historical records must remain removable after their lane
+                // disappears. Only a live identity needs current Git binding.
+                if matches!(
+                    process_state(process.pid, &process.process_start_time),
+                    Ok(ProcessIdentityState::Live)
+                ) {
+                    let repository = crate::git_repository::discover(&process.repo)?;
+                    if std::fs::canonicalize(repository.commondir())? != common {
+                        bail!("process registry record belongs to a different repository");
+                    }
+                }
+            } else {
+                process.validate(expected_repo)?;
+            }
             if !identities.insert((process.pid, process.process_start_time.as_str())) {
                 bail!(
                     "agent registry contains a duplicate PID/start-time identity for PID {}",
@@ -859,12 +875,117 @@ impl RegistryState {
 #[derive(Debug, Clone)]
 pub struct AgentRegistry {
     repo: PathBuf,
+    context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
+    state_dir: PathBuf,
 }
 
 impl AgentRegistry {
+    /// List live records without creating a binding, directory, or lock, and
+    /// without pruning stale records as a side effect of inspection.
+    pub fn query_list(
+        repo: impl AsRef<Path>,
+        filter: &AgentListFilter,
+    ) -> Result<Vec<AgentProcessRecord>> {
+        if let Some(run_id) = &filter.run_id {
+            validate_text_field("run id", run_id, MAX_IDENTIFIER_BYTES)?;
+        }
+        let repo = discover_repo_root(repo)?;
+        let repository = crate::git_repository::discover(&repo)?;
+        let selection = crate::repository_state::control_selection(repository.commondir())?;
+        let context = if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+            refuse_legacy_process_registries(&repository)?;
+            let Some(context) = crate::repository_state::RepositoryStateContext::open_existing(
+                &repository,
+                selection.as_ref(),
+            )?
+            else {
+                return Ok(Vec::new());
+            };
+            Some(Arc::new(context))
+        } else {
+            crate::repository_state::ensure_legacy_allowed(
+                repository.commondir(),
+                selection.as_ref(),
+            )?;
+            None
+        };
+        let state_dir = context.as_ref().map_or_else(
+            || repo.join(".maco").join("agents"),
+            |context| context.shared_state_path().join("agents"),
+        );
+        let registry = Self {
+            repo,
+            context,
+            state_dir,
+        };
+        registry.verify_context()?;
+        match std::fs::symlink_metadata(&registry.state_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("cannot inspect existing agent registry"),
+            Ok(_) => {}
+        }
+        let root = SafeRoot::open_existing(&registry.state_dir)?;
+        if registry.context.is_some() {
+            crate::repository_state::validate_control_mount(&root)?;
+        }
+        if !root.direct_child_exists(REGISTRY_FILE)? {
+            registry.verify_context()?;
+            return Ok(Vec::new());
+        }
+        let lock = BoundStateLock::try_acquire_existing_exclusive(&root, REGISTRY_LOCK)?;
+        let state = read_state(&root, &registry.repo, registry.shared_common())?;
+        let mut live = Vec::new();
+        for process in state.processes {
+            if matches!(
+                process_state(process.pid, &process.process_start_time)?,
+                ProcessIdentityState::Live
+            ) && filter
+                .run_id
+                .as_ref()
+                .is_none_or(|run_id| run_id == &process.run_id)
+            {
+                live.push(process);
+            }
+        }
+        live.sort_by_key(|process| {
+            (
+                process.launch_timestamp_ms,
+                process.pid,
+                process.process_start_time.clone(),
+            )
+        });
+        lock.verify(&root)?;
+        registry.verify_context()?;
+        Ok(live)
+    }
+
     pub fn open(repo: impl AsRef<Path>) -> Result<Self> {
+        let repo = discover_repo_root(repo)?;
+        let repository = crate::git_repository::discover(&repo)?;
+        let selection = crate::repository_state::control_selection(repository.commondir())?;
+        let context = if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+            refuse_legacy_process_registries(&repository)?;
+            Some(Arc::new(
+                crate::repository_state::RepositoryStateContext::establish_or_open(
+                    &repository,
+                    selection.as_ref(),
+                )?,
+            ))
+        } else {
+            crate::repository_state::ensure_legacy_allowed(
+                repository.commondir(),
+                selection.as_ref(),
+            )?;
+            None
+        };
+        let state_dir = context.as_ref().map_or_else(
+            || repo.join(".maco").join("agents"),
+            |context| context.shared_state_path().join("agents"),
+        );
         Ok(Self {
-            repo: discover_repo_root(repo)?,
+            repo,
+            context,
+            state_dir,
         })
     }
 
@@ -873,7 +994,28 @@ impl AgentRegistry {
     }
 
     pub fn registry_path(&self) -> PathBuf {
-        self.repo.join(".maco").join("agents").join(REGISTRY_FILE)
+        self.state_dir.join(REGISTRY_FILE)
+    }
+
+    fn verify_context(&self) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
+        Ok(())
+    }
+
+    fn shared_common(&self) -> Option<&Path> {
+        self.context.as_ref().map(|context| context.common_dir())
+    }
+
+    fn open_root(&self) -> Result<SafeRoot> {
+        self.verify_context()?;
+        let root = SafeRoot::open_or_create(&self.state_dir)?;
+        if self.context.is_some() {
+            crate::repository_state::validate_control_mount(&root)?;
+        }
+        self.verify_context()?;
+        Ok(root)
     }
 
     pub fn register(
@@ -1007,6 +1149,54 @@ impl AgentRegistry {
             });
         }
         Ok(inspections)
+    }
+
+    /// Read-only compatibility fence for runs predating the catalog lease.
+    /// Uncertain liveness refuses just as a live coordinator does; never prune.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refuse_live_supervise_catalog_refresh(&self) -> Result<()> {
+        for inspection in self.inspect()? {
+            if matches!(inspection.process.role.as_str(), "supervise" | "autopilot")
+                && inspection.identity != AgentIdentityLiveness::Stale
+            {
+                bail!("catalog refresh refuses a live or uncertain supervise run");
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep native steering authorization and its transport write inside the
+    /// same registry lock as registration/removal. This reader never prunes
+    /// historical records or promotes their historical launch authority.
+    pub(crate) fn with_current_assignment<T>(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        body: impl FnOnce(&AgentProcessRecord) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let root = self.open_root()?;
+        let lock = BoundStateLock::acquire(&root, REGISTRY_LOCK)?;
+        let state = read_state(&root, &self.repo, self.shared_common())?;
+        let mut matches = state.processes.iter().filter(|record| {
+            record.repo == self.repo && record.run_id == run_id && record.task_id == task_id
+        });
+        let Some(process) = matches.next() else {
+            return Ok(None);
+        };
+        if matches.next().is_some()
+            || !matches!(
+                process_state(process.pid, &process.process_start_time),
+                Ok(ProcessIdentityState::Live)
+            )
+        {
+            return Ok(None);
+        }
+        lock.verify(&root)?;
+        self.verify_context()?;
+        let result = body(process);
+        lock.verify(&root)?;
+        self.verify_context()?;
+        result.map(Some)
     }
 
     pub fn unregister(&self, pid: u32, start_time: &str) -> Result<()> {
@@ -1180,25 +1370,29 @@ impl AgentRegistry {
     }
 
     fn update_state(&self, operation: impl FnOnce(&mut RegistryState) -> Result<()>) -> Result<()> {
-        let root = SafeRoot::open_or_create(self.repo.join(".maco").join("agents"))?;
-        let lock = KernelStateLock::acquire_direct(&root, REGISTRY_LOCK)?;
+        let root = self.open_root()?;
+        let lock = BoundStateLock::acquire(&root, REGISTRY_LOCK)?;
         AtomicStateWriter::scavenge_direct_temps(&root, REGISTRY_FILE)?;
         let registry_existed = root.direct_child_exists(REGISTRY_FILE)?;
-        let before = read_state(&root, &self.repo)?;
+        let before = read_state(&root, &self.repo, self.shared_common())?;
         let mut state = before.clone();
         operation(&mut state)?;
-        state.validate(&self.repo)?;
+        state.validate(&self.repo, self.shared_common())?;
         if registry_existed && state == before {
-            lock.verify_direct_binding(&root)?;
+            lock.verify(&root)?;
+            self.verify_context()?;
             return Ok(());
         }
         let mut contents =
             serde_json::to_vec_pretty(&state).context("failed to serialize agent registry")?;
         contents.push(b'\n');
         AtomicStateWriter::write_direct_fenced(&root, REGISTRY_FILE, &contents, || {
-            lock.verify_direct_binding(&root)
+            lock.verify(&root)?;
+            self.verify_context()
         })
-        .context("failed to commit agent registry")
+        .context("failed to commit agent registry")?;
+        lock.verify(&root)?;
+        self.verify_context()
     }
 
     #[cfg(test)]
@@ -1210,15 +1404,48 @@ impl AgentRegistry {
     }
 
     fn snapshot_records(&self) -> Result<Vec<AgentProcessRecord>> {
-        let root = SafeRoot::open_or_create(self.repo.join(".maco").join("agents"))?;
-        let _lock = KernelStateLock::acquire_direct(&root, REGISTRY_LOCK)?;
-        Ok(read_state(&root, &self.repo)?.processes)
+        let root = self.open_root()?;
+        let lock = BoundStateLock::acquire(&root, REGISTRY_LOCK)?;
+        let state = read_state(&root, &self.repo, self.shared_common())?;
+        lock.verify(&root)?;
+        self.verify_context()?;
+        Ok(state.processes)
     }
 
     #[cfg(test)]
     fn snapshot_all(&self) -> Result<Vec<AgentProcessRecord>> {
         self.snapshot_records()
     }
+}
+
+fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()> {
+    let primary = crate::git_repository::open(repository.commondir())?;
+    let mut worktrees = vec![primary
+        .workdir()
+        .context("process registry requires a worktree")?
+        .to_path_buf()];
+    let names = primary.worktrees()?;
+    if names.len() > MAX_REGISTRY_RECORDS {
+        bail!("registered worktree inventory exceeds the process registry bound");
+    }
+    for name in names.iter() {
+        let name = name
+            .context("non-UTF-8 worktree name")?
+            .context("worktree name is missing")?;
+        let worktree = primary.find_worktree(name)?;
+        worktrees.push(worktree.path().to_path_buf());
+    }
+    for worktree in worktrees {
+        let path = worktree.join(".maco/agents");
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => bail!(
+                "legacy process registry requires explicit migration before external state use"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("cannot inspect legacy process registry"),
+        }
+    }
+    Ok(())
 }
 
 fn competing_stop_records(records: &[AgentProcessRecord]) -> Vec<&AgentProcessRecord> {
@@ -1233,7 +1460,7 @@ fn competing_stop_records(records: &[AgentProcessRecord]) -> Vec<&AgentProcessRe
         .collect()
 }
 
-fn read_state(root: &SafeRoot, repo: &Path) -> Result<RegistryState> {
+fn read_state(root: &SafeRoot, repo: &Path, shared_common: Option<&Path>) -> Result<RegistryState> {
     if !root.direct_child_exists(REGISTRY_FILE)? {
         return Ok(RegistryState::default());
     }
@@ -1241,7 +1468,7 @@ fn read_state(root: &SafeRoot, repo: &Path) -> Result<RegistryState> {
         .context("failed to read agent registry")?;
     let state: RegistryState =
         serde_json::from_slice(&contents).context("agent registry is not valid JSON")?;
-    state.validate(repo)?;
+    state.validate(repo, shared_common)?;
     Ok(state)
 }
 
@@ -1869,6 +2096,30 @@ mod tests {
         assert_eq!(live_inspection.identity, AgentIdentityLiveness::Live);
         assert_eq!(stale_inspection.identity, AgentIdentityLiveness::Stale);
         assert_eq!(registry.snapshot_all()?.len(), 2);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_refresh_refuses_live_or_uncertain_coordinators_without_pruning() -> Result<()> {
+        let (_temp, registry) = registry()?;
+        let mut child = SleepChild::spawn()?;
+        let metadata =
+            AgentLaunchMetadata::new(registry.repo(), "supervise", "catalog-live", "coordinator")?;
+        let record =
+            registry.register(&metadata, child.pid(), vec!["sleep".into(), "60".into()])?;
+        let before = std::fs::read(registry.registry_path())?;
+        assert!(registry.refuse_live_supervise_catalog_refresh().is_err());
+        assert_eq!(std::fs::read(registry.registry_path())?, before);
+        child.0.kill()?;
+        child.0.wait()?;
+        registry.refuse_live_supervise_catalog_refresh()?;
+        assert_eq!(registry.snapshot_all()?.len(), 1);
+        let mut uncertain = record;
+        uncertain.process_start_time = "unsupported-incarnation".into();
+        registry.replace_records(vec![uncertain])?;
+        assert!(registry.refuse_live_supervise_catalog_refresh().is_err());
+        assert_eq!(registry.snapshot_all()?.len(), 1);
         Ok(())
     }
 

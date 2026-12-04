@@ -5,7 +5,7 @@ dropped, its id is retired rather than reused.
 
 ## 1. Purpose
 
-Give a developer who holds multiple accounts across multiple AI coding agents a
+Give a user who holds multiple accounts across multiple AI agents a
 single place to see them, switch between them, and understand what quota each
 one has left — without logging out, logging back in, or hand-editing config
 files.

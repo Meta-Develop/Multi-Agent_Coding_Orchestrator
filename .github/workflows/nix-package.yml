@@ -84,15 +84,15 @@ jobs:
           /usr/bin/python3 -I -B .github/scripts/test_nix_package_fileset_checks.py
           /usr/bin/python3 -I -B .github/scripts/test_nix_package_fileset.py
           for system in x86_64-linux x86_64-darwin aarch64-darwin; do
-            nix eval --no-update-lock-file --no-write-lock-file --raw ".#packages.$system.maco.drvPath"
+            nix eval --no-update-lock-file --no-write-lock-file --raw ".#packages.$system.mars.drvPath"
             printf '\n'
           done
           nix eval --no-update-lock-file --no-write-lock-file --raw \
-            .#packages.x86_64-linux.maco.drvPath > "$LANE/maco.drv"
+            .#packages.x86_64-linux.mars.drvPath > "$LANE/maco.drv"
           nix eval --no-update-lock-file --no-write-lock-file --raw \
             .#packages.x86_64-linux.runtime-test-helpers.drvPath > "$LANE/helpers.drv"
           nix build --no-update-lock-file --no-write-lock-file --no-link --print-build-logs --json \
-            .#packages.x86_64-linux.maco .#packages.x86_64-linux.runtime-test-helpers \
+            .#packages.x86_64-linux.mars .#packages.x86_64-linux.runtime-test-helpers \
             --max-jobs 1 --cores 4 --option sandbox true > "$LANE/build.json"
           NIX
           sha256sum --check "$NIX_CI_LANE/flake.lock.sha256"
@@ -137,13 +137,21 @@ jobs:
           maco, helpers = output("maco"), output("helpers")
           manifest_path = maco / "share/maco/source-manifest.json"
           declaration_path = maco / "share/maco/main-helper.json"
-          for path in (manifest_path, declaration_path, maco / "source-manifest.json"):
+          mars_declaration_path = maco / "share/maco/mars-helper.json"
+          for path in (manifest_path, declaration_path, mars_declaration_path, maco / "source-manifest.json"):
               meta = path.lstat()
               assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
               assert 0 < meta.st_size <= 1024 * 1024 and meta.st_mode & 0o6022 == 0
           manifest = json.loads(manifest_path.read_text())
           assert manifest["source_revision"] == revision and manifest["source_state"] == "clean"
           assert (maco / "source-manifest.json").read_bytes() == manifest_path.read_bytes()
+          primary = maco / "bin/mars"
+          meta = primary.lstat()
+          assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
+          assert 0 < meta.st_size <= 256 * 1024 * 1024 and meta.st_mode & 0o6022 == 0
+          assert meta.st_mode & 0o111
+          with primary.open("rb") as source:
+              assert source.read(4) == b"\x7fELF"
           binary = maco / "bin/maco"
           meta = binary.lstat()
           assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
@@ -158,6 +166,13 @@ jobs:
               "binary_sha256": binary_sha,
               "source_manifest_sha256": manifest_sha,
               "main_entry_sha256": entry_sha,
+          }
+          mars_entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
+          assert json.loads(mars_declaration_path.read_text()) == {
+              "schema": "maco-source-bound-mars-helper-v1",
+              "binary_sha256": digest(maco / "bin/mars"),
+              "source_manifest_sha256": manifest_sha,
+              "main_entry_sha256": mars_entry_sha,
           }
           setup = maco / "bin/cam-grok-setup"
           setup_declaration = maco / "share/maco/grok-setup-helper.json"

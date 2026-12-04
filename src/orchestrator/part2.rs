@@ -54,10 +54,7 @@ fn run_ready_agents(
             &worktrees[index],
         )?;
         let process_cancellation = wave_guard
-            .process_cancellation_for_managed_agent(
-                &plan.agents[index].id,
-                operator_cancellation,
-            )
+            .process_cancellation_for_managed_agent(&plan.agents[index].id, operator_cancellation)
             .with_context(|| {
                 format!(
                     "failed to bind managed-process cancellation for agent '{}'",
@@ -83,10 +80,7 @@ fn run_ready_agents(
             &worktrees[*index],
         )?;
         let process_cancellation = wave_guard
-            .process_cancellation_for_managed_agent(
-                &plan.agents[*index].id,
-                operator_cancellation,
-            )
+            .process_cancellation_for_managed_agent(&plan.agents[*index].id, operator_cancellation)
             .with_context(|| {
                 format!(
                     "failed to bind managed-process cancellation for agent '{}'",
@@ -201,7 +195,10 @@ fn inspect_captured_agent_changes(
         match write_captured_agent_patch(patch_output, &captured.patch) {
             Ok(Some(path)) => summary.patch_path = Some(path),
             Ok(None) => {}
-            Err(error) => fail_summary(summary, format!("failed to write patch: {error}")),
+            Err(error) => fail_summary(
+                summary,
+                candidate_failure_message("failed to write patch", &error),
+            ),
         }
     }
 }
@@ -218,7 +215,7 @@ fn inspect_agent_paths_without_patch(
     if let Err(error) = verify_selected_worktree_binding(manager, agent, summary, worktree) {
         fail_summary(
             summary,
-            format!("refusing rejected-candidate inspection: {error}"),
+            candidate_failure_message("refusing rejected-candidate inspection", &error),
         );
         return;
     }
@@ -227,7 +224,7 @@ fn inspect_agent_paths_without_patch(
         Err(error) => {
             fail_summary(
                 summary,
-                format!("failed to inspect rejected candidate: {error}"),
+                candidate_failure_message("failed to inspect rejected candidate", &error.into()),
             );
             return;
         }
@@ -237,7 +234,7 @@ fn inspect_agent_paths_without_patch(
         Err(error) => {
             fail_summary(
                 summary,
-                format!("failed to collect rejected candidate paths: {error}"),
+                candidate_failure_message("failed to collect rejected candidate paths", &error),
             );
             return;
         }
@@ -245,7 +242,7 @@ fn inspect_agent_paths_without_patch(
     if let Err(error) = verify_selected_worktree_binding(manager, agent, summary, worktree) {
         fail_summary(
             summary,
-            format!("rejected candidate binding changed during inspection: {error}"),
+            candidate_failure_message("rejected candidate binding changed during inspection", &error),
         );
         return;
     }
@@ -432,11 +429,18 @@ fn capture_fixed_git_stdout(
     runtime: OrchestrationExecutionRuntime,
     label: &str,
 ) -> Result<Vec<u8>> {
-    let output = run_fixed_git(worktree_path, args, WorkspaceAccess::ReadOnly, runtime)
-        .with_context(|| format!("failed to capture {label}"))?;
+    fixed_git_stdout(
+        run_fixed_git(worktree_path, args, WorkspaceAccess::ReadOnly, runtime),
+        label,
+    )
+}
+
+fn fixed_git_stdout(output: Result<std::process::Output>, label: &str) -> Result<Vec<u8>> {
+    let output = output.with_context(|| format!("failed to capture {label}"))?;
     if !output.status.success() {
         bail!(
-            "failed to capture {label}: {}",
+            "failed to capture {label}: Git command {}: {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -1015,9 +1019,10 @@ fn run_fixed_git_with_stdin(
             };
             let repository = crate::git_repository::open(worktree_path)
                 .context("failed to resolve Git administration roots for fixed command")?;
-            let profile = profile
-                .with_visible_read_only_root(repository.commondir())
-                .with_hidden_root(sensitive_state_root(repository.commondir())?);
+            let profile = crate::repository_state::hide_control_state(
+                profile.with_visible_read_only_root(repository.commondir()),
+                &repository,
+            )?;
             process_spec
                 .with_private_runtime_home(true)
                 .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
@@ -1028,7 +1033,13 @@ fn run_fixed_git_with_stdin(
         OrchestrationExecutionRuntime::NonpublishableSimulation => process_spec
             .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
     });
-    let output = run_result?;
+    bounded_git_output(run_result?, runtime)
+}
+
+fn bounded_git_output(
+    output: crate::process_runner::ProcessOutput,
+    runtime: OrchestrationExecutionRuntime,
+) -> Result<std::process::Output> {
     if output.timed_out
         || output.process_error.is_some()
         || output.stdin_error.is_some()
@@ -1038,7 +1049,13 @@ fn run_fixed_git_with_stdin(
         || output.stderr.is_truncated()
     {
         bail!(
-            "orchestrator Git command was not safely bounded: process_tree={:?}; side_effects={:?}; process_error={:?}; stdin_error={:?}",
+            "orchestrator Git command was not safely bounded: timed_out={}; timeout_ms={}; duration_ms={}; stdout_truncated={}; stderr_truncated={}; capture_limit_bytes={}; process_tree={:?}; side_effects={:?}; process_error={:?}; stdin_error={:?}",
+            output.timed_out,
+            GIT_COMMAND_TIMEOUT.as_millis(),
+            output.duration.as_millis(),
+            output.stdout.is_truncated(),
+            output.stderr.is_truncated(),
+            GIT_COMMAND_CAPTURE_LIMIT_BYTES,
             output.process_tree,
             output.side_effects,
             output.process_error,
@@ -1091,6 +1108,7 @@ fn command_spec(
         .map(|path| worktree.path().join(path))
         .unwrap_or_else(|| worktree.path().to_path_buf());
     let (git_common_root, sensitive_root) = orchestration_sandbox_roots(worktree.path())?;
+    let hook_metadata = crate::worktree::public_worktree_guard_metadata(&git_common_root)?;
 
     Ok(CommandRunSpec {
         command: agent.command.clone(),
@@ -1098,15 +1116,15 @@ fn command_spec(
         working_directory,
         env: agent.env.clone(),
         timeout: agent.timeout,
-        visible_read_only_roots: Vec::new(),
+        visible_read_only_roots: hook_metadata.into_iter().collect(),
         visible_read_write_roots: vec![git_common_root],
-        hidden_roots: vec![sensitive_root],
+        hidden_roots: sensitive_root,
         runtime,
         process_cancellation,
     })
 }
 
-fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
+fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
     let repository = crate::git_repository::open(worktree).with_context(|| {
         format!(
             "failed to resolve the repository common directory for {}",
@@ -1114,9 +1132,9 @@ fn orchestration_sandbox_roots(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
         )
     })?;
     let common_dir = repository.commondir().to_path_buf();
-    let sensitive = sensitive_state_root(&common_dir)
+    let sensitive = crate::repository_state::ConfinementStateBinding::bind(&repository)
         .context("repository sensitive state could not be bound for child-process masking")?;
-    Ok((common_dir, sensitive))
+    Ok((common_dir, sensitive.hidden_roots().to_vec()))
 }
 
 struct AgentValidationCommandTarget<'a> {
@@ -1165,9 +1183,12 @@ fn run_agent_validation_commands(
         Err(error) => {
             fail_summary(
                 summary,
-                format!(
-                    "failed to bind managed-process cancellation for agent '{}': {error:#}",
-                    agent.id
+                candidate_failure_message(
+                    &format!(
+                        "failed to bind managed-process cancellation for agent '{}'",
+                        agent.id
+                    ),
+                    &error,
                 ),
             );
             return false;
@@ -1217,17 +1238,19 @@ fn run_candidate_bound_validation_command(
         return (
             internal_validation_failure(
                 validation,
-                format!("managed worktree binding is invalid before validation: {error}"),
+                candidate_failure_message(
+                    "managed worktree binding is invalid before validation",
+                    &error,
+                ),
             ),
             false,
         );
     }
-    let mut run_summary =
-        run_validation_command(validation, root, runtime, process_cancellation);
+    let mut run_summary = run_validation_command(validation, root, runtime, process_cancellation);
     if let Err(error) = verify_binding() {
         append_validation_error(
             &mut run_summary,
-            format!("managed worktree binding changed during validation: {error}"),
+            candidate_failure_message("managed worktree binding changed during validation", &error),
         );
         return (run_summary, false);
     }
@@ -1241,7 +1264,7 @@ fn run_candidate_bound_validation_command(
         Err(error) => {
             append_validation_error(
                 &mut run_summary,
-                format!("failed to verify candidate immutability: {error}"),
+                candidate_failure_message("failed to verify candidate immutability", &error),
             );
             return (run_summary, false);
         }
@@ -1249,7 +1272,10 @@ fn run_candidate_bound_validation_command(
     if let Err(error) = verify_binding() {
         append_validation_error(
             &mut run_summary,
-            format!("managed worktree binding changed after validation capture: {error}"),
+            candidate_failure_message(
+                "managed worktree binding changed after validation capture",
+                &error,
+            ),
         );
         return (run_summary, false);
     }
@@ -1303,6 +1329,20 @@ struct DisposableValidationWorktree<'a> {
     removed: bool,
 }
 
+fn candidate_error_with_cleanup_failure(
+    error: anyhow::Error,
+    cleanup_error: &anyhow::Error,
+    context: &'static str,
+) -> anyhow::Error {
+    // Keep cleanup causes separate so redacting one cannot consume the next.
+    let cleanup_causes = cleanup_error.chain().map(ToString::to_string).collect::<Vec<_>>();
+    cleanup_causes
+        .into_iter()
+        .rev()
+        .fold(error, |error, cause| error.context(cause))
+        .context(context)
+}
+
 impl<'a> DisposableValidationWorktree<'a> {
     fn create(manager: &'a WorktreeManager, base_oid: &Oid) -> Result<Self> {
         let sequence = REPO_VALIDATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -1333,9 +1373,11 @@ impl<'a> DisposableValidationWorktree<'a> {
                 return match cleanup {
                     Ok(_) => Err(error)
                         .context("combined candidate exclusive write lease acquisition failed"),
-                    Err(_) => bail!(
-                        "combined candidate exclusive write lease acquisition and cleanup failed"
-                    ),
+                    Err(cleanup_error) => Err(candidate_error_with_cleanup_failure(
+                        error,
+                        &cleanup_error,
+                        "combined candidate exclusive write lease acquisition and cleanup failed",
+                    )),
                 };
             }
         };
@@ -1365,7 +1407,11 @@ impl<'a> DisposableValidationWorktree<'a> {
                 let cleanup = guard.cleanup();
                 match cleanup {
                     Ok(()) => Err(error),
-                    Err(_) => Err(error.context("combined candidate verification cleanup failed")),
+                    Err(cleanup_error) => Err(candidate_error_with_cleanup_failure(
+                        error,
+                        &cleanup_error,
+                        "combined candidate verification cleanup failed",
+                    )),
                 }
             }
         }
@@ -1425,11 +1471,14 @@ fn run_repo_validation_commands(
 ) -> RepoValidationOutcome {
     let primary_before = match capture_consistent_candidate_state(repo, base_oid, runtime) {
         Ok(state) => state,
-        Err(_) => {
+        Err(error) => {
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "primary boundary capture",
-                    "could not bind the primary worktree before combined-candidate validation",
+                    &candidate_failure_message(
+                        "could not bind the primary worktree before combined-candidate validation",
+                        &error,
+                    ),
                 )],
                 target: None,
             }
@@ -1441,7 +1490,7 @@ fn run_repo_validation_commands(
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "combined candidate bounds",
-                    &error.to_string(),
+                    &candidate_failure_message("could not validate combined candidate bounds", &error),
                 )],
                 target: None,
             }
@@ -1453,7 +1502,7 @@ fn run_repo_validation_commands(
             return RepoValidationOutcome {
                 summaries: vec![internal_repo_validation_failure(
                     "combined candidate construction",
-                    &error.to_string(),
+                    &candidate_failure_message("could not construct combined candidate", &error),
                 )],
                 target: None,
             }
@@ -1473,16 +1522,19 @@ fn run_repo_validation_commands(
         Err(error) => RepoValidationOutcome {
             summaries: vec![internal_repo_validation_failure(
                 "combined candidate construction",
-                &error.to_string(),
+                &candidate_failure_message("could not construct combined candidate", &error),
             )],
             target: None,
         },
     };
 
-    if validation_worktree.cleanup().is_err() {
+    if let Err(error) = validation_worktree.cleanup() {
         outcome.summaries.push(internal_repo_validation_failure(
             "combined candidate cleanup",
-            "exclusive removal of the disposable validation target failed",
+            &candidate_failure_message(
+                "exclusive removal of the disposable validation target failed",
+                &error,
+            ),
         ));
     }
 
@@ -1495,9 +1547,12 @@ fn run_repo_validation_commands(
                 ));
             }
         }
-        Err(_) => outcome.summaries.push(internal_repo_validation_failure(
+        Err(error) => outcome.summaries.push(internal_repo_validation_failure(
             "primary boundary verification",
-            "could not verify the primary worktree after repo validation",
+            &candidate_failure_message(
+                "could not verify the primary worktree after repo validation",
+                &error,
+            ),
         )),
     }
     verify_agent_worktrees_after_repo_validation(
@@ -1699,7 +1754,7 @@ fn run_bound_repo_validation_commands(
         Err(error) => {
             return vec![internal_repo_validation_failure(
                 "combined candidate lease",
-                &error.to_string(),
+                &candidate_failure_message("could not bind combined candidate lease", &error),
             )]
         }
     };
@@ -1771,10 +1826,13 @@ fn verify_agent_worktrees_after_repo_validation(
                 }
                 Ok(())
             });
-        if verified.is_err() {
+        if let Err(error) = verified {
             summaries.push(internal_repo_validation_failure(
                 "agent candidate verification",
-                "an agent worktree changed while the combined candidate was validated",
+                &candidate_failure_message(
+                    "an agent worktree changed while the combined candidate was validated",
+                    &error,
+                ),
             ));
             break;
         }
@@ -1809,21 +1867,15 @@ fn run_validation_command(
         .map(|path| root.join(path))
         .unwrap_or_else(|| root.to_path_buf());
     let (visible_read_only_roots, hidden_roots) = match orchestration_sandbox_roots(root) {
-        Ok((common_dir, state_root)) => (vec![common_dir], vec![state_root]),
+        Ok((common_dir, state_roots)) => (vec![common_dir], state_roots),
         Err(error) => {
-            let mut summary = validation_summary_from_result(
+            return internal_validation_failure(
                 validation,
-                Err(ProcessRunError::Spawn {
-                    label: "validation state masking".to_string(),
-                    command: validation.command.clone(),
-                    current_dir: working_directory.clone(),
-                    source: std::io::Error::other(error.to_string()),
-                }),
+                candidate_failure_message(
+                    "failed to bind repository sensitive state before validation",
+                    &error,
+                ),
             );
-            summary.error = Some(format!(
-                "failed to bind repository sensitive state before validation: {error:#}"
-            ));
-            return summary;
         }
     };
     let result = run_agent_command(CommandRunSpec {
@@ -1889,7 +1941,10 @@ fn validation_summary_from_result(
         }
         Err(error) => {
             summary.status = AgentRunStatus::Failed;
-            summary.error = Some(format!("failed to run validation command: {error}"));
+            summary.error = Some(candidate_failure_message(
+                "failed to run validation command",
+                &error.into(),
+            ));
         }
     }
 
@@ -1952,9 +2007,9 @@ fn run_agent_command(spec: CommandRunSpec) -> Result<CommandRunResult, ProcessRu
         match spec.runtime {
             OrchestrationExecutionRuntime::Verified => process_spec
                 .with_private_runtime_home(true)
-                .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
-                    strict_profile,
-                )),
+                .with_side_effect_confinement(
+                    SideEffectConfinementProfile::StrictOfflineWorkspace(strict_profile),
+                ),
             #[cfg(test)]
             OrchestrationExecutionRuntime::NonpublishableSimulation => process_spec
                 .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
@@ -2466,6 +2521,181 @@ fn validate_checkpoint_reference_bounds(
     }
     reference.mac.validate()?;
     crate::state_journal::validate_journal_identity(&reference.journal)
+}
+
+/// Validate authenticated checkpoint history without granting permission to
+/// rerun an interrupted command. An incomplete command remains incomplete after
+/// migration; the ordinary resume path retains its conservative refusal.
+pub(crate) fn validate_checkpoint_migration(
+    records: &[crate::state_journal::JournalRecord],
+    instance_id: &str,
+    authenticator: &RepositoryAuthenticator,
+) -> Result<Option<PathBuf>> {
+    let first = records
+        .first()
+        .context("checkpoint migration has no records")?;
+    if first.phase == "supervise_prepared" {
+        crate::supervise::validate_supervisor_checkpoint_migration(records, instance_id)?;
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Planned {
+        repo_head: String,
+        plan_recorded: bool,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct RepoValidationStarted {
+        agent_count: usize,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct RepoValidated {
+        validation_count: usize,
+        has_target: bool,
+    }
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Released {
+        claim_count: usize,
+        claim_errors: Vec<String>,
+        semantic_intent_count: usize,
+        semantic_errors: Vec<String>,
+        kept: bool,
+    }
+    let expected_common = SafeRoot::open_existing(authenticator.common_dir())?;
+    let mut originating_worktree = None;
+    for record in records {
+        match record.phase.as_str() {
+            PHASE_PLANNED => {
+                let planned: Planned = serde_json::from_value(record.payload.clone())?;
+                if record.subject.is_some() || !planned.plan_recorded {
+                    bail!("checkpoint migration has an invalid plan transition");
+                }
+                Oid::from_str(&planned.repo_head)
+                    .context("checkpoint migration has a malformed repository head")?;
+            }
+            PHASE_WORKTREE_PREPARED | PHASE_CLAIM_ACQUIRED => {
+                if record.subject.is_none() || record.payload != serde_json::Value::Bool(true) {
+                    bail!("checkpoint migration has an invalid agent acknowledgement");
+                }
+            }
+            PHASE_COMMAND_STARTED
+            | PHASE_COMMAND_COMPLETED
+            | PHASE_CANDIDATE_CAPTURED
+            | PHASE_VALIDATION_STARTED
+            | PHASE_VALIDATED => {
+                let agent = decode_agent_checkpoint(record.payload.clone())?;
+                if record.subject.as_deref() != Some(agent.id.as_str())
+                    || (record.phase == PHASE_COMMAND_COMPLETED
+                        && agent.command_completed_binding.is_none())
+                {
+                    bail!("checkpoint migration changed its authenticated agent binding");
+                }
+            }
+            PHASE_REPO_VALIDATION_STARTED => {
+                if record.subject.is_some() {
+                    bail!("repository validation transition cannot name an agent");
+                }
+                let payload: RepoValidationStarted =
+                    serde_json::from_value(record.payload.clone())?;
+                serde_json::to_value(payload)?;
+            }
+            PHASE_REPO_VALIDATED => {
+                if record.subject.is_some() {
+                    bail!("repository validation transition cannot name an agent");
+                }
+                let payload: RepoValidated = serde_json::from_value(record.payload.clone())?;
+                serde_json::to_value(payload)?;
+            }
+            PHASE_RELEASED => {
+                if record.subject.is_some() {
+                    bail!("checkpoint release transition cannot name an agent");
+                }
+                let payload: Released = serde_json::from_value(record.payload.clone())?;
+                serde_json::to_value(payload)?;
+            }
+            PHASE_FINAL
+            | "snapshot_worktrees_selected"
+            | "snapshot_claims_acquired"
+            | "snapshot_agents_completed" => {
+                let checkpoint = decode_run_checkpoint(record.payload.clone())?;
+                let expected_phase = if checkpoint.stage == RunCheckpointStage::Final {
+                    PHASE_FINAL.to_string()
+                } else {
+                    format!(
+                        "{CHECKPOINT_SNAPSHOT_PHASE_PREFIX}{}",
+                        checkpoint_stage_name(checkpoint.stage)
+                    )
+                };
+                let worktree = discover_repo_root(&checkpoint.repo)?;
+                let repository = crate::git_repository::open(&worktree)?;
+                let common = SafeRoot::open_existing(fs::canonicalize(repository.commondir())?)?;
+                if record.subject.is_some()
+                    || checkpoint.version != CHECKPOINT_STATE_VERSION
+                    || checkpoint.run_id.as_str() != instance_id
+                    || checkpoint.repo != worktree
+                    || common.path() != expected_common.path()
+                    || common.identity() != expected_common.identity()
+                    || originating_worktree
+                        .as_ref()
+                        .is_some_and(|origin| origin != &checkpoint.repo)
+                    || record.phase != expected_phase
+                {
+                    bail!("checkpoint migration changed its authenticated snapshot binding");
+                }
+                common.verify()?;
+                originating_worktree = Some(checkpoint.repo);
+            }
+            _ => bail!("checkpoint migration contains an unknown transition"),
+        }
+    }
+    expected_common.verify()?;
+    authenticator.verify()?;
+    Ok(originating_worktree)
+}
+
+pub(crate) fn checkpoint_migration_source_reference(
+    authenticator: &RepositoryAuthenticator,
+    identity: &JournalIdentity,
+    originating_worktree: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let repository = crate::git_repository::open(authenticator.common_dir())?;
+    let repo = originating_worktree
+        .or_else(|| repository.workdir())
+        .context("checkpoint migration requires a repository workdir")?;
+    serde_json::to_vec(&signed_checkpoint_reference(authenticator, repo, identity)?)
+        .context("failed to encode source checkpoint reference")
+}
+
+/// Explicitly replace a source-signed output reference after importing its
+/// exact authenticated checkpoint. The caller owns publication of these bytes;
+/// migration never scans or mutates artifact/output directories.
+pub(crate) fn migrate_checkpoint_reference(
+    source: &RepositoryAuthenticator,
+    mut target: impl FnMut() -> Result<RepositoryAuthenticator>,
+    bytes: &[u8],
+    export: &crate::state_journal::MigratedCheckpoint,
+) -> Result<Vec<u8>> {
+    if bytes.len() > CHECKPOINT_REFERENCE_MAX_BYTES {
+        bail!("checkpoint reference exceeds its migration byte bound");
+    }
+    let reference: AuthenticatedCheckpointReference = serde_json::from_slice(bytes)?;
+    verify_checkpoint_reference(source, &reference)?;
+    if &reference.journal != export.source_identity() {
+        bail!("checkpoint reference does not identify the authenticated migration source");
+    }
+    let target_identity =
+        StateJournal::checkpoint_migration_import(target()?, &reference.journal.run_id, export)?;
+    let target_auth = target()?;
+    let journal = StateJournal::open_existing_read_only(target_auth, &target_identity)?;
+    let replacement = signed_checkpoint_reference(
+        journal.authenticator(),
+        &reference.repository_hint.to_path_buf()?,
+        journal.identity(),
+    )?;
+    serde_json::to_vec(&replacement).context("failed to encode migrated checkpoint reference")
 }
 
 fn latest_authenticated_checkpoint(journal: &StateJournal) -> Result<RunCheckpoint> {

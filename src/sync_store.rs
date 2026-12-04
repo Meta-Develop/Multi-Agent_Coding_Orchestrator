@@ -5,7 +5,7 @@ use crate::sync::{
 use crate::{
     artifacts::{
         repository_authenticator_key_only,
-        state_auth::{sha256_hex, AuthenticationDomain, RepositoryAuthBinding},
+        state_auth::{sha256_hex, AuthenticationDomain, BoundStateLock, RepositoryAuthBinding},
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
     live_claim::{
@@ -27,7 +27,6 @@ use git2::Repository;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -38,6 +37,9 @@ pub(crate) mod remote_coordination;
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(test)]
+use std::fs;
 
 #[cfg(all(test, unix))]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -798,6 +800,7 @@ pub(crate) struct RepositoryStateBinding {
 #[derive(Debug, Clone)]
 pub(crate) struct RepositoryStateRoot {
     root: SafeRoot,
+    context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
     state_path: PathBuf,
     state_file: &'static str,
     lock_file: &'static str,
@@ -806,10 +809,9 @@ pub(crate) struct RepositoryStateRoot {
 
 #[derive(Debug)]
 pub(crate) struct RepositoryStateLock {
-    _lock: KernelStateLock,
+    _lock: BoundStateLock,
     root_identity: FileIdentity,
     state_file: &'static str,
-    lock_identity: FileIdentity,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -838,21 +840,13 @@ impl RepositoryStateRoot {
             common_dir_path_checksum: stable_checksum(&filesystem_path_bytes(common_root.path())),
             common_dir_identity: common_root.identity().clone(),
         };
-        let state_path = common_root.path().join("maco").join("state");
-        let existed = fs::symlink_metadata(&state_path).is_ok();
-        let root = match SafeRoot::open_or_create(&state_path) {
-            Ok(root) => root,
-            Err(error) if existed => {
-                bail!(
-                    "existing MACO state directory is not owner-private: {}. Refusing to change legacy permissions automatically. Independently verify its ownership and contents, then migrate the directory to mode 0700 and each state/lock file to mode 0600 before retrying. Underlying error: {error:#}",
-                    state_path.display()
-                )
-            }
-            Err(error) => return Err(error).context("failed to create owner-private MACO state"),
-        };
+        let (root, context) =
+            crate::repository_state::open_shared_control_for(repo, true)
+                .context("MACO state directory is not owner-private. Refusing to change legacy permissions automatically. Independently verify its ownership and contents, then migrate the directory to mode 0700 and each state/lock file to mode 0600 before retrying")?;
         Ok(Self {
             state_path: root.direct_child(state_file)?,
             root,
+            context,
             state_file,
             lock_file,
             binding,
@@ -874,11 +868,12 @@ impl RepositoryStateRoot {
             common_dir_path_checksum: stable_checksum(&filesystem_path_bytes(common_root.path())),
             common_dir_identity: common_root.identity().clone(),
         };
-        let root = SafeRoot::open_existing(common_root.path().join("maco").join("state"))
+        let (root, context) = crate::repository_state::open_shared_control_for(repo, false)
             .context("existing MACO state root is absent or unsafe")?;
         Ok(Self {
             state_path: root.direct_child(state_file)?,
             root,
+            context,
             state_file,
             lock_file,
             binding,
@@ -902,17 +897,18 @@ impl RepositoryStateRoot {
     }
 
     pub(crate) fn lock(&self) -> Result<RepositoryStateLock> {
-        let lock = KernelStateLock::acquire_direct(&self.root, self.lock_file)?;
-        let lock_identity = lock.identity().clone();
-        Ok(RepositoryStateLock {
+        self.verify_context()?;
+        let lock = BoundStateLock::acquire(&self.root, self.lock_file)?;
+        let bound = RepositoryStateLock {
             _lock: lock,
             root_identity: self.root.identity().clone(),
             state_file: self.state_file,
-            lock_identity,
-        })
+        };
+        self.verify_lock(&bound)?;
+        Ok(bound)
     }
 
-    fn lock_existing(
+    pub(crate) fn lock_existing(
         &self,
     ) -> std::result::Result<RepositoryStateLock, ExistingClaimRevalidationError> {
         let lock = match KernelStateLock::try_acquire_existing_exclusive_direct(
@@ -930,8 +926,8 @@ impl RepositoryStateRoot {
         let bound = RepositoryStateLock {
             root_identity: self.root.identity().clone(),
             state_file: self.state_file,
-            lock_identity: lock.identity().clone(),
-            _lock: lock,
+            _lock: BoundStateLock::from_lock(&self.root, lock)
+                .map_err(|source| ExistingClaimRevalidationError::StateUnavailable { source })?,
         };
         self.verify_lock(&bound)
             .map_err(|source| ExistingClaimRevalidationError::StateUnavailable { source })?;
@@ -998,15 +994,17 @@ impl RepositoryStateRoot {
     }
 
     fn verify_lock(&self, lock: &RepositoryStateLock) -> Result<()> {
+        self.verify_context()?;
         if lock.root_identity != *self.root.identity() || lock.state_file != self.state_file {
             bail!("repository state lock does not match the protected state file");
         }
-        lock._lock.verify_direct_binding(&self.root)?;
-        if lock._lock.identity() != &lock.lock_identity {
-            bail!(
-                "repository state lock identity changed unexpectedly: {}",
-                lock._lock.path().display()
-            );
+        lock._lock.verify(&self.root)?;
+        self.verify_context()
+    }
+
+    pub(crate) fn verify_context(&self) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
         }
         Ok(())
     }
@@ -1080,6 +1078,36 @@ pub(crate) fn lock_existing_authenticated_claims(
     })
 }
 
+fn decode_adopted_legacy_claims(
+    bytes: &[u8],
+    expected_binding: &RepositoryStateBinding,
+) -> Result<SyncSnapshot> {
+    let snapshot = match serde_json::from_slice::<PersistedSyncState>(bytes) {
+        Ok(legacy) => {
+            if legacy.version != STATE_VERSION
+                || legacy.repository != *expected_binding
+                || legacy.checksum != sync_state_checksum(&legacy)?
+            {
+                bail!("signed legacy claims state failed repository/checksum validation");
+            }
+            SyncSnapshot {
+                next_token: legacy.next_token,
+                claims: legacy.claims,
+            }
+        }
+        Err(_) => {
+            let legacy = decode_checksumless_legacy_claims_state(bytes)
+                .context("signed operator-attested claims-v1 state is malformed")?;
+            SyncSnapshot {
+                next_token: legacy.next_token,
+                claims: legacy.claims,
+            }
+        }
+    };
+    validate_sync_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
 fn read_existing_authenticated_claims(
     repo_path: &Path,
     state: &RepositoryStateRoot,
@@ -1096,6 +1124,13 @@ fn read_existing_authenticated_claims(
     let snapshot = AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, AuthenticatedClaimsState>::
         read_existing_current(authenticator, CLAIMS_LOGICAL_ID)?;
     validate_existing_authenticated_claims_snapshot(&snapshot)?;
+    let authenticator = repository_authenticator_key_only(repo_path)?;
+    crate::state_migration::verify_legacy_retirement_existing::<ClaimsSnapshotSpec>(
+        &authenticator,
+        "claims",
+        "claims.json",
+        snapshot.generation,
+    )?;
     state.verify(lock)?;
     Ok(snapshot.value)
 }
@@ -1317,6 +1352,15 @@ fn persist_exact_owner_heartbeat_locked(held: &mut HeldClaimsPersist, now: u64) 
         store.commit(revision, next)?;
     }
     validate_existing_authenticated_claims_snapshot(store.current())?;
+    finalize_legacy_retirement::<ClaimsSnapshotSpec>(
+        &held.repo_path,
+        "claims",
+        "claims.json",
+        LEGACY_RETIREMENT_DOMAIN,
+        store.identity(),
+        store.current().generation,
+        &|| held.state.verify_lock(&held.lock),
+    )?;
     held.frozen = store.current().value.clone();
     held.state.verify_lock(&held.lock)?;
     drop(store);
@@ -1510,6 +1554,130 @@ mod coordination_scope_coverage_tests {
 }
 
 impl SyncStore {
+    /// Inspect existing authenticated claims without initialization or recovery.
+    fn query_state(repo_path: &Path) -> Result<Option<AuthenticatedClaimsState>> {
+        let repo = crate::git_repository::discover(repo_path)?;
+        if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+            return Ok(None);
+        }
+        let state = RepositoryStateRoot::open_existing(&repo, "claims.json", "claims.lock")?;
+        let repo_path = repo.workdir().unwrap_or_else(|| repo.path());
+        if !state
+            .root()
+            .direct_child_exists(ClaimsSnapshotSpec::ROOT_NAME)?
+        {
+            if state.root().direct_child_exists("claims.json")? {
+                return match crate::state_migration::authenticated_legacy_adoption_read_only(
+                    repo_path,
+                    "claims",
+                    "claims.json",
+                )? {
+                    LegacyAdoption::Missing => {
+                        state.root().verify()?;
+                        state.verify_context()?;
+                        Ok(None)
+                    }
+                    LegacyAdoption::Present(bytes) => {
+                        let snapshot = decode_adopted_legacy_claims(&bytes, state.binding())?;
+                        let authenticator = repository_authenticator_key_only(repo_path)?;
+                        state.root().verify()?;
+                        state.verify_context()?;
+                        Ok(Some(AuthenticatedClaimsState {
+                            version: 1,
+                            snapshot_revision: 1,
+                            repository: authenticator.binding().clone(),
+                            next_token: snapshot.next_token,
+                            claims: snapshot.claims,
+                            subordinate_bindings: Vec::new(),
+                            run_owners: Vec::new(),
+                            liveness: Vec::new(),
+                            supersessions: Vec::new(),
+                            remote_owners: Vec::new(),
+                        }))
+                    }
+                };
+            }
+            state.root().verify()?;
+            state.verify_context()?;
+            return Ok(None);
+        }
+        let lock = match state.lock_existing() {
+            Ok(lock) => lock,
+            Err(ExistingClaimRevalidationError::LockMissing) => {
+                if let Ok(authenticator) = repository_authenticator_key_only(repo_path) {
+                    AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, AuthenticatedClaimsState>::diagnose_unlocked_root_inventory(&authenticator)?;
+                }
+                return Err(ExistingClaimRevalidationError::LockMissing.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        read_existing_authenticated_claims(repo_path, &state, &lock).map(Some)
+    }
+
+    pub fn query_snapshot(repo_path: impl AsRef<Path>) -> Result<Vec<PathClaim>> {
+        Ok(Self::query_state(repo_path.as_ref())?.map_or_else(Vec::new, |state| state.claims))
+    }
+
+    pub fn query_owner(repo_path: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<OwnerReport> {
+        let path = normalize_repo_relative_path(path.as_ref())?;
+        let owner = match Self::query_state(repo_path.as_ref())? {
+            Some(state) => coordinator_from_authenticated(&state)?.owner_of(&path)?,
+            None => None,
+        };
+        Ok(OwnerReport { path, owner })
+    }
+
+    pub fn query_status(repo_path: impl AsRef<Path>) -> Result<Vec<ClaimStatusReport>> {
+        let Some(state) = Self::query_state(repo_path.as_ref())? else {
+            return Ok(Vec::new());
+        };
+        let owners = state
+            .run_owners
+            .iter()
+            .map(|owner| (owner.token, owner))
+            .collect::<BTreeMap<_, _>>();
+        Ok(state
+            .claims
+            .into_iter()
+            .map(|claim| {
+                let token = claim.token;
+                claim_status_report(claim, owners.get(&token).copied())
+            })
+            .collect())
+    }
+
+    pub fn query_liveness(repo_path: impl AsRef<Path>) -> Result<Vec<ClaimLivenessReport>> {
+        let Some(state) = Self::query_state(repo_path.as_ref())? else {
+            return Ok(Vec::new());
+        };
+        let now = current_unix_seconds()?;
+        let liveness = state
+            .liveness
+            .iter()
+            .map(|entry| (entry.token, entry))
+            .collect::<BTreeMap<_, _>>();
+        state
+            .claims
+            .into_iter()
+            .map(|claim| {
+                let token = claim.token;
+                claim_liveness_report(claim, liveness.get(&token).copied(), now)
+            })
+            .collect()
+    }
+
+    pub fn query_history(repo_path: impl AsRef<Path>) -> Result<Vec<ClaimSupersession>> {
+        Ok(
+            Self::query_state(repo_path.as_ref())?.map_or_else(Vec::new, |state| {
+                state
+                    .supersessions
+                    .into_iter()
+                    .map(claim_supersession_report)
+                    .collect()
+            }),
+        )
+    }
+
     pub fn open(repo_path: impl AsRef<Path>) -> Result<Self> {
         let repo = crate::git_repository::discover(repo_path.as_ref()).with_context(|| {
             format!(
@@ -3027,31 +3195,7 @@ impl SyncStore {
                 remote_owners: Vec::new(),
             },
             LegacyAdoption::Present(bytes) => {
-                let snapshot = match serde_json::from_slice::<PersistedSyncState>(&bytes) {
-                    Ok(legacy) => {
-                        if legacy.version != STATE_VERSION
-                            || legacy.repository != *self.state.binding()
-                            || legacy.checksum != sync_state_checksum(&legacy)?
-                        {
-                            bail!(
-                                "signed legacy claims state failed repository/checksum validation"
-                            );
-                        }
-                        SyncSnapshot {
-                            next_token: legacy.next_token,
-                            claims: legacy.claims,
-                        }
-                    }
-                    Err(_) => {
-                        let legacy = decode_checksumless_legacy_claims_state(&bytes)
-                            .context("signed operator-attested claims-v1 state is malformed")?;
-                        SyncSnapshot {
-                            next_token: legacy.next_token,
-                            claims: legacy.claims,
-                        }
-                    }
-                };
-                validate_sync_snapshot(&snapshot)?;
+                let snapshot = decode_adopted_legacy_claims(&bytes, self.state.binding())?;
                 AuthenticatedClaimsState {
                     version: 1,
                     snapshot_revision: 1,
@@ -5133,6 +5277,7 @@ mod tests {
         let options = StateMigrationOptions {
             acknowledge_unauthenticated_claims_v1: true,
             expected_claims_v1_sha256: Some(ISSUE33_CLAIMS_V1_SHA256.to_string()),
+            ..StateMigrationOptions::default()
         };
         migrate_repository_state_with_options(&repo_path, true, &options)
             .expect("signed operator-attested migration");

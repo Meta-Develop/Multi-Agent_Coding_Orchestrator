@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 mod support;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RETIRED_AUTOPILOT_MESSAGE: &str =
     "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
 

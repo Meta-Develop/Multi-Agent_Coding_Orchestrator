@@ -1,4 +1,4 @@
-use multi_agent_coding_orchestrator::containment_probe;
+use multi_agent_runtime_system::containment_probe;
 
 #[allow(dead_code)]
 pub(crate) fn delegated_user_manager_available(cgroups: &str) -> bool {

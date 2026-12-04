@@ -9,7 +9,24 @@ pub use coding_agent_manager_core::{
 pub mod authority_client;
 #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
 pub mod launch_client;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+mod login_client;
 mod login_ipc;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod orca_accounts;
+#[cfg(feature = "desktop")]
+mod orca_accounts_commands;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod session_client;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod session_prepared;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod session_routes;
+pub mod workbench;
+#[cfg(feature = "desktop")]
+mod workbench_commands;
+#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+pub mod wsl_path;
 
 #[cfg(feature = "desktop")]
 pub mod commands;

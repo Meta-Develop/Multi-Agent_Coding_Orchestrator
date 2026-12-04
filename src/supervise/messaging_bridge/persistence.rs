@@ -43,6 +43,418 @@ const STATE_INSTANCE_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0supervisor-messaging-state-instance\0v1\0");
 const CREDENTIAL_DERIVATION_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0supervisor-messaging-agent-credential\0v1\0");
+const MIGRATED_DESCRIPTOR_NAME: &str = "migrated-session.json";
+const MIGRATED_DESCRIPTOR_DOMAIN: AuthenticationDomain =
+    AuthenticationDomain::new(b"MACO\0supervisor-messaging-migrated-descriptor\0v1\0");
+
+#[derive(Default, Serialize)]
+pub(crate) struct MessagingMigrationHistory {
+    sessions: BTreeMap<String, MigratedSession>,
+    inboxes: super::worker_requests::InboxMigrationHistory,
+}
+
+#[derive(Serialize)]
+struct MigratedSession {
+    run_directory: PathBuf,
+    descriptor_bytes: Vec<u8>,
+    events: Option<crate::messaging::MigratedMessagingEvents>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigratedDescriptor {
+    source_sha256: String,
+    descriptor: MessagingSessionDescriptorFile,
+    mac: AuthenticationTag,
+}
+
+fn migration_credentials(
+    authenticator: &RepositoryAuthenticator,
+    body: &MessagingSessionDescriptorBody,
+) -> Result<crate::messaging::CredentialRegistry> {
+    let frozen = descriptor_mac_payload(body)?;
+    let mut credentials = crate::messaging::CredentialRegistry::from_limits(&body.limits)?;
+    for agent in body.identities.keys() {
+        let secret = authenticator.sign(
+            CREDENTIAL_DERIVATION_DOMAIN,
+            &credential_derivation_payload(&frozen, agent)?,
+        )?;
+        credentials.register(agent.clone(), secret.as_str().to_string())?;
+    }
+    super::validate_launched_identities(
+        &hierarchy_from_wire(&body.hierarchy),
+        &identities_from_wire(&body.identities),
+    )?;
+    Ok(credentials)
+}
+
+/// The immutable artifact descriptor supplies source authority; its exact bytes
+/// and the fully authenticated event replay are pinned in the outer intent.
+pub(crate) fn migration_export(
+    authenticator: &RepositoryAuthenticator,
+    inbox_bindings: &[PathBuf],
+) -> Result<MessagingMigrationHistory> {
+    let root = open_existing_messaging_root(authenticator)?;
+    let mut pending = std::collections::BTreeSet::new();
+    for name in root.direct_child_names_bounded(16384)? {
+        let name = name
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid messaging instance name"))?;
+        if super::worker_requests::is_inbox_entry(&name) {
+            continue;
+        }
+        validate_state_instance_id(&name)?;
+        root.bind_existing_direct_child_directory(&name)?;
+        pending.insert(name);
+    }
+    let repo = git2::Repository::open(authenticator.common_dir())?;
+    let mut workdirs = Vec::new();
+    if let Some(workdir) = repo.workdir() {
+        workdirs.push(workdir.to_path_buf());
+    }
+    let names = repo.worktrees()?;
+    if names.len() > 4096 {
+        bail!("messaging migration exceeds its worktree bound");
+    }
+    for name in names.iter() {
+        let name = name
+            .context("invalid messaging worktree name")?
+            .context("messaging worktree name is missing")?;
+        workdirs.push(repo.find_worktree(name)?.path().to_path_buf());
+    }
+    let mut history = MessagingMigrationHistory::default();
+    for workdir in workdirs {
+        let workdir = SafeRoot::open_existing(workdir)?;
+        let mut runs = workdir;
+        let mut exists = true;
+        for component in [".maco", "o2", "runs"] {
+            if !runs.direct_child_exists(component)? {
+                exists = false;
+                break;
+            }
+            runs = SafeRoot::open_existing(
+                runs.bind_existing_direct_child_directory(component)?.path(),
+            )?;
+        }
+        if !exists {
+            continue;
+        }
+        for name in runs.direct_child_names_bounded(4096)? {
+            if name == ".runs.lock" || name == ".artifact-retention.lock" {
+                continue;
+            }
+            let run =
+                SafeRoot::open_existing(runs.bind_existing_direct_child_directory(&name)?.path())?;
+            if !run.direct_child_exists(PersistentMessagingBinding::DESCRIPTOR_NAME)? {
+                continue;
+            }
+            let descriptor_bytes = read_descriptor_bytes_from_run(&run)?;
+            let (body, frozen, mac) = parse_descriptor_bytes(&descriptor_bytes)?;
+            authenticator.verify_repository_binding(&body.repository)?;
+            verify_descriptor_mac(authenticator, &frozen, &body, &mac)?;
+            verify_run_directory_binding(&run, &body)?;
+            if body.state_instance_id != derive_state_instance_id(authenticator, &run)? {
+                bail!("messaging source instance differs from its authenticated derivation");
+            }
+            let instance = open_bound_state_instance(authenticator, &body)?;
+            let credentials = migration_credentials(authenticator, &body)?;
+            let events = if instance.direct_child_exists(MESSAGING_STORE_NAME)? {
+                Some(crate::messaging::migration_export(
+                    &instance.direct_child(MESSAGING_STORE_NAME)?,
+                    &authenticator
+                        .common_dir()
+                        .join("maco/state")
+                        .join(MESSAGING_STATE_NAMESPACE)
+                        .join(&body.state_instance_id)
+                        .join(MESSAGING_STORE_NAME),
+                    credentials,
+                    &hierarchy_from_wire(&body.hierarchy),
+                    body.limits.clone(),
+                )?)
+            } else {
+                None
+            };
+            for entry in instance.direct_child_names_bounded(8)? {
+                if entry != MESSAGING_INSTANCE_LOCK
+                    && entry != MESSAGING_STORE_NAME
+                    && !(events.is_some() && entry == "messaging.jsonl.tail-anchor")
+                {
+                    bail!("unrecognized messaging migration state entry");
+                }
+            }
+            if !pending.remove(&body.state_instance_id) {
+                bail!("messaging descriptor has a missing or duplicate source instance");
+            }
+            history.sessions.insert(
+                body.state_instance_id,
+                MigratedSession {
+                    run_directory: run.path().to_path_buf(),
+                    descriptor_bytes,
+                    events,
+                },
+            );
+        }
+    }
+    if !pending.is_empty() {
+        bail!("messaging migration has an orphan instance with no authenticated descriptor");
+    }
+    let sessions = history
+        .sessions
+        .iter()
+        .map(|(id, session)| {
+            let (body, _, _) = parse_descriptor_bytes(&session.descriptor_bytes)?;
+            Ok((id.clone(), hierarchy_from_wire(&body.hierarchy)))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    history.inboxes =
+        super::worker_requests::migration_export(authenticator, &sessions, inbox_bindings)?;
+    authenticator.verify_epoch()?;
+    Ok(history)
+}
+
+pub(crate) fn migration_verify_source(
+    authenticator: &RepositoryAuthenticator,
+    history: &MessagingMigrationHistory,
+) -> Result<()> {
+    for (instance, session) in &history.sessions {
+        let run = SafeRoot::open_existing(&session.run_directory)?;
+        let bytes = read_descriptor_bytes_from_run(&run)?;
+        if bytes != session.descriptor_bytes {
+            bail!("messaging migration source descriptor changed");
+        }
+        let (body, frozen, mac) = parse_descriptor_bytes(&bytes)?;
+        authenticator.verify_repository_binding(&body.repository)?;
+        verify_descriptor_mac(authenticator, &frozen, &body, &mac)?;
+        verify_run_directory_binding(&run, &body)?;
+        if &body.state_instance_id != instance {
+            bail!("messaging migration source instance changed");
+        }
+        open_bound_state_instance(authenticator, &body)?;
+    }
+    authenticator.verify_epoch()
+}
+
+pub(crate) fn migration_import(
+    context: &std::sync::Arc<crate::repository_state::RepositoryStateContext>,
+    history: &MessagingMigrationHistory,
+) -> Result<()> {
+    let authenticator =
+        RepositoryAuthenticator::open_migration_context(std::sync::Arc::clone(context))?;
+    let (root, root_lock) = open_or_create_messaging_root(&authenticator)?;
+    let mut instances = BTreeMap::new();
+    for (source_instance, session) in &history.sessions {
+        let run = SafeRoot::open_existing(&session.run_directory)?;
+        if read_descriptor_bytes_from_run(&run)? != session.descriptor_bytes {
+            bail!("messaging migration source descriptor changed before import");
+        }
+        let (mut body, _, _) = parse_descriptor_bytes(&session.descriptor_bytes)?;
+        verify_run_directory_binding(&run, &body)?;
+        let instance_id = derive_state_instance_id(&authenticator, &run)?;
+        instances.insert(source_instance.clone(), instance_id.clone());
+        let instance = SafeRoot::open_or_create(root.direct_child(&instance_id)?)?;
+        let instance_lock =
+            BoundStateLock::try_acquire_exclusive(&instance, MESSAGING_INSTANCE_LOCK)?;
+        body.repository = authenticator.binding().clone();
+        body.state_instance_id = instance_id;
+        body.state_directory_identity = instance.identity().clone();
+        let (descriptor, _, _) = sign_descriptor(&authenticator, &body)?;
+        let source_sha256 = sha256_hex(&session.descriptor_bytes);
+        let mac = authenticator.sign(
+            MIGRATED_DESCRIPTOR_DOMAIN,
+            &serde_json::to_vec(&(&source_sha256, &descriptor))?,
+        )?;
+        let bytes = serde_json::to_vec(&MigratedDescriptor {
+            source_sha256,
+            descriptor,
+            mac,
+        })?;
+        if bytes.len() > MAX_AUTH_PAYLOAD_BYTES {
+            bail!("messaging migrated descriptor exceeds its byte bound");
+        }
+        crate::safe_state::AtomicStateWriter::scavenge_direct_temps(
+            &instance,
+            MIGRATED_DESCRIPTOR_NAME,
+        )?;
+        if instance.direct_child_exists(MIGRATED_DESCRIPTOR_NAME)? {
+            if BoundedRegularReader::read_direct(
+                &instance,
+                MIGRATED_DESCRIPTOR_NAME,
+                MAX_AUTH_PAYLOAD_BYTES as u64,
+            )? != bytes
+            {
+                bail!("messaging target descriptor differs from its pinned migration");
+            }
+        } else {
+            crate::safe_state::AtomicStateWriter::write_direct_fenced(
+                &instance,
+                MIGRATED_DESCRIPTOR_NAME,
+                &bytes,
+                || context.revalidate(),
+            )?;
+        }
+        if let Some(events) = &session.events {
+            crate::messaging::migration_import(
+                &instance.direct_child(MESSAGING_STORE_NAME)?,
+                migration_credentials(&authenticator, &body)?,
+                &hierarchy_from_wire(&body.hierarchy),
+                body.limits.clone(),
+                events,
+            )?;
+        }
+        instance_lock.verify(&instance)?;
+        root_lock.verify(authenticator.state_root())?;
+        context.revalidate()?;
+    }
+    super::worker_requests::migration_import(&authenticator, &history.inboxes, &instances)?;
+    root_lock.verify(authenticator.state_root())?;
+    context.revalidate()?;
+    Ok(())
+}
+
+fn read_effective_descriptor_bytes(
+    authenticator: &RepositoryAuthenticator,
+    run: &SafeRoot,
+) -> Result<Vec<u8>> {
+    let source = read_descriptor_bytes_from_run(run)?;
+    let instance_id = derive_state_instance_id(authenticator, run)?;
+    let state = authenticator.state_root();
+    if !state.direct_child_exists(MESSAGING_STATE_NAMESPACE)? {
+        return Ok(source);
+    }
+    let root = open_existing_messaging_root(authenticator)?;
+    if !root.direct_child_exists(&instance_id)? {
+        return Ok(source);
+    }
+    let instance = SafeRoot::open_existing(
+        root.bind_existing_direct_child_directory(&instance_id)?
+            .path(),
+    )?;
+    if !instance.direct_child_exists(MIGRATED_DESCRIPTOR_NAME)? {
+        return Ok(source);
+    }
+    let bytes = BoundedRegularReader::read_direct(
+        &instance,
+        MIGRATED_DESCRIPTOR_NAME,
+        MAX_AUTH_PAYLOAD_BYTES as u64,
+    )?;
+    let migrated: MigratedDescriptor = serde_json::from_slice(&bytes)?;
+    if bytes != serde_json::to_vec(&migrated)? || migrated.source_sha256 != sha256_hex(&source) {
+        bail!("messaging migrated descriptor no longer binds its immutable source");
+    }
+    authenticator.verify_tag(
+        MIGRATED_DESCRIPTOR_DOMAIN,
+        &serde_json::to_vec(&(&migrated.source_sha256, &migrated.descriptor))?,
+        &migrated.mac,
+    )?;
+    let descriptor_bytes = encode_descriptor_manifest(&migrated.descriptor)?;
+    let (body, frozen, mac) = parse_descriptor_bytes(&descriptor_bytes)?;
+    authenticator.verify_repository_binding(&body.repository)?;
+    verify_descriptor_mac(authenticator, &frozen, &body, &mac)?;
+    verify_run_directory_binding(run, &body)?;
+    if body.state_instance_id != instance_id
+        || &body.state_directory_identity != instance.identity()
+    {
+        bail!("messaging migrated descriptor has a foreign physical binding");
+    }
+    Ok(descriptor_bytes)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
+    seed_migration_test_history_inner(repo, None)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_base_worker_inbox_test_history(
+    repo: &Path,
+    binding_path: &Path,
+) -> Result<PathBuf> {
+    seed_migration_test_history_inner(repo, Some(binding_path))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn seed_migration_test_history_inner(repo: &Path, binding_path: Option<&Path>) -> Result<PathBuf> {
+    let run_id = crate::orchestrator::RunId::new("messaging-migration")?;
+    let mut writer = ArtifactRunWriter::reserve(
+        repo,
+        crate::artifacts::RunArtifactFamily::Supervise,
+        run_id,
+        "migration-test",
+    )?;
+    let mut hierarchy = HierarchyLedgerSnapshot::default();
+    hierarchy
+        .effective_categories
+        .insert("coordinator".into(), RoleCategory::DelegatingCoordinator);
+    hierarchy
+        .effective_categories
+        .insert("worker".into(), RoleCategory::NonDelegatingTerminalWorker);
+    let identities = identities_from_wire(&hierarchy.effective_categories);
+    let (binding, fresh) =
+        PersistentMessagingBinding::prepare(&mut writer, &hierarchy, &identities)?;
+    assert!(fresh);
+    let credentials = migration_credentials(&binding.authenticator, &binding.body)?;
+    let store = binding.store_path()?;
+    let coordinator = crate::messaging::PresentedCredential::new(
+        "coordinator",
+        binding.credential_for("coordinator")?,
+    )?;
+    let worker =
+        crate::messaging::PresentedCredential::new("worker", binding.credential_for("worker")?)?;
+    let mut broker = crate::messaging::MessagingBroker::create(
+        &store,
+        credentials,
+        &hierarchy,
+        binding.body.limits.clone(),
+    )?;
+    broker.send_direct(
+        &coordinator,
+        "worker",
+        serde_json::json!({"migration": "authenticated"}),
+    )?;
+    let message = broker.receive_next(&worker)?.context("seeded message")?;
+    broker.acknowledge(&worker, &message.id)?;
+    drop(broker);
+    if let Some(binding_path) = binding_path {
+        super::worker_requests::seed_base_migration_test_history(
+            &binding.authenticator,
+            binding.state_instance_id(),
+            binding_path,
+        )?;
+    } else {
+        super::worker_requests::seed_migration_test_history(
+            &binding.authenticator,
+            binding.state_instance_id(),
+        )?;
+    }
+    drop(binding);
+    drop(writer);
+    Ok(store)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn verify_migration_test_history(repo: &Path) -> Result<()> {
+    let run = crate::artifacts::run_dir(
+        repo,
+        crate::artifacts::RunArtifactFamily::Supervise,
+        &crate::orchestrator::RunId::new("messaging-migration")?,
+    );
+    let binding = PersistentMessagingBinding::open(&run)?;
+    let credentials = migration_credentials(&binding.authenticator, &binding.body)?;
+    let worker =
+        crate::messaging::PresentedCredential::new("worker", binding.credential_for("worker")?)?;
+    let mut broker = crate::messaging::MessagingBroker::open(
+        binding.store_path()?,
+        credentials,
+        &binding.hierarchy,
+        binding.body.limits.clone(),
+    )?;
+    assert!(broker.receive_next(&worker)?.is_none());
+    super::worker_requests::verify_migration_test_history(
+        &binding.authenticator,
+        binding.state_instance_id(),
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -274,7 +686,7 @@ impl PersistentMessagingBinding {
         if self.state_instance.identity() != &self.body.state_directory_identity {
             bail!("supervisor messaging authenticated state directory identity changed");
         }
-        let on_disk = read_descriptor_bytes_from_run(&self.run_directory)?;
+        let on_disk = read_effective_descriptor_bytes(&self.authenticator, &self.run_directory)?;
         if on_disk != self.on_disk_descriptor_bytes {
             bail!("supervisor messaging session descriptor changed on disk");
         }
@@ -304,7 +716,8 @@ impl PersistentMessagingBinding {
         let authenticator = repository_authenticator_key_only(repo).context(
             "failed to open repository authentication for supervisor messaging descriptor",
         )?;
-        let on_disk_descriptor_bytes = read_descriptor_bytes_from_run(run_directory)?;
+        let on_disk_descriptor_bytes =
+            read_effective_descriptor_bytes(&authenticator, run_directory)?;
         let (body, frozen_descriptor_bytes, descriptor_mac) =
             parse_descriptor_bytes(&on_disk_descriptor_bytes)?;
         verify_run_directory_binding(run_directory, &body)?;

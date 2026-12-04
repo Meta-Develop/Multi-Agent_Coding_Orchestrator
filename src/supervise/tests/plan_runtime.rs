@@ -1214,6 +1214,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut default_loaded.plan,
         &mut default_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -1229,6 +1230,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut authored_loaded.plan,
         &mut authored_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -2426,6 +2428,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
             admission_overrides: SupervisorAdmissionConfig::default(),
             max_concurrent_children: 1,
             objective_profile: None,
+            codex_bin: Path::new("codex"),
         },
     ) {
         Ok(_) => panic!("unassessed gap document must refuse normal intake"),
@@ -3603,6 +3606,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
         0,
     );
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3671,6 +3675,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
 fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
     let plan = injected_multi_plan(vec![injected_named_assignment("child-a", "src/a.rs")], 0);
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3834,6 +3839,7 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         diff_oid: "3333333333333333333333333333333333333333".to_string(),
     };
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,

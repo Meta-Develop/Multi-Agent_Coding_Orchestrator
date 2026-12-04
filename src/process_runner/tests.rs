@@ -1,6 +1,49 @@
 use super::*;
 
 #[cfg(target_os = "linux")]
+#[test]
+fn durable_hidden_ancestor_cannot_hide_the_workspace() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).expect("workspace");
+    let spec = ProcessSpec::direct(
+        "mask refusal",
+        "/usr/bin/true",
+        Vec::<OsString>::new(),
+        &workspace,
+        1024,
+    )
+    .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+        StrictOfflineWorkspaceProfile::read_write(&workspace).with_hidden_root(temp.path()),
+    ));
+    let error = resolve_systemd_sandbox(&spec)
+        .err()
+        .expect("unsafe ancestor mask must refuse launch");
+    assert!(error.to_string().contains("durable hidden root"));
+}
+
+#[cfg(target_os = "linux")]
+fn create_linked_git_fixture(root: &Path, workspace: &Path) {
+    let repository =
+        git2::Repository::init(root.join("primary")).expect("fixture primary Git repo");
+    let tree_id = repository
+        .index()
+        .expect("fixture index")
+        .write_tree()
+        .expect("fixture tree");
+    let tree = repository.find_tree(tree_id).expect("find fixture tree");
+    let signature = git2::Signature::now("Fixture Owner", "fixture@example.invalid")
+        .expect("fixture signature");
+    repository
+        .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+        .expect("fixture initial commit");
+    repository
+        .worktree("child", workspace, None)
+        .expect("fixture linked worktree");
+    assert!(workspace.join(".git").is_file());
+}
+
+#[cfg(target_os = "linux")]
 fn nix_store_path_helper(name: &str) -> Option<PathBuf> {
     find_trusted_nix_store_executable_in_path(name, &env::var_os("PATH").unwrap_or_default())
 }
@@ -8,6 +51,8 @@ fn nix_store_path_helper(name: &str) -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 fn program_visibility_sandbox(workspace_root: &Path) -> ResolvedSystemdSandbox {
     ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: workspace_root.to_path_buf(),
@@ -887,6 +932,7 @@ fn private_channel_unknown_target_never_claims_exit() {
         error: None,
     };
     let mut session = ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -948,6 +994,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     };
     // This exercises the peer guard directly, not launched-child containment.
     let session = |peer_binding| ContainedProcessSession {
+        lifecycle_process: None,
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -1941,13 +1988,11 @@ fn external_codex_writable_workspace_resolves_nested_read_only_controls() {
     let exception_root = policy_root.join("docs");
     let exception_file = workspace.join("AGENTS.md");
     let runtime = temp.path().join("runtime");
-    fs::create_dir(&workspace).expect("workspace");
+    create_linked_git_fixture(temp.path(), &workspace);
     fs::create_dir(&control_root).expect("control root");
     fs::create_dir(&cache_root).expect("cache root");
     fs::create_dir(&policy_root).expect("policy root");
     fs::create_dir(&exception_root).expect("exception root");
-    fs::write(&control_file, "gitdir: ../primary/.git/worktrees/child\n")
-        .expect("linked-worktree marker");
     fs::write(&exception_file, "policy\n").expect("exception file");
     fs::create_dir(&runtime).expect("runtime");
 
@@ -2210,12 +2255,10 @@ fn external_codex_rejects_writable_aliases_to_every_protected_file_class() {
         let permanent_root = workspace.join(".maco");
         let permanent_file = permanent_root.join("state");
         let incoming = temp.path().join("incoming");
-        fs::create_dir(&workspace).expect("workspace");
+        create_linked_git_fixture(temp.path(), &workspace);
         fs::create_dir(&policy_root).expect("policy root");
         fs::create_dir(&permanent_root).expect("permanent root");
         fs::create_dir(&incoming).expect("incoming root");
-        fs::write(&git_marker, "gitdir: ../primary/.git/worktrees/child\n")
-            .expect("linked-worktree marker");
         fs::write(&policy_file, "policy\n").expect("policy file");
         fs::write(&permanent_file, "state\n").expect("permanent state");
 
@@ -2262,6 +2305,8 @@ fn protected_alias_scan_skips_read_only_roots_without_a_writable_surface() {
     // This absent root is a fail-if-traversed sentinel for an irrelevant large read-only tree.
     let irrelevant_read_only_root = temp.path().join("irrelevant-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),
@@ -2298,6 +2343,8 @@ fn protected_alias_scan_skips_disjoint_read_only_roots_when_writable_files_are_s
     // such as a whole repository mounted only so Git can read the worktree.
     let disjoint_read_only_root = temp.path().join("disjoint-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),
@@ -2346,6 +2393,8 @@ fn protected_alias_scan_ignores_special_entries_but_preserves_writable_checks() 
     let protected_file = protected_root.join("policy.md");
     fs::write(&protected_file, "policy\n").expect("protected file");
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: writable_root.clone(),
@@ -2913,7 +2962,7 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
     let assigned = workspace.join("src/assigned.txt");
     let incoming = temp.path().join("incoming");
     let report = incoming.join("report.txt");
-    fs::create_dir_all(primary_git.join("worktrees/child")).expect("primary worktree state");
+    create_linked_git_fixture(temp.path(), &workspace);
     fs::create_dir_all(&common_state).expect("common claim state");
     fs::create_dir_all(workspace.join(".maco")).expect("MACO control root");
     fs::create_dir_all(workspace.join(".maco-cache")).expect("MACO cache root");
@@ -2921,16 +2970,8 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
     fs::create_dir_all(workspace.join(".agents")).expect("policy control root");
     fs::create_dir_all(workspace.join("src")).expect("assigned source root");
     fs::create_dir(&incoming).expect("incoming report root");
-    fs::write(primary_git.join("config"), "primary-config\n").expect("primary config");
+    let primary_config = fs::read(primary_git.join("config")).expect("primary config");
     fs::write(common_state.join("claims.json"), "common-state\n").expect("common state");
-    fs::write(
-        &git_marker,
-        format!(
-            "gitdir: {}\n",
-            primary_git.join("worktrees/child").display()
-        ),
-    )
-    .expect("linked-worktree marker");
     fs::write(&permanent_control, "MACO control\n").expect("MACO control");
     fs::write(&cache_control, "cache control\n").expect("cache control");
     fs::write(&codex_control, "Codex control\n").expect("Codex control");
@@ -3001,8 +3042,8 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
         SideEffectConfinementEvidence::Verified(SideEffectConfinementProfileKind::ExternalCodex)
     );
     assert_eq!(
-        fs::read_to_string(primary_git.join("config")).expect("primary config evidence"),
-        "primary-config\n"
+        fs::read(primary_git.join("config")).expect("primary config evidence"),
+        primary_config
     );
     assert_eq!(
         fs::read_to_string(common_state.join("claims.json")).expect("common state evidence"),
@@ -3228,6 +3269,340 @@ fn mountinfo_parser_decodes_paths_and_rejects_malformed_or_oversized_input() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn projected_home_hardlinks_resolve_without_host_authority() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = fs::canonicalize(temp.path())?.join("home");
+    fs::create_dir_all(home.join("repo"))?;
+    assert_projected_home_hardlink_resolution(&home)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_projected_home_hardlink_resolution(home: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let workspace = home.join("repo");
+    let _repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
+    let registry = home.join(".maco-repository-state-registrations-v1");
+    assert!(!registry.exists());
+    let ordinary = workspace.join("ordinary");
+    let ordinary_alias = workspace.join("ordinary-alias");
+    fs::write(&ordinary, "ordinary repository data")?;
+    fs::hard_link(&ordinary, &ordinary_alias)?;
+    assert_eq!(fs::metadata(&ordinary)?.nlink(), 2);
+    let profile = StrictOfflineWorkspaceProfile::read_write(&workspace).with_hidden_root(&registry);
+    let spec = ProcessSpec::direct(
+        "projected home hard-link scope",
+        "/usr/bin/true",
+        Vec::<OsString>::new(),
+        &workspace,
+        1024,
+    )
+    .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+        profile.clone(),
+    ));
+    let sandbox = resolve_systemd_sandbox(&spec)?
+        .ok_or_else(|| io::Error::other("missing resolved confinement"))?;
+    assert!(sandbox
+        .git_metadata_projections
+        .iter()
+        .any(|projection| projection.target == home && projection.synthetic_only));
+    assert!(!sandbox.host_read_only_roots().any(|root| root == home));
+    assert_eq!(sandbox.effective_host_path_access(home)?, None);
+    for file in [&ordinary, &ordinary_alias] {
+        assert_eq!(
+            sandbox.effective_host_path_access(file)?,
+            Some(SandboxMountAccess::ReadWrite)
+        );
+    }
+    sandbox.verify_path_identities()?;
+
+    // Both an exact host-backed file and a real read-only directory below the
+    // carrier must still reject a writable alias of the protected inode.
+    let policy_root = workspace.join("policy");
+    fs::create_dir(&policy_root)?;
+    let policy = policy_root.join("policy.md");
+    fs::write(&policy, "protected repository policy")?;
+    fs::hard_link(&policy, workspace.join("policy-alias.md"))?;
+    for profile in [
+        profile.clone().with_visible_read_only_file(&policy),
+        profile.with_visible_read_only_root(&policy_root),
+    ] {
+        let protected_spec = spec.clone().with_side_effect_confinement(
+            SideEffectConfinementProfile::StrictOfflineWorkspace(profile),
+        );
+        let error = resolve_systemd_sandbox(&protected_spec)
+            .err()
+            .expect("host-backed read-only input must reject a writable hard-link alias");
+        assert!(
+            error
+                .to_string()
+                .contains("protected read-only sandbox file has a writable hard-link alias"),
+            "unexpected protected-file rejection: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_host_view_resolves_projected_home_with_hidden_absent_registry() -> io::Result<()> {
+    if !Path::new("/nix/store").is_dir() {
+        eprintln!(
+            "SKIP process_runner::tests::isolated_host_view_resolves_projected_home_with_hidden_absent_registry: /nix/store directory is absent"
+        );
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let home = fs::canonicalize(temp.path())?.join("home");
+    let workspace = home.join("projects/repo");
+    fs::create_dir_all(&workspace)?;
+    let _repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
+    let registry = home.join(".maco-repository-state-registrations-v1");
+    assert!(!registry.exists());
+
+    let profile = StrictOfflineWorkspaceProfile::read_only(&workspace)
+        .with_visible_read_only_root("/nix/store")
+        .with_hidden_root(&registry)
+        .with_isolated_host_view();
+    let spec = ProcessSpec::direct(
+        "isolated projected home review",
+        PathBuf::from("/nix/store/reviewer-fixture"),
+        Vec::<OsString>::new(),
+        &workspace,
+        1024,
+    )
+    .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+        profile.clone(),
+    ));
+    let sandbox = resolve_systemd_sandbox(&spec)?
+        .ok_or_else(|| io::Error::other("missing resolved confinement"))?;
+    assert!(sandbox.isolated_host_view);
+    assert!(sandbox
+        .git_metadata_projections
+        .iter()
+        .any(|projection| projection.target == home && projection.synthetic_only));
+    sandbox.verify_path_identities()?;
+
+    let external_parent = fs::canonicalize(temp.path())?.join("external");
+    let visible_input = external_parent.join("input");
+    fs::create_dir_all(&visible_input)?;
+    for overlapping in [
+        profile.clone().with_visible_read_only_root(&home),
+        profile
+            .clone()
+            .with_visible_read_only_root(&visible_input)
+            .with_hidden_root(&external_parent),
+    ] {
+        let overlap_spec = spec.clone().with_side_effect_confinement(
+            SideEffectConfinementProfile::StrictOfflineWorkspace(overlapping),
+        );
+        let error = resolve_systemd_sandbox(&overlap_spec)
+            .err()
+            .expect("host-backed isolated-view overlap must still be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("isolated host view refuses overlapping visible and inaccessible roots"),
+            "unexpected isolated-view rejection: {error}"
+        );
+    }
+
+    let hidden_workspace_spec = spec.with_side_effect_confinement(
+        SideEffectConfinementProfile::StrictOfflineWorkspace(profile.with_hidden_root(&home)),
+    );
+    let hidden_workspace_error = resolve_systemd_sandbox(&hidden_workspace_spec)
+        .err()
+        .expect("hiding workspace ancestor must still fail early");
+    assert!(
+        hidden_workspace_error
+            .to_string()
+            .contains("a durable hidden root would hide the workspace or current directory"),
+        "unexpected hidden-workspace rejection: {hidden_workspace_error}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projected_home_hardlinks_resolve_with_separately_mounted_repository() -> io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    const CHILD_HOME: &str = "MACO_TEST_PROJECTED_HOME_MOUNT";
+    if let Some(home) = env::var_os(CHILD_HOME) {
+        // Only the re-executed test child enters this branch, in its own user
+        // and private mount namespaces. The parent owns fixture cleanup.
+        let home = PathBuf::from(home);
+        let workspace = home.join("repo");
+        let target = std::ffi::CString::new(workspace.as_os_str().as_bytes())?;
+        // SAFETY: the C strings stay live, and the mount is confined to the
+        // child's private namespace and the parent's dedicated empty fixture.
+        let result = unsafe {
+            libc::mount(
+                c"tmpfs".as_ptr(),
+                target.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NODEV | libc::MS_NOSUID,
+                c"size=4m".as_ptr().cast(),
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert_ne!(fs::metadata(&home)?.dev(), fs::metadata(&workspace)?.dev());
+        let _runtime = git_metadata_projection::TestRuntimeRoot::new()?;
+        return assert_projected_home_hardlink_resolution(&home);
+    }
+
+    let temp = tempfile::tempdir()?;
+    let home = fs::canonicalize(temp.path())?.join("home");
+    fs::create_dir_all(home.join("repo"))?;
+    let Some(unshare) = ["/usr/bin/unshare", "/bin/unshare"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+    else {
+        eprintln!("SKIP mounted repository regression: unshare is unavailable");
+        return Ok(());
+    };
+    let output = Command::new(unshare)
+        .args(["--user", "--map-root-user", "--mount", "--propagation", "private", "--"])
+        .arg(env::current_exe()?)
+        .args([
+            "--exact",
+            "process_runner::tests::projected_home_hardlinks_resolve_with_separately_mounted_repository",
+            "--nocapture",
+        ])
+        .env(CHILD_HOME, &home)
+        .env("LC_ALL", "C")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("unshare: unshare failed: Operation not permitted")
+    {
+        eprintln!("SKIP mounted repository regression: user/mount namespaces are unavailable");
+        return Ok(());
+    }
+    assert!(
+        output.status.success(),
+        "mounted repository regression failed: {}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projected_home_scaffolding_preserves_host_mount_authority_checks() -> io::Result<()> {
+    let _runtime = git_metadata_projection::TestRuntimeRoot::new()?;
+    for (device_minor, backing) in [(2, "/"), (1, "/repositories/project")] {
+        for host_home_authority in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let home = fs::canonicalize(temp.path())?.join("home");
+            let workspace = home.join("repo");
+            fs::create_dir_all(workspace.join("policy"))?;
+            fs::create_dir(home.join("state"))?;
+            let mut sandbox = program_visibility_sandbox(&workspace);
+            if host_home_authority {
+                sandbox.visible_read_only_roots.push(home.clone());
+            }
+            sandbox.git_metadata_projections = git_metadata_projection::prepare(
+                &workspace,
+                &[home.join(".maco-repository-state-registrations-v1")],
+                &mut sandbox.visible_read_only_roots,
+                &mut sandbox.visible_read_only_files,
+                &mut sandbox.visible_read_write_roots,
+                &mut sandbox.visible_read_write_files,
+                std::iter::once(workspace.clone()),
+            )?;
+            assert_eq!(sandbox.git_metadata_projections.len(), 1);
+            assert_eq!(
+                sandbox.git_metadata_projections[0].synthetic_only,
+                !host_home_authority
+            );
+            let mountinfo = vec![
+                SandboxMountInfo {
+                    mount_id: 10,
+                    device_major: 8,
+                    device_minor: 1,
+                    root: PathBuf::from("/"),
+                    mount_point: PathBuf::from("/"),
+                },
+                SandboxMountInfo {
+                    mount_id: 11,
+                    device_major: 8,
+                    device_minor,
+                    root: PathBuf::from(backing),
+                    mount_point: workspace.clone(),
+                },
+                // This unrequested host mount is covered only by scaffolding.
+                SandboxMountInfo {
+                    mount_id: 12,
+                    device_major: 8,
+                    device_minor,
+                    root: PathBuf::from(backing),
+                    mount_point: home.join("unrequested"),
+                },
+            ];
+            if host_home_authority {
+                assert!(verify_sandbox_mount_alias_conflicts(&sandbox, &mountinfo).is_err());
+                continue;
+            }
+            verify_sandbox_mount_alias_conflicts(&sandbox, &mountinfo)?;
+            assert_eq!(sandbox.effective_host_path_access(&home)?, None);
+            assert_eq!(
+                sandbox.effective_path_access(&home)?,
+                Some(SandboxMountAccess::ReadOnly)
+            );
+            let unrequested_program = home.join("unrequested/bin/tool");
+            assert!(!sandbox.explicitly_binds_program(&unrequested_program));
+            assert!(sandbox.explicitly_binds_program(&workspace.join("bin/tool")));
+
+            // Filtering a synthetic target must not erase a genuine ancestor's
+            // authority over that same host path.
+            let ancestor = home.parent().unwrap().to_path_buf();
+            sandbox.visible_read_only_roots.push(ancestor);
+            assert_eq!(
+                sandbox.effective_host_path_access(&home)?,
+                Some(SandboxMountAccess::ReadOnly)
+            );
+            assert!(sandbox.explicitly_binds_program(&unrequested_program));
+            sandbox.visible_read_only_roots.pop();
+
+            // Repository inputs and real external-state authorities retain
+            // their checks against workspace, writable-root and artifact aliases.
+            for authority in [workspace.join("policy"), home.join("state")] {
+                sandbox.visible_read_only_roots.push(authority.clone());
+                let (major, minor, root) = sandbox_mount_backing_region(&authority, &mountinfo)?;
+                for alias in [
+                    workspace.join("alias"),
+                    home.join("writable"),
+                    home.join("artifacts"),
+                ] {
+                    sandbox.visible_read_write_roots = vec![home.join("writable")];
+                    sandbox.writable_artifact_roots = vec![home.join("artifacts")];
+                    verify_sandbox_mount_alias_conflicts(&sandbox, &mountinfo)?;
+                    let mut aliased_mountinfo = mountinfo.clone();
+                    aliased_mountinfo.push(SandboxMountInfo {
+                        mount_id: 13,
+                        device_major: major,
+                        device_minor: minor,
+                        root: root.clone(),
+                        mount_point: alias,
+                    });
+                    let error = verify_sandbox_mount_alias_conflicts(&sandbox, &aliased_mountinfo)
+                        .expect_err("host-backed authority must reject writable mount aliases");
+                    assert!(error.to_string().contains("mount identity conflict"));
+                }
+                sandbox.visible_read_write_roots.clear();
+                sandbox.writable_artifact_roots.clear();
+                sandbox.visible_read_only_roots.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
     let workspace = PathBuf::from("/repo/worktree");
     let policy_root = workspace.join(".agents");
@@ -3235,6 +3610,8 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
     let exception = policy_root.join("docs/worker.md");
     let incoming = PathBuf::from("/run/maco/incoming");
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: workspace.clone(),
@@ -3295,6 +3672,8 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
 #[test]
 fn ordinary_external_codex_exact_path_properties_reject_drift() {
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
         workspace_root: PathBuf::from("/worktree"),
@@ -4329,9 +4708,9 @@ fn gemini_isolated_host_view_allows_only_candidate_descendant_masks() {
     let hidden_git = workspace.join(".git");
     let control = temp.path().join("control");
     let profile = control.join("profile");
+    create_linked_git_fixture(temp.path(), &workspace);
     fs::create_dir_all(&hidden_directory).expect("hidden Gemini directory");
     fs::write(&hidden_env, "GEMINI_API_KEY=ambient\n").expect("hidden environment file");
-    fs::write(&hidden_git, "gitdir: ../gitdir\n").expect("linked-worktree Git file");
     fs::create_dir_all(&profile).expect("private profile");
     let program = workspace.join("probe");
     fs::write(&program, "probe\n").expect("workspace program");
@@ -4603,6 +4982,8 @@ fn isolated_root_property_requires_exact_single_read_only_root() {
 #[test]
 fn isolated_root_property_and_required_inaccessible_report_fail_closed() {
     let mut sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::CursorProviderlessOfflineUds,
         workspace_root: PathBuf::from("/view"),
@@ -4649,6 +5030,11 @@ fn isolated_root_property_and_required_inaccessible_report_fail_closed() {
         assert!(verify_isolated_host_view_property(&sandbox, &drift).is_err());
     }
     sandbox.kind = SideEffectConfinementProfileKind::StrictOfflineWorkspace;
+    verify_isolated_host_view_property(&sandbox, &properties)
+        .expect("strict isolated view uses the same verified empty root");
+    let mut strict_drift = properties.clone();
+    strict_drift.insert("ProtectSystem".into(), "strict".into());
+    assert!(verify_isolated_host_view_property(&sandbox, &strict_drift).is_err());
     sandbox.isolated_host_view = false;
     let ordinary = BTreeMap::from([
         ("ProtectSystem".to_string(), "strict".to_string()),
@@ -4734,6 +5120,8 @@ fn gemini_private_root_is_fresh_owned_exact_and_lifetime_bound_for_both_profiles
         assert_eq!(root_path.parent(), Some(runtime.path()));
 
         let mut sandbox = ResolvedSystemdSandbox {
+            git_metadata_projections: Vec::new(),
+            public_system_aliases: Vec::new(),
             read_only_input_snapshots: Vec::new(),
             kind,
             workspace_root: PathBuf::from("/candidate"),
@@ -4970,6 +5358,8 @@ fn sandbox_scan_rejects_fifo_and_external_hardlink_alias() {
     // SAFETY: fifo_name is a valid NUL-terminated path and mode has no invalid bits.
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections: Vec::new(),
+        public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
         workspace_root: workspace.clone(),

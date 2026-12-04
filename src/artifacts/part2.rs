@@ -34,6 +34,9 @@ fn validate_finalization(finalization: &ArtifactFinalization) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for record in &finalization.files {
+        if finalization.control_placement.is_some() != record.identity.is_some() {
+            bail!("artifact file identity/control placement mismatch");
+        }
         let path = validate_artifact_relative_path(&record.path)?;
         if path != record.path || !seen.insert(path) {
             bail!("artifact finalization contains a duplicate or noncanonical path");
@@ -89,6 +92,15 @@ fn verify_writer_evidence(
     run_root: &SafeRoot,
     run: &SafeRoot,
 ) -> Result<()> {
+    verify_writer_evidence_at(evidence, run_root, run, run)
+}
+
+fn verify_writer_evidence_at(
+    evidence: &ArtifactWriterEvidence,
+    run_root: &SafeRoot,
+    run: &SafeRoot,
+    lock_root: &SafeRoot,
+) -> Result<()> {
     validate_writer_evidence(evidence)?;
     run_root.verify()?;
     run.verify()?;
@@ -97,7 +109,7 @@ fn verify_writer_evidence(
     {
         bail!("artifact writer evidence does not match the reserved run directories");
     }
-    let observed_lock = ensure_private_regular_file(&run.path().join(RUN_LOCK_FILE))?;
+    let observed_lock = ensure_private_regular_file(&lock_root.path().join(RUN_LOCK_FILE))?;
     if observed_lock != evidence.writer_lock_identity {
         bail!("artifact writer lock identity does not match finalization evidence");
     }
@@ -141,6 +153,12 @@ fn finalization_checksum(finalization: &ArtifactFinalization) -> Result<String> 
         finalization.publishable,
     ))
     .context("failed to encode artifact finalization checksum payload")?;
+    let payload = match &finalization.control_placement {
+        Some(placement) => {
+            serde_json::to_vec(&("external-artifact-control-v1", &payload, placement))?
+        }
+        None => payload,
+    };
     Ok(stable_checksum(&payload))
 }
 
@@ -208,9 +226,23 @@ fn read_and_verify_record_with_limit(
     record: &ArtifactFileRecord,
     max_bytes: u64,
 ) -> Result<Vec<u8>> {
-    let (_parent, _file_name) = artifact_parent_and_name(run, &record.path, false)?;
-    ensure_private_regular_file(&run.path().join(&record.path))?;
-    let contents = BoundedRegularReader::read_relative(run.path(), &record.path, max_bytes)?;
+    let (parent, file_name) = artifact_parent_and_name(run, &record.path, false)?;
+    let before = verify_private_artifact_read_path(run, &record.path)?;
+    if record
+        .identity
+        .as_ref()
+        .is_some_and(|expected| expected != &before)
+    {
+        bail!("artifact file identity does not match its manifest");
+    }
+    let (contents, opened_identity) =
+        BoundedRegularReader::read_direct_with_identity(&parent, file_name, max_bytes)?;
+    if opened_identity != before {
+        bail!("artifact read handle does not match its manifested generation");
+    }
+    if verify_private_artifact_read_path(run, &record.path)? != before {
+        bail!("artifact file identity changed during manifest verification");
+    }
     if u64::try_from(contents.len()).unwrap_or(u64::MAX) != record.bytes
         || sha256_hex(&contents) != record.sha256
     {
@@ -505,7 +537,28 @@ fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().to_string_lossy().as_bytes().to_vec()
 }
 
-#[cfg(unix)]
+fn retention_item_quarantine_name(
+    run_id: &str,
+    identity: &FileIdentity,
+) -> Result<std::ffi::OsString> {
+    let binding = serde_json::to_vec(&("artifact-retention-quarantine-v1", run_id, identity))?;
+    Ok(std::ffi::OsString::from(format!(
+        ".maco-retention-{}",
+        sha256_hex(&binding)
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn recover_retention_quarantine_proofs(root: &SafeRoot, quarantine: &SafeRoot) -> Result<()> {
+    crate::safe_state::recover_directory_quarantine_proofs(root, quarantine, |source, expected| {
+        retention_item_quarantine_name(
+            source.to_str().context("non-UTF-8 retention source")?,
+            expected,
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn rename_bound_directory(
     source_root: &SafeRoot,
     source_name: &OsStr,
@@ -513,63 +566,16 @@ fn rename_bound_directory(
     destination_root: &SafeRoot,
     destination_name: &OsStr,
 ) -> Result<()> {
-    source_root.verify()?;
-    destination_root.verify()?;
-    let source = open_safe_root_handle(source_root)?;
-    let destination = open_safe_root_handle(destination_root)?;
-    let source_name = CString::new(source_name.as_bytes()).context("source name contains NUL")?;
-    let destination_name =
-        CString::new(destination_name.as_bytes()).context("destination name contains NUL")?;
-    let source_stat = fstatat_no_follow(source.as_raw_fd(), &source_name)?;
-    if source_stat.st_mode & libc::S_IFMT != libc::S_IFDIR
-        || identity_from_stat(&source_stat) != *expected
-    {
-        bail!("artifact source directory identity changed before quarantine");
-    }
-    let mut destination_stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe {
-        libc::fstatat(
-            destination.as_raw_fd(),
-            destination_name.as_ptr(),
-            &mut destination_stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        bail!("artifact quarantine destination already exists");
-    }
-    let missing = std::io::Error::last_os_error();
-    if missing.kind() != std::io::ErrorKind::NotFound {
-        return Err(missing).context("failed to inspect artifact quarantine destination");
-    }
-    if unsafe {
-        libc::renameat(
-            source.as_raw_fd(),
-            source_name.as_ptr(),
-            destination.as_raw_fd(),
-            destination_name.as_ptr(),
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to atomically quarantine artifact run");
-    }
-    let rebound = fstatat_no_follow(destination.as_raw_fd(), &destination_name)?;
-    if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR || identity_from_stat(&rebound) != *expected
-    {
-        bail!("artifact quarantine destination does not match the inspected run inode");
-    }
-    source
-        .sync_all()
-        .context("failed to flush artifact run root")?;
-    destination
-        .sync_all()
-        .context("failed to flush artifact quarantine")?;
-    destination_root.verify()?;
-    Ok(())
+    crate::safe_state::quarantine_directory_between(
+        source_root,
+        source_name,
+        destination_root,
+        destination_name,
+        expected,
+    )
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn rename_bound_directory(
     _source_root: &SafeRoot,
     _source_name: &std::ffi::OsStr,
@@ -598,26 +604,8 @@ fn open_safe_root_handle(root: &SafeRoot) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(unix)]
-fn fstatat_no_follow(fd: i32, name: &CStr) -> Result<libc::stat> {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("failed to inspect artifact directory entry without following links");
-    }
-    Ok(stat)
-}
-
-#[cfg(unix)]
-fn identity_from_stat(stat: &libc::stat) -> FileIdentity {
-    FileIdentity {
-        device: device_id_to_u64(stat.st_dev),
-        file: unsigned_to_u64(stat.st_ino),
-    }
-}
-
 fn finalization_hmac_payload(finalization: &ArtifactFinalization) -> Result<Vec<u8>> {
-    serde_json::to_vec(&(
+    let payload = serde_json::to_vec(&(
         finalization.version,
         &finalization.checksum,
         &finalization.repository,
@@ -632,7 +620,14 @@ fn finalization_hmac_payload(finalization: &ArtifactFinalization) -> Result<Vec<
         finalization.publish_requested,
         finalization.publishable,
     ))
-    .context("failed to encode canonical artifact HMAC payload")
+    .context("failed to encode canonical artifact HMAC payload")?;
+    match &finalization.control_placement {
+        Some(placement) => {
+            serde_json::to_vec(&("external-artifact-control-v1", &payload, placement))
+                .context("failed to encode external artifact HMAC payload")
+        }
+        None => Ok(payload),
+    }
 }
 
 fn finalization_hmac(

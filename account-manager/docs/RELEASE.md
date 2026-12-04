@@ -1,4 +1,4 @@
-# Release process
+# MARS Workbench release process
 
 ## Versioning
 

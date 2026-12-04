@@ -1290,8 +1290,12 @@ fn initialize_supervisor_selection_with_task_binding(
             }
         }
     }
-    let report =
+    let mut report =
         selection_preflight::evaluate_supervisor_selection_preflight(plan, runtime, frozen_inputs)?;
+    selection_preflight::annotate_current_catalog_version(
+        &mut report,
+        crate::codex_catalog::current_trusted_version().as_deref(),
+    );
     let mut decisions = Vec::with_capacity(roles.len());
     for diagnostic in &report.diagnostics {
         if diagnostic.lens_id.is_some() {
@@ -3684,11 +3688,25 @@ fn runtime_catalog_from_observed_models(
     let revision_material =
         serde_json::to_vec(&(binding, &advertised_at, &normalized_observed, &models))
             .context("failed to normalize account-observed catalog")?;
+    let metadata = if runtime == "codex" {
+        observed
+            .provenance
+            .as_ref()
+            .map(|source| {
+                crate::codex_catalog::revision_metadata(
+                    source.fetched_at.as_deref(),
+                    source.client_version.as_deref(),
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(RuntimeCatalog {
         runtime: runtime.to_string(),
         revision: format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&revision_material)
+            "account-observe-sha256:{}{metadata}",
+            crate::artifacts::state_auth::sha256_hex(&revision_material),
         ),
         advertised_at,
         models,
@@ -3702,6 +3720,9 @@ fn catalog_model_from_observed(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<Option<CatalogModel>> {
+    if model_is_policy_prohibited(&observed.model_id) {
+        return Ok(None);
+    }
     let mut supported_efforts = Vec::new();
     if let Some(raw_efforts) = &observed.supported_efforts {
         for effort in raw_efforts {
@@ -5336,6 +5357,10 @@ pub(super) mod tests {
     include!("deepseek_selection_tests.rs");
     #[cfg(target_os = "linux")]
     include!("vibe_selection_tests.rs");
+    #[cfg(target_os = "linux")]
+    mod normal_intake {
+        include!("normal_intake_tests.rs");
+    }
     // These tests need the private selection, account and assignment-shape fixtures.
     #[cfg(target_os = "linux")]
     mod vibe_selection {
@@ -11220,6 +11245,7 @@ pub(super) mod tests {
             .provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: false,
             principal_binding: Some(observation.binding.clone()),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -12439,6 +12465,7 @@ pub(super) mod tests {
         cache.provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::ManagedHomeCache,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: true,
             principal_binding: None,
             access_basis: None,
@@ -12457,6 +12484,64 @@ pub(super) mod tests {
             .unwrap()
             .push("high".into());
         assert_eq!(build(&cache)?, cached_source);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refreshed_account_catalog_records_metadata_and_drops_prohibited_models_before_selection(
+    ) -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            ModelCatalogProvenance, ModelCatalogSourceKind,
+        };
+        let observation = account_observe_result("codex-cli", observed_sol_high_xhigh(), None);
+        let mut observed = observation.models.unwrap().content.unwrap();
+        let mut eligible = observed.models[0].clone();
+        eligible.model_id = "gpt-6.2-sol".into();
+        eligible.access =
+            coding_agent_manager_lib::account_authority::ModelAccessOutcome::UnknownAccess;
+        let mut prohibited = eligible.clone();
+        prohibited.model_id = "gpt-6.2-astra".into();
+        observed.models = vec![eligible, prohibited];
+        observed.provenance = Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at: Some("2026-12-03T00:00:00Z".into()),
+            client_version: Some("0.200.0".into()),
+            stale: true,
+            principal_binding: None,
+            access_basis: None,
+        });
+        let task = task_profile_for_role(AgentRole::Worker);
+        let priors = selector_priors_with_terminal_worker_economics()?;
+        let build = |models: &ModelsObservation| {
+            runtime_catalog_from_observed_models(
+                "codex",
+                &observation.binding,
+                models,
+                observation.observed_at.clone(),
+                &task,
+                &priors,
+            )
+        };
+        let catalog = build(&observed)?;
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].model, "gpt-6.2-sol");
+        assert!(catalog
+            .revision
+            .contains(";fetched_at=2026-12-03T00:00:00Z;client_version=0.200.0"));
+        let mut input = crate::selection::selection_test_base_input();
+        input.catalogs = vec![catalog.clone()];
+        let decision = selection::select(&input)?;
+        assert_eq!(
+            decision.normalized_input.catalogs[0].revision,
+            catalog.revision
+        );
+        assert_eq!(decision.catalog_revisions[0].revision, catalog.revision);
+        observed.provenance.as_mut().unwrap().client_version = Some("0.201.0".into());
+        let newer_client = build(&observed)?;
+        assert_ne!(newer_client.revision, catalog.revision);
+        observed.provenance.as_mut().unwrap().fetched_at = Some("2026-12-03T01:00:00Z".into());
+        assert_ne!(build(&observed)?.revision, newer_client.revision);
         Ok(())
     }
 
@@ -12523,6 +12608,7 @@ pub(super) mod tests {
         models.provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: false,
             principal_binding: Some(observation.binding.clone()),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),

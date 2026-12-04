@@ -93,7 +93,7 @@ mod codex_parent_evidence;
 mod deepseek_capture;
 mod vibe;
 
-pub use vibe::VibeUsageCapture;
+pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
 #[allow(dead_code, unused_imports)]
 #[doc(hidden)]
 pub mod executor;
@@ -5123,6 +5123,27 @@ impl ExternalAgentRun {
         &self.stdout.run_metadata.environment_failures
     }
 
+    pub fn provider_capacity_failure(&self) -> Option<&ProviderCapacityFailure> {
+        self.stdout.run_metadata.provider_capacity_failure.as_ref()
+    }
+
+    /// Public failure evidence cannot restore settlement or retry authority.
+    pub(crate) fn held_provider_capacity_failure(
+        &self,
+        command: &ExternalAgentCommand,
+    ) -> Option<&ProviderCapacityFailure> {
+        (self.stdout.run_metadata.held_provider_capacity_failure
+            && self.cwd == command.cwd
+            && self
+                .stdout
+                .run_metadata
+                .vibe_launch
+                .as_ref()?
+                .matches(command))
+        .then(|| self.provider_capacity_failure())
+        .flatten()
+    }
+
     #[cfg(test)]
     pub(crate) fn managed_grok_selection_evidence(
         &self,
@@ -5657,6 +5678,23 @@ impl ExternalAgentRun {
     }
 
     #[cfg(test)]
+    pub(crate) fn retain_provider_capacity_fixture_for_test(&mut self, stderr: &[u8]) {
+        self.stderr.bytes = stderr.to_vec();
+        self.stderr.text = String::from_utf8_lossy(stderr).into_owned();
+        vibe::retain_capacity_failure(self, ExternalAgentInvocation::Vibe);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_gate_denial_for_test(&mut self, denial: GateDenial) {
+        self.stdout.run_metadata.gate_denials.push(denial);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_vibe_usage_partial_for_test(&mut self) {
+        self.stdout.run_metadata.vibe_usage_complete = false;
+    }
+
+    #[cfg(test)]
     pub(crate) fn retain_vibe_fixture_for_test(
         &mut self,
         command: &ExternalAgentCommand,
@@ -5777,6 +5815,8 @@ struct ExternalAgentRunWireRef<'a> {
     researcher_input_receipts: &'a Vec<researcher_inputs::ResearcherInputReceipt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     environment_failures: &'a Vec<EnvironmentFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_capacity_failure: &'a Option<ProviderCapacityFailure>,
     environment_preflight_process_started: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sandbox_denials: Vec<SandboxDenialEvidence>,
@@ -5836,6 +5876,8 @@ struct ExternalAgentRunWireOwned {
     researcher_input_receipts: Vec<researcher_inputs::ResearcherInputReceipt>,
     #[serde(default)]
     environment_failures: Vec<EnvironmentFailure>,
+    #[serde(default)]
+    provider_capacity_failure: Option<ProviderCapacityFailure>,
     #[serde(default = "default_environment_preflight_process_started")]
     environment_preflight_process_started: bool,
     #[serde(default)]
@@ -5897,6 +5939,7 @@ impl Serialize for ExternalAgentRun {
             environment_preflight_results: &self.stdout.run_metadata.environment_preflight_results,
             researcher_input_receipts: &self.stdout.run_metadata.researcher_input_receipts,
             environment_failures: &self.stdout.run_metadata.environment_failures,
+            provider_capacity_failure: &self.stdout.run_metadata.provider_capacity_failure,
             environment_preflight_process_started: self
                 .stdout
                 .run_metadata
@@ -5940,6 +5983,7 @@ impl<'de> Deserialize<'de> for ExternalAgentRun {
         stdout.run_metadata.environment_preflight_results = wire.environment_preflight_results;
         stdout.run_metadata.researcher_input_receipts = wire.researcher_input_receipts;
         stdout.run_metadata.environment_failures = wire.environment_failures;
+        stdout.run_metadata.provider_capacity_failure = wire.provider_capacity_failure;
         stdout.run_metadata.environment_preflight_process_started =
             wire.environment_preflight_process_started;
         stdout.run_metadata.sandbox_denials = sandbox_denials;
@@ -5993,6 +6037,9 @@ struct ExternalAgentRunMetadata {
     /// staging cleanup. Cost is never derived (always None).
     vibe_usage: Option<vibe::VibeUsageCapture>,
     vibe_usage_complete: bool,
+    provider_capacity_failure: Option<ProviderCapacityFailure>,
+    /// Parent-held classification authority, deliberately absent from the wire.
+    held_provider_capacity_failure: bool,
     selected_merge_completion: Option<SelectedMergeCompletionBinding>,
     gemini_bridge: Option<gemini_bridge::HeldEvidence>,
     read_only_input_snapshots: Vec<crate::process_runner::ReadOnlyInputSnapshot>,
@@ -10673,6 +10720,7 @@ fn run_external_agent_runtime_inner(
     }
     retain_grok_native_failure(&mut report, spec.invocation);
     retain_oom_kill_failure(&mut report);
+    vibe::retain_capacity_failure(&mut report, spec.invocation);
     #[cfg(target_os = "linux")]
     if let Some(binding) = &grok_worker_journal {
         let checked = binding
@@ -11978,6 +12026,9 @@ fn run_grok_acp_external_process(
 
     let run_interactive = || {
         run_process_interactive(process_spec, cancellation, |session| {
+            if let Some(bridge) = steering_bridge.as_mut() {
+                bridge.bind_transport(session.lifecycle_process());
+            }
             let mut transport = GrokAcpContainedTransport::new(session);
             let cancelled = || cancellation.is_cancelled();
             let evidence = if let Some(bridge) = steering_bridge.as_mut() {
@@ -14505,6 +14556,8 @@ pub(crate) mod deepseek_tests;
 mod managed_readonly_route_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vibe_capacity_tests;
 #[cfg(all(test, unix))]
 pub(crate) mod vibe_tests;
 #[cfg(all(test, unix))]

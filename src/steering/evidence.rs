@@ -5,7 +5,7 @@ use crate::{
             AuthenticationDomain, AuthenticationTag, BoundStateLock, RepositoryAuthenticator,
         },
     },
-    state_journal::{AuthenticatedStateJournal, JournalSpec},
+    state_journal::{AuthenticatedStateJournal, JournalSpec, MigratedJournalRecord},
     steering::types::{
         AssignmentBinding, SteeringEvidenceRecord, SteeringOutcome, SteeringRefusal,
         SteeringRequest,
@@ -30,6 +30,154 @@ pub(crate) const STEERING_COMMAND_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0authenticated-steering-command\0v1\0");
 
 pub(crate) enum SteeringJournalSpec {}
+
+pub(crate) fn migration_export(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+) -> Result<Vec<MigratedJournalRecord>> {
+    let records = AuthenticatedStateJournal::<SteeringJournalSpec>::migration_export(
+        authenticator,
+        instance,
+    )?;
+    validate_migration_records(instance, &records)?;
+    Ok(records)
+}
+
+pub(crate) fn migration_import(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+    records: &[MigratedJournalRecord],
+) -> Result<()> {
+    validate_migration_records(instance, records)?;
+    AuthenticatedStateJournal::<SteeringJournalSpec>::migration_import(
+        authenticator,
+        instance,
+        records,
+    )
+}
+
+fn validate_migration_records(instance: &str, records: &[MigratedJournalRecord]) -> Result<()> {
+    crate::steering::types::validate_identifier("steering migration run", instance)?;
+    if records.is_empty() || records.len() > SteeringJournalSpec::MAX_RECORDS {
+        bail!("steering migration has an invalid record count");
+    }
+    let mut state = RunSteeringState::default();
+    for (index, record) in records.iter().enumerate() {
+        let payload: SteeringEventPayload = serde_json::from_value(record.payload.clone())?;
+        let expected_outcome = match record.phase.as_str() {
+            "bind" | "submit" => SteeringOutcome::Pending,
+            "deliver" => SteeringOutcome::Delivered,
+            "ack" => SteeringOutcome::Acknowledged,
+            "refuse" => SteeringOutcome::Refused,
+            "timeout" => SteeringOutcome::TimedOut,
+            "lost_child" => SteeringOutcome::LostChild,
+            _ => bail!("steering migration contains an unknown transition"),
+        };
+        if record.phase != payload.event
+            || record.subject.as_deref() != Some(payload.assignment_id.as_str())
+            || payload.outcome != expected_outcome
+            || payload.steered != payload.outcome.is_steered()
+        {
+            bail!("steering migration has inconsistent transition metadata");
+        }
+        if let Some(binding) = &payload.binding {
+            crate::steering::types::validate_identifier("assignment", &binding.assignment_id)?;
+            if let Some(parent) = &binding.parent_agent_id {
+                crate::steering::types::validate_identifier("parent", parent)?;
+            }
+            if record.phase != "bind"
+                || binding.run_id != instance
+                || binding.assignment_id != payload.assignment_id
+            {
+                bail!("steering migration has a mismatched assignment binding");
+            }
+        } else if record.phase == "bind" {
+            bail!("steering migration bind transition has no binding");
+        }
+        // The persisted schema stores the verified request, not its external
+        // SignedSteeringRequest MAC. The source journal authenticates it and
+        // destination publication signs the new journal epoch. External command
+        // MACs are never copied or made executable by migration.
+        if let Some(request) = &payload.request {
+            crate::steering::types::validate_request_shape(request)?;
+            if request.run_id != instance
+                || request.action_id != payload.action_id
+                || request.assignment_id != payload.assignment_id
+                || request.actor.agent_id() != payload.actor_id
+                || request.action.name() != payload.action
+            {
+                bail!("steering migration has a mismatched request binding");
+            }
+        } else if record.phase != "bind" {
+            let existing = state
+                .actions
+                .get(&payload.action_id)
+                .context("steering migration action transition has no authenticated request")?;
+            if existing.request.assignment_id != payload.assignment_id
+                || existing.request.actor.agent_id() != payload.actor_id
+                || existing.request.action.name() != payload.action
+            {
+                bail!("steering migration changed its authenticated action binding");
+            }
+        }
+        let sequence = u64::try_from(index)?
+            .checked_add(1)
+            .context("steering migration sequence overflow")?;
+        state.apply(sequence, payload)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<std::path::PathBuf> {
+    let request = SteeringRequest {
+        version: 1,
+        action_id: "migration-action".into(),
+        run_id: "steering-migration".into(),
+        assignment_id: "assignment".into(),
+        actor: crate::steering::types::SteeringActor::Operator {
+            agent_id: "operator".into(),
+        },
+        action: crate::steering::types::SteeringAction::Pause,
+        deadline_unix_ms: 1000,
+    };
+    with_run_journal(repo, &request.run_id, |journal| {
+        append_event(
+            journal,
+            "submit",
+            &payload_for_request("submit", &request, SteeringOutcome::Pending, None, None, 1),
+        )?;
+        append_event(
+            journal,
+            "deliver",
+            &payload_for_request(
+                "deliver",
+                &request,
+                SteeringOutcome::Delivered,
+                None,
+                None,
+                2,
+            ),
+        )?;
+        Ok(journal
+            .root()
+            .path()
+            .join(&request.run_id)
+            .join("00000000000000000001.json"))
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn verify_migration_test_history(repo: &Path) -> Result<()> {
+    let records = migration_export(
+        repository_authenticator_key_only(repo)?,
+        "steering-migration",
+    )?;
+    if records.len() != 2 {
+        bail!("steering migration lost its transition history");
+    }
+    Ok(())
+}
 
 impl JournalSpec for SteeringJournalSpec {
     const FORMAT_VERSION: u32 = 1;

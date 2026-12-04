@@ -1025,19 +1025,19 @@ fn validate_lowercase_sha256(value: &str, field: &str) -> Result<()> {
 /// External callers cannot substitute an arbitration runner.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::merge::arbitrate_merge_with_runner;
+/// use multi_agent_runtime_system::merge::arbitrate_merge_with_runner;
 /// ```
 ///
 /// External callers cannot substitute an arbitration environment.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::merge::arbitrate_merge_with_environment;
+/// use multi_agent_runtime_system::merge::arbitrate_merge_with_environment;
 /// ```
 ///
 /// External callers also cannot construct trusted runner evidence.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::merge::ArbitrationRunnerExecution;
+/// use multi_agent_runtime_system::merge::ArbitrationRunnerExecution;
 ///
 /// let _execution = ArbitrationRunnerExecution {
 ///     kind: "injected".to_string(),
@@ -1319,6 +1319,12 @@ fn arbitrate_merge_with_environment(
         .finalize(ARBITRATION_FINAL_REPORT_PATH, false)
         .context("failed to finalize tamper-evident private arbitration artifacts")?;
     Ok(report)
+}
+
+pub fn validate_arbitration_options(
+    options: MergeArbitrationOptions,
+) -> Result<MergeArbitrationOptions> {
+    canonicalize_arbitration_options(options)
 }
 
 fn canonicalize_arbitration_options(
@@ -2509,6 +2515,7 @@ struct CandidateRepositorySnapshot {
 
 struct TemporaryIndex {
     directory: PathBuf,
+    source_common_directory: crate::safe_state::SafeRoot,
     alternate_object_directory: PathBuf,
     _runtime_directory: Option<PrivateRuntimeDirectory>,
 }

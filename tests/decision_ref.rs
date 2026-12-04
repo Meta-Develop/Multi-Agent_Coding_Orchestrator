@@ -1,5 +1,5 @@
 use git2::Repository;
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     decision_claim::{
         DecisionClaimError, DecisionClaimStatus, DecisionInputField, DecisionRecord,
         DecisionRegistry, DecisionRegistrySnapshot, DecisionScope,

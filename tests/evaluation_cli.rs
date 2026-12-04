@@ -1,14 +1,14 @@
 mod support;
 
 use anyhow::{Context, Result};
-use multi_agent_coding_orchestrator::evaluation::{
+use multi_agent_runtime_system::evaluation::{
     EXPERIMENT_RESULTS_SCHEMA_VERSION, EXPERIMENT_RESULT_SCHEMA,
 };
 use serde_json::Value;
 use std::{fs, path::PathBuf, process::Command};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn evaluation_cli_runs_committed_fake_manifest_as_json_without_cwd_writes() -> Result<()> {

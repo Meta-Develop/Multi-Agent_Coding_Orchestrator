@@ -356,6 +356,7 @@ fn synthetic_lens_dispatch_evidence(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
@@ -3661,6 +3662,59 @@ fn autopilot_message_sanitization_redacts_paths_secrets_and_bounds_output() {
     assert!(
         sanitized.chars().count() <= AUTOPILOT_MESSAGE_LIMIT_CHARS + "…<truncated>".chars().count()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autopilot_redacts_external_control_roots_and_fails_closed_on_invalid_selection() -> Result<()> {
+    use crate::{
+        machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        },
+        repository_state::eligible_control_tempdir,
+        safe_state::SafeRoot,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(temp) = eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let base = fs::canonicalize(temp.path())?;
+    let repository = Repository::init(base.join("repo"))?;
+    let control = SafeRoot::open_or_create(base.join("control"))?;
+    let config_dir = SafeRoot::open_or_create(base.join("configuration"))?;
+    let config = config_dir.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: Some(control.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let registry = base.join("registrations");
+    let selection = RepositoryStateSelection::load(&config)?.with_test_registry(registry.clone());
+    with_test_repository_state_selection(selection, || -> Result<()> {
+        let repo = repository.workdir().context("worktree")?;
+        let message = format!(
+            "{} {} {}",
+            control.path().display(),
+            registry.display(),
+            config.display()
+        );
+        let redacted = sanitize_text(repo, &message);
+        for path in [control.path(), registry.as_path(), config.as_path()] {
+            assert!(!redacted.contains(&path.display().to_string()));
+        }
+        fs::write(&config, b"invalid configuration")?;
+        assert_eq!(
+            sanitize_text(repo, &message),
+            "<redacted:repository-state-binding-unavailable>"
+        );
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 mod support;
 
 use anyhow::{bail, Context, Result};
-use multi_agent_coding_orchestrator::sync_store::SyncStore;
+use multi_agent_runtime_system::sync_store::SyncStore;
 use serde_json::Value;
 use std::{
     fs,
@@ -11,7 +11,7 @@ use std::{
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_maco");
-const ALTERNATE_BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const ALTERNATE_BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn supervise_plan_entrypoint_accepts_relative_linked_worktree() -> Result<()> {

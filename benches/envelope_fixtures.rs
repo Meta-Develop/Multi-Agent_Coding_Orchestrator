@@ -1,7 +1,7 @@
 //! Isolated S/M Git fixtures and production-API helpers for the worktree/merge envelope.
 
 use git2::{ResetType, Signature};
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     merge::{
         preview_merge_apply_with_evidence, ApplyReadinessStatus, MergeApplyReviewIntent,
         MergeCollectOptions, MergeForceOptions, MergePreviewOptions, ValidationEvidenceBundle,
@@ -208,7 +208,7 @@ fn from_fixture(fixture: crate::RepositoryFixture) -> EnvelopeRepo {
 }
 
 pub fn ensure_libgit2_extensions() {
-    multi_agent_coding_orchestrator::configure_libgit2_repository_extensions()
+    multi_agent_runtime_system::configure_libgit2_repository_extensions()
         .expect("register supported Git repository extensions");
 }
 
@@ -277,7 +277,7 @@ pub fn merge_preview_options(lane: &MergeLane) -> MergePreviewOptions {
 pub fn preview_merge(
     lane: &MergeLane,
     latencies: &OperationLatencies,
-) -> multi_agent_coding_orchestrator::merge::MergeApplyPreview {
+) -> multi_agent_runtime_system::merge::MergeApplyPreview {
     timed(latencies, || {
         let preview = preview_merge_apply_with_evidence(
             merge_preview_options(lane),

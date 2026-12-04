@@ -16,9 +16,11 @@ struct Snapshot {
     linux: bool,
     repository: Result<PathBuf, String>,
     runtime_executable: Result<PathBuf, String>,
+    catalog: Option<Check>,
     helpers_available: [bool; STRICT_CONTAINMENT_HELPERS.len()],
     delegated_cgroup: Result<PathBuf, String>,
     runtime_directory: Result<PathBuf, String>,
+    storage: crate::host_storage::StorageReport,
 }
 
 fn collect(repo: &Path) -> Snapshot {
@@ -46,10 +48,86 @@ fn collect(repo: &Path) -> Snapshot {
         linux: cfg!(target_os = "linux"),
         repository,
         runtime_executable,
+        catalog: collect_catalog(repo),
         helpers_available,
         delegated_cgroup,
         runtime_directory,
+        storage: crate::host_storage::collect(repo),
     }
+}
+
+pub(crate) fn collect_catalog(repo: &Path) -> Option<Check> {
+    #[cfg(target_os = "linux")]
+    {
+        #[cfg(test)]
+        if let Some(data) = CATALOG_DATA_DIR.with(|slot| slot.borrow().clone()) {
+            return collect_catalog_snapshot(repo, &data);
+        }
+        let dirs = coding_agent_manager_lib::paths::project_dirs()?;
+        collect_catalog_snapshot(repo, dirs.data_dir())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = repo;
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_catalog_snapshot(repo: &Path, data_dir: &Path) -> Option<Check> {
+    use coding_agent_manager_lib::{
+        account_authority::StoredAccountRegistry,
+        paths::stored_accounts_path,
+        providers::{codex_cli::CodexCliAdapter, ProviderAdapter},
+    };
+
+    let read = || {
+        let registry = StoredAccountRegistry::new(stored_accounts_path(data_dir));
+        let Some(account) = registry.selected_account_snapshot("codex-cli")? else {
+            return Ok(None);
+        };
+        CodexCliAdapter::default()
+            .with_data_dir(data_dir)
+            .observe_models_for_account(&account)
+            .map(Some)
+    };
+    let observation =
+        match read() {
+            Ok(Some(observation)) => observation,
+            Ok(None) => return None,
+            Err(_error) => return Some(check(
+                "catalogs",
+                Status::Warn,
+                "managed Codex catalog unavailable; fetched_at=unknown; client_version=unknown",
+                "inspect the managed account metadata and catalog file safety before refreshing",
+            )),
+        };
+    let provenance = observation
+        .content
+        .as_ref()
+        .and_then(|models| models.provenance.as_ref());
+    Some(crate::codex_catalog::metadata_check(
+        provenance.and_then(|source| source.fetched_at.as_deref()),
+        provenance.and_then(|source| source.client_version.as_deref()),
+        crate::codex_catalog::trusted_version(repo).as_deref(),
+    ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static CATALOG_DATA_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_catalog_data_dir<T>(data_dir: &Path, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<PathBuf>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CATALOG_DATA_DIR.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(CATALOG_DATA_DIR.with(|slot| slot.replace(Some(data_dir.to_path_buf()))));
+    body()
 }
 
 #[cfg(target_os = "linux")]
@@ -105,7 +183,7 @@ fn one_line(value: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
-enum Status {
+pub(crate) enum Status {
     Pass,
     Warn,
     Fail,
@@ -121,15 +199,15 @@ impl Status {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct Check {
-    id: &'static str,
-    status: Status,
-    reason: String,
-    remedy: &'static str,
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Check {
+    pub(crate) id: &'static str,
+    pub(crate) status: Status,
+    pub(crate) reason: String,
+    pub(crate) remedy: &'static str,
 }
 
-fn check(id: &'static str, status: Status, reason: &str, remedy: &'static str) -> Check {
+pub(crate) fn check(id: &'static str, status: Status, reason: &str, remedy: &'static str) -> Check {
     Check {
         id,
         status,
@@ -165,6 +243,7 @@ struct Report {
     scope: &'static str,
     has_failures: bool,
     checks: Vec<Check>,
+    storage: crate::host_storage::StorageReport,
 }
 
 fn evaluate(snapshot: &Snapshot) -> Report {
@@ -264,19 +343,28 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             "not checked: custom runtime binaries, machine-global configuration and admission",
         ),
     ] {
+        if id == "catalogs" {
+            if let Some(catalog) = &snapshot.catalog {
+                checks.push(catalog.clone());
+                continue;
+            }
+        }
         checks.push(check(id, Status::Warn, reason, "verify separately"));
     }
     Report {
-        schema_version: 1,
+        schema_version: 2,
         scope: "default_codex_host_prerequisites",
-        has_failures: checks.iter().any(|check| check.status == Status::Fail),
+        has_failures: checks.iter().any(|check| check.status == Status::Fail)
+            || snapshot.storage.has_failures,
         checks,
+        storage: snapshot.storage.clone(),
     }
 }
 
 fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
     if json {
-        serde_json::to_writer(&mut *output, report)?;
+        let encoded = serde_json::to_vec(report)?;
+        output.write_all(&encoded)?;
         writeln!(output)?;
     } else {
         writeln!(output, "default Codex host prerequisites")?;
@@ -290,9 +378,21 @@ fn render(report: &Report, json: bool, output: &mut impl Write) -> Result<()> {
                 check.remedy
             )?;
         }
+        writeln!(output, "storage and WSL diagnostics")?;
+        for check in &report.storage.checks {
+            writeln!(
+                output,
+                "{} {}: {}; remedy: {}",
+                check.status.as_str(),
+                check.id,
+                check.reason,
+                check.remedy
+            )?;
+        }
         let failures = report
             .checks
             .iter()
+            .chain(&report.storage.checks)
             .filter(|check| check.status == Status::Fail)
             .count();
         writeln!(
@@ -309,7 +409,7 @@ fn write_report(snapshot: &Snapshot, json: bool, output: &mut impl Write) -> Res
     output.flush()?;
     ensure!(
         !report.has_failures,
-        "doctor found failing default Codex host prerequisites"
+        "doctor found failing host prerequisites or storage diagnostics"
     );
     Ok(())
 }
@@ -319,8 +419,37 @@ pub(crate) fn run(repo: &Path, json: bool) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn doctor_catalog_snapshot_never_migrates_or_creates_account_files() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("missing/data");
+        with_catalog_data_dir(&data, || {
+            assert!(collect_catalog(root.path()).is_none());
+        });
+        assert!(!root.path().join("missing").exists());
+
+        std::fs::create_dir(data.parent().unwrap()).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        with_catalog_data_dir(&data, || {
+            assert!(collect_catalog(root.path()).is_none());
+        });
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        let metadata = data.join("stored-accounts.json");
+        let v1 = br#"{"schemaVersion":1,"accounts":[]}"#;
+        std::fs::write(&metadata, v1).unwrap();
+        with_catalog_data_dir(&data, || {
+            let mut snapshot = healthy_doctor_snapshot();
+            snapshot.catalog = collect_catalog(root.path());
+            assert_eq!(snapshot.catalog.as_ref().unwrap().status, Status::Warn);
+            write_report(&snapshot, true, &mut Vec::new()).unwrap();
+        });
+        assert_eq!(std::fs::read(&metadata).unwrap(), v1);
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+    }
 
     const DOCTOR_IDS: [&str; 11] = [
         "platform",
@@ -341,10 +470,19 @@ mod tests {
             linux: true,
             repository: Ok(PathBuf::from("/checkout")),
             runtime_executable: Ok(PathBuf::from("/usr/bin/codex")),
+            catalog: None,
             helpers_available: [true; STRICT_CONTAINMENT_HELPERS.len()],
             delegated_cgroup: Ok(PathBuf::from("/sys/fs/cgroup/user.slice/user@1000.service")),
             runtime_directory: Ok(PathBuf::from("/run/user/1000")),
+            storage: crate::host_storage::not_checked(),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn evaluate_storage(storage: crate::host_storage::StorageReport) -> impl Serialize {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.storage = storage;
+        evaluate(&snapshot)
     }
 
     #[test]
@@ -374,6 +512,38 @@ mod tests {
         assert!(report.checks[2].reason.contains("file policy only"));
         assert!(write_report(&snapshot, false, &mut Vec::new()).is_ok());
         assert!(write_report(&snapshot, true, &mut Vec::new()).is_ok());
+    }
+
+    #[test]
+    fn managed_catalog_metadata_reuses_the_existing_text_and_json_row() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.catalog = Some(crate::codex_catalog::metadata_check(
+            Some("2026-12-03T00:00:00Z"),
+            Some("0.162.0"),
+            Some("0.200.0"),
+        ));
+        let mut json = Vec::new();
+        write_report(&snapshot, true, &mut json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["checks"].as_array().unwrap().len(), DOCTOR_IDS.len());
+        assert_eq!(json["checks"][9]["id"], "catalogs");
+        assert_eq!(json["checks"][9]["status"], "WARN");
+        let reason = json["checks"][9]["reason"].as_str().unwrap();
+        for expected in [
+            "fetched_at=2026-12-03T00:00:00Z",
+            "client_version=0.162.0",
+            "trusted_client_version=0.200.0",
+            "client_version_status=stale_or_mismatched",
+        ] {
+            assert!(reason.contains(expected));
+        }
+        let mut text = Vec::new();
+        write_report(&snapshot, false, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        assert!(text.contains(reason));
+        assert_eq!(text.lines().count(), 24);
+        assert!(!evaluate(&snapshot).has_failures);
     }
 
     #[test]
@@ -413,7 +583,7 @@ mod tests {
             let mut text = Vec::new();
             assert!(write_report(&snapshot, false, &mut text).is_err());
             let text = String::from_utf8(text).unwrap();
-            assert_eq!(text.lines().count(), 13);
+            assert_eq!(text.lines().count(), 24);
             assert!(
                 text.ends_with("1 FAIL rows; readiness incomplete: WARN rows were not checked\n")
             );
@@ -473,19 +643,25 @@ mod tests {
                 .keys()
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
-            ["checks", "has_failures", "schema_version", "scope"]
+            [
+                "checks",
+                "has_failures",
+                "schema_version",
+                "scope",
+                "storage"
+            ]
         );
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["scope"], "default_codex_host_prerequisites");
         assert_eq!(json["has_failures"], false);
         let mut text = Vec::new();
         write_report(&snapshot, false, &mut text).unwrap();
         let text = String::from_utf8(text).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 13);
+        assert_eq!(lines.len(), 24);
         assert_eq!(lines[0], "default Codex host prerequisites");
         assert_eq!(
-            lines[12],
+            lines[23],
             "0 FAIL rows; readiness incomplete: WARN rows were not checked"
         );
         let checks = json["checks"].as_array().unwrap();
@@ -513,6 +689,25 @@ mod tests {
                 )
             );
         }
+        assert_eq!(lines[12], "storage and WSL diagnostics");
+        let storage = json["storage"]["checks"].as_array().unwrap();
+        assert_eq!(storage.len(), 10);
+        for ((row, id), line) in storage
+            .iter()
+            .zip(crate::host_storage::STORAGE_IDS)
+            .zip(&lines[13..23])
+        {
+            assert_eq!(row["id"], id);
+            assert_eq!(
+                *line,
+                format!(
+                    "{} {id}: {}; remedy: {}",
+                    row["status"].as_str().unwrap(),
+                    row["reason"].as_str().unwrap(),
+                    row["remedy"].as_str().unwrap()
+                )
+            );
+        }
     }
 
     #[test]
@@ -529,11 +724,80 @@ mod tests {
         let mut text = Vec::new();
         assert!(write_report(&snapshot, false, &mut text).is_err());
         let text = String::from_utf8(text).unwrap();
-        assert_eq!(text.lines().count(), 13);
+        assert_eq!(text.lines().count(), 24);
         assert!(!text.contains("second error line"));
         assert!(report
             .checks
             .iter()
             .all(|check| !check.reason.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn doctor_storage_failures_affect_exit_and_escape_reasons() {
+        let mut snapshot = healthy_doctor_snapshot();
+        snapshot.storage.checks[3] = check(
+            "drvfs_permissions",
+            Status::Fail,
+            "unsafe\nmode\t",
+            "verify separately",
+        );
+        snapshot.storage.has_failures = true;
+        let report = evaluate(&snapshot);
+        assert!(report.has_failures);
+        assert!(report.checks.iter().all(|c| c.status != Status::Fail));
+        assert_eq!(report.storage.checks[3].reason, "unsafe\\nmode\\t");
+        assert!(write_report(&snapshot, true, &mut Vec::new()).is_err());
+        assert!(write_report(&snapshot, false, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn doctor_run_does_not_modify_repository_entries_contents_or_mtimes() {
+        use std::{collections::BTreeMap, fs, time::SystemTime};
+        type Tree = BTreeMap<PathBuf, (bool, u64, SystemTime, Vec<u8>)>;
+        fn tree(root: &Path, path: &Path, result: &mut Tree) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            result.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                (
+                    metadata.is_dir(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    if metadata.is_file() {
+                        fs::read(path).unwrap()
+                    } else {
+                        Vec::new()
+                    },
+                ),
+            );
+            if metadata.is_dir() {
+                for child in fs::read_dir(path).unwrap() {
+                    tree(root, &child.unwrap().path(), result);
+                }
+            }
+        }
+        let temporary = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let root = temporary.path();
+        {
+            let repo = git2::Repository::init(root).unwrap();
+            fs::write(root.join("tracked.txt"), "unchanged\n").unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("tracked.txt")).unwrap();
+            index.write().unwrap();
+        }
+        fs::create_dir_all(root.join(".git/maco/state")).unwrap();
+        fs::write(root.join(".git/maco/state/unrecovered-journal"), "preserve").unwrap();
+        fs::create_dir_all(root.join(".worktrees/stale")).unwrap();
+        fs::write(root.join(".worktrees/stale/.git"), "gitdir: missing\n").unwrap();
+        let mut before = Tree::new();
+        tree(root, root, &mut before);
+        // Both output modes run even when host prerequisites fail.
+        let _ = run(root, true);
+        let _ = run(root, false);
+        let mut after = Tree::new();
+        tree(root, root, &mut after);
+        assert_eq!(
+            before, after,
+            "doctor must not create locks, initialize state, recover journals or prune worktrees"
+        );
     }
 }

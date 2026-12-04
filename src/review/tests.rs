@@ -2514,12 +2514,21 @@ fn review_profile_hides_bound_common_state_without_reading_keys() -> Result<()> 
     std::fs::write(state.join("private.key"), "must-not-be-read-by-snapshot")?;
 
     let binding = ReviewRepositoryBinding::bind(temp.path())?;
-    assert_eq!(
-        binding.confinement_profile()?,
-        StrictOfflineWorkspaceProfile::read_only(temp.path()).with_hidden_root(&state)
+    let mut expected = StrictOfflineWorkspaceProfile::read_only(binding.worktree_root.path());
+    for root in binding.state.hidden_roots() {
+        expected = expected.with_hidden_root(root);
+    }
+    assert_eq!(binding.confinement_profile()?, expected);
+    assert!(
+        binding
+            .state
+            .hidden_roots()
+            .iter()
+            .any(|root| root == &binding.common_dir_root.path().join("maco/state")),
+        "confinement profile must hide repository state directory"
     );
     let snapshot = binding.snapshot()?;
-    assert_eq!(snapshot.state_identity, binding.state.identity());
+    assert_eq!(snapshot.state_identity, binding.state.state_identity());
     Ok(())
 }
 

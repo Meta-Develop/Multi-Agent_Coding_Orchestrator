@@ -104,7 +104,12 @@ fn launch_reaper_retains_exact_selected_use_lease() {
     let DesktopLaunch::Local(process) = service.start(&adapter).unwrap() else {
         panic!("expected local launch");
     };
-    let registry = service.authority.in_process_registry().unwrap();
+    let registry = service
+        .authority
+        .as_ref()
+        .unwrap()
+        .in_process_registry()
+        .unwrap();
     assert_eq!(process.provider_id, expected.provider_id);
     assert_eq!(process.account_id, expected.account_id);
     assert_ne!(process.process_id, 0);

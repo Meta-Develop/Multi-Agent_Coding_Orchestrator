@@ -150,21 +150,12 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
                 .run()
                 .output_last_message()
                 .context("continuation requires a descriptor-held Worker result")?;
-            let expected_artifact = PathBuf::from("nested")
-                .join(parent_id)
-                .join(format!("attempt-{source_attempt}"))
-                .join(worker_id)
-                .join("report.json");
+            let expected_root = evidence.artifact_root(parent_id, source_attempt, worker_id);
+            let expected_artifact = expected_root.join("report.json");
             if report_bytes.len() > MAX_PARENT_CONTINUATION_BYTES
                 || evidence.artifacts().raw_report_relative != expected_artifact
                 || evidence.artifacts().prompt_path
-                    != context
-                        .run_dir
-                        .join("nested")
-                        .join(parent_id)
-                        .join(format!("attempt-{source_attempt}"))
-                        .join(worker_id)
-                        .join("prompt.md")
+                    != context.run_dir.join(&expected_root).join("prompt.md")
                 || evidence.run().cwd != preflight.worktree.path
                 || !evidence.run().sandbox_denials().is_empty()
                 || !evidence.run().gate_denials().is_empty()

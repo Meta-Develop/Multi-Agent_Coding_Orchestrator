@@ -462,6 +462,10 @@ fn map_cam_error(error: CamError) -> anyhow::Error {
         CamError::UnknownAccount(account_id) => {
             anyhow!("Coding Agent Manager account `{account_id}` is not registered")
         }
+        CamError::AccountAuthorityUnavailable { state, .. } => {
+            // Retain the bounded state, never the free-form private context.
+            anyhow!("Coding Agent Manager account authority is unavailable ({state})")
+        }
         CamError::AccountAuthorityBusy { reason } => {
             anyhow!("Coding Agent Manager account authority is busy: {reason}")
         }
@@ -602,6 +606,32 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn mapped_unavailable_preserves_state_without_private_context() {
+        let private_dir = "grok-unavailable-private-context-9c2e";
+        let private_file = "authority-connection-grok-9c2e.json";
+        let private_token = "FAKE-grok-unavailable-token-9c2e";
+        let reason = format!(r"failed D:\{private_dir}\{private_file} with {private_token}");
+        for state in ["setup-required", "invalid-configuration", "unavailable"] {
+            let error = map_cam_error(CamError::AccountAuthorityUnavailable {
+                state,
+                reason: reason.clone(),
+            });
+            let expected =
+                format!("Coding Agent Manager account authority is unavailable ({state})");
+            let display = error.to_string();
+            let alternate_display = format!("{error:#}");
+            assert_eq!(display, expected);
+            assert_eq!(alternate_display, expected);
+            for feedback in [display, alternate_display, format!("{error:?}")] {
+                assert!(feedback.starts_with(&expected), "{feedback}");
+                for private in [reason.as_str(), private_dir, private_file, private_token] {
+                    assert!(!feedback.contains(private), "{feedback}");
+                }
+            }
+        }
+    }
 
     fn create_owner_only_cam_data_dir(data_dir: &Path) {
         fsx::create_dir_all_private(data_dir).expect("owner-only CAM data directory");
