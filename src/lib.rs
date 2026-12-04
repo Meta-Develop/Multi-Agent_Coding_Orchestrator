@@ -51,6 +51,7 @@ pub mod orchestration_event;
 pub mod orchestrator;
 pub mod peer_capacity;
 pub mod peer_quota;
+pub mod peer_registry;
 pub mod planning;
 pub mod pr_intake;
 pub mod pre_action_review;

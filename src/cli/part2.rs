@@ -1,3 +1,252 @@
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Exit codes: 0 = success, 1 = refused or unsafe/unavailable storage, 2 = invalid CLI syntax. Verification checks supplied public metadata only; it does not perform a network handshake. Pairing and rotation require prior out-of-band identity verification. Persistence fails closed on platforms without verified private ACL support."
+)]
+struct PeerCommand {
+    /// Owner-private JSON file. Required at execution; no ambient trust fallback.
+    #[arg(long, global = true, value_name = "PATH")]
+    registry: Option<PathBuf>,
+    /// Logical owner namespace, additionally scoped to the local OS owner.
+    #[arg(long, global = true, default_value = "local")]
+    owner: String,
+    /// Emit JSON success reports and structured refusal diagnostics.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: PeerSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerSubcommand {
+    /// Explicitly trust a public key after verifying identity out of band.
+    Pair(PeerPairArgs),
+    /// List already-paired peers only; never scan or auto-trust hosts.
+    List,
+    /// Remove a paired peer's trust.
+    Unpair {
+        #[arg(long)]
+        peer_id: String,
+    },
+    /// Explicitly rotate a previously verified paired key.
+    Rotate {
+        #[arg(long)]
+        peer_id: String,
+        #[command(flatten)]
+        key: PeerKeyArgs,
+        /// Reviewed current generation from peer list; prevents stale rotations.
+        #[arg(long)]
+        expected_generation: String,
+    },
+    /// Refuse supplied connection metadata unless it exactly matches paired trust.
+    Verify(PeerConnectionArgs),
+}
+
+#[derive(Debug, Args)]
+struct PeerKeyArgs {
+    /// ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256 or rsa-sha2-512.
+    #[arg(long)]
+    key_algorithm: String,
+    /// OpenSSH SHA256 fingerprint; never supply a private key or token.
+    #[arg(long)]
+    key_fingerprint: String,
+}
+
+#[derive(Debug, Args)]
+struct PeerConnectionArgs {
+    #[arg(long)]
+    peer_id: String,
+    /// Canonical ssh://host:port without credentials or other URL fields.
+    #[arg(long)]
+    endpoint: String,
+    #[command(flatten)]
+    key: PeerKeyArgs,
+}
+
+#[derive(Debug, Args)]
+struct PeerPairArgs {
+    #[command(flatten)]
+    connection: PeerConnectionArgs,
+    /// Public human-readable label; never include authentication material.
+    #[arg(long, alias = "label")]
+    display_name: String,
+}
+
+impl PeerCommand {
+    fn run(self) -> Result<()> {
+        use crate::peer_registry::{PeerError, PeerRegistryStore};
+
+        let json = self.json;
+        let result = (|| -> Result<()> {
+            let path = self
+                .registry
+                .context("peer requires --registry <PATH>; no ambient trust file is used")?;
+            let store = PeerRegistryStore::new(path, &self.owner)?;
+            let now = || -> crate::peer_registry::PeerResult<u64> {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|time| time.as_secs())
+                    .map_err(|_| PeerError::InvalidTimestamp)
+            };
+            let receipt = match self.command {
+                PeerSubcommand::Pair(args) => {
+                    let connection = args.connection;
+                    let algorithm = connection.key.key_algorithm.parse()?;
+                    store.update(|registry| {
+                        registry.pair(
+                            &connection.peer_id,
+                            &args.display_name,
+                            &connection.endpoint,
+                            algorithm,
+                            &connection.key.key_fingerprint,
+                            now()?,
+                        )
+                    })?
+                }
+                PeerSubcommand::List => {
+                    #[derive(Debug, Serialize)]
+                    struct PairedPeers {
+                        owner_id: String,
+                        peers: Vec<crate::peer_registry::PeerRecord>,
+                    }
+                    let registry = store.load()?;
+                    return print_query_report(
+                        &PairedPeers {
+                            owner_id: registry.owner_id().to_owned(),
+                            peers: registry.list(),
+                        },
+                        json,
+                    );
+                }
+                PeerSubcommand::Unpair { peer_id } => {
+                    store.update(|registry| registry.unpair(&peer_id))?
+                }
+                PeerSubcommand::Rotate {
+                    peer_id,
+                    key,
+                    expected_generation,
+                } => {
+                    let algorithm = key.key_algorithm.parse()?;
+                    let expected_generation = expected_generation
+                        .parse::<u64>()
+                        .map_err(|_| PeerError::StaleGeneration)?;
+                    store.update(|registry| {
+                        registry.rotate_key(
+                            &peer_id,
+                            algorithm,
+                            &key.key_fingerprint,
+                            expected_generation,
+                            now()?,
+                        )
+                    })?
+                }
+                PeerSubcommand::Verify(connection) => {
+                    let algorithm = connection.key.key_algorithm.parse()?;
+                    store.verify_peer_connection(
+                        &connection.peer_id,
+                        &connection.endpoint,
+                        algorithm,
+                        &connection.key.key_fingerprint,
+                    )?
+                }
+            };
+            print_query_report(&receipt, json)
+        })();
+        if json {
+            if let Err(error) = &result {
+                // Never serialize raw CLI inputs or underlying I/O/parser errors.
+                let refusal = if let Some(reason) = error.downcast_ref::<PeerError>() {
+                    serde_json::json!({
+                        "status": "refused", "code": reason, "reason": reason.to_string()
+                    })
+                } else {
+                    serde_json::json!({
+                        "status": "refused", "code": "command_failed",
+                        "reason": "peer command failed; supply --registry <PATH> and check output availability"
+                    })
+                };
+                eprintln!("{refusal}");
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod peer_cli_tests {
+    use super::*;
+
+    #[test]
+    fn both_binaries_parse_peer_commands_without_literal_routing_or_repo_admission() -> Result<()> {
+        for binary in ["mars", "maco"] {
+            for operation in ["pair", "list", "unpair", "rotate", "verify"] {
+                let fingerprint = format!("SHA256:{}", "A".repeat(43));
+                let mut args = vec![
+                    binary,
+                    "peer",
+                    operation,
+                    "--registry",
+                    "peers.json",
+                    "--json",
+                ];
+                if operation != "list" {
+                    args.extend(["--peer-id", "workstation"]);
+                }
+                if matches!(operation, "pair" | "verify") {
+                    args.extend(["--endpoint", "ssh://workstation.local:22"]);
+                }
+                if matches!(operation, "pair" | "verify" | "rotate") {
+                    args.extend([
+                        "--key-algorithm",
+                        "ssh-ed25519",
+                        "--key-fingerprint",
+                        &fingerprint,
+                    ]);
+                }
+                if operation == "pair" {
+                    args.extend(["--label", "Workstation"]);
+                }
+                if operation == "rotate" {
+                    args.extend(["--expected-generation", "1"]);
+                }
+                let routed = route_literal_instruction_args(args);
+                assert_eq!(routed[1], "peer");
+                let cli = Cli::try_parse_from(routed)?;
+                gate_repository_state_selection(&cli.matches, None)?;
+                let Command::Peer(peer) = cli.command else {
+                    panic!("expected peer command");
+                };
+                assert!(peer.json);
+                assert_eq!(peer.registry, Some(PathBuf::from("peers.json")));
+                assert_eq!(peer.owner, "local");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn global_peer_options_work_before_subcommand_and_mutations_require_operands() -> Result<()> {
+        let cli = Cli::try_parse_from([
+            "maco",
+            "peer",
+            "--registry",
+            "peers.json",
+            "--owner",
+            "alice",
+            "--json",
+            "list",
+        ])?;
+        let Command::Peer(peer) = cli.command else {
+            panic!("expected peer command");
+        };
+        assert_eq!(peer.owner, "alice");
+        assert!(peer.json);
+        for command in ["pair", "unpair", "rotate", "verify"] {
+            assert!(Cli::try_parse_from(["maco", "peer", command]).is_err());
+        }
+        Ok(())
+    }
+}
+
 fn run_evaluation_command(args: RunEvaluationArgs) -> Result<()> {
     let manifest_bytes =
         BoundedRegularReader::read_tree_no_follow(&args.manifest, MAX_EVALUATION_MANIFEST_BYTES)
