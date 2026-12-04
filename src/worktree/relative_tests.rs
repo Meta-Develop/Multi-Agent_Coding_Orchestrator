@@ -75,11 +75,11 @@ impl RelativeFixture {
         verify_relative_worktree_common_dir(&binding.metadata_dir, &store.repository)?;
         assert_eq!(
             binding.worktree_git_file_identity,
-            BoundedRegularReader::identity(&worktree_git)?
+            BoundedRegularReader::identity(worktree_git)?
         );
         assert_eq!(
             binding.metadata_gitdir_file_identity,
-            BoundedRegularReader::identity(&metadata_gitdir)?
+            BoundedRegularReader::identity(metadata_gitdir)?
         );
         assert!(crate::git_repository::repository_has_relative_worktrees_enabled(&self.repo)?);
         let config = self.repo.config()?.open_level(git2::ConfigLevel::Local)?;
@@ -177,9 +177,9 @@ fn relative_recovery_completes_all_post_rename_crash_windows() -> Result<()> {
             .staged_metadata
             .as_ref()
             .context("staged identities")?;
-        let forward_identity = BoundedRegularReader::identity(&operation.path.join(".git"))?;
+        let forward_identity = BoundedRegularReader::identity(operation.path.join(".git"))?;
         let backward_identity =
-            BoundedRegularReader::identity(&staged.metadata_dir.join("gitdir"))?;
+            BoundedRegularReader::identity(staged.metadata_dir.join("gitdir"))?;
         assert_eq!(
             forward_identity == staged.worktree_git_file_identity,
             point == RelativeLinkPublicationPoint::AfterFinalRename

@@ -367,7 +367,7 @@ fn assert_cli_creates_usable_relative_worktree(binary: &str) -> Result<()> {
     assert_eq!(status, serde_json::json!([]));
 
     let git_status = support::fixture_git::fixture_git()
-        .current_dir(&linked)
+        .current_dir(linked)
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .output()
         .context("run git status inside CLI-created relative worktree")?;
