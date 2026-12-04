@@ -8,6 +8,7 @@ mod test_git;
 #[cfg(all(test, unix))]
 mod test_support;
 
+pub mod account_admission;
 pub(crate) mod account_authority;
 pub mod agent;
 pub mod agent_lifecycle;
