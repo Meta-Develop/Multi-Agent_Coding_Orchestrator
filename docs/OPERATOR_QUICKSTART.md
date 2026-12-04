@@ -69,6 +69,122 @@ Storage inspection creates no locks or probe files and performs no state
 initialization, journal recovery, pruning, or repairs. Review warnings separately
 before a writable launch.
 
+## Stateless WSL2 Storage Policy (< 5 GiB)
+
+Keep the distro root VHD below 5 GiB: it holds only the OS, toolchains, `mars`,
+and runtime login state. Keep canonical repositories, managed worktrees, bulk
+temporary files/logs, and payload artifacts on Windows NVMe through
+`/mnt/<drive>`. Place ordinary Cargo targets there too. Monitor both root usage
+and the host VHD's allocated size: deleting guest files does not automatically
+shrink a previously grown host VHD. `mars doctor` only reports the guest used-byte
+budget; it never compacts, discards, or repairs storage.
+
+Recommended `/etc/wsl.conf` automount settings:
+
+```ini
+[automount]
+enabled = true
+options = "metadata,umask=077,uid=1000,gid=1000"
+```
+
+Verify `id -u` and `id -g` match the configured UID/GID; 1000 is an example.
+Arrange any required WSL configuration restart separately after stopping work.
+These options do not establish the required systemd user session.
+
+Persistent Linux repository control state is a separate storage scope. Put
+`state_root` on an owner-private persistent **Linux filesystem** mounted outside
+the distro root (for example `/srv/mars-state` on dedicated persistent storage).
+Verify that mount before creating state or launching work, including after every
+reboot; an empty underlying directory is not the intended persistent volume.
+Retain active runs, unresolved claims, effect WALs, migration records, and their
+established configuration across reboots. Prune only through the supported
+lifecycle/retention process after resolution; never clear this state to meet a
+storage budget or bypass recovery. `/run/user/<uid>` is for transient IPC,
+sockets, and staging, and disappears with the runtime session. Neither that
+directory nor the disposable Cargo disk below can hold persistent control state.
+Windows payload artifacts have their own project retention policy and must not
+be mistaken for the Linux control state that tracks them.
+
+### Optional Option A': disposable Cargo scratch VHD
+
+When DrvFs/9p Cargo throughput requires ext4, use a separately identified, capped
+dynamic VHDX on Windows NVMe, outside the distro root VHD. This is a deliberate
+exception to DrvFs placement **only for `CARGO_TARGET_DIR`**. It contains no source,
+Git metadata, login state, persistent `state_root`, or retained payload artifacts.
+Copy deliverables to Windows artifact storage before discarding it.
+
+Run the helper from Windows with Python 3.9+. All commands require an explicit
+path, distro, and 1..512 GiB cap. For example, in PowerShell:
+
+```powershell
+$scratch = @('--vhd-path', 'E:\scratch\cargo-target.vhdx', '--distro', 'ExampleLinux', '--max-size-gb', '32')
+python scripts/mars-wsl-scratch-vhd.py status @scratch --json
+python scripts/mars-wsl-scratch-vhd.py plan prepare @scratch
+python scripts/mars-wsl-scratch-vhd.py prepare @scratch
+# In an existing authorized administrator context, after reviewing the plan:
+python scripts/mars-wsl-scratch-vhd.py prepare @scratch --apply
+python scripts/mars-wsl-scratch-vhd.py attach @scratch --apply
+```
+
+`prepare` requires an existing parent directory, Windows Hyper-V PowerShell VHD
+cmdlets, and guest `lsblk`/`mkfs.ext4`; `attach` additionally needs guest
+`mount`/`mkdir`, and `detach` needs `fuser`/`umount`. Provision prerequisites
+separately. The helper never installs them, elevates, or spawns UAC. It creates a
+new GPT Linux partition, formats only that newly identified partition, records
+its ext4 UUID, and detaches it. Existing VHDs are never reformatted or adopted.
+The adjacent `.mars-scratch.json` receipt binds the path, distro, cap, file
+identity, VHD identifier, partition UUID, and filesystem UUID. Keep it with the
+VHD; moving/replacing either invalidates ownership. An interrupted prepare leaves
+an incomplete receipt and any attached disk for deliberate manual inspection;
+automatic retry/recovery and compaction are intentionally absent.
+
+Attach returns `cargo_target_parent`, a guest path under
+`/mnt/wsl/mars-cargo-<partition-uuid>`. Create a user-owned `target` directory
+there once (using the guest user's verified UID/GID), then export
+`CARGO_TARGET_DIR=<cargo_target_parent>/target` in the Cargo/supervise environment.
+Before every use, verify the scratch mount is present with the recorded ext4
+UUID; never build into the underlying empty directory after a detach or reboot.
+Do not configure automatic attachment or move persistent files onto this disk.
+
+Every guest or host job wrapper must first atomically acquire the adjacent
+`cargo-target.vhdx.operation.lock` before checking the mount's recorded ext4 UUID
+and creating its job sentinel. For the example path, a guest bash wrapper can
+acquire this operation lease with
+`(set -C; : > /mnt/e/scratch/cargo-target.vhdx.operation.lock)`; a host wrapper
+must use equivalent exclusive file creation (`O_EXCL`). If acquisition fails,
+do not start the job or remove another caller's lease. While holding the lease,
+verify the mounted UUID and create
+`cargo-target.vhdx.cargo-supervise.lock` (for example with `mkdir`), or
+`cargo-target.vhdx.mount-reference` for an additional mount user. Then release
+only the acquired `.operation.lock`, retaining the job sentinel for the entire
+Cargo/supervise or mount-user lifetime, including gaps between child processes.
+Release that sentinel only after all its users stop. Existing sentinels,
+including stale or uncertain ones, fence detach/discard; inspect them explicitly
+instead of deleting them during a job. These are cooperative leases, not automatic
+discovery of every supervise run. Detach also refuses filesystem users found by
+`fuser` and unexpected mount locations; it never forces a busy unmount.
+The helper holds the same `.operation.lock` throughout its mutations, so job
+acquisition and destructive detach/discard cannot race. An interrupted operation
+or job acquisition can leave this lease behind; investigate it before reuse.
+
+```powershell
+# Stop all users, release their sentinels, and review each plan first:
+python scripts/mars-wsl-scratch-vhd.py detach @scratch
+python scripts/mars-wsl-scratch-vhd.py detach @scratch --apply
+python scripts/mars-wsl-scratch-vhd.py discard @scratch
+python scripts/mars-wsl-scratch-vhd.py discard @scratch --apply
+```
+
+`status` reads file/allocated bytes versus the cap, marker/lease state, and
+read-only `Get-VHD` attachment state. It never starts WSL: an attached disk's
+guest mount state is reported as unknown rather than inferred, and missing
+probe privileges/cmdlets report unknown. `status` and `plan` do not accept
+`--apply`; other subcommands default to plans. Discard requires verified identity
+and an already detached disk; run detach first. Root distro `ext4.vhdx`, links,
+unknown identities, and capacity mismatches are refused.
+
+## Runtime session and control state
+
 For a selected managed Codex account, the existing `catalogs` row reports
 `fetched_at`, `client_version`, and the resolved trusted executable's version.
 A mismatch warns with `client_version_status=stale_or_mismatched`; missing
@@ -137,24 +253,25 @@ above. The delegated-scope CI script is for
 ephemeral GitHub-hosted runners only. Do not enable lingering or start a user
 manager as an install step.
 
-Unverified: this repository does not document a `wsl.conf` stanza. The guest
-must already be running systemd with `user@<uid>.service`.
+The guest must already be running systemd with `user@<uid>.service`; the
+automount stanza above does not enable it.
 
 Reviewed `machine-global.json` (version 1).
 `state_root` and the runtime root are distinct owner-private `0700`
-directories. The runtime root is a canonical directory inside `/run/user/<uid>`.
+directories. Verify the persistent Linux mount at `/srv/mars-state` first.
+The runtime root is a canonical directory inside `/run/user/<uid>`.
 The config file is mode `0600`.
 
 ```bash
 install -d -m 0700 "$base" \
-  "$base/state" \
+  /srv/mars-state/maco \
   "$base/runtime"
 ```
 
 ```json
 {
   "version": 1,
-  "state_root": "/run/user/UID/maco-e2e/state",
+  "state_root": "/srv/mars-state/maco",
   "roots": [
     {
       "id": "runtime",
@@ -166,6 +283,8 @@ install -d -m 0700 "$base" \
 }
 ```
 For a new shared state domain, write this object once to `$base/machine-global.json`.
+Keep an exact persistent copy with the established Linux control state so it
+can be restored after the transient runtime directory disappears.
 When reusing a state root, copy the config that established it byte-for-byte
 (`install -m 0600 /path/to/established/machine-global.json "$base/machine-global.json"`).
 Do not reserialize it: durable state binds the exact config bytes, including
