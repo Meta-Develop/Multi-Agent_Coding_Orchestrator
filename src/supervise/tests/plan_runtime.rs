@@ -2794,6 +2794,7 @@ fn coordinated_task_file(temp: &std::path::Path, paths: &[&str]) -> std::path::P
 }
 
 fn assert_unbounded_coordinated_baseline(document: &serde_json::Value, expected_workers: usize) {
+    assert_eq!(document["max_gate_corrections"], 2);
     let assignments = document["assignments"].as_array().expect("assignments");
     assert_eq!(assignments.len(), 1);
     let parent = &assignments[0];
@@ -2828,6 +2829,7 @@ fn per_coordinator_bound_keeps_two_workstreams_in_one_coordinator() {
     write_per_coordinator_bound_policy(&repo);
     let bounded =
         supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan with the bound");
+    assert_eq!(bounded["max_gate_corrections"], 2);
     assert_eq!(bounded["assignments"], unbounded["assignments"]);
     assert_eq!(
         bounded["assignment_schedule"],
@@ -2856,6 +2858,7 @@ fn per_coordinator_bound_nests_four_workstreams_under_a_planning_root() {
 
     let document =
         supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan nested tree");
+    assert_eq!(document["max_gate_corrections"], 2);
     let assignments = document["assignments"].as_array().expect("assignments");
     assert_eq!(assignments.len(), 3);
     let root = &assignments[0];
