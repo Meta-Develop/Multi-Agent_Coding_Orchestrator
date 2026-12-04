@@ -18,6 +18,26 @@ const ROLLING_CAUSE: &str =
     "workspace rolling budget ledger is unavailable or corrupt: workspace rolling budget journal is corrupt or unavailable";
 
 #[test]
+fn concurrent_budget_cli_fixtures_seed_without_catalog_lock_collisions() -> Result<()> {
+    let start = std::sync::Barrier::new(2);
+    let fixtures = std::thread::scope(|scope| {
+        let handles = ["concurrent-first", "concurrent-second"].map(|case| {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                BudgetCliFixture::seed(case)
+            })
+        });
+        handles.map(|handle| handle.join().expect("budget CLI fixture thread panicked"))
+    });
+    let [first, second] = fixtures;
+    let first = first?;
+    let second = second?;
+    assert_ne!(first.first_record()?, second.first_record()?);
+    Ok(())
+}
+
+#[test]
 fn unreadable_authenticated_rolling_budget_record_fails_closed_with_named_cli_cause() -> Result<()>
 {
     let fixture = BudgetCliFixture::seed("unreadable")?;
