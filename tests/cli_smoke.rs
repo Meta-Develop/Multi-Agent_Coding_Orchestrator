@@ -3,7 +3,7 @@ mod support;
 use anyhow::{Context, Result};
 use git2::{Oid, Repository, Signature};
 #[cfg(target_os = "linux")]
-use multi_agent_coding_orchestrator::{orchestrator::RunId, sync_store::SyncStore};
+use multi_agent_runtime_system::{orchestrator::RunId, sync_store::SyncStore};
 use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -25,12 +25,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_maco");
 const MACHINE_GLOBAL_CONFIG_ENV: &str = "MACO_MACHINE_GLOBAL_CONFIG";
 const MACHINE_GLOBAL_RUNTIME_ROOT_ID_ENV: &str = "MACO_MACHINE_GLOBAL_RUNTIME_ROOT_ID";
 
-fn recorded_cli_version_text() -> String {
+fn recorded_cli_version_text(name: &str) -> String {
     let package_version = env!("CARGO_PKG_VERSION");
     let source_revision = env!("MACO_SOURCE_REVISION");
     let source_state = env!("MACO_SOURCE_STATE");
     format!(
-        "maco {package_version}\n\
+        "{name} {package_version}\n\
          package_version={package_version}\n\
          source_revision={source_revision}\n\
          source_state={source_state}\n"
@@ -126,6 +126,7 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
 ) -> Result<()> {
     for subcommand in [
         "init",
+        "doctor",
         "repo",
         "state",
         "worktree",
@@ -171,7 +172,7 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
     assert!(help.status.success());
     let help_stdout = String::from_utf8(help.stdout).context("decode top-level help")?;
     assert!(
-        help_stdout.contains("Usage: maco <COMMAND>"),
+        help_stdout.contains("Usage: maco [OPTIONS] <COMMAND>"),
         "{help_stdout}"
     );
     for guidance in [
@@ -186,9 +187,216 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
     Ok(())
 }
 
+const DOCTOR_CHECK_IDS: [&str; 11] = [
+    "platform",
+    "repository",
+    "runtime_executable",
+    "containment_helpers",
+    "delegated_cgroup",
+    "runtime_directory",
+    "runtime_contract",
+    "live_qualification",
+    "authentication",
+    "catalogs",
+    "launch_configuration",
+];
+
+const DOCTOR_STORAGE_IDS: [&str; 10] = [
+    "wsl_environment",
+    "repository_mount",
+    "worktree_mount",
+    "drvfs_permissions",
+    "repo_state_location",
+    "filesystem_capabilities",
+    "wsl_root_budget",
+    "lingering_footprints",
+    "worktree_interop",
+    "build_output_location",
+];
+
+fn init_doctor_repo() -> Result<TempDir> {
+    let repo_dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .context("create doctor repository directory")?;
+    Repository::init(repo_dir.path()).context("init doctor git repository")?;
+    Ok(repo_dir)
+}
+
+fn run_doctor(repo_path: &Path, json: bool) -> Result<Output> {
+    let mut command = cli_without_machine_global_bindings();
+    command.arg("doctor").arg("--repo").arg(repo_path);
+    if json {
+        command.arg("--json");
+    }
+    command.output().context("run maco doctor")
+}
+
+fn parse_doctor_json(output: &Output) -> Result<Value> {
+    let stdout = String::from_utf8(output.stdout.clone()).context("decode doctor json report")?;
+    serde_json::from_str(&stdout).context("parse doctor json report as one object")
+}
+
+#[test]
+fn doctor_json_reports_the_eleven_rows_in_order() -> Result<()> {
+    let repo_dir = init_doctor_repo()?;
+    let output = run_doctor(repo_dir.path(), true)?;
+    let report = parse_doctor_json(&output)?;
+
+    let object = report
+        .as_object()
+        .context("doctor json report is not an object")?;
+    let mut top_level_keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    top_level_keys.sort_unstable();
+    assert_eq!(
+        top_level_keys,
+        [
+            "checks",
+            "has_failures",
+            "schema_version",
+            "scope",
+            "storage"
+        ]
+    );
+    assert_eq!(object["schema_version"], 2);
+    assert_eq!(object["scope"], "default_codex_host_prerequisites");
+    let has_failures = object["has_failures"]
+        .as_bool()
+        .context("has_failures is not a boolean")?;
+
+    let checks = object["checks"]
+        .as_array()
+        .context("checks is not an array")?;
+    assert_eq!(checks.len(), 11);
+    for (check, expected_id) in checks.iter().zip(DOCTOR_CHECK_IDS) {
+        let check_object = check.as_object().context("doctor check is not an object")?;
+        let mut keys: Vec<&str> = check_object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["id", "reason", "remedy", "status"]);
+        assert_eq!(check["id"], expected_id);
+        let status = check["status"]
+            .as_str()
+            .context("check status is not a string")?;
+        assert!(
+            matches!(status, "PASS" | "WARN" | "FAIL"),
+            "unexpected status {status}"
+        );
+    }
+    for check in checks.iter().skip(6) {
+        assert_eq!(check["status"], "WARN");
+    }
+    #[cfg(unix)]
+    assert_eq!(checks[1]["status"], "PASS");
+    #[cfg(not(unix))]
+    assert_eq!(checks[1]["status"], "FAIL");
+
+    let storage = &report["storage"];
+    assert!(storage["observations"].is_object());
+    let storage_checks = storage["checks"].as_array().context("storage checks")?;
+    assert_eq!(storage_checks.len(), 10);
+    for (row, id) in storage_checks.iter().zip(DOCTOR_STORAGE_IDS) {
+        assert_eq!(row["id"], id);
+        assert!(matches!(
+            row["status"].as_str(),
+            Some("PASS" | "WARN" | "FAIL")
+        ));
+        assert!(row["reason"].is_string());
+        assert!(row["remedy"].is_string());
+    }
+    assert_eq!(
+        storage["has_failures"],
+        storage_checks.iter().any(|c| c["status"] == "FAIL")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let footprints = &storage["observations"]["lingering_footprints"];
+        assert!(footprints["observed_bytes_lower_bound"].is_u64());
+        if footprints["completeness"] == "complete" {
+            assert_eq!(
+                footprints["total_bytes"],
+                footprints["observed_bytes_lower_bound"]
+            );
+        } else {
+            assert!(footprints["total_bytes"].is_null());
+            assert_eq!(storage_checks[7]["status"], "WARN");
+            assert!(storage_checks[7]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("total_bytes=unknown"));
+        }
+        for entry in footprints["entries"]
+            .as_array()
+            .context("footprint entries")?
+        {
+            if entry["completeness"] == "complete" {
+                assert_eq!(entry["total_bytes"], entry["observed_bytes_lower_bound"]);
+            } else {
+                assert!(entry["total_bytes"].is_null());
+            }
+        }
+    }
+
+    let any_fail = checks.iter().any(|check| check["status"] == "FAIL");
+    assert_eq!(
+        has_failures,
+        any_fail || report["storage"]["has_failures"] == true
+    );
+    assert_eq!(output.status.success(), !has_failures);
+    Ok(())
+}
+
+#[test]
+fn doctor_text_report_matches_the_json_rows() -> Result<()> {
+    let repo_dir = init_doctor_repo()?;
+    let json_output = run_doctor(repo_dir.path(), true)?;
+    let report = parse_doctor_json(&json_output)?;
+    let checks = report["checks"]
+        .as_array()
+        .context("checks is not an array")?
+        .clone();
+
+    let text_output = run_doctor(repo_dir.path(), false)?;
+    let text = String::from_utf8(text_output.stdout).context("decode doctor text report")?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 24, "{text}");
+    assert_eq!(lines[0], "default Codex host prerequisites");
+    for (line, check) in lines[1..=11].iter().zip(checks.iter()) {
+        let status = check["status"]
+            .as_str()
+            .context("check status is not a string")?;
+        let id = check["id"].as_str().context("check id is not a string")?;
+        let prefix = format!("{status} {id}: ");
+        assert!(
+            line.starts_with(&prefix),
+            "line {line:?} lacks prefix {prefix:?}"
+        );
+        assert!(line.contains("; remedy: "), "line {line:?} lacks remedy");
+    }
+    assert_eq!(lines[12], "storage and WSL diagnostics");
+    let storage_checks = report["storage"]["checks"]
+        .as_array()
+        .context("storage checks")?;
+    for ((line, row), id) in lines[13..23]
+        .iter()
+        .zip(storage_checks)
+        .zip(DOCTOR_STORAGE_IDS)
+    {
+        assert!(line.starts_with(&format!("{} {id}: ", row["status"].as_str().unwrap())));
+        assert!(line.contains("; remedy: "));
+    }
+    let failures = checks
+        .iter()
+        .chain(storage_checks)
+        .filter(|check| check["status"] == "FAIL")
+        .count();
+    assert_eq!(
+        lines[23],
+        format!("{failures} FAIL rows; readiness incomplete: WARN rows were not checked")
+    );
+    Ok(())
+}
+
 #[test]
 fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result<()> {
-    let version_text = recorded_cli_version_text();
+    let version_text = recorded_cli_version_text("maco");
     for flag in ["--version", "-V"] {
         let version = cli_without_machine_global_bindings()
             .arg(flag)
@@ -221,6 +429,41 @@ fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result
     assert_eq!(recorded.source_revision, env!("MACO_SOURCE_REVISION"));
     assert_eq!(recorded.source_state, env!("MACO_SOURCE_STATE"));
     assert_ne!(recorded.source_revision, head);
+    Ok(())
+}
+
+#[test]
+fn cli_binaries_report_their_own_names_and_shared_build_identity() -> Result<()> {
+    let unrelated = TempDir::new().context("create unrelated working directory")?;
+    for (binary, name) in [
+        (env!("CARGO_BIN_EXE_mars"), "mars"),
+        (env!("CARGO_BIN_EXE_maco"), "maco"),
+        (
+            env!("CARGO_BIN_EXE_multi-agent-runtime-system"),
+            "multi-agent-runtime-system",
+        ),
+    ] {
+        for flag in ["--version", "-V"] {
+            let output = Command::new(binary)
+                .current_dir(unrelated.path())
+                .arg(flag)
+                .output()
+                .with_context(|| format!("run {name} {flag}"))?;
+            assert!(output.status.success(), "{name} {flag}: {output:?}");
+            assert_eq!(
+                String::from_utf8(output.stdout)?,
+                recorded_cli_version_text(name)
+            );
+        }
+        let output = Command::new(binary).arg("--help").output()?;
+        assert!(output.status.success(), "{name} --help: {output:?}");
+        let help = String::from_utf8(output.stdout)?;
+        assert!(help.contains("Multi-Agent Runtime System"), "{help}");
+        assert!(
+            help.contains(&format!("Usage: {name} [OPTIONS] <COMMAND>")),
+            "{help}"
+        );
+    }
     Ok(())
 }
 
@@ -1111,7 +1354,7 @@ fn issue33_sha256sum(path: &Path) -> Result<String> {
 
 #[cfg(unix)]
 fn issue33_git_stdout(checkout: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = support::fixture_git::fixture_git()
         .arg("-C")
         .arg(checkout)
         .args(args)
@@ -2241,6 +2484,91 @@ fn run_success_json<const N: usize>(args: [&str; N]) -> Result<Value> {
     run_success_json_args(&args)
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_repo_map_allow_incomplete_reports_unreadable_directory() -> Result<()> {
+    support::require_containment!("cli_repo_map_allow_incomplete_reports_unreadable_directory");
+    // Root bypasses directory permissions, so the fixture cannot be built.
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let temp = TempDir::new().context("tempdir")?;
+    let repo_path = create_committed_repo(temp.path())?;
+    let locked = repo_path.join("locked");
+    fs::create_dir_all(&locked).context("create locked")?;
+    fs::write(locked.join("secret.txt"), "secret\n").context("write secret")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).context("chmod 000")?;
+
+    let incomplete_result = (|| -> Result<Value> {
+        let output = Command::new(BIN)
+            .args([
+                "repo",
+                "map",
+                "--repo",
+                repo_path.to_str().context("repo path utf8")?,
+                "--allow-incomplete",
+                "--json",
+            ])
+            .output()
+            .context("run maco repo map --allow-incomplete")?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "maco repo map --allow-incomplete failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        serde_json::from_slice(&output.stdout).context("parse json")
+    })()?;
+
+    assert_eq!(incomplete_result["complete"], false);
+    let warnings = incomplete_result["warnings"]
+        .as_array()
+        .context("warnings array")?;
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["path"], "locked");
+    assert_eq!(warnings[0]["category"], "permission_denied");
+    let entries = incomplete_result["entries"]
+        .as_array()
+        .context("entries array")?;
+    assert!(entries
+        .iter()
+        .any(|entry| entry["path"] == "locked" && entry["kind"] == "directory"));
+    assert!(entries.iter().any(|entry| entry["path"] == "README.md"));
+
+    let strict = Command::new(BIN)
+        .args([
+            "repo",
+            "map",
+            "--repo",
+            repo_path.to_str().context("repo path utf8")?,
+            "--json",
+        ])
+        .output()
+        .context("run maco repo map without --allow-incomplete")?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).context("chmod 755")?;
+    assert!(!strict.status.success());
+
+    let refused = Command::new(BIN)
+        .args([
+            "repo",
+            "map",
+            "--repo",
+            repo_path.to_str().context("repo path utf8")?,
+            "--allow-incomplete",
+            "--semantic",
+            "--json",
+        ])
+        .output()
+        .context("run maco repo map --allow-incomplete --semantic")?;
+    assert!(!refused.status.success());
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_stderr.contains("cannot be used with"),
+        "expected an argument conflict error: {refused_stderr}"
+    );
+    Ok(())
+}
+
 #[test]
 fn cli_orchestrate_run_refuses_dirty_primary_with_actionable_error() -> Result<()> {
     support::require_containment!(
@@ -2333,7 +2661,7 @@ fn assert_orchestration_failed_closed(summary: &Value) -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_agents_stop_emits_partial_report_before_failure() -> Result<()> {
-    use multi_agent_coding_orchestrator::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
+    use multi_agent_runtime_system::agent_lifecycle::{AgentLaunchMetadata, AgentRegistry};
 
     struct StopFixture(std::process::Child);
     impl Drop for StopFixture {

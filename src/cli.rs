@@ -54,7 +54,7 @@ use crate::{
         ForgeKind, IssuePublicationOptions, PrPublicationOptions, PrPublicationReport,
         PrPublicationStatus,
     },
-    repo_map::{self, RepoEntryKind, RepoMap},
+    repo_map::{self, IncompleteRepoMap, RepoEntryKind, RepoMap},
     repo_semantic::{self, SemanticRepoMap},
     review::{self, ReviewPrOptions, ReviewerConfig, ReviewerMode},
     safe_state::BoundedRegularReader,
@@ -121,17 +121,59 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
     "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
 
 #[derive(Debug, Parser)]
-#[command(name = "maco")]
-#[command(about = "Multi-Agent Coding Orchestrator")]
+#[command(about = "Multi-Agent Runtime System")]
 #[command(
     after_help = "Literal instructions: maco <instruction>\nUse maco -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: maco -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
 )]
 #[command(version = crate::build_identity::LONG_VERSION)]
 #[command(long_version = crate::build_identity::LONG_VERSION)]
-pub struct Cli {
+struct CliArgs {
+    /// Select the registered Rust repository-state root (not Python workbench state).
+    /// External runtime execution remains gated until all stores and confinement migrate.
+    #[arg(long, global = true, value_name = "REGISTERED_REPOSITORY_STATE_ROOT")]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
+
+/// Retain Clap's resolved arguments (including env values and nested options)
+/// so repository-state admission uses the same config/repository as dispatch.
+#[derive(Debug)]
+pub struct Cli {
+    state_dir: Option<PathBuf>,
+    command: Command,
+    matches: clap::ArgMatches,
+}
+
+impl CommandFactory for Cli {
+    fn command() -> clap::Command {
+        CliArgs::command()
+    }
+    fn command_for_update() -> clap::Command {
+        CliArgs::command_for_update()
+    }
+}
+
+impl clap::FromArgMatches for Cli {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> std::result::Result<Self, clap::Error> {
+        let args = CliArgs::from_arg_matches(matches)?;
+        Ok(Self {
+            state_dir: args.state_dir,
+            command: args.command,
+            matches: matches.clone(),
+        })
+    }
+
+    fn update_from_arg_matches(
+        &mut self,
+        matches: &clap::ArgMatches,
+    ) -> std::result::Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl Parser for Cli {}
 
 /// Routes a bare instruction into the existing supervised goal/spec entrypoint.
 ///
@@ -279,26 +321,7 @@ fn resolve_supervise_machine_global_binding(
 }
 
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
-    let config_home = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(value) if !value.is_empty() => {
-            let path = PathBuf::from(value);
-            if !path.is_absolute() {
-                bail!("XDG_CONFIG_HOME must be an absolute physical path");
-            }
-            path
-        }
-        _ => {
-            let home = std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .context("HOME must be set when XDG_CONFIG_HOME is absent")?;
-            let home = PathBuf::from(home);
-            if !home.is_absolute() {
-                bail!("HOME must be an absolute physical path");
-            }
-            home.join(".config")
-        }
-    };
-    Ok(config_home.join("maco").join("machine-global.json"))
+    crate::machine_global::repository_state_config_path()
 }
 
 fn select_literal_machine_global_runtime_root<'a>(
@@ -366,8 +389,11 @@ impl Cli {
     pub fn run(self) -> Result<()> {
         crate::git_repository::configure_libgit2_repository_extensions()
             .context("failed to configure supported Git repository extensions")?;
+        gate_repository_state_selection(&self.matches, self.state_dir.as_deref())?;
 
         match self.command {
+            Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
+            Command::RefreshCodexModels(args) => run_codex_model_refresh(args),
             Command::Init(args) => {
                 let info = WorktreeManager::init_repository(args.repo, &args.initial_branch)?;
                 print_repository_info(&info, args.json)
@@ -375,7 +401,7 @@ impl Cli {
             Command::Repo(command) => command.run(),
             Command::State(command) => command.run(),
             Command::Worktree(command) => command.run(),
-            Command::Merge(command) => command.run(),
+            Command::Merge(command) => command.run(self.state_dir.as_deref()),
             Command::Live(command) => command.run(),
             Command::Pr(command) => command.run(),
             Command::Issue(command) => command.run(),
@@ -383,7 +409,7 @@ impl Cli {
             Command::MachineGlobal(command) => command.run(),
             Command::Coord(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
-            Command::Supervise(command) => command.run(),
+            Command::Supervise(command) => command.run(self.state_dir.as_deref()),
             Command::Consult(command) => command.run(),
             Command::Inbox(command) => command.run(),
             Command::Scope(command) => command.run(),
@@ -393,7 +419,7 @@ impl Cli {
             Command::Agent(command) => command.run(),
             Command::Agents(command) => command.run(),
             Command::Llm(command) => command.run(),
-            Command::Evaluation(command) => command.run(),
+            Command::Evaluation(command) => command.run(self.state_dir.as_deref()),
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
@@ -401,8 +427,530 @@ impl Cli {
     }
 }
 
+fn gate_repository_state_selection(
+    matches: &clap::ArgMatches,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let mut command = Vec::new();
+    let mut leaf = matches;
+    while let Some((name, args)) = leaf.subcommand() {
+        command.push(name);
+        leaf = args;
+    }
+    // These commands do not require runtime admission. Doctor validates state
+    // through its own existing-only diagnostics. Help/version exit in Clap
+    // before admission; retired autopilot commands retain their own diagnostic.
+    if matches!(
+        command.as_slice(),
+        ["doctor"]
+            | ["repo", "map"]
+            | ["repo", "query", "symbol" | "path"]
+            | ["llm", ..]
+            | ["machine-global", ..]
+            | ["optimizer", ..]
+            | ["orchestrate", "validate"]
+            | ["eval-harness", ..]
+            | ["evaluation", "run" | "rescore"]
+            | ["supervise", "selection-preflight"]
+            | ["autopilot", "plan" | "run"]
+    ) {
+        return Ok(());
+    }
+    // Run, merge-arbitrate, and evaluation experiment run pure operand or
+    // preflight validation before opening repository state; each enforces
+    // repository-state admission before accessing repository or runner state.
+    if matches!(
+        command.as_slice(),
+        ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
+    ) {
+        return Ok(());
+    }
+    let path_arg = |id| {
+        leaf.try_get_one::<PathBuf>(id)
+            .ok()
+            .flatten()
+            .map(PathBuf::as_path)
+    };
+    let mut common_directories = Vec::new();
+    let mut discover_repo = |path: &Path| -> Result<()> {
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
+        Ok(())
+    };
+    if matches!(command.as_slice(), ["inbox", "workspace", ..]) {
+        let config = path_arg("config").context("inbox workspace configuration is missing")?;
+        for repo in inbox::load_workspace_repositories(config)? {
+            if repo.enabled {
+                discover_repo(&repo.path)?;
+            }
+        }
+    } else if matches!(command.as_slice(), ["scope", "serve"]) {
+        if let Some(workspace) = path_arg("workspace") {
+            for repo in inbox::load_workspace_repositories(workspace)? {
+                if repo.enabled {
+                    discover_repo(&repo.path)?;
+                }
+            }
+        }
+        let repositories = leaf.try_get_many::<PathBuf>("repositories").ok().flatten();
+        if let Some(repositories) = repositories {
+            for repo in repositories {
+                discover_repo(repo)?;
+            }
+        } else if path_arg("workspace").is_none() {
+            discover_repo(Path::new("."))?;
+        }
+    } else if let Some(workspace) = path_arg("workspace") {
+        for repository in crate::worktree::workspace_sweep_repositories(workspace)? {
+            discover_repo(&repository)?;
+        }
+    } else if !matches!(command.as_slice(), ["init"]) {
+        let hinted_repo = if matches!(command.as_slice(), ["orchestrate", "resume"]) {
+            path_arg("checkpoint_file").and_then(checkpoint_repository_hint_for_admission)
+        } else {
+            None
+        };
+        discover_repo(
+            path_arg("repo")
+                .or(hinted_repo.as_deref())
+                .or_else(|| path_arg("cwd"))
+                .unwrap_or(Path::new(".")),
+        )?;
+        if let Some(source) = path_arg("source_repo") {
+            discover_repo(source)?;
+        }
+    }
+    admit_repository_state_paths(
+        &command,
+        &common_directories,
+        path_arg("machine_global_config"),
+        path_arg("workspace"),
+        !matches!(command.as_slice(), ["scope", "serve"]),
+        requested,
+    )
+}
+
+fn admit_single_repository_state(
+    repo_path: &Path,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let repo = crate::git_repository::discover(repo_path)
+        .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
+    let common = std::fs::canonicalize(repo.commondir())?;
+    admit_repository_state_paths(
+        &["merge", "arbitrate"],
+        &[common],
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
+}
+
+fn admit_evaluation_repository_state(
+    repo_path: &Path,
+    source_repo: Option<&Path>,
+    machine_global_config: Option<&Path>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let mut common_directories = Vec::new();
+    for path in std::iter::once(repo_path).chain(source_repo) {
+        if let Ok(repo) = crate::git_repository::discover(path) {
+            common_directories.push(std::fs::canonicalize(repo.commondir())?);
+        }
+    }
+    admit_repository_state_paths(
+        &["evaluation", "experiment"],
+        &common_directories,
+        machine_global_config,
+        None,
+        false,
+        requested,
+    )
+}
+
+fn admit_repository_state_paths(
+    command: &[&str],
+    common_directories: &[PathBuf],
+    machine_global_config: Option<&Path>,
+    workspace: Option<&Path>,
+    check_workspace: bool,
+    requested: Option<&Path>,
+) -> Result<()> {
+    let selection = match machine_global_config {
+        Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
+        None => crate::machine_global::default_repository_state_selection()?,
+    };
+    if matches!(command, ["state", "migrate"]) {
+        // Migration owns its authenticated source preflight and pending-domain
+        // recovery. Runtime admission would reject the very legacy tree it is
+        // explicitly authorized to retire.
+        require_repository_state_selection(selection.as_ref(), requested)?;
+        return Ok(());
+    }
+    if migrated_control_command(command) {
+        require_repository_state_selection(selection.as_ref(), requested)?;
+        for common in common_directories {
+            let repo = crate::git_repository::open(common)?;
+            let effective = match &selection {
+                Some(selection) => Some(selection.clone()),
+                None => crate::repository_state::control_selection(common)?,
+            };
+            // Admission inspects only. Store writers establish a new binding;
+            // queries must never initialize or recover an absent namespace.
+            if effective
+                .as_ref()
+                .is_some_and(|selection| selection.root().is_some())
+            {
+                crate::repository_state::RepositoryStateContext::open_existing(
+                    &repo,
+                    effective.as_ref(),
+                )?;
+            } else {
+                crate::repository_state::ensure_legacy_allowed(common, effective.as_ref())?;
+            }
+        }
+        return Ok(());
+    }
+    require_repository_state_runtime(selection.as_ref(), requested)?;
+    for common in common_directories {
+        crate::repository_state::ensure_legacy_allowed(common, selection.as_ref())?;
+    }
+    if let Some(workspace) = workspace {
+        if check_workspace {
+            // Recheck the discovered scope after binding config, before dispatch.
+            crate::repository_state::ensure_legacy_workspace_allowed(
+                workspace,
+                selection.as_ref(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn require_repository_state_runtime(
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    require_repository_state_selection(selection, requested)?;
+    if selection.is_some_and(|s| s.root().is_some()) {
+        crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+            .require_runtime()?;
+    }
+    Ok(())
+}
+
+fn migrated_control_command(command: &[&str]) -> bool {
+    matches!(
+        command,
+        [
+            "sync",
+            "claim"
+                | "release"
+                | "release-agent"
+                | "owner"
+                | "status"
+                | "liveness"
+                | "heartbeat"
+                | "sweep"
+                | "takeover"
+                | "history"
+        ] | ["sync", "coordination", "status" | "observe"]
+            | [
+                "coord",
+                "preview" | "claim" | "release" | "release-agent" | "status"
+            ]
+            | ["repo", "megafile", "seed" | "query"]
+            | ["repo", "query", "risk"]
+            | ["agents", "list"]
+            | ["worktree", "list" | "pending"]
+    )
+}
+
+fn require_repository_state_selection(
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    requested: Option<&Path>,
+) -> Result<()> {
+    if requested.is_some() && !cfg!(target_os = "linux") {
+        bail!("external repository-state binding requires Linux mount and owner validation");
+    }
+    if let Some(requested) = requested {
+        selection.context("--state-dir requires an owner-controlled machine-global config with repository_state_root")?
+            .require_registered_root(requested)?;
+    }
+    Ok(())
+}
+
+fn checkpoint_repository_hint_for_admission(path: &Path) -> Option<PathBuf> {
+    // An untrusted locator is used only for read-only refusal. Resume retains
+    // responsibility for authenticating the complete checkpoint envelope.
+    let bytes = BoundedRegularReader::read_tree_no_follow(path, 64 * 1024).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let hint: crate::checkpoint_wire::LosslessPath =
+        serde_json::from_value(value.get("repository_hint")?.clone()).ok()?;
+    hint.to_path_buf().ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod repository_state_admission_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn every_explicit_machine_config_entrypoint_refuses_external_state_before_dispatch(
+    ) -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let config = fs::canonicalize(temp.path())?.join("machine-global.json");
+        let state = config.with_file_name("external");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: config.with_file_name("global"),
+                repository_state_root: Some(state.clone()),
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let repository = config.with_file_name("repository");
+        git2::Repository::init(&repository)?;
+        let workspace_config = config.with_file_name("workspace.json");
+        fs::write(
+            &workspace_config,
+            serde_json::to_vec(&serde_json::json!({
+                "repositories": [{ "id": "repository", "path": repository }]
+            }))?,
+        )?;
+        let source_repo = config.with_file_name("source-repository");
+        let source_git = git2::Repository::init(&source_repo)?;
+        fs::write(source_repo.join("README.md"), "evaluated source tree\n")?;
+        let commit_id = {
+            let mut index = source_git.index()?;
+            index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = source_git.find_tree(tree_id)?;
+            let signature = git2::Signature::now("Test", "test@example.com")?;
+            source_git.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])?
+        };
+        let base_commit = commit_id.to_string();
+        let manifest_path = config.with_file_name("manifest.json");
+        fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/model_mix_evaluation/experiment-manifest-v1.json"),
+            &manifest_path,
+        )?;
+        let plan_path = config.with_file_name("provider-plan.json");
+        fs::write(
+            &plan_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "task": "cli real-provider caller plan",
+                "max_depth": 2,
+                "max_child_assignments": 1,
+                "max_child_retries": 0,
+                "child_timeout_seconds": 10,
+                "assignments": [{
+                    "id": "docs-child",
+                    "phase": "execution",
+                    "assigned_paths": ["README.md"],
+                    "worker_assignments": [{"id": "worker-a", "assigned_paths": ["README.md"]}]
+                }]
+            }))?,
+        )?;
+        let runtime_bin = config.with_file_name("runtime-bin");
+        fs::write(&runtime_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o700))?;
+        let cases = [
+            vec![
+                "supervise",
+                "run",
+                "--literal-goal",
+                "task",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "supervise",
+                "re-audit",
+                "source",
+                "assignment",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "run",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "watch",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "workspace",
+                "run",
+                "--config",
+                "workspace.json",
+                "--run-id",
+                "run",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "inbox",
+                "workspace",
+                "watch",
+                "--config",
+                "workspace.json",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec!["worktree", "gc"],
+            vec!["worktree", "lifecycle"],
+            vec![
+                "merge",
+                "arbitrate",
+                "first",
+                "second",
+                "--arbiter-id",
+                "arbiter",
+                "--run-id",
+                "run",
+                "--validation-command",
+                "true",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+            vec![
+                "evaluation",
+                "experiment",
+                "manifest.json",
+                "--execute-held-out",
+                "--execution",
+                "real-provider",
+                "--allow-real-provider",
+                "--source-repo",
+                "source-repo",
+                "--base-commit",
+                "base-commit",
+                "--provider-plan",
+                "provider-plan",
+                "--runtime",
+                "codex",
+                "--runtime-bin",
+                "runtime-bin",
+                "--machine-global-runtime-root-id",
+                "runtime",
+            ],
+        ];
+        for case in cases {
+            let mut argv = vec![OsString::from("maco")];
+            argv.extend(case.iter().map(|arg| match *arg {
+                "workspace.json" => workspace_config.clone().into_os_string(),
+                "manifest.json" => manifest_path.clone().into_os_string(),
+                "source-repo" => source_repo.clone().into_os_string(),
+                "base-commit" => OsString::from(base_commit.as_str()),
+                "provider-plan" => plan_path.clone().into_os_string(),
+                "runtime-bin" => runtime_bin.clone().into_os_string(),
+                _ => OsString::from(*arg),
+            }));
+            if !case.starts_with(&["inbox", "workspace"]) {
+                argv.push("--repo".into());
+                argv.push(repository.clone().into_os_string());
+            }
+            argv.push("--machine-global-config".into());
+            argv.push(config.clone().into_os_string());
+            argv.push("--state-dir".into());
+            argv.push(state.clone().into_os_string());
+            let cli = Cli::try_parse_from(argv)?;
+            let admission = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref());
+            let deferred = case.starts_with(&["supervise", "run"])
+                || case.starts_with(&["merge", "arbitrate"])
+                || case.starts_with(&["evaluation", "experiment"]);
+            let result = if deferred {
+                admission?;
+                cli.run()
+            } else {
+                admission
+            };
+            let error = result
+                .err()
+                .context("external CLI entrypoint was admitted")?;
+            assert!(
+                error.to_string().contains("unsupported until PR-B2"),
+                "{case:?}: {error:#}"
+            );
+            assert!(!state.exists());
+            assert!(!repository.join(".maco").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_admission_does_not_load_configuration_or_open_state() -> Result<()> {
+        let cli = Cli::try_parse_from(["maco", "doctor", "--state-dir", "/not-opened"])?;
+        gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+    }
+
+    #[test]
+    fn supervise_missing_repository_precedes_explicit_config_errors() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(temp.path())?;
+        let cli = Cli::try_parse_from([
+            OsString::from("maco"),
+            OsString::from("supervise"),
+            OsString::from("run"),
+            OsString::from("--literal-goal"),
+            OsString::from("task"),
+            OsString::from("--repo"),
+            base.join("missing-repository").into_os_string(),
+            OsString::from("--machine-global-config"),
+            base.join("missing-config.json").into_os_string(),
+            OsString::from("--machine-global-runtime-root-id"),
+            OsString::from("runtime"),
+        ])?;
+        let error = cli.run().err().context("missing repository was admitted")?;
+        assert!(error.to_string().contains("failed to discover repository"));
+        assert!(!base.join("missing-repository").exists());
+        assert!(!base.join("missing-config.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_missing_workspace_precedes_state_selection() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let base = fs::canonicalize(temp.path())?;
+        let cli = Cli::try_parse_from([
+            OsString::from("maco"),
+            OsString::from("worktree"),
+            OsString::from("sweep"),
+            OsString::from("--workspace"),
+            base.join("missing-workspace").into_os_string(),
+            OsString::from("--state-dir"),
+            base.join("unregistered-state").into_os_string(),
+        ])?;
+        let error = gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+            .err()
+            .context("missing workspace was admitted")?;
+        assert!(error.to_string().contains("failed to resolve workspace"));
+        assert!(!base.join("missing-workspace").exists());
+        Ok(())
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Report read-only host prerequisites and managed catalog metadata.
+    Doctor(DoctorArgs),
+    /// Explicit catalog-only refresh for a complete managed account; no model turn.
+    RefreshCodexModels(CodexModelRefreshArgs),
     /// Initialize a Git repository for orchestrated agent work.
     Init(InitArgs),
     /// Inspect repository structure.
@@ -458,6 +1006,60 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Git checkout to inspect.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct CodexModelRefreshArgs {
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    #[arg(long)]
+    account_id: String,
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+}
+
+fn run_codex_model_refresh(args: CodexModelRefreshArgs) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        AgentRegistry::open(&args.repo)?.refuse_live_supervise_catalog_refresh()?;
+        let mut setup_args = vec![
+            "--repo".to_string(),
+            args.repo
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("repository must be UTF-8"))?,
+        ];
+        if let Some(data_dir) = args.data_dir {
+            setup_args.push("--data-dir".to_string());
+            setup_args.push(
+                data_dir
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("data directory must be UTF-8"))?,
+            );
+        }
+        setup_args.extend(["refresh-models".to_string(), args.account_id]);
+        let output =
+            coding_agent_manager_lib::providers::codex_cli::device_setup::run_trusted(&setup_args)
+                .map_err(|message| anyhow::anyhow!(message))?;
+        print!("{output}");
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = args;
+        bail!("managed catalog refresh requires Linux")
+    }
+}
+
+#[derive(Debug, Args)]
 struct InitArgs {
     /// Repository path to initialize.
     #[arg(long, default_value = ".")]
@@ -481,11 +1083,13 @@ impl StateCommand {
         match self.command {
             StateSubcommand::Migrate(args) => {
                 let use_default_options = !args.acknowledge_unauthenticated_claims_v1
-                    && args.expected_claims_v1_sha256.is_none();
+                    && args.expected_claims_v1_sha256.is_none()
+                    && args.worker_inbox_bindings.is_empty();
                 let options = state_migration::StateMigrationOptions {
                     acknowledge_unauthenticated_claims_v1: args
                         .acknowledge_unauthenticated_claims_v1,
                     expected_claims_v1_sha256: args.expected_claims_v1_sha256,
+                    worker_inbox_bindings: args.worker_inbox_bindings,
                 };
                 let report = if use_default_options {
                     state_migration::migrate_repository_state(args.repo, args.apply)?
@@ -520,6 +1124,10 @@ struct MigrateStateArgs {
     /// Independently computed lowercase SHA-256 of the exact checksum-less claims-v1 bytes.
     #[arg(long, value_name = "SHA256")]
     expected_claims_v1_sha256: Option<String>,
+    /// Original binding JSON for a pre-locator worker inbox; repeat for multiple inboxes.
+    /// The journal and tail anchor must authenticate with this exact binding.
+    #[arg(long = "worker-inbox-binding", value_name = "PATH")]
+    worker_inbox_bindings: Vec<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -538,6 +1146,9 @@ impl RepoCommand {
                 if args.semantic {
                     let map = repo_semantic::scan_repository(args.repo)?;
                     print_semantic_repo_map(&map, args.json)
+                } else if args.allow_incomplete {
+                    let map = repo_map::scan_repository_allowing_incomplete(args.repo)?;
+                    print_incomplete_repo_map(&map, args.json)
                 } else {
                     let map = repo_map::scan_repository(args.repo)?;
                     print_repo_map(&map, args.json)
@@ -811,6 +1422,9 @@ struct MapRepoArgs {
     /// Build a Rust semantic map instead of the coarse file map.
     #[arg(long)]
     semantic: bool,
+    /// Report unreadable directories as warnings instead of failing.
+    #[arg(long, conflicts_with = "semantic")]
+    allow_incomplete: bool,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -1059,8 +1673,8 @@ struct SuperviseCommand {
 }
 
 impl SuperviseCommand {
-    fn run(self) -> Result<()> {
-        run_supervise_command(self.command)
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
+        run_supervise_command(self.command, state_dir)
     }
 }
 
@@ -1074,7 +1688,7 @@ fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
     Err(error)
 }
 
-fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
+fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>) -> Result<()> {
     match command {
         SuperviseSubcommand::SelectionPreflight(args) => {
             let report = supervise::supervisor_selection_preflight_file(
@@ -1115,17 +1729,19 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                 objective_profile,
                 json,
             } = args;
-            let mut plan = match (task_file, from_goal) {
+            let (checked_plan, mut plan) = match (task_file, from_goal) {
                 (Some(task_file), None) => {
-                    match supervise::supervisor_plan_document_from_task_file(repo, task_file) {
-                        Ok(plan) => plan,
+                    match supervise::supervisor_plan_and_document_from_task_file(&repo, task_file) {
+                        Ok(loaded) => loaded,
                         Err(error) => return emit_supervisor_plan_error(error, json),
                     }
                 }
                 (None, Some(goal_file)) => {
                     let goal_spec = read_supervise_goal_file(&goal_file)?;
-                    match supervise::supervisor_plan_document_from_goal_spec(repo, "", &goal_spec) {
-                        Ok(plan) => plan,
+                    match supervise::supervisor_plan_and_document_from_goal_spec(
+                        &repo, "", &goal_spec,
+                    ) {
+                        Ok(loaded) => loaded,
                         Err(error) => return emit_supervisor_plan_error(error, json),
                     }
                 }
@@ -1133,6 +1749,18 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                     "supervise plan requires exactly one positional TASK_FILE or --from-goal <FILE>"
                 ),
             };
+            // Command entry only. Parse and validate stay independent of these
+            // conditions so sniff, queue reopen, and other loaders do not.
+            let discovered = match artifacts::discover_repo_root(&repo) {
+                Ok(root) => root,
+                Err(error) => return emit_supervisor_plan_error(error, json),
+            };
+            if let Err(error) = supervise::refuse_writable_plan_static_repository_conditions(
+                &checked_plan,
+                &discovered,
+            ) {
+                return emit_supervisor_plan_error(error, json);
+            }
             if let Some(objective_profile) = objective_profile {
                 plan.as_object_mut()
                     .context("normalized supervisor plan must be a JSON object")?
@@ -1163,6 +1791,16 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                     args.machine_global_config.clone(),
                     args.machine_global_runtime_root_id.clone(),
                 )?;
+            // Resolve the repository before loading explicit config contents,
+            // preserving the command's original missing-repository error.
+            let discovered_repo = artifacts::discover_repo_root(&args.repo)?;
+            let selection = crate::machine_global::repository_state_selection_for_config(
+                &machine_global_config,
+            )?;
+            require_repository_state_runtime(selection.as_ref(), state_dir)?;
+            let repository = crate::git_repository::open(&discovered_repo)?;
+            let common = std::fs::canonicalize(repository.commondir())?;
+            crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
             let quota_config = args.quota_config.clone();
             let prior_data = args.prior_data.clone();
             let rolling_quota = args.budget.rolling_quota();
@@ -1257,6 +1895,7 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                                 .max_concurrent_children
                                 .resolve(crate::process_runner::HostProcessCapacity::measured()),
                             objective_profile: args.objective_profile.as_deref(),
+                            codex_bin: args.runtime_bin.as_deref().unwrap_or(&args.codex_bin),
                         },
                     )?;
                     let decision_sha256 =
@@ -1382,6 +2021,7 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
                 runtime,
                 allow_dirty_primary: args.allow_dirty_primary,
                 allow_live_run_collision: args.force_live_run,
+                development_codex_network: args.development_codex_network,
                 admission_overrides,
                 budget_overrides,
                 budget_max_duration_seconds,
@@ -1539,6 +2179,15 @@ fn run_supervise_command(command: SuperviseSubcommand) -> Result<()> {
             }
             Ok(())
         }
+        SuperviseSubcommand::Feedback(args) => {
+            let report = supervise::supervise_feedback(supervise::FeedbackOptions {
+                repo: args.repo,
+                run_id: args.run_id,
+                forge: args.forge,
+                dry_run: args.dry_run,
+            })?;
+            print_feedback_report(&report, args.json)
+        }
         SuperviseSubcommand::Artifacts(command) => command.run(RunArtifactFamily::Supervise),
     }
 }
@@ -1551,7 +2200,8 @@ fn read_supervise_goal_file(goal_file: &Path) -> Result<String> {
 #[derive(Debug, Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum SuperviseSubcommand {
-    /// Execute a command or observe a native edit and append to the exact precreated Worker journal.
+    /// Execute a command or observe a native edit and append to the exact precreated Worker
+    /// journal.
     JournalAppend(WorkerJournalAppendArgs),
     /// Build a validated plan from a goal/spec, task file, or JSON supervisor plan.
     Plan(PlanSuperviseArgs),
@@ -1568,6 +2218,8 @@ enum SuperviseSubcommand {
     Resume(ResumeSuperviseArgs),
     /// Collect the durable supervisor final report.
     Collect(CollectSuperviseArgs),
+    /// File a redacted defect issue for a finished run that did not succeed.
+    Feedback(FeedbackSuperviseArgs),
     /// List, inspect, or prune durable run artifacts.
     Artifacts(ArtifactsCommand),
 }
@@ -1605,7 +2257,7 @@ struct WorkerJournalAppendArgs {
 
 #[derive(Debug, Args)]
 struct PlanSuperviseArgs {
-    /// Plain-text task/spec file or JSON supervisor plan file.
+    /// Plain-text task/spec, JSON supervisor plan, or typed bounded_code_change request file.
     #[arg(
         value_name = "TASK_FILE",
         required_unless_present = "from_goal",
@@ -1963,9 +2615,15 @@ struct RunSuperviseArgs {
     /// Codex-compatible executable to invoke. Ignored by the deterministic Fake runtime.
     #[arg(long, default_value = "codex")]
     codex_bin: PathBuf,
-    /// Selected runtime executable. Defaults to `--codex-bin` for Codex and the adapter default otherwise.
+    /// Selected runtime executable. Defaults to `--codex-bin` for Codex and the adapter default
+    /// otherwise.
     #[arg(long)]
     runtime_bin: Option<PathBuf>,
+    /// Enable the Codex named profile's network for this development invocation and its children.
+    /// Filesystem, approval, model, and delegation controls remain unchanged; omitted on resume
+    /// means off.
+    #[arg(long)]
+    development_codex_network: bool,
     /// Additional canonical executable for a distinct non-Fake runtime in this Linux supervise run.
     /// Requires a canonical absolute primary --runtime-bin; resume must match the frozen allowlist.
     #[arg(
@@ -1977,7 +2635,8 @@ struct RunSuperviseArgs {
     /// Runtime. Fake is deterministic in-process simulation and never executes Codex or publishes.
     #[arg(long, value_enum)]
     runtime: Option<supervise::SupervisorRuntime>,
-    /// Restrict selection and dispatch to this runtime; requires matching --runtime and an absolute --runtime-bin.
+    /// Restrict selection and dispatch to this runtime; requires matching --runtime and an absolute
+    /// --runtime-bin.
     #[arg(
         long,
         value_enum,
@@ -2074,7 +2733,8 @@ struct ReauditSuperviseArgs {
     /// Codex-compatible executable to invoke. Ignored by the deterministic Fake runtime.
     #[arg(long, default_value = "codex")]
     codex_bin: PathBuf,
-    /// Selected runtime executable. Defaults to `--codex-bin` for Codex and the adapter default otherwise.
+    /// Selected runtime executable. Defaults to `--codex-bin` for Codex and the adapter default
+    /// otherwise.
     #[arg(long)]
     runtime_bin: Option<PathBuf>,
     /// Runtime. Fake is deterministic in-process simulation and never publishes.
@@ -2128,6 +2788,25 @@ struct CollectSuperviseArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct FeedbackSuperviseArgs {
+    /// Finished supervise run id.
+    #[arg(long)]
+    run_id: String,
+    /// Repository path.
+    #[arg(long, default_value = ".")]
+    repo: PathBuf,
+    /// Issue forge. `fake` stays local; `github` uses the existing gh boundary.
+    #[arg(long, value_parser = parse_feedback_forge)]
+    forge: supervise::FeedbackForge,
+    /// Print the redacted title, body, and fingerprint without contacting a forge.
+    #[arg(long)]
+    dry_run: bool,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -2737,7 +3416,8 @@ struct RunWorkspaceInboxArgs {
     /// Codex-compatible executable to pass through to per-repository inbox runs.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
-    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot dispatch.
+    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot
+    /// dispatch.
     #[arg(long, requires = "machine_global_runtime_root_id")]
     machine_global_config: Option<PathBuf>,
     /// Reviewed root id whose canonical root must contain `/run/user/<uid>`.
@@ -2765,7 +3445,8 @@ struct WatchWorkspaceInboxArgs {
     /// Codex-compatible executable to pass through to per-repository inbox runs.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
-    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot dispatch.
+    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot
+    /// dispatch.
     #[arg(long, requires = "machine_global_runtime_root_id")]
     machine_global_config: Option<PathBuf>,
     /// Reviewed root id whose canonical root must contain `/run/user/<uid>`.
@@ -2787,7 +3468,8 @@ struct ScanInboxArgs {
     /// Enable real GitHub API reads through the local gh CLI.
     #[arg(long)]
     github: bool,
-    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or github_full.
+    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or
+    /// github_full.
     #[arg(long, value_parser = parse_inbox_permission_mode)]
     permission: Option<InboxPermissionMode>,
     /// Absolute operator-owned GitHub review policy file outside the source repository.
@@ -2815,7 +3497,8 @@ struct RunInboxArgs {
     /// Enable real GitHub API reads/comments and GitHub publication through gh.
     #[arg(long)]
     github: bool,
-    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or github_full.
+    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or
+    /// github_full.
     #[arg(long, value_parser = parse_inbox_permission_mode)]
     permission: Option<InboxPermissionMode>,
     /// Absolute operator-owned GitHub review policy file outside the source repository.
@@ -2826,7 +3509,8 @@ struct RunInboxArgs {
     codex_bin: Option<PathBuf>,
     #[command(flatten)]
     rolling_budget: InboxRollingBudgetArgs,
-    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot dispatch.
+    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot
+    /// dispatch.
     #[arg(long, requires = "machine_global_runtime_root_id")]
     machine_global_config: Option<PathBuf>,
     /// Reviewed root id whose canonical root must contain `/run/user/<uid>`.
@@ -2934,7 +3618,8 @@ struct WatchInboxArgs {
     /// Enable real GitHub API reads/comments and GitHub publication through gh.
     #[arg(long)]
     github: bool,
-    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or github_full.
+    /// Select inbox capabilities: fake, github_read, github_local, github_git, github_pr, or
+    /// github_full.
     #[arg(long, value_parser = parse_inbox_permission_mode)]
     permission: Option<InboxPermissionMode>,
     /// Absolute operator-owned GitHub review policy file outside the source repository.
@@ -2943,7 +3628,8 @@ struct WatchInboxArgs {
     /// Codex-compatible executable to invoke. Omit for deterministic local fake mode.
     #[arg(long)]
     codex_bin: Option<PathBuf>,
-    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot dispatch.
+    /// Exact reviewed config used to gate private runtime output-staging cleanup for item autopilot
+    /// dispatch.
     #[arg(long, requires = "machine_global_runtime_root_id")]
     machine_global_config: Option<PathBuf>,
     /// Reviewed root id whose canonical root must contain `/run/user/<uid>`.
@@ -3421,10 +4107,12 @@ impl AgentsCommand {
     fn run(self) -> Result<()> {
         match self.command {
             AgentsSubcommand::List(args) => {
-                let registry = AgentRegistry::open(args.repo)?;
-                let processes = registry.list(&AgentListFilter {
-                    run_id: args.run_id,
-                })?;
+                let processes = AgentRegistry::query_list(
+                    args.repo,
+                    &AgentListFilter {
+                        run_id: args.run_id,
+                    },
+                )?;
                 print_agent_processes(&processes, args.json)
             }
             AgentsSubcommand::Stop(args) => {
@@ -3505,7 +4193,8 @@ impl WorktreeCommand {
     fn run(self) -> Result<()> {
         match self.command {
             WorktreeSubcommand::Create(args) => {
-                let manager = WorktreeManager::new(args.repo);
+                let manager =
+                    WorktreeManager::new(args.repo).with_relative_paths(args.relative_paths);
                 let o2_default = args
                     .o2_launch_retention_defaults
                     .then(crate::worktree::o2_launch_worktree_retention_defaults);
@@ -3690,7 +4379,7 @@ impl WorktreeCommand {
             }
             WorktreeSubcommand::List(args) => {
                 let manager = WorktreeManager::new(args.repo);
-                let records = manager.list()?;
+                let records = manager.query_list()?;
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&records)?);
                 } else if records.is_empty() {
@@ -3779,18 +4468,15 @@ impl SyncCommand {
                 print_claims(&released, args.json, "No claims released.")
             }
             SyncSubcommand::Owner(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let report = store.owner_of(args.path)?;
+                let report = SyncStore::query_owner(args.repo, args.path)?;
                 print_owner_report(&report, args.json)
             }
             SyncSubcommand::Status(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let claims = store.status_snapshot()?;
+                let claims = SyncStore::query_status(args.repo)?;
                 print_claim_statuses(&claims, args.json)
             }
             SyncSubcommand::Liveness(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let claims = store.liveness_snapshot()?;
+                let claims = SyncStore::query_liveness(args.repo)?;
                 print_claim_liveness(&claims, args.json)
             }
             SyncSubcommand::Heartbeat(args) => {
@@ -3838,8 +4524,7 @@ impl SyncCommand {
                 print_claim_telemetry_outcome(&outcome, args.json)
             }
             SyncSubcommand::History(args) => {
-                let store = SyncStore::open(args.repo)?;
-                let history = store.supersession_history()?;
+                let history = SyncStore::query_history(args.repo)?;
                 print_query_report(&history, args.json)
             }
             SyncSubcommand::Coordination(command) => command.run(),
@@ -4008,7 +4693,8 @@ struct ClaimTimingArgs {
     /// Desired heartbeat interval in seconds. Must be paired with --stale-after-seconds.
     #[arg(long, requires = "stale_after_seconds")]
     heartbeat_interval_seconds: Option<u64>,
-    /// Age in seconds at which a claim becomes stale. Must be paired with --heartbeat-interval-seconds.
+    /// Age in seconds at which a claim becomes stale. Must be paired with
+    /// --heartbeat-interval-seconds.
     #[arg(long, requires = "heartbeat_interval_seconds")]
     stale_after_seconds: Option<u64>,
 }
@@ -4544,8 +5230,8 @@ impl CoordCommand {
         match self.command {
             CoordSubcommand::Preview(args) => {
                 let json = args.json;
-                let store = SemanticIntentStore::open(&args.repo)?;
-                let report = store.preview(args.into_request())?;
+                let repo = args.repo.clone();
+                let report = SemanticIntentStore::query_preview(repo, args.into_request())?;
                 print_semantic_coordination_report(&report, json)
             }
             CoordSubcommand::Claim(args) => {
@@ -4572,8 +5258,7 @@ impl CoordCommand {
                 print_query_report(&released, args.json)
             }
             CoordSubcommand::Status(args) => {
-                let store = SemanticIntentStore::open(args.repo)?;
-                let intents = store.status()?;
+                let intents = SemanticIntentStore::query_status(args.repo)?;
                 print_query_report(&intents, args.json)
             }
         }
@@ -4744,7 +5429,7 @@ struct EvaluationCommand {
 }
 
 impl EvaluationCommand {
-    fn run(self) -> Result<()> {
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
         match self.command {
             EvaluationSubcommand::Run(args) => run_evaluation_command(args),
             EvaluationSubcommand::Rescore(args) => run_evaluation_rescore_command(
@@ -4758,7 +5443,9 @@ impl EvaluationCommand {
                 args.repo,
                 args.json,
             ),
-            EvaluationSubcommand::Experiment(args) => run_evaluation_experiment_command(args),
+            EvaluationSubcommand::Experiment(args) => {
+                run_evaluation_experiment_command(args, state_dir)
+            }
         }
     }
 }
@@ -4844,26 +5531,32 @@ struct RunExperimentArgs {
     /// Owns retained artifacts with --execute-held-out; never the evaluated source repository.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Requested mode; deterministic-fake is the default. real-provider requires the full opt-in tuple.
+    /// Requested mode; deterministic-fake is the default. real-provider requires the full opt-in
+    /// tuple.
     #[arg(
         long,
         default_value = "deterministic-fake",
         value_parser = parse_evaluation_execution
     )]
     execution: crate::evaluation::EvaluationExecution,
-    /// Acknowledge real-provider execution; required with --execution real-provider and the rest of the tuple.
+    /// Acknowledge real-provider execution; required with --execution real-provider and the rest of
+    /// the tuple.
     #[arg(long)]
     allow_real_provider: bool,
-    /// Explicitly execute declared local argv in contained candidate copies and retain bound observations.
+    /// Explicitly execute declared local argv in contained candidate copies and retain bound
+    /// observations.
     #[arg(long)]
     execute_held_out: bool,
-    /// Evaluated Git repository for held-out baselines. Requires --execute-held-out and --base-commit.
+    /// Evaluated Git repository for held-out baselines. Requires --execute-held-out and
+    /// --base-commit.
     #[arg(long, value_name = "PATH")]
     source_repo: Option<PathBuf>,
-    /// Full 40-character commit object name in --source-repo. Requires --execute-held-out and --source-repo.
+    /// Full 40-character commit object name in --source-repo. Requires --execute-held-out and
+    /// --source-repo.
     #[arg(long, value_name = "FULL_OID")]
     base_commit: Option<String>,
-    /// Operator-owned supervisor plan outside the evaluated source repository. Required with real-provider.
+    /// Operator-owned supervisor plan outside the evaluated source repository. Required with
+    /// real-provider.
     #[arg(long, value_name = "PATH")]
     provider_plan: Option<PathBuf>,
     /// Non-Fake runtime for real-provider held-out execution. Required with real-provider.
@@ -4883,10 +5576,12 @@ struct RunExperimentArgs {
     /// Dated selection priors and capability evidence inside --source-repo. Real-provider only.
     #[arg(long, value_name = "REPO_RELATIVE_FILE")]
     prior_data: Option<PathBuf>,
-    /// Exact reviewed machine-global config. Required with real-provider; never inferred from --source-repo.
+    /// Exact reviewed machine-global config. Required with real-provider; never inferred from
+    /// --source-repo.
     #[arg(long, value_name = "PATH")]
     machine_global_config: Option<PathBuf>,
-    /// Reviewed machine-global runtime root id. Required with real-provider; never inferred from --source-repo.
+    /// Reviewed machine-global runtime root id. Required with real-provider; never inferred from
+    /// --source-repo.
     #[arg(long)]
     machine_global_runtime_root_id: Option<String>,
     /// Emit machine-readable JSON.
@@ -4934,7 +5629,10 @@ fn resolve_held_out_explicit_source_cli(
     }
 }
 
-fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
+fn run_evaluation_experiment_command(
+    args: RunExperimentArgs,
+    state_dir: Option<&Path>,
+) -> Result<()> {
     if args.validate_only {
         if args.execute_held_out
             || args.allow_real_provider
@@ -4995,12 +5693,32 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         })?
     };
     if let Some(request) = real_provider {
-        let results = crate::evaluation::run_held_out_real_provider_experiment(
-            &manifest, request, &args.repo,
+        let source_repo = request.source.source_repo.clone();
+        let machine_global_config = request.machine_global_retention.config.clone();
+        let results = crate::evaluation::run_held_out_real_provider_experiment_with_admission(
+            &manifest,
+            request,
+            &args.repo,
+            || {
+                admit_evaluation_repository_state(
+                    &args.repo,
+                    Some(&source_repo),
+                    Some(&machine_global_config),
+                    state_dir,
+                )
+            },
         )?;
         return print_query_report(&results, args.json);
     }
     if args.execute_held_out {
+        admit_evaluation_repository_state(
+            &args.repo,
+            held_out_explicit_source_baseline
+                .as_ref()
+                .map(|baseline| baseline.source_repo.as_path()),
+            None,
+            state_dir,
+        )?;
         let results = crate::evaluation::run_experiment_with_held_out_and_source(
             &manifest,
             crate::evaluation::ExperimentRunRequest {
@@ -5012,6 +5730,7 @@ fn run_evaluation_experiment_command(args: RunExperimentArgs) -> Result<()> {
         )?;
         return print_query_report(&results, args.json);
     }
+    admit_evaluation_repository_state(&args.repo, None, None, state_dir)?;
     let results = crate::evaluation::run_fake_supervise_experiment(
         &manifest,
         crate::evaluation::ExperimentRunRequest {
@@ -5255,6 +5974,27 @@ fn expect_supervise_command(command: Command) -> SuperviseCommand {
 #[cfg(test)]
 mod cli_integration_tests {
     use super::*;
+    #[test]
+    fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
+        let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;
+        let Command::RefreshCodexModels(args) = parsed.command else {
+            panic!("expected catalog-only refresh");
+        };
+        assert_eq!(args.account_id, "work");
+        assert!(args.data_dir.is_none());
+        assert_eq!(args.repo, Path::new("."));
+        assert!(Cli::try_parse_from(["mars", "refresh-codex-models"]).is_err());
+        assert!(Cli::try_parse_from([
+            "mars",
+            "refresh-codex-models",
+            "--account-id",
+            "work",
+            "--model",
+            "gpt-6.2-sol"
+        ])
+        .is_err());
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     use std::fs;
 
@@ -5763,6 +6503,7 @@ mod cli_integration_tests {
         MachineGlobalConfig {
             version: 1,
             state_root: PathBuf::from("/state"),
+            repository_state_root: None,
             roots: roots
                 .iter()
                 .map(

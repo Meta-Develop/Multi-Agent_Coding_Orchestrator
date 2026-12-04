@@ -1,5 +1,6 @@
 """Deterministic offline app-server peer, executed only by Rust contained tests."""
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -42,7 +43,7 @@ send({"id": start["id"], "result": {
     "thread": {"id": thread}, "cwd": str(workspace), "model": params["model"],
     "reasoningEffort": json.loads(next(arg.split("=", 1)[1] for arg in sys.argv
                                      if arg.startswith("model_reasoning_effort="))),
-    "approvalPolicy": "on-request", "approvalsReviewer": "user",
+    "approvalPolicy": params["approvalPolicy"], "approvalsReviewer": "user",
     "activePermissionProfile": {"id": "maco_external_codex"}}})
 request = receive()
 assert request["method"] == "turn/start"
@@ -98,13 +99,37 @@ elif payload["mode"] == "worker":
     path = report["assigned_paths"][0]
     code = ("from pathlib import Path; p=Path(" + repr(path) + "); "
             "p.write_text(p.read_text() + " + repr(payload["edit"]) + ")")
+    if payload["case"] == "isolated-long-output":
+        code += "; print('captured Worker output\\n' * 768, end='')"
     argv = [sys.executable, "-c", code]
     item = {"id": "edit", "type": "commandExecution", "command": shlex.join(argv),
             "cwd": str(workspace), "status": "inProgress", "exitCode": None}
     event("item/started", item)
     before = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    observation = None
+    journal_cwd = str(workspace)
+    if "journal_head" in payload:
+        identity = workspace.stat()
+        observation = {"worktree": str(workspace),
+                       "worktree_identity": {"device": identity.st_dev, "file": identity.st_ino},
+                       "head_oid": payload["journal_head"], "phase": "started",
+                       "before": {}, "after": {}, "declared_paths": [path]}
+        if report["id"] == "worker":
+            observation.update(payload.get("journal_binding", {}))
+            journal_cwd = observation["worktree"]
+            if payload["case"] == "isolated-journal-identity":
+                observation["worktree_identity"]["file"] += 1
+            if payload["case"] == "isolated-journal-base":
+                observation["head_oid"] = "0" * 40
+        with open(payload["journal"], "a") as journal:
+            journal.write(json.dumps({"command": argv, "cwd": journal_cwd,
+                          "start_timestamp": before, "end_timestamp": before,
+                          "changed_paths": [], "observation": observation}) + "\n")
+            journal.flush()
+            os.fsync(journal.fileno())
     begin = time.monotonic()
-    result = subprocess.run(argv, cwd=workspace, check=True)
+    result = subprocess.run(argv, cwd=workspace, check=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
     if payload["case"] == "isolated-overlap":
         other = "src/other.rs" if path == "src/lib.rs" else "src/lib.rs"
         (workspace / other).write_text("overlapping candidate edit\n")
@@ -112,15 +137,21 @@ elif payload["mode"] == "worker":
         (workspace / "src/escape.rs").write_text("outside the Worker scope\n")
     elapsed = int((time.monotonic() - begin) * 1000)
     after = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    entry = {"command": argv, "cwd": journal_cwd,
+             "start_timestamp": before, "end_timestamp": after, "changed_paths": [path]}
+    if observation is not None:
+        source = workspace / path
+        material = (source.stat().st_mode & 0o111).to_bytes(4, "big") + source.read_bytes()
+        entry["observation"] = {**observation, "phase": "completed",
+                                "after": {path: hashlib.sha256(material).hexdigest()}}
     with open(payload["journal"], "a") as journal:
-        journal.write(json.dumps({"command": argv, "cwd": str(workspace),
-                      "start_timestamp": before, "end_timestamp": after,
-                      "changed_paths": [path]}) + "\n")
+        journal.write(json.dumps(entry) + "\n")
         journal.flush()
         os.fsync(journal.fileno())
-    report["commands_run"] = [{"command": argv, "cwd": str(workspace),
+    report["commands_run"] = [{"command": argv, "cwd": journal_cwd,
         "exit_code": result.returncode, "status": "succeeded", "timeout_seconds": 10,
-        "duration_ms": elapsed, "timed_out": False}]
+        "duration_ms": elapsed, "timed_out": False,
+        "stdout": result.stdout.decode(), "stderr": result.stderr.decode()}]
     report["files_changed"] = [path]
     report["validation_results"] = [{"name": "actual edit", "status": "succeeded",
         "command": argv, "message": "completed by the contained process"}]

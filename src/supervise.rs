@@ -256,11 +256,13 @@ pub(crate) fn live_quota_concurrency_bound(
 mod plan_api;
 pub use plan_api::*;
 mod assignment_shape;
+mod depth_record;
 pub use assignment_shape::{
     AssignmentDelegation, AssignmentEffects, AssignmentShapeDeclaration, ValidatedAssignmentShape,
 };
 mod assignment_executor;
 pub mod authored_checks;
+mod bounded_change;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
 pub mod remote_execution;
@@ -298,8 +300,10 @@ pub(crate) use follow_up_lease::{
 };
 
 mod repository;
+pub(crate) use repository::repository_dirty_paths;
 use repository::*;
 
+mod decision_shadow;
 mod scheduler;
 pub use scheduler::*;
 
@@ -342,7 +346,7 @@ pub(crate) use runtime_executables::{
     bind_resume as bind_frozen_runtime_executables_for_run, require_only_runtime_binding,
 };
 
-mod messaging_bridge;
+pub(crate) mod messaging_bridge;
 
 pub(crate) mod cam_authority_child_env;
 
@@ -439,6 +443,11 @@ pub(crate) fn bind_injected_supervisor_parent_acceptance_for_test<'a>(
 mod plan_validation;
 use plan_validation::*;
 
+mod vibe_worker;
+#[cfg(test)]
+#[path = "supervise/vibe_worker_tests.rs"]
+mod vibe_worker_tests;
+
 mod dispatch;
 pub(crate) mod operator_pricing;
 mod pricing_provenance;
@@ -457,6 +466,7 @@ mod journal_command;
 use journal::*;
 
 mod checkpoint;
+pub(crate) use checkpoint::validate_supervisor_checkpoint_migration;
 use checkpoint::*;
 
 mod acceptance;
@@ -465,6 +475,7 @@ use acceptance::*;
 use researcher::*;
 
 mod helper_inventory;
+mod operator_evidence;
 mod reporting;
 mod target_containment;
 #[cfg(all(test, target_os = "linux"))]
@@ -485,6 +496,19 @@ pub(crate) use reporting::command_record_from_external;
 
 mod schema_artifacts;
 use schema_artifacts::*;
+
+mod beta_feedback;
+pub use beta_feedback::{
+    supervise_feedback, FeedbackForge, FeedbackOptions, FeedbackReason, FeedbackReport,
+};
+
+fn read_finished_supervisor_report(
+    repo: &Path,
+    run_id: &RunId,
+    run_dir: &Path,
+) -> Result<Option<SupervisorFinalReport>> {
+    schema_artifacts::read_finalized_supervisor_report(repo, run_id, run_dir)
+}
 
 /// Persists the normalized plan and admits the durable messaging session descriptor before
 /// scheduler dispatch. Live broker journals remain in the authenticated state namespace, not the
@@ -549,6 +573,9 @@ const DEFAULT_MAX_CHILD_ASSIGNMENTS: usize = 4;
 const DEFAULT_MAX_CHILD_RETRIES: u8 = 0;
 const MAX_CHILD_RETRIES_LIMIT: u8 = 2;
 const DEFAULT_MAX_GATE_CORRECTIONS: u8 = 0;
+/// Gate corrections allowed by plans that MACO generates from a goal or spec (#1093).
+/// Hand-authored plan documents keep `DEFAULT_MAX_GATE_CORRECTIONS`.
+const GENERATED_PLAN_MAX_GATE_CORRECTIONS: u8 = 2;
 const MAX_GATE_CORRECTIONS_LIMIT: u8 = 4;
 const MAX_EVIDENCE_ONLY_REAUDITS: u8 = 2;
 pub(crate) const MAX_LICENSED_BREAKAGE_DEPENDENTS: usize = 16;
@@ -710,6 +737,9 @@ pub struct SupervisorRunOptions {
     pub run_id: RunId,
     pub parent_node: Option<String>,
     pub codex_bin: PathBuf,
+    /// Explicit per-invocation development opt-in for the Codex named profile's network.
+    /// Never inferred from a plan, ambient environment, or a previous run.
+    pub development_codex_network: bool,
     pub runtime: SupervisorRuntime,
     pub allow_dirty_primary: bool,
     /// Launch-only override for a live same-repository supervise/autopilot
@@ -899,6 +929,7 @@ pub(crate) fn default_stacked_uncorrelated_review_lenses() -> Vec<ReviewLensConf
     let model_backend = || ReviewLensBackendConfig::Model {
         backend_id: "automatic".to_string(),
         model: "automatic".to_string(),
+        model_provider: None,
         reasoning_effort: None,
     };
     vec![
@@ -1357,7 +1388,8 @@ pub(crate) fn admit_production_supervisor_catalog_preflight_grant(
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::DeepSeek => Ok(None),
+        | SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::Vibe => Ok(None),
     }
 }
 
@@ -1414,7 +1446,8 @@ impl RuntimeModelCatalog {
             | SupervisorRuntime::Cursor
             | SupervisorRuntime::ClaudeCode
             | SupervisorRuntime::GeminiCli
-            | SupervisorRuntime::DeepSeek => Ok(Self::OperatorDeclared),
+            | SupervisorRuntime::DeepSeek
+            | SupervisorRuntime::Vibe => Ok(Self::OperatorDeclared),
         }
     }
 
@@ -1700,6 +1733,14 @@ pub struct AssignmentRejectionReason {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct AssignmentLaneAbsence {
+    pub runtime: String,
+    pub code: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssignmentSelectionLedgerEntry {
     pub assignment_id: String,
     pub attempt: usize,
@@ -1718,6 +1759,9 @@ pub struct AssignmentSelectionLedgerEntry {
     pub catalog_revisions: Vec<crate::selection::CatalogRevisionProvenance>,
     #[serde(default)]
     pub rejected_candidates: Vec<AssignmentRejectedCandidate>,
+    /// Lanes the operator declared that this decision did not offer, with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_lanes: Vec<AssignmentLaneAbsence>,
     /// Exact local quota row used for the selected runtime. `None` is the legacy/no-config path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_evidence: Option<crate::selection::RuntimePoolState>,
@@ -2117,6 +2161,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
+    bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
@@ -3482,6 +3527,15 @@ pub struct SupervisorBreakerTrip {
     pub recovery_guidance: String,
 }
 
+/// Names a completed or failed record of the reporting Worker's bound execution
+/// journal by 1-based line and start_timestamp; MACO fills command from that record.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalRecordReference {
+    pub line: u64,
+    pub start_timestamp: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CommandRunRecord {
     pub command: Vec<String>,
@@ -3503,6 +3557,11 @@ pub struct CommandRunRecord {
     pub environment_preflight_results: Vec<EnvironmentPreflightResult>,
     #[serde(default)]
     pub environment_failures: Vec<EnvironmentFailure>,
+    /// Supervisor-owned resolution of this rejected attempt after a contained
+    /// retry of the same assignment succeeded. Original diagnostics stay intact.
+    /// Never accepted from a child report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_retry_recovered: Option<crate::external_agent::ProviderCapacityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3518,16 +3577,41 @@ pub struct CommandRunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_version_probe_evidence:
         Option<crate::external_agent::EnvironmentFixedVersionProbeEvidence>,
+    /// Names a completed or failed record of the reporting Worker's bound
+    /// execution journal by 1-based line and start_timestamp; MACO fills
+    /// command from that record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_record: Option<JournalRecordReference>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ValidationResult {
     pub name: String,
     pub status: ReviewStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_validation_command")]
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// A reported validation command is a JSON array of strings or a JSON string
+/// (#1096). A string is one argv element; a blank string is an empty command.
+/// `null` stays invalid, as the report schema requires. Serialization always writes an array.
+fn deserialize_validation_command<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Command {
+        Argv(Vec<String>),
+        Text(String),
+    }
+    Ok(match Command::deserialize(deserializer)? {
+        Command::Argv(argv) => argv,
+        Command::Text(text) if text.trim().is_empty() => Vec::new(),
+        Command::Text(text) => vec![text],
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -3567,6 +3651,7 @@ pub struct SupervisorStatusReport {
     pub final_report_path: PathBuf,
     pub final_report_exists: bool,
     pub lifecycle: SupervisorRunLifecycle,
+    pub operator_evidence: operator_evidence::OperatorEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_gate_denial: Option<GateDenial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3858,16 +3943,26 @@ pub(crate) fn resume_supervisor_plan_file_cascade_with_runner(
     let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
     let run_id = options.run_id.clone();
     let status = supervisor_status(&repo, run_id.clone())?;
+    if matches!(
+        status.lifecycle,
+        SupervisorRunLifecycle::Finalized
+            | SupervisorRunLifecycle::Resumable
+            | SupervisorRunLifecycle::Interrupted
+    ) {
+        plan_api::refuse_inbox_pr_repair_generic_resume(
+            &repo,
+            &run_id,
+            status.lifecycle == SupervisorRunLifecycle::Finalized,
+        )?;
+    }
     let source_report = match status.lifecycle {
         SupervisorRunLifecycle::Finalized => status
             .final_report
             .context("finalized injected cascade source report is missing")?,
-        SupervisorRunLifecycle::Resumable => {
+        SupervisorRunLifecycle::Resumable | SupervisorRunLifecycle::Interrupted => {
             plan_api::source_report_from_resume(resume_supervisor_run(&repo, run_id.clone())?)?
         }
-        SupervisorRunLifecycle::Active
-        | SupervisorRunLifecycle::Interrupted
-        | SupervisorRunLifecycle::Uncertain => {
+        SupervisorRunLifecycle::Active | SupervisorRunLifecycle::Uncertain => {
             bail!("injected cascade source is not safely finalized or finalization-resumable")
         }
     };
@@ -3983,12 +4078,14 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
         codex_parent_evidence: None,
         runtime_identity: None,
         fixed_version_probe_evidence: None,
+        journal_record: None,
     };
     let worker = WorkerReport {
         id: worker_id.to_string(),
@@ -4301,6 +4398,7 @@ struct ParentReviewAuditorPromptContext<'a> {
 
 struct ReviewLensAuditorPromptContext<'a> {
     assignment: &'a OrchestratorAssignment,
+    assignment_objective: &'a str,
     lens: &'a ReviewLensConfig,
     resolved_reasoning_effort: Option<&'a str>,
     request: &'a ReviewLensRequest,
@@ -4496,6 +4594,8 @@ pub(crate) struct WorkerJournalObservation {
     declared_paths: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -4517,8 +4617,9 @@ struct ChildAttemptHistory {
 }
 
 enum ChildAttemptCorrection {
-    StructuralReport,
-    Gate(GateDenial),
+    StructuralReport(Vec<String>),
+    Gate(GateDenial, Vec<Finding>),
+    ValidationGate(GateDenial, Vec<ValidationResult>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4636,10 +4737,12 @@ struct QuarantinedAssignmentAuthority {
 #[derive(Default)]
 struct AssignmentExecutionOutcome {
     command_records: Vec<CommandRunRecord>,
+    pending_capacity_retries: BTreeMap<(String, String, String), vibe_worker::PendingCapacityRetry>,
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     report: Option<OrchestratorReviewReport>,
     candidate_inspection: Option<SupervisorCandidateInspection>,
+    previous_materialized_head: Option<Oid>,
     findings: Vec<Finding>,
     claim_tokens: Vec<ClaimToken>,
     claimed_paths: Vec<PathBuf>,
@@ -4822,11 +4925,12 @@ impl GateCorrectionTracker {
             if active.denial.denial_id == denial.denial_id {
                 return Ok(());
             }
-            bail!(
-                "cannot replace active gate denial {} with {} before terminal disposition",
-                active.denial.denial_id.as_str(),
-                denial.denial_id.as_str()
-            );
+            self.finish(
+                GateCorrectionTerminalClass::Escalated,
+                artifacts,
+                entity_id,
+                parent_id,
+            )?;
         }
         record_gate_correction_event(
             artifacts,

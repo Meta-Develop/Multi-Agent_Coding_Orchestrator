@@ -28,13 +28,15 @@ lane-check s2 1200 'cargo test --locked --lib supervise::tests::budget::'
 | `supervise::assignment_execution::bound_parent_turn*` | `lib supervise-bound` |
 | `supervise::assignment_execution::decomposition_tests` | `lib supervise-decomposition` |
 | `supervise::assignment_execution::managed_parent_controller_tests` | `lib supervise-parent` |
+| `supervise::assignment_execution::nested_driver_tests`, `worker_dispatch_limits_tests`, `isolated_worker_evidence_tests`, `messaging_ipc_tests` | `lib supervise-nested-driver` |
 | Other assignment execution, except attached parent capture | `lib supervise-nested` |
 | Other `supervise`, including attached parent capture | `lib supervise-core` |
 | `supervise::tests::budget`, `prompts_gates` | `lib supervise-fixtures-budget` |
 | `supervise::tests::licensed_breakage` | `lib supervise-fixtures-licensed` |
-| `supervise::tests::plan_runtime`, `run_artifacts`, `qualification_handoff`, `reaudit` | `lib supervise-fixtures-runtime` |
+| `supervise::tests::plan_runtime`, `mixed_runtime`, `run_artifacts`, `qualification_handoff`, `reaudit` | `lib supervise-fixtures-runtime` |
 | Other `supervise::tests`, including new fixture modules | `lib supervise-fixtures` |
-| `external_agent` | `lib external-agent` |
+| `external_agent::vibe_tests`, `grok_worker_journal_binding_tests`, `worker_journal_append_binding_tests` | `lib external-agent-journal` |
+| Other `external_agent` | `lib external-agent` |
 | `worktree` | `lib worktree` |
 | Other library modules | `lib rest` |
 | `tests/merge_cli.rs`, `tests/pr_issue_cli.rs` | `non-lib merge` |
@@ -60,7 +62,7 @@ changes warrant all affected partitions, often the complete matrix.
 
 Doctests have a separate required execution because neither `--lib` nor explicit
 integration targets run them. The `supervise-decomposition` CI job runs them
-after its source-bound build and checks the full inventory against all thirteen
+after its source-bound build and checks the full inventory against all fifteen
 library shards, both integration shards and rustdoc. The check compares test
 occurrences, so repeated names in separate binaries remain distinct; explicit
 Criterion benchmarks are retained in addition to Cargo's default test set.
@@ -98,6 +100,21 @@ The test profile already disables debuginfo and retains debug assertions and
 overflow checks. Keep the default three test threads when comparing
 measurements; do not compare a warm test run with a cold build. Prefer a module
 filter for a focused edit and a complete shard for the corresponding review gate.
+
+The Linux `normal_intake_cursor_checks_bound_node_before_account_scoring` test
+requires the exact pinned Cursor vendor sources and is ignored by default. Set
+`MACO_CURSOR_PINNED_ROOT_FOR_TEST` to their `share/cursor-agent` directory when
+it differs from the test's default Nix store path, then run:
+
+```sh
+cargo test --locked --lib normal_intake_cursor_checks_bound_node_before_account_scoring -- --ignored
+```
+
+On CT101, use the `lane-check` wrapper above. This test only copies and hashes
+the pinned sources in a temporary package layout. Marker scripts stand in for
+the launcher and Node; neither is executed. It checks writable Node files and
+ancestors, qualification refusal before account observation, and selection of
+an eligible alternative.
 
 Repository script checks (also required when changing partition ownership):
 

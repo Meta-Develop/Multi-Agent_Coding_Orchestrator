@@ -2,7 +2,7 @@
 mod support;
 
 use anyhow::{Context, Result};
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     artifacts::{ArtifactRunReader, RunArtifactFamily},
     evaluation::{
         CommandObservationStatus, ExecutedExperimentResults, RealProviderExecutionObservation,
@@ -17,7 +17,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 struct ExecuteOptions<'a> {
     commands: Value,

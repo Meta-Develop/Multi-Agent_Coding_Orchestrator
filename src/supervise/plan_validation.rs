@@ -6,6 +6,62 @@ use crate::{
 };
 use std::path::Path;
 
+/// Check authored estimates against the same strictest plan/CLI limits used by dispatch.
+pub(super) fn validate_effective_run_budget_reservations(
+    plan: &SupervisorPlan,
+    budget: &SupervisorBudgetConfig,
+    cli_limits: RunBudgetLimits,
+    managed_worker_dispatch: bool,
+) -> Result<()> {
+    let limits = budget
+        .limits
+        .strictest(cli_limits)
+        .context("supervisor effective run_budget limits are invalid")?;
+    for (role, tokens) in &budget.role_token_reservations {
+        if *tokens == 0 {
+            bail!(
+                "run_budget.role_token_reservations.{} must be greater than zero",
+                role.as_str()
+            );
+        }
+    }
+    if !limits.has_any_ceiling() {
+        return Ok(());
+    }
+    // Selection also binds Supervisor and GateClassifier, but neither dispatches
+    // through the run budget. Parent review can dispatch an Auditor for any
+    // assignment. Nested workers reserve separately only in verified managed
+    // parent execution, not in simulations or in-place/evidence-only execution.
+    let mut roles = BTreeSet::new();
+    for assignment in &plan.assignments {
+        roles.insert(assignment.role);
+        roles.insert(AgentRole::Auditor);
+        // Licensed dependent failures generate ChildOrchestrator follow-ups,
+        // including when the breaking assignment itself is a direct Worker.
+        if assignment.phase == AssignmentPhase::Execution && assignment.licensed_breakage.is_some()
+        {
+            roles.insert(AgentRole::ChildOrchestrator);
+        }
+        if managed_worker_dispatch
+            && assignment.role == AgentRole::ChildOrchestrator
+            && assignment.phase == AssignmentPhase::Execution
+            && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+            && !assignment.worker_assignments.is_empty()
+        {
+            roles.insert(AgentRole::Worker);
+        }
+    }
+    for role in roles {
+        if !budget.role_token_reservations.contains_key(&role) {
+            bail!(
+                "effective token or cost ceilings (including CLI overrides) require a positive run_budget.role_token_reservations.{} entry",
+                role.as_str()
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_authored_check_metadata(
     plan: &SupervisorPlan,
     metadata: &AssignmentMetadata,
@@ -18,6 +74,13 @@ pub(super) fn validate_authored_check_metadata(
 
 pub(super) fn validate_assignment_phase_contract(plan: &SupervisorPlan) -> Result<()> {
     for assignment in &plan.assignments {
+        // An explicitly declared Vibe runtime is held to the Vibe admission
+        // contract before the phase skip, so a planning-phase or delegating
+        // Vibe assignment cannot slip through. An omitted runtime stays a
+        // no-op here: the Codex default is applied by the launch binder.
+        if let Some(runtime) = assignment.runtime {
+            super::vibe_worker::validate_assignment(assignment, runtime)?;
+        }
         if assignment.phase != AssignmentPhase::Planning {
             continue;
         }
@@ -294,14 +357,13 @@ pub(super) fn validate_supervisor_plan_in_repo(
         .limits
         .validate()
         .context("supervisor run_budget limits are invalid")?;
-    for (role, tokens) in &metadata.run_budget.role_token_reservations {
-        if *tokens == 0 {
-            bail!(
-                "run_budget.role_token_reservations.{} must be greater than zero",
-                role.as_str()
-            );
-        }
-    }
+    // Runtime admission determines whether nested Workers dispatch separately.
+    validate_effective_run_budget_reservations(
+        &plan,
+        &metadata.run_budget,
+        RunBudgetLimits::default(),
+        false,
+    )?;
     for (worker_id, limit) in &metadata.run_budget.worker_live_token_limits {
         let authored_worker = plan.assignments.iter().any(|assignment| {
             (assignment.role == AgentRole::Worker && assignment.id == *worker_id)
@@ -321,21 +383,6 @@ pub(super) fn validate_supervisor_plan_in_repo(
             bail!("worker_live_token_limits requires an authored Worker, hard token ceiling and limit >= its positive estimate: {worker_id}");
         }
     }
-    if metadata.run_budget.limits.has_any_ceiling() {
-        for role in [AgentRole::ChildOrchestrator, AgentRole::Auditor] {
-            if !metadata
-                .run_budget
-                .role_token_reservations
-                .contains_key(&role)
-            {
-                bail!(
-                    "run_budget with an enforcement ceiling requires a positive '{}' role_token_reservations entry",
-                    role.as_str()
-                );
-            }
-        }
-    }
-
     if plan.assignments.len() > plan.max_child_assignments {
         bail!(
             "supervisor plan has {} flattened child orchestrators but max_child_assignments is {}",
@@ -362,16 +409,6 @@ pub(super) fn validate_supervisor_plan_in_repo(
                     bail!(
                         "researcher '{}' cannot be a scheduling parent",
                         assignment.id
-                    );
-                }
-                if metadata.run_budget.limits.has_any_ceiling()
-                    && !metadata
-                        .run_budget
-                        .role_token_reservations
-                        .contains_key(&AgentRole::Researcher)
-                {
-                    bail!(
-                        "budgeted researcher requires a researcher role_token_reservations entry"
                     );
                 }
             }
@@ -528,6 +565,37 @@ pub(super) fn validate_supervisor_plan_in_repo(
     Ok((plan, metadata))
 }
 
+pub(super) fn plan_has_writable_worker_or_assignment(plan: &SupervisorPlan) -> bool {
+    plan.assignments.iter().any(|assignment| {
+        assignment.phase == AssignmentPhase::Execution
+            && (assignment.effective_role_category().may_write()
+                || assignment
+                    .worker_assignments
+                    .iter()
+                    .any(|worker| worker.effective_role_category().may_write()))
+    })
+}
+
+pub(super) fn refuse_writable_static_repository_conditions(repo: &Path) -> Result<()> {
+    let findings = crate::external_agent::static_repository_conditions(repo)
+        .context("failed to evaluate static repository conditions")?;
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let messages = findings
+        .into_iter()
+        .map(|finding| finding.message)
+        .collect::<Vec<_>>();
+    let mut error = anyhow::anyhow!(messages
+        .last()
+        .cloned()
+        .unwrap_or_else(|| "static repository condition failed".to_string()));
+    for message in messages.iter().rev().skip(1) {
+        error = error.context(message.clone());
+    }
+    Err(error.context("static repository conditions refuse this writable plan"))
+}
+
 /// Citations declared on assignments. Empty or omitted refs do not require a
 /// store and must not create one.
 pub(super) fn assignment_decision_refs(
@@ -583,6 +651,14 @@ fn validate_primary_worktree_execution_target(
     let Some(target) = metadata.execution_target.as_mut() else {
         return Ok(());
     };
+    for assignment in &plan.assignments {
+        if assignment.runtime == Some(SupervisorRuntime::Vibe) {
+            bail!(
+                "assignment '{}': Vibe requires a managed child worktree; execution_target.kind='primary_worktree' is not supported",
+                assignment.id
+            );
+        }
+    }
     let claim_paths = target.claim_paths_mut();
     if claim_paths.is_empty() || claim_paths.len() > MAX_PRIMARY_WORKTREE_CLAIM_PATHS {
         bail!(
@@ -667,6 +743,11 @@ fn validate_primary_worktree_execution_target(
     {
         bail!(
             "execution_target.kind='primary_worktree' does not support licensed breakage, evidence-only re-audit, or generated follow-up execution"
+        );
+    }
+    if !assignment.worker_assignments.is_empty() {
+        bail!(
+            "execution_target.kind='primary_worktree' does not support authored worker_assignments; MACO launches authored Workers only in managed worktrees through its managed parent route and never delegates their launch to the child"
         );
     }
     Ok(())

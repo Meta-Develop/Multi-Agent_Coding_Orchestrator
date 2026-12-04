@@ -20,3 +20,35 @@ The installed-app OAuth client used for Gemini CLI login is the client
 published by google-gemini/gemini-cli (Apache-2.0) in
 packages/core/src/code_assist/oauth2.ts. It is not the Antigravity
 Manager client.
+
+Account switcher and quota display
+Portions adapted from Orca v1.4.282 (9cc3ce4f5b974578bc39a907e20bb0e3631e7b3a),
+src/shared/agent-usage/display/usage-percentage-display.ts and the account
+switcher presentation in src/renderer/src/components/status-bar/accounts/.
+The saved-profile removal adapter follows the same version's official
+src/cli/specs/account.ts and src/cli/accounts/account-selection.ts contract.
+Removal confirmations describe its documented saved-credential and profile
+conversation-data effects; no upstream credential storage implementation is copied.
+https://github.com/stablyai/orca
+
+MIT License
+
+Copyright (c) 2026 Lovecast Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

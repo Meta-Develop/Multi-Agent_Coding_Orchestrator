@@ -28,9 +28,11 @@ const EXTERNAL_CODEX_PERMISSION_PROFILE: &str = "maco_external_codex";
 const STARTUP_INFORMATION_MAX_MESSAGES: usize = 8;
 const STARTUP_INFORMATION_MAX_BYTES: usize = 16 * 1024;
 const THREAD_STATUS_MAX_MESSAGES: usize = 32;
-const ACCOUNT_RATE_LIMIT_MAX_MESSAGES: usize = 64;
+const ACCOUNT_RATE_LIMIT_MAX_MESSAGES: usize = 4096;
 const ACCOUNT_UPDATE_MAX_MESSAGES: usize = 64;
-const MODERATION_METADATA_MAX_MESSAGES: usize = 64;
+const THREAD_STATE_NOTICE_MAX_MESSAGES: usize = 64;
+const MODERATION_METADATA_MAX_MESSAGES: usize = 4096;
+const WARNING_MAX_MESSAGES: usize = 64;
 const RETRY_NOTICE_MAX_MESSAGES: usize = 16;
 const RETRY_NOTICE_MAX_BYTES: usize = 16 * 1024;
 const WORKER_REQUEST_TOOL: &str = "maco_worker_request";
@@ -282,6 +284,9 @@ enum RetryErrorInfo {
         #[serde(rename = "turnKind")]
         turn_kind: RetryTurnKind,
     },
+    ModelNotFound,
+    PolicyCapacityUnavailable,
+    InferenceHookDenied,
     Other,
 }
 
@@ -347,7 +352,8 @@ struct AccountUpdatedParams {
     plan_type: Option<AccountPlanType>,
 }
 
-// Enumerations from 0.162.0's generated AccountUpdatedNotification schema.
+// Enumerations from the generated AccountUpdatedNotification schemas of
+// codex-cli 0.162.0 and 0.169.1.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum AccountAuthMode {
@@ -381,6 +387,8 @@ enum AccountPlanType {
     Edu,
     EduPlus,
     EduPro,
+    Sci,
+    SciPlus,
     Unknown,
 }
 
@@ -390,6 +398,122 @@ fn valid_account_updated(line: &[u8]) -> bool {
             serde_json::from_slice::<AccountUpdated>(line),
             Ok(AccountUpdated { method, .. }) if method == "account/updated"
         )
+}
+
+// codex-cli 0.169.1 defines the thread/readState/changed and
+// thread/section/changed notifications. They are retained in raw capture only
+// and are never used as model, usage, read, or completion evidence.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadReadStateChanged {
+    method: String,
+    params: ThreadReadStateChangedParams,
+    #[serde(default, rename = "emittedAtMs")]
+    emitted_at_ms: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadReadStateChangedParams {
+    thread_id: String,
+    read_state: ThreadReadState,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadReadState {
+    revision: String,
+    #[serde(default)]
+    first_unread: Option<ThreadFirstUnread>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum ThreadFirstUnread {
+    ThreadStart,
+    Turn {
+        #[serde(rename = "turnId")]
+        turn_id: String,
+    },
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThreadSectionChanged {
+    method: String,
+    params: ThreadSectionChangedParams,
+    #[serde(default, rename = "emittedAtMs")]
+    emitted_at_ms: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThreadSectionChangedParams {
+    thread_id: String,
+    section_id: Option<String>,
+}
+
+// Serde cannot enforce deny_unknown_fields on the buffered content of an
+// internally tagged enum, so the raw firstUnread keys are checked here.
+fn valid_thread_first_unread(value: &Value) -> bool {
+    let Value::Object(map) = value else {
+        return matches!(value, Value::Null);
+    };
+    match map.get("type").and_then(Value::as_str) {
+        Some("threadStart") => map.len() == 1,
+        Some("turn") => {
+            map.len() == 2
+                && map
+                    .get("turnId")
+                    .is_some_and(|turn_id| turn_id.as_str().is_some_and(|s| !s.is_empty()))
+        }
+        _ => false,
+    }
+}
+
+fn valid_thread_state_notice(line: &[u8]) -> bool {
+    if line.len() > STARTUP_INFORMATION_MAX_BYTES {
+        return false;
+    }
+    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    match message.get("method").and_then(Value::as_str) {
+        Some("thread/readState/changed") => matches!(
+            serde_json::from_slice::<ThreadReadStateChanged>(line),
+            Ok(notice) if notice.method == "thread/readState/changed"
+                && !notice.params.thread_id.is_empty()
+                && !notice.params.read_state.revision.is_empty()
+                && message
+                    .pointer("/params/readState/firstUnread")
+                    .is_none_or(valid_thread_first_unread)
+                && notice
+                    .params
+                    .read_state
+                    .first_unread
+                    .as_ref()
+                    .is_none_or(|first| match first {
+                        ThreadFirstUnread::ThreadStart => true,
+                        ThreadFirstUnread::Turn { turn_id } => !turn_id.is_empty(),
+                    })
+        ),
+        Some("thread/section/changed") => {
+            message
+                .pointer("/params")
+                .is_some_and(|params| params.get("sectionId").is_some())
+                && matches!(
+                    serde_json::from_slice::<ThreadSectionChanged>(line),
+                    Ok(notice) if notice.method == "thread/section/changed"
+                        && !notice.params.thread_id.is_empty()
+                        && notice
+                            .params
+                            .section_id
+                            .as_ref()
+                            .is_none_or(|section_id| !section_id.is_empty())
+                )
+        }
+        _ => false,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -780,15 +904,35 @@ impl AppServerLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppServerApprovalPolicy {
+    OnRequest,
+    Never,
+}
+
+impl AppServerApprovalPolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OnRequest => "on-request",
+            Self::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppServerTurn {
     pub(crate) cwd: String,
     pub(crate) permission_profile: String,
+    pub(crate) approval_policy: AppServerApprovalPolicy,
     pub(crate) prompt: String,
     pub(crate) model: Option<String>,
     /// Selected Auditor requirement; other roles keep their existing qualification path.
     pub(crate) minimum_effort: Option<String>,
     pub(crate) output_schema: Option<Value>,
+    /// Requests a proactive ChatGPT token refresh (`account/read` with
+    /// `refreshToken: true`) before `thread/start`; set only when this
+    /// invocation's auth lease claimed the single-flight refresh (#1039).
+    pub(crate) refresh_account: bool,
 }
 
 impl AppServerTurn {
@@ -1417,6 +1561,7 @@ struct ProtocolState {
     server_request_ids: BTreeSet<RequestId>,
     resolved_server_request_ids: BTreeSet<RequestId>,
     account_update_notices: usize,
+    thread_state_notices: usize,
     next_request_id: u64,
     command_snapshot: Option<CommandExecutionSnapshot>,
 }
@@ -1438,6 +1583,7 @@ impl ProtocolState {
             server_request_ids: BTreeSet::new(),
             resolved_server_request_ids: BTreeSet::new(),
             account_update_notices: 0,
+            thread_state_notices: 0,
             next_request_id: 1,
             command_snapshot: None,
         })
@@ -1534,8 +1680,10 @@ impl ProtocolState {
                     message: "retry notification is malformed or oversized".to_string(),
                 });
             }
-            if matches!(phase, "thread/start" | "turn/start" | "turn")
-                && message.get("method").and_then(Value::as_str) == Some("account/updated")
+            if matches!(
+                phase,
+                "account/read" | "thread/start" | "turn/start" | "turn"
+            ) && message.get("method").and_then(Value::as_str) == Some("account/updated")
             {
                 self.account_update_notices += 1;
                 if !valid_account_updated(&line)
@@ -1544,6 +1692,25 @@ impl ProtocolState {
                     return Err(AppServerError::Malformed {
                         phase,
                         message: "account update notification is malformed or exceeded its bound"
+                            .to_string(),
+                    });
+                }
+                continue;
+            }
+            if matches!(
+                phase,
+                "account/read" | "thread/start" | "turn/start" | "turn"
+            ) && matches!(
+                message.get("method").and_then(Value::as_str),
+                Some("thread/readState/changed") | Some("thread/section/changed")
+            ) {
+                self.thread_state_notices += 1;
+                if !valid_thread_state_notice(&line)
+                    || self.thread_state_notices > THREAD_STATE_NOTICE_MAX_MESSAGES
+                {
+                    return Err(AppServerError::Malformed {
+                        phase,
+                        message: "thread state notification is malformed or exceeded its bound"
                             .to_string(),
                     });
                 }
@@ -1579,7 +1746,7 @@ impl ProtocolState {
                         .to_string(),
                 });
             }
-            if phase == "thread/start"
+            if matches!(phase, "account/read" | "thread/start")
                 && is_startup_information(&message)
                 && !valid_startup_information(&line)
             {
@@ -1808,7 +1975,12 @@ where
                 },
                 "capabilities": {
                     "experimentalApi": true,
-                    "optOutNotificationMethods": []
+                    // Terminal agentMessage/fileChange items retain text and patches.
+                    // Keep command output, lifecycle, approval and usage notifications.
+                    "optOutNotificationMethods": [
+                        "item/agentMessage/delta",
+                        "turn/diff/updated"
+                    ]
                 }
             }
         }),
@@ -1822,6 +1994,31 @@ where
         None,
     )?;
     state.send(transport, &json!({"method": "initialized"}))?;
+    if turn.refresh_account {
+        // This invocation's auth lease claimed the proactive single-flight refresh (#1039).
+        // Codex rotates the staged ChatGPT tokens; the lease writes them back afterwards.
+        // A refused refresh leaves the still-valid access token in use.
+        let account_read_id = state.allocate_request_id()?;
+        state.send(
+            transport,
+            &json!({
+                "id": account_read_id.to_value(),
+                "method": "account/read",
+                "params": {"refreshToken": true}
+            }),
+        )?;
+        match wait_for_response(
+            &mut state,
+            transport,
+            &account_read_id,
+            "account/read",
+            &cancelled,
+            None,
+        ) {
+            Ok(_) | Err(AppServerError::Remote { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
 
     // An empty environment selection disables execution access. Select only the
     // local environment; the fixed permission profile and outer systemd scope
@@ -1834,7 +2031,10 @@ where
     let thread_start_id = state.allocate_request_id()?;
     let mut thread_params = Map::from_iter([
         ("cwd".to_string(), Value::from(turn.cwd.clone())),
-        ("approvalPolicy".to_string(), Value::from("on-request")),
+        (
+            "approvalPolicy".to_string(),
+            Value::from(turn.approval_policy.as_str()),
+        ),
         // Production routes every surfaced request through the client-owned MACO callback.
         // Upstream auto_review remains experiment-only evidence because it does not review
         // actions already allowed inside the active sandbox.
@@ -1880,7 +2080,7 @@ where
     require_exact_text(
         &thread_response,
         &["result", "approvalPolicy"],
-        "on-request",
+        turn.approval_policy.as_str(),
         "thread/start",
     )?;
     require_exact_text(
@@ -1972,7 +2172,10 @@ where
             "input".to_string(),
             json!([{"type": "text", "text": turn.prompt, "text_elements": []}]),
         ),
-        ("approvalPolicy".to_string(), Value::from("on-request")),
+        (
+            "approvalPolicy".to_string(),
+            Value::from(turn.approval_policy.as_str()),
+        ),
         ("approvalsReviewer".to_string(), Value::from("user")),
         (
             "permissions".to_string(),
@@ -2055,7 +2258,7 @@ where
     let mut startup_information_count = 0;
     let message = loop {
         let message = state.receive(transport, phase, cancelled)?;
-        if phase == "thread/start" && is_startup_information(&message) {
+        if matches!(phase, "account/read" | "thread/start") && is_startup_information(&message) {
             // receive validated the original envelope, including absence of any request id,
             // result/error, unknown or duplicate fields. These notices confer no authority.
             startup_information_count += 1;
@@ -2392,6 +2595,7 @@ where
     let mut turn_started_seen = false;
     let mut account_rate_limit_notices = 0usize;
     let mut moderation_metadata_notices = 0usize;
+    let mut warning_notices = 0usize;
     let mut token_usage = None;
     let mut cache_write_tokens = 0;
     let mut reroute_message = None;
@@ -3207,6 +3411,37 @@ where
                                 .to_string(),
                     });
                 }
+                if message
+                    .pointer("/params/turn/status")
+                    .and_then(Value::as_str)
+                    == Some("completed")
+                {
+                    if let Some(turn_items) = message
+                        .pointer("/params/turn/items")
+                        .and_then(Value::as_array)
+                    {
+                        let listed_item_ids = turn_items
+                            .iter()
+                            .filter_map(|item| item.get("id").and_then(Value::as_str))
+                            .collect::<BTreeSet<_>>();
+                        let abandoned_item_ids = active_items
+                            .iter()
+                            .filter(|(item_id, item)| {
+                                matches!(item.item_type.as_str(), "agentMessage" | "reasoning")
+                                    && !listed_item_ids.contains(item_id.as_str())
+                            })
+                            .map(|(item_id, _)| item_id.clone())
+                            .collect::<Vec<_>>();
+                        for item_id in abandoned_item_ids {
+                            let item_type = active_items.remove(&item_id).unwrap().item_type;
+                            tracing::warn!(
+                                item_id = %item_id,
+                                item_type = %item_type,
+                                "app-server turn completed with an abandoned text item"
+                            );
+                        }
+                    }
+                }
                 if !active_items.is_empty() || !active_reviews.is_empty() {
                     return Err(AppServerError::Unexpected {
                         phase: "turn/completed",
@@ -3411,6 +3646,25 @@ where
                         phase: "turn/moderationMetadata",
                         message: "moderation metadata notifications exceeded their bound"
                             .to_string(),
+                    });
+                }
+            }
+            "warning" => {
+                if object.contains_key("id") {
+                    return Err(AppServerError::Unexpected {
+                        phase: "warning",
+                        message: "warning must be a notification without an id".to_string(),
+                    });
+                }
+                required_map_text(params, "message", "warning")?;
+                if params.get("threadId").is_some_and(|id| !id.is_null()) {
+                    require_exact_text(&message, &["params", "threadId"], thread_id, "warning")?;
+                }
+                warning_notices += 1;
+                if warning_notices > WARNING_MAX_MESSAGES {
+                    return Err(AppServerError::Malformed {
+                        phase: "warning",
+                        message: "warning notifications exceeded their bound".to_string(),
                     });
                 }
             }
@@ -3705,9 +3959,14 @@ fn is_bounded_progress_notification(method: &str) -> bool {
             | "item/agentMessage/delta"
             | "item/plan/delta"
             | "item/reasoning/summaryTextDelta"
+            | "item/reasoning/summaryPartAdded"
             | "item/reasoning/textDelta"
             | "item/commandExecution/outputDelta"
+            | "item/commandExecution/terminalInteraction"
             | "item/fileChange/outputDelta"
+            | "item/fileChange/patchUpdated"
+            | "item/mcpToolCall/progress"
+            | "thread/compacted"
     )
 }
 
@@ -3921,10 +4180,62 @@ mod tests {
         AppServerTurn {
             cwd: "/workspace".to_string(),
             permission_profile: "maco_external_codex".to_string(),
+            approval_policy: AppServerApprovalPolicy::OnRequest,
             prompt: "perform the bounded task".to_string(),
             model: None,
+            refresh_account: false,
             minimum_effort: None,
             output_schema: None,
+        }
+    }
+
+    #[test]
+    fn approval_policy_outside_managed_worker_sends_and_requires_on_request() {
+        for with_worker_requests in [false, true] {
+            for echoed_policy in ["on-request", "never"] {
+                let mut messages = command_observation_messages();
+                messages[1]["result"]["approvalPolicy"] = json!(echoed_policy);
+                let mut transport = FakeTransport::from_values(messages);
+                let mut worker_requests = |_: &Value| panic!("no Worker request expected");
+                let result = run_app_server_turn_with_worker_requests(
+                    &mut transport,
+                    &test_turn(),
+                    AppServerLimits::default(),
+                    &mut |_: ApprovalRequest| panic!("no approval expected"),
+                    if with_worker_requests {
+                        Some(&mut worker_requests)
+                    } else {
+                        None
+                    },
+                    || false,
+                );
+                let thread_start = transport
+                    .sent
+                    .iter()
+                    .find(|value| value["method"] == "thread/start")
+                    .unwrap();
+                assert_eq!(thread_start["params"]["approvalPolicy"], "on-request");
+                assert_eq!(thread_start["params"]["approvalsReviewer"], "user");
+                let turn_start = transport
+                    .sent
+                    .iter()
+                    .find(|value| value["method"] == "turn/start");
+                if echoed_policy == "on-request" {
+                    assert_eq!(result.unwrap().status, TurnTerminalStatus::Completed);
+                    let turn_start = turn_start.unwrap();
+                    assert_eq!(turn_start["params"]["approvalPolicy"], "on-request");
+                    assert_eq!(turn_start["params"]["approvalsReviewer"], "user");
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(AppServerError::Unexpected {
+                            phase: "thread/start",
+                            ..
+                        })
+                    ));
+                    assert!(turn_start.is_none());
+                }
+            }
         }
     }
 
@@ -3957,6 +4268,210 @@ mod tests {
             },
             || false,
         )
+    }
+
+    #[test]
+    fn initialize_opt_out_preserves_terminal_evidence_and_unsuppressed_wire_bytes() {
+        // Model the upstream connection filter before delivery, never prune a
+        // captured transcript. Also replay a producer that ignores the capability.
+        struct OptOutFixture {
+            inner: FakeTransport,
+            honor_opt_out: bool,
+            opted_out: Vec<String>,
+            emitted: Vec<Vec<u8>>,
+            suppressed: usize,
+        }
+
+        impl JsonLineTransport for OptOutFixture {
+            fn receive(
+                &mut self,
+                wait: Duration,
+                max_line_bytes: usize,
+                destination: &mut Vec<u8>,
+            ) -> Result<TransportRead, String> {
+                loop {
+                    let read = self.inner.receive(wait, max_line_bytes, destination)?;
+                    if read != TransportRead::Line {
+                        return Ok(read);
+                    }
+                    let message: Value = serde_json::from_slice(destination).unwrap();
+                    if self.honor_opt_out
+                        && self.opted_out.iter().any(|method| {
+                            message.get("method").and_then(Value::as_str) == Some(method.as_str())
+                        })
+                    {
+                        assert!(message.get("id").is_none(), "only notifications");
+                        self.suppressed += 1;
+                        continue;
+                    }
+                    self.emitted.push(destination.clone());
+                    return Ok(read);
+                }
+            }
+
+            fn send(&mut self, line: &[u8]) -> Result<(), String> {
+                let message: Value = serde_json::from_slice(line).unwrap();
+                if message["method"] == "initialize" {
+                    let methods = &message["params"]["capabilities"]["optOutNotificationMethods"];
+                    assert_eq!(
+                        methods,
+                        &json!(["item/agentMessage/delta", "turn/diff/updated"])
+                    );
+                    self.opted_out = serde_json::from_value(methods.clone()).unwrap();
+                }
+                self.inner.send(line)
+            }
+        }
+
+        let mut lines: Vec<Vec<u8>> = CODEX_0162_WORKER_TURN
+            .lines()
+            .map(|line| line.as_bytes().to_vec())
+            .collect();
+        let mut commands = Vec::new();
+        for mut message in captured_0162_values(include_str!(
+            "../tests/fixtures/codex-0.162.0/researcher-commands.jsonl"
+        )) {
+            // The captured commands belong to another turn; correlate this
+            // controlled replay without changing their command/output payloads.
+            message["params"]["threadId"] = json!("thread-1");
+            message["params"]["turnId"] = json!("turn-1");
+            commands.push(serde_json::to_vec(&message).unwrap());
+            if message["method"] == "item/started" {
+                // These bytes deliberately occur only in streamed output. They
+                // must survive even when a terminal aggregate omits them.
+                for delta in ["stdout-only\n", "stderr-only\n"] {
+                    commands.push(
+                        serde_json::to_vec(&json!({
+                            "method": "item/commandExecution/outputDelta",
+                            "params": {
+                                "threadId": "thread-1", "turnId": "turn-1",
+                                "itemId": message["params"]["item"]["id"], "delta": delta
+                            }
+                        }))
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+        let terminal = lines
+            .iter()
+            .position(|line| {
+                serde_json::from_slice::<Value>(line).unwrap()["method"] == "turn/completed"
+            })
+            .unwrap();
+        let values = captured_0162_values(CODEX_0162_WORKER_TURN);
+        let patch = values
+            .iter()
+            .find(|value| {
+                value["method"] == "item/completed"
+                    && value["params"]["item"]["type"] == "fileChange"
+            })
+            .unwrap()["params"]["item"]["changes"][0]["diff"]
+            .clone();
+        for _ in 0..16 {
+            commands.push(
+                serde_json::to_vec(&json!({
+                    "method": "turn/diff/updated",
+                    "params": {"threadId": "thread-1", "turnId": "turn-1", "diff": patch}
+                }))
+                .unwrap(),
+            );
+        }
+        lines.splice(terminal..terminal, commands);
+        let mut baseline: Option<AppServerOutcome> = None;
+        for honor_opt_out in [false, true] {
+            let expected: Vec<Vec<u8>> = lines
+                .iter()
+                .filter(|line| {
+                    let message: Value = serde_json::from_slice(line).unwrap();
+                    !honor_opt_out
+                        || !matches!(
+                            message["method"].as_str(),
+                            Some("item/agentMessage/delta" | "turn/diff/updated")
+                        )
+                })
+                .cloned()
+                .collect();
+            let mut transport = OptOutFixture {
+                inner: FakeTransport {
+                    incoming: lines.iter().rev().cloned().map(ReaderEvent::Line).collect(),
+                    ..FakeTransport::default()
+                },
+                honor_opt_out,
+                opted_out: Vec::new(),
+                emitted: Vec::new(),
+                suppressed: 0,
+            };
+            let mut turn = test_turn();
+            turn.model = Some("gpt-6.1-sol".to_string());
+            turn.minimum_effort = Some("xhigh".to_string());
+            let outcome = run_app_server_turn(
+                &mut transport,
+                &turn,
+                AppServerLimits::default(),
+                &mut |request: ApprovalRequest| {
+                    assert_eq!(request.kind, ApprovalKind::FileChange);
+                    Ok(ApprovalReview::accept())
+                },
+                || false,
+            )
+            .expect("terminal evidence is independent of redundant progress");
+            assert_eq!(transport.emitted, expected);
+            assert!(transport.inner.incoming.is_empty());
+            assert_eq!(outcome.messages_received, expected.len());
+            assert_eq!(
+                outcome.bytes_received,
+                expected.iter().map(Vec::len).sum::<usize>()
+            );
+            assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+            assert_eq!(outcome.command_execution_evidence.observations.len(), 2);
+            assert!(outcome.command_execution_evidence.observations.iter().all(
+                |observation| matches!(observation, CommandExecutionObservation::Complete { .. })
+            ));
+            assert!(outcome.final_message.is_some());
+            assert!(outcome.token_usage.is_some());
+            if let Some(baseline) = &baseline {
+                assert!(
+                    transport.suppressed > 16,
+                    "captured message deltas plus diffs"
+                );
+                assert_eq!(
+                    outcome.command_execution_evidence,
+                    baseline.command_execution_evidence
+                );
+                assert_eq!(outcome.item_outcomes, baseline.item_outcomes);
+                assert_eq!(outcome.final_message, baseline.final_message);
+                assert_eq!(outcome.token_usage, baseline.token_usage);
+                assert_eq!(outcome.resolved_model, baseline.resolved_model);
+                assert_eq!(outcome.resolved_effort, baseline.resolved_effort);
+            } else {
+                assert_eq!(transport.suppressed, 0);
+                baseline = Some(outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_notification_opt_out_stops_at_initialize_without_retry() {
+        let mut transport = FakeTransport::from_values(vec![json!({
+            "id": 1,
+            "error": {"code": -32602, "message": "optOutNotificationMethods unsupported"}
+        })]);
+        let error = run_app_server_turn(
+            &mut transport,
+            &test_turn(),
+            AppServerLimits::default(),
+            &mut |_: ApprovalRequest| panic!("initialization grants no approval"),
+            || false,
+        )
+        .expect_err("unsupported initialization must remain a failure");
+        assert!(matches!(
+            error,
+            AppServerError::Remote { phase: "initialize", message }
+                if message.contains("optOutNotificationMethods unsupported")
+        ));
+        assert_eq!(transport.sent.len(), 1, "no retry or thread launch");
+        assert_eq!(transport.sent[0]["method"], "initialize");
     }
 
     #[test]
@@ -4168,6 +4683,83 @@ mod tests {
         }
     }
 
+    fn refresh_account_messages(account_read_response: Value) -> Vec<Value> {
+        let notice = captured_0162_values(CODEX_0162_WORKER_TURN)
+            .into_iter()
+            .find(|value| value["method"] == "account/updated")
+            .unwrap();
+        let startup =
+            json!({"method": "configWarning", "params": {"summary": "notice", "details": null}});
+        let mut messages = command_observation_messages();
+        messages[1]["id"] = json!(3);
+        messages[2]["id"] = json!(4);
+        messages.splice(1..1, [startup, notice, account_read_response]);
+        messages
+    }
+
+    fn run_refresh_account_turn(
+        transport: &mut FakeTransport,
+        refresh_account: bool,
+    ) -> Result<AppServerOutcome, AppServerError> {
+        let turn = AppServerTurn {
+            refresh_account,
+            ..test_turn()
+        };
+        run_app_server_turn(
+            transport,
+            &turn,
+            AppServerLimits::default(),
+            &mut |_: ApprovalRequest| Ok(ApprovalReview::accept()),
+            || false,
+        )
+    }
+
+    #[test]
+    fn refresh_account_reads_the_account_with_a_token_refresh_before_thread_start() {
+        let response = json!({"id": 2, "result": {"account": null, "requiresOpenaiAuth": false}});
+        let mut transport = FakeTransport::from_values(refresh_account_messages(response));
+        let outcome = run_refresh_account_turn(&mut transport, true).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        let methods = transport
+            .sent
+            .iter()
+            .map(|message| message["method"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &methods[..4],
+            &[
+                json!("initialize"),
+                json!("initialized"),
+                json!("account/read"),
+                json!("thread/start")
+            ]
+        );
+        assert_eq!(
+            transport.sent[2],
+            json!({"id": 2, "method": "account/read", "params": {"refreshToken": true}})
+        );
+        let mut plain = FakeTransport::from_values(command_observation_messages());
+        run_refresh_account_turn(&mut plain, false).unwrap();
+        assert!(plain
+            .sent
+            .iter()
+            .all(|message| message["method"] != "account/read"));
+    }
+
+    #[test]
+    fn a_refused_account_refresh_keeps_the_turn_and_a_malformed_one_fails() {
+        let refused = json!({"id": 2, "error": {"code": -32603, "message": "refresh failed"}});
+        let mut transport = FakeTransport::from_values(refresh_account_messages(refused));
+        let outcome = run_refresh_account_turn(&mut transport, true).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        let malformed = json!({"id": 2, "result": "not an object"});
+        let mut transport = FakeTransport::from_values(refresh_account_messages(malformed));
+        assert!(matches!(
+            run_refresh_account_turn(&mut transport, true),
+            Err(AppServerError::Malformed { .. })
+        ));
+    }
+
     #[test]
     fn codex_0162_account_updates_reject_malformed_duplicate_unknown_and_flooded_notices() {
         let notice = captured_0162_values(CODEX_0162_WORKER_TURN)
@@ -4235,6 +4827,154 @@ mod tests {
         ));
         let mut unknown = notice;
         unknown["method"] = json!("account/unknown");
+        let mut messages = command_observation_messages();
+        messages.insert(4, unknown);
+        assert!(matches!(
+            run_command_observation_messages(messages),
+            Err(AppServerError::Unexpected { .. })
+        ));
+    }
+
+    #[test]
+    fn codex_0169_account_updates_accept_sci_plan_types() {
+        for plan_type in ["sci", "sci_plus"] {
+            let notice = json!({
+                "method": "account/updated",
+                "params": {"authMode": "chatgpt", "planType": plan_type}
+            });
+            assert!(
+                valid_account_updated(&serde_json::to_vec(&notice).unwrap()),
+                "{plan_type}"
+            );
+            let mut messages = command_observation_messages();
+            messages.insert(1, notice);
+            assert!(
+                run_command_observation_messages(messages).is_ok(),
+                "{plan_type}"
+            );
+        }
+        let invented = json!({
+            "method": "account/updated",
+            "params": {"authMode": "chatgpt", "planType": "invented"}
+        });
+        assert!(!valid_account_updated(
+            &serde_json::to_vec(&invented).unwrap()
+        ));
+    }
+
+    #[test]
+    fn codex_0169_retry_notices_accept_new_error_info() {
+        let captured =
+            "\"codexErrorInfo\":{\"responseStreamDisconnected\":{\"httpStatusCode\":null}}";
+        for info in [
+            "modelNotFound",
+            "policyCapacityUnavailable",
+            "inferenceHookDenied",
+        ] {
+            let notice = RETRY_NOTICE_CAPTURE
+                .trim()
+                .replace(captured, &format!("\"codexErrorInfo\":\"{info}\""));
+            assert!(valid_retry_notice(notice.as_bytes()), "{info}");
+        }
+        let invented = RETRY_NOTICE_CAPTURE
+            .trim()
+            .replace(captured, "\"codexErrorInfo\":\"inventedError\"");
+        assert!(!valid_retry_notice(invented.as_bytes()));
+    }
+
+    #[test]
+    fn codex_0169_thread_state_notices_are_validated_bounded_and_skipped() {
+        let read_state = json!({
+            "method": "thread/readState/changed",
+            "params": {
+                "threadId": "thread-1",
+                "readState": {
+                    "revision": "rev-1",
+                    "firstUnread": {"type": "turn", "turnId": "turn-1"}
+                }
+            }
+        });
+        let section = json!({
+            "method": "thread/section/changed",
+            "params": {"threadId": "thread-1", "sectionId": "section-1"}
+        });
+        let valid = [
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": null}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "threadStart"}}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "turn", "turnId": "turn-1"}}}}),
+            json!({"method": "thread/section/changed", "params": {"threadId": "thread-1", "sectionId": "section-1"}}),
+            json!({"method": "thread/section/changed", "params": {"threadId": "thread-1", "sectionId": null}}),
+        ];
+        let baseline = run_command_observation_messages(command_observation_messages()).unwrap();
+        for notice in &valid {
+            assert!(valid_thread_state_notice(
+                &serde_json::to_vec(notice).unwrap()
+            ));
+            for index in [1usize, 5usize] {
+                let mut messages = command_observation_messages();
+                messages.insert(index, notice.clone());
+                let outcome = run_command_observation_messages(messages).unwrap();
+                assert_eq!(outcome.status, baseline.status);
+            }
+        }
+        let mut oversized = read_state.clone();
+        oversized["params"]["readState"]["revision"] =
+            json!("x".repeat(STARTUP_INFORMATION_MAX_BYTES));
+        let invalid = [
+            json!({"id": 8, "method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "extra": true, "params": {"threadId": "thread-1", "readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "extra": true, "readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "params": {"readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "", "readState": {"revision": "rev-1"}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1"}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": 7}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "invented"}}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "turn"}}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "threadStart", "turnId": "turn-1"}}}}),
+            json!({"method": "thread/readState/changed", "params": {"threadId": "thread-1", "readState": {"revision": "rev-1", "firstUnread": {"type": "turn", "turnId": "turn-1", "extra": true}}}}),
+            json!({"method": "thread/section/changed", "params": {"threadId": "thread-1"}}),
+            json!({"method": "thread/section/changed", "params": {"threadId": "thread-1", "sectionId": 17}}),
+            oversized,
+        ];
+        for notice in &invalid {
+            assert!(!valid_thread_state_notice(
+                &serde_json::to_vec(notice).unwrap()
+            ));
+            let mut messages = command_observation_messages();
+            messages.insert(5, notice.clone());
+            assert!(matches!(
+                run_command_observation_messages(messages),
+                Err(AppServerError::Malformed { .. })
+            ));
+        }
+        let mut messages = command_observation_messages();
+        messages.insert(0, read_state.clone());
+        assert!(matches!(
+            run_command_observation_messages(messages),
+            Err(AppServerError::Unexpected { .. })
+        ));
+        for (count, allowed) in [
+            (THREAD_STATE_NOTICE_MAX_MESSAGES, true),
+            (THREAD_STATE_NOTICE_MAX_MESSAGES + 1, false),
+        ] {
+            let mut messages = command_observation_messages();
+            messages.insert(1, read_state.clone());
+            let rest: Vec<Value> = (0..count - 1)
+                .map(|index| {
+                    if index % 2 == 0 {
+                        section.clone()
+                    } else {
+                        read_state.clone()
+                    }
+                })
+                .collect();
+            messages.splice(5..5, rest);
+            assert_eq!(run_command_observation_messages(messages).is_ok(), allowed);
+        }
+        let mut unknown = read_state.clone();
+        unknown["method"] = json!("thread/unknown/changed");
         let mut messages = command_observation_messages();
         messages.insert(4, unknown);
         assert!(matches!(
@@ -5179,15 +5919,35 @@ mod tests {
         for _ in 0..MODERATION_METADATA_MAX_MESSAGES {
             messages.insert(4, notice.clone());
         }
-        assert!(run_command_observation_messages(messages.clone()).is_ok());
+        assert_eq!(
+            run_command_observation_messages(messages.clone())
+                .unwrap()
+                .status,
+            TurnTerminalStatus::Completed
+        );
         messages.insert(4, notice);
         assert!(matches!(
             run_command_observation_messages(messages),
             Err(AppServerError::Malformed {
                 phase: "turn/moderationMetadata",
-                ..
-            })
+                message,
+            }) if message == "moderation metadata notifications exceeded their bound"
         ));
+    }
+
+    #[test]
+    fn long_turn_completes_with_interleaved_moderation_and_rate_limit_notices() {
+        let mut messages = command_observation_messages();
+        for position in [6, 4] {
+            messages.splice(
+                position..position,
+                (0..50).flat_map(|_| [captured_moderation_notice(), captured_rate_limit_notice()]),
+            );
+        }
+        let expected_messages = messages.len();
+        let outcome = run_command_observation_messages(messages).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(outcome.messages_received, expected_messages);
     }
 
     #[test]
@@ -5219,15 +5979,22 @@ mod tests {
             assert!(run_command_observation_messages(messages).is_err());
         }
         let mut messages = command_observation_messages();
-        for _ in 0..=ACCOUNT_RATE_LIMIT_MAX_MESSAGES {
+        for _ in 0..ACCOUNT_RATE_LIMIT_MAX_MESSAGES {
             messages.insert(4, notice.clone());
         }
+        assert_eq!(
+            run_command_observation_messages(messages.clone())
+                .unwrap()
+                .status,
+            TurnTerminalStatus::Completed
+        );
+        messages.insert(4, notice);
         assert!(matches!(
             run_command_observation_messages(messages),
             Err(AppServerError::Malformed {
                 phase: "account/rateLimits/updated",
-                ..
-            })
+                message,
+            }) if message == "account rate-limit notifications exceeded their bound"
         ));
         assert!(!valid_account_rate_limits_updated(
             br#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","limitId":"other"}}}"#
@@ -7193,6 +7960,271 @@ mod tests {
         .expect_err("turn cancellation");
         assert_eq!(error, AppServerError::Cancelled { phase: "turn" });
         assert!(sent_interrupt(&transport));
+    }
+
+    fn long_turn_progress_notices() -> [Value; 5] {
+        [
+            json!({"method":"item/commandExecution/terminalInteraction","params":{
+                "threadId":"thread-1","turnId":"turn-1","itemId":"command-1",
+                "processId":"22256","stdin":""
+            }}),
+            json!({"method":"item/fileChange/patchUpdated","params":{
+                "threadId":"thread-1","turnId":"turn-1","itemId":"command-1",
+                "changes":[]
+            }}),
+            json!({"method":"item/mcpToolCall/progress","params":{
+                "threadId":"thread-1","turnId":"turn-1","itemId":"command-1",
+                "message":"Working"
+            }}),
+            json!({"method":"item/reasoning/summaryPartAdded","params":{
+                "threadId":"thread-1","turnId":"turn-1","itemId":"command-1",
+                "summaryIndex":0
+            }}),
+            json!({"method":"thread/compacted","params":{
+                "threadId":"thread-1","turnId":"turn-1"
+            }}),
+        ]
+    }
+
+    #[test]
+    fn mid_turn_long_running_progress_preserves_completion_and_evidence() {
+        let baseline = run_command_observation_messages(command_observation_messages()).unwrap();
+        for notice in long_turn_progress_notices() {
+            let method = notice["method"].as_str().unwrap().to_string();
+            let mut messages = command_observation_messages();
+            messages.insert(5, notice);
+            let outcome = run_command_observation_messages(messages).expect(&method);
+            assert_eq!(outcome.status, TurnTerminalStatus::Completed, "{method}");
+            assert_eq!(
+                outcome.completed_items, baseline.completed_items,
+                "{method}"
+            );
+            assert_eq!(outcome.messages_received, baseline.messages_received + 1);
+            assert_eq!(outcome.token_usage, baseline.token_usage);
+            assert_eq!(outcome.final_message, baseline.final_message);
+            assert_eq!(
+                outcome.command_execution_evidence, baseline.command_execution_evidence,
+                "{method}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_turn_long_running_progress_rejects_foreign_correlation() {
+        for notice in long_turn_progress_notices() {
+            for field in ["threadId", "turnId"] {
+                let mut notice = notice.clone();
+                notice["params"][field] = json!("foreign");
+                let mut messages = command_observation_messages();
+                messages.insert(5, notice);
+                assert!(matches!(
+                    run_command_observation_messages(messages),
+                    Err(AppServerError::Unexpected {
+                        phase: "turn progress",
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn mid_turn_long_running_progress_rejects_inactive_items() {
+        for notice in long_turn_progress_notices() {
+            if notice["params"].get("itemId").is_none() {
+                continue;
+            }
+            // Before item/started and after item/completed are both inactive.
+            for position in [4, 6] {
+                let mut messages = command_observation_messages();
+                messages.insert(position, notice.clone());
+                assert!(matches!(
+                    run_command_observation_messages(messages),
+                    Err(AppServerError::Unexpected { phase: "turn progress", message })
+                        if message == "progress referenced an inactive item"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn mid_turn_warning_is_bounded_and_preserves_evidence() {
+        let baseline = run_command_observation_messages(command_observation_messages()).unwrap();
+        for thread_id in [None, Some(Value::Null), Some(json!("thread-1"))] {
+            let mut notice = json!({"method":"warning","params":{"message":"Heads up"}});
+            if let Some(thread_id) = thread_id {
+                notice["params"]["threadId"] = thread_id;
+            }
+            let mut messages = command_observation_messages();
+            messages.splice(
+                5..5,
+                std::iter::repeat_n(notice.clone(), WARNING_MAX_MESSAGES),
+            );
+            let outcome = run_command_observation_messages(messages.clone()).unwrap();
+            assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+            assert_eq!(outcome.token_usage, baseline.token_usage);
+            assert_eq!(outcome.final_message, baseline.final_message);
+            assert_eq!(
+                outcome.command_execution_evidence,
+                baseline.command_execution_evidence
+            );
+            messages.insert(5, notice);
+            assert!(matches!(
+                run_command_observation_messages(messages),
+                Err(AppServerError::Malformed {
+                    phase: "warning",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn mid_turn_warning_rejects_foreign_thread_and_malformed_notices() {
+        for notice in [
+            json!({"method":"warning","params":{"message":"Heads up","threadId":"other-thread"}}),
+            json!({"method":"warning","params":{"message":"Heads up","threadId":7}}),
+            json!({"method":"warning","params":{}}),
+            json!({"method":"warning","params":{"message":null}}),
+            json!({"id":77,"method":"warning","params":{"message":"Heads up"}}),
+        ] {
+            for position in [3, 5] {
+                let mut messages = command_observation_messages();
+                messages.insert(position, notice.clone());
+                assert!(matches!(
+                    run_command_observation_messages(messages),
+                    Err(AppServerError::Unexpected {
+                        phase: "warning",
+                        ..
+                    } | AppServerError::Malformed {
+                        phase: "warning",
+                        ..
+                    })
+                ));
+            }
+        }
+        let baseline = run_command_observation_messages(command_observation_messages()).unwrap();
+        let mut messages = command_observation_messages();
+        messages.insert(
+            3,
+            json!({"method":"warning","params":{"message":"Heads up"}}),
+        );
+        let outcome = run_command_observation_messages(messages).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(outcome.completed_items, baseline.completed_items);
+        assert_eq!(outcome.messages_received, baseline.messages_received + 1);
+        assert_eq!(outcome.token_usage, baseline.token_usage);
+        assert_eq!(outcome.final_message, baseline.final_message);
+        assert_eq!(
+            outcome.command_execution_evidence,
+            baseline.command_execution_evidence
+        );
+    }
+
+    #[test]
+    fn mid_turn_context_compaction_item_completes_its_lifecycle() {
+        let mut messages = base_messages();
+        for method in ["item/started", "item/completed"] {
+            messages.push(json!({"method":method,"params":{
+                "threadId":"thread-1","turnId":"turn-1",
+                "item":{"id":"compaction-1","type":"contextCompaction"}
+            }}));
+        }
+        messages.push(json!({"method":"turn/completed","params":{
+            "threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}
+        }}));
+        let outcome = run_command_observation_messages(messages).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(outcome.completed_items, 1);
+        assert_eq!(outcome.item_outcomes[0].item_type, "contextCompaction");
+    }
+
+    #[test]
+    fn turn_completed_drops_abandoned_agent_message_absent_from_turn_items() {
+        let mut messages = base_messages();
+        for (item_id, text) in [("msg-abandoned", ""), ("msg-final", "")] {
+            messages.push(json!({"method":"item/started","params":{
+                "threadId":"thread-1","turnId":"turn-1",
+                "item":{"id":item_id,"type":"agentMessage","phase":"final_answer","text":text}
+            }}));
+        }
+        messages.push(json!({"method":"item/completed","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "item":{"id":"msg-final","type":"agentMessage","text":"final report"}
+        }}));
+        messages.push(json!({"method":"turn/completed","params":{
+            "threadId":"thread-1",
+            "turn":{"id":"turn-1","status":"completed","items":[
+                {"id":"msg-final","type":"agentMessage","text":"final report"}
+            ]}
+        }}));
+        let outcome = run_command_observation_messages(messages).unwrap();
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(outcome.final_message, Some("final report".to_string()));
+        assert_eq!(outcome.completed_items, 1);
+    }
+
+    #[test]
+    fn turn_completed_keeps_unfinished_command_execution_fatal() {
+        let mut messages = base_messages();
+        messages.push(json!({"method":"item/started","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "item":{"id":"cmd-unfinished","type":"commandExecution",
+                "command":"printf 'unfinished\\n'\n","cwd":"/workspace",
+                "status":"inProgress","exitCode":null}
+        }}));
+        messages.push(json!({"method":"item/started","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "item":{"id":"msg-final","type":"agentMessage","phase":"final_answer","text":""}
+        }}));
+        messages.push(json!({"method":"item/completed","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "item":{"id":"msg-final","type":"agentMessage","text":"final report"}
+        }}));
+        messages.push(json!({"method":"turn/completed","params":{
+            "threadId":"thread-1",
+            "turn":{"id":"turn-1","status":"completed","items":[
+                {"id":"msg-final","type":"agentMessage","text":"final report"}
+            ]}
+        }}));
+        let error = run_command_observation_messages(messages).unwrap_err();
+        match error {
+            AppServerError::Unexpected { phase, message } => {
+                assert_eq!(phase, "turn/completed");
+                assert!(message.contains("active item or review lifecycles"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn turn_completed_keeps_listed_unfinished_agent_message_fatal() {
+        let mut messages = base_messages();
+        for (item_id, text) in [("msg-abandoned", ""), ("msg-final", "")] {
+            messages.push(json!({"method":"item/started","params":{
+                "threadId":"thread-1","turnId":"turn-1",
+                "item":{"id":item_id,"type":"agentMessage","phase":"final_answer","text":text}
+            }}));
+        }
+        messages.push(json!({"method":"item/completed","params":{
+            "threadId":"thread-1","turnId":"turn-1",
+            "item":{"id":"msg-final","type":"agentMessage","text":"final report"}
+        }}));
+        messages.push(json!({"method":"turn/completed","params":{
+            "threadId":"thread-1",
+            "turn":{"id":"turn-1","status":"completed","items":[
+                {"id":"msg-abandoned","type":"agentMessage","text":""},
+                {"id":"msg-final","type":"agentMessage","text":"final report"}
+            ]}
+        }}));
+        let error = run_command_observation_messages(messages).unwrap_err();
+        match error {
+            AppServerError::Unexpected { phase, message } => {
+                assert_eq!(phase, "turn/completed");
+                assert!(message.contains("active item or review lifecycles"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     fn assert_mid_turn_fault_sends_interrupt(

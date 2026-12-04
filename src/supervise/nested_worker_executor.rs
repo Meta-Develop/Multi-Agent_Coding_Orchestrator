@@ -13,6 +13,7 @@ pub(super) struct NestedWorkerAttemptEvidence {
     run: ExternalAgentRun,
     observed_changed_paths: Vec<PathBuf>,
     model_provenance: CompletedLaunchModelProvenance,
+    capacity_retry: bool,
     // Exact snapshots used below for scope and report validation; never recaptured.
     candidate_before: PrimaryWorktreeSnapshot,
     candidate_after: PrimaryWorktreeSnapshot,
@@ -39,6 +40,7 @@ impl NestedWorkerAttemptEvidence {
             run,
             observed_changed_paths,
             model_provenance,
+            capacity_retry: false,
             candidate_before,
             candidate_after,
         }
@@ -61,6 +63,14 @@ impl NestedWorkerAttemptEvidence {
     }
     pub(super) fn model_provenance(&self) -> &CompletedLaunchModelProvenance {
         &self.model_provenance
+    }
+    pub(super) fn artifact_root(
+        &self,
+        parent_id: &str,
+        parent_attempt: usize,
+        worker_id: &str,
+    ) -> PathBuf {
+        nested_artifact_root(parent_id, parent_attempt, worker_id, self.capacity_retry)
     }
     pub(super) fn candidate_snapshots(
         &self,
@@ -150,6 +160,23 @@ struct NestedArtifactLayout {
     root: PathBuf,
     incoming: PathBuf,
     capture: PathBuf,
+}
+
+fn nested_artifact_root(
+    parent_id: &str,
+    attempt: usize,
+    worker_id: &str,
+    capacity_retry: bool,
+) -> PathBuf {
+    let root = PathBuf::from("nested")
+        .join(parent_id)
+        .join(format!("attempt-{attempt}"))
+        .join(worker_id);
+    if capacity_retry {
+        root.join("capacity-retry-1")
+    } else {
+        root
+    }
 }
 
 impl NestedArtifactLayout {
@@ -254,6 +281,42 @@ pub(super) fn execute_nested_worker_attempt(
     parent_attempt: usize,
     worker_id: &str,
 ) -> Result<NestedWorkerAttemptEvidence> {
+    let mut capacity_retry_used = false;
+    let mut policy = context.budget_policy.clone();
+    loop {
+        if let Some(evidence) = execute_nested_worker_dispatch(
+            context,
+            preflight,
+            permit,
+            outcome,
+            parent_attempt,
+            worker_id,
+            &mut capacity_retry_used,
+            &policy,
+        )? {
+            return Ok(evidence);
+        }
+        vibe_worker::reselect_capacity_worker(
+            context,
+            outcome,
+            &mut policy,
+            worker_id,
+            parent_attempt.saturating_add(1),
+        )?;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_nested_worker_dispatch(
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    permit: &mut NestedTurnExecutionPermit<'_, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    parent_attempt: usize,
+    worker_id: &str,
+    capacity_retry_used: &mut bool,
+    policy: &AssignmentBudgetPolicy,
+) -> Result<Option<NestedWorkerAttemptEvidence>> {
     permit.revalidate(preflight, parent_attempt)?;
     if context.execution_runtime != SupervisorExecutionRuntime::Verified
         || context.execution_target.is_some()
@@ -274,13 +337,11 @@ pub(super) fn execute_nested_worker_attempt(
         bail!("nested executor does not yet support decomposition workers");
     }
     let runtime = nested_worker_launch_runtime(
-        assignment_launch_runtime(
-            &preflight.assignment,
-            context.options,
-            &context.budget_policy,
-        ),
-        &context.budget_policy,
+        assignment_launch_runtime(&preflight.assignment, context.options, policy),
+        policy,
     );
+    // A Vibe Worker launches through the same contained terminal Worker runner as a
+    // direct unit; bind_selected_runtime_launch applies the Vibe admission (#1051).
     if runtime == SupervisorRuntime::Fake {
         bail!("nested executor requires a real managed launch path");
     }
@@ -291,14 +352,20 @@ pub(super) fn execute_nested_worker_attempt(
         &preflight.assignment.id,
         worker_id,
     )?;
-    let layout = NestedArtifactLayout::new(
+    let mut layout = NestedArtifactLayout::new(
         &preflight.assignment.id,
         worker_id,
         parent_attempt,
         scratch_index,
     )?;
+    if *capacity_retry_used {
+        // The turn/permit identity stays fixed; only the retained attempt
+        // evidence is distinct. The prior dispatch already removed its scratch.
+        layout.root =
+            nested_artifact_root(&preflight.assignment.id, parent_attempt, worker_id, true);
+    }
     let artifacts = layout.artifacts(context.run_dir);
-    let budget_plan = context.budget_policy.apply(context.plan);
+    let budget_plan = policy.apply(context.plan);
     let catalog = runtime_model_catalog_for_launch(
         context.runtime_model_catalog,
         context.options.runtime,
@@ -439,7 +506,7 @@ pub(super) fn execute_nested_worker_attempt(
     let mut spawned = false;
     let mut safety_verified = false;
     let mut quiescence_verified = false;
-    let mut result = (|| -> Result<NestedWorkerAttemptEvidence> {
+    let mut result = (|| -> Result<Option<NestedWorkerAttemptEvidence>> {
         let incoming_root = SecureOutputRoot::open_private(incoming.path())?;
         let capture_root = SecureOutputRoot::open_private(capture.path())?;
         command = bind_worker_journal_artifacts(
@@ -619,9 +686,6 @@ pub(super) fn execute_nested_worker_attempt(
         {
             bail!("nested worker failed containment or primary integrity verification");
         }
-        if !external_process_completed(&run, runtime) {
-            bail!("nested worker process did not complete successfully");
-        }
         admission.revalidate(&authority, worker_id, &command)?;
         let worker_after =
             primary_worktree_snapshot(&preflight.worktree.path, context.execution_runtime)?;
@@ -633,13 +697,35 @@ pub(super) fn execute_nested_worker_attempt(
             bail!("nested worker changed paths outside its authored scope");
         }
         safety_verified = true;
+        let journals = journals?;
+        // A rejected request can follow edits from earlier tool turns. Retrying
+        // only an unchanged candidate prevents losing those turns' journal and
+        // per-attempt change evidence when the final report is validated.
+        if worker_before == worker_after
+            && vibe_worker::retry_capacity_failure(
+                context,
+                outcome,
+                worker_id,
+                &preflight.assignment.id,
+                parent_attempt,
+                &run,
+                &command,
+                true,
+                capacity_retry_used,
+            )?
+        {
+            return Ok(None);
+        }
+        if !external_process_completed(&run, runtime) {
+            bail!("nested worker process did not complete successfully");
+        }
         let report = report?;
         if report.files_changed != worker_changes.paths {
             bail!("nested worker report differs from observed per-attempt changes");
         }
-        let journals = journals?;
         require_complete_nested_worker_journals(&journals)?;
-        Ok(NestedWorkerAttemptEvidence {
+        vibe_worker::resolve_capacity_retry_for_worker_report(outcome, &run, &command, &report);
+        Ok(Some(NestedWorkerAttemptEvidence {
             report,
             journals,
             artifacts,
@@ -648,7 +734,8 @@ pub(super) fn execute_nested_worker_attempt(
             candidate_after: worker_after,
             observed_changed_paths: worker_changes.paths,
             model_provenance: bound.model_provenance,
-        })
+            capacity_retry: *capacity_retry_used,
+        }))
     })();
     if result.is_err() {
         if invoked {
@@ -682,7 +769,7 @@ pub(super) fn execute_nested_worker_attempt(
             OrchestrationRole::Worker,
             OrchestrationEventKind::Status,
             lifecycle_event_payload(
-                if result.is_ok() {
+                if matches!(&result, Ok(Some(_))) {
                     "completed"
                 } else {
                     "failed"
@@ -955,7 +1042,7 @@ mod tests {
         let claim = sync_store.claim_paths_for_run(&run_id, &parent.id, &parent.assigned_paths)?;
         let cancellation = ProcessCancellation::new();
         let preflight = AssignmentExecutionPreflight {
-            nested_turn_issued: AtomicBool::new(false),
+            nested_turn_attempt: std::sync::atomic::AtomicUsize::new(0),
             journal_parent_id: run_id.as_str(),
             environment_requirements: Vec::new(),
             semantic_token: None,
@@ -987,7 +1074,7 @@ mod tests {
                 &assignment.assigned_paths,
             )?;
             Some(AssignmentExecutionPreflight {
-                nested_turn_issued: AtomicBool::new(false),
+                nested_turn_attempt: std::sync::atomic::AtomicUsize::new(0),
                 journal_parent_id: run_id.as_str(),
                 environment_requirements: Vec::new(),
                 semantic_token: None,
@@ -1019,6 +1106,7 @@ mod tests {
             runtime: SupervisorRuntime::Codex,
             allow_dirty_primary: false,
             allow_live_run_collision: false,
+            development_codex_network: false,
             admission_overrides: Default::default(),
             budget_overrides: Default::default(),
             budget_max_duration_seconds: None,
@@ -1148,7 +1236,7 @@ mod tests {
         let runner = |command: &ExternalAgentCommand,
                       _: &ProcessCancellation,
                       _: Option<ExternalPreActionReviewRuntime<'_>>| {
-            calls.fetch_add(1, Ordering::SeqCst);
+            let invocation = calls.fetch_add(1, Ordering::SeqCst);
             assert_eq!(command.cwd, worktree.path);
             assert_eq!(command.agent_lifecycle.as_ref().unwrap().task_id, "worker");
             assert_eq!(
@@ -1245,6 +1333,21 @@ mod tests {
                 argv_digest: "fixture".into(),
                 executable_identity: "fixture".into(),
             });
+            if case.starts_with("capacity-") {
+                vibe_worker::retain_vibe_worker_run_for_test(
+                    &mut run,
+                    command,
+                    invocation == 0 || case == "capacity-exhausted",
+                )
+                .unwrap();
+                if case == "capacity-changed" {
+                    fs::write(
+                        worktree.path.join("src/lib.rs"),
+                        "// earlier billed tool turn\n",
+                    )
+                    .unwrap();
+                }
+            }
             if case == "quiescence" {
                 run.process_tree = None;
             }
@@ -1309,7 +1412,14 @@ mod tests {
             semantic_block_gate: None,
             artifacts: &artifacts,
             budget_ledger: &ledger,
-            budget_policy: AssignmentBudgetPolicy::default(),
+            budget_policy: {
+                let mut policy = AssignmentBudgetPolicy::default();
+                if case.starts_with("capacity-") {
+                    policy
+                        .set_selected_runtime_for_test(AgentRole::Worker, SupervisorRuntime::Vibe);
+                }
+                policy
+            },
             admission_commit: None,
             runtime_model_catalog: &catalog,
             cancellation: cancellation.clone(),
@@ -1415,7 +1525,7 @@ mod tests {
         let mut permit = foreign_preflight
             .as_ref()
             .unwrap_or(&preflight)
-            .issue_nested_turn(if case == "wrong-permit-attempt" { 2 } else { 1 })?;
+            .issue_nested_turn(if case == "wrong-permit-attempt" { 3 } else { 1 })?;
         if case == "live-checkpoint-failure" {
             install_checkpoint_failure(run_id.as_str(), "live_budget_settled");
         }
@@ -1431,6 +1541,36 @@ mod tests {
                 "worker"
             },
         );
+        if case.starts_with("capacity-") {
+            let expected_calls = if case == "capacity-changed" { 1 } else { 2 };
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(outcome.command_records.len(), expected_calls);
+            let budget = ledger.report()?;
+            assert_eq!(budget.active_reservations, 0);
+            assert_eq!(budget.consumed.tokens, 14 * expected_calls);
+            assert_eq!(budget.charges.len(), expected_calls);
+            assert_eq!(sync_store.snapshot()?, claims_before);
+            assert!(run_dir
+                .join("nested/parent/attempt-1/worker/command.json")
+                .is_file());
+            if case != "capacity-changed" {
+                assert!(run_dir
+                    .join("nested/parent/attempt-1/worker/capacity-retry-1/command.json")
+                    .is_file());
+            }
+            if case == "capacity-retry" {
+                let evidence = result?;
+                assert_eq!(
+                    evidence.artifact_root("parent", 1, "worker"),
+                    Path::new("nested/parent/attempt-1/worker/capacity-retry-1")
+                );
+                assert!(!cancellation.is_cancelled());
+            } else {
+                assert!(result.is_err());
+                assert!(cancellation.is_cancelled());
+            }
+            return Ok(());
+        }
         if matches!(
             case,
             "happy" | "live-budget" | "live-cost-only" | "packaged-preflight"
@@ -1655,6 +1795,18 @@ mod tests {
             if case == "live-budget" {
                 verify_live_budget_checkpoint_tampering(&repo, &run_id)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires Linux authenticated managed resources"
+    )]
+    fn nested_worker_capacity_retry_is_bounded_and_refuses_changed_candidate() -> Result<()> {
+        for case in ["capacity-retry", "capacity-exhausted", "capacity-changed"] {
+            execution_fixture(case)?;
         }
         Ok(())
     }

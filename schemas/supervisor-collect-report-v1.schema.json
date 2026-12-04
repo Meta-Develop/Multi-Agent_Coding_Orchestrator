@@ -46,6 +46,64 @@
             "properties": {
               "commands_run": {
                 "contains": {
+                  "not": {
+                    "properties": {
+                      "capacity_retry_recovered": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "provider_error_code": {
+                            "maxLength": 64,
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "raw_http_status": {
+                            "maximum": 65535,
+                            "minimum": 0,
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "raw_http_status",
+                          "provider_error_code"
+                        ],
+                        "type": "object"
+                      },
+                      "environment_failures": {
+                        "items": {
+                          "properties": {
+                            "category": {
+                              "const": "network_unavailable"
+                            }
+                          },
+                          "required": [
+                            "category"
+                          ]
+                        },
+                        "maxItems": 1,
+                        "minItems": 1
+                      },
+                      "exit_code": {
+                        "const": 2
+                      },
+                      "sandbox_denials": {
+                        "maxItems": 0
+                      },
+                      "timed_out": {
+                        "const": false
+                      }
+                    },
+                    "required": [
+                      "capacity_retry_recovered",
+                      "exit_code",
+                      "timed_out",
+                      "environment_failures"
+                    ]
+                  },
                   "properties": {
                     "environment_failures": {
                       "minItems": 1
@@ -1508,6 +1566,38 @@
           }
         ],
         "properties": {
+          "capacity_retry_recovered": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "provider_error_code": {
+                    "maxLength": 64,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "raw_http_status": {
+                    "maximum": 65535,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "raw_http_status",
+                  "provider_error_code"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "codex_parent_evidence": {
             "oneOf": [
               {
@@ -1770,7 +1860,8 @@
                     "missing_git_attribution",
                     "sandbox_unavailable",
                     "probe_failed",
-                    "runtime_model_catalog_unavailable"
+                    "runtime_model_catalog_unavailable",
+                    "oom_killed"
                   ],
                   "type": "string"
                 },
@@ -2850,6 +2941,31 @@
               }
             ]
           },
+          "journal_record": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "line": {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "start_timestamp": {
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "line",
+                  "start_timestamp"
+                ],
+                "type": "object"
+              }
+            ]
+          },
           "runtime_identity": {
             "oneOf": [
               {
@@ -3115,7 +3231,8 @@
               "missing_git_attribution",
               "sandbox_unavailable",
               "probe_failed",
-              "runtime_model_catalog_unavailable"
+              "runtime_model_catalog_unavailable",
+              "oom_killed"
             ],
             "type": "string"
           },
@@ -4598,7 +4715,8 @@
                         "cursor",
                         "claude-code",
                         "gemini-cli",
-                        "deepseek"
+                        "deepseek",
+                        "vibe"
                       ]
                     },
                     "selection_source": {
@@ -5649,6 +5767,7 @@
                                 "match_kind": {
                                   "enum": [
                                     "declared_task_contains_ascii_insensitive",
+                                    "declared_task_contains_word_ascii_insensitive",
                                     "scope_path_prefix"
                                   ],
                                   "type": "string"
@@ -5842,6 +5961,10 @@
                               "const": "model"
                             },
                             "model": {
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "model_provider": {
                               "minLength": 1,
                               "type": "string"
                             },
@@ -6863,6 +6986,38 @@
                       }
                     ],
                     "properties": {
+                      "capacity_retry_recovered": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "provider_error_code": {
+                                "maxLength": 64,
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "raw_http_status": {
+                                "maximum": 65535,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "raw_http_status",
+                              "provider_error_code"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "codex_parent_evidence": {
                         "oneOf": [
                           {
@@ -7125,7 +7280,8 @@
                                 "missing_git_attribution",
                                 "sandbox_unavailable",
                                 "probe_failed",
-                                "runtime_model_catalog_unavailable"
+                                "runtime_model_catalog_unavailable",
+                                "oom_killed"
                               ],
                               "type": "string"
                             },
@@ -8205,6 +8361,31 @@
                           }
                         ]
                       },
+                      "journal_record": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "line": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "start_timestamp": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "line",
+                              "start_timestamp"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "runtime_identity": {
                         "oneOf": [
                           {
@@ -8363,7 +8544,8 @@
                           "missing_git_attribution",
                           "sandbox_unavailable",
                           "probe_failed",
-                          "runtime_model_catalog_unavailable"
+                          "runtime_model_catalog_unavailable",
+                          "oom_killed"
                         ],
                         "type": "string"
                       },
@@ -8756,6 +8938,38 @@
                 }
               ],
               "properties": {
+                "capacity_retry_recovered": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "provider_error_code": {
+                          "maxLength": 64,
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "raw_http_status": {
+                          "maximum": 65535,
+                          "minimum": 0,
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "raw_http_status",
+                        "provider_error_code"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
                 "codex_parent_evidence": {
                   "oneOf": [
                     {
@@ -9018,7 +9232,8 @@
                           "missing_git_attribution",
                           "sandbox_unavailable",
                           "probe_failed",
-                          "runtime_model_catalog_unavailable"
+                          "runtime_model_catalog_unavailable",
+                          "oom_killed"
                         ],
                         "type": "string"
                       },
@@ -10098,6 +10313,31 @@
                     }
                   ]
                 },
+                "journal_record": {
+                  "oneOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "line": {
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "start_timestamp": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "line",
+                        "start_timestamp"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
                 "runtime_identity": {
                   "oneOf": [
                     {
@@ -10329,7 +10569,8 @@
                     "missing_git_attribution",
                     "sandbox_unavailable",
                     "probe_failed",
-                    "runtime_model_catalog_unavailable"
+                    "runtime_model_catalog_unavailable",
+                    "oom_killed"
                   ],
                   "type": "string"
                 },
@@ -11722,7 +11963,8 @@
                               "cursor",
                               "claude-code",
                               "gemini-cli",
-                              "deepseek"
+                              "deepseek",
+                              "vibe"
                             ]
                           },
                           "selection_source": {
@@ -12773,6 +13015,7 @@
                                       "match_kind": {
                                         "enum": [
                                           "declared_task_contains_ascii_insensitive",
+                                          "declared_task_contains_word_ascii_insensitive",
                                           "scope_path_prefix"
                                         ],
                                         "type": "string"
@@ -12966,6 +13209,10 @@
                                     "const": "model"
                                   },
                                   "model": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "model_provider": {
                                     "minLength": 1,
                                     "type": "string"
                                   },
@@ -14336,6 +14583,38 @@
                       }
                     ],
                     "properties": {
+                      "capacity_retry_recovered": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "provider_error_code": {
+                                "maxLength": 64,
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "raw_http_status": {
+                                "maximum": 65535,
+                                "minimum": 0,
+                                "type": [
+                                  "integer",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "raw_http_status",
+                              "provider_error_code"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "codex_parent_evidence": {
                         "oneOf": [
                           {
@@ -14598,7 +14877,8 @@
                                 "missing_git_attribution",
                                 "sandbox_unavailable",
                                 "probe_failed",
-                                "runtime_model_catalog_unavailable"
+                                "runtime_model_catalog_unavailable",
+                                "oom_killed"
                               ],
                               "type": "string"
                             },
@@ -15678,6 +15958,31 @@
                           }
                         ]
                       },
+                      "journal_record": {
+                        "oneOf": [
+                          {
+                            "type": "null"
+                          },
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "line": {
+                                "minimum": 1,
+                                "type": "integer"
+                              },
+                              "start_timestamp": {
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "line",
+                              "start_timestamp"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      },
                       "runtime_identity": {
                         "oneOf": [
                           {
@@ -15908,7 +16213,8 @@
                           "missing_git_attribution",
                           "sandbox_unavailable",
                           "probe_failed",
-                          "runtime_model_catalog_unavailable"
+                          "runtime_model_catalog_unavailable",
+                          "oom_killed"
                         ],
                         "type": "string"
                       },
@@ -17215,6 +17521,32 @@
               "items": {
                 "additionalProperties": false,
                 "properties": {
+                  "absent_lanes": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "detail": {
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "runtime": {
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "runtime",
+                        "code",
+                        "detail"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "assignment_id": {
                     "minLength": 1,
                     "type": "string"
@@ -21179,7 +21511,8 @@
                                                                 "cursor",
                                                                 "claude-code",
                                                                 "gemini-cli",
-                                                                "deepseek"
+                                                                "deepseek",
+                                                                "vibe"
                                                               ]
                                                             }
                                                           },
@@ -24253,6 +24586,7 @@
                                             "match_kind": {
                                               "enum": [
                                                 "declared_task_contains_ascii_insensitive",
+                                                "declared_task_contains_word_ascii_insensitive",
                                                 "scope_path_prefix"
                                               ],
                                               "type": "string"
@@ -26247,7 +26581,8 @@
                                         "cursor",
                                         "claude-code",
                                         "gemini-cli",
-                                        "deepseek"
+                                        "deepseek",
+                                        "vibe"
                                       ]
                                     }
                                   },
@@ -26692,7 +27027,8 @@
                               "cursor",
                               "claude-code",
                               "gemini-cli",
-                              "deepseek"
+                              "deepseek",
+                              "vibe"
                             ]
                           }
                         },
@@ -27017,7 +27353,8 @@
         "cursor",
         "claude-code",
         "gemini-cli",
-        "deepseek"
+        "deepseek",
+        "vibe"
       ],
       "type": "string"
     },

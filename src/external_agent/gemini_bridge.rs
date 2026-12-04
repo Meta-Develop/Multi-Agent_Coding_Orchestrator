@@ -2043,7 +2043,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir()?;
         let candidate = temp.path().join("candidate");
-        for name in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+        git2::Repository::init(&candidate)?;
+        for name in [".maco", ".maco-cache", ".codex", ".agents"] {
             fs::create_dir_all(candidate.join(name))?;
         }
         let primary = temp.path().join("primary");
@@ -3135,14 +3136,16 @@ mod tests {
     fn gemini_bridge_real_installed_bootstrap_retains_quiescent_no_release() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let repo = temp.path().join("repo");
+        let repository = git2::Repository::init(&repo)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            fs::create_dir_all(repository.commondir().join(name))?;
+        }
         for control in [".gemini", ".maco", ".maco-cache", ".codex", ".agents"] {
             fs::create_dir_all(repo.join(control))?;
         }
-        fs::create_dir_all(temp.path().join("gitdir"))?;
         let artifacts = temp.path().join("artifacts");
         fs::create_dir_all(&artifacts)?;
         fs::write(repo.join(".env"), "GEMINI_API_KEY=ambient\n")?;
-        fs::write(repo.join(".git"), "gitdir: ../gitdir\n")?;
         fs::write(
             repo.join("source.rs"),
             "pub fn reviewed_source() -> u32 { 42 }\n",

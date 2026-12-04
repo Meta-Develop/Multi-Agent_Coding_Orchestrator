@@ -13,10 +13,13 @@ mod prompts_gates;
 #[cfg(target_os = "linux")]
 mod qualification_handoff;
 mod reaudit;
+mod review_lens_structure;
 mod role_transition;
 mod run_artifacts;
 mod scheduler;
 mod source_base;
+mod static_repository_preflight;
+mod structural_retry;
 use super::*;
 use crate::{
     external_agent::{
@@ -60,12 +63,26 @@ fn install_named_test_models(models: &[&str]) -> InstalledModelCapabilityPolicy 
 fn mandatory_control_test_workspace() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("temporary mandatory-control workspace");
     let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace).expect("create mandatory-control workspace");
-    fs::write(
-        workspace.join(".git"),
-        b"gitdir: /held/common/worktrees/test\n",
-    )
-    .expect("write linked-worktree marker fixture");
+    let repository = git2::Repository::init(temp.path().join("primary"))
+        .expect("initialize mandatory-control primary repository");
+    for name in ["maco", "maco-state-migration-v1"] {
+        fs::create_dir_all(repository.commondir().join(name)).expect("private mask carrier");
+    }
+    let tree_id = repository
+        .index()
+        .expect("fixture index")
+        .write_tree()
+        .expect("fixture tree");
+    let tree = repository.find_tree(tree_id).expect("find fixture tree");
+    let signature =
+        Signature::now("Fixture Owner", "fixture@example.invalid").expect("fixture signature");
+    repository
+        .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+        .expect("commit fixture tree");
+    repository
+        .worktree("child", &workspace, None)
+        .expect("create mandatory-control linked worktree");
+    assert!(workspace.join(".git").is_file());
     (temp, workspace)
 }
 
@@ -286,6 +303,24 @@ fn assert_final_decision_event<T: ReportStatus>(
     );
 }
 
+/// Repository-local author for writable fixture plans. Global identity is not projected.
+pub(super) fn ensure_test_repository_identity(repo: &Path) {
+    let repository =
+        crate::git_repository::open(repo).expect("open fixture repository for local identity");
+    let mut local = git2::Config::open(&repository.commondir().join("config"))
+        .expect("open fixture local Git config");
+    for (key, value) in [
+        ("user.name", "maco test"),
+        ("user.email", "maco-test@example.invalid"),
+    ] {
+        if !local.get_string(key).is_ok_and(|actual| actual == value) {
+            local
+                .set_str(key, value)
+                .expect("set fixture local identity");
+        }
+    }
+}
+
 pub(super) fn injected_repository() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("temporary repository root");
     let path = temp.path().join("repo");
@@ -332,8 +367,7 @@ fn commit_injected_repository(path: &Path, message: &str) {
 }
 
 fn run_injected_git(repo: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .current_dir(repo)
+    let output = crate::test_git::fixture_git_command(repo)
         .args(args)
         .output()
         .expect("run injected Git command");
@@ -407,6 +441,7 @@ pub(crate) fn single_parent_acceptance_review_lenses() -> Vec<ReviewLensConfig> 
         backend: ReviewLensBackendConfig::Model {
             backend_id: "openai".to_string(),
             model: DEFAULT_PROFILE_MODEL.to_string(),
+            model_provider: None,
             reasoning_effort: Some("xhigh".to_string()),
         },
         information_scope: ReviewInformationScope::FullChildTranscript,
@@ -1203,6 +1238,7 @@ fn injected_options(repo: &Path, root: &Path, run_id: &str) -> SupervisorRunOpti
         runtime: SupervisorRuntime::Codex,
         allow_dirty_primary: true,
         allow_live_run_collision: false,
+        development_codex_network: false,
         admission_overrides: crate::supervise::SupervisorAdmissionConfig::default(),
         budget_overrides: crate::supervise::RunBudgetLimits::default(),
         budget_max_duration_seconds: None,
@@ -1571,6 +1607,73 @@ fn retain_priced_single_turn_fixture(
     run.retain_cli_parent_evidence_for_test(complete_capture);
 }
 
+fn injected_managed_child_git_command(
+    cwd: &Path,
+    private_git_dir: &Path,
+    private_object_dir: &Path,
+    shared_object_dir: &Path,
+) -> std::process::Command {
+    let mut process = std::process::Command::new("git");
+    process
+        .current_dir(cwd)
+        .env("GIT_DIR", private_git_dir)
+        .env("GIT_WORK_TREE", cwd)
+        .env("GIT_OBJECT_DIRECTORY", private_object_dir)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", shared_object_dir)
+        // Without COUNT, inherited GIT_CONFIG_KEY_<n>/VALUE_<n> entries are inert.
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "maco test")
+        .env("GIT_AUTHOR_EMAIL", "maco-test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "maco test")
+        .env("GIT_COMMITTER_EMAIL", "maco-test@example.invalid");
+    process
+}
+
+#[test]
+fn injected_managed_child_git_ignores_inherited_config() {
+    use std::ffi::OsStr;
+
+    let cwd = Path::new("/fixture/worktree");
+    let private_git_dir = Path::new("/fixture/private-git");
+    let private_object_dir = Path::new("/fixture/private-objects");
+    let shared_object_dir = Path::new("/fixture/shared-objects");
+    let process = injected_managed_child_git_command(
+        cwd,
+        private_git_dir,
+        private_object_dir,
+        shared_object_dir,
+    );
+    let envs = process.get_envs().collect::<BTreeMap<_, _>>();
+    for key in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        assert_eq!(envs.get(OsStr::new(key)), Some(&None), "{key}");
+    }
+    for (key, value) in [
+        ("GIT_DIR", private_git_dir.as_os_str()),
+        ("GIT_WORK_TREE", cwd.as_os_str()),
+        ("GIT_OBJECT_DIRECTORY", private_object_dir.as_os_str()),
+        (
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            shared_object_dir.as_os_str(),
+        ),
+        ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
+        ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+        ("GIT_AUTHOR_NAME", OsStr::new("maco test")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("maco-test@example.invalid")),
+        ("GIT_COMMITTER_NAME", OsStr::new("maco test")),
+        (
+            "GIT_COMMITTER_EMAIL",
+            OsStr::new("maco-test@example.invalid"),
+        ),
+    ] {
+        assert_eq!(envs.get(OsStr::new(key)), Some(&Some(value)), "{key}");
+    }
+    assert_eq!(process.get_program(), OsStr::new("git"));
+    assert_eq!(process.get_current_dir(), Some(cwd));
+}
+
 fn commit_injected_managed_child_result(command: &ExternalAgentCommand) {
     if command.workspace_access != WorkspaceAccess::ReadWrite
         || command.writable_launch_target
@@ -1590,23 +1693,12 @@ fn commit_injected_managed_child_result(command: &ExternalAgentCommand) {
     let boundary = crate::external_agent::bind_existing_managed_child_git_boundary(&command.cwd)
         .expect("bind injected managed-child private Git boundary");
     let git = || {
-        let mut process = std::process::Command::new("git");
-        process
-            .current_dir(&command.cwd)
-            .env("GIT_DIR", boundary.private_git_dir())
-            .env("GIT_WORK_TREE", &command.cwd)
-            .env("GIT_OBJECT_DIRECTORY", boundary.private_object_dir())
-            .env(
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                boundary.shared_object_dir(),
-            )
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "maco test")
-            .env("GIT_AUTHOR_EMAIL", "maco-test@example.invalid")
-            .env("GIT_COMMITTER_NAME", "maco test")
-            .env("GIT_COMMITTER_EMAIL", "maco-test@example.invalid");
-        process
+        injected_managed_child_git_command(
+            &command.cwd,
+            boundary.private_git_dir(),
+            boundary.private_object_dir(),
+            boundary.shared_object_dir(),
+        )
     };
 
     let add = git()
@@ -1681,7 +1773,7 @@ fn injected_verified_run_without_journals(command: &ExternalAgentCommand) -> Ext
             minimum_version: "0.138.0".to_string(),
             permission_profile: "maco_external_codex".to_string(),
             workspace_access: command.workspace_access,
-            network_enabled: false,
+            network_enabled: command.development_codex_network_enabled(),
             argv_digest: "injected-digest".to_string(),
             executable_identity: "injected-identity".to_string(),
         }),
@@ -1780,12 +1872,14 @@ fn injected_command_record() -> CommandRunRecord {
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
         codex_parent_evidence: None,
         runtime_identity: None,
         fixed_version_probe_evidence: None,
+        journal_record: None,
     }
 }
 

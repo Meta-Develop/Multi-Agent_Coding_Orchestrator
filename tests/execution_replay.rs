@@ -1,6 +1,6 @@
 //! Integration coverage for execution-run replay, time travel, and fork.
 
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     execution_replay::{
         CapabilityId, EffectAction, EffectCategory, EffectDescriptor, EffectGuard, EffectId,
         EffectRearmCapability, EffectRequest, ExecutionReplayArchive, LineagePoint,

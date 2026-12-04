@@ -8,6 +8,12 @@ on:
     paths-ignore:
       - maco-coordination.json
   workflow_dispatch:
+    inputs:
+      windows_preview:
+        description: Build a portable Windows Workbench preview artifact (unsigned executable)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -56,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: account-manager/.nvmrc
           cache: npm
@@ -95,6 +101,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify embedded Sessions source and canonical archive
+        run: python3 -m unittest scripts.tests.test_workbench_package
       - name: Install Linux native prerequisites
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -149,6 +157,441 @@ jobs:
       - name: Test desktop shell
         if: matrix.mode == 'desktop'
         run: cargo test --locked --manifest-path "${DESKTOP_MANIFEST}" -p coding-agent-manager-desktop
+      - name: Inspect Windows IPC test loader
+        if: always() && matrix.os == 'windows-latest' && matrix.mode == 'desktop'
+        shell: pwsh
+        run: |
+          # Ask Cargo for the exact current executable; never pick a stale glob.
+          $messages = cargo test --locked --manifest-path "$env:DESKTOP_MANIFEST" -p coding-agent-manager-desktop --test session_ipc --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'session_ipc' -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw "Expected one session_ipc executable, found $($tests.Count)" }
+          $testExecutable = $tests[0].executable
+          python account-manager/src-tauri/tests/windows_loader_diagnostics.py "$testExecutable"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-preview:
+    name: Windows Workbench preview
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.windows_preview &&
+      github.repository == 'Meta-Develop/Multi-Agent_Coding_Orchestrator'
+    needs: required-account-manager-gate
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: account-manager/.nvmrc
+          cache: npm
+          cache-dependency-path: account-manager/package-lock.json
+      - name: Install repository Rust toolchain
+        run: |
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo --version --verbose
+      - name: Cache Windows desktop dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: account-manager/src-tauri -> target
+          cache-workspace-crates: "false"
+          cache-bin: "false"
+          shared-key: windows-workbench-preview-x86_64-msvc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Require cache to preserve checked-out source and lockfiles
+        run: git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+      - name: Install locked frontend dependencies
+        working-directory: account-manager
+        run: npm ci
+      - name: Build production frontend
+        working-directory: account-manager
+        run: npm run build
+      - name: Build portable Windows desktop with embedded frontend
+        # Direct Cargo build avoids installers and signing. The manifest's
+        # custom-protocol feature enables desktop and tauri/custom-protocol;
+        # generate_context! embeds the already-built ../dist, not devUrl.
+        run: >-
+          cargo build --locked --release --manifest-path "$env:DESKTOP_MANIFEST"
+          --bin mars-workbench --features custom-protocol
+          --target x86_64-pc-windows-msvc
+          --target-dir account-manager/src-tauri/target
+      - name: Smoke real Windows first run and usable UI without authority
+        timeout-minutes: 3
+        # Windows PowerShell includes the .NET Framework UI Automation assemblies.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'First-run smoke requires a disposable GitHub-hosted VM'
+          }
+          # Use the disposable runner's genuine Windows Known Folders. APPDATA
+          # environment overrides do not isolate directories::ProjectDirs.
+          # Refuse existing data rather than moving or deleting operator state.
+          $roaming = [Environment]::GetFolderPath('ApplicationData')
+          $local = [Environment]::GetFolderPath('LocalApplicationData')
+          if (!$roaming -or !$local) { throw 'Windows Known Folders could not be resolved' }
+          $paths = @(
+            (Join-Path $roaming 'metadevelop\coding-agent-manager'),
+            (Join-Path $local 'metadevelop\coding-agent-manager'),
+            (Join-Path $local 'dev.metadevelop.coding-agent-manager')
+          )
+          foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path) { throw "First-run smoke requires isolated empty app data: $path" }
+            New-Item -ItemType Directory -Path $path -Force | Out-Null
+          }
+          $exe = (Resolve-Path 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe').Path
+          $process = $null
+          $deadline = [DateTime]::UtcNow.AddSeconds(100)
+          $script:waitingFor = 'native window'
+          function Assert-Alive {
+            $process.Refresh()
+            if ($process.HasExited) { throw "Real preview exited during first run: $($process.ExitCode)" }
+            if ([DateTime]::UtcNow -gt $deadline) { throw "First-run UI smoke timed out waiting for $script:waitingFor" }
+          }
+          function Find-UI($name, $type) {
+            Assert-Alive
+            $process.Refresh()
+            if ($process.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $condition = [System.Windows.Automation.AndCondition]::new(
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name),
+              [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
+            )
+            return $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+          }
+          function Wait-UI($name, $type, $enabled = $true, $allowOffscreen = $false) {
+            $script:waitingFor = "$name ($type, enabled=$enabled)"
+            do {
+              $element = Find-UI $name $type
+              if ($null -ne $element -and $element.Current.IsEnabled -eq $enabled) {
+                # Focus scrolls keyboard controls into view in the WebView.
+                if ($element.Current.IsOffscreen -and $element.Current.IsKeyboardFocusable) { $element.SetFocus() }
+                if ($allowOffscreen -or !$element.Current.IsOffscreen) { return $element }
+              }
+              Start-Sleep -Milliseconds 250
+            } while ($true)
+          }
+          function Find-CompletedCheck($overview = $false) {
+            Assert-Alive
+            if ($process.MainWindowHandle -eq [IntPtr]::Zero) { return $null }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            # Match visible text by content, independent of whether WebView
+            # exposes the live region as Text, Group or another host control.
+            $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+              [System.Windows.Automation.Condition]::TrueCondition)
+            $pattern = if ($overview) { '^Last completed check ([0-9]+): (ready|setup-required|invalid-configuration|unavailable)\.$' }
+              else { '^Last completed check ([0-9]+): (Ready|Setup required|Invalid configuration|Unavailable)\.$' }
+            $visibleText = @()
+            foreach ($element in $elements) {
+              if (!$element.Current.IsOffscreen -and $element.Current.Name -cmatch $pattern) {
+                return [pscustomobject]@{ Generation = [long]$Matches[1]; State = $Matches[2] }
+              }
+              if (!$element.Current.IsOffscreen -and
+                  $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
+                $visibleText += $element.Current.Name
+              }
+            }
+            # Overview interpolates the generation and state as separate React
+            # text nodes. Require the same complete receipt after joining them.
+            $content = [regex]::Replace(($visibleText -join ' '), '\s+', ' ')
+            $content = $content -replace '\s+([.,:])', '$1'
+            $receipt = '(?:^|\s)' + $pattern.Substring(1, $pattern.Length - 2) + '(?=\s|$)'
+            if ($content -cmatch $receipt) {
+              return [pscustomobject]@{ Generation = [long]$Matches[1]; State = $Matches[2] }
+            }
+            return $null
+          }
+          function Wait-SetupCheck($expectedGeneration = $null, $overview = $false) {
+            $script:waitingFor = "completed Setup required check $expectedGeneration"
+            do {
+              $check = Find-CompletedCheck $overview
+              if ($null -eq $check) { Start-Sleep -Milliseconds 100; continue }
+              if ($null -ne $expectedGeneration -and $check.Generation -gt $expectedGeneration) {
+                throw 'An unexpected account authority check completed'
+              }
+              $expectedState = if ($overview) { 'setup-required' } else { 'Setup required' }
+              if (($null -eq $expectedGeneration -or $check.Generation -eq $expectedGeneration) -and $check.State -cne $expectedState) {
+                throw "Completed native check returned unexpected status: $($check.State)"
+              }
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($element in $elements) {
+                if (($null -eq $expectedGeneration -or $check.Generation -eq $expectedGeneration) -and
+                    $check.State -ceq $expectedState -and !$element.Current.IsOffscreen -and
+                    $element.Current.Name.Contains('managed Windows authority connection record is required')) {
+                  return $check
+                }
+              }
+              Start-Sleep -Milliseconds 100
+            } while ($true)
+          }
+          function Activate-UI($element) {
+            $pattern = $null
+            if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+              $pattern.Invoke()
+            } else {
+              # Some WebView hosts expose keyboard activation without Invoke.
+              $shell = New-Object -ComObject WScript.Shell
+              if (!$shell.AppActivate($process.Id)) { throw 'Could not focus preview for keyboard activation' }
+              $element.SetFocus()
+              $shell.SendKeys('{ENTER}')
+            }
+          }
+          function Send-UIKeys($keys) {
+            Assert-Alive
+            $shell = New-Object -ComObject WScript.Shell
+            if (!$shell.AppActivate($process.Id)) { throw 'Could not focus preview for keyboard navigation' }
+            $shell.SendKeys($keys)
+          }
+          function Wait-Page($name) {
+            # The main region retains its scroll position across route changes.
+            # Use the actual skip link to focus it, then scroll it to the top.
+            $skip = Wait-UI 'Skip to content' ([System.Windows.Automation.ControlType]::Hyperlink)
+            Activate-UI $skip
+            # Wait for the production click handler to transfer focus to main.
+            while ($skip.Current.HasKeyboardFocus) {
+              Assert-Alive
+              Start-Sleep -Milliseconds 100
+            }
+            Send-UIKeys '^{HOME}'
+            $null = Wait-UI $name ([System.Windows.Automation.ControlType]::Text)
+          }
+          function Open-Page($name) {
+            $link = Wait-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
+            Activate-UI $link
+            # A navigation link alone cannot prove that its lazy page loaded.
+            Wait-Page $name
+          }
+          function Wait-FocusedLink($name) {
+            $script:waitingFor = "keyboard focus on $name"
+            do {
+              $link = Find-UI $name ([System.Windows.Automation.ControlType]::Hyperlink)
+              if ($null -ne $link -and $link.Current.HasKeyboardFocus) { return }
+              Start-Sleep -Milliseconds 100
+            } while ($true)
+          }
+          function Open-NextPage($from, $to) {
+            $link = Wait-UI $from ([System.Windows.Automation.ControlType]::Hyperlink)
+            $link.SetFocus()
+            Send-UIKeys '{TAB}'
+            Wait-FocusedLink $to
+            Send-UIKeys '{ENTER}'
+            Wait-Page $to
+          }
+          function Wait-Text($pattern) {
+            $script:waitingFor = "visible text $pattern"
+            do {
+              Assert-Alive
+              $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+              $elements = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.Condition]::TrueCondition)
+              $visibleText = @()
+              foreach ($element in $elements) {
+                if (!$element.Current.IsOffscreen -and $element.Current.Name -match $pattern) { return }
+                if (!$element.Current.IsOffscreen -and
+                    $element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Text) {
+                  $visibleText += $element.Current.Name
+                }
+              }
+              # React's availability paragraph contains separate interpolated
+              # text nodes. WebView may expose those as separate Text controls.
+              $content = [regex]::Replace(($visibleText -join ' '), '\s+', ' ')
+              $content = $content -replace '\s+([.,:])', '$1'
+              $withinPage = $pattern -replace '^\^', '' -replace '\$$', ''
+              if ($content -match $withinPage) { return }
+              Start-Sleep -Milliseconds 100
+            } while ($true)
+          }
+          function Check-Overview($expectedGeneration = $null) {
+            Wait-Page 'Overview'
+            $null = Wait-UI 'Selected workspace' ([System.Windows.Automation.ControlType]::Text)
+            $null = Wait-UI 'Session progress' ([System.Windows.Automation.ControlType]::Text)
+            $null = Wait-UI 'Refresh account summary' ([System.Windows.Automation.ControlType]::Button)
+            # These lower-page texts may be outside the viewport. They must be
+            # present in the real WebView tree, with no synthetic account rows.
+            $null = Wait-UI 'Account quota' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Provider selections below are independent of the workspace and session. Quota is a recorded observation, not a live balance.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $null = Wait-UI 'Account availability is unverified. Open Accounts to inspect provider results, then refresh this summary.' ([System.Windows.Automation.ControlType]::Text) $true $true
+            $details = Wait-UI 'Account authority technical details' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $details
+            $check = Wait-SetupCheck $expectedGeneration $true
+            foreach ($view in @('List', 'Grid')) {
+              $button = Wait-UI $view ([System.Windows.Automation.ControlType]::Button)
+              Activate-UI $button
+            }
+            $window = [System.Windows.Automation.AutomationElement]::FromHandle($process.MainWindowHandle)
+            $bars = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+              [System.Windows.Automation.PropertyCondition]::new(
+                [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                [System.Windows.Automation.ControlType]::ProgressBar))
+            if ($bars.Count -ne 0) { throw 'Empty first run must not fabricate numeric quota' }
+            return $check
+          }
+          function Retry-SetupCheck($overview = $false) {
+            $retry = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            $before = Wait-SetupCheck $null $overview
+            Activate-UI $retry
+            # Only a completed native response advances this visible generation.
+            # A no-op click, pending IPC, or rejected IPC cannot satisfy it.
+            $after = Wait-SetupCheck ($before.Generation + 1) $overview
+            $null = Wait-UI 'Retry account authority' ([System.Windows.Automation.ControlType]::Button)
+            Write-Host "Native authority check $($before.Generation) -> $($after.Generation) completed: Setup required."
+            return $after
+          }
+          try {
+            # Normal production entry point; no fixture, credentials, service,
+            # store overrides, browser debugging/unsafe flags or network calls.
+            $process = Start-Process -FilePath $exe -PassThru
+            Wait-Page 'Overview'
+            $process.Refresh()
+            if ($process.MainWindowTitle -cne 'MARS Workbench') { throw 'Unexpected production window title' }
+            $initial = Check-Overview
+            Open-Page 'Settings'
+            $null = Wait-UI 'Credential storage backend, backup retention, relay binding, and diagnostics.' ([System.Windows.Automation.ControlType]::Text)
+            $settings = Wait-SetupCheck ($initial.Generation + 1)
+            $retried = Retry-SetupCheck
+            if ($retried.Generation -ne ($settings.Generation + 1)) { throw 'Settings retry did not complete exactly one native check' }
+            Open-Page 'Overview'
+            $returned = Check-Overview ($retried.Generation + 1)
+            Open-NextPage 'Overview' 'Workbench'
+            $null = Wait-UI 'Check again' ([System.Windows.Automation.ControlType]::Button)
+            Wait-Text '^No supported local Orca installation found\. This unit supports Orca 1\.4\.282'
+            $null = Wait-UI 'Local runtime' ([System.Windows.Automation.ControlType]::ComboBox) $false
+            $null = Wait-UI 'Connect' ([System.Windows.Automation.ControlType]::Button) $false
+            Open-NextPage 'Workbench' 'Sessions'
+            Wait-Text '^Not connected . choose a route and connect\.$'
+            $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
+            $discover = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $discover
+            # This result exists only after real native route discovery. WSL
+            # registration/SSH alias availability is not a service connection.
+            Wait-Text '^Local WSL: (available|unavailable|not configured)\. Remote SSH: (available|unavailable|not configured)\. Availability does not verify a workbench installation\.$'
+            $null = Wait-UI 'Discover routes' ([System.Windows.Automation.ControlType]::Button)
+            Wait-Text '^Not connected . choose a route and connect\.$'
+            $null = Wait-UI 'Connect route' ([System.Windows.Automation.ControlType]::Button) $false
+            Open-NextPage 'Sessions' 'Accounts'
+            $null = Wait-UI 'Local Orca provider accounts' ([System.Windows.Automation.ControlType]::Text)
+            # MACO's provider registry remains available without authority.
+            # Orca's separate provider picker requires a real installation.
+            $null = Wait-UI 'Provider' ([System.Windows.Automation.ControlType]::ComboBox)
+            foreach ($provider in @('Claude Code', 'Codex CLI', 'Cursor', 'Grok CLI', 'Gemini CLI')) {
+              $null = Wait-UI $provider ([System.Windows.Automation.ControlType]::Text) $true $true
+            }
+            $find = Wait-UI 'Find local Orca' ([System.Windows.Automation.ControlType]::Button)
+            Activate-UI $find
+            $null = Wait-UI 'Check Orca installation again' ([System.Windows.Automation.ControlType]::Button)
+            Wait-Text '^No supported local Orca installation found\. This section requires the native Windows user installation\.'
+            $link = Wait-UI 'Accounts' ([System.Windows.Automation.ControlType]::Hyperlink)
+            $link.SetFocus()
+            foreach ($previous in @('Sessions', 'Workbench', 'Overview')) {
+              Send-UIKeys '+{TAB}'
+              Wait-FocusedLink $previous
+            }
+            Send-UIKeys '{ENTER}'
+            $later = Check-Overview
+            if ($later.Generation -le $returned.Generation) { throw 'Returning Overview did not complete a fresh native check' }
+            $null = Retry-SetupCheck $true
+            # Protected idle user: allow delayed work to settle without starting
+            # a service, signing in, selecting/removing accounts or launching.
+            $idleUntil = [DateTime]::UtcNow.AddSeconds(5)
+            while ([DateTime]::UtcNow -lt $idleUntil) {
+              Assert-Alive
+              Start-Sleep -Milliseconds 250
+            }
+            Assert-Alive
+            # Core account/config directories must stay empty. The separate
+            # Tauri directory may contain WebView's ordinary browser cache.
+            foreach ($path in $paths[0..1]) {
+              if (@(Get-ChildItem -LiteralPath $path -Recurse -File).Count -ne 0) {
+                throw 'First run unexpectedly wrote core application/account data'
+              }
+            }
+            foreach ($path in $paths) {
+              $forbidden = Get-ChildItem -LiteralPath $path -Recurse -File | Where-Object {
+                $_.Name -in @('authority-connection.json', 'stored-accounts.json', 'credentials.enc.json')
+              }
+              if ($forbidden) { throw 'First run unexpectedly wrote account/authority state' }
+            }
+            Assert-Alive
+            Write-Output 'Real MARS Workbench preview passed Overview, Settings typed Retry, Workbench/Accounts disconnected states, Sessions discovery, keyboard navigation and idle checks without authority.'
+          } finally {
+            if ($null -ne $process) {
+              $process.Refresh()
+              if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
+            }
+            # The hosted VM is disposable; leave its app/cache folders for VM
+            # disposal rather than recursively deleting Windows Known Folders.
+          }
+      - name: Stage executable and provenance
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commit -cne $env:GITHUB_SHA) { throw 'Source commit does not match workflow commit' }
+          git diff --no-ext-diff --no-textconv --exit-code HEAD -- .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exe = 'account-manager/src-tauri/target/x86_64-pc-windows-msvc/release/mars-workbench.exe'
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'Desktop executable is missing' }
+          if ((Get-Item -LiteralPath $exe).Length -eq 0) { throw 'Desktop executable is empty' }
+          $stage = Join-Path $env:RUNNER_TEMP 'mars-workbench-windows-preview'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $stage
+          Copy-Item -LiteralPath 'account-manager/LICENSE', 'account-manager/NOTICE' -Destination $stage
+          python scripts/workbench-package.py (Join-Path $stage 'mars-workbench.pyz')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath 'scripts/workbench-SOURCE.json' -Destination $stage
+          Copy-Item -LiteralPath 'scripts/mars-wsl-setup.ps1', 'scripts/mars-wsl-bootstrap.py' -Destination $stage
+          $binary = Join-Path $stage 'mars-workbench.exe'
+          $manifest = [ordered]@{
+            schema = 1
+            source_commit = $commit
+            source_url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$commit"
+            target = 'x86_64-pc-windows-msvc'
+            frontend = 'embedded-production'
+            unsigned = $true
+            executable = [ordered]@{
+              path = 'mars-workbench.exe'
+              sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+              bytes = (Get-Item -LiteralPath $binary).Length
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $stage 'preview.json') -Encoding utf8NoBOM
+          $files = @('mars-workbench.exe', 'mars-workbench.pyz', 'workbench-SOURCE.json', 'mars-wsl-setup.ps1', 'mars-wsl-bootstrap.py', 'LICENSE', 'NOTICE', 'preview.json')
+          $sums = foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $stage $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $sums | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS') -Encoding ascii
+      - name: Upload portable Windows preview
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mars-workbench-windows-x86_64-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-workbench.exe
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-workbench.pyz
+            ${{ runner.temp }}/mars-workbench-windows-preview/workbench-SOURCE.json
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-wsl-setup.ps1
+            ${{ runner.temp }}/mars-workbench-windows-preview/mars-wsl-bootstrap.py
+            ${{ runner.temp }}/mars-workbench-windows-preview/LICENSE
+            ${{ runner.temp }}/mars-workbench-windows-preview/NOTICE
+            ${{ runner.temp }}/mars-workbench-windows-preview/preview.json
+            ${{ runner.temp }}/mars-workbench-windows-preview/SHA256SUMS
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
 
   required-account-manager-gate:
     name: Required account manager CI gate

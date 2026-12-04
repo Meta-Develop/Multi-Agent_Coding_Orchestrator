@@ -217,6 +217,7 @@ fn managed_parent_report_rejects_asserted_codex_parent_evidence() {
             report: asserted,
             recovered: false,
         }),
+        None,
     );
     assert!(!report.accepted);
     assert!(report.rejected);
@@ -266,6 +267,7 @@ fn managed_parent_report_rejects_self_supplied_audit_and_aggregate_evidence() {
             report: asserted,
             recovered: false,
         }),
+        None,
     );
     assert!(!report.accepted);
     assert!(report.rejected);
@@ -306,6 +308,7 @@ fn managed_parent_parsed_error_or_wrong_role_cannot_become_accepted() {
         context,
         SupervisorRuntime::Codex,
         Err(anyhow!("managed parent parser rejected the continuation")),
+        None,
     );
     assert!(!report.accepted);
     assert!(report.rejected);
@@ -340,6 +343,7 @@ fn managed_parent_parsed_error_or_wrong_role_cannot_become_accepted() {
             report: success,
             recovered: false,
         }),
+        None,
     );
     assert!(!report.accepted);
     assert!(report.rejected);
@@ -481,6 +485,202 @@ fn reviewed_worker_raw_false_acceptance_does_not_fail_final_reporting() {
         .expect("reviewed Worker acceptance event");
     assert_eq!(event.payload["raw_accepted"], false);
     assert_eq!(event.payload["accepted"], true);
+}
+
+#[test]
+fn worker_command_failure_requires_later_identical_clean_success() {
+    let clean = injected_command_record();
+    for cause in ["status", "exit", "timeout", "status-and-exit"] {
+        let mut failed = clean.clone();
+        match cause {
+            "status" => failed.status = ReviewStatus::Failed,
+            "exit" => failed.exit_code = Some(1),
+            "timeout" => failed.timed_out = true,
+            "status-and-exit" => {
+                failed.status = ReviewStatus::Failed;
+                failed.exit_code = Some(1);
+            }
+            _ => unreachable!(),
+        }
+        assert_worker_command_technical_failure(vec![failed.clone(), clean.clone()], false);
+        assert_worker_command_technical_failure(vec![failed.clone()], true);
+        assert_worker_command_technical_failure(vec![clean.clone(), failed.clone()], true);
+        let mut different = clean.clone();
+        different.command.push("different-argument".into());
+        assert_worker_command_technical_failure(vec![failed.clone(), different], true);
+        for cwd in ["other-directory", "./."] {
+            let mut different = clean.clone();
+            different.cwd = PathBuf::from(cwd);
+            assert_worker_command_technical_failure(vec![failed.clone(), different], true);
+        }
+        assert_worker_command_technical_failure(vec![failed.clone(), clean.clone(), failed], true);
+    }
+}
+
+fn assert_worker_command_technical_failure(commands: Vec<CommandRunRecord>, expected: bool) {
+    let assignment = injected_assignment(true);
+    let plan = injected_plan(assignment.clone(), 0);
+    let mut parent = injected_child_report(&assignment);
+    parent.worker_reports[0].commands_run = commands;
+    parent
+        .audit_reports
+        .push(injected_auditor_report(&assignment, &parent));
+    attach_parent_computed_review_lens_aggregate(&plan, &assignment, &mut parent);
+    let worker = &parent.worker_reports[0];
+    assert_eq!(
+        worker_technical_failure(worker, &[]),
+        expected,
+        "{worker:?}"
+    );
+    assert_eq!(reviewed_worker_failed(&parent, worker), expected);
+    assert_eq!(decomposition_worker_technical_failure(worker), expected);
+}
+
+#[test]
+fn worker_command_supersession_requires_clean_evidence() {
+    let clean = injected_command_record();
+    let mut failed = clean.clone();
+    failed.status = ReviewStatus::Failed;
+    failed.exit_code = Some(1);
+    for cause in [
+        "sandbox",
+        "environment",
+        "error",
+        "missing-exit",
+        "timeout",
+        "status",
+    ] {
+        let mut unclean = clean.clone();
+        match cause {
+            "sandbox" => unclean.sandbox_denials.push(denial_fixture(
+                SandboxDenialBoundary::InnerCodex,
+                "maco_external_codex_inner_v1",
+                Some("AGENTS.md"),
+                SandboxDenialRetryability::RequiresDeclaredException,
+            )),
+            "environment" => unclean
+                .environment_failures
+                .push(EnvironmentFailure::probe_failed("fixture failure".into())),
+            "error" => unclean.error = Some("fixture error".into()),
+            "missing-exit" => unclean.exit_code = None,
+            "timeout" => unclean.timed_out = true,
+            "status" => unclean.status = ReviewStatus::Failed,
+            _ => unreachable!(),
+        }
+        assert_worker_command_technical_failure(vec![failed.clone(), unclean.clone()], true);
+        if matches!(cause, "sandbox" | "environment" | "error") {
+            assert_worker_command_technical_failure(vec![unclean, clean.clone()], true);
+        }
+    }
+}
+
+#[test]
+fn journal_bound_exploratory_failure_does_not_fail_validated_worker() {
+    let assignment = injected_assignment(true);
+    let mut worker = injected_child_report(&assignment).worker_reports.remove(0);
+    let validation = vec!["cargo".to_string(), "test".to_string()];
+    worker.validation_results[0].command = validation.clone();
+    let mut exploratory = injected_command_record();
+    exploratory.command = vec!["git".to_string(), "log".to_string(), "-1".to_string()];
+    exploratory.status = ReviewStatus::Failed;
+    exploratory.exit_code = Some(128);
+    exploratory.journal_record = Some(JournalRecordReference {
+        line: 3,
+        start_timestamp: "2026-11-16T20:05:00Z".to_string(),
+    });
+    worker.commands_run = vec![exploratory.clone()];
+    assert!(!worker_technical_failure(&worker, &[]));
+    assert!(!decomposition_worker_technical_failure(&worker));
+
+    // Without a journal record the existing strict rule applies.
+    let mut unbound = exploratory.clone();
+    unbound.journal_record = None;
+    worker.commands_run = vec![unbound];
+    assert!(worker_technical_failure(&worker, &[]));
+
+    // A failed listed validation command, a timeout or a runner error is never excused.
+    let mut failed_validation = exploratory.clone();
+    failed_validation.command = validation;
+    let mut timed_out = exploratory.clone();
+    timed_out.timed_out = true;
+    let mut errored = exploratory.clone();
+    errored.error = Some("fixture error".to_string());
+    for record in [failed_validation, timed_out, errored] {
+        worker.commands_run = vec![record];
+        assert!(worker_technical_failure(&worker, &[]));
+    }
+
+    // Nothing is excused unless every listed validation succeeded with its command recorded.
+    worker.commands_run = vec![exploratory];
+    worker.validation_results[0].status = ReviewStatus::Failed;
+    assert!(worker_technical_failure(&worker, &[]));
+    worker.validation_results[0].status = ReviewStatus::Succeeded;
+    worker.validation_results[0].command = Vec::new();
+    assert!(worker_technical_failure(&worker, &[]));
+}
+
+#[test]
+fn journal_bound_rerun_without_exit_code_repairs_a_failed_validation() {
+    let assignment = injected_assignment(true);
+    let mut worker = injected_child_report(&assignment).worker_reports.remove(0);
+    let command = vec!["cargo".to_string(), "fmt".to_string()];
+    worker.validation_results[0].command = command.clone();
+    let mut failed = injected_command_record();
+    failed.command = command;
+    failed.status = ReviewStatus::Failed;
+    failed.exit_code = Some(1);
+    failed.journal_record = Some(JournalRecordReference {
+        line: 3,
+        start_timestamp: "2026-11-18T14:30:00Z".to_string(),
+    });
+    let mut rerun = failed.clone();
+    rerun.status = ReviewStatus::Succeeded;
+    rerun.exit_code = None;
+    rerun.journal_record = Some(JournalRecordReference {
+        line: 5,
+        start_timestamp: "2026-11-18T14:31:00Z".to_string(),
+    });
+
+    worker.commands_run = vec![failed.clone(), rerun.clone()];
+    assert!(!worker_technical_failure(&worker, &[]));
+
+    let mut unbound = rerun.clone();
+    unbound.journal_record = None;
+    worker.commands_run = vec![failed.clone(), unbound];
+    assert!(worker_technical_failure(&worker, &[]));
+
+    let mut elsewhere = rerun.clone();
+    elsewhere.cwd = std::path::PathBuf::from("elsewhere");
+    worker.commands_run = vec![failed.clone(), elsewhere];
+    assert!(worker_technical_failure(&worker, &[]));
+
+    let mut timed_out = rerun;
+    timed_out.timed_out = true;
+    worker.commands_run = vec![failed, timed_out];
+    assert!(worker_technical_failure(&worker, &[]));
+}
+
+#[test]
+fn worker_command_license_does_not_excuse_timeout() {
+    let assignment = injected_assignment(true);
+    let mut worker = injected_child_report(&assignment).worker_reports.remove(0);
+    let mut failed = injected_command_record();
+    failed.status = ReviewStatus::Failed;
+    failed.exit_code = Some(1);
+    failed.stderr = "fixture licensed failure".into();
+    let licensed = [LicensedDependentFailure {
+        dependent_id: "fixture-dependent".into(),
+        validation_name: "fixture-validation".into(),
+        failure_signature: failed.stderr.clone(),
+        paths: Vec::new(),
+        interfaces: Vec::new(),
+    }];
+    worker.commands_run = vec![failed];
+    assert!(!worker_technical_failure(&worker, &licensed));
+    worker.commands_run[0].timed_out = true;
+    assert!(worker_technical_failure(&worker, &licensed));
+    worker.commands_run.push(injected_command_record());
+    assert!(!worker_technical_failure(&worker, &licensed));
 }
 
 #[test]
@@ -1074,6 +1274,88 @@ fn worker_report_identity_rejects_declared_assignment_scope_mismatches() {
             "missing assignment-identity finding for {field}: {}",
             finding_messages(&report)
         );
+    }
+}
+
+#[test]
+fn worker_report_identity_restores_declared_order_for_reordered_fields() {
+    let mut assignment = injected_assignment(true);
+    assignment.worker_assignments[0].semantic_symbols =
+        vec!["crate::alpha".to_string(), "crate::beta".to_string()];
+    assignment.worker_assignments[0].semantic_modules =
+        vec!["crate::one".to_string(), "crate::two".to_string()];
+    assignment
+        .assigned_paths
+        .push(PathBuf::from("src/extra.rs"));
+    assignment.worker_assignments[0]
+        .assigned_paths
+        .push(PathBuf::from("src/extra.rs"));
+    let worker = assignment.worker_assignments[0].clone();
+
+    let mut report = injected_child_report(&assignment);
+    report.worker_reports[0].assigned_paths.reverse();
+    report.worker_reports[0].semantic_symbols.reverse();
+    report.worker_reports[0].semantic_modules.reverse();
+    assert_ne!(
+        report.worker_reports[0].assigned_paths,
+        worker.assigned_paths
+    );
+    assert_ne!(
+        report.worker_reports[0].semantic_symbols,
+        worker.semantic_symbols
+    );
+    assert_ne!(
+        report.worker_reports[0].semantic_modules,
+        worker.semantic_modules
+    );
+
+    validate_worker_report_evidence(
+        &assignment,
+        &AssignmentMetadata::new(),
+        Path::new("worker-assignment-identity.json"),
+        &mut report,
+    );
+
+    assert!(
+        !finding_messages(&report).contains("do not exactly match the declared"),
+        "unexpected identity finding: {}",
+        finding_messages(&report)
+    );
+    assert_eq!(
+        report.worker_reports[0].assigned_paths,
+        worker.assigned_paths
+    );
+    assert_eq!(
+        report.worker_reports[0].semantic_symbols,
+        worker.semantic_symbols
+    );
+    assert_eq!(
+        report.worker_reports[0].semantic_modules,
+        worker.semantic_modules
+    );
+}
+
+#[test]
+fn restore_declared_order_rejects_different_sets() {
+    let declared = vec!["a".to_string(), "b".to_string()];
+
+    let mut reported = declared.clone();
+    assert!(restore_declared_order(&mut reported, &declared));
+    assert_eq!(reported, declared);
+
+    let mut reported = vec!["b".to_string(), "a".to_string()];
+    assert!(restore_declared_order(&mut reported, &declared));
+    assert_eq!(reported, declared);
+
+    for mut reported in [
+        vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        vec!["a".to_string()],
+        vec!["a".to_string(), "c".to_string()],
+        vec!["a".to_string(), "a".to_string()],
+    ] {
+        let unchanged = reported.clone();
+        assert!(!restore_declared_order(&mut reported, &declared));
+        assert_eq!(reported, unchanged);
     }
 }
 
@@ -1862,17 +2144,24 @@ fn worker_journal_reconciliation_accepts_exact_multiline_and_failed_command_iden
 #[cfg(target_os = "linux")]
 #[test]
 fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command() {
-    use std::os::unix::fs::MetadataExt;
+    use clap::Parser;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     // R39x1b captured a native Codex edit between two --observe-changes -- true
     // calls, then reported an unjournaled apply_patch. Exercise both documented
     // native reporting choices and the productive Grok wrapped-shell path.
     let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
-    for mode in ["native_true", "native_payload", "wrapped_shell"] {
+    for mode in [
+        "native_true",
+        "native_payload",
+        "native_pending",
+        "native_relaunch",
+        "wrapped_shell",
+    ] {
         let (temp, worktree, base, _) = observed_parent_journal("true");
-        let journal = temp.path().canonicalize().unwrap().join("worker.jsonl");
+        let mut journal = temp.path().canonicalize().unwrap().join("worker.jsonl");
         let metadata = fs::metadata(&journal).unwrap();
-        let identity = crate::safe_state::FileIdentity {
+        let mut identity = crate::safe_state::FileIdentity {
             device: metadata.dev(),
             file: metadata.ino(),
         };
@@ -1911,19 +2200,63 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             // launch apply_patch or apply its payload a second time.
             fs::write(worktree.join("README.md"), "original\nHello from MACO\n").unwrap();
         }
-        run_worker_execution_journal_command_with_clock(
-            &journal,
-            &identity,
-            &automatic_entry(edit_argv.clone()),
-            mode != "wrapped_shell",
-            true,
-        )
-        .unwrap();
         let verify_argv = vec![
             "/bin/sh".into(),
             "-c".into(),
             "test \"$(cat README.md)\" = \"$(printf 'original\\nHello from MACO')\"".into(),
         ];
+        if matches!(mode, "native_pending" | "native_relaunch") {
+            if mode == "native_relaunch" {
+                // Production corrections keep the worktree and bind a new,
+                // empty journal. Never reuse or repair the previous attempt.
+                journal = journal.with_file_name("relaunch.jsonl");
+                let file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&journal)
+                    .unwrap();
+                identity = crate::safe_state::FileIdentity {
+                    device: file.metadata().unwrap().dev(),
+                    file: file.metadata().unwrap().ino(),
+                };
+            }
+            let before = fs::read(&journal).unwrap();
+            let error = run_worker_execution_journal_command_with_clock(
+                &journal,
+                &identity,
+                &automatic_entry(verify_argv.clone()),
+                false,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with("WorkerJournalObservationRequired:"),
+                "{error}"
+            );
+            assert_eq!(fs::read(&journal).unwrap(), before);
+            let argv: Vec<String> = serde_json::from_str(
+                error
+                    .split_once("Observation argv (JSON array): ")
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            crate::cli::Cli::try_parse_from(argv)
+                .unwrap()
+                .run()
+                .unwrap();
+        } else {
+            run_worker_execution_journal_command_with_clock(
+                &journal,
+                &identity,
+                &automatic_entry(edit_argv.clone()),
+                mode != "wrapped_shell",
+                true,
+            )
+            .unwrap();
+        }
         run_worker_execution_journal_command_with_clock(
             &journal,
             &identity,
@@ -1954,6 +2287,7 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             .map(|command| CommandRunRecord {
                 command,
                 cwd: worktree.clone(),
+                journal_record: None,
                 ..injected_command_record()
             })
             .collect();
@@ -1976,6 +2310,20 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             fs::read_to_string(worktree.join("README.md")).unwrap(),
             "original\nHello from MACO\n"
         );
+
+        if matches!(mode, "native_pending" | "native_relaunch") {
+            let mut outside_scope = assignment.clone();
+            outside_scope.assigned_paths = vec![PathBuf::from("src/allowed.rs")];
+            let mut rejected = report.clone();
+            validate_worker_execution_journal_evidence(
+                &outside_scope,
+                report_path,
+                &journals,
+                &mut rejected,
+            );
+            assert!(!rejected.accepted, "{mode}: recovered edit escaped scope");
+            assert!(finding_messages(&rejected).contains("outside assigned_paths"));
+        }
 
         // Neither a true observation nor an observed content digest is a
         // license to infer a native command identity. A modified payload is
@@ -2476,6 +2824,336 @@ fn worker_journal_wrapper_started_only_is_rejected_by_canonicalizer_phase_filter
 }
 
 #[cfg(target_os = "linux")]
+fn journal_record_reference_fixture(
+    script: &str,
+) -> (tempfile::TempDir, WorkerExecutionJournalEvidenceSet) {
+    use std::os::unix::fs::MetadataExt;
+    let (temp, cwd, _, entries) = observed_parent_journal(script);
+    let journal = temp.path().canonicalize().unwrap().join("worker.jsonl");
+    let metadata = fs::metadata(&journal).unwrap();
+    let mut journals =
+        injected_worker_journal_evidence(WorkerExecutionJournalStatus::Loaded(entries));
+    journals.get_mut("worker-a").unwrap().command_binding = Some(WorkerJournalCommandBinding {
+        executable: PathBuf::from("/run/provided MACO/maco"),
+        journal,
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        cwd,
+    });
+    (temp, journals)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_resolves_multiline_command() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let script = "printf 'a\\n'\n\nprintf 'b\\n'";
+    let (_temp, journals) = journal_record_reference_fixture(script);
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let line = entries.len() as u64;
+    let entry = entries.last().unwrap();
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    let mut record = injected_command_record();
+    record.command = Vec::new();
+    record.cwd = entry.cwd.clone();
+    record.journal_record = Some(JournalRecordReference {
+        line,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    report.worker_reports[0].commands_run = vec![record];
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("journal-record-reference.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(report.accepted, "{}", finding_messages(&report));
+    assert_eq!(
+        &report.worker_reports[0].commands_run[0].command,
+        &entry.command
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_accepts_exact_matching_command() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let script = "printf 'a\\n'\n\nprintf 'b\\n'";
+    let (_temp, journals) = journal_record_reference_fixture(script);
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let line = entries.len() as u64;
+    let entry = entries.last().unwrap();
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    let mut record = injected_command_record();
+    record.command = entry.command.clone();
+    record.cwd = entry.cwd.clone();
+    record.journal_record = Some(JournalRecordReference {
+        line,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    report.worker_reports[0].commands_run = vec![record];
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("journal-record-reference.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(report.accepted, "{}", finding_messages(&report));
+    assert_eq!(
+        &report.worker_reports[0].commands_run[0].command,
+        &entry.command
+    );
+
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    let mut record = injected_command_record();
+    record.command = entry.command.clone();
+    record.cwd = PathBuf::from("/nonexistent-cwd");
+    record.journal_record = Some(JournalRecordReference {
+        line,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    report.worker_reports[0].commands_run = vec![record];
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("journal-record-reference.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(!report.accepted);
+    assert!(finding_messages(&report).contains("journal_record"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_completes_omitted_journal_commands() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let (_temp, journals) = journal_record_reference_fixture("printf 'a\\n'");
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let line = entries.len() as u64;
+    let entry = entries.last().unwrap();
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    report.worker_reports[0].commands_run = Vec::new();
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("omitted-journal-command.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(report.accepted, "{}", finding_messages(&report));
+    let worker = &report.worker_reports[0];
+    assert_eq!(worker.commands_run.len(), 1);
+    let appended = &worker.commands_run[0];
+    assert_eq!(appended.command, entry.command);
+    assert_eq!(appended.cwd, entry.cwd);
+    assert_eq!(appended.status, ReviewStatus::Succeeded);
+    assert!(appended.stdout.is_empty() && appended.stderr.is_empty());
+    assert_eq!(
+        appended.journal_record,
+        Some(JournalRecordReference {
+            line,
+            start_timestamp: entry.start_timestamp.clone(),
+        })
+    );
+    assert!(worker.findings.iter().any(|finding| {
+        finding.severity == FindingSeverity::Info
+            && finding
+                .message
+                .contains("MACO appended 1 commands_run entries")
+    }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_binds_complete_commands_run() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let (_temp, journals) = journal_record_reference_fixture("printf 'a\\n'");
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let entry = entries.last().unwrap();
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    let mut record = injected_command_record();
+    record.command = entry.command.clone();
+    record.cwd = entry.cwd.clone();
+    report.worker_reports[0].commands_run = vec![record.clone()];
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("complete-journal-commands.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(report.accepted, "{}", finding_messages(&report));
+    // The reported command is bound to its journal record (#1075); nothing is appended.
+    record.journal_record = Some(JournalRecordReference {
+        line: entries.len() as u64,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    assert_eq!(report.worker_reports[0].commands_run, vec![record]);
+    assert!(!report.worker_reports[0]
+        .findings
+        .iter()
+        .any(|finding| finding.message.contains("MACO appended")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reported_journal_command_binding_excuses_direct_worker_exploratory_failure() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let (_temp, mut journals) = journal_record_reference_fixture("printf 'a\\n'");
+    let WorkerExecutionJournalStatus::Loaded(entries) =
+        &mut journals.get_mut("worker-a").unwrap().status
+    else {
+        panic!("loaded")
+    };
+    // The exploratory command exited 1, like rg without a match (#1075).
+    entries
+        .last_mut()
+        .unwrap()
+        .observation
+        .as_mut()
+        .unwrap()
+        .exit_code = Some(1);
+    let entry = entries.last().unwrap().clone();
+    let reference = Some(JournalRecordReference {
+        line: entries.len() as u64,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    let direct_report = |record: CommandRunRecord| {
+        let mut assignment = injected_assignment(true);
+        let mut worker = injected_child_report(&assignment).worker_reports.remove(0);
+        assignment.id = worker.id.clone();
+        assignment.role = AgentRole::Worker;
+        assignment.worker_assignments.clear();
+        worker.commands_run = vec![record];
+        worker.validation_results[0].command = vec!["cargo".to_string(), "test".to_string()];
+        let mut report = direct_worker_report_envelope(worker);
+        validate_worker_execution_journal_evidence(
+            &assignment,
+            Path::new("reported-exploratory-failure.json"),
+            &journals,
+            &mut report,
+        );
+        report
+    };
+    let mut record = injected_command_record();
+    record.command = entry.command.clone();
+    record.cwd = entry.cwd.clone();
+    record.status = ReviewStatus::Failed;
+    record.exit_code = Some(1);
+
+    // The reported failure is bound in the envelope and in its nested report
+    // alike, so it does not fail the validated Worker (#1061).
+    let report = direct_report(record.clone());
+    assert!(report.accepted, "{}", finding_messages(&report));
+    assert_eq!(report.commands_run.len(), 1);
+    assert_eq!(report.commands_run[0].journal_record, reference);
+    assert_eq!(report.worker_reports[0].commands_run, report.commands_run);
+    assert!(!worker_technical_failure(&report.worker_reports[0], &[]));
+
+    // A reported status that differs from the journal record stays unbound; the
+    // journal record is appended separately, as before (#1053).
+    record.status = ReviewStatus::Succeeded;
+    record.exit_code = Some(0);
+    let report = direct_report(record);
+    let commands = &report.worker_reports[0].commands_run;
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0].journal_record, None);
+    assert_eq!(commands[1].journal_record, reference);
+    assert_eq!(&report.commands_run, commands);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_rejects_invalid_references() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let (_temp, journals) = journal_record_reference_fixture("printf 'a\\n'\n\nprintf 'b\\n'");
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let finished = entries.last().unwrap();
+    let valid_line = entries.len() as u64;
+    for (line, start_timestamp, command) in [
+        (0, finished.start_timestamp.clone(), Vec::new()),
+        (valid_line + 1, finished.start_timestamp.clone(), Vec::new()),
+        (1, entries[0].start_timestamp.clone(), Vec::new()),
+        (valid_line, "1970-01-01T00:00:00Z".to_string(), Vec::new()),
+        (
+            valid_line,
+            finished.start_timestamp.clone(),
+            vec!["retyped".to_string()],
+        ),
+    ] {
+        let assignment = injected_assignment(true);
+        let mut report = injected_child_report(&assignment);
+        let mut record = injected_command_record();
+        record.command = command;
+        record.cwd = finished.cwd.clone();
+        record.journal_record = Some(JournalRecordReference {
+            line,
+            start_timestamp,
+        });
+        report.worker_reports[0].commands_run = vec![record];
+        validate_worker_execution_journal_evidence(
+            &assignment,
+            Path::new("journal-record-reference.json"),
+            &journals,
+            &mut report,
+        );
+        assert!(!report.accepted, "line={line}");
+        assert!(
+            finding_messages(&report).contains("journal_record"),
+            "line={line}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_record_reference_invalid_wrapper_command_stays_unchanged() {
+    let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
+    let (_temp, journals, wrapper) = wrapper_journal_fixture(false);
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    let entry = entries.last().unwrap();
+    let assignment = injected_assignment(true);
+    let mut report = injected_child_report(&assignment);
+    let mut record = injected_command_record();
+    record.command = wrapper.clone();
+    record.cwd = journals["worker-a"]
+        .command_binding
+        .as_ref()
+        .unwrap()
+        .cwd
+        .clone();
+    record.journal_record = Some(JournalRecordReference {
+        line: entries.len() as u64,
+        start_timestamp: entry.start_timestamp.clone(),
+    });
+    report.worker_reports[0].commands_run = vec![record];
+    validate_worker_execution_journal_evidence(
+        &assignment,
+        Path::new("journal-record-reference.json"),
+        &journals,
+        &mut report,
+    );
+    assert!(!report.accepted);
+    assert!(finding_messages(&report).contains("journal_record"));
+    assert_eq!(report.worker_reports[0].commands_run[0].command, wrapper);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn worker_journal_child_envelope_and_distinct_validation_wrappers_are_rewritten() {
     let _error = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS).with_statx_enosys();
@@ -2791,7 +3469,26 @@ fn worker_journal_wrapper_direct_envelope_preserves_failed_command_metadata() {
         &mut report,
     );
     record.command = entry.command.clone();
-    assert_eq!(report.commands_run, vec![record]);
+    // The reported failed command is bound to its completed record (#1075).
+    let WorkerExecutionJournalStatus::Loaded(entries) = &journals["worker-a"].status else {
+        panic!("loaded")
+    };
+    record.journal_record = Some(JournalRecordReference {
+        line: entries.len() as u64,
+        start_timestamp: entries.last().unwrap().start_timestamp.clone(),
+    });
+    // The unreported completed record at line 2 is appended (#1053); the
+    // reported failed command keeps its metadata and is not duplicated.
+    assert_eq!(report.commands_run.len(), 2);
+    assert_eq!(report.commands_run[0], record);
+    assert_eq!(
+        report.commands_run[1]
+            .journal_record
+            .as_ref()
+            .map(|reference| reference.line),
+        Some(2)
+    );
+    assert_eq!(report.commands_run[1].status, ReviewStatus::Succeeded);
     assert_eq!(report.commands_run, report.worker_reports[0].commands_run);
     assert_eq!(report.validation_results[0].command, entry.command);
     assert_eq!(
@@ -2799,7 +3496,7 @@ fn worker_journal_wrapper_direct_envelope_preserves_failed_command_metadata() {
         report.worker_reports[0].validation_results
     );
     assert!(!finding_messages(&report).contains("commands_run entries are not supported"));
-    // Canonicalization is idempotent and does not add execution evidence.
+    // Canonicalization and journal completion are idempotent: a second pass adds nothing.
     let normalized = report.clone();
     validate_worker_execution_journal_evidence(
         &assignment,
@@ -3660,12 +4357,14 @@ fn supervisor_required_optional_and_vector_paths_share_reversible_serialization(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
         codex_parent_evidence: None,
         runtime_identity: None,
         fixed_version_probe_evidence: None,
+        journal_record: None,
     };
     let value = serde_json::to_value(record).expect("serialize command cwd");
     assert_eq!(value["cwd"], encoded);

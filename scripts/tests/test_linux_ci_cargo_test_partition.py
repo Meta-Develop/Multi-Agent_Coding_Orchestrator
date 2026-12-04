@@ -31,8 +31,10 @@ def sample_package() -> dict:
     return {
         "targets": [
             {"kind": ["custom-build"], "name": "build-script-build"},
-            {"kind": ["lib"], "name": "multi-agent-coding-orchestrator"},
+            {"kind": ["lib"], "name": "multi_agent_runtime_system"},
             {"kind": ["bin"], "name": "maco"},
+            {"kind": ["bin"], "name": "mars"},
+            {"kind": ["bin"], "name": "multi-agent-runtime-system"},
             {"kind": ["test"], "name": "merge_cli"},
             {"kind": ["bench"], "name": "coordination"},
         ]
@@ -47,7 +49,13 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
         self.assertEqual(partition.partition_argv(targets, "doc"), ["--doc"])
         self.assertEqual(
             partition.partition_argv(targets, "non-lib"),
-            ["--bench", "coordination", "--bin", "maco", "--test", "merge_cli"],
+            [
+                "--bench", "coordination",
+                "--bin", "maco",
+                "--bin", "mars",
+                "--bin", "multi-agent-runtime-system",
+                "--test", "merge_cli",
+            ],
         )
 
     def test_custom_build_target_is_excluded(self) -> None:

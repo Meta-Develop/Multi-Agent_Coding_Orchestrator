@@ -3,6 +3,302 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 #[test]
+fn drvfs_link_fallback_creates_updates_and_releases_claims() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    SafeRoot::open_or_create(claims_dir(temp.path()))?;
+    let draft = temp.path().join("draft.md");
+    fs::write(
+        &draft,
+        initial_draft_text(
+            "link-claim",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/claim.rs",
+        ),
+    )?;
+    let _fault = ClaimAtomicTestFaultGuard::install(Some(libc::EINVAL), None);
+    CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+    apply_with_clock(
+        temp.path(),
+        &draft,
+        "owner",
+        &LiveClock::parse("2026-05-20T00:00:00Z")?,
+    )?;
+    heartbeat_with_clock(
+        temp.path(),
+        "link-claim",
+        "owner",
+        &LiveClock::parse("2026-05-20T00:01:00Z")?,
+    )?;
+    let report = mutate_claim(
+        temp.path(),
+        "link-claim",
+        "owner",
+        &LiveClock::parse("2026-05-20T00:02:00Z")?,
+        ClaimMutation::OwnerRelease {
+            status: "done",
+            reason: "finished",
+        },
+        |_| Ok(()),
+    )?;
+    assert_eq!(report.status.as_deref(), Some("done"));
+    assert_eq!(
+        fs::metadata(claims_dir(temp.path()).join("link-claim.md"))?.nlink(),
+        1
+    );
+    assert!(fallback_residue_paths(&claims_dir(temp.path()))?.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_claim_creation_recovers_only_identical_two_link_generations() -> Result<()> {
+    for conflict in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = SafeRoot::open_or_create(claims_dir(temp.path()))?;
+        let lock = acquire_claim_board_lock(&root)?;
+        let directory = open_claim_board_directory(&root)?;
+        let contents = claim_text(
+            "link-claim",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/claim.rs",
+        );
+        let staged =
+            stage_claim_file(&directory, OsStr::new("link-claim.md"), contents.as_bytes())?;
+        if conflict {
+            let _fault = ClaimAtomicTestFaultGuard::install(
+                None,
+                Some(ClaimFallbackCrashPoint::LinkPublication),
+            );
+            CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+            assert!(
+                move_regular_noreplace(&directory, &staged.name, OsStr::new("link-claim.md"))
+                    .is_err()
+            );
+            // Simulate a concurrent writer replacing the published claim with a new generation.
+            fs::remove_file(root.path().join("link-claim.md"))?;
+            AtomicStateWriter::write_direct(&root, "link-claim.md", b"concurrent generation")?;
+            assert_eq!(fs::metadata(root.path().join(&staged.name))?.nlink(), 1);
+            assert!(recover_claim_fallback_transactions(&root, &lock).is_err());
+            assert!(root.direct_child_exists(&staged.name)?);
+            assert_eq!(
+                fs::read(root.path().join("link-claim.md"))?,
+                b"concurrent generation"
+            );
+        } else {
+            let _fault = ClaimAtomicTestFaultGuard::install(
+                Some(libc::EINVAL),
+                Some(ClaimFallbackCrashPoint::LinkPublication),
+            );
+            CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+            assert!(
+                move_regular_noreplace(&directory, &staged.name, OsStr::new("link-claim.md"))
+                    .is_err()
+            );
+            assert_eq!(fs::metadata(root.path().join(&staged.name))?.nlink(), 2);
+            recover_claim_fallback_transactions(&root, &lock)?;
+            assert!(!root.direct_child_exists(&staged.name)?);
+            assert_eq!(
+                read_entry_generation(&root, OsStr::new("link-claim.md"), MAX_CLAIM_BYTES)?.bytes,
+                contents.as_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linked_existing_claim_recovers_displacement_and_publication_interruptions() -> Result<()> {
+    for publish_new in [false, true] {
+        let temp = tempfile::tempdir()?;
+        write_claim(
+            temp.path(),
+            "link-existing",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+        )?;
+        let root = SafeRoot::open_existing(claims_dir(temp.path()))?;
+        let lock = acquire_claim_board_lock(&root)?;
+        let (_, board) = load_stable_claim_board(&root, &lock)?;
+        let directory = open_claim_board_directory(&root)?;
+        let target = OsStr::new("link-existing.md");
+        let previous = board.entries.get(target).context("old generation")?;
+        let updated = claim_text(
+            "link-existing",
+            "owner",
+            "active",
+            "2026-05-20T00:01:00Z",
+            "src/claim.rs",
+        );
+        let staged = stage_claim_file(&directory, target, updated.as_bytes())?;
+        let transaction = ClaimFallbackTransaction::new(target, &board, previous, &staged)?;
+        let _fault = ClaimAtomicTestFaultGuard::install(Some(libc::EINVAL), None);
+        CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+        if publish_new {
+            rename_claim_entry(
+                &directory,
+                target,
+                &transaction.name,
+                libc::RENAME_NOREPLACE,
+            )?;
+            CLAIM_TEST_FALLBACK_CRASH
+                .with(|value| value.set(Some(ClaimFallbackCrashPoint::LinkPublication)));
+            assert!(
+                rename_claim_entry(&directory, &staged.name, target, libc::RENAME_NOREPLACE)
+                    .is_err()
+            );
+        } else {
+            CLAIM_TEST_FALLBACK_CRASH
+                .with(|value| value.set(Some(ClaimFallbackCrashPoint::LinkPublication)));
+            assert!(rename_claim_entry(
+                &directory,
+                target,
+                &transaction.name,
+                libc::RENAME_NOREPLACE
+            )
+            .is_err());
+        }
+        prepare_claim_board(&root, &lock)?;
+        let observed = read_entry_generation(&root, target, MAX_CLAIM_BYTES)?;
+        assert_eq!(
+            observed.bytes,
+            if publish_new {
+                updated.as_bytes()
+            } else {
+                previous.bytes.as_slice()
+            }
+        );
+        assert!(fallback_residue_paths(root.path())?.is_empty());
+        assert!(!root.direct_child_exists(&staged.name)?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projection_intent_recovers_committed_authority_and_refuses_stable_identity_drift() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().join(LIVE_CONTROL_DIRECTORY))?;
+    let projection = temp.path().join("projection");
+    let placement = LivePlacement {
+        root: Some(root.clone()),
+        projection: Some(projection.clone()),
+        context: None,
+    };
+    let lock = acquire_claim_board_lock(&root)?;
+    let name = OsStr::new("projection-claim.md");
+    let contents = claim_text(
+        "projection-claim",
+        "owner",
+        "active",
+        "2026-05-20T00:00:00Z",
+        "src/projection.rs",
+    );
+    begin_projection(&placement, &lock, name, contents.as_bytes())?;
+    AtomicStateWriter::write_direct(&root, name, contents.as_bytes())?;
+    inspect_projection(&placement)?;
+    sync_projection(&placement, &lock)?;
+    assert_eq!(fs::read(projection.join(name))?, contents.as_bytes());
+    inspect_projection(&placement)?;
+    AtomicStateWriter::write_direct(
+        &SafeRoot::open_existing(&projection)?,
+        name,
+        contents.as_bytes(),
+    )?;
+    assert!(inspect_projection(&placement).is_err());
+    assert!(sync_projection(&placement, &lock).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn external_live_mutators_use_authority_and_synchronized_projection() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let base = fs::canonicalize(temp.path())?;
+    let repo_path = base.join("repo");
+    git2::Repository::init(&repo_path)?;
+    SafeRoot::open_or_create(base.join("control"))?;
+    let config = base.join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&crate::machine_global::MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: Some(base.join("control")),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let selection = crate::machine_global::RepositoryStateSelection::load(&config)?
+        .with_test_registry(base.join("registrations"));
+    crate::machine_global::with_test_repository_state_selection(selection, || -> Result<()> {
+        for (id, timestamp) in [
+            ("stale-projection", "2026-05-20T00:00:00Z"),
+            ("released-projection", "2026-05-20T02:00:00Z"),
+        ] {
+            let draft = base.join("draft.md");
+            fs::write(
+                &draft,
+                initial_draft_text(id, "owner", "active", timestamp, "src/claim.rs"),
+            )?;
+            apply_with_clock(&repo_path, &draft, "owner", &LiveClock::parse(timestamp)?)?;
+            if id == "stale-projection" {
+                heartbeat_with_clock(
+                    &repo_path,
+                    id,
+                    "owner",
+                    &LiveClock::parse("2026-05-20T00:01:00Z")?,
+                )?;
+                override_release_with_clock(
+                    &repo_path,
+                    id,
+                    "maintainer",
+                    "stale claim",
+                    &LiveClock::parse("2026-05-20T02:00:00Z")?,
+                )?;
+            } else {
+                mutate_claim(
+                    &repo_path,
+                    id,
+                    "owner",
+                    &LiveClock::parse("2026-05-20T02:01:00Z")?,
+                    ClaimMutation::OwnerRelease {
+                        status: "done",
+                        reason: "finished",
+                    },
+                    |_| Ok(()),
+                )?;
+            }
+        }
+        let now = LiveClock::parse("2026-05-20T02:02:00Z")?;
+        assert_eq!(status(&repo_path, &now)?.claim_count, 2);
+        assert_eq!(status(&repo_path, &now)?.lock_count, 0);
+        assert!(validate(&repo_path, &now)?.valid);
+        let placement = resolve_live_placement(&repo_path, false)?;
+        let root = placement.root.as_ref().context("authority root")?;
+        for id in ["stale-projection", "released-projection"] {
+            let name = format!("{id}.md");
+            assert_eq!(
+                fs::read(root.path().join(&name))?,
+                fs::read(claims_dir(&repo_path).join(&name))?
+            );
+        }
+        assert!(!claims_dir(&repo_path).join(BOARD_LOCK_FILE).exists());
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn captured_claim_identity_is_live_on_parent_and_two_scoped_threads() {
     let identity = current_claim_process_identity();
     assert!(identity.process_start_time.is_some());
@@ -166,6 +462,7 @@ fn supported_claim_incarnations_refuse_changed_boot_ticks_and_mixed_schemes() {
 #[cfg(target_os = "linux")]
 struct ClaimAtomicTestFaultGuard {
     previous_errno: Option<i32>,
+    previous_noreplace: Option<i32>,
     previous_crash: Option<ClaimFallbackCrashPoint>,
 }
 
@@ -176,9 +473,11 @@ impl ClaimAtomicTestFaultGuard {
         crash: Option<ClaimFallbackCrashPoint>,
     ) -> ClaimAtomicTestFaultGuard {
         let previous_errno = CLAIM_TEST_EXCHANGE_ERRNO.with(|value| value.replace(errno));
+        let previous_noreplace = CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.replace(None));
         let previous_crash = CLAIM_TEST_FALLBACK_CRASH.with(|value| value.replace(crash));
         ClaimAtomicTestFaultGuard {
             previous_errno,
+            previous_noreplace,
             previous_crash,
         }
     }
@@ -188,6 +487,7 @@ impl ClaimAtomicTestFaultGuard {
 impl Drop for ClaimAtomicTestFaultGuard {
     fn drop(&mut self) {
         CLAIM_TEST_EXCHANGE_ERRNO.with(|value| value.set(self.previous_errno));
+        CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(self.previous_noreplace));
         CLAIM_TEST_FALLBACK_CRASH.with(|value| value.set(self.previous_crash));
     }
 }
@@ -767,12 +1067,12 @@ fn noreplace_fallback_recovers_crashes_before_and_after_new_publication() -> Res
     for (claim_id, crash, expected_heartbeats) in [
         (
             "fallback-crash-old",
-            ClaimFallbackCrashPoint::AfterOldDisplacement,
+            ClaimFallbackCrashPoint::OldDisplacement,
             0,
         ),
         (
             "fallback-crash-new",
-            ClaimFallbackCrashPoint::AfterNewPublication,
+            ClaimFallbackCrashPoint::NewPublication,
             1,
         ),
     ] {
@@ -815,7 +1115,7 @@ fn fallback_recovery_preserves_tampered_duplicate_and_unsafe_residue() -> Result
         {
             let _fault = ClaimAtomicTestFaultGuard::install(
                 Some(libc::EINVAL),
-                Some(ClaimFallbackCrashPoint::AfterOldDisplacement),
+                Some(ClaimFallbackCrashPoint::OldDisplacement),
             );
             heartbeat_with_clock(
                 repo,
@@ -1889,5 +2189,410 @@ fn apply_rejects_writable_or_nonempty_claim_board_lock() -> Result<()> {
         .to_string()
         .contains("claim board lock is unsafe or unavailable"));
     assert!(!directory.join("lock-reject.md").exists());
+    Ok(())
+}
+
+#[test]
+fn reader_requires_canonical_claim_timestamps() -> Result<()> {
+    let rejected = [
+        ("unpadded-date", "2026-1-1"),
+        ("unpadded-time", "2026-1-1T00:00:00Z"),
+        ("year-zero", "0000-02-29T00:00:00Z"),
+        ("leap-second", "2026-01-01T00:00:60Z"),
+    ];
+    for (id, timestamp) in rejected {
+        assert!(parse_canonical_timestamp_seconds(timestamp).is_err());
+        let parsed = parse_claim_file(
+            PathBuf::from(CLAIMS_DIR).join(format!("{id}.md")),
+            &claim_text(id, id, "active", timestamp, "src/live_claim.rs"),
+        );
+        assert!(parsed.issues.iter().any(|issue| {
+            issue.field == "created"
+                && issue.message == "claim timestamp is malformed or out of bounds"
+        }));
+    }
+    for (id, timestamp) in &rejected[1..] {
+        let temp = tempfile::tempdir()?;
+        write_claim(temp.path(), id, id, "active", timestamp)?;
+        assert!(status(temp.path(), &LiveClock::parse("2026-01-02T00:00:00Z")?).is_err());
+        let now = LiveClock::parse("2026-01-02T00:00:00Z")?;
+        let parsed = parse_claim_file(
+            PathBuf::from(CLAIMS_DIR).join(format!("{id}.md")),
+            &claim_text(id, id, "active", timestamp, "src/live_claim.rs"),
+        );
+        let summary = summary_from_parsed(&parsed, &now);
+        assert_eq!(summary.liveness.state, "unknown");
+        assert_eq!(summary.liveness.age_minutes, None);
+    }
+    for timestamp in [
+        "2026-01-01",
+        "2026-01-01T00:00:00Z",
+        "`2026-01-01T00:00:00Z`",
+    ] {
+        let canonical = parse_canonical_timestamp_seconds(timestamp)?;
+        let seconds = parse_timestamp_seconds(timestamp)?;
+        assert_eq!(canonical, seconds);
+    }
+    let parsed = parse_claim_file(
+        PathBuf::from(CLAIMS_DIR).join("canonical.md"),
+        &claim_text(
+            "canonical",
+            "canonical",
+            "active",
+            "2026-01-01T00:00:00Z",
+            "src/live_claim.rs",
+        ),
+    );
+    assert!(!parsed
+        .issues
+        .iter()
+        .any(|issue| matches!(issue.field.as_str(), "created" | "updated" | "heartbeat")));
+    let temp = tempfile::tempdir()?;
+    write_claim(
+        temp.path(),
+        "canonical",
+        "canonical",
+        "active",
+        "2026-01-01T00:00:00Z",
+    )?;
+    let report = status(temp.path(), &LiveClock::parse("2026-01-01T00:30:00Z")?)?;
+    assert_eq!(report.claims[0].liveness.state, "fresh");
+    assert_eq!(report.claims[0].liveness.age_minutes, Some(30));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_claim_staging_preserves_previous_generation_and_scavenges_temp() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    write_claim(
+        temp.path(),
+        "staged-update",
+        "owner",
+        "active",
+        "2026-05-20T00:00:00Z",
+    )?;
+    let root = SafeRoot::open_existing(claims_dir(temp.path()))?;
+    let lock = acquire_claim_board_lock(&root)?;
+    let target = OsStr::new("staged-update.md");
+    let previous = read_entry_generation(&root, target, MAX_CLAIM_BYTES)?;
+    let staged = stage_claim_file(
+        &open_claim_board_directory(&root)?,
+        target,
+        b"interrupted unpublished update",
+    )?;
+    assert_ne!(staged.generation.identity, previous.identity);
+    assert_eq!(fs::metadata(root.path().join(&staged.name))?.nlink(), 1);
+    prepare_claim_board(&root, &lock)?;
+    assert!(!root.direct_child_exists(&staged.name)?);
+    assert_eq!(
+        read_entry_generation(&root, target, MAX_CLAIM_BYTES)?,
+        previous
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn projection_fixture() -> Result<(tempfile::TempDir, LivePlacement, KernelStateLock)> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().join(LIVE_CONTROL_DIRECTORY))?;
+    let lock = acquire_claim_board_lock(&root)?;
+    let placement = LivePlacement {
+        root: Some(root),
+        projection: Some(temp.path().join("projection")),
+        context: None,
+    };
+    Ok((temp, placement, lock))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projection_recovers_empty_and_partial_staging_but_refuses_unknown_or_replaced_temps(
+) -> Result<()> {
+    for partial in [0, 17] {
+        for tamper in ["none", "identity", "contents", "unknown"] {
+            let (_temp, placement, lock) = projection_fixture()?;
+            let root = placement.root.as_ref().context("authority")?;
+            let name = OsStr::new("staged-projection.md");
+            let contents = claim_text(
+                "staged-projection",
+                "owner",
+                "active",
+                "2026-05-20T00:00:00Z",
+                "src/staged.rs",
+            );
+            begin_projection(&placement, &lock, name, contents.as_bytes())?;
+            AtomicStateWriter::write_direct(root, name, contents.as_bytes())?;
+            PROJECTION_WRITE_CRASH.with(|fault| fault.set(Some(partial)));
+            assert!(sync_projection(&placement, &lock).is_err());
+            inspect_projection(&placement)?;
+            let manifest = read_projection_manifest(root)?;
+            let stage = manifest
+                .pending
+                .as_ref()
+                .and_then(|intent| intent.stage.as_ref())
+                .context("stage")?;
+            let projection =
+                SafeRoot::open_existing(placement.projection.as_ref().context("projection")?)?;
+            let slot = projection_stage_root(&projection, stage)?.context("stage root")?;
+            assert_eq!(fs::read(slot.path().join("next"))?.len(), partial);
+            match tamper {
+                "identity" if partial != 0 => {
+                    AtomicStateWriter::write_direct(&slot, "next", &contents.as_bytes()[..partial])?
+                }
+                "identity" => continue, // The planned, empty inode has not yet been recorded.
+                "contents" => {
+                    fs::write(slot.path().join("next"), b"foreign")?;
+                }
+                "unknown" => AtomicStateWriter::write_direct(
+                    &projection,
+                    ".staged-projection.md.3-4.tmp",
+                    b"",
+                )?,
+                _ => {}
+            }
+            if tamper == "none" {
+                sync_projection(&placement, &lock)?;
+                inspect_projection(&placement)?;
+                assert_eq!(fs::read(projection.path().join(name))?, contents.as_bytes());
+                assert!(!projection.direct_child_exists(&stage.directory)?);
+            } else {
+                assert!(inspect_projection(&placement).is_err(), "{tamper}");
+                assert!(sync_projection(&placement, &lock).is_err(), "{tamper}");
+                assert!(slot.direct_child_exists("next")?);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projection_replacement_recovers_every_publication_boundary() -> Result<()> {
+    for phase in [
+        "after displacement",
+        "after publication",
+        "after stage unlink",
+        "after cleanup authorization",
+        "after previous unlink",
+        "after directory removal",
+    ] {
+        let (_temp, placement, lock) = projection_fixture()?;
+        let root = placement.root.as_ref().context("authority")?;
+        let name = OsStr::new("replace-projection.md");
+        let old = claim_text(
+            "replace-projection",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/old.rs",
+        );
+        begin_projection(&placement, &lock, name, old.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, old.as_bytes())?;
+        sync_projection(&placement, &lock)?;
+        let updated = old.replace("src/old.rs", "src/updated.rs");
+        begin_projection(&placement, &lock, name, updated.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, updated.as_bytes())?;
+        PROJECTION_MOVE_CRASH.with(|fault| fault.set(Some(phase)));
+        assert!(sync_projection(&placement, &lock).is_err(), "{phase}");
+        inspect_projection(&placement)?;
+        sync_projection(&placement, &lock)?;
+        inspect_projection(&placement)?;
+        assert_eq!(
+            fs::read(
+                placement
+                    .projection
+                    .as_ref()
+                    .context("projection")?
+                    .join(name)
+            )?,
+            updated.as_bytes()
+        );
+        assert!(read_projection_manifest(root)?.pending.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projection_recovery_refuses_missing_previous_and_post_displacement_partial_next() -> Result<()> {
+    for tamper in [
+        "missing previous",
+        "empty next",
+        "prefix next",
+        "replaced next",
+    ] {
+        let (_temp, placement, lock) = projection_fixture()?;
+        let root = placement.root.as_ref().context("authority")?;
+        let name = OsStr::new("protected-projection.md");
+        let old = claim_text(
+            "protected-projection",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/old.rs",
+        );
+        begin_projection(&placement, &lock, name, old.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, old.as_bytes())?;
+        sync_projection(&placement, &lock)?;
+        let updated = old.replace("src/old.rs", "src/new.rs");
+        begin_projection(&placement, &lock, name, updated.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, updated.as_bytes())?;
+        let phase = if tamper == "missing previous" {
+            "after stage unlink"
+        } else {
+            "after displacement"
+        };
+        PROJECTION_MOVE_CRASH.with(|fault| fault.set(Some(phase)));
+        assert!(sync_projection(&placement, &lock).is_err());
+        let manifest = read_projection_manifest(root)?;
+        let stage = manifest
+            .pending
+            .as_ref()
+            .and_then(|intent| intent.stage.as_ref())
+            .context("stage")?;
+        assert!(!stage.cleanup_authorized);
+        let projection =
+            SafeRoot::open_existing(placement.projection.as_ref().context("projection")?)?;
+        let slot = projection_stage_root(&projection, stage)?.context("slot")?;
+        let stage_bytes = match tamper {
+            "missing previous" => {
+                fs::remove_file(slot.path().join("previous"))?;
+                None
+            }
+            "replaced next" => {
+                // Keep the old inode alive so replacement cannot reuse it.
+                fs::rename(
+                    slot.path().join("next"),
+                    root.path()
+                        .parent()
+                        .context("authority parent")?
+                        .join("retained-stage"),
+                )?;
+                AtomicStateWriter::write_direct(&slot, "next", &updated.as_bytes()[..17])?;
+                Some(updated.as_bytes()[..17].to_vec())
+            }
+            _ => {
+                let bytes = if tamper == "empty next" {
+                    &updated.as_bytes()[..0]
+                } else {
+                    &updated.as_bytes()[..17]
+                };
+                fs::write(slot.path().join("next"), bytes)?;
+                Some(bytes.to_vec())
+            }
+        };
+        let manifest_before = fs::read(root.path().join(PROJECTION_MANIFEST))?;
+        assert!(inspect_projection(&placement).is_err(), "{tamper}");
+        assert!(sync_projection(&placement, &lock).is_err(), "{tamper}");
+        assert_eq!(
+            fs::read(root.path().join(PROJECTION_MANIFEST))?,
+            manifest_before
+        );
+        if let Some(bytes) = stage_bytes {
+            assert_eq!(fs::read(slot.path().join("next"))?, bytes, "{tamper}");
+            assert_eq!(fs::read(slot.path().join("previous"))?, old.as_bytes());
+        } else {
+            assert_eq!(fs::read(projection.path().join(name))?, updated.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsupported_projection_publication_preserves_displaced_generation_for_retry() -> Result<()> {
+    for errno in [libc::EINVAL, libc::EOPNOTSUPP] {
+        let (_temp, placement, lock) = projection_fixture()?;
+        let root = placement.root.as_ref().context("authority")?;
+        let name = OsStr::new("link-projection.md");
+        let old = claim_text(
+            "link-projection",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/old.rs",
+        );
+        begin_projection(&placement, &lock, name, old.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, old.as_bytes())?;
+        sync_projection(&placement, &lock)?;
+        let updated = old.replace("src/old.rs", "src/new.rs");
+        begin_projection(&placement, &lock, name, updated.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, updated.as_bytes())?;
+        PROJECTION_LINK_ERRNO.with(|fault| fault.set(Some(errno)));
+        let error = sync_projection(&placement, &lock).expect_err("unsupported linkat");
+        assert!(format!("{error:#}").contains("previous are preserved for retry"));
+        let manifest = read_projection_manifest(root)?;
+        let stage = manifest
+            .pending
+            .as_ref()
+            .and_then(|intent| intent.stage.as_ref())
+            .context("stage")?;
+        let projection =
+            SafeRoot::open_existing(placement.projection.as_ref().context("projection")?)?;
+        let slot = projection_stage_root(&projection, stage)?.context("slot")?;
+        assert_eq!(fs::read(slot.path().join("previous"))?, old.as_bytes());
+        assert_eq!(fs::read(slot.path().join("next"))?, updated.as_bytes());
+        assert!(!projection.direct_child_exists(name)?);
+        inspect_projection(&placement)?;
+        sync_projection(&placement, &lock)?;
+        assert_eq!(fs::read(projection.path().join(name))?, updated.as_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn projection_refuses_generation_changed_between_snapshot_and_displacement() -> Result<()> {
+    for replace_inode in [false, true] {
+        let (_temp, placement, lock) = projection_fixture()?;
+        let root = placement.root.as_ref().context("authority")?;
+        let name = OsStr::new("raced-projection.md");
+        let contents = claim_text(
+            "raced-projection",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/old.rs",
+        );
+        begin_projection(&placement, &lock, name, contents.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, contents.as_bytes())?;
+        sync_projection(&placement, &lock)?;
+        let updated = contents.replace("src/old.rs", "src/new.rs");
+        begin_projection(&placement, &lock, name, updated.as_bytes())?;
+        AtomicStateWriter::write_direct(root, name, updated.as_bytes())?;
+        let projection =
+            SafeRoot::open_existing(placement.projection.as_ref().context("projection")?)?;
+        let raced = projection.clone();
+        PROJECTION_BEFORE_DISPLACE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                if replace_inode {
+                    AtomicStateWriter::write_direct(
+                        &raced,
+                        "raced-projection.md",
+                        b"concurrent edit",
+                    )
+                    .expect("replace inode");
+                } else {
+                    fs::write(raced.path().join("raced-projection.md"), b"concurrent edit")
+                        .expect("in-place edit");
+                }
+            }))
+        });
+        let error =
+            sync_projection(&placement, &lock).expect_err("raced generation must be refused");
+        assert!(error.to_string().contains("tampered"));
+        assert!(!projection.direct_child_exists(name)?);
+        let manifest = read_projection_manifest(root)?;
+        let stage = manifest
+            .pending
+            .as_ref()
+            .and_then(|intent| intent.stage.as_ref())
+            .context("preserved stage")?;
+        let slot = projection_stage_root(&projection, stage)?.context("stage")?;
+        assert_eq!(fs::read(slot.path().join("previous"))?, b"concurrent edit");
+        assert!(sync_projection(&placement, &lock).is_err());
+        assert_eq!(fs::read(root.path().join(name))?, updated.as_bytes());
+    }
     Ok(())
 }

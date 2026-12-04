@@ -724,6 +724,34 @@ struct WorktreeSweepRootCandidate {
     repository_hint: Option<PathBuf>,
 }
 
+/// Admission uses the same bounded roots and association rules as sweep. A
+/// repository nested elsewhere in the workspace is outside this command's scope.
+pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathBuf>> {
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("failed to resolve workspace {}", workspace.display()))?;
+    require_plain_directory(&workspace, "workspace")?;
+    let mut roots = discover_workspace_managed_sweep_roots(&workspace)?;
+    roots.extend(discover_repository_local_sweep_roots(&workspace)?);
+    let mut repositories = Vec::new();
+    for root in roots {
+        if !root.plain_directory {
+            continue;
+        }
+        if let Ok(repository) = resolve_sweep_repository(
+            &workspace,
+            &root.worktree_root,
+            &root.group,
+            root.root_kind,
+            root.repository_hint.as_deref(),
+        ) {
+            repositories.push(repository);
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    Ok(repositories)
+}
+
 fn discover_workspace_managed_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {
@@ -1107,7 +1135,13 @@ fn preview_registered_repository_local_worktrees(
             .context("worktree GC apparent considered bytes overflowed")?;
         let untracked_paths = match preview_registered_worktree_dirtiness(&path)? {
             WorktreeGcDirtiness::Clean => Vec::new(),
-            WorktreeGcDirtiness::TrackedDirty => {
+            WorktreeGcDirtiness::TrackedDirty(records)
+                if options.targets_only
+                    && records.iter().all(|(path, _)| !path.starts_with("target")) =>
+            {
+                Vec::new()
+            }
+            WorktreeGcDirtiness::TrackedDirty(_) => {
                 report.protected_count = report
                     .protected_count
                     .checked_add(1)
@@ -1810,6 +1844,7 @@ struct WorktreeGcCandidate {
     merged_into_reference: Option<String>,
     removal_lease: Option<ManagedWorktreeRemovalLease>,
     untracked_paths: Vec<PathBuf>,
+    tracked_records: BoundedStatusPathRecords,
     apparent_worktree_bytes: u64,
     apparent_target_bytes: Option<u64>,
     rebuild_cost_ms: Option<u64>,
@@ -1890,7 +1925,7 @@ fn remove_gc_candidate(
     }
     let final_dirtiness = gc_worktree_dirtiness(&binding.path)?;
     match &final_dirtiness {
-        WorktreeGcDirtiness::TrackedDirty => {
+        WorktreeGcDirtiness::TrackedDirty(_) => {
             return Ok(WorktreeGcRemovalOutcome::DirtinessChanged {
                 reason: WorktreeGcReason::Dirty,
                 untracked_paths: Vec::new(),
@@ -1910,7 +1945,7 @@ fn remove_gc_candidate(
     }
     let final_untracked_paths = match &final_dirtiness {
         WorktreeGcDirtiness::UntrackedOnly(paths) => paths.clone(),
-        WorktreeGcDirtiness::Clean | WorktreeGcDirtiness::TrackedDirty => Vec::new(),
+        WorktreeGcDirtiness::Clean | WorktreeGcDirtiness::TrackedDirty(_) => Vec::new(),
     };
     let dirtiness = managed_gc_dirtiness_snapshot(&final_dirtiness)?;
     let target_snapshot = match target {
@@ -1921,6 +1956,7 @@ fn remove_gc_candidate(
     };
     let operation = ManagedWorktreeOperation {
         kind: ManagedWorktreeOperationKind::Remove,
+        relative_paths: false,
         phase: ManagedWorktreeOperationPhase::RemovePrepared,
         name: binding.name.clone(),
         root: binding.root.clone(),
@@ -1995,7 +2031,9 @@ fn resolve_worktree_root(repo: &Repository, requested_root: Option<PathBuf>) -> 
 }
 
 fn active_claim_agent_ids(repo: &Repository) -> Result<BTreeSet<String>> {
-    let state_root = repo.commondir().join("maco").join("state");
+    let Some(state_root) = crate::repository_state::existing_shared_path(repo)? else {
+        return Ok(BTreeSet::new());
+    };
     if !path_entry_exists(&state_root.join(ClaimsStatePresence::Authenticated.root_name()))?
         && !path_entry_exists(&state_root.join(ClaimsStatePresence::Legacy.file_name()))?
     {
@@ -2036,7 +2074,7 @@ fn is_active_lease_error(error: &anyhow::Error) -> bool {
 
 enum WorktreeGcDirtiness {
     Clean,
-    TrackedDirty,
+    TrackedDirty(Vec<(PathBuf, [u8; 2])>),
     UntrackedOnly(Vec<PathBuf>),
 }
 
@@ -2082,8 +2120,15 @@ fn gc_dirtiness_from_status(status: BoundedStatusPathRecords) -> Result<Worktree
     if status.is_empty() {
         return Ok(WorktreeGcDirtiness::Clean);
     }
-    if status.iter().any(|(_, status)| *status != [b'?', b'?']) {
-        return Ok(WorktreeGcDirtiness::TrackedDirty);
+    let mut tracked_records: Vec<_> = status
+        .iter()
+        .filter(|(_, status)| *status != *b"??")
+        .cloned()
+        .collect();
+    if !tracked_records.is_empty() {
+        tracked_records.sort();
+        tracked_records.dedup();
+        return Ok(WorktreeGcDirtiness::TrackedDirty(tracked_records));
     }
     Ok(WorktreeGcDirtiness::UntrackedOnly(
         status.into_iter().map(|(path, _)| path).collect(),
@@ -2127,6 +2172,7 @@ fn preview_registered_worktree_dirtiness(path: &Path) -> Result<WorktreeGcDirtin
             }
             let mut total_bytes = 0usize;
             let mut untracked = Vec::new();
+            let mut tracked_records = Vec::new();
             for entry in statuses.iter() {
                 let entry_path = entry
                     .path()
@@ -2137,9 +2183,6 @@ fn preview_registered_worktree_dirtiness(path: &Path) -> Result<WorktreeGcDirtin
                 if total_bytes > MAX_WORKTREE_STATUS_OUTPUT_BYTES {
                     bail!("registered worktree preview status exceeds its output limit");
                 }
-                if entry.status() != Status::WT_NEW {
-                    return Ok(WorktreeGcDirtiness::TrackedDirty);
-                }
                 let path = PathBuf::from(entry_path);
                 if path.is_absolute()
                     || path
@@ -2148,11 +2191,19 @@ fn preview_registered_worktree_dirtiness(path: &Path) -> Result<WorktreeGcDirtin
                 {
                     bail!("registered worktree preview returned an unsafe status path");
                 }
-                untracked.push(path);
+                if entry.status() != Status::WT_NEW {
+                    tracked_records.push((path, *b" M"));
+                } else {
+                    untracked.push(path);
+                }
             }
+            tracked_records.sort();
+            tracked_records.dedup();
             untracked.sort();
             untracked.dedup();
-            if untracked.is_empty() {
+            if !tracked_records.is_empty() {
+                Ok(WorktreeGcDirtiness::TrackedDirty(tracked_records))
+            } else if untracked.is_empty() {
                 Ok(WorktreeGcDirtiness::Clean)
             } else {
                 Ok(WorktreeGcDirtiness::UntrackedOnly(untracked))
@@ -2166,7 +2217,7 @@ fn managed_gc_dirtiness_snapshot(
 ) -> Result<ManagedGcDirtinessSnapshot> {
     match dirtiness {
         WorktreeGcDirtiness::Clean => Ok(ManagedGcDirtinessSnapshot::Clean),
-        WorktreeGcDirtiness::TrackedDirty => {
+        WorktreeGcDirtiness::TrackedDirty(_) => {
             bail!("tracked-dirty worktree state cannot be approved for GC")
         }
         WorktreeGcDirtiness::UntrackedOnly(paths) => {
@@ -2248,9 +2299,21 @@ struct LaneRebuildCostRecord {
 
 /// Records the measured wall-clock of the build that produced a lane `target/`.
 ///
-/// The sidecar lives under `.maco/`, which worktree status already excludes, so
-/// recording cost does not dirty the lane against GC.
+/// External state uses the bound worktree namespace. Legacy state keeps its
+/// `.maco/` sidecar, which worktree status excludes from lane dirtiness.
 pub fn record_lane_rebuild_cost(worktree_path: &Path, rebuild_cost_ms: u64) -> Result<()> {
+    if let Some(context) = lane_control_context(worktree_path, true)? {
+        let root = SafeRoot::open_existing(
+            context
+                .worktree_state_path()
+                .context("worktree control namespace is absent")?,
+        )?;
+        let encoded = serde_json::to_vec(&LaneRebuildCostRecord { rebuild_cost_ms })?;
+        AtomicStateWriter::write_direct_fenced(&root, "lane-rebuild-cost.json", &encoded, || {
+            context.revalidate()
+        })?;
+        return context.revalidate();
+    }
     let path = worktree_path.join(LANE_REBUILD_COST_RELATIVE);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -2269,6 +2332,18 @@ pub fn record_lane_rebuild_cost(worktree_path: &Path, rebuild_cost_ms: u64) -> R
 
 /// Loads a recorded rebuild cost, or `None` when the lane has no usable record.
 pub fn load_lane_rebuild_cost(worktree_path: &Path) -> Option<u64> {
+    if let Some(context) = lane_control_context(worktree_path, false).ok()? {
+        let root = SafeRoot::open_existing(context.worktree_state_path()?).ok()?;
+        let bytes = crate::artifacts::state_auth::read_mount_fenced(
+            &root,
+            "lane-rebuild-cost.json",
+            MAX_LANE_REBUILD_COST_BYTES,
+        )
+        .ok()?;
+        let record: LaneRebuildCostRecord = serde_json::from_slice(&bytes).ok()?;
+        context.revalidate().ok()?;
+        return Some(record.rebuild_cost_ms);
+    }
     let path = worktree_path.join(LANE_REBUILD_COST_RELATIVE);
     let metadata = fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LANE_REBUILD_COST_BYTES {
@@ -2278,6 +2353,46 @@ pub fn load_lane_rebuild_cost(worktree_path: &Path) -> Option<u64> {
     serde_json::from_slice::<LaneRebuildCostRecord>(&bytes)
         .ok()
         .map(|record| record.rebuild_cost_ms)
+}
+
+fn lane_control_context(
+    path: &Path,
+    create: bool,
+) -> Result<Option<crate::repository_state::RepositoryStateContext>> {
+    let repo = match crate::git_repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) => {
+            if crate::machine_global::default_repository_state_selection()?
+                .as_ref()
+                .is_some_and(|selection| selection.root().is_some())
+            {
+                return Err(error).context("external lane telemetry requires a repository binding");
+            }
+            return Ok(None);
+        }
+    };
+    let selection = crate::repository_state::control_selection(repo.commondir())?;
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some())
+    {
+        return if create {
+            crate::repository_state::RepositoryStateContext::establish_or_open(
+                &repo,
+                selection.as_ref(),
+            )
+            .map(Some)
+        } else {
+            crate::repository_state::RepositoryStateContext::open_existing(
+                &repo,
+                selection.as_ref(),
+            )?
+            .context("external lane telemetry binding is absent")
+            .map(Some)
+        };
+    }
+    crate::repository_state::ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
+    Ok(None)
 }
 
 /// Landlord / GreedyDual-Size keep order: higher rebuild-cost per byte first.
@@ -2486,10 +2601,28 @@ fn worktree_gc_dirtiness_disposition(
     dirtiness: WorktreeGcDirtiness,
     targets_only: bool,
     allowed_untracked_paths: &BTreeSet<PathBuf>,
+    tracked_records: &[(PathBuf, [u8; 2])],
 ) -> WorktreeGcDirtinessDisposition {
+    if targets_only {
+        let current_tracked_records = match &dirtiness {
+            WorktreeGcDirtiness::TrackedDirty(records) => records.as_slice(),
+            WorktreeGcDirtiness::Clean | WorktreeGcDirtiness::UntrackedOnly(_) => &[],
+        };
+        if current_tracked_records != tracked_records {
+            return WorktreeGcDirtinessDisposition::Protected {
+                reason: WorktreeGcReason::Dirty,
+                untracked_paths: Vec::new(),
+            };
+        }
+    }
     match dirtiness {
         WorktreeGcDirtiness::Clean => WorktreeGcDirtinessDisposition::Eligible(Vec::new()),
-        WorktreeGcDirtiness::TrackedDirty => WorktreeGcDirtinessDisposition::Protected {
+        WorktreeGcDirtiness::TrackedDirty(records)
+            if targets_only && records.iter().all(|(path, _)| !path.starts_with("target")) =>
+        {
+            WorktreeGcDirtinessDisposition::Eligible(Vec::new())
+        }
+        WorktreeGcDirtiness::TrackedDirty(_) => WorktreeGcDirtinessDisposition::Protected {
             reason: WorktreeGcReason::Dirty,
             untracked_paths: Vec::new(),
         },

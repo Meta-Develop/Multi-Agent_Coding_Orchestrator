@@ -10,6 +10,31 @@ use super::*;
 
 static MERGE_LOCAL_GIT_TIMEOUT_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn doctor_parses_default_arguments() {
+    let cli = Cli::try_parse_from(["maco", "doctor"]).unwrap();
+    let Command::Doctor(args) = cli.command else {
+        panic!("expected doctor command");
+    };
+    assert_eq!(args.repo, PathBuf::from("."));
+    assert!(!args.json);
+}
+
+#[test]
+fn doctor_parses_repo_and_json() {
+    let cli = Cli::try_parse_from(["maco", "doctor", "--repo", "X", "--json"]).unwrap();
+    let Command::Doctor(args) = cli.command else {
+        panic!("expected doctor command");
+    };
+    assert_eq!(args.repo, PathBuf::from("X"));
+    assert!(args.json);
+}
+
+#[test]
+fn doctor_rejects_unknown_flag() {
+    assert!(Cli::try_parse_from(["maco", "doctor", "--unknown"]).is_err());
+}
+
 #[cfg(unix)]
 #[test]
 fn documented_grok_diagnostic_preserves_confinement_and_reports_observed_startup_stages() {
@@ -987,6 +1012,31 @@ fn worktree_target_liveness_evidence_has_actionable_human_rendering() {
              target-liveness-cause=cargo-like-process-in-lane"
     );
     assert_eq!(worktree_target_liveness_suffix(None), "");
+}
+
+#[test]
+fn supervise_development_codex_network_requires_an_explicit_flag() {
+    for enabled in [false, true] {
+        let mut argv = vec![
+            "maco",
+            "supervise",
+            "run",
+            "plan.json",
+            "--machine-global-config",
+            "/tmp/maco-machine-global.json",
+            "--machine-global-runtime-root-id",
+            "runtime",
+        ];
+        if enabled {
+            argv.push("--development-codex-network");
+        }
+        let parsed = Cli::try_parse_from(argv).expect("development network flag parses");
+        let supervise = expect_supervise_command(parsed.command);
+        let SuperviseSubcommand::Run(args) = supervise.command else {
+            panic!("expected supervise run command");
+        };
+        assert_eq!(args.development_codex_network, enabled);
+    }
 }
 
 #[test]
@@ -2754,7 +2804,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
     assert_eq!(reaudit.runtime, None);
 
     let error = supervise
-        .run()
+        .run(None)
         .expect_err("omitted --runtime must fail closed");
     assert_eq!(error.to_string(), SUPERVISE_REAUDIT_RUNTIME_REQUIRED);
     assert!(
@@ -2844,6 +2894,40 @@ fn sniff_loadable_plan_with_assignment_runtime_uses_plan_runtime() {
         sniff_supervise_runtime_from_plan(&plan, &repo).expect("plan runtime sniffs"),
         supervise::SupervisorRuntime::Grok
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn sniff_loads_without_local_identity_and_plan_command_refuses() {
+    let (_temp, repo) = sniff_fixture_repo();
+    let plan = repo.join("plan.json");
+    write_sniff_plan(&plan, None);
+    assert_eq!(
+        sniff_supervise_runtime_from_plan(&plan, &repo)
+            .expect("sniff ignores repository-local identity"),
+        supervise::SupervisorRuntime::Codex
+    );
+    supervise::load_supervisor_plan_file_in_repo(&plan, &repo)
+        .expect("load ignores repository-local identity");
+    let parsed = Cli::try_parse_from([
+        "maco",
+        "supervise",
+        "plan",
+        plan.to_str().expect("plan path"),
+        "--repo",
+        repo.to_str().expect("repo path"),
+        "--json",
+    ])
+    .expect("parse supervise plan");
+    let error = expect_supervise_command(parsed.command)
+        .run(None)
+        .expect_err("supervise plan --repo refuses a writable plan without local identity");
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic.contains("static repository conditions refuse this writable plan"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("user.name"), "{diagnostic}");
 }
 
 #[test]
@@ -3032,5 +3116,48 @@ fn supervise_machine_global_binding_names_each_missing_flag() {
     assert!(
         root.contains("missing --machine-global-runtime-root-id"),
         "{root}"
+    );
+}
+
+#[test]
+fn supervise_feedback_parses_fake_and_rejects_git_forge() {
+    let parsed = Cli::try_parse_from([
+        "maco",
+        "supervise",
+        "feedback",
+        "--run-id",
+        "run-1",
+        "--repo",
+        ".",
+        "--forge",
+        "fake",
+        "--dry-run",
+        "--json",
+    ])
+    .expect("feedback command parses");
+    let supervise = expect_supervise_command(parsed.command);
+    let SuperviseSubcommand::Feedback(args) = supervise.command else {
+        panic!("expected supervise feedback");
+    };
+    assert_eq!(args.run_id, "run-1");
+    assert_eq!(args.repo, PathBuf::from("."));
+    assert_eq!(args.forge, supervise::FeedbackForge::Fake);
+    assert!(args.dry_run);
+    assert!(args.json);
+
+    let error = Cli::try_parse_from([
+        "maco",
+        "supervise",
+        "feedback",
+        "--run-id",
+        "run-1",
+        "--forge",
+        "git",
+    ])
+    .expect_err("git is not a feedback forge");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("expected one of: fake, github"),
+        "{rendered}"
     );
 }

@@ -536,16 +536,21 @@ struct CreateWorktreeArgs {
     /// Base revision used when creating a new branch. Defaults to HEAD.
     #[arg(long)]
     base: Option<String>,
-    /// Parent directory for agent worktrees. Defaults to <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// Parent directory for agent worktrees. Defaults to
+    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
+    /// Use portable relative links via extensions.relativeWorktrees (requires Git 2.48+).
+    #[arg(long)]
+    pub relative_paths: bool,
     /// After creation, remove eligible older clean worktrees older than this many seconds.
     #[arg(long)]
     gc_max_age_seconds: Option<u64>,
     /// After creation, keep at most this many newest eligible clean worktrees.
     #[arg(long)]
     gc_max_count: Option<usize>,
-    /// After creation, retain at most this many apparent, not allocated, bytes in newest eligible lanes.
+    /// After creation, retain at most this many apparent, not allocated, bytes in newest eligible
+    /// lanes.
     #[arg(long)]
     gc_max_total_bytes: Option<u64>,
     /// Apply the bounded O2-launch default of retaining the newest 10 lanes after creation.
@@ -567,7 +572,8 @@ struct GcWorktreeArgs {
     /// Repository path.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
-    /// Parent directory for agent worktrees. Defaults to <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// Parent directory for agent worktrees. Defaults to
+    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
     /// List cleanup actions without removing anything.
@@ -576,7 +582,8 @@ struct GcWorktreeArgs {
     /// Keep per-worktree target/ directories for retained worktrees.
     #[arg(long)]
     keep_targets: bool,
-    /// Reclaim eligible target/ directories while retaining every lane and branch; conflicts with retention filters.
+    /// Reclaim eligible target/ directories while retaining every lane and branch; conflicts with
+    /// retention filters.
     #[arg(long)]
     targets_only: bool,
     /// Remove only eligible clean worktrees older than this many seconds.
@@ -585,7 +592,8 @@ struct GcWorktreeArgs {
     /// Keep at most this many newest eligible clean worktrees.
     #[arg(long)]
     max_count: Option<usize>,
-    /// Retain a newest eligible prefix within this many apparent, not allocated, bytes; sizing failure protects a lane.
+    /// Retain a newest eligible prefix within this many apparent, not allocated, bytes; sizing
+    /// failure protects a lane.
     #[arg(long)]
     max_total_bytes: Option<u64>,
     /// Exact repository-relative untracked path allowed during full-lane removal. Repeatable.
@@ -607,7 +615,8 @@ struct GcWorktreeArgs {
 
 #[derive(Debug, Args)]
 struct SweepWorktreeArgs {
-    /// Repository or workspace containing grouped .maco/worktrees roots or manual <repo>/.worktrees roots.
+    /// Repository or workspace containing grouped .maco/worktrees roots or manual <repo>/.worktrees
+    /// roots.
     #[arg(long)]
     workspace: PathBuf,
     /// Apply cleanup. Without this flag, the sweep is a dry-run.
@@ -616,7 +625,8 @@ struct SweepWorktreeArgs {
     /// Keep per-worktree target/ directories for retained worktrees.
     #[arg(long)]
     keep_targets: bool,
-    /// Reclaim eligible target/ directories while retaining every lane and branch; conflicts with retention filters.
+    /// Reclaim eligible target/ directories while retaining every lane and branch; conflicts with
+    /// retention filters.
     #[arg(long)]
     targets_only: bool,
     /// Remove only eligible clean worktrees older than this many seconds.
@@ -625,7 +635,8 @@ struct SweepWorktreeArgs {
     /// Keep at most this many newest eligible clean worktrees per discovered root.
     #[arg(long)]
     max_count: Option<usize>,
-    /// Retain a newest eligible prefix within this many apparent, not allocated, bytes per discovered root.
+    /// Retain a newest eligible prefix within this many apparent, not allocated, bytes per
+    /// discovered root.
     #[arg(long)]
     max_total_bytes: Option<u64>,
     /// Exact repository-relative untracked path allowed during full-lane removal. Repeatable.
@@ -662,7 +673,8 @@ struct LifecycleWorktreeArgs {
     /// Schedule the bounded O2-launch run-artifact retention profile.
     #[arg(long)]
     o2_launch_retention: bool,
-    /// Parent directory for agent worktrees. Defaults to <repo>/.maco/worktrees/<sanitized-repo-name>.
+    /// Parent directory for agent worktrees. Defaults to
+    /// <repo>/.maco/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
     /// Remove only eligible clean worktrees older than this many seconds.
@@ -767,9 +779,7 @@ fn resolve_claims(
         return Ok(explicit_claims);
     }
 
-    let store = SyncStore::open(repo)?;
-    let claims = store
-        .snapshot()?
+    let claims = SyncStore::query_snapshot(repo)?
         .into_iter()
         .filter(|claim| claim.agent_id == agent_id)
         .flat_map(|claim| claim.paths)
@@ -828,7 +838,7 @@ struct MergeCommand {
 }
 
 impl MergeCommand {
-    fn run(self) -> Result<()> {
+    fn run(self, state_dir: Option<&Path>) -> Result<()> {
         match self.command {
             MergeSubcommand::Preview(args) => {
                 let megafile_policy = args.megafile_policy()?;
@@ -857,7 +867,7 @@ impl MergeCommand {
                     arbitration_side_from_cli(args.first_side, args.first_claim, "first")?;
                 let second_side =
                     arbitration_side_from_cli(args.second_side, args.second_claim, "second")?;
-                let report = merge::arbitrate_merge(MergeArbitrationOptions {
+                let options = merge::validate_arbitration_options(MergeArbitrationOptions {
                     repo: args.repo,
                     run_id: RunId::new(args.run_id)?,
                     arbiter_agent_id: args.arbiter_id,
@@ -876,6 +886,12 @@ impl MergeCommand {
                     decision_refs: args.decision_ref,
                     source_run_id: args.source_run_id.as_deref().map(RunId::new).transpose()?,
                 })?;
+                admit_single_repository_state(
+                    &options.repo,
+                    Some(options.machine_global_config.as_path()),
+                    state_dir,
+                )?;
+                let report = merge::arbitrate_merge(options)?;
                 print_merge_arbitration_report(&report, args.json)
             }
         }
@@ -1042,7 +1058,9 @@ fn reap_merged_managed_worktrees(repo: &Path) -> Result<Option<WorktreeLifecycle
         return Ok(None);
     }
 
-    let state_path = git.commondir().join("maco").join("state");
+    let Some(state_path) = crate::repository_state::existing_shared_path(&git)? else {
+        return Ok(None);
+    };
     match std::fs::symlink_metadata(&state_path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1163,7 +1181,8 @@ struct MergePreviewArgs {
     /// Explicit claimed path. Repeat to provide multiple claims.
     #[arg(long)]
     claim: Vec<PathBuf>,
-    /// Validation JSON. With --require-validation, use an envelope containing the exact current candidate.validation_binding and passed reports; legacy arrays are unbound.
+    /// Validation JSON. With --require-validation, use an envelope containing the exact current
+    /// candidate.validation_binding and passed reports; legacy arrays are unbound.
     #[arg(long)]
     validation_report: Vec<PathBuf>,
     /// Require passed validation evidence bound exactly to the current candidate snapshot.
@@ -1211,7 +1230,8 @@ struct MergeApplyArgs {
     /// Explicit claimed path. Repeat to provide multiple claims.
     #[arg(long)]
     claim: Vec<PathBuf>,
-    /// Validation JSON. With --require-validation, use an exact candidate-bound envelope; legacy arrays are unbound. Repeat to supply multiple files.
+    /// Validation JSON. With --require-validation, use an exact candidate-bound envelope; legacy
+    /// arrays are unbound. Repeat to supply multiple files.
     #[arg(long)]
     validation_report: Vec<PathBuf>,
     /// Require an exact candidate-bound passed report or a passed candidate validation command.
@@ -1278,7 +1298,8 @@ struct MergeArbitrateArgs {
     /// Candidate-bound validation command. At least one is required.
     #[arg(long = "validation-command", required = true)]
     validation_command: Vec<String>,
-    /// Explicitly accept a preserved, validated proposal. A later ordinary merge apply is still required.
+    /// Explicitly accept a preserved, validated proposal. A later ordinary merge apply is still
+    /// required.
     #[arg(long)]
     approve: bool,
     /// Codex-compatible executable used through the existing trusted local agent boundary.
@@ -1530,9 +1551,11 @@ enum PrSubcommand {
     Preview(PrPreviewArgs),
     /// Publish an exact reviewed commit through an explicit forge with retry reconciliation.
     Publish(PrPublishArgs),
-    /// Preview an exact committed B-to-C update of an existing same-repository GitHub PR without a provider request.
+    /// Preview an exact committed B-to-C update of an existing same-repository GitHub PR without a
+    /// provider request.
     PreviewUpdate(PrOriginalUpdateArgs),
-    /// Update the original PR head with an explicit operator grant and passed candidate-bound validation.
+    /// Update the original PR head with an explicit operator grant and passed candidate-bound
+    /// validation.
     UpdateExisting(PrOriginalUpdateArgs),
 }
 
@@ -1582,10 +1605,12 @@ struct PrPreviewArgs {
     /// Build a deterministic squash import commit on this local base branch before publishing.
     #[arg(long, requires = "from_branch")]
     squash_onto: Option<String>,
-    /// Exclude a repository-local path from the published branch snapshot. Repeat for multiple paths.
+    /// Exclude a repository-local path from the published branch snapshot. Repeat for multiple
+    /// paths.
     #[arg(long = "exclude", requires = "from_branch")]
     exclude: Vec<PathBuf>,
-    /// Validation JSON. With --require-validation, copy the exact current preview.candidate.validation_binding into an envelope with passed reports.
+    /// Validation JSON. With --require-validation, copy the exact current
+    /// preview.candidate.validation_binding into an envelope with passed reports.
     #[arg(long)]
     validation_report: Vec<PathBuf>,
     /// Require passed validation evidence bound exactly to this PR candidate snapshot.
@@ -1619,16 +1644,20 @@ struct PrPublishArgs {
     /// Build a deterministic squash import commit on this local base branch before publishing.
     #[arg(long, requires = "from_branch")]
     squash_onto: Option<String>,
-    /// Exclude a repository-local path from the published branch snapshot. Repeat for multiple paths.
+    /// Exclude a repository-local path from the published branch snapshot. Repeat for multiple
+    /// paths.
     #[arg(long = "exclude", requires = "from_branch")]
     exclude: Vec<PathBuf>,
-    /// Candidate-bound validation envelope produced after previewing the clean, committed candidate; legacy report arrays are unbound.
+    /// Candidate-bound validation envelope produced after previewing the clean, committed
+    /// candidate; legacy report arrays are unbound.
     #[arg(long)]
     validation_report: Vec<PathBuf>,
-    /// Require a clean committed candidate and passed evidence bound exactly to its current preview binding.
+    /// Require a clean committed candidate and passed evidence bound exactly to its current preview
+    /// binding.
     #[arg(long)]
     require_validation: bool,
-    /// Forge adapter. `github` binds origin host/owner/repo, verifies the OID receipt, and journals retry state.
+    /// Forge adapter. `github` binds origin host/owner/repo, verifies the OID receipt, and journals
+    /// retry state.
     #[arg(long, value_parser = parse_forge_kind)]
     forge: ForgeKind,
     /// Mark the pull request ready for review instead of draft.
@@ -2340,6 +2369,14 @@ fn parse_forge_kind(value: &str) -> std::result::Result<ForgeKind, String> {
     ForgeKind::parse(value)
 }
 
+fn parse_feedback_forge(value: &str) -> std::result::Result<supervise::FeedbackForge, String> {
+    match value {
+        "fake" => Ok(supervise::FeedbackForge::Fake),
+        "github" => Ok(supervise::FeedbackForge::Github),
+        _ => Err("expected one of: fake, github".to_string()),
+    }
+}
+
 fn parse_inbox_permission_mode(value: &str) -> std::result::Result<InboxPermissionMode, String> {
     InboxPermissionMode::parse(value)
 }
@@ -2369,6 +2406,28 @@ fn print_repository_info(info: &RepositoryInfo, json: bool) -> Result<()> {
         println!("Repository: {}", info.path.display());
         println!("Git dir: {}", info.git_dir.display());
         println!("HEAD: {head}");
+    }
+    Ok(())
+}
+
+fn print_incomplete_repo_map(map: &IncompleteRepoMap, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(map)?);
+    } else {
+        print_repo_map(
+            &RepoMap {
+                root: map.root.clone(),
+                entries: map.entries.clone(),
+            },
+            false,
+        )?;
+        for warning in &map.warnings {
+            println!(
+                "incomplete\t{}\t{}",
+                warning.path.display(),
+                warning.category
+            );
+        }
     }
     Ok(())
 }
@@ -2428,6 +2487,36 @@ fn print_query_report<T: Serialize + std::fmt::Debug>(report: &T, json: bool) ->
         println!("{}", serde_json::to_string_pretty(report)?);
     } else {
         println!("{report:#?}");
+    }
+    Ok(())
+}
+
+fn print_feedback_report(report: &supervise::FeedbackReport, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    if report.reason == Some(supervise::FeedbackReason::DryRun) {
+        println!("{}", report.title);
+        println!("{}", report.fingerprint);
+        if let Some(body) = &report.body {
+            println!("{body}");
+        }
+        return Ok(());
+    }
+    println!("created: {}", report.created);
+    println!("url: {}", report.url.as_deref().unwrap_or(""));
+    println!("fingerprint: {}", report.fingerprint);
+    println!(
+        "reason: {}",
+        report
+            .reason
+            .map(supervise::FeedbackReason::as_str)
+            .unwrap_or("")
+    );
+    println!("title: {}", report.title);
+    if let Some(body) = &report.body {
+        println!("{body}");
     }
     Ok(())
 }

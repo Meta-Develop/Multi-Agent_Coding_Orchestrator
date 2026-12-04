@@ -34,6 +34,61 @@ impl StoredAccountRegistry {
         &self.path
     }
 
+    /// Diagnostic snapshot only: never locks, creates files, or migrates v1.
+    /// A legacy document needs explicit migration before it has durable
+    /// incarnation identities, so it cannot supply a managed-home snapshot.
+    pub fn selected_account_snapshot(
+        &self,
+        provider_id: &str,
+    ) -> Result<Option<StoredAccountMetadata>> {
+        use std::io::Read;
+
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT: inspect the link, never its target.
+            options.custom_flags(0x0020_0000);
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(crate::fsx::io_at(&self.path, error)),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.len() > MAX_BYTES
+            || !super::lock::open_file_identity_matches_path(&file, &self.path, "account snapshot")?
+        {
+            return Err(snapshot_error("metadata is not a bounded regular file"));
+        }
+        #[cfg(unix)]
+        super::socket_path::reject_owner_and_mode(&self.path, &metadata)
+            .map_err(|_| snapshot_error("metadata ownership or permissions are unsafe"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(snapshot_error("metadata exceeds the snapshot limit"));
+        }
+        if document_schema_version(&bytes)? != STORED_ACCOUNTS_VERSION {
+            return Err(snapshot_error("metadata requires explicit migration"));
+        }
+        let document = parse_document_bytes(&bytes)?;
+        validate_document(&document)?;
+        Ok(document.accounts.into_iter().find(|account| {
+            account.provider_id == provider_id
+                && account.state == StoredAccountState::Complete
+                && account.is_selected
+        }))
+    }
+
     pub fn load(&self) -> Result<Vec<StoredAccountMetadata>> {
         self.with_locked(|document| Ok(document.accounts.clone()))
     }
@@ -520,6 +575,56 @@ impl StoredAccountRegistry {
         Ok((lease, account.clone()))
     }
 
+    /// Shared lease for one complete account incarnation, whether or not it is selected.
+    /// The registry lock is released before the lease is returned.
+    pub(crate) fn acquire_complete_account_use(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        self.acquire_complete_account_lease(provider_id, account_id, false)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn acquire_complete_account_catalog_refresh(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        self.acquire_complete_account_lease(provider_id, account_id, true)
+    }
+
+    fn acquire_complete_account_lease(
+        &self,
+        provider_id: &str,
+        account_id: &str,
+        exclusive: bool,
+    ) -> Result<(SelectedUseLease, StoredAccountMetadata)> {
+        let _process = in_process_guard()?;
+        let _registry = RegistryFileLock::acquire(&self.path)?;
+        let document = self.read_document_under_lock()?;
+        let account = document
+            .accounts
+            .iter()
+            .find(|account| account.provider_id == provider_id && account.id == account_id)
+            .ok_or_else(|| Error::UnknownAccount(account_id.to_string()))?;
+        if account.state != StoredAccountState::Complete {
+            return Err(Error::UnknownAccount(account_id.to_string()));
+        }
+        let binding = SelectedAccountBinding {
+            provider_id: account.provider_id.clone(),
+            account_id: account.id.clone(),
+            account_incarnation: account.account_incarnation.clone(),
+            selection_revision: selection_revision_for(&document, provider_id),
+        };
+        let lease = if exclusive {
+            SelectedUseLease::acquire_exclusive_while_registry_held(&self.path, &binding)?
+        } else {
+            SelectedUseLease::acquire_while_registry_held(&self.path, &binding)?
+        };
+        Ok((lease, account.clone()))
+    }
+
     fn update_account(
         &self,
         provider_id: &str,
@@ -602,6 +707,13 @@ impl StoredAccountRegistry {
         let mut bytes = serde_json::to_vec_pretty(document)?;
         bytes.push(b'\n');
         crate::fsx::write_atomic(&self.path, &bytes)
+    }
+}
+
+fn snapshot_error(reason: &str) -> Error {
+    Error::ConfigRead {
+        provider: "account-metadata".to_string(),
+        reason: reason.to_string(),
     }
 }
 
@@ -715,6 +827,38 @@ mod lease_tests;
 mod pending_login_tests {
     use super::*;
     use crate::model::AuthKind;
+
+    #[test]
+    fn snapshot_reads_selection_without_registry_or_use_lock_files() {
+        let (dir, registry) = registry();
+        assert!(registry
+            .selected_account_snapshot("codex-cli")
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let account = StoredAccountMetadata {
+            id: "work".into(),
+            provider_id: "codex-cli".into(),
+            label: "Work".into(),
+            auth_kind: AuthKind::OAuth,
+            state: StoredAccountState::Complete,
+            material: StoredAccountMaterial::VendorHome,
+            is_selected: true,
+            account_incarnation: new_account_incarnation(),
+        };
+        let document = StoredAccountsDocument {
+            accounts: vec![account.clone()],
+            ..StoredAccountsDocument::default()
+        };
+        let bytes = serde_json::to_vec(&document).unwrap();
+        fs::write(registry.metadata_path(), &bytes).unwrap();
+        assert_eq!(
+            registry.selected_account_snapshot("codex-cli").unwrap(),
+            Some(account)
+        );
+        assert_eq!(fs::read(registry.metadata_path()).unwrap(), bytes);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     fn registry() -> (tempfile::TempDir, StoredAccountRegistry) {
         let dir = tempfile::tempdir().expect("tempdir");

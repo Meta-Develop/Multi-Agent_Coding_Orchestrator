@@ -7,6 +7,193 @@ use std::sync::{mpsc, Mutex};
 
 static VALIDATION_ENVIRONMENT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+#[test]
+fn dirty_primary_uses_admission_runtime_ownership_and_exact_untracked_status() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = Repository::init(temp.path())?;
+    fs::write(temp.path().join("source.txt"), b"fixture")?;
+    commit_all_for_semantic_test(&repo, "base")?;
+    for root in [
+        ".maco",
+        ".maco-cache",
+        ".agents/live",
+        ".agents/temp",
+        ".agents/storage",
+    ] {
+        let relative = Path::new(root).join("state.json");
+        let path = temp.path().join(&relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"{}")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.status,
+            SafetyCheckStatus::Passed,
+            "{root}"
+        );
+        let mut index = repo.index()?;
+        index.add_path(&relative)?;
+        index.write()?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        commit_all_for_semantic_test(&repo, "tracked runtime fixture")?;
+        fs::write(&path, b"tracked edit")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        fs::remove_file(&path)?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        index = repo.index()?;
+        index.remove_path(&relative)?;
+        index.write()?;
+        // Staged deletion plus a new worktree file must also remain a blocker.
+        fs::write(&path, b"untracked replacement")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![relative.clone()]
+        );
+        fs::remove_file(&path)?;
+        commit_all_for_semantic_test(&repo, "remove runtime fixture")?;
+    }
+    for relative in [
+        "user.txt",
+        ".agents/config.json",
+        ".agents/temporary/file",
+        ".maco-visible",
+        ".codex/config.toml",
+    ] {
+        let path = temp.path().join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(&path, b"user state")?;
+        assert_eq!(
+            dirty_primary_check(temp.path())?.paths,
+            vec![PathBuf::from(relative)]
+        );
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_owner_root_uid_is_always_accepted() {
+    for mapping in ["30033 0 1", "0 100000 65536", "", "malformed"] {
+        for overflow in ["65534", "invalid"] {
+            let owners = trusted_owner_namespace(mapping, overflow, 30033);
+            for ancestor in [None, Some(Path::new("/")), Some(Path::new("/usr"))] {
+                assert!(trusted_executable_owner(0, ancestor, owners));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_owner_overflow_requires_valid_unmapped_root() {
+    for mapping in ["30033 0 1", " 30033 0 1\n", "30033 0 1\n40000 100000 10\n"] {
+        let owners = trusted_owner_namespace(mapping, "65534\n", 30033);
+        assert_eq!(owners, Some((65534, 30033)));
+        for ancestor in [None, Some(Path::new("/")), Some(Path::new("/usr"))] {
+            assert!(trusted_executable_owner(65534, ancestor, owners));
+            assert!(!trusted_executable_owner(12345, ancestor, owners));
+        }
+    }
+    for mapping in [
+        "0 100000 65536",
+        "30033 0 1\n0 100000 65536",
+        "",
+        "\n",
+        "malformed",
+        "30033 0",
+        "30033 0 1 extra",
+        "30033 invalid 1",
+        "30033 0 0",
+        "30033 0 -1",
+        "4294967295 0 2",
+        "30033 4294967295 2",
+        "30033 0 1\nmalformed",
+    ] {
+        let owners = trusted_owner_namespace(mapping, "65534", 30033);
+        assert_eq!(owners, None, "mapping: {mapping:?}");
+        for ancestor in [None, Some(Path::new("/")), Some(Path::new("/usr"))] {
+            assert!(!trusted_executable_owner(65534, ancestor, owners));
+            assert!(!trusted_executable_owner(12345, ancestor, owners));
+        }
+    }
+    for overflow in ["", "invalid", "65534 extra", "4294967296"] {
+        let owners = trusted_owner_namespace("30033 0 1", overflow, 30033);
+        assert_eq!(owners, None);
+        assert!(!trusted_executable_owner(65534, None, owners));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_owner_effective_uid_exception_is_only_for_root_ancestor() {
+    let owners = trusted_owner_namespace("30033 0 1", "65534", 30033);
+    assert!(trusted_executable_owner(
+        30033,
+        Some(Path::new("/")),
+        owners
+    ));
+    for ancestor in [None, Some(Path::new("/usr")), Some(Path::new("/usr/bin"))] {
+        assert!(!trusted_executable_owner(30033, ancestor, owners));
+    }
+    for (mapping, overflow) in [
+        ("0 100000 65536", "65534"),
+        ("", "65534"),
+        ("malformed", "65534"),
+        ("30033 0 1", "invalid"),
+    ] {
+        let owners = trusted_owner_namespace(mapping, overflow, 30033);
+        for ancestor in [None, Some(Path::new("/")), Some(Path::new("/usr"))] {
+            assert!(!trusted_executable_owner(30033, ancestor, owners));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn trusted_owner_system_resolver_returns_checked_target_instead_of_replaceable_symlink() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let temp = tempfile::tempdir_in("target").expect("target fixture directory");
+    let target = temp.path().join("trusted-program");
+    let replacement = temp.path().join("replacement");
+    let alias = temp.path().join("program");
+    fs::write(&target, b"trusted fixture").expect("write target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    fs::write(&replacement, b"replacement fixture").expect("write replacement");
+    symlink(target.file_name().unwrap(), &alias).expect("create alias");
+
+    // Supply a simulated namespace; this regression never reads /proc.
+    let overflow = fs::metadata(&target).expect("target metadata").uid();
+    let owners = trusted_owner_namespace("30033 0 1", &overflow.to_string(), 30033);
+    let resolved = crate::process_runner::trusted_system_executable_with_owners(
+        &[alias.to_str().expect("fixture path")],
+        owners,
+    )
+    .expect("trusted target");
+    assert_eq!(
+        resolved,
+        fs::canonicalize(&target).expect("canonical target")
+    );
+    fs::remove_file(&alias).expect("remove original alias");
+    symlink(replacement.file_name().unwrap(), &alias).expect("replace alias");
+    assert_eq!(
+        fs::read(&resolved).expect("read resolved target"),
+        b"trusted fixture"
+    );
+    assert_eq!(
+        fs::read(&alias).expect("read replaced alias"),
+        b"replacement fixture"
+    );
+}
+
 const ARBITRATION_PATCH_A: &[u8] = b"diff --git a/shared.txt b/shared.txt\nindex 1111111..2222222 100644\n--- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1,2 @@\n base\n+side-a\n";
 const ARBITRATION_PATCH_B: &[u8] = b"diff --git a/shared.txt b/shared.txt\nindex 1111111..3333333 100644\n--- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1,2 @@\n base\n+side-b\n";
 const ARBITRATION_PATCH_BOTH: &[u8] = b"diff --git a/shared.txt b/shared.txt\nindex 1111111..4444444 100644\n--- a/shared.txt\n+++ b/shared.txt\n@@ -1 +1,3 @@\n base\n+side-a\n+side-b\n";
@@ -2913,7 +3100,7 @@ fn uninitialized_submodule_raw_fingerprint_fails_with_typed_size_limit() {
 }
 
 #[test]
-fn candidate_validation_sandbox_is_removed_when_patch_apply_fails() {
+fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo_path = temp.path().join("repo");
     fs::create_dir(&repo_path).expect("create repo dir");
@@ -3014,15 +3201,67 @@ fn candidate_validation_sandbox_is_removed_when_patch_apply_fails() {
         },
     };
 
+    let exact = CandidateValidationSandboxIntegrity {
+        binding: preview.candidate.validation_binding.clone(),
+        repository: ValidationRepositoryFingerprint {
+            head: None,
+            index_digest: None,
+            status: vec![],
+            snapshot_tree: tree_id,
+            submodules: vec![],
+        },
+    };
+    verify_materialized_candidate(&preview, &exact).expect("exact snapshot");
+    let mut wrong = exact.clone();
+    wrong.binding.diff_oid = "0".repeat(40);
+    assert!(verify_materialized_candidate(&preview, &wrong).is_err());
+    wrong = exact;
+    wrong.repository.snapshot_tree = Oid::ZERO_SHA1;
+    assert!(verify_materialized_candidate(&preview, &wrong).is_err());
+    verify_materialized_tree_bytes(&repo, &repo_path, tree_id).expect("exact raw bytes");
+    fs::write(repo_path.join("README.md"), "# Smoke\r\n").expect("change raw bytes");
+    assert!(verify_materialized_tree_bytes(&repo, &repo_path, tree_id).is_err());
+    fs::write(repo_path.join("README.md"), "# Smoke\n").expect("restore raw bytes");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            repo_path.join("README.md"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(verify_materialized_tree_bytes(&repo, &repo_path, tree_id).is_err());
+        fs::set_permissions(
+            repo_path.join("README.md"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    for (status, mode) in [
+        (SafetyCheckStatus::Failed, ApplyMode::None),
+        (SafetyCheckStatus::Passed, ApplyMode::None),
+        (SafetyCheckStatus::Failed, ApplyMode::Direct),
+    ] {
+        let mut failed = preview.clone();
+        failed.safety.apply_check.status = status;
+        failed.safety.apply_mode = mode;
+        // This refusal must precede filesystem preparation and process launch.
+        failed.candidate.metadata.primary_repo_root = repo_path.join("missing");
+        let error = CandidateValidationSandbox::create_exact_with_local_git_options(
+            &failed,
+            MergeLocalGitOptions::default(),
+        )
+        .err()
+        .expect("failed application cannot validate base");
+        assert!(error.to_string().contains("successfully applicable"));
+    }
     let result = CandidateValidationSandbox::create_with_local_git_options(
         &preview,
         MergeLocalGitOptions::default(),
     );
 
     assert!(result.is_err());
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&repo_path)
+    let output = crate::test_git::fixture_git_command(&repo_path)
         .args(["worktree", "list", "--porcelain"])
         .output()
         .expect("list worktrees");
@@ -3616,6 +3855,7 @@ fn isolated_git_environment_pins_c_locale() {
     assert_eq!(environment.get("LANG").map(String::as_str), Some("C"));
 }
 
+#[cfg(unix)]
 #[test]
 fn isolated_git_workspace_profile_exposes_primary_common_dir() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3642,6 +3882,87 @@ fn isolated_git_workspace_profile_exposes_primary_common_dir() {
             "isolated git profile must hide repository sensitive state"
         );
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn isolated_git_profiles_reject_redirected_source_objects() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for redirect_before_initialization in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let source = Repository::init(temp.path().join("source"))?;
+        let other = Repository::init(temp.path().join("other"))?;
+        let common = fs::canonicalize(source.commondir())?;
+        let other_objects = fs::canonicalize(other.commondir().join("objects"))?;
+        let directory = temp.path().join("isolated");
+        create_private_directory(&directory)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            fs::create_dir(common.join(name))?;
+        }
+        let context = if redirect_before_initialization {
+            None
+        } else {
+            Some(TemporaryIndex::initialize_existing(
+                &directory, &common, None,
+            )?)
+        };
+        fs::rename(common.join("objects"), common.join("original-objects"))?;
+        symlink(&other_objects, common.join("objects"))?;
+        if let Some(context) = context {
+            for profile in [
+                isolated_git_workspace_profile(
+                    &context,
+                    source.workdir().context("source worktree")?,
+                ),
+                isolated_git_workspace_profile_with_writable_worktree(
+                    &context,
+                    source.workdir().context("source worktree")?,
+                ),
+            ] {
+                let error = profile
+                    .err()
+                    .context("redirected objects must reject the profile")?;
+                assert!(error.to_string().contains("repository association"));
+            }
+        } else {
+            let error = TemporaryIndex::initialize_existing(&directory, &common, None)
+                .err()
+                .context("redirected objects must reject index initialization")?;
+            assert!(error
+                .to_string()
+                .contains("redirected source object directory"));
+            assert!(!directory.join("objects").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn isolated_candidate_git_profiles_mask_source_controls_not_disposable_index() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = Repository::init(temp.path().join("source"))?;
+    let common = fs::canonicalize(repo.commondir())?;
+    let runtime =
+        PrivateRuntimeDirectory::create(&common, PrivateRuntimeKind::CandidateValidation)?;
+    let context = TemporaryIndex::create_in_managed(&runtime, &common)?;
+    for profile in [
+        isolated_git_workspace_profile(&context, runtime.path())?,
+        isolated_git_workspace_profile_with_writable_worktree(&context, runtime.path())?,
+    ] {
+        for name in ["maco", "maco-state-migration-v1"] {
+            assert!(profile.hidden_roots().contains(&common.join(name)));
+        }
+        assert!(profile.hidden_roots().iter().all(|mask| {
+            !mask.starts_with(&context.directory) && !context.directory.starts_with(mask)
+        }));
+        assert_eq!(
+            profile.writable_artifact_roots(),
+            std::slice::from_ref(&context.directory)
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -4253,9 +4574,8 @@ mod required_network_direct_cancellation_tests {
     #[test]
     fn required_direct_cancellable_honours_pre_spawn_cancellation() {
         let temp = tempfile::tempdir().expect("tempdir");
-        std::process::Command::new("git")
+        crate::test_git::fixture_git_command(temp.path())
             .args(["init"])
-            .current_dir(temp.path())
             .status()
             .expect("git init");
         let profile = StrictOfflineWorkspaceProfile::read_write(temp.path());
@@ -4447,9 +4767,8 @@ mod required_network_direct_cancellation_tests {
             let mut emergency_guard =
                 EmergencyReleaseGuard::new(emergency_file.clone(), liveness_file.clone());
 
-            std::process::Command::new("git")
+            crate::test_git::fixture_git_command(temp.path())
                 .args(["init"])
-                .current_dir(temp.path())
                 .status()
                 .expect("git init");
             let global_config = temp.path().join("global-config");

@@ -23,6 +23,7 @@ use std::sync::Mutex;
 const ATTEMPT_EVIDENCE_VERSION: u32 = 1;
 const ATTEMPT_EVIDENCE_DIR: &str = "selection-attempts";
 const PARENT_AUTHORIZED_RETRY_CAUSE: &str = "parent_authorized_retry";
+const PARENT_CAPACITY_RETRY_CAUSE: &str = "transient_provider_capacity:bounded_delay_then_reselect";
 const PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE: &str = "parent_auditor_authorized_retry";
 const FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE: &str = "final_parent_assignment_review";
 const DATED_PLAN_COST_MICROUNITS_PER_USD: f64 = 100_000.0;
@@ -309,8 +310,16 @@ pub(super) fn record_child_attempt_outcome_with_account_observe(
         model_basis,
         effort_basis,
         parent_result: retried.then_some(OutcomeResult::Rejected),
-        parent_cause: retried.then(|| PARENT_AUTHORIZED_RETRY_CAUSE.to_string()),
-        failure_class: None,
+        parent_cause: if retried
+            && external_run.is_some_and(|run| run.provider_capacity_failure().is_some())
+        {
+            Some(PARENT_CAPACITY_RETRY_CAUSE.to_string())
+        } else {
+            retried.then(|| PARENT_AUTHORIZED_RETRY_CAUSE.to_string())
+        },
+        failure_class: external_run
+            .filter(|run| run.provider_capacity_failure().is_some())
+            .map(|_| FailureClass::Environment),
         costs: AttemptAttributableCosts {
             execution_cost_microunits,
             rework_cost_microunits,
@@ -1168,7 +1177,11 @@ fn parent_result_is_live_authenticated_stamp(row: &AttemptOutcomeEvidence) -> bo
         (row.parent_result, row.parent_cause.as_deref()),
         (
             Some(OutcomeResult::Rejected),
-            Some(PARENT_AUTHORIZED_RETRY_CAUSE | PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE),
+            Some(
+                PARENT_AUTHORIZED_RETRY_CAUSE
+                    | PARENT_CAPACITY_RETRY_CAUSE
+                    | PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE,
+            ),
         ) | (
             Some(OutcomeResult::Accepted | OutcomeResult::Rejected),
             Some(FINAL_PARENT_ASSIGNMENT_REVIEW_CAUSE),
@@ -1684,6 +1697,21 @@ mod tests {
             },
             parent_phase_continuation: None,
         }
+    }
+
+    #[test]
+    fn capacity_retry_is_an_authenticated_environment_outcome() {
+        let mut row = fixture();
+        row.parent_result = Some(OutcomeResult::Rejected);
+        row.parent_cause = Some(PARENT_CAPACITY_RETRY_CAUSE.to_string());
+        row.failure_class = Some(FailureClass::Environment);
+        assert!(parent_result_is_live_authenticated_stamp(&row));
+        let record = serde_json::to_value(&row).unwrap();
+        assert_eq!(record["failure_class"], "environment");
+        assert!(record["parent_cause"]
+            .as_str()
+            .unwrap()
+            .contains("bounded_delay_then_reselect"));
     }
 
     #[test]
@@ -2607,6 +2635,9 @@ mod tests {
                 .models
                 .iter()
                 .filter(|prior| prior.runtime == "codex")
+                .filter(|prior| {
+                    crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+                })
                 .map(|prior| prior.model.clone()),
         )?);
         let admission = SupervisorAdmissionPolicyInput {

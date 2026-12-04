@@ -382,13 +382,54 @@ fn checked_weighted_score(
     Ok(score)
 }
 
+// Bytes of the smaller specification views: the declared task, the fragment texts and
+// the assignment tasks each restate the same specification (#1035).
+fn repeated_view_bytes(declaration: &TaskEstimationDeclaration) -> Result<u64> {
+    let declared = u64::try_from(declaration.declared_task.len())?;
+    let mut fragments = 0u64;
+    for fragment in &declaration.fragments {
+        fragments = fragments
+            .checked_add(u64::try_from(fragment.text.len())?)
+            .context("task declaration byte count overflow")?;
+    }
+    let mut tasks = 0u64;
+    for assignment in &declaration.assignments {
+        tasks = tasks
+            .checked_add(u64::try_from(assignment.task.len())?)
+            .context("task declaration byte count overflow")?;
+    }
+    let largest = declared.max(fragments).max(tasks);
+    declared
+        .checked_add(fragments)
+        .and_then(|sum| sum.checked_add(tasks))
+        .map(|sum| sum - largest)
+        .context("task declaration byte count overflow")
+}
+
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let is_word_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    haystack.match_indices(needle).any(|(start, _)| {
+        let end = start + needle.len();
+        let before = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after = end == bytes.len() || !is_word_byte(bytes[end]);
+        before && after
+    })
+}
+
 fn estimate_declaration(
     declaration: &TaskEstimationDeclaration,
     frozen: &FrozenRoutingPolicy,
 ) -> Result<(TaskRoutingFeatures, String)> {
     let policy = effective_estimator(frozen)?;
     let canonical = declaration.validate_bounds(policy)?;
-    let declared_bytes = u64::try_from(canonical.len())?;
+    // The declared task, the fragment texts and the assignment tasks restate one
+    // specification; the size terms count its largest view once, plus structure (#1035).
+    let repeated = repeated_view_bytes(declaration)?;
+    let declared_bytes = u64::try_from(canonical.len())?.saturating_sub(repeated);
     let mut features =
         features_from_proposal(&declaration.to_proposal(), &empty_structural_seed())?;
     let mut complexity =
@@ -401,6 +442,9 @@ fn estimate_declaration(
         let matches = match rule.match_kind {
             TaskEstimateMatch::DeclaredTaskContainsAsciiInsensitive => {
                 lowered_task.contains(&rule.pattern.to_ascii_lowercase())
+            }
+            TaskEstimateMatch::DeclaredTaskContainsWordAsciiInsensitive => {
+                contains_ascii_word(&lowered_task, &rule.pattern.to_ascii_lowercase())
             }
             TaskEstimateMatch::ScopePathPrefix => declaration
                 .assignments
@@ -724,6 +768,28 @@ mod tests {
         assert_ne!(simple_profile.context, demanding_profile.context);
         assert_eq!(demanding_profile.authority_role, base.authority_role);
         assert_eq!(demanding_profile.task_class, base.task_class);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_specification_views_count_once_in_size_terms() -> Result<()> {
+        let frozen = estimation_policy()?;
+        let task = "Edit exactly the dictated lines of one file. ".repeat(300);
+        let mut short = proposal();
+        short.fragments.truncate(1);
+        short.assignments.truncate(1);
+        let mut repeated = short.clone();
+        repeated.fragments[0].text = task.clone();
+        repeated.assignments[0].task = task.clone();
+        let once = assess_task_routing(&task, &short, &frozen)?;
+        let thrice = assess_task_routing(&task, &repeated, &frozen)?;
+        assert_eq!(thrice.features.complexity, once.features.complexity);
+        assert_eq!(thrice.features.horizon, once.features.horizon);
+        assert_eq!(thrice.features.context_tokens, once.features.context_tokens);
+        thrice.validate(&frozen)?;
+        let profile = project_task_profile(&unassessed_profile(), &thrice, &frozen)?;
+        assert_eq!(profile.boundedness, crate::selection::Boundedness::Bounded);
+        assert_eq!(profile.horizon, crate::selection::TaskHorizon::Medium);
         Ok(())
     }
 
@@ -1077,5 +1143,61 @@ mod tests {
         let mut missing = proposal();
         missing.assignments.pop();
         assert!(features_from_proposal(&missing, &assessment()).is_err());
+    }
+
+    #[test]
+    fn default_deletion_rule_ignores_inflected_words() -> Result<()> {
+        let frozen = estimation_policy()?;
+        let reported =
+            assess_task_routing("Report 6 added and 0 deleted lines.", &proposal(), &frozen)?;
+        let deletion = assess_task_routing("Delete the obsolete module.", &proposal(), &frozen)?;
+        let evidence = "policy_heuristic_rule:declared-deletion".to_string();
+        assert!(!reported.features.evidence.contains(&evidence));
+        assert!(deletion.features.evidence.contains(&evidence));
+        assert!(reported.features.risk < deletion.features.risk);
+        Ok(())
+    }
+
+    #[test]
+    fn ascii_word_match_respects_boundaries() {
+        for task in [
+            "delete",
+            "please delete it",
+            "delete: a",
+            "(delete)",
+            "x deleted then delete",
+        ] {
+            assert!(contains_ascii_word(task, "delete"), "{task}");
+        }
+        for task in [
+            "deleted",
+            "deletes",
+            "deletion",
+            "undelete",
+            "delete_me",
+            "delete2",
+        ] {
+            assert!(!contains_ascii_word(task, "delete"), "{task}");
+        }
+        assert!(!contains_ascii_word("anything", ""));
+    }
+
+    #[test]
+    fn substring_match_kind_keeps_substring_semantics() -> Result<()> {
+        let mut policy = estimation_policy()?.policy.clone();
+        let estimator = policy.task_estimation.as_mut().unwrap();
+        let rule = estimator
+            .rules
+            .iter_mut()
+            .find(|rule| rule.id == "declared-deletion")
+            .unwrap();
+        rule.match_kind = TaskEstimateMatch::DeclaredTaskContainsAsciiInsensitive;
+        let changed = frozen_estimation_policy(policy)?;
+        let assessment = assess_task_routing("Report 0 deleted lines.", &proposal(), &changed)?;
+        assert!(assessment
+            .features
+            .evidence
+            .contains(&"policy_heuristic_rule:declared-deletion".to_string()));
+        Ok(())
     }
 }

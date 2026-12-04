@@ -82,7 +82,7 @@ fn operator_pricing_contract_schema_value() -> serde_json::Value {
                     "type": "object", "additionalProperties": false,
                     "required": ["runtime", "model", "account_id", "plan_id"],
                     "properties": {
-                        "runtime": {"enum": ["fake", "codex", "grok", "cursor", "claude-code", "gemini-cli", "deepseek"]},
+                        "runtime": {"enum": ["fake", "codex", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe"]},
                         "model": {"type": "string", "minLength": 1},
                         "account_id": {"type": "string", "minLength": 1},
                         "plan_id": {"type": "string", "minLength": 1}
@@ -147,7 +147,7 @@ pub(super) fn parent_continuation_schema_value(
         "title": "ParentContinuationTurn", "type": "object", "additionalProperties": false,
         "required": ["version", "run_id", "parent_id", "source_parent_attempt", "parent_attempt", "completed_worker_ids", "turn"],
         "properties": {
-            "version": {"type": "integer", "const": 1},
+            "version": {"type": "integer", "const": super::assignment_execution::parent_continuation_response::PARENT_CONTINUATION_VERSION},
             "run_id": {"type": "string", "const": run_id},
             "parent_id": {"type": "string", "const": parent_id},
             "source_parent_attempt": {"type": "integer", "const": source_attempt},
@@ -165,13 +165,42 @@ pub(super) fn parent_continuation_schema_value(
                     }}
                  }},
                 {"type": "object", "additionalProperties": false,
-                 "required": ["outcome", "report"], "properties": {
+                 "required": ["outcome", "report", "worker_report_refs"], "properties": {
                     "outcome": {"type": "string", "const": "final_report"},
-                    "report": orchestrator_report_schema_value()
+                    "worker_report_refs": worker_report_references_schema_value(),
+                    "report": parent_continuation_report_schema_value()
                  }}
             ]}
         }
     })
+}
+
+fn worker_report_references_schema_value() -> serde_json::Value {
+    json!({"type":"array", "items":{
+        "type":"object", "additionalProperties":false,
+        "required":["assignment_id", "capture_sha256"],
+        "properties":{
+            "assignment_id":{"type":"string", "minLength":1},
+            "capture_sha256":{"type":"string", "pattern":"^[0-9a-f]{64}$"}
+        }
+    }})
+}
+
+fn omit_continuation_worker_reports(schema: &mut serde_json::Value) {
+    schema["properties"]
+        .as_object_mut()
+        .expect("report properties")
+        .remove("worker_reports");
+    schema["required"]
+        .as_array_mut()
+        .expect("report required")
+        .retain(|name| name != "worker_reports");
+}
+
+fn parent_continuation_report_schema_value() -> serde_json::Value {
+    let mut schema = orchestrator_report_schema_value();
+    omit_continuation_worker_reports(&mut schema);
+    schema
 }
 
 pub(super) fn write_parent_continuation_schemas(
@@ -183,8 +212,9 @@ pub(super) fn write_parent_continuation_schemas(
     // Project the nested final report separately so supervisor-owned fields are
     // removed just as they are for the existing top-level report schema.
     let mut codex = schema.clone();
-    codex["properties"]["turn"]["oneOf"][1]["properties"]["report"] =
-        codex_response_format_schema(orchestrator_report_schema_value())?;
+    let mut report_schema = codex_response_format_schema(orchestrator_report_schema_value())?;
+    omit_continuation_worker_reports(&mut report_schema);
+    codex["properties"]["turn"]["oneOf"][1]["properties"]["report"] = report_schema;
     // The envelope has no serde Option fields. Its report has already passed
     // the existing title-specific projection; keep that default guard unchanged.
     make_codex_response_format_compatible(&mut codex)?;
@@ -321,6 +351,29 @@ pub(super) fn write_parent_initial_yield_schemas(
 mod parent_initial_yield_schema_tests {
     use super::*;
 
+    #[test]
+    fn codex_projection_lists_array_const_items_as_an_enum() {
+        // The provider refuses an array-valued const (#1050); the projection
+        // keeps the listed strings and drops the const.
+        let mut schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ids", "version"],
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}, "const": ["w2", "w1"]},
+                "version": {"type": "integer", "const": 2}
+            }
+        });
+        make_codex_response_format_compatible(&mut schema).expect("project the schema");
+        validate_codex_response_format_schema(&schema).expect("valid Codex projection");
+        let ids = &schema["properties"]["ids"];
+        assert!(ids.get("const").is_none(), "{ids}");
+        assert_eq!(ids["type"], "array");
+        assert_eq!(ids["items"]["type"], "string");
+        assert_eq!(ids["items"]["enum"], json!(["w2", "w1"]));
+        assert_eq!(schema["properties"]["version"]["const"], 2);
+    }
+
     fn delegating_parent(worker_ids: &[&str]) -> OrchestratorAssignment {
         OrchestratorAssignment {
             assignment_shape: None,
@@ -436,7 +489,7 @@ pub(super) fn write_worktree_writable_admission_schema(
     write_schema(writer, relative, worktree_writable_admission_schema_value())
 }
 
-const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 7] = [
+const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 8] = [
     SupervisorRuntime::Codex,
     SupervisorRuntime::Fake,
     SupervisorRuntime::Grok,
@@ -444,6 +497,7 @@ const REACHABLE_SUPERVISOR_RUNTIMES: [SupervisorRuntime; 7] = [
     SupervisorRuntime::ClaudeCode,
     SupervisorRuntime::GeminiCli,
     SupervisorRuntime::DeepSeek,
+    SupervisorRuntime::Vibe,
 ];
 
 fn supervisor_runtime_schema_value() -> serde_json::Value {
@@ -743,7 +797,10 @@ fn supervisor_report_outcome_constraints() -> Vec<serde_json::Value> {
             "then": {"properties": {"accepted": {"const": true}}},
             "else": {"properties": {"accepted": {"const": false}}}
         }),
-        environment_failure_outcome_schema_value(),
+        json!({
+            "if": environment_failure_source_schema_with_recovery(true),
+            "then": failed_environment_outcome_schema_value()
+        }),
     ]
 }
 
@@ -1481,6 +1538,19 @@ fn assignment_selection_ledger_schema_value() -> serde_json::Value {
                                     }
                                 }
                             }
+                        }
+                    }
+                },
+                "absent_lanes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["runtime", "code", "detail"],
+                        "properties": {
+                            "runtime": {"type": "string", "minLength": 1},
+                            "code": {"type": "string", "minLength": 1},
+                            "detail": {"type": "string", "minLength": 1}
                         }
                     }
                 },
@@ -2793,6 +2863,7 @@ fn review_lens_config_schema_value() -> serde_json::Value {
                             "kind": {"const": "model"},
                             "backend_id": {"type": "string", "minLength": 1},
                             "model": {"type": "string", "minLength": 1},
+                            "model_provider": {"type": "string", "minLength": 1},
                             "reasoning_effort": {"type": "string", "minLength": 1}
                         }
                     },
@@ -2918,7 +2989,7 @@ fn orchestrator_assignment_schema_value() -> serde_json::Value {
         "properties": {
             "id": identifier_schema_value(),
             "phase": {"enum": ["planning", "execution"]},
-            "runtime": {"enum": ["codex", "fake", "grok", "cursor", "claude-code", "gemini-cli", "deepseek"]},
+            "runtime": {"enum": ["codex", "fake", "grok", "cursor", "claude-code", "gemini-cli", "deepseek", "vibe"]},
             "role": {"enum": ["child_orchestrator", "worker", "researcher"]},
             "role_category": role_category_schema_value(),
             "selection_source": assignment_selection_source_schema_value(),
@@ -3290,6 +3361,7 @@ fn remove_parent_process_usage_from_child_schema(schema: &mut serde_json::Value)
                 properties.remove("codex_parent_evidence");
                 properties.remove("runtime_identity");
                 properties.remove("fixed_version_probe_evidence");
+                properties.remove("capacity_retry_recovered");
             }
             if let Some(required) = object
                 .get_mut("required")
@@ -3300,6 +3372,7 @@ fn remove_parent_process_usage_from_child_schema(schema: &mut serde_json::Value)
                 required.retain(|name| name != "codex_parent_evidence");
                 required.retain(|name| name != "runtime_identity");
                 required.retain(|name| name != "fixed_version_probe_evidence");
+                required.retain(|name| name != "capacity_retry_recovered");
             }
             for value in object.values_mut() {
                 remove_parent_process_usage_from_child_schema(value);
@@ -3465,6 +3538,23 @@ fn make_codex_response_format_compatible(schema: &mut serde_json::Value) -> Resu
         if let Some(schema_type) = object.get("const").map(codex_const_json_type) {
             object.insert("type".to_string(), json!(schema_type));
         }
+    }
+    // The provider's response-format validator refuses an array-valued const
+    // (#1050). Project a nonempty all-string array const as an array of those
+    // strings; the authoritative schema and the supervisor's exact parse still
+    // require the same ordered array.
+    if let Some(values) = object
+        .get("const")
+        .and_then(serde_json::Value::as_array)
+        .filter(|values| !values.is_empty() && values.iter().all(serde_json::Value::is_string))
+        .cloned()
+    {
+        object.remove("const");
+        object.insert("type".to_string(), json!("array"));
+        object.insert(
+            "items".to_string(),
+            json!({"type": "string", "enum": values}),
+        );
     }
     for unsupported in [
         "$schema",
@@ -3820,6 +3910,12 @@ pub(super) fn terminal_worker_output_schema_value() -> serde_json::Value {
     // Public aggregate schemas retain their safe published-path constraint.
     schema["properties"]["commands_run"]["items"]["properties"]["cwd"] =
         json!({"type": "string", "minLength": 1});
+    // Recovery is retained in supervisor evidence only; a native Worker can
+    // neither supply this marker nor discover it as an output-contract field.
+    schema["properties"]["commands_run"]["items"]["properties"]
+        .as_object_mut()
+        .expect("worker command schema has object properties")
+        .remove("capacity_retry_recovered");
     schema
 }
 
@@ -4286,11 +4382,31 @@ pub(super) fn command_run_record_schema_value() -> serde_json::Value {
                 "items": environment_failure_schema_value()
             },
             "error": {"type": ["string", "null"]},
+            "capacity_retry_recovered": {
+                "oneOf": [
+                    {"type": "null"},
+                    capacity_retry_recovered_object_schema_value()
+                ]
+            },
             "grok_stream_usage_evidence": grok_stream_usage_evidence_schema_value(),
             "grok_acp_parent_evidence": grok_acp_parent_evidence_schema_value(),
             "codex_parent_evidence": codex_parent_evidence_schema_value(),
             "runtime_identity": {"oneOf": [{"type": "null"}, runtime_identity_schema_value()]},
-            "fixed_version_probe_evidence": fixed_version_probe_evidence_schema_value()
+            "fixed_version_probe_evidence": fixed_version_probe_evidence_schema_value(),
+            "journal_record": {
+                "oneOf": [
+                    {"type": "null"},
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["line", "start_timestamp"],
+                        "properties": {
+                            "line": {"type": "integer", "minimum": 1},
+                            "start_timestamp": {"type": "string", "minLength": 1}
+                        }
+                    }
+                ]
+            }
         },
         "allOf": [command_environment_failure_outcome_schema_value()]
     })
@@ -4497,7 +4613,47 @@ fn orchestrator_environment_failure_outcome_schema_value() -> serde_json::Value 
     })
 }
 
+fn capacity_retry_recovered_object_schema_value() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["raw_http_status", "provider_error_code"],
+        "properties": {
+            "raw_http_status": {"type": ["integer", "null"], "minimum": 0, "maximum": 65535},
+            "provider_error_code": {"type": ["string", "null"], "maxLength": 64}
+        }
+    })
+}
+
 fn environment_failure_source_schema_value() -> serde_json::Value {
+    environment_failure_source_schema_with_recovery(false)
+}
+
+fn environment_failure_source_schema_with_recovery(
+    allow_capacity_recovery: bool,
+) -> serde_json::Value {
+    let mut command_failure = json!({
+        "properties": { "environment_failures": {"minItems": 1} },
+        "required": ["environment_failures"]
+    });
+    if allow_capacity_recovery {
+        command_failure["not"] = json!({
+            "properties": {
+                "capacity_retry_recovered": capacity_retry_recovered_object_schema_value(),
+                "exit_code": {"const": 2},
+                "timed_out": {"const": false},
+                "sandbox_denials": {"maxItems": 0},
+                "environment_failures": {
+                    "minItems": 1, "maxItems": 1,
+                    "items": {
+                        "properties": {"category": {"const": "network_unavailable"}},
+                        "required": ["category"]
+                    }
+                }
+            },
+            "required": ["capacity_retry_recovered", "exit_code", "timed_out", "environment_failures"]
+        });
+    }
     json!({
         "anyOf": [
             {
@@ -4509,12 +4665,7 @@ fn environment_failure_source_schema_value() -> serde_json::Value {
             {
                 "properties": {
                     "commands_run": {
-                        "contains": {
-                            "properties": {
-                                "environment_failures": {"minItems": 1}
-                            },
-                            "required": ["environment_failures"]
-                        },
+                        "contains": command_failure,
                         "minContains": 1
                     }
                 },
@@ -4552,7 +4703,8 @@ fn environment_failure_schema_value() -> serde_json::Value {
                     "missing_git_attribution",
                     "sandbox_unavailable",
                     "probe_failed",
-                    "runtime_model_catalog_unavailable"
+                    "runtime_model_catalog_unavailable",
+                    "oom_killed"
                 ]
             },
             "requirement": environment_requirement_schema_value(),
@@ -5508,12 +5660,17 @@ mod selection_schema_tests {
                 ),
             }],
             environment_failures: vec![failure.clone()],
+            capacity_retry_recovered: None,
             error: Some("representative failure".to_string()),
             grok_stream_usage_evidence: None,
             grok_acp_parent_evidence: None,
             codex_parent_evidence: None,
             runtime_identity: None,
             fixed_version_probe_evidence: None,
+            journal_record: Some(JournalRecordReference {
+                line: 2,
+                start_timestamp: "2026-01-01T00:00:00Z".to_string(),
+            }),
         };
         let validation_result = ValidationResult {
             name: "cargo check".to_string(),
@@ -5806,6 +5963,17 @@ mod selection_schema_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn command_run_record_schema_offers_optional_journal_record() {
+        let command_schema = command_run_record_schema_value();
+        assert!(command_schema["properties"].get("journal_record").is_some());
+        assert!(!command_schema["required"]
+            .as_array()
+            .expect("required fields")
+            .iter()
+            .any(|field| field == "journal_record"));
     }
 
     #[test]
@@ -6335,6 +6503,7 @@ mod selection_schema_tests {
                 candidate["claim_token"] = json!(null);
                 candidate["semantic_intent_token"] = json!(null);
                 candidate["commands_run"][0]["error"] = json!(null);
+                candidate["commands_run"][0]["journal_record"] = json!(null);
             }
             assert_eq!(
                 schemas.validate(&candidate, index).is_ok(),

@@ -10,7 +10,9 @@
 
 use super::*;
 use crate::repo_map::{RepoEntryKind, RepoGitStatus, RepoMap};
-use crate::repo_semantic::{risk_report_for_paths, SemanticRepoMap, SemanticRiskReport};
+use crate::repo_semantic::{
+    risk_report_for_paths, SemanticRepoMap, SemanticRiskReport, SemanticSymbolKind,
+};
 use crate::safe_state::BoundedRegularReader;
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +118,9 @@ struct RequestedPreclaimDirective {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum RequestedPreclaimVerificationContract {
+    BoundedCodeChange {
+        contract: Box<bounded_change::Contract>,
+    },
     DirectExplicitNewFileCreation {
         assigned_path: String,
         execution_assignment: RequestedPreclaimAssignmentBinding,
@@ -342,6 +347,9 @@ impl PreclaimRunEvidence {
         requested_assignments: &[OrchestratorAssignment],
         metadata: &AssignmentMetadata,
     ) -> Result<()> {
+        if let Some(contract) = bounded_change::declaration(assignment)? {
+            bounded_change::validate(repo, requested_assignments, &contract)?;
+        }
         if !self.has_authored_checks(&assignment.id)
             && !metadata
                 .authored_independent_checks
@@ -646,6 +654,24 @@ fn deterministic_verification_path(
     risk_report: Option<&SemanticRiskReport>,
     authored_check_admission: Option<&super::authored_check_admission::AuthoredCheckAdmission<'_>>,
 ) -> ViabilityFinding {
+    // Explicit code checks cannot fall through to filename/test-module heuristics.
+    match bounded_change::declaration(assignment) {
+        Ok(Some(contract)) => {
+            return if repo_map.zip(risk_report).is_some_and(|(map, risk)| {
+                risk.errors.is_empty()
+                    && risk_is_bound_to_assignment(risk, &assignment.assigned_paths)
+                    && unique_requested_assignment(requested_assignments, &assignment.id)
+                        == Some(assignment)
+                    && bounded_change::validate(&map.root, requested_assignments, &contract).is_ok()
+            }) {
+                ViabilityFinding::Yes
+            } else {
+                ViabilityFinding::Unknown
+            }
+        }
+        Err(_) => return ViabilityFinding::Unknown,
+        Ok(None) => {}
+    }
     if authored_check_admission.is_some_and(|admission| admission.matches(assignment)) {
         return ViabilityFinding::Yes;
     }
@@ -703,6 +729,29 @@ fn deterministic_verification_path(
     };
     if !risk_is_bound_to_assignment(risk_report, &assignment.assigned_paths) {
         return ViabilityFinding::Unknown;
+    }
+    // An assigned Rust file's own test module (inline or declared, named `tests` or ending in
+    // `_tests`) is a verification path for a Worker edit (#1019, #1033), and for a child
+    // orchestrator when each of its Worker assignments has such a file among the coordinator's
+    // assigned paths, because each of those Workers would be claimed on its own (#1090).
+    if assignment.role == AgentRole::Worker
+        && assignment
+            .assigned_paths
+            .iter()
+            .any(|path| rust_file_has_own_test_module(risk_report, repo_map, path))
+    {
+        return ViabilityFinding::Yes;
+    }
+    if assignment.role == AgentRole::ChildOrchestrator
+        && !assignment.worker_assignments.is_empty()
+        && assignment.worker_assignments.iter().all(|worker| {
+            worker.assigned_paths.iter().any(|path| {
+                assignment.assigned_paths.contains(path)
+                    && rust_file_has_own_test_module(risk_report, repo_map, path)
+            })
+        })
+    {
+        return ViabilityFinding::Yes;
     }
 
     let related_test_target = risk_report.dependency_impacts.iter().any(|impact| {
@@ -1142,6 +1191,7 @@ pub(in crate::supervise) fn assignment_requires_file_change(
         return false;
     };
     let (path, binding) = match contract {
+        RequestedPreclaimVerificationContract::BoundedCodeChange { .. } => return true,
         RequestedPreclaimVerificationContract::DirectExplicitNewFileCreation {
             assigned_path,
             execution_assignment,
@@ -1336,6 +1386,20 @@ fn mapped_regular_file(repo_map: &RepoMap, path: &Path) -> bool {
         .any(|entry| entry.path == path && entry.kind == RepoEntryKind::File)
 }
 
+fn rust_file_has_own_test_module(
+    risk_report: &SemanticRiskReport,
+    repo_map: &RepoMap,
+    path: &Path,
+) -> bool {
+    path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+        && mapped_regular_file(repo_map, path)
+        && risk_report.touched_symbols.iter().any(|symbol| {
+            symbol.kind == SemanticSymbolKind::Module
+                && (symbol.name == "tests" || symbol.name.ends_with("_tests"))
+                && symbol.file == *path
+        })
+}
+
 fn risk_is_bound_to_assignment(
     risk_report: &SemanticRiskReport,
     assigned_paths: &[PathBuf],
@@ -1383,6 +1447,7 @@ fn is_recognized_test_target(path: &Path) -> bool {
         || file_name.contains(".spec.")
         || [
             "_test.rs",
+            "_tests.rs",
             "_test.go",
             "_test.py",
             "test.java",
@@ -2177,7 +2242,7 @@ mod tests {
     use crate::repo_map::{RepoGitStatus, RepoMapEntry};
     use crate::repo_semantic::{
         SemanticDependency, SemanticDependencyDirection, SemanticDependencyImpact,
-        SemanticDependencyKind, SourceSpan,
+        SemanticDependencyKind, SemanticSymbol, SemanticSymbolKind, SourceSpan,
     };
 
     fn assignment() -> OrchestratorAssignment {
@@ -2263,6 +2328,27 @@ mod tests {
             dependency_impacts: Vec::new(),
             impacted_files: Vec::new(),
             errors: Vec::new(),
+        }
+    }
+
+    fn symbol(file: &str, name: &str, kind: SemanticSymbolKind) -> SemanticSymbol {
+        SemanticSymbol {
+            id: format!("{file}::{name}"),
+            file: PathBuf::from(file),
+            name: name.to_string(),
+            qualified_path: vec!["crate".to_string(), name.to_string()],
+            kind,
+            visibility: "private".to_string(),
+            parent_symbol: None,
+            impl_target: None,
+            impl_trait: None,
+            span: SourceSpan {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+                signature_end_line: 1,
+            },
         }
     }
 
@@ -4345,19 +4431,331 @@ mod tests {
 
     #[test]
     fn test_target_classifier_accepts_runnable_sources_and_rejects_fixture_files() {
-        for path in ["tests/preclaim.rs", "tests/test_generator.py"] {
+        for path in [
+            "tests/preclaim.rs",
+            "tests/test_generator.py",
+            "src/supervise/reporting_tests.rs",
+        ] {
             assert!(
                 is_recognized_test_target(Path::new(path)),
                 "runnable test source should be recognized: {path}"
             );
         }
 
-        for path in ["tests/fixtures/input.json", "tests/README.md"] {
+        for path in [
+            "tests/fixtures/input.json",
+            "tests/README.md",
+            "src/supervise/reporting.rs",
+            "docs/notes_tests.md",
+        ] {
             assert!(
                 !is_recognized_test_target(Path::new(path)),
                 "non-runnable fixture must not be a verification target: {path}"
             );
         }
+    }
+
+    #[test]
+    fn preclaim_sibling_tests_provide_worker_verification_path() {
+        let mut candidate = assignment();
+        candidate.role = AgentRole::Worker;
+        candidate.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        candidate.assigned_paths = vec![
+            PathBuf::from("src/supervise/reporting.rs"),
+            PathBuf::from("src/supervise/reporting_tests.rs"),
+        ];
+        let mut repo_map = present_map();
+        for path in &candidate.assigned_paths {
+            repo_map.entries.push(RepoMapEntry {
+                path: path.clone(),
+                kind: RepoEntryKind::File,
+                size_bytes: Some(1),
+                category: "source".to_string(),
+                git_status: RepoGitStatus::Clean,
+            });
+        }
+        let mut risk = risk_for_path("src/supervise/reporting.rs");
+        risk.changed_paths = candidate.assigned_paths.clone();
+        let requested = [candidate.clone()];
+        let decision = evaluate_preclaim_viability(
+            &candidate,
+            &requested,
+            Some(&repo_map),
+            Some(&risk),
+            Some(SupervisorRuntime::Fake),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(decision.disposition, PreclaimDisposition::Claim);
+    }
+
+    #[test]
+    fn assigned_rust_tests_module_is_a_verification_path() {
+        let mut candidate = assignment();
+        candidate.role = AgentRole::Worker;
+        candidate.assigned_paths = vec![PathBuf::from("src/lib.rs")];
+        let mut risk = risk_for_path("src/lib.rs");
+        risk.touched_symbols = vec![symbol("src/lib.rs", "tests", SemanticSymbolKind::Module)];
+        let requested = [candidate.clone()];
+        let decision = evaluate_preclaim_viability(
+            &candidate,
+            &requested,
+            Some(&present_map()),
+            Some(&risk),
+            Some(SupervisorRuntime::Fake),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(decision.disposition, PreclaimDisposition::Claim);
+
+        let plain_risk = risk_for_path("src/lib.rs");
+        let decision = evaluate_preclaim_viability(
+            &candidate,
+            &requested,
+            Some(&present_map()),
+            Some(&plain_risk),
+            Some(SupervisorRuntime::Fake),
+            SupervisorExecutionRuntime::Verified,
+        );
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+    }
+
+    #[test]
+    fn assigned_rust_topic_tests_module_is_a_verification_path() {
+        let mut candidate = assignment();
+        candidate.role = AgentRole::Worker;
+        candidate.assigned_paths = vec![PathBuf::from("src/lib.rs")];
+        let requested = [candidate.clone()];
+        let verify = |name: &str| {
+            let mut risk = risk_for_path("src/lib.rs");
+            risk.touched_symbols = vec![symbol("src/lib.rs", name, SemanticSymbolKind::Module)];
+            evaluate_preclaim_viability(
+                &candidate,
+                &requested,
+                Some(&present_map()),
+                Some(&risk),
+                Some(SupervisorRuntime::Fake),
+                SupervisorExecutionRuntime::Verified,
+            )
+        };
+        let decision = verify("selected_codex_auth_tests");
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(decision.disposition, PreclaimDisposition::Claim);
+        for name in ["contests", "tests_helpers", "helpers"] {
+            assert_eq!(
+                verify(name).dimensions.clear_verification_path,
+                ViabilityFinding::Unknown,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_assigned_mapped_rust_tests_module_is_a_verification_path() {
+        let worker_for = |paths: &[&str]| {
+            let mut candidate = assignment();
+            candidate.role = AgentRole::Worker;
+            candidate.assigned_paths = paths.iter().map(PathBuf::from).collect();
+            candidate
+        };
+        let verify = |candidate: &OrchestratorAssignment, risk: &SemanticRiskReport| {
+            let requested = [candidate.clone()];
+            let decision = evaluate_preclaim_viability(
+                candidate,
+                &requested,
+                Some(&present_map()),
+                Some(risk),
+                Some(SupervisorRuntime::Fake),
+                SupervisorExecutionRuntime::Verified,
+            );
+            decision.dimensions.clear_verification_path
+        };
+
+        let mut wrong_name = risk_for_path("src/lib.rs");
+        wrong_name.touched_symbols =
+            vec![symbol("src/lib.rs", "helpers", SemanticSymbolKind::Module)];
+        assert_eq!(
+            verify(&worker_for(&["src/lib.rs"]), &wrong_name),
+            ViabilityFinding::Unknown
+        );
+
+        let mut wrong_kind = risk_for_path("src/lib.rs");
+        wrong_kind.touched_symbols =
+            vec![symbol("src/lib.rs", "tests", SemanticSymbolKind::Function)];
+        assert_eq!(
+            verify(&worker_for(&["src/lib.rs"]), &wrong_kind),
+            ViabilityFinding::Unknown
+        );
+
+        let mut wrong_file = risk_for_path("src/lib.rs");
+        wrong_file.touched_symbols =
+            vec![symbol("src/other.rs", "tests", SemanticSymbolKind::Module)];
+        assert_eq!(
+            verify(&worker_for(&["src/lib.rs"]), &wrong_file),
+            ViabilityFinding::Unknown
+        );
+
+        let mut wrong_extension = risk_for_path("README.md");
+        wrong_extension.touched_symbols =
+            vec![symbol("README.md", "tests", SemanticSymbolKind::Module)];
+        assert_eq!(
+            verify(&worker_for(&["README.md"]), &wrong_extension),
+            ViabilityFinding::Unknown
+        );
+
+        let mut unmapped = risk_for_path("src/unmapped.rs");
+        unmapped.touched_symbols = vec![symbol(
+            "src/unmapped.rs",
+            "tests",
+            SemanticSymbolKind::Module,
+        )];
+        assert_eq!(
+            verify(&worker_for(&["src/unmapped.rs"]), &unmapped),
+            ViabilityFinding::Unknown
+        );
+
+        let mut orchestrator = assignment();
+        orchestrator.assigned_paths = vec![PathBuf::from("src/lib.rs")];
+        let mut risk = risk_for_path("src/lib.rs");
+        risk.touched_symbols = vec![symbol("src/lib.rs", "tests", SemanticSymbolKind::Module)];
+        assert_eq!(verify(&orchestrator, &risk), ViabilityFinding::Unknown);
+    }
+
+    #[test]
+    fn child_orchestrator_whose_workers_each_have_a_rust_tests_module_is_a_verification_path() {
+        fn worker_for(id: &str, path: &str) -> crate::supervise::WorkerAssignment {
+            crate::supervise::WorkerAssignment {
+                id: id.to_string(),
+                role: AgentRole::Worker,
+                role_category: None,
+                selection_source: None,
+                assigned_paths: vec![PathBuf::from(path)],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                task: None,
+                environment_requirements: Vec::new(),
+                report_path: None,
+            }
+        }
+        let coordinator_for = |workers: Vec<crate::supervise::WorkerAssignment>| {
+            let mut coordinator = assignment();
+            coordinator.assigned_paths =
+                vec![PathBuf::from("src/lib.rs"), PathBuf::from("src/other.rs")];
+            coordinator.worker_assignments = workers;
+            coordinator
+        };
+        let mut map = present_map();
+        for path in ["src/other.rs", "src/third.rs"] {
+            map.entries.push(RepoMapEntry {
+                path: PathBuf::from(path),
+                kind: RepoEntryKind::File,
+                size_bytes: Some(1),
+                category: "source".to_string(),
+                git_status: RepoGitStatus::Clean,
+            });
+        }
+        let verify = |coordinator: &OrchestratorAssignment, risk: &SemanticRiskReport| {
+            let requested = [coordinator.clone()];
+            evaluate_preclaim_viability(
+                coordinator,
+                &requested,
+                Some(&map),
+                Some(risk),
+                Some(SupervisorRuntime::Fake),
+                SupervisorExecutionRuntime::Verified,
+            )
+        };
+        let risk_with = |symbols: Vec<SemanticSymbol>| {
+            let mut risk = risk_for_path("src/lib.rs");
+            risk.changed_paths = vec![PathBuf::from("src/lib.rs"), PathBuf::from("src/other.rs")];
+            risk.touched_symbols = symbols;
+            risk
+        };
+        let both_symbols = || {
+            vec![
+                symbol("src/lib.rs", "tests", SemanticSymbolKind::Module),
+                symbol(
+                    "src/other.rs",
+                    "coordination_tests",
+                    SemanticSymbolKind::Module,
+                ),
+            ]
+        };
+
+        // (a) Each Worker's assigned file has its own test module.
+        let coordinator = coordinator_for(vec![
+            worker_for("w1", "src/lib.rs"),
+            worker_for("w2", "src/other.rs"),
+        ]);
+        let decision = verify(&coordinator, &risk_with(both_symbols()));
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
+        assert_eq!(decision.disposition, PreclaimDisposition::Claim);
+
+        // (b) w2's file has no test module.
+        let coordinator = coordinator_for(vec![
+            worker_for("w1", "src/lib.rs"),
+            worker_for("w2", "src/other.rs"),
+        ]);
+        let decision = verify(
+            &coordinator,
+            &risk_with(vec![symbol(
+                "src/lib.rs",
+                "tests",
+                SemanticSymbolKind::Module,
+            )]),
+        );
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+
+        // (c) No Worker assignments.
+        let coordinator = coordinator_for(Vec::new());
+        let decision = verify(&coordinator, &risk_with(both_symbols()));
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+
+        // (d) w2's file is outside the coordinator's assigned paths.
+        let coordinator = coordinator_for(vec![
+            worker_for("w1", "src/lib.rs"),
+            worker_for("w2", "src/third.rs"),
+        ]);
+        let mut symbols = both_symbols();
+        symbols.push(symbol("src/third.rs", "tests", SemanticSymbolKind::Module));
+        let decision = verify(&coordinator, &risk_with(symbols));
+        assert_eq!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Unknown
+        );
+
+        // (e) The Researcher path is separate.
+        let mut coordinator = coordinator_for(vec![
+            worker_for("w1", "src/lib.rs"),
+            worker_for("w2", "src/other.rs"),
+        ]);
+        coordinator.role = AgentRole::Researcher;
+        let decision = verify(&coordinator, &risk_with(both_symbols()));
+        assert_ne!(
+            decision.dimensions.clear_verification_path,
+            ViabilityFinding::Yes
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 mod authority;
 mod control_plane;
-mod evidence;
+pub(crate) mod evidence;
 mod plane;
 mod runtime;
 mod types;
@@ -19,8 +19,8 @@ pub use runtime::{apply_inject_to_prompt, SteerableFakeSession};
 pub use types::{
     AssignmentBinding, AssignmentKind, HitlDecisionKind, SignedSteeringAckRequest,
     SignedSteeringRequest, SignedSteeringSweepRequest, SteeringAck, SteeringAction, SteeringActor,
-    SteeringDecision, SteeringDirective, SteeringEvidenceRecord, SteeringOutcome, SteeringRefusal,
-    SteeringRequest, STEERING_REQUEST_VERSION,
+    SteeringDecision, SteeringDirective, SteeringEvidenceRecord, SteeringOutcome,
+    SteeringProcessGeneration, SteeringRefusal, SteeringRequest, STEERING_REQUEST_VERSION,
 };
 
 #[cfg(test)]

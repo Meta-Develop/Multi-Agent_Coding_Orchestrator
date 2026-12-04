@@ -5,6 +5,13 @@
 //! An explicitly attached Worker inbox accepts durable intent, never execution authority.
 
 mod persistence;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::seed_base_worker_inbox_test_history;
+pub(crate) use persistence::{
+    migration_export, migration_import, migration_verify_source, MessagingMigrationHistory,
+};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use persistence::{seed_migration_test_history, verify_migration_test_history};
 pub(super) mod worker_request_ipc;
 pub(super) mod worker_requests;
 
@@ -103,9 +110,11 @@ pub(super) struct SupervisorMessagingSessionFactory {
     registry: CredentialRegistry,
     capabilities: BTreeMap<String, PresentedCredential>,
     persistent: Option<PersistentMessagingBinding>,
-    // Process-local, one-shot authority; never reconstructed from a descriptor or journal.
+    // Process-local authority; never reconstructed from a descriptor or journal.
     // Only successful fresh initialization installs the exact supervisor-authored plan.
-    fresh_worker_request_parents: Mutex<Option<Vec<OrchestratorAssignment>>>,
+    // Each authored parent carries the only source attempt it may claim next: 1 for
+    // its first managed cycle, then 3, 5, ... (#1050).
+    fresh_worker_request_parents: Mutex<Option<Vec<(OrchestratorAssignment, usize)>>>,
 }
 
 impl SupervisorMessagingSessionFactory {
@@ -497,7 +506,11 @@ pub(super) fn initialize_supervisor_messaging_session(
                 .create_initial_persistent_broker()
                 .context("supervisor messaging pre-launch journal creation failed")?,
         );
-        factory.fresh_worker_request_parents = Mutex::new(Some(plan.assignments.clone()));
+        let mut parents = Vec::new();
+        for parent in &plan.assignments {
+            parents.push((parent.clone(), 1));
+        }
+        factory.fresh_worker_request_parents = Mutex::new(Some(parents));
     } else {
         drop(
             factory
@@ -597,7 +610,7 @@ pub(super) fn legacy_initialize_supervisor_messaging_session_for_test(
     Ok(())
 }
 
-pub(crate) fn with_supervisor_messaging_session<T>(
+pub(super) fn with_supervisor_messaging_session<T>(
     run_directory: &Path,
     operation: impl FnOnce(&SupervisorMessagingSessionFactory) -> Result<T>,
 ) -> Result<T> {

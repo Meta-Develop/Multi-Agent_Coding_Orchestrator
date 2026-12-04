@@ -3,6 +3,8 @@
 #[cfg(test)]
 #[macro_use]
 mod test_containment;
+#[cfg(test)]
+mod test_git;
 #[cfg(all(test, unix))]
 mod test_support;
 
@@ -13,12 +15,15 @@ pub mod artifacts;
 pub mod autopilot;
 pub mod build_identity;
 pub mod cli;
+pub(crate) mod codex_catalog;
 pub mod consult;
 #[doc(hidden)]
 pub mod containment_probe;
 pub mod decision_claim;
+pub mod decision_provider;
 pub mod decision_ref;
 pub mod decision_store;
+pub(crate) mod doctor;
 pub mod eval_harness;
 pub mod evaluation;
 pub mod evaluation_gate_policy;
@@ -29,6 +34,7 @@ pub mod external_agent;
 pub mod field_guide;
 pub mod gate_denial;
 pub mod hierarchy_ledger;
+pub(crate) mod host_storage;
 pub mod inbox;
 pub mod lane_build;
 pub mod live_claim;
@@ -52,6 +58,7 @@ pub mod publication;
 pub mod quota;
 pub mod repo_map;
 pub mod repo_semantic;
+pub mod repository_state;
 pub mod review;
 pub mod run_ops;
 pub mod runtime_adapter;

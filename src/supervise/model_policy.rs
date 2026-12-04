@@ -250,6 +250,15 @@ pub fn default_model_capability_policy() -> ModelCapabilityPolicy {
         .expect("bundled dated model capability data must validate")
 }
 
+/// Shipped prohibitions cannot be relaxed by advertisements or input priors.
+pub(crate) fn model_is_policy_prohibited(model: &str) -> bool {
+    static POLICY: OnceLock<ModelCapabilityPolicy> = OnceLock::new();
+    POLICY
+        .get_or_init(default_model_capability_policy)
+        .lookup(model)
+        .is_some_and(|entry| !entry.eligible)
+}
+
 #[derive(Default)]
 struct InstalledPolicyOverlays {
     next_id: u64,

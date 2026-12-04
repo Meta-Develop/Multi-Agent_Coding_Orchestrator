@@ -1,28 +1,33 @@
 # Packaging and global install
 
-`maco` is an ordinary command-line program. The supported invocation surface
-is a machine-global `maco` on `PATH`, not a per-repository `cargo run` wrapper
+`mars` is an ordinary command-line program. The supported invocation surface
+is a machine-global `mars` on `PATH`, not a per-repository `cargo run` wrapper
 around a pinned checkout.
 
 This document covers the current install and version contract. It does not
-add commands. The CLI remains the existing `maco` binary from `src/bin/maco.rs`.
+add commands. The primary CLI is `mars` from `src/bin/mars.rs`; `maco` from
+`src/bin/maco.rs` remains a compatibility binary. Existing `MACO_*` environment
+variables and Workbench helper contracts retain their names.
 
 ## Nix
 
-The repository flake exports `packages.<system>.maco` (also `packages.default`)
+The repository flake exports `packages.<system>.mars` (also
+`packages.<system>.default` and the compatibility alias `packages.<system>.maco`)
 and matching `apps` so `nix profile install` and `nix run` work. The package
-builds the release `maco` binary with the Rust toolchain selected by
+builds the release `mars` and `maco` binaries with the Rust toolchain selected by
 `rust-toolchain.toml`.
 
 On Linux the same locked root-workspace build also includes the existing
-`coding-agent-manager` binaries `account-authority` and `cam-grok-setup`.
-The output contains all three binaries under `bin/`, with
+`coding-agent-manager` binaries `account-authority`, `cam-grok-setup`, and
+`cam-codex-setup`. The output contains all five binaries under `bin/`, with
 `source-manifest.json` beside that directory. It also installs identical
-manifest bytes at `share/maco/source-manifest.json`, the protected main
-declaration at `share/maco/main-helper.json`, and a setup declaration at
-`share/maco/grok-setup-helper.json`.
-Darwin retains the `maco`-only output. The app and default package still select
-`maco`; packaging does not start an authority or provider.
+manifest bytes at `share/maco/source-manifest.json`, the protected declarations
+at `share/maco/main-helper.json` and `share/maco/mars-helper.json`, and setup
+declarations at `share/maco/grok-setup-helper.json` and
+`share/maco/codex-setup-helper.json`.
+Darwin retains both `mars` and `maco`, without the Linux helpers and manifests.
+The default app and package select `mars`; the `maco` app invokes the compatibility
+binary. Packaging does not start an authority or provider.
 
 Continuous package build and installed-binary checks cover `x86_64-linux`.
 The `x86_64-darwin` and `aarch64-darwin` outputs are evaluation-only in CI;
@@ -52,12 +57,22 @@ package writes a deterministic declaration with exactly four fields:
 }
 ```
 
+`share/maco/mars-helper.json` uses the same four fields with schema
+`maco-source-bound-mars-helper-v1`, the final `bin/mars` hash, and the immutable
+`src/bin/mars.rs` entry hash. The existing `main-helper.json` remains bound to
+the compatibility `bin/maco` and `src/bin/maco.rs`.
+
 The setup declaration has schema `maco-source-bound-grok-setup-helper-v1`
 and exactly `binary_sha256`, `source_manifest_sha256`, and `setup_entry_sha256`
 in addition to `schema`. It binds the final setup ELF, the same source manifest,
 and immutable `account-manager/core/src/bin/grok_setup.rs`. Packaging checks
 its metadata-only `--help` route without preparing an account or starting
-vendor login.
+vendor login. At runtime, `complete` and `refresh-models` on `cam-codex-setup`
+and `cam-grok-setup` run one catalog-only vendor command and report the
+count of models with a non-empty known effort menu in text and JSON. The
+command holds that account's use lease until the vendor exits. A failed refresh leaves the account
+complete and prints the `refresh-models` command. The install check does not
+run those commands.
 
 The main and setup binaries are regular native ELFs. Both manifest copies and
 the declarations are regular, bounded files installed with mode
@@ -105,7 +120,7 @@ final main ELF and entry source. The producer also validates the setup
 declaration and exposes the final setup ELF hash as `grok_setup_sha256`.
 The existing closure receipt schema and consumer checks are preserved; the
 payload covers the setup binary and its declaration in the same package root.
-The three library shards and integration job
+The Linux library shards and integration jobs
 download that exact artifact in the same run. They verify hashes before parsing
 the receipt or importing into a real Nix store, retain normal signature/trust
 policy, and check protected ancestry, final bytes and checkout source entries.
@@ -130,15 +145,15 @@ apply.
 From a checkout of this repository:
 
 ```bash
-nix profile install path:$PWD#maco
-maco --version
+nix profile install path:$PWD#mars
+mars --version
 ```
 
 From GitHub, after the revision you want is on the default branch or another
 ref:
 
 ```bash
-nix profile install github:Meta-Develop/Multi-Agent_Coding_Orchestrator#maco
+nix profile install github:Meta-Develop/Multi-Agent_Coding_Orchestrator#mars
 ```
 
 One-shot execution without a profile install:
@@ -149,7 +164,7 @@ nix run path:$PWD -- --version
 
 A NixOS or Home Manager configuration can take the same package from this
 flake's `packages` output or from the `overlays.default` attribute, which
-exposes `maco`.
+exposes `mars` and its compatibility alias `maco`.
 
 Updating the installed binary is a machine-level operation: upgrade the
 profile, or bump the flake input that points at this repository and rebuild
@@ -162,17 +177,16 @@ gates. That shell is not the install path.
 
 ## Non-Nix hosts
 
-From a checkout, install the existing `maco` binary into Cargo's binary
-directory:
+From a checkout, install the primary `mars` and compatibility `maco` binaries
+into Cargo's binary directory:
 
 ```bash
-cargo install --locked --path . --bin maco
-maco --version
+cargo install --locked --path . --bin mars --bin maco
+mars --version
 ```
 
 Re-run that command to update. A crates.io publication is not part of this
-slice; when one exists, `cargo install --locked maco` (or the published crate
-name) is the same global-binary contract.
+slice; a future published crate would use the same global-binary contract.
 
 ## Linux CAM authority endpoint
 
@@ -233,14 +247,17 @@ delegated Linux runtime containment; each still needs its own acceptance proof.
 
 ## Version recording
 
-`maco --version` and `maco -V` print this text, plus a trailing newline:
+`mars --version` and `mars -V` print this text, plus a trailing newline:
 
 ```
-maco {package_version}
+mars {package_version}
 package_version={package_version}
 source_revision={40-lowercase-hex-or-empty}
 source_state={clean|dirty|unknown}
 ```
+
+The compatibility `maco --version` and `maco -V` output preserves the same
+fields, with `maco {package_version}` as the first line.
 
 `package_version` is the crate version. `source_revision` is empty, or 40
 lowercase hexadecimal digits. `source_state` is `clean`, `dirty`, or
@@ -257,8 +274,8 @@ string, the state is `clean` and the revision is `self.rev`. Otherwise, when
 `self.dirtyRev` is a non-null string, the state is `dirty` and the revision is
 the 40-digit commit inside `self.dirtyRev`, without Nix's `-dirty` suffix.
 Otherwise the state is `unknown` and the revision is empty. The install check
-requires `maco --version` to contain the package version and the exact
-`source_revision` and `source_state` lines from those inputs.
+requires both binaries' `--version` output to contain the package version and
+the exact `source_revision` and `source_state` lines from those inputs.
 
 Source archives and `cargo package` have no git metadata. Set
 `MACO_SOURCE_REVISION` and `MACO_SOURCE_STATE` together for those builds. If

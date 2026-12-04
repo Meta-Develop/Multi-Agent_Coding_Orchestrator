@@ -575,37 +575,47 @@ impl std::fmt::Debug for ManagedRegistryAdmissionPermit {
 impl ManagedWorktreeRegistryStore {
     fn open(repo: &Repository) -> Result<Self> {
         let repository = managed_repository_binding(repo)?;
-        let state_root = repository.common_dir.join("maco").join("state");
+        let selection = crate::repository_state::control_selection(&repository.common_dir)?;
+        if selection
+            .as_ref()
+            .is_some_and(|selection| selection.root().is_some())
+        {
+            crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+                .require_runtime()?;
+        }
+        let legacy_state_root = repository.common_dir.join("maco").join("state");
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(&repository.common_dir, true)
+                .with_context(|| {
+                    format!(
+                        "cannot safely open managed worktree state directory {}; refusing symbolic links and non-directory paths",
+                        legacy_state_root.display()
+                    )
+                })?;
+        // Recheck after opening to preserve the gate if selection changes.
+        if let Some(context) = &context {
+            context.require_runtime()?;
+        }
         Ok(Self {
             repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
-            state_root: SafeRoot::open_or_create(&state_root).with_context(|| {
-                format!(
-                    "cannot safely open managed worktree state directory {}; refusing symbolic links and non-directory paths",
-                    state_root.display()
-                )
-            })?,
+            state_root,
             repository,
+            context,
         })
     }
 
     fn open_existing(repo: &Repository) -> Result<Option<Self>> {
         let repository = managed_repository_binding(repo)?;
-        let state_path = repository.common_dir.join("maco").join("state");
-        match fs::symlink_metadata(&state_path) {
-            Ok(_) => Ok(Some(Self {
-                repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
-                state_root: SafeRoot::open_existing(&state_path)
-                    .context("existing MACO state root is unsafe")?,
-                repository,
-            })),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "failed to inspect existing MACO state root {}",
-                    state_path.display()
-                )
-            }),
+        if crate::repository_state::existing_shared_path(repo)?.is_none() {
+            return Ok(None);
         }
+        let (state_root, context) = crate::repository_state::open_shared_control_for(repo, false)?;
+        Ok(Some(Self {
+            repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),
+            state_root,
+            repository,
+            context,
+        }))
     }
 
     fn lock(&self) -> Result<ManagedWorktreeRegistryLock> {
@@ -639,11 +649,9 @@ impl ManagedWorktreeRegistryStore {
             );
         }
         let root_identity = self.state_root.identity().clone();
-        let lock_identity = lock.identity().clone();
         let bound = ManagedWorktreeRegistryLock {
-            lock,
+            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            lock_identity,
             _admission: permit,
         };
         self.verify_lock(&bound)?;
@@ -670,11 +678,9 @@ impl ManagedWorktreeRegistryStore {
             }
         };
         let root_identity = self.state_root.identity().clone();
-        let lock_identity = lock.identity().clone();
         let bound = ManagedWorktreeRegistryLock {
-            lock,
+            lock: BoundStateLock::from_lock(&self.state_root, lock)?,
             root_identity,
-            lock_identity,
             _admission: permit,
         };
         self.verify_lock(&bound)?;
@@ -682,6 +688,9 @@ impl ManagedWorktreeRegistryStore {
     }
 
     fn load_existing_read_only(&self) -> Result<Option<ManagedWorktreeRegistry>> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         if !self
             .state_root
             .direct_child_exists(ManagedSnapshotSpec::ROOT_NAME)?
@@ -691,6 +700,9 @@ impl ManagedWorktreeRegistryStore {
                 .direct_child_exists("managed_worktrees.json")?
             {
                 bail!("legacy managed worktree state requires explicit migration before read-only inspection");
+            }
+            if let Some(context) = &self.context {
+                context.revalidate()?;
             }
             return Ok(None);
         }
@@ -702,6 +714,13 @@ impl ManagedWorktreeRegistryStore {
             AuthenticatedManagedState,
         >::read_existing_current(authenticator, MANAGED_LOGICAL_ID)?;
         self.validate_authenticated_snapshot(&snapshot, &auth_binding)?;
+        let authenticator = repository_authenticator_key_only(&self.repo_path)?;
+        crate::state_migration::verify_legacy_retirement_existing::<ManagedSnapshotSpec>(
+            &authenticator,
+            "managed_worktrees",
+            "managed_worktrees.json",
+            snapshot.generation,
+        )?;
         self.verify_lock(&lock)?;
         Ok(Some(snapshot.value.registry))
     }
@@ -879,14 +898,13 @@ impl ManagedWorktreeRegistryStore {
     }
 
     fn verify_lock(&self, lock: &ManagedWorktreeRegistryLock) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         if lock.root_identity != *self.state_root.identity() {
             bail!("managed worktree registry lock belongs to a different state root");
         }
-        lock.lock.verify_direct_binding(&self.state_root)?;
-        if lock.lock.identity() != &lock.lock_identity {
-            bail!("managed worktree registry lock identity changed unexpectedly");
-        }
-        Ok(())
+        lock.lock.verify(&self.state_root)
     }
 
     fn empty_registry(&self) -> ManagedWorktreeRegistry {
@@ -1770,14 +1788,21 @@ fn allow_recorded_gitdir_after_final_rename(
     let Some(recorded) = operation.staged_metadata.as_ref() else {
         return Ok(());
     };
-    if verify_staged_worktree_metadata(recorded, repository, branch, path)? {
-        return Ok(());
-    }
     let on_final_path = path == operation.path.as_path();
     let staging_gone = match operation.staging_path.as_ref() {
         Some(staging) => !path_entry_exists(staging)?,
         None => true,
     };
+    if verify_staged_worktree_metadata(
+        recorded,
+        repository,
+        branch,
+        path,
+        operation.staging_path.as_deref(),
+        operation.relative_paths && on_final_path && staging_gone,
+    )? {
+        return Ok(());
+    }
     if on_final_path && staging_gone {
         verify_gitdir_backlinks(
             &path.join(".git"),
@@ -2399,6 +2424,9 @@ fn recover_create_operation_in(
     mut operation: ManagedWorktreeOperation,
     cleanliness: CreationCleanliness<'_>,
 ) -> Result<()> {
+    if operation.relative_paths {
+        crate::git_repository::verify_host_git_supports_relative_worktrees()?;
+    }
     if ctx.is_owned()
         && !matches!(
             operation.phase,
@@ -2656,6 +2684,8 @@ fn recover_create_operation_in(
             &store.repository,
             &operation.branch,
             current_worktree_path,
+            Some(staging_path.as_path()),
+            operation.relative_paths && !staging_exists,
         )?;
         if !original_gitdir_identity {
             if staging_exists {
@@ -2684,6 +2714,8 @@ fn recover_create_operation_in(
                 &metadata_gitdir_file,
                 &staging_path,
             )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(RelativeLinkPublicationPoint::BeforeFinalRename)?;
             record_pre_worktree_bypass(
                 &operation.name,
                 "replace_empty_pre_worktree_reservation_with_staged_worktree",
@@ -2694,6 +2726,8 @@ fn recover_create_operation_in(
             if &moved_identity != staged_identity {
                 bail!("staged worktree identity changed during final rename");
             }
+            #[cfg(test)]
+            interrupt_relative_link_publication(RelativeLinkPublicationPoint::AfterFinalRename)?;
         } else {
             let final_worktree =
                 root.bind_existing_managed_direct_child_directory(&operation.name)?;
@@ -2703,8 +2737,49 @@ fn recover_create_operation_in(
         }
 
         let metadata_root = SafeRoot::open_existing(&metadata_dir)?;
-        let backlink = gitdir_backlink_bytes(&operation.path.join(".git"))?;
-        AtomicStateWriter::write_direct(&metadata_root, "gitdir", &backlink)?;
+        if operation.relative_paths {
+            let worktree_root = SafeRoot::open_existing(&operation.path)?;
+            if worktree_root.path() != operation.path
+                || worktree_root.identity() != staged_identity
+                || metadata_root.path() != staged_metadata.metadata_dir
+                || metadata_root.identity() != &staged_metadata.metadata_dir_identity
+            {
+                bail!("relative worktree publication directory binding changed");
+            }
+            verify_relative_worktree_common_dir(&metadata_dir, &store.repository)?;
+            let worktree_rel =
+                relative_links::compute_relative_git_path(&operation.path, &metadata_dir)?;
+            let metadata_rel = relative_links::compute_relative_git_path(
+                &metadata_dir,
+                &operation.path.join(".git"),
+            )?;
+            AtomicStateWriter::write_direct(
+                &worktree_root,
+                ".git",
+                &relative_links::format_worktree_git_file(&worktree_rel)?,
+            )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(
+                RelativeLinkPublicationPoint::AfterWorktreeGitRewrite,
+            )?;
+            AtomicStateWriter::write_direct(
+                &metadata_root,
+                "gitdir",
+                &relative_links::format_metadata_gitdir_file(&metadata_rel)?,
+            )?;
+            #[cfg(test)]
+            interrupt_relative_link_publication(
+                RelativeLinkPublicationPoint::AfterMetadataGitdirRewrite,
+            )?;
+            verify_exact_relative_link(&operation.path.join(".git"), true, &worktree_rel)?;
+            verify_exact_relative_link(&metadata_gitdir_file, false, &metadata_rel)?;
+            verify_relative_worktree_common_dir(&metadata_dir, &store.repository)?;
+            worktree_root.verify()?;
+            metadata_root.verify()?;
+        } else {
+            let backlink = gitdir_backlink_bytes(&operation.path.join(".git"))?;
+            AtomicStateWriter::write_direct(&metadata_root, "gitdir", &backlink)?;
+        }
         verify_gitdir_backlinks(
             &operation.path.join(".git"),
             &metadata_dir,
@@ -3233,7 +3308,15 @@ fn recover_remove_operation(
         let worktree_quarantine = operation_worktree_quarantine_path(&operation)?;
         let path_exists = path_entry_exists(&binding.path)?;
         let quarantine_exists = path_entry_exists(&worktree_quarantine)?;
-        if path_exists == quarantine_exists {
+        let prepared_quarantine = path_exists
+            && quarantine_exists
+            && prepared_bound_directory_quarantine(
+                &binding.root,
+                &binding.path,
+                &worktree_quarantine,
+                &binding.path_identity,
+            )?;
+        if path_exists == quarantine_exists && !prepared_quarantine {
             bail!(
                 "remove operation '{}' requires exactly one of its worktree source and quarantine to exist",
                 operation.name
@@ -3355,7 +3438,16 @@ fn recover_remove_operation(
         let metadata_quarantine = operation_metadata_quarantine_path(&operation)?;
         let metadata_exists = path_entry_exists(&binding.metadata_dir)?;
         let metadata_quarantine_exists = path_entry_exists(&metadata_quarantine)?;
-        if metadata_exists == metadata_quarantine_exists {
+        let metadata_root = store.repository.common_dir.join("worktrees");
+        let prepared_quarantine = metadata_exists
+            && metadata_quarantine_exists
+            && prepared_bound_directory_quarantine(
+                &metadata_root,
+                &binding.metadata_dir,
+                &metadata_quarantine,
+                &binding.metadata_dir_identity,
+            )?;
+        if metadata_exists == metadata_quarantine_exists && !prepared_quarantine {
             bail!(
                 "remove operation '{}' requires exactly one of its metadata source and quarantine to exist",
                 operation.name
@@ -3365,7 +3457,6 @@ fn recover_remove_operation(
             verify_metadata_binding_after_worktree_removal(&store.repository, &binding)?;
             ensure_removal_worktree_lock(repo, &binding)?;
         }
-        let metadata_root = store.repository.common_dir.join("worktrees");
         let quarantined = quarantine_bound_directory(
             &metadata_root,
             &binding.metadata_dir,
@@ -3544,6 +3635,38 @@ fn quarantine_bound_directory(
     quarantine_direct_child_directory(&root, source_name, quarantine_name, expected)
 }
 
+fn prepared_bound_directory_quarantine(
+    root_path: &Path,
+    source_path: &Path,
+    quarantine_path: &Path,
+    expected: &FileIdentity,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let root = SafeRoot::open_existing(root_path)?;
+        if source_path.parent() != Some(root.path())
+            || quarantine_path.parent() != Some(root.path())
+        {
+            bail!("prepared quarantine is outside its bound root");
+        }
+        crate::safe_state::prepared_directory_quarantine(
+            &root,
+            source_path
+                .file_name()
+                .context("quarantine source name missing")?,
+            quarantine_path
+                .file_name()
+                .context("quarantine destination name missing")?,
+            expected,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root_path, source_path, quarantine_path, expected);
+        Ok(false)
+    }
+}
+
 fn remove_quarantined_bound_directory(
     root_path: &Path,
     quarantine_path: &Path,
@@ -3713,8 +3836,15 @@ fn verify_metadata_binding_after_worktree_removal(
     }
     verify_metadata_branch(&head, &binding.branch)?;
     let backlink = read_git_metadata_path(&gitdir, false)?;
-    let backlink = resolve_metadata_path(&binding.metadata_dir, &backlink);
-    if backlink != binding.path.join(".git") {
+    if backlink.is_relative() {
+        // The worktree may already be gone, so validate the exact recorded
+        // relative target without following a now-missing destination.
+        let expected = relative_links::compute_relative_git_path(
+            &binding.metadata_dir,
+            &binding.path.join(".git"),
+        )?;
+        verify_exact_relative_link(&gitdir, false, &expected)?;
+    } else if backlink != binding.path.join(".git") {
         bail!("managed metadata gitdir backlink changed during remove recovery");
     }
     Ok(())
@@ -3784,6 +3914,8 @@ fn verify_staged_worktree_metadata(
     repository: &ManagedRepositoryBinding,
     branch: &str,
     current_worktree_path: &Path,
+    staging_path: Option<&Path>,
+    allow_relative_rewrite: bool,
 ) -> Result<bool> {
     let metadata_root = SafeRoot::open_existing(repository.common_dir.join("worktrees"))?;
     let name = expected
@@ -3800,15 +3932,113 @@ fn verify_staged_worktree_metadata(
     let worktree_git_file = current_worktree_path.join(".git");
     let metadata_gitdir_file = expected.metadata_dir.join("gitdir");
     let metadata_head_file = expected.metadata_dir.join("HEAD");
-    if BoundedRegularReader::identity(&worktree_git_file)? != expected.worktree_git_file_identity
+    let original_worktree_git =
+        BoundedRegularReader::identity(&worktree_git_file)? == expected.worktree_git_file_identity;
+    if (!original_worktree_git && !allow_relative_rewrite)
         || BoundedRegularReader::identity(&metadata_head_file)?
             != expected.metadata_head_file_identity
     {
         bail!("staged worktree metadata file identity changed");
     }
     verify_metadata_branch(&metadata_head_file, branch)?;
-    Ok(BoundedRegularReader::identity(&metadata_gitdir_file)?
-        == expected.metadata_gitdir_file_identity)
+    let original_metadata_gitdir = BoundedRegularReader::identity(&metadata_gitdir_file)?
+        == expected.metadata_gitdir_file_identity;
+    if allow_relative_rewrite {
+        verify_relative_worktree_common_dir(&expected.metadata_dir, repository)?;
+        if original_worktree_git {
+            let target = read_git_metadata_path(&worktree_git_file, true)?;
+            let resolved = fs::canonicalize(resolve_metadata_path(current_worktree_path, &target))
+                .context("failed to resolve pre-rewrite worktree .git link")?;
+            if resolved != expected.metadata_dir {
+                bail!("worktree .git link content changed before relative rewrite");
+            }
+        } else {
+            let target = relative_links::compute_relative_git_path(
+                current_worktree_path,
+                &expected.metadata_dir,
+            )?;
+            verify_exact_relative_link(&worktree_git_file, true, &target)?;
+            if fs::canonicalize(current_worktree_path.join(&target))? != expected.metadata_dir {
+                bail!("rewritten worktree .git link does not resolve to its recorded metadata");
+            }
+        }
+        if original_metadata_gitdir {
+            let target = read_git_metadata_path(&metadata_gitdir_file, false)?;
+            let resolved = resolve_metadata_path(&expected.metadata_dir, &target);
+            let matches_staging = staging_path.is_some_and(|staging| resolved == staging.join(".git"));
+            let matches_final = fs::canonicalize(&resolved).ok().as_ref() == Some(&worktree_git_file);
+            if !matches_staging && !matches_final {
+                bail!("metadata gitdir link content changed before relative rewrite");
+            }
+        } else {
+            let target = relative_links::compute_relative_git_path(
+                &expected.metadata_dir,
+                &worktree_git_file,
+            )?;
+            verify_exact_relative_link(&metadata_gitdir_file, false, &target)?;
+            if fs::canonicalize(expected.metadata_dir.join(&target))? != worktree_git_file {
+                bail!("rewritten metadata gitdir link does not resolve to its recorded worktree");
+            }
+        }
+    }
+    Ok(original_metadata_gitdir)
+}
+
+fn verify_exact_relative_link(path: &Path, worktree_git_file: bool, expected: &str) -> Result<()> {
+    let target = read_git_metadata_path(path, worktree_git_file)?;
+    let target_text = target.to_str().context("relative Git link is not UTF-8")?;
+    if target.is_absolute() || target_text.contains('\\') || target_text != expected {
+        bail!("Git link does not match the expected relative POSIX target");
+    }
+    let bytes = if worktree_git_file {
+        relative_links::format_worktree_git_file(expected)?
+    } else {
+        relative_links::format_metadata_gitdir_file(expected)?
+    };
+    if BoundedRegularReader::read(path, MAX_WORKTREE_METADATA_BYTES)? != bytes {
+        bail!("relative Git link is not in canonical format");
+    }
+    Ok(())
+}
+
+fn verify_relative_worktree_common_dir(
+    metadata_dir: &Path,
+    repository: &ManagedRepositoryBinding,
+) -> Result<()> {
+    let target = read_git_metadata_path(&metadata_dir.join("commondir"), false)?;
+    let resolved = fs::canonicalize(resolve_metadata_path(metadata_dir, &target))
+        .context("failed to resolve relative worktree commondir")?;
+    if resolved != repository.common_dir
+        || identity_for_path(&resolved)? != repository.common_dir_identity
+    {
+        bail!("relative worktree commondir does not match the bound repository");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelativeLinkPublicationPoint {
+    BeforeFinalRename,
+    AfterFinalRename,
+    AfterWorktreeGitRewrite,
+    AfterMetadataGitdirRewrite,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RELATIVE_LINK_PUBLICATION_INTERRUPT: std::cell::Cell<Option<RelativeLinkPublicationPoint>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn interrupt_relative_link_publication(point: RelativeLinkPublicationPoint) -> Result<()> {
+    RELATIVE_LINK_PUBLICATION_INTERRUPT.with(|pending| {
+        if pending.get() == Some(point) {
+            pending.set(None);
+            bail!("interrupted relative link publication at {point:?}");
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4189,7 +4419,7 @@ fn validate_default_exclude_text_budget(
     deadline: Instant,
 ) -> Result<()> {
     ensure_worktree_status_deadline(deadline, "before default exclude budget recount")?;
-    let inputs = validate_bounded_git_text_inputs_bound(binding, deadline)?;
+    let (inputs, _) = validate_bounded_git_text_inputs_bound(binding, deadline, false)?;
     let mut total = inputs
         .info_exclude
         .as_ref()
@@ -5577,6 +5807,34 @@ pub(crate) fn bounded_repository_status_paths_bound_with_process_wait_trusted(
     ))
 }
 
+/// Trusted bounded Git status whose metadata validation walk records
+/// permission-denied directories instead of failing. The fourth tuple element
+/// lists those worktree-relative directory paths, deduplicated and sorted.
+pub(crate) fn bounded_repository_status_paths_bound_with_process_wait_trusted_allowing_unreadable(
+    binding: &RepositoryBindingGuard,
+    max_entries: usize,
+    max_output_bytes: usize,
+    timeout: Duration,
+) -> Result<(BoundedStatusPathRecords, Duration, Duration, Vec<PathBuf>)> {
+    binding.verify()?;
+    let records = bounded_worktree_records_trusted_allowing_unreadable(
+        binding.worktree(),
+        max_entries,
+        max_output_bytes,
+        timeout,
+    )?;
+    binding.verify()?;
+    let mut unreadable_directories = records.unreadable_directories;
+    unreadable_directories.sort();
+    unreadable_directories.dedup();
+    Ok((
+        parse_porcelain_v1_z(&records.status, max_entries)?,
+        records.process_queue_wait,
+        records.cleanup_elapsed,
+        unreadable_directories,
+    ))
+}
+
 pub(crate) fn bounded_repository_visible_paths_bound_with_process_wait(
     binding: &RepositoryBindingGuard,
     max_entries: usize,
@@ -5604,4 +5862,8 @@ struct BoundedWorktreeRecords {
     ignored: Vec<u8>,
     process_queue_wait: Duration,
     cleanup_elapsed: Duration,
+    /// Worktree-relative paths of directories the Git text prevalidation walk
+    /// could not open or list because of a permission error. Only the
+    /// allow-unreadable status mode populates this; it stays empty otherwise.
+    unreadable_directories: Vec<PathBuf>,
 }

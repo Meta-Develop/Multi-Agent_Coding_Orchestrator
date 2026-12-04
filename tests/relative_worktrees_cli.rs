@@ -1,7 +1,7 @@
 mod support;
 
 use anyhow::{bail, Context, Result};
-use multi_agent_coding_orchestrator::sync_store::SyncStore;
+use multi_agent_runtime_system::sync_store::SyncStore;
 use serde_json::Value;
 use std::{
     fs,
@@ -11,10 +11,33 @@ use std::{
 use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_maco");
-const ALTERNATE_BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const ALTERNATE_BIN: &str = env!("CARGO_BIN_EXE_mars");
+
+#[test]
+fn maco_worktree_create_relative_paths_is_usable() -> Result<()> {
+    support::require_containment!("maco_worktree_create_relative_paths_is_usable");
+    if skip_without_relative_worktrees("maco_worktree_create_relative_paths_is_usable")? {
+        return Ok(());
+    }
+    assert_cli_creates_usable_relative_worktree(BIN)
+}
+
+#[test]
+fn mars_worktree_create_relative_paths_is_usable() -> Result<()> {
+    support::require_containment!("mars_worktree_create_relative_paths_is_usable");
+    if skip_without_relative_worktrees("mars_worktree_create_relative_paths_is_usable")? {
+        return Ok(());
+    }
+    assert_cli_creates_usable_relative_worktree(ALTERNATE_BIN)
+}
 
 #[test]
 fn supervise_plan_entrypoint_accepts_relative_linked_worktree() -> Result<()> {
+    if skip_without_relative_worktrees(
+        "supervise_plan_entrypoint_accepts_relative_linked_worktree",
+    )? {
+        return Ok(());
+    }
     let fixture = RelativeWorktreeFixture::new()?;
     let plan_path = fixture
         .primary
@@ -57,6 +80,9 @@ fn supervise_plan_entrypoint_accepts_relative_linked_worktree() -> Result<()> {
 
 #[test]
 fn direct_sync_store_open_accepts_relative_linked_worktree() -> Result<()> {
+    if skip_without_relative_worktrees("direct_sync_store_open_accepts_relative_linked_worktree")? {
+        return Ok(());
+    }
     let fixture = RelativeWorktreeFixture::new()?;
 
     let store = SyncStore::open(&fixture.linked)?;
@@ -74,6 +100,11 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
     support::require_containment!(
         "relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree"
     );
+    if skip_without_relative_worktrees(
+        "relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree",
+    )? {
+        return Ok(());
+    }
     let fixture = RelativeWorktreeFixture::new()?;
 
     let primary_status = run_maco_success_json(&[
@@ -202,6 +233,11 @@ fn relative_worktrees_share_exact_claim_state_and_map_the_selected_worktree() ->
 
 #[test]
 fn relative_worktree_support_does_not_accept_an_unrelated_extension() -> Result<()> {
+    if skip_without_relative_worktrees(
+        "relative_worktree_support_does_not_accept_an_unrelated_extension",
+    )? {
+        return Ok(());
+    }
     let fixture = RelativeWorktreeFixture::new()?;
     run_git(&[
         "-C",
@@ -231,6 +267,144 @@ fn relative_worktree_support_does_not_accept_an_unrelated_extension() -> Result<
     Ok(())
 }
 
+fn assert_cli_creates_usable_relative_worktree(binary: &str) -> Result<()> {
+    let temp = TempDir::new().context("create CLI relative-worktree fixture root")?;
+    let primary = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    let linked = worktree_root.join("relative-links");
+
+    run_git(&["init", path_str(&primary)?])?;
+    fs::write(primary.join("tracked.txt"), "relative worktree fixture\n")
+        .context("write CLI fixture tracked file")?;
+    run_git(&["-C", path_str(&primary)?, "add", "tracked.txt"])?;
+    run_git(&[
+        "-C",
+        path_str(&primary)?,
+        "-c",
+        "user.name=Example",
+        "-c",
+        "user.email=example@example.invalid",
+        "commit",
+        "-m",
+        "init",
+    ])?;
+    assert_eq!(
+        run_git_stdout(&[
+            "-C",
+            path_str(&primary)?,
+            "config",
+            "--local",
+            "--type=bool",
+            "--default",
+            "false",
+            "--get",
+            "extensions.relativeWorktrees",
+        ])?,
+        "false"
+    );
+
+    // This accepted path uses a fresh, unregistered legacy-state repository.
+    // Selecting external repository state remains subject to ExecutionGate;
+    // the relative-path option must not change that fail-closed admission.
+    let record = run_binary_success_json(
+        binary,
+        &[
+            "worktree",
+            "create",
+            "relative-links",
+            "--relative-paths",
+            "--branch",
+            "task/relative-links",
+            "--worktree-root",
+            path_str(&worktree_root)?,
+            "--repo",
+            path_str(&primary)?,
+            "--json",
+        ],
+    )?;
+    assert_eq!(record["name"], "relative-links");
+    assert_eq!(record["branch"], "task/relative-links");
+    assert_eq!(
+        fs::canonicalize(record["path"].as_str().context("created worktree path")?)
+            .context("canonicalize created worktree path")?,
+        fs::canonicalize(&linked).context("canonicalize expected worktree path")?
+    );
+    assert_eq!(
+        run_git_stdout(&[
+            "-C",
+            path_str(&primary)?,
+            "config",
+            "--local",
+            "--get",
+            "extensions.relativeWorktrees",
+        ])?,
+        "true"
+    );
+
+    let metadata_dir = primary.join(".git/worktrees/relative-links");
+    let linked_git_file =
+        fs::read_to_string(linked.join(".git")).context("read CLI-created worktree .git file")?;
+    let linked_gitdir = linked_git_file
+        .trim()
+        .strip_prefix("gitdir: ")
+        .context("CLI-created .git file has gitdir prefix")?;
+    assert_relative_posix_git_target(&linked, linked_gitdir, &metadata_dir)?;
+
+    let metadata_gitdir = fs::read_to_string(metadata_dir.join("gitdir"))
+        .context("read CLI-created worktree metadata gitdir backlink")?;
+    assert_relative_posix_git_target(&metadata_dir, metadata_gitdir.trim(), &linked.join(".git"))?;
+
+    let listed = run_binary_success_json(
+        binary,
+        &["worktree", "list", "--repo", path_str(&primary)?, "--json"],
+    )?;
+    let records = listed.as_array().context("worktree list is an array")?;
+    assert_eq!(records.as_slice(), std::slice::from_ref(&record));
+    let status = run_binary_success_json(
+        binary,
+        &["sync", "status", "--repo", path_str(&linked)?, "--json"],
+    )?;
+    assert_eq!(status, serde_json::json!([]));
+
+    let git_status = support::fixture_git::fixture_git()
+        .current_dir(linked)
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .output()
+        .context("run git status inside CLI-created relative worktree")?;
+    assert!(
+        git_status.status.success(),
+        "git status failed inside relative worktree: {}",
+        String::from_utf8_lossy(&git_status.stderr)
+    );
+    assert!(
+        git_status.stdout.is_empty(),
+        "CLI-created relative worktree is dirty: {}",
+        String::from_utf8_lossy(&git_status.stdout)
+    );
+    Ok(())
+}
+
+fn assert_relative_posix_git_target(base: &Path, target: &str, expected: &Path) -> Result<()> {
+    assert!(!target.is_empty(), "Git link target must not be empty");
+    assert!(
+        Path::new(target).is_relative(),
+        "Git link must be relative: {target}"
+    );
+    assert!(
+        !target.starts_with('/'),
+        "Git link must not start with '/': {target}"
+    );
+    assert!(
+        !target.contains('\\'),
+        "Git link must use POSIX separators: {target}"
+    );
+    assert_eq!(
+        fs::canonicalize(base.join(target)).context("resolve CLI-created relative Git link")?,
+        fs::canonicalize(expected).context("canonicalize expected Git link destination")?
+    );
+    Ok(())
+}
+
 struct RelativeWorktreeFixture {
     _temp: TempDir,
     primary: PathBuf,
@@ -244,6 +418,14 @@ impl RelativeWorktreeFixture {
         let linked = temp.path().join("linked");
 
         run_git(&["init", path_str(&primary)?])?;
+        run_git(&["-C", path_str(&primary)?, "config", "user.name", "Example"])?;
+        run_git(&[
+            "-C",
+            path_str(&primary)?,
+            "config",
+            "user.email",
+            "example@example.invalid",
+        ])?;
         fs::create_dir_all(primary.join("src")).context("create fixture source directory")?;
         fs::write(primary.join("src/lib.rs"), "pub fn fixture() {}\n")
             .context("write tracked fixture source")?;
@@ -390,8 +572,33 @@ fn run_binary_success_json(binary: &str, args: &[&str]) -> Result<Value> {
     serde_json::from_slice(&output.stdout).context("parse maco JSON")
 }
 
+fn skip_without_relative_worktrees(test_name: &str) -> Result<bool> {
+    let output = support::fixture_git::fixture_git()
+        .args(["worktree", "add", "-h"])
+        .output()
+        .context("probe git worktree add options")?;
+    let usage = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if usage.contains("relative-paths") {
+        return Ok(false);
+    }
+    if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+        return Ok(false);
+    }
+    eprintln!(
+        "skipping {test_name}: git worktree add has no --relative-paths option (Git 2.48 or later is required)"
+    );
+    Ok(true)
+}
+
 fn run_git(args: &[&str]) -> Result<()> {
-    let output = Command::new("git").args(args).output().context("run git")?;
+    let output = support::fixture_git::fixture_git()
+        .args(args)
+        .output()
+        .context("run git")?;
     if !output.status.success() {
         bail!(
             "git command failed: {}",
@@ -402,7 +609,10 @@ fn run_git(args: &[&str]) -> Result<()> {
 }
 
 fn run_git_stdout(args: &[&str]) -> Result<String> {
-    let output = Command::new("git").args(args).output().context("run git")?;
+    let output = support::fixture_git::fixture_git()
+        .args(args)
+        .output()
+        .context("run git")?;
     if !output.status.success() {
         bail!(
             "git command failed: {}",

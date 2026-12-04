@@ -1,5 +1,9 @@
 # Roadmap
 
+The [MARS product roadmap](../../README.md#roadmap) sets the P0 operator
+workflow and P1 workbench scope. These milestones track the underlying account
+adapters and credential lifecycle.
+
 Milestones are sequenced by dependency, not by ambition. The ordering follows
 one rule: **nothing writes to a user's config until the thing that restores it
 works.**
@@ -167,11 +171,11 @@ Still open:
 
 - `FR-9` user defaults, per-route overrides, and precedence.
 - Integration between relay targets and provider-selected managed accounts.
-- A real coding agent driven through the relay against another provider. This
+- A real AI agent driven through the relay against another provider. This
   check is deferred because it requires real accounts.
 
 **Exit criteria.** Golden-file coverage for every case in
-[`TESTING.md`](TESTING.md) §5, and a real coding agent driven through the relay
+[`TESTING.md`](TESTING.md) §5, and a real AI agent driven through the relay
 against a different vendor's account. The golden-file criterion is met; the
 real-account criterion is deferred.
 

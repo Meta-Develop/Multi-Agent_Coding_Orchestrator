@@ -1292,6 +1292,7 @@ fn sanitize_login_error(error: &Error, category: &'static str) -> String {
     let detail = match error {
         Error::ConfigWrite { reason, .. } | Error::ConfigRead { reason, .. } => reason.as_str(),
         Error::UnknownAccount(_) => "requested account is not available",
+        Error::AccountAuthorityUnavailable { .. } => "account authority is unavailable",
         Error::CredentialStoreUnavailable(_) => "credential storage is unavailable",
         Error::NotImplemented(_) => "requested login operation is not implemented",
         Error::AccountAuthorityBusy { reason } => reason.as_str(),

@@ -1280,14 +1280,17 @@ start = receive()
 assert start["method"] == "thread/start"
 assert start["params"]["cwd"] == str(workspace)
 assert start["params"]["approvalsReviewer"] == "user"
+approval_policy = "never" if worker else "on-request"
+assert start["params"]["approvalPolicy"] == approval_policy
 send({"id":start["id"], "result":{
     "thread":{"id":"research-thread"}, "cwd":str(workspace),
     "model":"gpt-5.6-astra" if mode == "model-mismatch" else "gpt-5.6-sol", "reasoningEffort":None if mode == "unknown-effort" else ("high" if mode == "low-effort" else "xhigh"),
-    "approvalPolicy":"on-request", "approvalsReviewer":"user",
+    "approvalPolicy":approval_policy, "approvalsReviewer":"user",
     "activePermissionProfile":{"id":"maco_external_codex"}
 }})
 turn = receive()
 assert turn["method"] == "turn/start"
+assert turn["params"]["approvalPolicy"] == approval_policy
 if worker:
     assert start["params"]["dynamicTools"] == []
     assert "journal-append" in turn["params"]["input"][0]["text"]
@@ -1811,6 +1814,8 @@ fn writable_app_server_accepts_only_the_exact_audited_codex_version() {
         .expect("audited Codex app-server version");
     validate_duplex_app_server_version(EnvironmentVersion::new(0, 162, 0))
         .expect("captured Codex 0.162.0 app-server protocol");
+    validate_duplex_app_server_version(EnvironmentVersion::new(0, 169, 1))
+        .expect("audited Codex 0.169.1 app-server schema");
     for version in [
         EnvironmentVersion::new(0, 144, 3),
         EnvironmentVersion::new(0, 144, 5),
@@ -1818,6 +1823,9 @@ fn writable_app_server_accepts_only_the_exact_audited_codex_version() {
         EnvironmentVersion::new(0, 161, 0),
         EnvironmentVersion::new(0, 162, 1),
         EnvironmentVersion::new(0, 163, 0),
+        EnvironmentVersion::new(0, 169, 0),
+        EnvironmentVersion::new(0, 169, 2),
+        EnvironmentVersion::new(0, 170, 0),
     ] {
         let error = validate_duplex_app_server_version(version)
             .expect_err("unaudited app-server version must fail closed");
@@ -2188,6 +2196,7 @@ assert receive()["method"] == "initialized"
 thread_start = receive()
 assert thread_start["method"] == "thread/start"
 assert thread_start["params"]["approvalsReviewer"] == "user"
+assert thread_start["params"]["approvalPolicy"] == "on-request"
 send({"id": thread_start["id"], "result": {
     "thread": {"id": "thread-contained"},
     "model": "gpt-5.6-sol",
@@ -2200,6 +2209,7 @@ send({"id": thread_start["id"], "result": {
 turn_start = receive()
 assert turn_start["method"] == "turn/start"
 assert turn_start["params"]["approvalsReviewer"] == "user"
+assert turn_start["params"]["approvalPolicy"] == "on-request"
 send({"id": turn_start["id"], "result": {
     "turn": {"id": "turn-contained", "status": "inProgress"}
 }})
@@ -2704,10 +2714,39 @@ fn verified_contained_fake_app_server_proves_duplex_ordering_and_confinement() {
 
 fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
     fs::create_dir_all(workspace)?;
-    fs::create_dir_all(workspace.join(".git"))?;
+    let repository = git2::Repository::init(workspace)?;
+    for name in ["maco", "maco-state-migration-v1"] {
+        crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
+    }
     for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
         fs::create_dir_all(workspace.join(root))?;
     }
+    Ok(())
+}
+
+fn create_linked_control_roots(root: &Path) -> Result<PathBuf> {
+    let repository = git2::Repository::init(root.join("primary"))?;
+    for name in ["maco", "maco-state-migration-v1"] {
+        crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
+    }
+    let tree_id = repository.index()?.write_tree()?;
+    let tree = repository.find_tree(tree_id)?;
+    let signature = git2::Signature::now("Fixture Owner", "fixture@example.invalid")?;
+    repository.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
+    let workspace = root.join("workspace");
+    repository.worktree("child", &workspace, Some(&git2::WorktreeAddOptions::new()))?;
+    assert!(fs::symlink_metadata(workspace.join(".git"))?.is_file());
+    for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
+        fs::create_dir_all(workspace.join(root))?;
+    }
+    Ok(workspace)
+}
+
+#[cfg(unix)]
+fn clear_group_world_write(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o022))?;
     Ok(())
 }
 
@@ -2758,7 +2797,8 @@ fn create_linked_git_metadata_fixture(root: &Path) -> Result<(PathBuf, PathBuf, 
         common.join("packed-refs"),
         "# pack-refs with: peeled fully-peeled sorted\n",
     )?;
-    fs::create_dir_all(common.join("maco/state"))?;
+    crate::safe_state::SafeRoot::open_or_create(common.join("maco/state"))?;
+    crate::safe_state::SafeRoot::open_or_create(common.join("maco-state-migration-v1"))?;
     let child_repository = crate::git_repository::open(&child)?;
     let child_git_dir = fs::canonicalize(child_repository.path())?;
     Ok((primary, child, common, child_git_dir))
@@ -2956,6 +2996,637 @@ fn managed_git_command(child: &Path, incoming: &Path) -> ExternalAgentCommand {
         Duration::from_secs(1),
     )
     .with_agent_lifecycle(child, "child_orchestrator", "run-299", "assignment-299")
+}
+
+#[cfg(unix)]
+fn worker_read_only_roots_fixture() -> Result<(tempfile::TempDir, ExternalAgentCommand)> {
+    let temp = tempfile::tempdir()?;
+    let (_primary, child, _common, _git) = create_linked_git_metadata_fixture(temp.path())?;
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming)?;
+    let command = managed_git_command(&child, &incoming).with_agent_lifecycle(
+        &child,
+        "worker",
+        "run-roots",
+        "worker-roots",
+    );
+    Ok((temp, command))
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_memory_max_bytes_unset_and_empty_preserve_default_argv_and_profile() -> Result<()> {
+    let (_temp, command) = worker_read_only_roots_fixture()?;
+    let baseline = protected_worktree_controls_with_worker_roots(&command, None)?;
+    let expected_profile = external_side_effect_profile(
+        &command,
+        &command.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &baseline,
+    )?;
+    for configured in [None, Some(OsStr::new(""))] {
+        let controls =
+            protected_worktree_controls_with_worker_settings(&command, None, configured, None)?;
+        assert_eq!(controls, baseline);
+        assert_eq!(controls.worker_memory_max_bytes, None);
+        assert_eq!(
+            command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
+            command_argv_with_controls_and_service_tier_input(&command, &baseline, None)?
+        );
+        assert_eq!(
+            codex_app_server_argv(&command, &controls),
+            codex_app_server_argv(&command, &baseline)
+        );
+        assert_eq!(
+            external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &controls,
+            )?,
+            expected_profile
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let SideEffectConfinementProfile::ExternalCodex(profile) = expected_profile else {
+            bail!("expected Codex profile");
+        };
+        let properties = crate::process_runner::external_codex_systemd_properties_for_test(
+            profile,
+            &command.program,
+            &command.cwd,
+        )?;
+        assert!(properties.contains(&"--property=MemoryMax=4294967296".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_memory_max_bytes_valid_values_reach_launch_resource_limits() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let root = temp.path().join("toolchain");
+    fs::create_dir(&root)?;
+    for worker_roots in [None, Some(root.as_os_str())] {
+        let baseline = protected_worktree_controls_with_worker_roots(&command, worker_roots)?;
+        let SideEffectConfinementProfile::ExternalCodex(baseline_profile) =
+            external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &baseline,
+            )?
+        else {
+            bail!("expected Codex profile");
+        };
+        for bytes in [
+            16 * 1024 * 1024_u64,
+            8 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        ] {
+            let configured = bytes.to_string();
+            let controls = protected_worktree_controls_with_worker_settings(
+                &command,
+                worker_roots,
+                Some(OsStr::new(&configured)),
+                None,
+            )?;
+            assert_eq!(controls.worker_memory_max_bytes, Some(bytes));
+            let profile = external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &controls,
+            )?;
+            assert_eq!(
+                profile,
+                SideEffectConfinementProfile::ExternalCodex(
+                    baseline_profile.clone().with_resource_limits(
+                        crate::process_runner::ProcessResourceLimits {
+                            memory_max_bytes: bytes,
+                            ..Default::default()
+                        }
+                    )
+                )
+            );
+            let SideEffectConfinementProfile::ExternalCodex(profile) = profile else {
+                bail!("expected Codex profile");
+            };
+            let properties = crate::process_runner::external_codex_systemd_properties_for_test(
+                profile,
+                &command.program,
+                &command.cwd,
+            )?;
+            for expected in [
+                format!("--property=MemoryMax={bytes}"),
+                "--property=TasksMax=256".to_string(),
+                "--property=CPUQuota=400%".to_string(),
+                "--property=LimitNOFILE=8192".to_string(),
+                "--property=LimitFSIZE=2147483648".to_string(),
+                "--property=MemorySwapMax=0".to_string(),
+                "--property=OOMPolicy=kill".to_string(),
+            ] {
+                assert!(properties.contains(&expected), "missing {expected}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_memory_max_bytes_reject_invalid_values_before_launch() -> Result<()> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (_temp, command) = worker_read_only_roots_fixture()?;
+    let mut invalid = [
+        "not-a-number",
+        "0",
+        "-1",
+        "+8589934592",
+        " 8589934592",
+        "8589934592 ",
+        "8GiB",
+        "8589934592.0",
+        "16777215",
+        "17179869185",
+        "18446744073709551616",
+    ]
+    .map(OsString::from)
+    .to_vec();
+    invalid.push(OsString::from_vec(vec![0xff]));
+    for configured in invalid {
+        let error = protected_worktree_controls_with_worker_settings(
+            &command,
+            None,
+            Some(&configured),
+            None,
+        )
+        .expect_err("invalid Worker memory limit must refuse launch");
+        assert!(error.to_string().contains("MACO_WORKER_MEMORY_MAX_BYTES"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_tasks_max_unset_and_empty_preserve_default_argv_and_profile() -> Result<()> {
+    let (_temp, command) = worker_read_only_roots_fixture()?;
+    let baseline = protected_worktree_controls_with_worker_roots(&command, None)?;
+    let expected_profile = external_side_effect_profile(
+        &command,
+        &command.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &baseline,
+    )?;
+    for configured in [None, Some(OsStr::new(""))] {
+        let controls =
+            protected_worktree_controls_with_worker_settings(&command, None, None, configured)?;
+        assert_eq!(controls, baseline);
+        assert_eq!(controls.worker_tasks_max, None);
+        assert_eq!(
+            command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
+            command_argv_with_controls_and_service_tier_input(&command, &baseline, None)?
+        );
+        assert_eq!(
+            codex_app_server_argv(&command, &controls),
+            codex_app_server_argv(&command, &baseline)
+        );
+        assert_eq!(
+            external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &controls,
+            )?,
+            expected_profile
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let SideEffectConfinementProfile::ExternalCodex(profile) = expected_profile else {
+            bail!("expected Codex profile");
+        };
+        let properties = crate::process_runner::external_codex_systemd_properties_for_test(
+            profile,
+            &command.program,
+            &command.cwd,
+        )?;
+        assert!(properties.contains(&"--property=TasksMax=256".to_string()));
+        assert!(properties.contains(&"--property=MemoryMax=4294967296".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_tasks_max_valid_values_reach_launch_resource_limits() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let root = temp.path().join("toolchain");
+    fs::create_dir(&root)?;
+    for worker_roots in [None, Some(root.as_os_str())] {
+        let baseline = protected_worktree_controls_with_worker_roots(&command, worker_roots)?;
+        let SideEffectConfinementProfile::ExternalCodex(baseline_profile) =
+            external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &baseline,
+            )?
+        else {
+            bail!("expected Codex profile");
+        };
+        for tasks_max in [1, 1024, 4096] {
+            let configured = tasks_max.to_string();
+            for memory in [None, Some(OsStr::new("8589934592"))] {
+                let controls = protected_worktree_controls_with_worker_settings(
+                    &command,
+                    worker_roots,
+                    memory,
+                    Some(OsStr::new(&configured)),
+                )?;
+                assert_eq!(controls.worker_tasks_max, Some(tasks_max));
+                assert_eq!(
+                    controls.worker_memory_max_bytes,
+                    memory.map(|_| 8 * 1024 * 1024 * 1024)
+                );
+                let memory_max_bytes = if memory.is_some() {
+                    8 * 1024 * 1024 * 1024
+                } else {
+                    4 * 1024 * 1024 * 1024
+                };
+                let profile = external_side_effect_profile(
+                    &command,
+                    &command.program,
+                    ExternalProgramTrust::TrustedSystemCodex,
+                    &controls,
+                )?;
+                assert_eq!(
+                    profile,
+                    SideEffectConfinementProfile::ExternalCodex(
+                        baseline_profile.clone().with_resource_limits(
+                            crate::process_runner::ProcessResourceLimits {
+                                memory_max_bytes,
+                                tasks_max,
+                                ..Default::default()
+                            }
+                        )
+                    )
+                );
+                let SideEffectConfinementProfile::ExternalCodex(profile) = profile else {
+                    bail!("expected Codex profile");
+                };
+                let properties = crate::process_runner::external_codex_systemd_properties_for_test(
+                    profile,
+                    &command.program,
+                    &command.cwd,
+                )?;
+                for expected in [
+                    format!("--property=TasksMax={tasks_max}"),
+                    format!("--property=MemoryMax={memory_max_bytes}"),
+                    "--property=CPUQuota=400%".to_string(),
+                    "--property=LimitNOFILE=8192".to_string(),
+                    "--property=LimitFSIZE=2147483648".to_string(),
+                    "--property=MemorySwapMax=0".to_string(),
+                    "--property=OOMPolicy=kill".to_string(),
+                ] {
+                    assert!(properties.contains(&expected), "missing {expected}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_tasks_max_reject_invalid_values_before_launch() -> Result<()> {
+    let (_temp, command) = worker_read_only_roots_fixture()?;
+    for configured in ["0", "4097", "-1", "+5", " 8", "1e3", "abc"] {
+        let error = protected_worktree_controls_with_worker_settings(
+            &command,
+            None,
+            None,
+            Some(OsStr::new(configured)),
+        )
+        .expect_err("invalid Worker task limit must refuse launch");
+        assert!(error.to_string().contains("MACO_WORKER_TASKS_MAX"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_parse_colon_list_and_deduplicate() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let roots = [
+        temp.path().join("toolchain-a"),
+        temp.path().join("toolchain-b"),
+    ];
+    for root in &roots {
+        fs::create_dir(root)?;
+    }
+    let configured = std::env::join_paths([&roots[1], &roots[0], &roots[1]])?;
+    let controls = protected_worktree_controls_with_worker_roots(&command, Some(&configured))?;
+    assert_eq!(controls.worker_read_only_roots, roots);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_reject_invalid_entries_before_launch() -> Result<()> {
+    use std::os::unix::{ffi::OsStringExt, fs::symlink};
+
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let root = temp.path().join("toolchain");
+    fs::create_dir(&root)?;
+    let file = temp.path().join("file");
+    fs::write(&file, b"file")?;
+    let alias = temp.path().join("alias");
+    symlink(&root, &alias)?;
+    let non_utf8 = temp.path().join(OsString::from_vec(vec![b't', 0xff]));
+    fs::create_dir(&non_utf8)?;
+    for (entry, reason) in [
+        (PathBuf::from("relative"), "must be absolute"),
+        (root.join("../toolchain"), "must already be normalized"),
+        (temp.path().join("missing"), "could not be resolved"),
+        (file, "must be a directory"),
+        (alias, "must already be canonical"),
+        (root.join("."), "must already be canonical"),
+        (non_utf8, "must be valid UTF-8"),
+    ] {
+        // Include a valid first entry to prove a later bad entry rejects the list.
+        let configured = std::env::join_paths([&root, &entry])?;
+        let error = protected_worktree_controls_with_worker_roots(&command, Some(&configured))
+            .expect_err("invalid root must refuse launch");
+        assert!(error
+            .to_string()
+            .contains(&format!("{:?}", entry.as_os_str())));
+        assert!(format!("{error:#}").contains(reason), "{error:#}");
+    }
+    for configured in [
+        format!(":{}", root.display()),
+        format!("{}:", root.display()),
+        format!("{}::{}", root.display(), root.display()),
+    ] {
+        let error =
+            protected_worktree_controls_with_worker_roots(&command, Some(OsStr::new(&configured)))
+                .expect_err("empty list entry must refuse launch");
+        assert!(error.to_string().contains("entry \"\""));
+        assert!(format!("{error:#}").contains("must be absolute"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_reject_overlaps_in_both_directions() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let (temp, mut command) = worker_read_only_roots_fixture()?;
+    let hidden = temp.path().join("hidden-parent/hidden");
+    let writable = temp.path().join("writable-parent/writable");
+    fs::create_dir_all(&hidden)?;
+    fs::create_dir_all(&writable)?;
+    command.hidden_roots.push(hidden.clone());
+    let mut controls = protected_worktree_controls_with_worker_roots(&command, None)?;
+    let mut writable_control = controls.read_only_roots[0].clone();
+    writable_control.absolute = writable.clone();
+    controls.read_write_roots.push(writable_control);
+    let private_git = controls
+        .managed_git
+        .as_ref()
+        .unwrap()
+        .private_git_dir
+        .clone();
+    for protected in [
+        command.cwd.clone(),
+        private_git,
+        hidden.clone(),
+        writable,
+        controls.writable_artifact_root.clone().unwrap(),
+    ] {
+        let child = protected.join("nested-read-only-root");
+        fs::create_dir(&child)?;
+        for entry in [&protected, &child, protected.parent().unwrap()] {
+            let error =
+                validate_worker_read_only_roots(&command, &controls, Some(entry.as_os_str()))
+                    .expect_err("overlapping root must refuse launch");
+            assert!(error
+                .to_string()
+                .contains(&format!("{:?}", entry.as_os_str())));
+            assert!(format!("{error:#}").contains("overlaps protected path"));
+        }
+        fs::remove_dir(child)?;
+    }
+    // Hidden aliases, including missing descendants, must not reveal a granted root.
+    let toolchain = temp.path().join("toolchain");
+    fs::create_dir(&toolchain)?;
+    let alias = temp.path().join("hidden-alias");
+    symlink(&toolchain, &alias)?;
+    for hidden in [alias.clone(), alias.join("missing")] {
+        command.hidden_roots = vec![hidden];
+        let error =
+            validate_worker_read_only_roots(&command, &controls, Some(toolchain.as_os_str()))
+                .expect_err("hidden alias must refuse launch");
+        assert!(format!("{error:#}").contains("overlaps protected path"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_reach_both_layers_with_exact_read_permission() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let root = temp.path().join("aaa-toolchain");
+    fs::create_dir(&root)?;
+    let baseline = protected_worktree_controls_with_worker_roots(&command, None)?;
+    let controls = protected_worktree_controls_with_worker_roots(&command, Some(root.as_os_str()))?;
+    let prefix = "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},";
+    let baseline_permissions = codex_filesystem_permissions(&command, &baseline);
+    let expected = format!(
+        "{prefix}{}=\"read\",{}",
+        toml_basic_string(root.to_str().unwrap()),
+        baseline_permissions
+            .strip_prefix(prefix)
+            .context("legacy permission prefix")?,
+    );
+    assert_eq!(codex_filesystem_permissions(&command, &controls), expected);
+    for argv in [
+        command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
+        codex_app_server_argv(&command, &controls),
+    ] {
+        assert!(argv.contains(&OsString::from(&expected)));
+    }
+    let profile = external_side_effect_profile(
+        &command,
+        &command.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &controls,
+    )?;
+    let SideEffectConfinementProfile::ExternalCodex(profile) = profile else {
+        bail!("expected Codex profile");
+    };
+    assert!(profile.visible_read_only_roots().contains(&root));
+    assert!(!profile.visible_read_write_roots().contains(&root));
+    assert!(!profile.writable_artifact_roots().contains(&root));
+    let mut staged_controls = controls.clone();
+    staged_controls.writable_artifact_root = Some(root.join("private-staging"));
+    let error = external_side_effect_profile(
+        &command,
+        &command.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &staged_controls,
+    )
+    .expect_err("final output staging must remain disjoint from the read-only root");
+    assert!(error
+        .to_string()
+        .contains(&format!("{:?}", root.as_os_str())));
+    assert!(format!("{error:#}").contains("overlaps protected path"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_unset_and_empty_preserve_legacy_argv_and_profile() -> Result<()> {
+    let (_temp, command) = worker_read_only_roots_fixture()?;
+    // This role used the same Git controls and writable profile before the setting existed.
+    let legacy_command = command.clone().with_agent_lifecycle(
+        &command.cwd,
+        "child_orchestrator",
+        "run-roots",
+        "worker-roots",
+    );
+    let legacy = protected_worktree_controls_with_worker_roots(&legacy_command, None)?;
+    assert!(legacy.worker_read_only_roots.is_empty());
+    let expected_argv = command_argv_with_controls_and_service_tier_input(&command, &legacy, None)?;
+    let expected_app_server = codex_app_server_argv(&command, &legacy);
+    let expected_profile = external_side_effect_profile(
+        &command,
+        &command.program,
+        ExternalProgramTrust::TrustedSystemCodex,
+        &legacy,
+    )?;
+    for configured in [None, Some(OsStr::new(""))] {
+        let controls = protected_worktree_controls_with_worker_roots(&command, configured)?;
+        assert_eq!(controls, legacy);
+        assert_eq!(
+            command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
+            expected_argv
+        );
+        assert_eq!(
+            codex_app_server_argv(&command, &controls),
+            expected_app_server
+        );
+        assert_eq!(
+            external_side_effect_profile(
+                &command,
+                &command.program,
+                ExternalProgramTrust::TrustedSystemCodex,
+                &controls,
+            )?,
+            expected_profile
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_read_only_roots_exclude_other_roles_read_only_primary_and_consultants() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let root = temp.path().join("toolchain");
+    fs::create_dir(&root)?;
+    let mut excluded = Vec::new();
+    for role in [
+        "auditor",
+        "reviewer",
+        "researcher",
+        "consultant",
+        "child_orchestrator",
+        "Worker",
+    ] {
+        excluded.push(
+            command
+                .clone()
+                .with_agent_lifecycle(&command.cwd, role, "run", "task"),
+        );
+    }
+    excluded.push(
+        command
+            .clone()
+            .with_workspace_access(WorkspaceAccess::ReadOnly),
+    );
+    let mut primary = command.clone();
+    primary.writable_launch_target = WritableLaunchTarget::PrimaryWorktree;
+    excluded.push(primary);
+    let mut anonymous = command.clone();
+    anonymous.agent_lifecycle = None;
+    excluded.push(anonymous);
+    for invocation in [
+        ExternalAgentInvocation::CodexConsultant,
+        ExternalAgentInvocation::ClaudeConsultant,
+    ] {
+        let mut consultant = command.clone();
+        consultant.invocation = invocation;
+        excluded.push(consultant);
+    }
+    for excluded in excluded {
+        let baseline = protected_worktree_controls_with_worker_roots(&excluded, None)?;
+        for configured in [OsStr::new("8589934592"), OsStr::new("invalid")] {
+            let controls = protected_worktree_controls_with_worker_settings(
+                &excluded,
+                None,
+                Some(configured),
+                None,
+            )?;
+            assert_eq!(controls.worker_memory_max_bytes, None);
+            assert_eq!(controls, baseline);
+            if excluded.invocation != ExternalAgentInvocation::ClaudeConsultant {
+                assert_eq!(
+                    external_side_effect_profile(
+                        &excluded,
+                        &excluded.program,
+                        ExternalProgramTrust::TrustedSystemCodex,
+                        &controls,
+                    )?,
+                    external_side_effect_profile(
+                        &excluded,
+                        &excluded.program,
+                        ExternalProgramTrust::TrustedSystemCodex,
+                        &baseline,
+                    )?
+                );
+            }
+        }
+        for configured in [root.as_os_str(), OsStr::new("invalid-relative-entry")] {
+            let controls =
+                protected_worktree_controls_with_worker_roots(&excluded, Some(configured))?;
+            assert_eq!(controls, baseline);
+            assert_eq!(
+                codex_app_server_argv(&excluded, &controls),
+                codex_app_server_argv(&excluded, &baseline)
+            );
+            if excluded.invocation != ExternalAgentInvocation::ClaudeConsultant {
+                assert_eq!(
+                    external_side_effect_profile(
+                        &excluded,
+                        &excluded.program,
+                        ExternalProgramTrust::TrustedSystemCodex,
+                        &controls,
+                    )?,
+                    external_side_effect_profile(
+                        &excluded,
+                        &excluded.program,
+                        ExternalProgramTrust::TrustedSystemCodex,
+                        &baseline,
+                    )?
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -3157,6 +3828,9 @@ fn managed_git_metadata_is_private_gitdir_write_and_shared_components_read_in_bo
         .with_visible_read_only_root(&git.worktree_git_dir)
         .with_visible_read_write_root(&git.private_git_dir)
         .with_writable_artifact_root(&incoming);
+    for root in &controls.control_hidden_roots {
+        expected = expected.with_hidden_root(root);
+    }
     assert_eq!(actual, expected);
     assert!(actual.visible_read_only_roots().contains(&child_git_dir));
     assert!(actual
@@ -3180,6 +3854,149 @@ fn managed_git_metadata_is_private_gitdir_write_and_shared_components_read_in_bo
             .iter()
             .chain(actual.visible_read_write_roots())
             .any(|allowed| allowed == &forbidden));
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_runtime_passthrough_cannot_replace_private_shell_or_managed_git_inputs() {
+    for invocation in [
+        ExternalAgentInvocation::CodexSupervisor,
+        ExternalAgentInvocation::CodexConsultant,
+    ] {
+        for key in [
+            "HOME",
+            "TMPDIR",
+            "PATH",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_WORK_TREE",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_KEY_2",
+            "GIT_CONFIG_KEY_999",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_VALUE_2",
+            "GIT_CONFIG_VALUE_999",
+        ] {
+            for candidate in [
+                key.to_string(),
+                key.to_ascii_lowercase(),
+                format!("{}{}", &key[..1], key[1..].to_ascii_lowercase()),
+            ] {
+                assert!(
+                    !runtime_environment_passthrough_allowed(invocation, &candidate),
+                    "{candidate}"
+                );
+            }
+        }
+        // Existing authentication of the outer runtime is separate from shell
+        // inheritance; the exact shell allowlist still withholds these inputs.
+        for key in ["OPENAI_API_KEY", "CODEX_HOME", "ARBITRARY_INPUT"] {
+            assert!(
+                runtime_environment_passthrough_allowed(invocation, key),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_shell_policy_preserves_exact_managed_git_inputs_without_admitting_launch_secrets(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (_primary, child, _common, _child_git_dir) =
+        create_linked_git_metadata_fixture(temp.path())?;
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming)?;
+    let command = managed_git_command(&child, &incoming);
+    let original_controls = protected_worktree_controls(&command)?;
+    assert!(original_controls
+        .managed_git
+        .as_ref()
+        .context("managed Git controls")?
+        .active_commit_hook
+        .is_some());
+
+    for with_hook in [false, true] {
+        let mut controls = original_controls.clone();
+        let git = controls
+            .managed_git
+            .as_mut()
+            .context("managed Git controls")?;
+        if !with_hook {
+            git.active_commit_hook = None;
+        }
+        let mut expected_environment = managed_git_environment(git)?;
+        expected_environment.insert("GIT_WORK_TREE".to_string(), child.display().to_string());
+        for key in ["HOME", "PATH", "TMPDIR"] {
+            expected_environment.insert(key.to_string(), "private-runtime-fixture".to_string());
+        }
+        let expected_keys = expected_environment.keys().cloned().collect::<Vec<_>>();
+        let expected_config_keys = expected_environment
+            .iter()
+            .filter(|(key, _)| key.starts_with("GIT_CONFIG_KEY_"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(expected_config_keys.len(), if with_hook { 3 } else { 2 });
+
+        for (label, argv) in [
+            ("exec", codex_hardened_argv(&command, &controls)),
+            ("app-server", codex_app_server_argv(&command, &controls)),
+        ] {
+            let policy = argv
+                .windows(2)
+                .filter(|pair| pair[0] == "-c")
+                .filter_map(|pair| pair[1].to_str())
+                .filter_map(|value| value.strip_prefix("shell_environment_policy."))
+                .map(|value| value.split_once('=').expect("policy key=value"))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(policy.len(), 4, "{label}");
+            assert_eq!(policy.get("inherit"), Some(&"\"all\""), "{label}");
+            assert_eq!(
+                policy.get("ignore_default_excludes"),
+                Some(&"false"),
+                "{label}"
+            );
+            let included: Vec<String> =
+                serde_json::from_str(policy.get("include_only").context("include_only")?)?;
+            assert_eq!(included, expected_keys, "{label}, hook={with_hook}");
+            for forbidden in [
+                "CODEX_HOME",
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "CODEX_ACCESS_TOKEN",
+                "AWS_SECRET_ACCESS_KEY",
+                "SSH_AUTH_SOCK",
+                "MACO_CAM_AUTHORITY_SOCKET",
+                "NODE_OPTIONS",
+                "ARBITRARY_INPUT",
+            ] {
+                assert!(
+                    !included.iter().any(|key| key == forbidden),
+                    "{label}: {forbidden}"
+                );
+            }
+            let overrides = policy.get("set").context("fixed Git key overrides")?;
+            let overrides = overrides
+                .strip_prefix('{')
+                .and_then(|value| value.strip_suffix('}'))
+                .context("inline overrides table")?
+                .split(',')
+                .map(|entry| {
+                    let (key, value) = entry.split_once('=').context("fixed Git key entry")?;
+                    Ok((key.to_string(), serde_json::from_str::<String>(value)?))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            // Default *KEY* filtering drops these inputs; only the exact fixed
+            // config names from the managed Git producer may be restored.
+            assert_eq!(overrides, expected_config_keys, "{label}, hook={with_hook}");
+        }
     }
     Ok(())
 }
@@ -3266,6 +4083,247 @@ fn selected_writable_grok_prepares_private_git_and_retains_it_through_collection
 
 #[cfg(target_os = "linux")]
 #[test]
+fn managed_child_materialization_profile_exposes_only_primary_authorship_guard() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let (primary, child, common, _child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    let guard = primary.join(".agents/scripts/check-human-authorship");
+    fs::create_dir_all(guard.parent().context("guard parent")?)?;
+    fs::write(&guard, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755))?;
+    fs::write(primary.join(".agents/private-sibling"), "private\n")?;
+    prepare_managed_child_git_boundary_for_test(&child)?;
+    let mut boundary = bind_existing_managed_child_git_boundary(&child)?;
+    assert!(!boundary.metadata.common_read_only_files.contains(&guard));
+    assert!(!child
+        .join(".agents/scripts/check-human-authorship")
+        .exists());
+    let expected = StrictOfflineWorkspaceProfile::read_only(&child)
+        .with_writable_artifact_root(boundary.private_git_dir())
+        .with_visible_read_only_root(boundary.shared_object_dir());
+    let hook_profile = expected
+        .clone()
+        .with_visible_read_only_file(common.join("hooks/commit-msg"));
+    assert_eq!(
+        managed_child_materialization_git_profile(&boundary)?,
+        hook_profile.clone().with_visible_read_only_file(&guard)
+    );
+
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o644))?;
+    assert_eq!(
+        managed_child_materialization_git_profile(&boundary)?,
+        hook_profile
+    );
+    fs::remove_file(&guard)?;
+    assert_eq!(
+        managed_child_materialization_git_profile(&boundary)?,
+        hook_profile
+    );
+    fs::write(&guard, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755))?;
+    boundary.metadata.active_commit_hook = None;
+    assert_eq!(
+        managed_child_materialization_git_profile(&boundary)?,
+        expected
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_materialization_profile_rejects_unsafe_authorship_guards() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let (primary, child, _common, _child_git_dir) =
+        create_linked_git_metadata_fixture(temp.path())?;
+    let scripts = primary.join(".agents/scripts");
+    fs::create_dir_all(&scripts)?;
+    let guard = scripts.join("check-human-authorship");
+    let target = temp.path().join("outside-guard");
+    fs::write(&target, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    prepare_managed_child_git_boundary_for_test(&child)?;
+    let mut boundary = bind_existing_managed_child_git_boundary(&child)?;
+
+    symlink(&target, &guard)?;
+    let error = managed_child_materialization_git_profile(&boundary).unwrap_err();
+    assert!(error.to_string().contains("non-symlink regular file"));
+    fs::remove_file(&guard)?;
+    fs::create_dir(&guard)?;
+    let error = managed_child_materialization_git_profile(&boundary).unwrap_err();
+    assert!(error.to_string().contains("non-symlink regular file"));
+    fs::remove_dir(&guard)?;
+    fs::hard_link(&target, &guard)?;
+    let error = managed_child_materialization_git_profile(&boundary).unwrap_err();
+    assert!(error.to_string().contains("hard-link alias"));
+    fs::remove_file(&guard)?;
+    fs::rename(&target, &guard)?;
+    boundary.metadata.private_git_dir = scripts;
+    let error = managed_child_materialization_git_profile(&boundary).unwrap_err();
+    assert!(error.to_string().contains("overlaps writable private Git"));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_materialization_runs_primary_authorship_guard() -> Result<()> {
+    skip_without_containment!(ok);
+    check_managed_child_materialization_primary_guard(true)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_materialization_missing_primary_authorship_guard_fails_closed() -> Result<()> {
+    skip_without_containment!(ok);
+    check_managed_child_materialization_primary_guard(false)
+}
+
+#[cfg(target_os = "linux")]
+fn check_managed_child_materialization_primary_guard(with_guard: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let (primary, child, common, _child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_file(child.join("fixture-codex"))?;
+    let hook = common.join("hooks/commit-msg");
+    fs::write(
+        &hook,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+installed_guard_dir='{}'
+"#,
+            primary.join(".agents/scripts").display()
+        ) + r#"self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+previous="$self.human-authorship-previous"
+if [[ -x "$previous" ]]; then
+  "$previous" "$@"
+fi
+
+resolve_guard() {
+  local name="$1"
+  local repo_root
+  local primary
+  local common_dir
+  local fallback
+
+  repo_root="$(git rev-parse --show-toplevel)"
+  primary="$repo_root/.agents/scripts/$name"
+  if [[ -x "$primary" ]]; then
+    printf '%s\n' "$primary"
+    return 0
+  fi
+
+  if ! common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+    printf 'human-authorship-guard dispatcher: cannot resolve Git common directory for %s\n' \
+      "$name" >&2
+    return 1
+  fi
+  fallback="$(dirname "$common_dir")/.agents/scripts/$name"
+  if [[ -x "$fallback" ]]; then
+    printf '%s\n' "$fallback"
+    return 0
+  fi
+
+  if [[ -x "$installed_guard_dir/$name" ]]; then
+    printf '%s\n' "$installed_guard_dir/$name"
+    return 0
+  fi
+
+  printf 'human-authorship-guard dispatcher: missing executable guard %s; checked %s, %s and %s\n' \
+    "$name" "$primary" "$fallback" "$installed_guard_dir/$name" >&2
+  return 1
+}
+
+guard="$(resolve_guard check-human-authorship)"
+exec "$guard" "$@"
+"#,
+    )?;
+    let guard = primary.join(".agents/scripts/check-human-authorship");
+    let guard_contents = r#"#!/bin/sh
+set -eu
+test "$(git config --local --get user.name)" = 'Fixture Owner'
+test "$(git config --local --get user.email)" = 'fixture@example.invalid'
+for ident in GIT_AUTHOR_IDENT GIT_COMMITTER_IDENT; do
+  git var "$ident" | awk '{ if ($1 != "Fixture" || $2 != "Owner" || $3 != "<fixture@example.invalid>") exit 1 }'
+done
+temporary="$(mktemp)"
+trap 'rm -f "$temporary"' EXIT
+awk 'NR == 1 { if ($0 != "Materialize verified managed child candidate") exit 1; print "checked" }' "$1" > "$temporary"
+test "$(cat "$temporary")" = checked
+if printf 'tamper\n' >> "$0" 2>/dev/null; then
+  exit 1
+fi
+"#;
+    if with_guard {
+        fs::create_dir_all(guard.parent().context("guard parent")?)?;
+        fs::write(&guard, guard_contents)?;
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755))?;
+    }
+    assert!(!child
+        .join(".agents/scripts/check-human-authorship")
+        .exists());
+    let metadata = managed_worktree_git_metadata(&child)?.context("managed Git metadata")?;
+    let boundary = bind_existing_managed_child_git_boundary(&child)?;
+    // Without commondir, Git's common directory is the private GIT_DIR.
+    // Neither earlier dispatcher candidate exists, so only installed_guard_dir works.
+    assert!(!boundary.private_git_dir().join("commondir").exists());
+    assert!(!boundary
+        .private_git_dir()
+        .parent()
+        .context("private Git directory parent")?
+        .join(".agents/scripts/check-human-authorship")
+        .exists());
+    let base = boundary.revalidate()?;
+    let shared_before = snapshot_managed_git_tree(&common)?;
+    fs::write(child.join("RELEASE_NOTES.md"), "guarded candidate\n")?;
+    let candidate_tree = expected_managed_candidate_tree(
+        &metadata,
+        base,
+        &[("RELEASE_NOTES.md", Some(b"guarded candidate\n"), 0o100644)],
+    )?;
+    let paths = [PathBuf::from("RELEASE_NOTES.md")];
+    let result = materialize_managed_child_git_commit(
+        &primary,
+        &child,
+        base,
+        base,
+        None,
+        &paths,
+        &paths,
+        candidate_tree,
+    );
+    if with_guard {
+        let head = result?.context("guarded candidate did not materialize")?;
+        assert_ne!(head, base);
+        assert_eq!(boundary.revalidate()?, head);
+        assert_eq!(fs::read_to_string(&guard)?, guard_contents);
+    } else {
+        let error = result.expect_err("missing guard must reject the commit");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("commit managed child materialization candidate failed"),
+            "{message}"
+        );
+        assert!(message.contains("missing executable guard"), "{message}");
+        assert_eq!(boundary.revalidate()?, base);
+    }
+    let mut shared_after = snapshot_managed_git_tree(&common)?;
+    // The private boundary alone may change during supervisor materialization.
+    let private_relative = boundary.private_git_dir().strip_prefix(&common)?;
+    shared_after.retain(|path, _| !path.starts_with(private_relative));
+    let shared_before = shared_before
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with(private_relative))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(shared_after, shared_before);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn grok_style_uncommitted_candidate_materializes_exact_tree_and_imports() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3320,6 +4378,7 @@ fn grok_style_uncommitted_candidate_materializes_exact_tree_and_imports() -> Res
         &child,
         base,
         base,
+        None,
         &candidate_paths,
         &candidate_paths,
         candidate_tree,
@@ -3348,6 +4407,260 @@ fn grok_style_uncommitted_candidate_materializes_exact_tree_and_imports() -> Res
         snapshot_managed_git_tree(&common.join("refs"))?,
         shared_refs_before
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_correction_materializes_new_exact_tree_and_imports() -> Result<()> {
+    skip_without_containment!(ok);
+    let temp = tempfile::tempdir()?;
+    let (primary, child, common, _child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_file(child.join("fixture-codex"))?;
+    let git = managed_worktree_git_metadata(&child)?.context("managed Git metadata")?;
+    let boundary = bind_existing_managed_child_git_boundary(&child)?;
+    let base = boundary.revalidate()?;
+    let shared_refs_before = snapshot_managed_git_tree(&common.join("refs"))?;
+    let claims = [
+        PathBuf::from("DELETE.md"),
+        PathBuf::from("RELEASE_NOTES.md"),
+    ];
+    let first_paths = [PathBuf::from("RELEASE_NOTES.md")];
+    fs::write(child.join("RELEASE_NOTES.md"), "first candidate\n")?;
+    let first_tree = expected_managed_candidate_tree(
+        &git,
+        base,
+        &[("RELEASE_NOTES.md", Some(b"first candidate\n"), 0o100644)],
+    )?;
+    let first = materialize_managed_child_git_commit(
+        &primary,
+        &child,
+        base,
+        base,
+        None,
+        &claims,
+        &first_paths,
+        first_tree,
+    )?
+    .context("first candidate did not materialize")?;
+    let imported =
+        collect_and_import_managed_child_git_commit(&primary, &child, base, base, &claims)?;
+    assert_eq!(imported.head_oid, first);
+    assert_eq!(imported.head_tree_oid, first_tree);
+
+    fs::write(child.join("RELEASE_NOTES.md"), "corrected candidate\n")?;
+    fs::remove_file(child.join("DELETE.md"))?;
+    let corrected_tree = expected_managed_candidate_tree(
+        &git,
+        base,
+        &[
+            ("DELETE.md", None, 0o100644),
+            ("RELEASE_NOTES.md", Some(b"corrected candidate\n"), 0o100644),
+        ],
+    )?;
+    let corrected = materialize_managed_child_git_commit(
+        &primary,
+        &child,
+        base,
+        base,
+        Some(first),
+        &claims,
+        &claims,
+        corrected_tree,
+    )?
+    .context("corrected candidate did not materialize")?;
+    assert_ne!(corrected, first);
+    assert_eq!(boundary.revalidate()?, corrected);
+    let imported =
+        collect_and_import_managed_child_git_commit(&primary, &child, base, base, &claims)?;
+    assert_eq!(imported.head_oid, corrected);
+    assert_eq!(imported.head_tree_oid, corrected_tree);
+    assert_eq!(imported.final_changed_paths, claims);
+    let repository = crate::git_repository::open(&primary)?;
+    let commit = repository.find_commit(corrected)?;
+    assert_eq!(commit.parent_count(), 1);
+    assert_eq!(commit.parent_id(0)?, base);
+    assert_eq!(commit.tree_id(), corrected_tree);
+    assert_eq!(
+        crate::git_repository::open(&child)?.head()?.target(),
+        Some(base)
+    );
+    assert_eq!(
+        snapshot_managed_git_tree(&common.join("refs"))?,
+        shared_refs_before
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_materialization_preserves_unrecorded_private_commit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (primary, child, _common, _child_git_dir) =
+        create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_file(child.join("fixture-codex"))?;
+    let git = managed_worktree_git_metadata(&child)?.context("managed Git metadata")?;
+    let boundary = bind_existing_managed_child_git_boundary(&child)?;
+    let base = boundary.revalidate()?;
+    let recorded = create_private_root_commit(
+        &git,
+        base,
+        &[base],
+        "RELEASE_NOTES.md",
+        b"recorded candidate\n",
+        "previous candidate",
+    )?;
+    let child_head = create_private_root_commit(
+        &git,
+        base,
+        &[base],
+        "RELEASE_NOTES.md",
+        b"child commit\n",
+        "child candidate",
+    )?;
+    assert_ne!(recorded, child_head);
+    let private = open_managed_child_private_repository(&boundary)?;
+    let child_tree = private.find_commit(child_head)?.tree_id();
+    fs::write(child.join("RELEASE_NOTES.md"), "uncommitted candidate\n")?;
+    let candidate_tree = expected_managed_candidate_tree(
+        &git,
+        base,
+        &[(
+            "RELEASE_NOTES.md",
+            Some(b"uncommitted candidate\n"),
+            0o100644,
+        )],
+    )?;
+    let paths = [PathBuf::from("RELEASE_NOTES.md")];
+    for previous in [None, Some(recorded)] {
+        assert_eq!(
+            materialize_managed_child_git_commit(
+                &primary,
+                &child,
+                base,
+                base,
+                previous,
+                &paths,
+                &paths,
+                candidate_tree,
+            )?,
+            None
+        );
+        assert_eq!(boundary.revalidate()?, child_head);
+        let imported =
+            collect_and_import_managed_child_git_commit(&primary, &child, base, base, &paths)?;
+        assert_eq!(imported.head_oid, child_head);
+        assert_eq!(imported.head_tree_oid, child_tree);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_child_materialization_reuses_recorded_exact_tree() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (primary, child, _common, _child_git_dir) =
+        create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_file(child.join("fixture-codex"))?;
+    let git = managed_worktree_git_metadata(&child)?.context("managed Git metadata")?;
+    let boundary = bind_existing_managed_child_git_boundary(&child)?;
+    let base = boundary.revalidate()?;
+    let head = create_private_root_commit(
+        &git,
+        base,
+        &[base],
+        "RELEASE_NOTES.md",
+        b"unchanged candidate\n",
+        "previous candidate",
+    )?;
+    fs::write(child.join("RELEASE_NOTES.md"), "unchanged candidate\n")?;
+    let candidate_tree = expected_managed_candidate_tree(
+        &git,
+        base,
+        &[("RELEASE_NOTES.md", Some(b"unchanged candidate\n"), 0o100644)],
+    )?;
+    let paths = [PathBuf::from("RELEASE_NOTES.md")];
+    let private_before = snapshot_managed_git_tree(&git.private_git_dir)?;
+    assert_eq!(
+        materialize_managed_child_git_commit(
+            &primary,
+            &child,
+            base,
+            base,
+            Some(head),
+            &paths,
+            &paths,
+            candidate_tree,
+        )?,
+        Some(head)
+    );
+    assert_eq!(boundary.revalidate()?, head);
+    assert_eq!(
+        snapshot_managed_git_tree(&git.private_git_dir)?,
+        private_before
+    );
+    let imported =
+        collect_and_import_managed_child_git_commit(&primary, &child, base, base, &paths)?;
+    assert_eq!(imported.head_oid, head);
+    assert_eq!(imported.head_tree_oid, candidate_tree);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_child_materialization_rejects_recorded_head_with_wrong_parents() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (primary, child, _common, _child_git_dir) =
+        create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_file(child.join("fixture-codex"))?;
+    let git = managed_worktree_git_metadata(&child)?.context("managed Git metadata")?;
+    let boundary = bind_existing_managed_child_git_boundary(&child)?;
+    let base = boundary.revalidate()?;
+    let first = create_private_root_commit(
+        &git,
+        base,
+        &[base],
+        "RELEASE_NOTES.md",
+        b"first candidate\n",
+        "first candidate",
+    )?;
+    let candidate_tree = expected_managed_candidate_tree(
+        &git,
+        base,
+        &[("RELEASE_NOTES.md", Some(b"wrong parents\n"), 0o100644)],
+    )?;
+    fs::write(child.join("RELEASE_NOTES.md"), "wrong parents\n")?;
+    let paths = [PathBuf::from("RELEASE_NOTES.md")];
+    for parents in [vec![], vec![first], vec![base, first]] {
+        let head = create_private_root_commit(
+            &git,
+            base,
+            &parents,
+            "RELEASE_NOTES.md",
+            b"wrong parents\n",
+            "invalid recorded candidate",
+        )?;
+        let private_before = snapshot_managed_git_tree(&git.private_git_dir)?;
+        let error = materialize_managed_child_git_commit(
+            &primary,
+            &child,
+            base,
+            base,
+            Some(head),
+            &paths,
+            &paths,
+            candidate_tree,
+        )
+        .expect_err("recorded head must be a single commit on the captured base");
+        assert!(error
+            .to_string()
+            .contains("captured base as its single parent"));
+        assert_eq!(boundary.revalidate()?, head);
+        assert_eq!(
+            snapshot_managed_git_tree(&git.private_git_dir)?,
+            private_before
+        );
+    }
     Ok(())
 }
 
@@ -3400,6 +4713,7 @@ fn source_rooted_child_materializes_only_repair_commit_on_pr_head() -> Result<()
         &child,
         primary_head,
         source_head,
+        None,
         &repair_paths,
         &repair_paths,
         candidate_tree,
@@ -3495,6 +4809,7 @@ fn managed_child_materialization_refuses_unclaimed_and_symlink_candidates_before
             &child,
             base,
             base,
+            None,
             &claims,
             std::slice::from_ref(&candidate_path),
             candidate_tree,
@@ -3547,6 +4862,139 @@ fn read_only_codex_planning_prepares_private_git_boundary() -> Result<()> {
     );
     assert!(git.private_git_dir.is_dir());
     verify_managed_git_boundary_after_launch(git)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_private_git_rejects_same_path_directory_replacement() -> Result<()> {
+    for target in ["workspace", "common", "worktree", "private"] {
+        let temp = tempfile::tempdir()?;
+        let (_primary, child, common, worktree) = create_linked_git_metadata_fixture(temp.path())?;
+        let git = managed_worktree_git_metadata(&child)?.context("managed child metadata")?;
+        let path = match target {
+            "workspace" => child,
+            "common" => common,
+            "worktree" => worktree,
+            "private" => git.private_git_dir.clone(),
+            _ => unreachable!("fixed replacement targets"),
+        };
+        let retained = path.with_extension("retained");
+        fs::rename(&path, &retained)?;
+        fs::create_dir(&path)?;
+        assert!(git.storage_binding.verify().is_err(), "{target}");
+        assert!(
+            verify_managed_git_boundary_after_launch(&git).is_err(),
+            "{target}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_private_git_external_parent_is_identity_bound_and_never_falls_back() -> Result<()> {
+    use crate::{
+        machine_global::{MachineGlobalConfig, RepositoryStateSelection},
+        repository_state::RepositoryStateContext,
+        safe_state::SafeRoot,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let (primary, child, common, worktree) = create_linked_git_metadata_fixture(temp.path())?;
+    fs::remove_dir(common.join("maco/state"))?;
+    fs::remove_dir(common.join("maco"))?;
+    let root = SafeRoot::open_or_create(temp.path().join("control"))?;
+    let configuration = SafeRoot::open_or_create(temp.path().join("configuration"))?;
+    let config = configuration.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: temp.path().join("machine-state"),
+            repository_state_root: Some(root.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let selection = RepositoryStateSelection::load(&config)?.with_test_registry(
+        configuration
+            .path()
+            .join("repository-state-registrations-v1"),
+    );
+    let primary = crate::git_repository::open(&primary)?;
+    let primary_state = RepositoryStateContext::establish_or_open(&primary, Some(&selection))?;
+    let repository = crate::git_repository::open(&child)?;
+    let worktree = SafeRoot::open_existing(worktree)?;
+
+    let legacy_private = worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR);
+    fs::create_dir(&legacy_private)?;
+    assert!(managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        true,
+        Some(&selection),
+    )
+    .is_err());
+    fs::remove_dir(legacy_private)?;
+    // A shared namespace does not authorize an unregistered linked worktree.
+    assert!(managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        false,
+        Some(&selection),
+    )
+    .is_err());
+    assert!(!worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR).exists());
+    let (parent, context) = managed_child_private_git_parent_with_selection(
+        &repository,
+        &worktree,
+        true,
+        Some(&selection),
+    )?;
+    let context = context.context("external control capability")?;
+    assert_eq!(context.worktree_state_path(), Some(parent.path()));
+    assert_ne!(primary_state.worktree_state_path(), Some(parent.path()));
+    assert!(context.require_runtime().is_err());
+    let base = repository.head()?.peel_to_commit()?.id();
+    let private = prepare_managed_child_private_git_dir(
+        &fs::canonicalize(&child)?,
+        worktree.path(),
+        &parent,
+        &common.join("config"),
+        base,
+        true,
+        false,
+    )?;
+    assert_eq!(private.parent(), Some(parent.path()));
+    assert!(!private.join("worktree-state-binding-v1.json").exists());
+    assert!(!private.join("commondir").exists());
+    assert!(!private.join("objects/info/alternates").exists());
+    assert_eq!(read_managed_child_private_ref_oid(&private)?, base);
+    assert!(!worktree.path().join(MANAGED_CHILD_PRIVATE_GIT_DIR).exists());
+    let binding = ManagedChildGitStorageBinding::bind(
+        SafeRoot::open_existing(&child)?,
+        (SafeRoot::open_existing(&common)?, worktree),
+        parent,
+        SafeRoot::open_existing(&private)?,
+        SafeRoot::open_existing(common.join("objects"))?,
+        SafeRoot::open_existing(private.join("objects"))?,
+        Some(context),
+    )?;
+    let old = private.with_extension("retained");
+    fs::rename(&private, &old)?;
+    SafeRoot::open_or_create(&private)?;
+    assert!(binding.verify().is_err());
+    fs::remove_dir(&private)?;
+    fs::rename(old, &private)?;
+    binding.verify()?;
+    let parent = binding.parent.path();
+    fs::rename(parent, parent.with_extension("retained"))?;
+    SafeRoot::open_or_create(parent)?;
+    assert!(binding.verify().is_err());
     Ok(())
 }
 
@@ -3605,6 +5053,9 @@ fn planning_and_execution_profiles_reach_actual_inner_argv_and_outer_systemd_pro
         let mut paths = arguments
             .iter()
             .filter_map(|argument| argument.strip_prefix(&prefix))
+            // Bind properties can carry source:destination projections. The
+            // access properties describe their child-visible destinations.
+            .map(|path| path.split_once(':').map_or(path, |(_, target)| target))
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         paths.sort();
@@ -4513,6 +5964,44 @@ fn exact_read_only_inputs_reject_alias_and_writable_overlap() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn worker_controls_reject_external_control_inputs_roots_and_artifacts() -> Result<()> {
+    let (temp, command) = worker_read_only_roots_fixture()?;
+    let mut controls = protected_worktree_controls(&command)?;
+    let external = fs::canonicalize(temp.path())?.join("external-control");
+    fs::create_dir(&external)?;
+    let key = external.join("key");
+    fs::write(&key, b"private")?;
+    controls.control_hidden_roots.push(external.clone());
+    let input = command.clone().with_read_only_input_file(&key);
+    assert!(validate_exact_read_only_input_files(&input, &controls).is_err());
+    for root in [
+        &external,
+        external.parent().context("external control parent")?,
+    ] {
+        assert!(
+            validate_worker_read_only_roots(&command, &controls, Some(root.as_os_str())).is_err()
+        );
+    }
+    let mut output = command;
+    output.output_last_message = external.join("report.json");
+    assert!(validate_artifact_parent_disjoint(&output, &controls).is_err());
+    Ok(())
+}
+
+#[test]
+fn external_control_binding_distinguishes_absence_from_invalid_git_marker() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    assert!(external_control_state_binding(temp.path())?.is_none());
+    fs::write(temp.path().join(".git"), b"gitdir: missing\n")?;
+    assert!(external_control_state_binding(temp.path()).is_err());
+    fs::remove_file(temp.path().join(".git"))?;
+    fs::create_dir(temp.path().join(".git"))?;
+    assert!(external_control_state_binding(temp.path()).is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn exact_writable_journal_uses_outer_file_and_inner_private_carrier_boundaries() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4927,6 +6416,7 @@ fn environment_failure_category_spellings_are_stable() -> Result<()> {
             EnvironmentFailureCategory::RuntimeModelCatalogUnavailable,
             "runtime_model_catalog_unavailable",
         ),
+        (EnvironmentFailureCategory::OomKilled, "oom_killed"),
     ];
     for (category, spelling) in categories {
         assert_eq!(serde_json::to_value(category)?, spelling);
@@ -5387,6 +6877,302 @@ fn staged_codex_home_lives_below_output_staging_and_is_removed_with_it() -> Resu
     };
     assert!(!dropped.1.exists());
     assert!(!dropped.0.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_shell_directories_are_materialized_projected_and_live_until_target_exit() -> Result<()> {
+    use std::io::{BufRead, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::{Child, Command, Stdio};
+
+    struct OwnedShellChild(Child);
+    impl Drop for OwnedShellChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+            }
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let runtime_root = temp.path().join("private-runtime");
+    for path in [&workspace, &runtime_root] {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let shell = fs::canonicalize("/bin/sh")?;
+    for access in [WorkspaceAccess::ReadOnly, WorkspaceAccess::ReadWrite] {
+        let mut staging = ExternalOutputStaging::create_under(&runtime_root, &workspace)?;
+        let root = staging.root_path().to_path_buf();
+        let codex_home = staging.stage_codex_home()?.to_path_buf();
+        let command = ExternalAgentCommand::codex(
+            &shell,
+            &workspace,
+            workspace.join("prompt.md"),
+            workspace.join("events.jsonl"),
+            staging.path()?,
+            Duration::from_secs(1),
+        )
+        .with_workspace_access(access);
+        let controls = ProtectedWorktreeControls {
+            writable_artifact_root: Some(root.clone()),
+            ..ProtectedWorktreeControls::default()
+        };
+        let profile = external_side_effect_profile(
+            &command,
+            &shell,
+            ExternalProgramTrust::TrustedSystemCodex,
+            &controls,
+        )?;
+        let mut process = with_external_runtime_context(
+            ProcessSpec::direct(
+                "shell directory regression",
+                &shell,
+                ["-c", "true"],
+                &workspace,
+                128,
+            ),
+            BTreeMap::from([("PATH".to_string(), TRUSTED_PATH.to_string())]),
+            profile,
+            ExternalAgentInvocation::CodexSupervisor,
+            None,
+            None,
+            Some(&codex_home),
+        );
+        staging.prepare_codex_shell_environment(&mut process)?;
+        let missing_unit_home = runtime_root.join("absent-unit-control-directory");
+        assert!(!missing_unit_home.exists());
+        let EnvironmentMode::ClearAndSet(environment) =
+            crate::process_runner::private_runtime_environment_for_test(
+                &process,
+                &missing_unit_home,
+            )?
+        else {
+            bail!("shell environment was not sanitized");
+        };
+        assert_eq!(environment["CODEX_HOME"], codex_home.to_str().unwrap());
+        assert!(!process.private_runtime_home);
+        assert!(staging
+            .prepare_codex_shell_environment(&mut process)
+            .is_err());
+
+        let filesystem = codex_filesystem_permissions(&command, &controls);
+        let write_rule =
+            |path: &Path| format!("{}=\"write\"", toml_basic_string(path.to_str().unwrap()));
+        assert!(filesystem.contains(&write_rule(&root)));
+        assert!(filesystem.contains(if access == WorkspaceAccess::ReadOnly {
+            "\":workspace_roots\"={\".\"=\"read\"}"
+        } else {
+            "\":workspace_roots\"={\".\"=\"write\"}"
+        }));
+        assert!(!filesystem.contains(&write_rule(&runtime_root)));
+        assert!(!filesystem.contains("\"/\"=\"write\""));
+        let SideEffectConfinementProfile::ExternalCodex(profile) = process.side_effects.clone()
+        else {
+            bail!("shell confinement changed");
+        };
+        let outer = crate::process_runner::external_codex_systemd_properties_for_test(
+            profile, &shell, &workspace,
+        )?;
+        assert!(outer.contains(&format!("--property=BindPaths={}", root.display())));
+        assert!(outer.contains(&format!("--property=ReadWritePaths={}", root.display())));
+
+        for key in ["HOME", "TMPDIR"] {
+            let path = Path::new(&environment[key]);
+            assert_eq!(fs::canonicalize(path)?, path);
+            assert_eq!(path.parent(), Some(root.as_path()));
+            assert_ne!(path, codex_home);
+            let metadata = fs::symlink_metadata(path)?;
+            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.uid(), fs::metadata(&runtime_root)?.uid());
+            assert_eq!(metadata.mode() & 0o777, 0o700);
+            assert!(!path.join("auth.json").exists());
+        }
+        assert_ne!(environment["HOME"], environment["TMPDIR"]);
+
+        // A real providerless shell consumes the final runner environment. The permission
+        // checks above cover its ancestor projection; this is not a native Codex qualification.
+        staging.preserve_unquiescent = true;
+        let mut child = OwnedShellChild(
+            Command::new(&shell)
+                .args([
+                    "-c",
+                    r#"set -eu
+for directory in "$HOME" "$TMPDIR"; do
+    test "$(cd "$directory" && pwd -P)" = "$directory"
+    printf 'fixture\n' > "$directory/fixture"
+    IFS= read -r actual < "$directory/fixture"
+    test "$actual" = fixture
+done
+printf 'ready\n'
+IFS= read -r finish
+test "$finish" = finish
+"#,
+                ])
+                .env_clear()
+                .envs(&environment)
+                .current_dir(&workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let mut ready = String::new();
+        std::io::BufReader::new(child.0.stdout.take().context("shell stdout")?)
+            .read_line(&mut ready)?;
+        assert_eq!(ready, "ready\n");
+        assert!(
+            staging.cleanup().is_err(),
+            "live shell state must be retained"
+        );
+        for key in ["HOME", "TMPDIR"] {
+            assert_eq!(
+                fs::read(Path::new(&environment[key]).join("fixture"))?,
+                b"fixture\n"
+            );
+        }
+        child
+            .0
+            .stdin
+            .take()
+            .context("shell stdin")?
+            .write_all(b"finish\n")?;
+        assert!(child.0.wait()?.success());
+        // Only fresh target quiescence clears the same guard in production.
+        staging.preserve_unquiescent = false;
+        staging.cleanup()?;
+        assert!(!root.exists());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_shell_directories_refuse_stale_symlink_and_rebound_staging_paths() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let runtime_root = temp.path().join("private-runtime");
+    let foreign = temp.path().join("foreign");
+    for path in [&workspace, &runtime_root, &foreign] {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(foreign.join("sentinel"), b"preserve")?;
+    for (name, symlink_case) in [
+        ("shell-home", false),
+        ("shell-home", true),
+        ("shell-tmp", false),
+        ("shell-tmp", true),
+    ] {
+        let mut staging = ExternalOutputStaging::create_under(&runtime_root, &workspace)?;
+        let root = staging.root_path().to_path_buf();
+        let mut process =
+            ProcessSpec::direct("refusal", "/bin/sh", ["-c", "true"], &workspace, 128)
+                .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
+                .with_private_runtime_home(true)
+                .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(
+                    ExternalCodexProfile::read_only(&workspace).with_writable_artifact_root(&root),
+                ));
+        let stale = root.join(name);
+        if symlink_case {
+            symlink(&foreign, &stale)?;
+        } else {
+            fs::create_dir(&stale)?;
+        }
+        assert!(staging
+            .prepare_codex_shell_environment(&mut process)
+            .is_err());
+        assert_eq!(
+            staging.shell_directories.len(),
+            usize::from(name == "shell-tmp"),
+            "partial setup must retain ownership of its created HOME"
+        );
+        assert_eq!(fs::read(foreign.join("sentinel"))?, b"preserve");
+        assert!(
+            process.private_runtime_home,
+            "refused preparation must not disable injection"
+        );
+        if symlink_case {
+            fs::remove_file(&stale)?;
+        } else {
+            fs::remove_dir(&stale)?;
+        }
+        staging.cleanup()?;
+    }
+
+    let mut staging = ExternalOutputStaging::create_under(&runtime_root, &workspace)?;
+    let root = staging.root_path().to_path_buf();
+    let mut process = ProcessSpec::direct("refusal", "/bin/sh", ["-c", "true"], &workspace, 128)
+        .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
+        .with_private_runtime_home(true)
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(
+            ExternalCodexProfile::read_only(&workspace).with_writable_artifact_root(&root),
+        ));
+    let held = runtime_root.join("held-staging");
+    fs::rename(&root, &held)?;
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    assert!(staging
+        .prepare_codex_shell_environment(&mut process)
+        .is_err());
+    assert_eq!(
+        fs::read_dir(&root)?.count(),
+        0,
+        "replacement root must remain untouched"
+    );
+    fs::remove_dir(&root)?;
+    fs::rename(&held, &root)?;
+    staging.cleanup()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_shell_directories_require_sanitization_projection_and_preserve_unquiescent_drop(
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let runtime_root = temp.path().join("private-runtime");
+    for path in [&workspace, &runtime_root] {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut staging = ExternalOutputStaging::create_under(&runtime_root, &workspace)?;
+    let root = staging.root_path().to_path_buf();
+    let mut process = ProcessSpec::direct("refusal", "/bin/sh", ["-c", "true"], &workspace, 128)
+        .with_environment(EnvironmentMode::ClearAndSet(BTreeMap::new()))
+        .with_private_runtime_home(true)
+        .with_side_effect_confinement(SideEffectConfinementProfile::ExternalCodex(
+            ExternalCodexProfile::read_only(&workspace),
+        ));
+    assert!(staging
+        .prepare_codex_shell_environment(&mut process)
+        .is_err());
+    process.side_effects = SideEffectConfinementProfile::ExternalCodex(
+        ExternalCodexProfile::read_only(&workspace).with_writable_artifact_root(&root),
+    );
+    process.environment = EnvironmentMode::Inherit;
+    assert!(staging
+        .prepare_codex_shell_environment(&mut process)
+        .is_err());
+    assert!(staging.shell_directories.is_empty());
+    process.environment = EnvironmentMode::ClearAndSet(BTreeMap::new());
+    staging.prepare_codex_shell_environment(&mut process)?;
+    let home = staging.shell_directories[0].path().to_path_buf();
+    staging.preserve_unquiescent = true;
+    assert!(staging.cleanup().is_err());
+    drop(staging);
+    assert!(
+        home.is_dir(),
+        "Drop must retain state when target quiescence is unknown"
+    );
     Ok(())
 }
 
@@ -6479,6 +8265,7 @@ fn environment_preflight_classifies_static_blockers_without_launching_probes() {
         let (result, failure, timed_out) = evaluate_environment_requirement(
             &requirement,
             ExternalAgentInvocation::CodexSupervisor,
+            false,
             Path::new("/workspace"),
             Duration::from_secs(1),
             &cancellation,
@@ -6505,6 +8292,7 @@ fn environment_preflight_classifies_static_blockers_without_launching_probes() {
     let (result, failure, _) = evaluate_environment_requirement(
         &disabled_network,
         ExternalAgentInvocation::CodexSupervisor,
+        false,
         Path::new("/workspace"),
         Duration::from_secs(1),
         &cancellation,
@@ -6523,6 +8311,151 @@ fn environment_preflight_classifies_static_blockers_without_launching_probes() {
         failure.map(|failure| failure.category),
         Some(EnvironmentFailureCategory::SandboxUnavailable)
     );
+}
+
+#[test]
+fn environment_preflight_uses_selected_codex_network_permission() {
+    let base = ExternalAgentCommand::codex(
+        "codex",
+        "/workspace",
+        "/run/prompt.md",
+        "/run/events.jsonl",
+        "/run/report.json",
+        Duration::from_secs(1),
+    );
+    assert!(!base.codex_development_network_enabled);
+    let profile =
+        SideEffectConfinementProfile::ExternalCodex(ExternalCodexProfile::read_only("/workspace"));
+    for invocation in [
+        ExternalAgentInvocation::CodexSupervisor,
+        ExternalAgentInvocation::CodexConsultant,
+    ] {
+        for enabled in [false, true] {
+            let mut command = if enabled {
+                base.clone().with_development_codex_network(true)
+            } else {
+                base.clone()
+            };
+            command.invocation = invocation;
+            for access in [
+                EnvironmentNetworkAccess::Disabled,
+                EnvironmentNetworkAccess::Enabled,
+            ] {
+                let requires_network = access == EnvironmentNetworkAccess::Enabled;
+                let requirement = EnvironmentRequirement::network(access);
+                let mut process_evidence = EnvironmentPreflightProcessEvidence::default();
+                let (result, failure, timed_out) = evaluate_environment_requirement(
+                    &requirement,
+                    command.invocation,
+                    command.codex_development_network_enabled,
+                    &command.cwd,
+                    command.timeout,
+                    &ProcessCancellation::new(),
+                    &BTreeMap::new(),
+                    &profile,
+                    None,
+                    None,
+                    Some(EnvironmentVersion::new(0, 162, 0)),
+                    Some(SideEffectConfinementProfileKind::ExternalCodex),
+                    None,
+                    None,
+                    &mut process_evidence,
+                );
+                assert_eq!(result.requirement, requirement);
+                assert_eq!(
+                    result.observation,
+                    Some(EnvironmentPreflightObservation::Network { enabled })
+                );
+                if enabled == requires_network {
+                    assert_eq!(result.status, EnvironmentPreflightStatus::Satisfied);
+                    assert!(failure.is_none());
+                } else {
+                    assert_eq!(result.status, EnvironmentPreflightStatus::Blocked);
+                    let failure = failure.expect("conflicting network requirement must block");
+                    assert_eq!(failure.requirement, Some(requirement));
+                    assert_eq!(
+                        failure.category,
+                        if enabled {
+                            EnvironmentFailureCategory::SandboxUnavailable
+                        } else {
+                            EnvironmentFailureCategory::NetworkForbidden
+                        }
+                    );
+                }
+                assert!(!timed_out);
+                assert!(!process_evidence.started);
+                assert!(!process_evidence.unconfirmed_child);
+            }
+        }
+    }
+}
+
+#[test]
+fn environment_preflight_codex_network_opt_in_requires_matching_verified_profile() {
+    let profile =
+        SideEffectConfinementProfile::ExternalCodex(ExternalCodexProfile::read_only("/workspace"));
+    let wrong_profile = SideEffectConfinementProfile::StrictOfflineWorkspace(
+        StrictOfflineWorkspaceProfile::read_only("/workspace"),
+    );
+    for (invocation, selected_profile, verified_confinement) in [
+        (ExternalAgentInvocation::CodexSupervisor, &profile, None),
+        (
+            ExternalAgentInvocation::CodexSupervisor,
+            &profile,
+            Some(SideEffectConfinementProfileKind::ExternalGrok),
+        ),
+        (
+            ExternalAgentInvocation::CodexSupervisor,
+            &wrong_profile,
+            Some(SideEffectConfinementProfileKind::ExternalCodex),
+        ),
+        (
+            ExternalAgentInvocation::Grok,
+            &profile,
+            Some(SideEffectConfinementProfileKind::ExternalCodex),
+        ),
+    ] {
+        for access in [
+            EnvironmentNetworkAccess::Disabled,
+            EnvironmentNetworkAccess::Enabled,
+        ] {
+            let requires_network = access == EnvironmentNetworkAccess::Enabled;
+            let requirement = EnvironmentRequirement::network(access);
+            let mut process_evidence = EnvironmentPreflightProcessEvidence::default();
+            let (result, failure, timed_out) = evaluate_environment_requirement(
+                &requirement,
+                invocation,
+                true,
+                Path::new("/workspace"),
+                Duration::from_secs(1),
+                &ProcessCancellation::new(),
+                &BTreeMap::new(),
+                selected_profile,
+                None,
+                None,
+                Some(EnvironmentVersion::new(0, 162, 0)),
+                verified_confinement,
+                None,
+                None,
+                &mut process_evidence,
+            );
+            assert_eq!(result.status, EnvironmentPreflightStatus::Blocked);
+            assert_eq!(result.observation, None);
+            assert_eq!(
+                failure
+                    .expect("unverified or mismatched profile must block")
+                    .category,
+                if requires_network {
+                    EnvironmentFailureCategory::NetworkForbidden
+                } else {
+                    EnvironmentFailureCategory::SandboxUnavailable
+                }
+            );
+            assert!(!timed_out);
+            assert!(!process_evidence.started);
+            assert!(!process_evidence.unconfirmed_child);
+        }
+    }
 }
 
 #[test]
@@ -6579,11 +8512,11 @@ fn supervisor_argv_enables_multi_agent_without_ephemeral() {
             "-c",
             "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
             "-c",
-            "shell_environment_policy.inherit=\"core\"",
+            "shell_environment_policy.inherit=\"all\"",
             "-c",
             "shell_environment_policy.ignore_default_excludes=false",
             "-c",
-            "shell_environment_policy.include_only=[\"PATH\"]",
+            "shell_environment_policy.include_only=[\"HOME\",\"PATH\",\"TMPDIR\"]",
             "-c",
             "web_search=\"disabled\"",
             "--disable",
@@ -7142,6 +9075,7 @@ while True:
         break
 "#;
 
+#[cfg(unix)]
 const MANAGED_GROK_ACP_SCHEMA: &str = r#"{"type":"object","required":["accepted","path"],"properties":{"accepted":{"type":"boolean"},"path":{"type":"string"}}}"#;
 
 fn write_fake_grok_acp_stdio_provider(workspace: &Path, mode: &str) -> Result<PathBuf> {
@@ -7268,6 +9202,7 @@ fn cursor_client_selection_is_not_actual_provider_identity() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_run_external_agent_parent_evidence() -> Result<()> {
     use crate::process_runner::ProcessTreeEvidence;
@@ -7325,6 +9260,7 @@ fn nonpublishable_managed_child_grok_acp_stdio_run_external_agent_parent_evidenc
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_incomplete_usage_not_complete() -> Result<()> {
     use crate::runtime_adapter::grok::GrokAcpNativeCostEquivalent;
@@ -7348,6 +9284,7 @@ fn nonpublishable_managed_child_grok_acp_stdio_incomplete_usage_not_complete() -
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_managed_child_grok_acp_stdio_permission_escalation_refused() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -7629,6 +9566,7 @@ fn record_verified_acp_publication(
         CompletedTargetStaging {
             output: &mut staged_output,
             codex_home: None,
+            vibe_export: None,
         },
         &mut output_reservation,
         &mut json_log_reservation,
@@ -9786,6 +11724,7 @@ fn grok_stream_usage_evidence_persists_through_completed_target_and_external_run
             CompletedTargetStaging {
                 output: &mut staged_output,
                 codex_home: None,
+                vibe_export: None,
             },
             &mut output_reservation,
             &mut json_log_reservation,
@@ -10345,6 +12284,7 @@ fn grok_runtime_boundary_uses_prompt_file_and_validates_terminal_stream_output()
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn grok_prompt_file_is_an_exact_read_only_sandbox_input() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -10493,6 +12433,7 @@ fn assert_grok_configuration_preflight(
     let (result, failure, timed_out) = evaluate_environment_requirement(
         &grok_auth_environment_requirement(),
         ExternalAgentInvocation::Grok,
+        false,
         Path::new("/workspace"),
         Duration::from_secs(1),
         &ProcessCancellation::new(),
@@ -10708,7 +12649,7 @@ fn grok_live_launch_profile_binds_exact_credentials_and_normalized_home() -> Res
         ExternalAgentInvocation::Grok,
         "LANG"
     ));
-    assert!(runtime_environment_passthrough_allowed(
+    assert!(!runtime_environment_passthrough_allowed(
         ExternalAgentInvocation::CodexSupervisor,
         "HOME"
     ));
@@ -10918,9 +12859,9 @@ fn codex_app_server_argv_preserves_the_external_codex_ceiling() {
             "default_permissions=\"maco_external_codex\"",
             "permissions.maco_external_codex.network={enabled=false}",
             "permissions.maco_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"write\"},\"/run\"=\"write\"}",
-            "shell_environment_policy.inherit=\"core\"",
+            "shell_environment_policy.inherit=\"all\"",
             "shell_environment_policy.ignore_default_excludes=false",
-            "shell_environment_policy.include_only=[\"PATH\"]",
+            "shell_environment_policy.include_only=[\"HOME\",\"PATH\",\"TMPDIR\"]",
             "web_search=\"disabled\"",
             "project_doc_max_bytes=0",
         ] {
@@ -10942,6 +12883,98 @@ fn codex_app_server_argv_preserves_the_external_codex_ceiling() {
         .any(|arguments| arguments == ["--enable", "multi_agent"]));
 }
 
+#[test]
+fn development_codex_network_changes_only_the_named_profile_network() -> Result<()> {
+    let base = ExternalAgentCommand::codex(
+        "codex",
+        "/workspace",
+        "/run/prompt.md",
+        "/run/events.jsonl",
+        "/run/report.json",
+        Duration::from_secs(1),
+    )
+    .with_codex_native_delegation_disabled();
+    let identity = ExternalProgramIdentity {
+        length: 0,
+        modified: None,
+        sha256: "fixture".to_string(),
+        #[cfg(unix)]
+        device: 0,
+        #[cfg(unix)]
+        inode: 0,
+    };
+    for access in [WorkspaceAccess::ReadOnly, WorkspaceAccess::ReadWrite] {
+        let command = base.clone().with_workspace_access(access);
+        let controls = ProtectedWorktreeControls {
+            writable_artifact_root: Some(PathBuf::from("/run")),
+            ..ProtectedWorktreeControls::default()
+        };
+        let enabled = command.clone().with_development_codex_network(true);
+        let bound = WorktreeConfinementSnapshot::from_command(&command, true);
+        assert!(!bound.matches_command(&enabled, true));
+        for (before, after) in [
+            (
+                codex_app_server_argv(&command, &controls),
+                codex_app_server_argv(&enabled, &controls),
+            ),
+            (
+                command_argv_with_controls_and_service_tier_input(&command, &controls, None)?,
+                command_argv_with_controls_and_service_tier_input(&enabled, &controls, None)?,
+            ),
+        ] {
+            let disabled =
+                OsString::from("permissions.maco_external_codex.network={enabled=false}");
+            let opt_in = OsString::from("permissions.maco_external_codex.network={enabled=true}");
+            assert_eq!(before.iter().filter(|arg| **arg == disabled).count(), 1);
+            let expected = before
+                .iter()
+                .map(|arg| {
+                    if *arg == disabled {
+                        opt_in.clone()
+                    } else {
+                        arg.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(after, expected);
+            let before_digest = argv_digest(&before)?;
+            let after_digest = argv_digest(&after)?;
+            assert_ne!(before_digest, after_digest);
+            let evidence =
+                codex_permission_evidence((0, 162, 0), &command, &before_digest, &identity);
+            assert!(!evidence.network_enabled);
+            let enabled_evidence =
+                codex_permission_evidence((0, 162, 0), &enabled, &after_digest, &identity);
+            assert!(enabled_evidence.network_enabled);
+            assert_eq!(
+                enabled_evidence,
+                CodexPermissionEvidence {
+                    network_enabled: true,
+                    argv_digest: after_digest,
+                    ..evidence
+                }
+            );
+            assert_eq!(
+                before,
+                if before[0] == OsStr::new("app-server") {
+                    codex_app_server_argv(
+                        &enabled.clone().with_development_codex_network(false),
+                        &controls,
+                    )
+                } else {
+                    command_argv_with_controls_and_service_tier_input(
+                        &enabled.clone().with_development_codex_network(false),
+                        &controls,
+                        None,
+                    )?
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn app_server_capability_uses_the_existing_external_codex_profile() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -11235,6 +13268,7 @@ fn verified_nonzero_target_retains_permission_and_containment_evidence() -> Resu
         CompletedTargetStaging {
             output: &mut staged_output,
             codex_home: None,
+            vibe_export: None,
         },
         &mut output_reservation,
         &mut json_log_reservation,
@@ -11575,10 +13609,16 @@ fn explicit_custom_cannot_construct_provider_network_profile() {
 #[test]
 fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<()> {
     let temp = tempfile::tempdir()?;
+    let temp_root = fs::canonicalize(temp.path())?;
     for missing in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
         let workspace = temp.path().join(missing.trim_start_matches('.'));
         create_mandatory_control_roots(&workspace)?;
-        fs::remove_dir(workspace.join(missing))?;
+        let control = workspace.join(missing);
+        let metadata = fs::symlink_metadata(&control)?;
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        let control = fs::canonicalize(control)?;
+        assert!(control.starts_with(&temp_root) && control != temp_root);
+        fs::remove_dir_all(control)?;
 
         let error = protected_worktree_controls_for(&workspace, &[])
             .expect_err("missing mandatory control must fail closed");
@@ -11599,6 +13639,7 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -11734,18 +13775,11 @@ fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn protected_worktree_controls_use_exact_descendant_exceptions() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    fs::write(
-        workspace.join(".git"),
-        "gitdir: ../primary/.git/worktrees/child\n",
-    )?;
-    for root in [".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
+    let workspace = create_linked_control_roots(temp.path())?;
     fs::create_dir(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/worker.md"), "worker policy\n")?;
     for file in POLICY_CONTROL_FILES {
@@ -12098,10 +14132,7 @@ fn absent_policy_exception_rejects_symlinked_parent_and_workspace() -> Result<()
 fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    fs::create_dir(&workspace)?;
-    for root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
+    create_mandatory_control_roots(&workspace)?;
     fs::create_dir(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/policy.md"), "policy\n")?;
     fs::write(workspace.join(".gitignore"), "target\n")?;
@@ -12198,7 +14229,7 @@ fn structured_failed_command_denials_are_typed_deduplicated_and_redacted() -> Re
         workspace.join("incoming/report.json"),
         Duration::from_secs(1),
     );
-    let controls = protected_worktree_controls(&command)?;
+    let controls = protected_worktree_controls_for(&command.cwd, &[])?;
     let absolute = workspace.join("AGENTS.md");
     let event = serde_json::json!({
         "type": "item.completed",
@@ -12267,17 +14298,9 @@ fn codex_inner_permissions_project_workspace_root_access_exactly() {
 #[test]
 fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let workspace = temp.path().join("workspace");
+    let workspace = create_linked_control_roots(temp.path())?;
     let incoming = temp.path().join("incoming");
-    fs::create_dir(&workspace)?;
     fs::create_dir(&incoming)?;
-    fs::write(
-        workspace.join(".git"),
-        "gitdir: ../primary/.git/worktrees/child\n",
-    )?;
-    for root in [".maco", ".maco-cache", ".codex", ".agents"] {
-        fs::create_dir(workspace.join(root))?;
-    }
     let exception = PathBuf::from(".agents/policy-portable.md");
     fs::write(workspace.join(&exception), "policy\n")?;
     fs::write(workspace.join(".gitattributes"), "* text=auto\n")?;
@@ -12885,6 +14908,44 @@ fn outer_denial_evidence_uses_only_typed_process_errors() {
     ));
 }
 
+#[test]
+fn external_profile_without_git_exposes_only_the_designated_incoming_root() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let trusted = temp.path().join("trusted");
+    let incoming = temp.path().join("incoming");
+    for root in [&workspace, &trusted, &incoming] {
+        fs::create_dir(root)?;
+    }
+    let command = ExternalAgentCommand::codex(
+        workspace.join("codex"),
+        &workspace,
+        trusted.join("prompt.md"),
+        trusted.join("events.jsonl"),
+        incoming.join("report.json"),
+        Duration::from_secs(1),
+    );
+    let controls = ProtectedWorktreeControls {
+        writable_artifact_root: Some(incoming.clone()),
+        ..ProtectedWorktreeControls::default()
+    };
+    let SideEffectConfinementProfile::ExternalCodex(profile) = external_side_effect_profile(
+        &command,
+        &workspace.join("codex"),
+        ExternalProgramTrust::TrustedSystemCodex,
+        &controls,
+    )?
+    else {
+        bail!("expected external Codex profile");
+    };
+    assert_eq!(profile.writable_artifact_roots(), &[incoming]);
+    assert!(profile.visible_read_write_roots().is_empty());
+    assert!(profile.visible_read_write_files().is_empty());
+    assert!(!profile.visible_read_only_roots().contains(&trusted));
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn external_profile_exposes_only_incoming_output_root_as_writable() -> Result<()> {
     #[cfg(unix)]
@@ -14773,8 +16834,10 @@ mod managed_worker_live_budget {
         codex_app_server::AppServerTurn {
             cwd: "/workspace".into(),
             permission_profile: "maco_external_codex".into(),
+            approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
             prompt: "effective Worker prompt including the bound helper appendix".into(),
             model: Some("gpt-5.6-sol".into()),
+            refresh_account: false,
             minimum_effort: None,
             output_schema: None,
         }
@@ -14783,7 +16846,7 @@ mod managed_worker_live_budget {
     fn prefix() -> Vec<serde_json::Value> {
         vec![
             serde_json::json!({"id":1,"result":{}}),
-            serde_json::json!({"id":2,"result":{"thread":{"id":"worker-thread"},"model":"gpt-5.6-sol","reasoningEffort":"high","approvalPolicy":"on-request","approvalsReviewer":"user","activePermissionProfile":{"id":"maco_external_codex"},"cwd":"/workspace"}}),
+            serde_json::json!({"id":2,"result":{"thread":{"id":"worker-thread"},"model":"gpt-5.6-sol","reasoningEffort":"high","approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"maco_external_codex"},"cwd":"/workspace"}}),
             serde_json::json!({"id":3,"result":{"turn":{"id":"worker-turn","status":"inProgress"}}}),
             serde_json::json!({"method":"turn/started","params":{"threadId":"worker-thread","turn":{"id":"worker-turn","status":"inProgress"}}}),
         ]
@@ -14818,6 +16881,52 @@ mod managed_worker_live_budget {
         messages.push(serde_json::json!({"method":"item/completed","params":{"threadId":"worker-thread","turnId":"worker-turn","item":{"id":"report","type":"agentMessage","text":"{\"summary\":\"native edit\"}"}}}));
         messages.push(terminal());
         messages
+    }
+
+    #[test]
+    fn managed_worker_approval_policy_forces_never_for_thread_and_turn() {
+        let mut transport = Transport::new(complete_messages());
+        let requested_turn = turn();
+        assert_eq!(
+            requested_turn.approval_policy,
+            codex_app_server::AppServerApprovalPolicy::OnRequest
+        );
+        let outcome = run_managed_worker_app_server_turn(
+            &mut transport,
+            &requested_turn,
+            &command(),
+            &ProcessCancellation::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            codex_app_server::TurnTerminalStatus::Completed
+        );
+        for method in ["thread/start", "turn/start"] {
+            let sent = transport
+                .sent
+                .iter()
+                .find(|v| v["method"] == method)
+                .unwrap();
+            assert_eq!(sent["params"]["approvalPolicy"], "never");
+            assert_eq!(sent["params"]["approvalsReviewer"], "user");
+            assert_eq!(sent["params"]["permissions"], "maco_external_codex");
+        }
+    }
+
+    #[test]
+    fn managed_worker_approval_policy_rejects_on_request_echo() {
+        let mut messages = complete_messages();
+        messages[1]["result"]["approvalPolicy"] = serde_json::json!("on-request");
+        let mut transport = Transport::new(messages);
+        let cancellation = ProcessCancellation::new();
+        let error =
+            run_managed_worker_app_server_turn(&mut transport, &turn(), &command(), &cancellation)
+                .unwrap_err();
+        assert!(error.contains("thread/start"), "{error}");
+        assert!(error.contains("outside the requested ceiling"), "{error}");
+        assert!(cancellation.is_cancelled());
+        assert!(!transport.sent.iter().any(|v| v["method"] == "turn/start"));
     }
 
     fn reserve(ledger: &RunBudgetLedger) -> crate::supervise_budget::BudgetReservation {
@@ -15838,6 +17947,43 @@ fn selected_merge_wire_flags_cannot_restore_private_completion() -> Result<()> {
 }
 
 #[test]
+fn a_likely_oom_kill_in_the_process_error_is_a_typed_environment_failure() -> Result<()> {
+    let spec = ExternalAgentCommand::codex(
+        "codex",
+        "/workspace",
+        "prompt",
+        "log",
+        "output",
+        Duration::from_secs(1),
+    );
+    let detail = format!(
+        "external agent {}: memory.events oom_kill of /sys/fs/cgroup/app.slice rose from 34 to 35 while systemd containment unit maco-process-1-2.service ran (the slice counter also counts other units)",
+        crate::process_runner::OOM_KILL_FAILURE_MARKER
+    );
+    let mut report = failed_external_run(&spec, Instant::now(), vec![], false, detail.clone());
+    retain_oom_kill_failure(&mut report);
+    retain_oom_kill_failure(&mut report);
+    assert_eq!(report.environment_failures().len(), 1);
+    let failure = &report.environment_failures()[0];
+    assert_eq!(failure.category, EnvironmentFailureCategory::OomKilled);
+    assert_eq!(serde_json::to_value(failure.category)?, "oom_killed");
+    assert_eq!(failure.summary, detail);
+    assert!(!failure.remediation.is_empty());
+    assert_eq!(report.error.as_deref(), Some(detail.as_str()));
+    assert!(!report.succeeded());
+    let mut unrelated = failed_external_run(
+        &spec,
+        Instant::now(),
+        vec![],
+        false,
+        "external agent exited with status 1".to_string(),
+    );
+    retain_oom_kill_failure(&mut unrelated);
+    assert!(unrelated.environment_failures().is_empty());
+    Ok(())
+}
+
+#[test]
 fn grok_native_transport_failure_is_environment_and_timeout_alone_stays_unknown() -> Result<()> {
     let spec = ExternalAgentCommand::codex(
         "codex",
@@ -16134,6 +18280,108 @@ fn q714_configured_git_attribution_proceeds_after_typed_refusal() -> Result<()> 
         "approved-fixture@example.invalid"
     );
     verify_managed_git_boundary_after_launch(&metadata)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn static_preflight_passes_then_launch_still_refuses_missing_attribution() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (primary, child, common, _child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    clear_group_world_write(&primary)?;
+    clear_group_world_write(&common)?;
+    assert!(
+        static_repository_conditions(&primary)?.is_empty(),
+        "configured fixture passes static preflight"
+    );
+    let mut local = git2::Config::open(&common.join("config"))?;
+    for key in ["user.name", "user.email"] {
+        let _ = local.remove(key);
+    }
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming)?;
+    let command = crate::supervise::configure_assignment_phase_command_for_test(
+        managed_git_command(&child, &incoming),
+        crate::supervise::AssignmentPhase::Execution,
+        &[PathBuf::from("RELEASE_NOTES.md")],
+    )?;
+    let error = protected_worktree_controls(&command)
+        .err()
+        .context("launch must still refuse missing attribution")?;
+    let message = error.to_string();
+    assert!(message.contains("user.name"), "{message}");
+    assert!(message.contains("user.email"), "{message}");
+    assert!(
+        !message.contains("retained from a prior run is stale"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Preserve the repository attribution and hook policy"),
+        "{message}"
+    );
+    let findings = static_repository_conditions(&primary)?;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].message.contains("user.name"),
+        "{}",
+        findings[0].message
+    );
+    assert!(
+        findings[0]
+            .message
+            .contains("Preserve the repository attribution and hook policy"),
+        "{}",
+        findings[0].message
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn static_preflight_names_stale_retained_config_and_launch_keeps_its_message() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (primary, child, common, child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    clear_group_world_write(&primary)?;
+    clear_group_world_write(&common)?;
+    assert!(static_repository_conditions(&primary)?.is_empty());
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming)?;
+    let command = crate::supervise::configure_assignment_phase_command_for_test(
+        managed_git_command(&child, &incoming),
+        crate::supervise::AssignmentPhase::Execution,
+        &[PathBuf::from("RELEASE_NOTES.md")],
+    )?;
+    let controls = protected_worktree_controls(&command)?;
+    let metadata = controls.managed_git.context("configured managed Git")?;
+    fs::write(
+        metadata.private_git_dir.join("config"),
+        b"not-the-fixed-policy\n",
+    )?;
+    let launch_error = protected_worktree_controls(&command)
+        .err()
+        .context("launch must still refuse a changed private Git config")?;
+    let launch_message = launch_error.to_string();
+    assert!(
+        launch_message.contains("managed child private Git config changed from its fixed policy"),
+        "{launch_message}"
+    );
+    assert!(
+        !launch_message.contains("retained from a prior run is stale"),
+        "{launch_message}"
+    );
+    let findings = static_repository_conditions(&primary)?;
+    assert!(
+        findings.iter().any(|finding| {
+            finding.message.contains("changed from its fixed policy")
+                && finding
+                    .message
+                    .contains("retained from a prior run is stale")
+                && finding.message.contains(MANAGED_CHILD_PRIVATE_GIT_DIR)
+        }),
+        "{findings:?}"
+    );
+    assert!(child_git_dir.join(MANAGED_CHILD_PRIVATE_GIT_DIR).exists());
+    let _ = common;
     Ok(())
 }
 

@@ -39,6 +39,18 @@ jobs:
       - name: Run repository portability unit tests
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 
+      - name: Run Python workbench service regressions on Linux disk
+        env:
+          TMPDIR: ${{ runner.temp }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          WORKBENCH_TEST_MACO: ""
+          WORKBENCH_TEST_PUBLIC_ISSUE: ""
+          WORKBENCH_QUESTIONS_LIVE_CONFIG: ""
+        run: >-
+          python3 -m unittest -v
+          scripts.tests.test_workbench_session scripts.tests.test_workbench_actions
+          scripts.tests.test_workbench_issues scripts.tests.test_workbench_questions
+
       - name: Run Linux library shard partition unit tests
         run: python3 -m unittest discover -s .github/scripts -p test_linux_ci_library_shards.py
 
@@ -56,7 +68,7 @@ jobs:
           persist-credentials: false
 
       - name: Install supported Node runtime
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: scope-ui/package.json
           package-manager-cache: false
@@ -75,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [autopilot, supervise-core, supervise-bound, supervise-decomposition, supervise-parent, supervise-nested, supervise-fixtures, supervise-fixtures-budget, supervise-fixtures-licensed, supervise-fixtures-runtime, external-agent, worktree, rest]
+        shard: [autopilot, supervise-core, supervise-bound, supervise-decomposition, supervise-parent, supervise-nested-driver, supervise-nested, supervise-fixtures, supervise-fixtures-budget, supervise-fixtures-licensed, supervise-fixtures-runtime, external-agent, external-agent-journal, worktree, rest]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -196,8 +208,14 @@ jobs:
               assert 0 < meta.st_size <= limit
           manifest_path = maco / "share/maco/source-manifest.json"
           declaration_path = maco / "share/maco/main-helper.json"
-          for path in (manifest_path, declaration_path, maco / "source-manifest.json"):
+          mars_declaration_path = maco / "share/maco/mars-helper.json"
+          for path in (manifest_path, declaration_path, mars_declaration_path, maco / "source-manifest.json"):
               protected_file(path, 1024 * 1024)
+          primary = maco / "bin/mars"
+          protected_file(primary, 256 * 1024 * 1024)
+          assert primary.stat().st_mode & 0o111
+          with primary.open("rb") as source:
+              assert source.read(4) == b"\x7fELF"
           binary = maco / "bin/maco"
           protected_file(binary, 256 * 1024 * 1024)
           assert binary.stat().st_mode & 0o111
@@ -211,6 +229,13 @@ jobs:
               "binary_sha256": expected["binary_sha256"],
               "source_manifest_sha256": expected["source_manifest_sha256"],
               "main_entry_sha256": expected["main_entry_sha256"],
+          }
+          mars_entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
+          assert json.loads(mars_declaration_path.read_text()) == {
+              "schema": "maco-source-bound-mars-helper-v1",
+              "binary_sha256": digest(maco / "bin/mars"),
+              "source_manifest_sha256": expected["source_manifest_sha256"],
+              "main_entry_sha256": mars_entry_sha,
           }
           manifest = json.loads(manifest_path.read_text())
           assert manifest["schema_version"] == 1
@@ -478,8 +503,14 @@ jobs:
               assert 0 < meta.st_size <= limit
           manifest_path = maco / "share/maco/source-manifest.json"
           declaration_path = maco / "share/maco/main-helper.json"
-          for path in (manifest_path, declaration_path, maco / "source-manifest.json"):
+          mars_declaration_path = maco / "share/maco/mars-helper.json"
+          for path in (manifest_path, declaration_path, mars_declaration_path, maco / "source-manifest.json"):
               protected_file(path, 1024 * 1024)
+          primary = maco / "bin/mars"
+          protected_file(primary, 256 * 1024 * 1024)
+          assert primary.stat().st_mode & 0o111
+          with primary.open("rb") as source:
+              assert source.read(4) == b"\x7fELF"
           binary = maco / "bin/maco"
           protected_file(binary, 256 * 1024 * 1024)
           assert binary.stat().st_mode & 0o111
@@ -493,6 +524,13 @@ jobs:
               "binary_sha256": expected["binary_sha256"],
               "source_manifest_sha256": expected["source_manifest_sha256"],
               "main_entry_sha256": expected["main_entry_sha256"],
+          }
+          mars_entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
+          assert json.loads(mars_declaration_path.read_text()) == {
+              "schema": "maco-source-bound-mars-helper-v1",
+              "binary_sha256": digest(maco / "bin/mars"),
+              "source_manifest_sha256": expected["source_manifest_sha256"],
+              "main_entry_sha256": mars_entry_sha,
           }
           manifest = json.loads(manifest_path.read_text())
           assert manifest["schema_version"] == 1

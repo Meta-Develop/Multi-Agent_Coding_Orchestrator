@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import unittest
 from pathlib import Path
 
@@ -26,8 +27,9 @@ class LinuxCiLibraryShardTests(unittest.TestCase):
         self.assertEqual(
             self.shards.SHARDS,
             ("autopilot", "supervise-core", "supervise-bound", "supervise-decomposition", "supervise-parent",
-             "supervise-nested", "supervise-fixtures", "supervise-fixtures-budget",
-             "supervise-fixtures-licensed", "supervise-fixtures-runtime", "external-agent", "worktree", "rest"),
+             "supervise-nested-driver", "supervise-nested", "supervise-fixtures", "supervise-fixtures-budget",
+             "supervise-fixtures-licensed", "supervise-fixtures-runtime", "external-agent", "external-agent-journal",
+             "worktree", "rest"),
         )
 
     def test_mixed_inventory_disjoint_complete_union(self) -> None:
@@ -58,9 +60,19 @@ class LinuxCiLibraryShardTests(unittest.TestCase):
             "supervise::assignment_execution::decomposition_tests::new",
             "supervise::assignment_execution::managed_parent_controller_tests::new",
             "supervise::assignment_execution::nested_worker::new",
+            "supervise::assignment_execution::nested_driver_tests::new",
+            "supervise::assignment_execution::worker_dispatch_limits_tests::new",
+            "supervise::assignment_execution::isolated_worker_evidence_tests::new",
+            "supervise::assignment_execution::messaging_ipc_tests::new",
+            "supervise::assignment_execution::managed_parent_process_tests::new",
+            "supervise::assignment_execution::future_nested::new",
             "supervise::assignment_execution::attached_parent_capture_tests::new",
             "supervise::assignment_execution::bound_parent_turn_tests::new",
             "external_agent::new", "worktree::new", "future_module::new",
+            "external_agent::vibe_tests::new",
+            "external_agent::grok_worker_journal_binding_tests::new",
+            "external_agent::worker_journal_append_binding_tests::new",
+            "external_agent::vibe_testsx::lookalike",
             "future::external_agent::lookalike", "worktree_extra::lookalike",
         ]
         inventory = sorted(set(inventory))
@@ -70,9 +82,19 @@ class LinuxCiLibraryShardTests(unittest.TestCase):
                           and not n.startswith("supervise::tests::"))
         old_rest = sorted(n for n in inventory if not n.startswith(("autopilot::", "supervise::")))
         self.assertEqual(sorted(n for key in ("supervise-core", "supervise-bound", "supervise-decomposition",
-                                              "supervise-parent", "supervise-nested")
+                                              "supervise-parent", "supervise-nested-driver", "supervise-nested")
                                 for n in parts[key]), old_core)
-        self.assertEqual(sorted(n for key in ("external-agent", "worktree", "rest")
+        for prefix in self.shards.NESTED_DRIVER_PREFIXES:
+            self.assertIn(f"{prefix}new", parts["supervise-nested-driver"])
+        self.assertIn("supervise::assignment_execution::managed_parent_process_tests::new", parts["supervise-nested"])
+        self.assertIn("supervise::assignment_execution::nested_worker::new", parts["supervise-nested"])
+        self.assertIn("supervise::assignment_execution::future_nested::new", parts["supervise-nested"])
+        for prefix in self.shards.EXTERNAL_AGENT_JOURNAL_PREFIXES:
+            self.assertIn(f"{prefix}new", parts["external-agent-journal"])
+        self.assertIn("external_agent::new", parts["external-agent"])
+        self.assertIn("external_agent::vibe_testsx::lookalike", parts["external-agent"])
+        self.assertIn("future::external_agent::lookalike", parts["rest"])
+        self.assertEqual(sorted(n for key in ("external-agent", "external-agent-journal", "worktree", "rest")
                                 for n in parts[key]), old_rest)
         flattened = [n for group in parts.values() for n in group]
         self.assertEqual(sorted(flattened), inventory)
@@ -179,6 +201,23 @@ class LinuxCiLibraryShardTests(unittest.TestCase):
             ),
         )
         self.assertNotIn("supervise", self.shards.SAFETY_PREFLIGHTS)
+
+    def test_testing_doc_rows_name_every_fixture_module(self) -> None:
+        testing = Path(__file__).resolve().parents[2] / "docs" / "TESTING.md"
+        rows = {}
+        for line in testing.read_text(encoding="utf-8").splitlines():
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) != 2 or not cells[1].startswith("`lib "):
+                continue
+            shard = cells[1].strip("`")[len("lib "):]
+            modules = {
+                token.rsplit("::", 1)[-1] for token in re.findall(r"`([^`]+)`", cells[0])
+            }
+            rows.setdefault(shard, set()).update(modules)
+        for module, shard in self.shards.FIXTURE_MODULE_SHARDS.items():
+            with self.subTest(module=module, shard=shard):
+                self.assertIn(shard, rows)
+                self.assertIn(module, rows[shard])
 
 
 if __name__ == "__main__":

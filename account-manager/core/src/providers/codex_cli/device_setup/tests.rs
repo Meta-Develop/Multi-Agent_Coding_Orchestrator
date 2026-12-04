@@ -3,6 +3,55 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 
 const AUTH: &[u8] = br#"{"tokens":{"access_token":"FAKE-vendor-token"},"OPENAI_API_KEY":null}"#;
 
+#[test]
+fn standalone_and_shared_refresh_refuse_a_legacy_supervisor_between_children() {
+    let fixture = Fixture::new();
+    let account = fixture.prepare("work");
+    fixture.seed_auth(&account);
+    fixture.complete(&account).unwrap();
+    let data = fixture.adapter.required_data_dir().unwrap();
+    let repo = data.parent().unwrap();
+    let lifecycle = crate::account_authority::catalog_fence::seed_live_registry(repo);
+    let before = fixture.bytes();
+    let lifecycle_before = fs::read(&lifecycle).unwrap();
+    let home = fixture.adapter.managed_oauth_home(&account).unwrap();
+    let cache = home.join("models_cache.json");
+    fsx::write_atomic(&cache, b"FAKE-unchanged-cache").unwrap();
+
+    // No account-use or new catalog lease is held by this legacy supervisor.
+    assert!(matches!(
+        refresh_managed_catalog(
+            &fixture.adapter,
+            &fixture.registry,
+            "work",
+            &data,
+            repo,
+            false
+        ),
+        Err(Error::AccountAuthorityBusy { .. })
+    ));
+    let args = vec![
+        "--repo".into(),
+        repo.to_str().unwrap().into(),
+        "--data-dir".into(),
+        data.to_str().unwrap().into(),
+        "refresh-models".into(),
+        "work".into(),
+    ];
+    assert_eq!(
+        run(&args),
+        Err("account authority is in use; no selection changed")
+    );
+    assert_eq!(
+        run_trusted(&args),
+        Err("account authority is in use; no selection changed")
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(fs::read(lifecycle).unwrap(), lifecycle_before);
+    assert_eq!(fs::read(cache).unwrap(), b"FAKE-unchanged-cache");
+    assert!(!home.join("models_cache.json.backup").exists());
+}
+
 fn no_login(_: &Path) -> io::Result<i32> {
     panic!("setup must never run login")
 }
@@ -477,4 +526,305 @@ fn completion_preserves_vendor_file_mode_and_rejects_nonregular_or_oversized_aut
         0o644
     );
     assert_eq!(fs::read(&auth).unwrap(), AUTH);
+}
+
+fn install_program(path: &std::path::Path, body: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(path, body).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn catalog_vendor_holds_the_account_use_lease() {
+    let fixture = Fixture::new();
+    let account = fixture.prepare("work");
+    fixture.seed_auth(&account);
+    fixture.complete(&account).unwrap();
+    let before = fixture.bytes();
+    let started = fixture._root.path().join("started");
+    let release = fixture._root.path().join("release");
+    let program = fixture._root.path().join("bin/codex");
+    install_program(
+        &program,
+        &format!(
+            "#!/bin/sh\n: > '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nexit 0\n",
+            started.display(),
+            release.display()
+        ),
+    );
+    let registry =
+        crate::account_authority::StoredAccountRegistry::new(fixture.registry.metadata_path());
+    let denied = std::thread::scope(|scope| {
+        let started = started.clone();
+        let release = release.clone();
+        let waiter = scope.spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !started.exists() {
+                assert!(deadline > std::time::Instant::now(), "vendor did not start");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let denied = registry.begin_delete(PROVIDER_ID, "work");
+            fs::write(&release, b"go").unwrap();
+            denied
+        });
+        let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+        let output = execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+        assert!(output.contains("model metadata is still unobserved"));
+        waiter.join().unwrap()
+    });
+    assert!(matches!(denied, Err(Error::AccountAuthorityBusy { .. })));
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(
+        fixture.registry.account(PROVIDER_ID, "work").unwrap().state,
+        StoredAccountState::Complete
+    );
+    fixture.registry.begin_delete(PROVIDER_ID, "work").unwrap();
+}
+
+#[test]
+fn catalog_with_only_missing_efforts_warns_and_stays_complete() {
+    let fixture = Fixture::new();
+    let account = fixture.prepare("work");
+    fixture.seed_auth(&account);
+    fixture.complete(&account).unwrap();
+    let program = fixture._root.path().join("bin/codex");
+    install_program(
+        &program,
+        "#!/bin/sh\numask 077\ncat > \"$CODEX_HOME/models_cache.json\" <<'EOF'\n{\"models\":[{\"slug\":\"gpt-a\"},{\"slug\":\"gpt-b\"}]}\nEOF\nexit 0\n",
+    );
+    let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+    let output = execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+    assert!(output.contains("model metadata is still unobserved"));
+    assert!(output.contains("refresh-models work"));
+    assert!(!output.contains("Observed "));
+    let account = fixture.registry.account(PROVIDER_ID, "work").unwrap();
+    assert_eq!(account.state, StoredAccountState::Complete);
+    assert!(account.is_selected);
+    let observation =
+        crate::providers::ProviderAdapter::observe_models_for_account(&fixture.adapter, &account)
+            .unwrap();
+    assert_eq!(
+        observation.outcome,
+        crate::account_authority::ObservationOutcome::Observed
+    );
+    let models = observation.content.unwrap().models;
+    assert_eq!(models.len(), 2);
+    assert!(models.iter().all(|model| model.supported_efforts.is_none()));
+}
+
+const OLD_CACHE: &[u8] = br#"{"fetched_at":"2026-11-01T00:00:00Z","client_version":"0.162.0","models":[{"slug":"gpt-6.2-sol","supported_reasoning_levels":["high"]}]}"#;
+const NEW_CACHE: &str = r#"{"fetched_at":"2026-12-03T00:00:00Z","client_version":"0.200.0","models":[{"slug":"gpt-6.2-sol","supported_reasoning_levels":["xhigh"]},{"slug":"gpt-6.2-astra","supported_reasoning_levels":["xhigh"]}]}"#;
+
+fn complete_with_cache(fixture: &Fixture) -> PathBuf {
+    let account = fixture.prepare("work");
+    fixture.seed_auth(&account);
+    fixture.complete(&account).unwrap();
+    let home = fixture.adapter.managed_oauth_home(&account).unwrap();
+    fsx::write_atomic(&home.join("models_cache.json"), OLD_CACHE).unwrap();
+    home
+}
+
+#[test]
+fn managed_catalog_observation_is_read_only_and_retains_cache_metadata() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let account = fixture.registry.account(PROVIDER_ID, "work").unwrap();
+    let before = fixture.bytes();
+    let cache = home.join("models_cache.json");
+    let modified = fs::metadata(&cache).unwrap().modified().unwrap();
+    let observation =
+        crate::providers::ProviderAdapter::observe_models_for_account(&fixture.adapter, &account)
+            .unwrap();
+    let source = observation.content.unwrap().provenance.unwrap();
+    assert_eq!(source.fetched_at.as_deref(), Some("2026-11-01T00:00:00Z"));
+    assert_eq!(source.client_version.as_deref(), Some("0.162.0"));
+    assert_eq!(fs::read(&cache).unwrap(), OLD_CACHE);
+    assert_eq!(fs::metadata(cache).unwrap().modified().unwrap(), modified);
+    assert!(!home.join("models_cache.json.backup").exists());
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), AUTH);
+    assert_eq!(fixture.bytes(), before);
+}
+
+#[test]
+fn refresh_forces_catalog_only_fetch_and_retains_private_backup() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let before = fixture.bytes();
+    let program = fixture._root.path().join("bin/codex");
+    install_program(&program, &format!(
+        "#!/bin/sh\n[ \"$1 $2\" = 'debug models' ] || exit 7\n[ ! -e \"$CODEX_HOME/models_cache.json\" ] || exit 8\numask 077\nprintf '%s' '{}' > \"$CODEX_HOME/models_cache.json\"\n",
+        NEW_CACHE,
+    ));
+    let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+    let output = execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+    assert!(output.contains("Observed 2 models."));
+    assert_eq!(
+        fs::read(home.join("models_cache.json")).unwrap(),
+        NEW_CACHE.as_bytes()
+    );
+    assert_eq!(
+        fs::read(home.join("models_cache.json.backup")).unwrap(),
+        OLD_CACHE
+    );
+    assert_eq!(
+        fs::metadata(home.join("models_cache.json.backup"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(fixture.bytes(), before);
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), AUTH);
+}
+
+#[test]
+fn failed_or_invalid_refresh_restores_cache_auth_and_registry() {
+    for body in [
+        "printf broken > \"$CODEX_HOME/models_cache.json\"; exit 9",
+        "printf broken > \"$CODEX_HOME/models_cache.json\"; exit 0",
+        "printf '%s' '{\"client_version\":\"bad\",\"models\":[{\"slug\":\"gpt-6.2-sol\"}]}' > \"$CODEX_HOME/models_cache.json\"; exit 0",
+        "exit 0",
+    ] {
+        let fixture = Fixture::new();
+        let home = complete_with_cache(&fixture);
+        fs::set_permissions(
+            home.join("models_cache.json"),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+        let before = fixture.bytes();
+        let program = fixture._root.path().join("bin/codex");
+        install_program(&program, &format!("#!/bin/sh\numask 077\n{body}\n"));
+        let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+        let output = execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+        assert!(output.contains("model metadata is still unobserved"));
+        assert_eq!(fs::read(home.join("models_cache.json")).unwrap(), OLD_CACHE);
+        assert_eq!(
+            fs::metadata(home.join("models_cache.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::read(home.join("models_cache.json.backup")).unwrap(),
+            OLD_CACHE
+        );
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), AUTH);
+        assert_eq!(fixture.bytes(), before);
+    }
+}
+
+#[test]
+fn live_run_or_account_use_refuses_before_vendor_and_preserves_cache() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let data_dir = fixture.adapter.required_data_dir().unwrap();
+    let run = crate::account_authority::ModelCatalogLease::for_supervise(&data_dir).unwrap();
+    assert!(matches!(
+        execute(&fixture.adapter, Action::RefreshModels("work")),
+        Err(Error::AccountAuthorityBusy { .. })
+    ));
+    assert_eq!(fs::read(home.join("models_cache.json")).unwrap(), OLD_CACHE);
+    assert!(!home.join("models_cache.json.backup").exists());
+    drop(run);
+    let (account_use, _) = fixture
+        .registry
+        .acquire_complete_account_use(PROVIDER_ID, "work")
+        .unwrap();
+    assert!(matches!(
+        execute(&fixture.adapter, Action::RefreshModels("work")),
+        Err(Error::AccountAuthorityBusy { .. })
+    ));
+    assert_eq!(fs::read(home.join("models_cache.json")).unwrap(), OLD_CACHE);
+    drop(account_use);
+}
+
+#[test]
+fn unsafe_cache_or_backup_is_refused_without_modifying_target() {
+    for name in ["models_cache.json", "models_cache.json.backup"] {
+        let fixture = Fixture::new();
+        let home = complete_with_cache(&fixture);
+        let path = home.join(name);
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        let target = fixture._root.path().join("external");
+        fs::write(&target, OLD_CACHE).unwrap();
+        symlink(&target, path).unwrap();
+        assert!(execute(&fixture.adapter, Action::RefreshModels("work")).is_err());
+        assert_eq!(fs::read(target).unwrap(), OLD_CACHE);
+    }
+}
+
+#[test]
+fn hard_linked_cache_is_refused_before_backup_or_vendor_mutation() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let external = fixture._root.path().join("external");
+    fs::hard_link(home.join("models_cache.json"), &external).unwrap();
+    assert!(execute(&fixture.adapter, Action::RefreshModels("work")).is_err());
+    assert_eq!(fs::read(external).unwrap(), OLD_CACHE);
+    assert!(!home.join("models_cache.json.backup").exists());
+}
+
+#[test]
+fn missing_vendor_restores_existing_cache_and_preserves_auth() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let output = execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+    assert!(output.contains("model metadata is still unobserved"));
+    assert_eq!(fs::read(home.join("models_cache.json")).unwrap(), OLD_CACHE);
+    assert_eq!(
+        fs::read(home.join("models_cache.json.backup")).unwrap(),
+        OLD_CACHE
+    );
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), AUTH);
+}
+
+#[test]
+fn vendor_symlink_substitution_rolls_back_without_following_target() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let target = fixture._root.path().join("external");
+    fs::write(&target, b"external remains untouched").unwrap();
+    let program = fixture._root.path().join("bin/codex");
+    install_program(
+        &program,
+        &format!(
+            "#!/bin/sh\nln -s '{}' \"$CODEX_HOME/models_cache.json\"\nexit 0\n",
+            target.display()
+        ),
+    );
+    let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+    execute(&fixture.adapter, Action::RefreshModels("work")).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"external remains untouched");
+    assert!(!fs::symlink_metadata(home.join("models_cache.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(home.join("models_cache.json")).unwrap(), OLD_CACHE);
+}
+
+#[test]
+fn rollback_failure_retains_verified_backup_and_account_state() {
+    let fixture = Fixture::new();
+    let home = complete_with_cache(&fixture);
+    let before = fixture.bytes();
+    let program = fixture._root.path().join("bin/codex");
+    install_program(
+        &program,
+        "#!/bin/sh\nmkdir \"$CODEX_HOME/models_cache.json\"\nexit 9\n",
+    );
+    let _guard = crate::providers::catalog_refresh::override_vendor_program_for_test(program);
+    assert!(execute(&fixture.adapter, Action::RefreshModels("work")).is_err());
+    assert_eq!(
+        fs::read(home.join("models_cache.json.backup")).unwrap(),
+        OLD_CACHE
+    );
+    assert_eq!(fs::read(home.join("auth.json")).unwrap(), AUTH);
+    assert_eq!(fixture.bytes(), before);
 }
