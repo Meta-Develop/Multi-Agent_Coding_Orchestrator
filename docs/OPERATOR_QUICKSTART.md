@@ -4,12 +4,110 @@ One `maco supervise run` on Linux, or on WSL2 when that guest already has a
 systemd user session. Native Windows is refused before spawn. The commands
 below are the ones the CLI accepts.
 
+For a fresh goal without `--runtime`, automatic intake offers only runtimes
+whose configured executable passes the existing device identity and adapter
+qualification checks. It uses the selected CAM account's observed model and
+effort metadata, then applies the loaded routing policy, account access and
+task scope gates. An absent optional Grok or Claude executable does not displace
+an eligible account with a qualified installed runtime. This is scored selection;
+there is no fixed Codex fallback or invented account catalog.
+
+Discovery uses the same executable configuration as dispatch. The Codex candidate
+uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. An explicit
+Codex override must resolve to that same trusted identity before account scoring;
+safe file permissions alone do not qualify a custom Codex executable. Grok uses
+its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
+configured binaries and pins. Frozen run bindings remain authoritative and must
+pass the same identity checks. Cursor checks both its launcher and the exact
+managed Node executable returned by source binding, including executable and
+ancestor permissions. An ineligible Node excludes Cursor before account scoring,
+so an eligible alternative can still be selected. Secondary Codex uses its own
+logical default or frozen binding, independently of a non-Codex primary's
+executable. Secondary Codex still requires its authenticated model catalog and
+launch admission.
+Discovery does not run availability probes or search ambient PATH. Permitted system-entry
+or adapter-pin symlinks still resolve
+to their qualified identities; other explicit symlinks remain refused. If no candidate
+can be offered, intake stops before Worker dispatch with `runtime_reasons`:
+`missing_executable`, `unsafe_selection` (identity/configuration/qualification
+refused), or `no_selected_account`, plus the concrete cause. Explicit `--runtime`
+retains its existing behavior. Executable screening grants no account approval,
+protocol, guest-containment or execution-policy exception; launch revalidates
+those requirements independently.
+
 For USD ceilings or rolling USD quotas, prepare a
 [dated operator pricing contract](OPERATOR_PRICING.md) using the deliberately
 invalid [fill-in template](../examples/supervise/operator-pricing.template.json).
 No real prices ship with that template.
 
 ## Host
+
+Run `mars doctor --repo PATH` (or add `--json`) for read-only host and storage
+diagnostics. The original eleven host prerequisite rows are followed by ten
+storage and WSL rows covering mounts, DrvFs metadata and POSIX modes, control
+state placement, filesystem qualification, residue, linked-worktree paths,
+and build output. DrvFs without `metadata` or with group/other write bits fails;
+a safe `0644` index is allowed. Filesystem rename/tmpfile semantics are never
+probed or claimed as qualified by this command.
+
+JSON schema version 2 retains `scope`, `checks`, and `has_failures` and adds
+`storage: {has_failures, checks, observations}`. Observations contain typed mount,
+permission, location, budget, inventory, and link details. Either section's
+FAIL rows make the command fail. Linux-only observations on other platforms
+are WARN with `verify separately`.
+
+The stateless WSL root budget compares **used bytes** from `statvfs("/")` against
+5 GiB (5,368,709,120 bytes); exceeding it warns. Native Linux skips this budget
+policy. Residue inventory walks held directory descriptors without following
+symlinks, including configured build targets, with a shared 4,096-entry,
+six-level depth cap. Incomplete scans report WARN and `total_bytes: null`
+(`total_bytes=unknown` in text); `observed_bytes_lower_bound` retains the bytes
+actually observed. Each inventory entry follows the same total/lower-bound
+contract. Linked-worktree permission checks include the metadata directory
+itself and its mount, in addition to the checkout, common directory, and indexes.
+Storage inspection creates no locks or probe files and performs no state
+initialization, journal recovery, pruning, or repairs. Review warnings separately
+before a writable launch.
+
+For a selected managed Codex account, the existing `catalogs` row reports
+`fetched_at`, `client_version`, and the resolved trusted executable's version.
+A mismatch warns with `client_version_status=stale_or_mismatched`; missing
+metadata or an unavailable bounded `--version` probe reports `unknown`.
+The probe uses an isolated private home and a cleared credential-free environment.
+Diagnostics read existing account JSON directly, without registry or use locks,
+file creation, or migration. Legacy v1 metadata reports unavailable until an
+explicit migration. Diagnostics never refresh or rewrite `models_cache.json`.
+The eleven rows and JSON `schema_version: 2` are retained.
+
+After stopping supervise runs, explicitly refresh one complete managed account:
+
+```sh
+mars refresh-codex-models --account-id ACCOUNT_ID
+# The standalone setup entrypoint is also supported:
+cam-codex-setup refresh-models ACCOUNT_ID
+```
+
+Both commands accept `--data-dir` for an explicit managed account directory.
+The standalone command accepts a leading `--repo PATH` to inspect an explicit
+repository's lifecycle registry; otherwise it uses the current repository.
+Refresh runs only trusted `codex debug models`, with no model turn. It verifies
+a private `models_cache.json.backup` before removing the old cache to force a
+vendor fetch. Failure or invalid vendor output restores the previous bytes and
+permissions; the backup remains available. Unsafe cache or backup paths refuse
+before the vendor runs. A UID-scoped cross-process lease excludes refresh while
+any supervise run is active, including gaps between children and runs with
+different home or account-data environments. Both entrypoints fence legacy live
+or uncertain coordinator records without pruning them. The shared refresh path
+also inspects same-user supervisor processes for runs in other repositories.
+
+Account-observed selection retains the cache timestamp and client version in
+the existing catalog revision string in normalized input and provenance.
+Selection preflight reports these values and their trusted-client comparison;
+file preflight compares against the currently resolved executable. Supervisor
+report schemas are unchanged. Advertisement never overrides shipped model
+ineligibility, access requirements, or effort and capability gates.
+Without a cache receipt in frozen inputs, file preflight reports current account
+metadata as diagnostic-only data; it cannot fill missing selection authority.
 
 Writable runs use the Linux systemd and cgroup v2 backend. Before spawn,
 `delegated_systemd_user_manager_cgroup` reads `/proc/self/cgroup` and accepts
@@ -749,6 +847,7 @@ acceptance evidence.
 | Codex `exec_command` reports `CreateProcess` / `Failed to create unified exec process` before starting the journal wrapper | The worker may retry once with the exact assigned worktree as tool `workdir`, using the copyable call in its prompt. After a native edit, that corrected post-edit observation must be the next action; never reapply the edit or run an inspection first. The saved Codex stream may omit the rejected call's tool `workdir`; inspect stderr and the worker findings without guessing the missing path. |
 | `wrapped command failed to launch; journal retained`, a timeout, or an executed/possibly executed command fails | Stop and preserve the evidence. These errors do not authorize retry, journal repair, or discarding records, even if no changed paths were observed. The no-launch correction applies only to the explicit rejections above. |
 | `current cgroup <path> is not inside a delegated systemd user manager` | The process is outside `user@<uid>.service`. Re-run under `systemd-run --user --scope --quiet -p Delegate=yes` with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` set as above. The user session must already be up. |
+| `spawned helper is missing a typed containment/quiescence receipt` | Preserve the failed attempt. Inspect the named helper inventory and bound command summary's original setup error, then run the [child-only helper observation check](qualification/helper-observation.md) from a supported host session before a fresh provider run. An isolated systemd scope alone does not prove helper containment; missing evidence cannot be reconstructed from cleanup text. |
 | Sandboxed or hosted runner with no systemd user manager. Tests print `SKIP <test>: current cgroup <path> is not inside a delegated systemd user manager`. | Same admission rule. GitHub-hosted runners do not provide that manager. The delegated-scope CI script is only for those ephemeral runners. |
 | `explicit Grok executable may not be a symlink` | `MACO_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
 | `CAM model/effort metadata is unobserved or unusable` | CAM login completed but no usable model observation was supplied. Check the selected account's native `models_cache.json` and the saved selector catalog; a separate CLI listing does not replace CAM-bound metadata. |

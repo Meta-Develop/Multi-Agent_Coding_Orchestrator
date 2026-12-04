@@ -19,7 +19,7 @@ use envelope::{
     worktree_list_quiescent_s,
 };
 use git2::{IndexAddOption, Oid, Repository, RepositoryInitOptions, Signature};
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     repo_map,
     repo_semantic::{self, SemanticRepoMap},
     sync_store::SyncStore,

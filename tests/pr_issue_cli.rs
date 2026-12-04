@@ -15,7 +15,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn pr_publish_help_describes_bound_two_stage_validation() -> Result<()> {

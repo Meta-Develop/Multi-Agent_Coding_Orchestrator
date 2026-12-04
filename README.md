@@ -1,22 +1,25 @@
-# Multi-Agent Coding Orchestrator
+# Multi-Agent Runtime System (MARS)
 
-Rust CLI and runtime foundation for a local-first multi-agent coding orchestrator.
+Rust CLI and runtime foundation for local-first multi-agent work across coding,
+research, documents, and operations. The primary CLI is now `mars`; `maco` remains
+available as a compatibility alias during the transition.
 
-The owned [Coding Agent Manager source](account-manager/) is included with its
+The owned [MARS Workbench source](account-manager/) is included with its
 desktop application and a native core build. Its separate lockfiles and
 [build instructions](account-manager/docs/MACO_SOURCE.md) keep it independent of
-the orchestrator's Cargo package. Account-backed MACO execution and a shared
+the orchestrator's Cargo package. Account-backed MARS execution and a shared
 account authority are still being integrated.
 
 ## Project Purpose
 
-This project is a local-first control plane for coordinating multiple coding
-agents against one Git repository. It is designed to isolate work in disposable
-Git worktrees, reserve edit boundaries with path claims, run validation, collect
-agent output, and eventually integrate LLM-backed coding agents without letting
-provider-specific behavior bypass the local safety model.
+This project is a local-first control plane for coordinating multiple agents
+across coding, research, documents, and operations. For repository-backed tasks,
+it is designed to isolate changes in disposable Git worktrees, reserve edit
+boundaries with path claims, run validation, collect agent output, and eventually
+integrate LLM-backed agents without letting provider-specific behavior bypass the
+local safety model.
 
-The goal is not only to call an LLM. The goal is to make parallel coding work
+The goal is not only to call an LLM. The goal is to make parallel agent work
 reviewable and recoverable:
 
 - understand the repository before splitting work
@@ -274,7 +277,7 @@ The current implementation covers a local-first command-line slice:
   restore the retired CLI.
 - `maco autopilot plan` and `maco autopilot run` are retired and fail closed
   with `autopilot plan/run is retired; use literal instruction routing: maco
-  <instruction>`. Remaining query and artifact commands are
+<instruction>`. Remaining query and artifact commands are
   `maco autopilot status/collect` and
   `maco autopilot artifacts list/latest/prune`. Historical reports remain
   under `.maco/autopilot/runs/<run-id>/`. Autopilot never publishes, merges,
@@ -303,7 +306,7 @@ The current implementation covers a local-first command-line slice:
 - `maco inbox artifacts list/latest/prune` inspects or prunes durable inbox run
   artifacts.
 - Bounded GitHub PR repair under operator review policy is two-phase: `maco inbox
-  run` may finish with `awaiting_original_pr_update_grant` after autopilot
+run` may finish with `awaiting_original_pr_update_grant` after autopilot
   produces a validated candidate **C**, an independent per-feedback disposition
   audit, and durable pending repair artifacts. It does not update the original
   PR or imply feedback is addressed. Phase two is explicit:
@@ -328,7 +331,7 @@ The current implementation covers a local-first command-line slice:
   library, operator preference profiles, and stored decision replay snapshots.
   It does not launch supervise or change production model defaults.
 - `maco scope serve` is a localhost-only observability backend. `maco scope
-  event` appends one disclosure-safe external orchestration event. Neither
+event` appends one disclosure-safe external orchestration event. Neither
   command launches supervise or mutates source trees.
 - `maco agents list` inspects live MACO-launched agent process records.
   `maco agents stop` stops one unambiguous process or every process in one
@@ -378,6 +381,31 @@ support cancellation without a corrective-input consumer. Cancellation targets
 registered child processes across runtimes. Review and merge authority are unchanged.
 
 ## Roadmap
+
+The product target is an everyday multi-agent environment for coding, research,
+documents, and operations, with Orca's desktop, remote and mobile workflows,
+plus MARS's role selection, path claims and exact-candidate review. Compatibility
+with Orca's protocols is optional.
+
+| Priority | Deliverable                                                                                                                                                                                                     | Release evidence                                                                                                                                                                                                                       |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P0       | Submit one issue from Windows to a persistent server run. Show progress, questions, account selection, stop/retry, diff feedback, validation and guarded apply.                                                 | Disconnect the client, reconnect from another device to the same run, answer a question, request a revision, and apply the exact reviewed and tested candidate. Record the outcome on a real issue without manual SSH or state repair. |
+| P1       | Complete the daily workbench across desktop and mobile: chat, terminal, editor, browser, concurrent worktrees, account usage and switching, GitHub/Linear intake, CI feedback, notifications and reusable bots. | Replay representative Orca workflows on the supported clients, including returning failed CI to its worker and reviewing the revision.                                                                                                 |
+| P2       | Improve allocation and integration on the same work.                                                                                                                                                            | Compare matched tasks from identical commits with the same eligible models and budget. Report human interventions per accepted change, completion rate, quality, elapsed time, cost and failures.                                      |
+
+**P0 delivery order.** Start with provider accounts, selection and quota in
+the existing desktop app. Connect task submission and resumable run status
+next, followed by questions, stop/retry and exact-candidate review. The server
+owns attempts and worktrees across disconnects. The first supported route
+needs one qualified runtime on one server. The account screen is one slice of
+P0; the real-issue exercise above is the release gate.
+
+Reuse compatible upstream components where they fit, pin the source revision
+and retain its notices. MARS owns run lifecycle, account authority, worktrees
+and acceptance. The [account manager roadmap](account-manager/docs/ROADMAP.md)
+tracks provider-specific work.
+
+### Runtime foundations and limitations
 
 The current capabilities are listed above. `maco agent run` remains a local
 `fake`-only runner in an isolated managed worktree; real CLI runtimes use
@@ -731,23 +759,23 @@ only after locating their enclosing test module, rather than by filename or keyw
 
 The current cleanup/retention audit is:
 
-| Path | Gate status | Reason and attribution boundary |
-| --- | --- | --- |
-| Unregistered direct-child directories found by `worktree gc` | Routed | These may be nonempty arbitrary external directories and therefore match the destructive incident shape; treating routing as optional would be unjustified. GC requires an explicit reviewed binding when such targets exist, preflights the complete orphan set, quarantines allowed targets, and reports a typed denial plus logical actor `maco-worktree-gc` when refused. |
-| Pre-worktree final reservation and staging setup rollback/recovery/finalization | Known transactional bypass, attributed | These paths exist before the child is a repository worktree, but they are not adopted retention targets: MACO creates the exclusive reservation and authenticated create intent, binds the exact inode, removes only a still-empty reservation/staging root, and preserves changed, nonempty, or unbound paths for manual recovery. Final replacement accepts only the verified clean staged worktree. Routing these transaction-internal names into retention quarantine would break the idempotent create protocol rather than protect pre-existing data. While retained, the authenticated operation records agent, phase, root/path identity, and branch; each direct mutation also emits its fixed operation label with `process_attribution=not_process_observable`. |
-| Machine-global state-root lock/state/temp maintenance | Known infrastructure bypass | The state root is deliberately disjoint from declared data roots: the gate must lock and replace its own bounded authenticated state before it can evaluate a claim, so recursively gating that state is ill-founded. State writes and temp cleanup are identity-bound, bounded, and lock-fenced. The fixed private state root and filenames identify the machine-global subsystem, but successful bootstrap/temp cleanup is not durably process-observable. Retention purge is not included in this bypass: it rechecks the gate and retains its owner, operation ID, coordinates, identities, and final `purged` phase. |
-| External-agent output staging used by `merge arbitrate` or `supervise run` | Routed | Creation resolves the explicitly declared root ID first and places the private staging directory beneath that exact reviewed machine-global runtime root. Cleanup revalidates the same directory/root binding. Supervise applies the binding to child-orchestrator and parent review-lens auditor launches; review-lens temporary Git workspaces therefore reach this same runtime-staging cleanup path. Refusals use `GateDenial`; allowed operations use the existing retention record. |
-| Parent review-lens isolated Git workspaces under `/tmp/maco-review-lens-*` | Known process-owned ephemeral bypass | `tempfile` creates an unpredictable, exclusively owned directory for one lens; no operator, sibling agent, or caller supplies or adopts its path. `TempDir::drop` recursively removes that leaf, so this is a distinct deletion from the routed `/run/user/<uid>` output staging. Its hazard is materially weaker than shared staging, while routing it through the runtime-root binding would misrepresent an independently created `/tmp` leaf as part of that reviewed root. The supervisor run and lens identity provide logical context while their artifacts remain, but successful `Drop` cleanup is not durably process-observable. Any change that accepts a caller path or permits adoption must route the cleanup instead of relying on this exception. |
-| External-agent output staging used without a machine-global binding by other entrypoints | Known bypass, attributed | `supervise run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=maco-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation. |
-| External-agent staging setup rollback | Known empty-directory bypass, attributed | If exclusive output reservation fails, setup emits `actor=maco-external-agent`, `operation=delete_empty_output_staging_setup_rollback`, and `process_attribution=not_process_observable` before removing only the newly created, still-empty staging directory. No external data was accepted into that directory. |
-| Bounded worktree-status crash scavenging under `/tmp/maco-worktree-status-<uid>` | Known bypass | It removes only identity-bound, bounded files from MACO's per-user status root, but no reviewed root configuration is available at that call site. The call site and per-user root identify the subsystem; the deleting process is not durably observed. |
-| Merge private-runtime orphan scavenging and close cleanup under `/run/user/<uid>` or `/tmp/maco-runtime-<uid>` | Known bypass | Runtime teardown and orphan recovery must also work before a repository/configuration is available. Owner records carry PID, process start time, boot ID, and runtime kind while present, but successful deletion removes those records; this is not durable deletion attribution. |
-| Orchestrator cleanup of user-selected `--patch-dir` and `--checkpoint-dir` reservations | Known bypass | Exclusive leaf reservation prevents overwrite, but cleanup is still direct because these optional roots are not declared machine-global roots. The enclosing run, agent, and reservation identify the logical actor while present; process-level deletion attribution is not durable. |
-| Reviewer program/view cleanup in the private runtime root | Known bypass | These are current-run private runtime files and cleanup must work without a reviewed machine-global configuration. The run/reviewer context identifies the logical actor while records remain; successful `Drop` cleanup is not durably attributed. |
-| Process-runner and pinned-exec systemd unit/runtime/descriptor cleanup | Known bypass | systemd can remove `RuntimeDirectory` content outside the Rust cleanup path, so the machine-global API cannot wrap every deletion without changing the runtime ceiling. Unit, runtime, and actor metadata provide operational context, not universal process-observable attribution. |
-| Publication secret-buffer zeroing in the private runtime root | Known intentional overwrite | The overwrite is identity-checked secret erasure, not retention. Publication/run context identifies the logical actor, but the erasure is not process-observable after the fact. |
-| Repository Git-common maintenance: authenticated snapshots, state migration/journals and effect ledgers, repository lock records, and managed-worktree metadata | Known bypass | A separate Git directory can place this authenticated repository state physically outside a worktree. Cleanup and overwrite are bounded to identity-checked leaves under repository-bound locks, but these paths must also work before a machine-global config is supplied. Signed intents, journals, repository identity, and run/operation IDs provide logical attribution where retained; successful temp/intent cleanup is not durable process attribution. |
-| Process-runner tee destinations | Conditional capability surface | Current production callers use repository/run-local destinations. Any future caller that supplies an external destination must route it through the gate or add it here as a reasoned, attributable bypass. |
+| Path                                                                                                                                                            | Gate status                              | Reason and attribution boundary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unregistered direct-child directories found by `worktree gc`                                                                                                    | Routed                                   | These may be nonempty arbitrary external directories and therefore match the destructive incident shape; treating routing as optional would be unjustified. GC requires an explicit reviewed binding when such targets exist, preflights the complete orphan set, quarantines allowed targets, and reports a typed denial plus logical actor `maco-worktree-gc` when refused.                                                                                                                                                                                                                                                                                                                                                                                              |
+| Pre-worktree final reservation and staging setup rollback/recovery/finalization                                                                                 | Known transactional bypass, attributed   | These paths exist before the child is a repository worktree, but they are not adopted retention targets: MACO creates the exclusive reservation and authenticated create intent, binds the exact inode, removes only a still-empty reservation/staging root, and preserves changed, nonempty, or unbound paths for manual recovery. Final replacement accepts only the verified clean staged worktree. Routing these transaction-internal names into retention quarantine would break the idempotent create protocol rather than protect pre-existing data. While retained, the authenticated operation records agent, phase, root/path identity, and branch; each direct mutation also emits its fixed operation label with `process_attribution=not_process_observable`. |
+| Machine-global state-root lock/state/temp maintenance                                                                                                           | Known infrastructure bypass              | The state root is deliberately disjoint from declared data roots: the gate must lock and replace its own bounded authenticated state before it can evaluate a claim, so recursively gating that state is ill-founded. State writes and temp cleanup are identity-bound, bounded, and lock-fenced. The fixed private state root and filenames identify the machine-global subsystem, but successful bootstrap/temp cleanup is not durably process-observable. Retention purge is not included in this bypass: it rechecks the gate and retains its owner, operation ID, coordinates, identities, and final `purged` phase.                                                                                                                                                  |
+| External-agent output staging used by `merge arbitrate` or `supervise run`                                                                                      | Routed                                   | Creation resolves the explicitly declared root ID first and places the private staging directory beneath that exact reviewed machine-global runtime root. Cleanup revalidates the same directory/root binding. Supervise applies the binding to child-orchestrator and parent review-lens auditor launches; review-lens temporary Git workspaces therefore reach this same runtime-staging cleanup path. Refusals use `GateDenial`; allowed operations use the existing retention record.                                                                                                                                                                                                                                                                                  |
+| Parent review-lens isolated Git workspaces under `/tmp/maco-review-lens-*`                                                                                      | Known process-owned ephemeral bypass     | `tempfile` creates an unpredictable, exclusively owned directory for one lens; no operator, sibling agent, or caller supplies or adopts its path. `TempDir::drop` recursively removes that leaf, so this is a distinct deletion from the routed `/run/user/<uid>` output staging. Its hazard is materially weaker than shared staging, while routing it through the runtime-root binding would misrepresent an independently created `/tmp` leaf as part of that reviewed root. The supervisor run and lens identity provide logical context while their artifacts remain, but successful `Drop` cleanup is not durably process-observable. Any change that accepts a caller path or permits adoption must route the cleanup instead of relying on this exception.         |
+| External-agent output staging used without a machine-global binding by other entrypoints                                                                        | Known bypass, attributed                 | `supervise run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=maco-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation.                                                                                                                                                                                                                                                                                                      |
+| External-agent staging setup rollback                                                                                                                           | Known empty-directory bypass, attributed | If exclusive output reservation fails, setup emits `actor=maco-external-agent`, `operation=delete_empty_output_staging_setup_rollback`, and `process_attribution=not_process_observable` before removing only the newly created, still-empty staging directory. No external data was accepted into that directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Bounded worktree-status crash scavenging under `/tmp/maco-worktree-status-<uid>`                                                                                | Known bypass                             | It removes only identity-bound, bounded files from MACO's per-user status root, but no reviewed root configuration is available at that call site. The call site and per-user root identify the subsystem; the deleting process is not durably observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Merge private-runtime orphan scavenging and close cleanup under `/run/user/<uid>` or `/tmp/maco-runtime-<uid>`                                                  | Known bypass                             | Runtime teardown and orphan recovery must also work before a repository/configuration is available. Owner records carry PID, process start time, boot ID, and runtime kind while present, but successful deletion removes those records; this is not durable deletion attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Orchestrator cleanup of user-selected `--patch-dir` and `--checkpoint-dir` reservations                                                                         | Known bypass                             | Exclusive leaf reservation prevents overwrite, but cleanup is still direct because these optional roots are not declared machine-global roots. The enclosing run, agent, and reservation identify the logical actor while present; process-level deletion attribution is not durable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Reviewer program/view cleanup in the private runtime root                                                                                                       | Known bypass                             | These are current-run private runtime files and cleanup must work without a reviewed machine-global configuration. The run/reviewer context identifies the logical actor while records remain; successful `Drop` cleanup is not durably attributed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Process-runner and pinned-exec systemd unit/runtime/descriptor cleanup                                                                                          | Known bypass                             | systemd can remove `RuntimeDirectory` content outside the Rust cleanup path, so the machine-global API cannot wrap every deletion without changing the runtime ceiling. Unit, runtime, and actor metadata provide operational context, not universal process-observable attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Publication secret-buffer zeroing in the private runtime root                                                                                                   | Known intentional overwrite              | The overwrite is identity-checked secret erasure, not retention. Publication/run context identifies the logical actor, but the erasure is not process-observable after the fact.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Repository Git-common maintenance: authenticated snapshots, state migration/journals and effect ledgers, repository lock records, and managed-worktree metadata | Known bypass                             | A separate Git directory can place this authenticated repository state physically outside a worktree. Cleanup and overwrite are bounded to identity-checked leaves under repository-bound locks, but these paths must also work before a machine-global config is supplied. Signed intents, journals, repository identity, and run/operation IDs provide logical attribution where retained; successful temp/intent cleanup is not durable process attribution.                                                                                                                                                                                                                                                                                                            |
+| Process-runner tee destinations                                                                                                                                 | Conditional capability surface           | Current production callers use repository/run-local destinations. Any future caller that supplies an external destination must route it through the gate or add it here as a reasoned, attributable bypass.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 Repository-local retention is outside this machine-global audit: artifact pruning under
 `.maco`, live-claim cleanup under `.agents`, supervise reporting artifacts, and deletion
@@ -801,15 +829,15 @@ cargo run -- consult artifacts list --repo . --json
 The repository-level command reaches stores that have no nested producer
 command. Its accepted families and roots are:
 
-| `--family` | retained items |
-|---|---|
-| `autopilot` | `.maco/autopilot/runs/<run-id>` |
-| `consult` | `.maco/consult/runs/<run-id>` |
-| `inbox` | `.maco/inbox/runs/<run-id>` |
-| `supervise` | `.maco/o2/runs/<run-id>` |
-| `o2-autopilot` | `.maco/o2-autopilot/runs/<run-id>` |
-| `inbox-workspace` | `.maco/inbox-workspace/runs/<run-id>` legacy residue |
-| `program` | each direct `.maco/program-*` directory, including its `logs/` |
+| `--family`        | retained items                                                 |
+| ----------------- | -------------------------------------------------------------- |
+| `autopilot`       | `.maco/autopilot/runs/<run-id>`                                |
+| `consult`         | `.maco/consult/runs/<run-id>`                                  |
+| `inbox`           | `.maco/inbox/runs/<run-id>`                                    |
+| `supervise`       | `.maco/o2/runs/<run-id>`                                       |
+| `o2-autopilot`    | `.maco/o2-autopilot/runs/<run-id>`                             |
+| `inbox-workspace` | `.maco/inbox-workspace/runs/<run-id>` legacy residue           |
+| `program`         | each direct `.maco/program-*` directory, including its `logs/` |
 
 For example, preview program-log retention without touching the real store:
 
@@ -1010,7 +1038,6 @@ with status 3 and still writes its export: MACO charges the export's exact token
 counts to the run budget, records the stop in the attempt's error (for example
 `run outcome token_limit`), and treats the attempt as failed. A missing,
 malformed or timed-out export is still charged conservatively.
-
 
 ## Development
 
@@ -1936,11 +1963,11 @@ for child and auditor command construction. A present slug remains explicit in
 argv. An absent slug is `unavailable`, so the configured fallback is applied
 before budget reservation and spawn-event dispatch:
 
-| Configured fallback | Known-unavailable behavior |
-| --- | --- |
-| `runtime_default` | Clear the explicit model while preserving the configured reasoning effort, allowing the runtime to choose its default model. |
-| `fail_closed` | Refuse the selection rather than dispatch with another model. |
-| `local_deterministic_fake` | Use the deterministic local fallback only with the Fake runtime; reject it for Codex. |
+| Configured fallback        | Known-unavailable behavior                                                                                                   |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `runtime_default`          | Clear the explicit model while preserving the configured reasoning effort, allowing the runtime to choose its default model. |
+| `fail_closed`              | Refuse the selection rather than dispatch with another model.                                                                |
+| `local_deterministic_fake` | Use the deterministic local fallback only with the Fake runtime; reject it for Codex.                                        |
 
 The Fake runtime performs no catalog command and treats configured provider
 models as unavailable, so its declared local fallback remains local. The Codex
@@ -2683,11 +2710,11 @@ inputs to corrective-prompt rendering.
 
 Routing is explicit and fixed:
 
-| Denial family | Responsible route |
-| --- | --- |
-| Pre-launch claim-acquisition conflict | Planner or parent |
-| Budget admission | Child or controller |
-| Auditor or validation repair | Child or controller |
+| Denial family                                  | Responsible route      |
+| ---------------------------------------------- | ---------------------- |
+| Pre-launch claim-acquisition conflict          | Planner or parent      |
+| Budget admission                               | Child or controller    |
+| Auditor or validation repair                   | Child or controller    |
 | Merge remediation, including `unclaimed_edits` | Integration controller |
 
 The dedicated `from_claim_conflict` constructor creates the pre-launch
@@ -2781,9 +2808,7 @@ from the current preview and whose `reports` contains a passed report:
     "merge_base": "<40-character object id or null>",
     "diff_oid": "<40-character object id>"
   },
-  "reports": [
-    { "name": "cargo test", "status": "passed", "paths": ["src"] }
-  ]
+  "reports": [{ "name": "cargo test", "status": "passed", "paths": ["src"] }]
 }
 ```
 
@@ -3075,16 +3100,28 @@ the repository (Unix only). Its complete JSON shape is:
   "repository": {
     "provider_id": "github",
     "canonical_locator": "github.com/owner/repo",
-    "provider_repository_id": {"provider_id": "github", "kind": "repository", "stable_id": "node:sha256:<sha256 of raw repository node_id>"}
+    "provider_repository_id": {
+      "provider_id": "github",
+      "kind": "repository",
+      "stable_id": "node:sha256:<sha256 of raw repository node_id>"
+    }
   },
   "pull_request_number": 123,
-  "pull_request_id": {"provider_id": "github", "kind": "item", "stable_id": "node:sha256:<sha256 of raw PR node_id>"},
+  "pull_request_id": {
+    "provider_id": "github",
+    "kind": "item",
+    "stable_id": "node:sha256:<sha256 of raw PR node_id>"
+  },
   "head_ref": "refs/heads/original-pr-branch",
   "expected_head_oid": "<40-character lowercase B>",
   "base_ref": "refs/heads/main",
   "expected_base_oid": "<40-character lowercase observed base>",
   "candidate_oid": "<40-character lowercase C>",
-  "approved_actor_id": {"provider_id": "github", "kind": "actor", "stable_id": "node:sha256:<sha256 of raw user node_id>"},
+  "approved_actor_id": {
+    "provider_id": "github",
+    "kind": "actor",
+    "stable_id": "node:sha256:<sha256 of raw user node_id>"
+  },
   "approved_actor_login": "approved-login"
 }
 ```
@@ -3447,12 +3484,14 @@ scope and the operator separately passing `--allow-primary-worktree`:
     "kind": "primary_worktree",
     "claim_paths": ["local/deploy.txt"]
   },
-  "assignments": [{
-    "id": "local-deploy",
-    "phase": "execution",
-    "assigned_paths": ["local/deploy.txt"],
-    "worker_assignments": []
-  }]
+  "assignments": [
+    {
+      "id": "local-deploy",
+      "phase": "execution",
+      "assigned_paths": ["local/deploy.txt"],
+      "worker_assignments": []
+    }
+  ]
 }
 ```
 
@@ -4083,17 +4122,17 @@ requested, but `auto_merge_performed` is always `false`.
 
 ### Autopilot spine safety ledger
 
-| Protection re-enabled or consumed | Satisfaction and retained failure path | Fail-capable evidence |
-| --- | --- | --- |
-| Repository-cleanliness capability and primary isolation | Issue #11 (`42f51aa`) capability-binds managed worktree creation. Autopilot checks dirty primary and repository bindings twice; supervise compares its final primary snapshot and fails the run on drift. The E2E independently compares complete HEAD identity/tree, exact index storage/entries, every HEAD- or index-tracked worktree path's content or link target, mode, missing/type state, and raw porcelain-v2 status flags. No result is applied to primary. | `autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch`, `dirty_primary_refusal_emits_public_json`, and `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` fail if the pre-dispatch guard, typed dirty denial, or complete before/after snapshot equality regresses. `primary_git_snapshot_detects_complete_state_drift` independently fails unless otherwise omitted tracked content, mode, index storage/entries, status flags, and HEAD/tree changes are observable. |
-| Typed path ownership | Issue #29 (`a38d6bc`) provides `GateDenial`. Overlapping durable sync claims, semantic intents, and live locks all become `claim_conflict`; the command finalizes a refusal without starting supervise. | `active_sync_claim_is_a_typed_preflight_refusal`, `active_semantic_intent_is_a_typed_preflight_refusal`, and `active_live_lock_is_a_typed_preflight_refusal` independently seed each store and fail if its guard is bypassed. |
-| Depth, scheduling, journal, and breaker gates | Issues #9 (`1a9642e`, `6bc7e44`), #10 (`9b87d2d` through `61d1179`), and #24 (`d5b46ee`) made these live supervise gates. Autopilot accepts only the fixed depth-2, non-recursive assignment spine and calls that public path; other integer depths and non-empty recursive assignments become a typed `approval_review`/`permission_expansion` refusal before supervise dispatch, while malformed depth is invalid. Goal decomposition now uses the same validated in-tool planner from both live run entrypoints. Accepted publishable licensed-breakage follow-ups may add one command-level generated batch; evidence for a further batch becomes a typed `permission_expansion` refusal. | `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` requires a terminal worker, read-only auditor, review-lens aggregate, and durable supervise report. `autopilot_run_refuses_max_depth_three_with_typed_permission_expansion` and `autopilot_run_refuses_recursive_assignments_with_typed_permission_expansion` require a nonzero CLI result, the exact typed denial, a null embedded supervisor result, and no `.maco/o2` dispatch artifacts. Existing supervise journal/scheduler/breaker tests remain unchanged. |
-| Writable-child containment boundary | Managed-worktree Codex uses native workspace-write under the verified outer boundary and does not require an app-server `All` callback. The primary-writable target still fails closed when universal callback coverage is absent, and Autopilot does not bypass that refusal. Fake executes in process and never invokes `codex_bin` or task text. | Managed-worktree launch tests require native execution and retained child-worktree isolation; the primary-target coverage test retains the containment refusal; `fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable` fails if Fake launches an executable or becomes publishable. |
-| Acceptance lenses, megafile evidence, re-audit, claim lifecycle, and timing | Issues #16 (`9a88d44`), #19 (`098eb6a`), #30 (`80cce22`), structural extractions #45 (`bfb59ba`) and #49 (`8399ad8`, merged by `8bda772`), #50 (`f9b4b33`), #51 (`76bc21c`), and #53 (`469e3a6`) are consumed through the complete supervisor report rather than reimplemented. Their own failure paths continue to make the supervisor non-successful/non-publishable. | The depth-2 E2E requires worker, auditor, and `review_lens_aggregate` output. Existing focused supervise tests for each gate remain load-bearing and unchanged by the Autopilot wrapper. |
-| Typed environment failures | Issues #31 (`5655419`) and #47 (`74369ac`) provide `EnvironmentFailure`, including `runtime_model_catalog_unavailable`. Autopilot embeds the supervisor report unchanged and performs no dispatch/publication after catalog failure. | `runtime_catalog_failure_composes_typed_environment_failure_without_dispatch` uses a missing Codex runtime and fails unless the exact typed category is nested in the Autopilot report. |
-| Economics and KPI composition | Issues #34 (`285c517`) and #35 (`60ad4f9`) provide role economics, honest usage attribution including `not_process_observable`, and supervisor KPIs. Autopilot passes those fields through without inventing cost observations or recomputing rates. | `public_json_shape_is_stable_and_sanitized` requires the nested role-economics profile and `supervisor_aggregate` KPI observation. Existing supervisor economics/KPI gate tests retain their refusal assertions. |
-| Machine-global destructive staging cleanup | Issues #44 (`0217cfb`), #48 (`5b3d8ba`), and #54 (`4491bf3`, merged by `a76a4b9`) bind both child-orchestrator and parent review-lens auditor staging cleanup through `SupervisorRunOptions`. CLI omission fails in argument parsing; programmatic omission fails before repository/plan effects; missing/partial or denied binding refuses cleanup and preserves staging. Fake creates no external staging and therefore records no fabricated cleanup. | `autopilot_run_cli_requires_machine_global_binding_before_effect_artifacts`, `autopilot_missing_retention_binding_fails_before_any_repository_or_runtime_side_effect`, and existing `supervise_dispatch_refuses_a_missing_staging_cleanup_binding` plus child/auditor binding tests fail if any reached destructive launch loses its binding. |
-| Human-only integration | Issue #17 (`9f92b3e`) exposes arbitration only as an opt-in proposal. Generated follow-ups can run only as isolated ordinary supervisor work; Autopilot never calls publication, arbitration, or the merge preview/review/apply workflow, and legacy `auto_merge` is recorded only. | `auto_merge_request_is_recorded_but_never_performed` asserts the false capability fields and exact primary HEAD/index/files; `legacy_reviewer_command_refuses_before_autopilot_artifacts` and the legacy validation/reviewer plan tests fail if the legacy publication loop becomes reachable. |
+| Protection re-enabled or consumed                                           | Satisfaction and retained failure path                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Fail-capable evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Repository-cleanliness capability and primary isolation                     | Issue #11 (`42f51aa`) capability-binds managed worktree creation. Autopilot checks dirty primary and repository bindings twice; supervise compares its final primary snapshot and fails the run on drift. The E2E independently compares complete HEAD identity/tree, exact index storage/entries, every HEAD- or index-tracked worktree path's content or link target, mode, missing/type state, and raw porcelain-v2 status flags. No result is applied to primary.                                                                                                                                                                                                                         | `autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch`, `dirty_primary_refusal_emits_public_json`, and `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` fail if the pre-dispatch guard, typed dirty denial, or complete before/after snapshot equality regresses. `primary_git_snapshot_detects_complete_state_drift` independently fails unless otherwise omitted tracked content, mode, index storage/entries, status flags, and HEAD/tree changes are observable.                            |
+| Typed path ownership                                                        | Issue #29 (`a38d6bc`) provides `GateDenial`. Overlapping durable sync claims, semantic intents, and live locks all become `claim_conflict`; the command finalizes a refusal without starting supervise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `active_sync_claim_is_a_typed_preflight_refusal`, `active_semantic_intent_is_a_typed_preflight_refusal`, and `active_live_lock_is_a_typed_preflight_refusal` independently seed each store and fail if its guard is bypassed.                                                                                                                                                                                                                                                                                                           |
+| Depth, scheduling, journal, and breaker gates                               | Issues #9 (`1a9642e`, `6bc7e44`), #10 (`9b87d2d` through `61d1179`), and #24 (`d5b46ee`) made these live supervise gates. Autopilot accepts only the fixed depth-2, non-recursive assignment spine and calls that public path; other integer depths and non-empty recursive assignments become a typed `approval_review`/`permission_expansion` refusal before supervise dispatch, while malformed depth is invalid. Goal decomposition now uses the same validated in-tool planner from both live run entrypoints. Accepted publishable licensed-breakage follow-ups may add one command-level generated batch; evidence for a further batch becomes a typed `permission_expansion` refusal. | `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` requires a terminal worker, read-only auditor, review-lens aggregate, and durable supervise report. `autopilot_run_refuses_max_depth_three_with_typed_permission_expansion` and `autopilot_run_refuses_recursive_assignments_with_typed_permission_expansion` require a nonzero CLI result, the exact typed denial, a null embedded supervisor result, and no `.maco/o2` dispatch artifacts. Existing supervise journal/scheduler/breaker tests remain unchanged. |
+| Writable-child containment boundary                                         | Managed-worktree Codex uses native workspace-write under the verified outer boundary and does not require an app-server `All` callback. The primary-writable target still fails closed when universal callback coverage is absent, and Autopilot does not bypass that refusal. Fake executes in process and never invokes `codex_bin` or task text.                                                                                                                                                                                                                                                                                                                                           | Managed-worktree launch tests require native execution and retained child-worktree isolation; the primary-target coverage test retains the containment refusal; `fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable` fails if Fake launches an executable or becomes publishable.                                                                                                                                                                                                                              |
+| Acceptance lenses, megafile evidence, re-audit, claim lifecycle, and timing | Issues #16 (`9a88d44`), #19 (`098eb6a`), #30 (`80cce22`), structural extractions #45 (`bfb59ba`) and #49 (`8399ad8`, merged by `8bda772`), #50 (`f9b4b33`), #51 (`76bc21c`), and #53 (`469e3a6`) are consumed through the complete supervisor report rather than reimplemented. Their own failure paths continue to make the supervisor non-successful/non-publishable.                                                                                                                                                                                                                                                                                                                       | The depth-2 E2E requires worker, auditor, and `review_lens_aggregate` output. Existing focused supervise tests for each gate remain load-bearing and unchanged by the Autopilot wrapper.                                                                                                                                                                                                                                                                                                                                                |
+| Typed environment failures                                                  | Issues #31 (`5655419`) and #47 (`74369ac`) provide `EnvironmentFailure`, including `runtime_model_catalog_unavailable`. Autopilot embeds the supervisor report unchanged and performs no dispatch/publication after catalog failure.                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `runtime_catalog_failure_composes_typed_environment_failure_without_dispatch` uses a missing Codex runtime and fails unless the exact typed category is nested in the Autopilot report.                                                                                                                                                                                                                                                                                                                                                 |
+| Economics and KPI composition                                               | Issues #34 (`285c517`) and #35 (`60ad4f9`) provide role economics, honest usage attribution including `not_process_observable`, and supervisor KPIs. Autopilot passes those fields through without inventing cost observations or recomputing rates.                                                                                                                                                                                                                                                                                                                                                                                                                                          | `public_json_shape_is_stable_and_sanitized` requires the nested role-economics profile and `supervisor_aggregate` KPI observation. Existing supervisor economics/KPI gate tests retain their refusal assertions.                                                                                                                                                                                                                                                                                                                        |
+| Machine-global destructive staging cleanup                                  | Issues #44 (`0217cfb`), #48 (`5b3d8ba`), and #54 (`4491bf3`, merged by `a76a4b9`) bind both child-orchestrator and parent review-lens auditor staging cleanup through `SupervisorRunOptions`. CLI omission fails in argument parsing; programmatic omission fails before repository/plan effects; missing/partial or denied binding refuses cleanup and preserves staging. Fake creates no external staging and therefore records no fabricated cleanup.                                                                                                                                                                                                                                      | `autopilot_run_cli_requires_machine_global_binding_before_effect_artifacts`, `autopilot_missing_retention_binding_fails_before_any_repository_or_runtime_side_effect`, and existing `supervise_dispatch_refuses_a_missing_staging_cleanup_binding` plus child/auditor binding tests fail if any reached destructive launch loses its binding.                                                                                                                                                                                           |
+| Human-only integration                                                      | Issue #17 (`9f92b3e`) exposes arbitration only as an opt-in proposal. Generated follow-ups can run only as isolated ordinary supervisor work; Autopilot never calls publication, arbitration, or the merge preview/review/apply workflow, and legacy `auto_merge` is recorded only.                                                                                                                                                                                                                                                                                                                                                                                                           | `auto_merge_request_is_recorded_but_never_performed` asserts the false capability fields and exact primary HEAD/index/files; `legacy_reviewer_command_refuses_before_autopilot_artifacts` and the legacy validation/reviewer plan tests fail if the legacy publication loop becomes reachable.                                                                                                                                                                                                                                          |
 
 `maco autopilot plan` and `maco autopilot run` are retired and fail closed
 before side effects. Effectful `maco inbox run` and `maco inbox watch`
@@ -4106,15 +4145,20 @@ Run the fake-first inbox reaction loop:
 ```json
 {
   "version": 1,
-  "repository": {"version": 1},
+  "repository": { "version": 1 },
   "permission_mode": "fake",
-  "selection": {"version": 1, "max_items": 2},
+  "selection": { "version": 1, "max_items": 2 },
   "max_repair_attempts": 1,
   "default_validation_commands": [
-    {"version": 1, "name": "smoke", "command": "cargo test", "timeout_seconds": 60}
+    {
+      "version": 1,
+      "name": "smoke",
+      "command": "cargo test",
+      "timeout_seconds": 60
+    }
   ],
   "default_assigned_paths": ["README.md"],
-  "privacy": {"version": 1, "allow_private_bodies": false}
+  "privacy": { "version": 1, "allow_private_bodies": false }
 }
 ```
 
@@ -4155,17 +4199,54 @@ approved real identities before use, rather than copying a PR's participants:
   "repository": {
     "provider_id": "github",
     "canonical_locator": "github.com/example/project",
-    "provider_repository_id": {"provider_id": "github", "kind": "repository", "stable_id": "node:sha256:1eddabd711a92eac167e58e26a2832c006eceefefd8d560eb442f60712be0ee6"}
+    "provider_repository_id": {
+      "provider_id": "github",
+      "kind": "repository",
+      "stable_id": "node:sha256:1eddabd711a92eac167e58e26a2832c006eceefefd8d560eb442f60712be0ee6"
+    }
   },
   "policy": {
     "trusted_feedback_actors": [
-      {"identity": {"provider_actor_id": {"provider_id": "github", "kind": "actor", "stable_id": "node:sha256:77a2a0fbff42dabcdd5e048c636e2eb956bc02178ba79863929c5f31ebb46540"}, "canonical_handle": "reviewer", "expected_kind": "human"}, "role": "human_blocking"},
-      {"identity": {"provider_actor_id": {"provider_id": "github", "kind": "actor", "stable_id": "node:sha256:2ad315ab7dc36665b9b36c1464907bddb43a7e9c5ed28001179de28ea3da9ac6"}, "canonical_handle": "ci-bot", "expected_kind": "bot"}, "role": "bot_advisory"}
+      {
+        "identity": {
+          "provider_actor_id": {
+            "provider_id": "github",
+            "kind": "actor",
+            "stable_id": "node:sha256:77a2a0fbff42dabcdd5e048c636e2eb956bc02178ba79863929c5f31ebb46540"
+          },
+          "canonical_handle": "reviewer",
+          "expected_kind": "human"
+        },
+        "role": "human_blocking"
+      },
+      {
+        "identity": {
+          "provider_actor_id": {
+            "provider_id": "github",
+            "kind": "actor",
+            "stable_id": "node:sha256:2ad315ab7dc36665b9b36c1464907bddb43a7e9c5ed28001179de28ea3da9ac6"
+          },
+          "canonical_handle": "ci-bot",
+          "expected_kind": "bot"
+        },
+        "role": "bot_advisory"
+      }
     ],
     "required_checks": [
-      {"name": "ci", "trusted_actors": [
-        {"provider_actor_id": {"provider_id": "github", "kind": "actor", "stable_id": "node:sha256:2ad315ab7dc36665b9b36c1464907bddb43a7e9c5ed28001179de28ea3da9ac6"}, "canonical_handle": "ci-bot", "expected_kind": "bot"}
-      ]}
+      {
+        "name": "ci",
+        "trusted_actors": [
+          {
+            "provider_actor_id": {
+              "provider_id": "github",
+              "kind": "actor",
+              "stable_id": "node:sha256:2ad315ab7dc36665b9b36c1464907bddb43a7e9c5ed28001179de28ea3da9ac6"
+            },
+            "canonical_handle": "ci-bot",
+            "expected_kind": "bot"
+          }
+        ]
+      }
     ],
     "minimum_approvals": 1,
     "max_attempts": 2

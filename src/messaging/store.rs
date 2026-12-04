@@ -1239,6 +1239,90 @@ impl ReplayedState {
 }
 
 impl MessagingStore {
+    /// Publishes deterministic target-authenticated bytes. A completed data file
+    /// without its anchor is recoverable only when it exactly matches the pinned
+    /// typed export; differing bytes are never repaired or silently adopted.
+    pub(crate) fn migration_import(
+        path: &Path,
+        events: &[StoreEvent],
+        integrity_key: StoreIntegrityKey,
+    ) -> anyhow::Result<()> {
+        use crate::safe_state::{AtomicStateWriter, BoundedRegularReader, SafeRoot};
+        let header = match events.first() {
+            Some(StoreEvent::Created {
+                broker_instance_id,
+                authority_binding,
+                limits,
+            }) => StoreHeader {
+                broker_instance_id: broker_instance_id.clone(),
+                authority_binding: authority_binding.clone(),
+                limits: limits.clone(),
+            },
+            _ => anyhow::bail!("messaging migration has no creation record"),
+        };
+        validate_header(&header)?;
+        if events.len() > header.limits.max_journal_records {
+            anyhow::bail!("messaging migration exceeds its record bound");
+        }
+        let mut replayed = ReplayedState::new();
+        let mut bytes = Vec::new();
+        let mut checksum = GENESIS_CHECKSUM.to_string();
+        for (index, event) in events.iter().enumerate() {
+            if index != 0 {
+                replayed.validate_transition(event, &header)?;
+                replayed.apply_validated(event)?;
+            }
+            let sequence = u64::try_from(index)?;
+            let encoded = encoded_record_bytes(&integrity_key, sequence, &checksum, event)?;
+            if bytes.len().saturating_add(encoded.len()) > header.limits.max_journal_bytes {
+                anyhow::bail!("messaging migration exceeds its byte bound");
+            }
+            bytes.extend_from_slice(&encoded);
+            checksum = record_checksum(
+                &integrity_key,
+                JOURNAL_FORMAT_VERSION,
+                sequence,
+                &checksum,
+                event,
+            )?;
+        }
+        let anchor = encoded_tail_anchor(
+            &integrity_key,
+            bytes.len(),
+            u64::try_from(events.len() - 1)?,
+            &checksum,
+        )?;
+        let parent = SafeRoot::open_existing(
+            path.parent()
+                .ok_or_else(|| anyhow::anyhow!("messaging migration has no parent"))?,
+        )?;
+        let data_name = path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("messaging migration has no filename"))?;
+        let anchor_path = tail_anchor_path(path);
+        let anchor_name = anchor_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("messaging migration has no anchor filename"))?;
+        for (name, expected) in [
+            (data_name, bytes.as_slice()),
+            (anchor_name, anchor.as_slice()),
+        ] {
+            AtomicStateWriter::scavenge_direct_temps(&parent, name)?;
+            if parent.direct_child_exists(name)? {
+                if BoundedRegularReader::read_direct(&parent, name, u64::try_from(expected.len())?)?
+                    != expected
+                {
+                    anyhow::bail!(
+                        "messaging migration destination differs from its authenticated export"
+                    );
+                }
+            } else {
+                AtomicStateWriter::write_direct(&parent, name, expected)?;
+            }
+        }
+        parent.verify()
+    }
+
     /// Creates a new journal and durably publishes its `Created` record.
     pub(crate) fn create(
         path: impl AsRef<Path>,
@@ -1402,7 +1486,42 @@ impl MessagingStore {
         expected_limits: &MessagingLimits,
         integrity_key: StoreIntegrityKey,
     ) -> Result<Self, StoreError> {
-        let (binding, path, anchor_path) = StorePathBinding::bind(path.as_ref())?;
+        Self::open_internal(
+            path.as_ref(),
+            expected_broker_binding,
+            expected_authority_binding,
+            expected_limits,
+            integrity_key,
+            true,
+        )
+    }
+
+    pub(crate) fn open_migration_source(
+        path: &Path,
+        expected_broker_binding: &str,
+        expected_authority_binding: &BTreeMap<String, RoleCategory>,
+        expected_limits: &MessagingLimits,
+        integrity_key: StoreIntegrityKey,
+    ) -> Result<Self, StoreError> {
+        Self::open_internal(
+            path,
+            expected_broker_binding,
+            expected_authority_binding,
+            expected_limits,
+            integrity_key,
+            false,
+        )
+    }
+
+    fn open_internal(
+        path: &Path,
+        expected_broker_binding: &str,
+        expected_authority_binding: &BTreeMap<String, RoleCategory>,
+        expected_limits: &MessagingLimits,
+        integrity_key: StoreIntegrityKey,
+        recover: bool,
+    ) -> Result<Self, StoreError> {
+        let (binding, path, anchor_path) = StorePathBinding::bind(path)?;
         validate_limits(expected_limits)?;
         validate_authority_binding(
             expected_authority_binding,
@@ -1696,14 +1815,23 @@ impl MessagingStore {
             return Err(StoreError::TailAnchorMismatch);
         }
 
-        let recovered_publication = recover_tail_anchor_temp(
-            &binding,
-            &anchor_file,
-            &anchor_identity,
-            &anchor_path,
-            &integrity_key,
-            &checkpoints,
-        )?;
+        if !recover
+            && (!committed_anchor_matches_latest || binding.child_exists(&binding.temp_name)?)
+        {
+            return Err(StoreError::TailAnchorMismatch);
+        }
+        let recovered_publication = if recover {
+            recover_tail_anchor_temp(
+                &binding,
+                &anchor_file,
+                &anchor_identity,
+                &anchor_path,
+                &integrity_key,
+                &checkpoints,
+            )?
+        } else {
+            None
+        };
         let anchor_bytes = if let Some(published) = recovered_publication {
             anchor_file = published.file;
             anchor_identity = published.identity;
@@ -3217,6 +3345,97 @@ mod tests {
             limits,
         )
         .expect("valid direct envelope")
+    }
+
+    #[test]
+    fn migration_reauthenticates_recovers_missing_anchor_and_rejects_source_replay(
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new()?;
+        let source = temp.path().join("source.jsonl");
+        let target = temp.path().join("target.jsonl");
+        let limits = test_limits();
+        let mut store = MessagingStore::create(
+            &source,
+            "broker-one",
+            authority(),
+            limits.clone(),
+            integrity_key(),
+        )?;
+        store.append(StoreEvent::MessageSent {
+            envelope: direct_envelope(&limits),
+        })?;
+        let events = store.events().to_vec();
+        drop(store);
+        let source_bytes = fs::read(&source)?;
+        let target_key = || StoreIntegrityKey::new([0xa7; STORE_INTEGRITY_KEY_BYTES]);
+        MessagingStore::migration_import(&target, &events, target_key())?;
+        let target_bytes = fs::read(&target)?;
+        assert_ne!(target_bytes, source_bytes);
+        assert!(
+            MessagingStore::open(&target, "broker", &authority(), &limits, integrity_key())
+                .is_err()
+        );
+        let opened = MessagingStore::open(&target, "broker", &authority(), &limits, target_key())?;
+        assert_eq!(opened.events(), events);
+        drop(opened);
+        // The data publication committed, then the process stopped before its
+        // anchor. Only the pinned exact destination bytes can recover this gap.
+        fs::remove_file(tail_anchor_path(&target))?;
+        MessagingStore::migration_import(&target, &events, target_key())?;
+        assert_eq!(fs::read(&target)?, target_bytes);
+        MessagingStore::migration_import(&target, &events, target_key())?;
+        fs::write(&target, &source_bytes)?;
+        assert!(MessagingStore::migration_import(&target, &events, target_key()).is_err());
+        assert_eq!(fs::read(&target)?, source_bytes);
+        fs::write(&target, &target_bytes)?;
+        overwrite_broker_identity_byte(&target);
+        let tampered = fs::read(&target)?;
+        assert!(MessagingStore::migration_import(&target, &events, target_key()).is_err());
+        assert_eq!(fs::read(&target)?, tampered);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_source_refuses_stale_anchor_without_healing_source_bytes() -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new()?;
+        let path = temp.path().join("source.jsonl");
+        let limits = test_limits();
+        let mut store = MessagingStore::create(
+            &path,
+            "broker-one",
+            authority(),
+            limits.clone(),
+            integrity_key(),
+        )?;
+        let anchor = tail_anchor_path(&path);
+        let stale_anchor = fs::read(&anchor)?;
+        store.append(StoreEvent::MessageSent {
+            envelope: direct_envelope(&limits),
+        })?;
+        drop(store);
+        fs::write(&anchor, &stale_anchor)?;
+        let data = fs::read(&path)?;
+        assert!(MessagingStore::open_migration_source(
+            &path,
+            "broker",
+            &authority(),
+            &limits,
+            integrity_key()
+        )
+        .is_err());
+        assert_eq!(fs::read(&anchor)?, stale_anchor);
+        assert_eq!(fs::read(&path)?, data);
+        Ok(())
     }
 
     fn legacy_unkeyed_checksum(

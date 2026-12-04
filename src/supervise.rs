@@ -262,6 +262,7 @@ pub use assignment_shape::{
 };
 mod assignment_executor;
 pub mod authored_checks;
+mod bounded_change;
 #[cfg(target_os = "linux")]
 pub mod remote_cli;
 pub mod remote_execution;
@@ -299,6 +300,7 @@ pub(crate) use follow_up_lease::{
 };
 
 mod repository;
+pub(crate) use repository::repository_dirty_paths;
 use repository::*;
 
 mod decision_shadow;
@@ -344,7 +346,7 @@ pub(crate) use runtime_executables::{
     bind_resume as bind_frozen_runtime_executables_for_run, require_only_runtime_binding,
 };
 
-mod messaging_bridge;
+pub(crate) mod messaging_bridge;
 
 pub(crate) mod cam_authority_child_env;
 
@@ -464,6 +466,7 @@ mod journal_command;
 use journal::*;
 
 mod checkpoint;
+pub(crate) use checkpoint::validate_supervisor_checkpoint_migration;
 use checkpoint::*;
 
 mod acceptance;
@@ -472,6 +475,7 @@ use acceptance::*;
 use researcher::*;
 
 mod helper_inventory;
+mod operator_evidence;
 mod reporting;
 mod target_containment;
 #[cfg(all(test, target_os = "linux"))]
@@ -2157,6 +2161,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct SupervisorPlanMetadata {
+    bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
@@ -3552,6 +3557,11 @@ pub struct CommandRunRecord {
     pub environment_preflight_results: Vec<EnvironmentPreflightResult>,
     #[serde(default)]
     pub environment_failures: Vec<EnvironmentFailure>,
+    /// Supervisor-owned resolution of this rejected attempt after a contained
+    /// retry of the same assignment succeeded. Original diagnostics stay intact.
+    /// Never accepted from a child report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_retry_recovered: Option<crate::external_agent::ProviderCapacityFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3641,6 +3651,7 @@ pub struct SupervisorStatusReport {
     pub final_report_path: PathBuf,
     pub final_report_exists: bool,
     pub lifecycle: SupervisorRunLifecycle,
+    pub operator_evidence: operator_evidence::OperatorEvidence,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_gate_denial: Option<GateDenial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4067,6 +4078,7 @@ fn write_test_finalized_megafile_decomposition_evidence_with_binding(
         sandbox_denials: Vec::new(),
         environment_preflight_results: Vec::new(),
         environment_failures: Vec::new(),
+        capacity_retry_recovered: None,
         error: None,
         grok_stream_usage_evidence: None,
         grok_acp_parent_evidence: None,
@@ -4725,6 +4737,7 @@ struct QuarantinedAssignmentAuthority {
 #[derive(Default)]
 struct AssignmentExecutionOutcome {
     command_records: Vec<CommandRunRecord>,
+    pending_capacity_retries: BTreeMap<(String, String, String), vibe_worker::PendingCapacityRetry>,
     usage_samples: Vec<RoleUsageSample>,
     usage_incomplete: bool,
     report: Option<OrchestratorReviewReport>,

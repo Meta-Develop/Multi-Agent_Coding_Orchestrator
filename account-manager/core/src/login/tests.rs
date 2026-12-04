@@ -710,11 +710,11 @@ fn service_drop_leaves_unknown_status_without_aborting_inflight_writer() {
 #[test]
 fn unfinished_expiry_signals_cancel_and_retains_handle_until_settled() {
     let (_dir, adapter, registry) = cancel_driver_adapter();
-    let (runtime, service) = service_with_retain(&registry, Duration::from_millis(50));
+    let (runtime, service) = service_with_retain(&registry, Duration::from_millis(400));
     let started = service
         .start(start_request("work", "key-expiry"), &adapter)
         .expect("start");
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(450)).await });
     let mid = service
         .status(&started.handle, &started.binding)
         .expect("status");

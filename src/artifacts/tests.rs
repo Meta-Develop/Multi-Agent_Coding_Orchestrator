@@ -3,6 +3,507 @@ use crate::worktree::{WorktreeCreateOptions, WorktreeManager};
 use git2::{Oid, Signature};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+fn artifact_quarantine_snapshot(root: &SafeRoot) -> Result<Vec<u8>> {
+    fn visit(path: &Path, entries: &mut BTreeMap<PathBuf, Value>) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::symlink_metadata(path)?;
+        let contents = if metadata.is_file() {
+            fs::read(path)?
+        } else {
+            Vec::new()
+        };
+        entries.insert(
+            path.to_path_buf(),
+            serde_json::json!({
+                "device": metadata.dev(), "inode": metadata.ino(),
+                "mode": metadata.mode(), "owner": metadata.uid(), "group": metadata.gid(),
+                "links": metadata.nlink(), "length": metadata.len(),
+                "modified": [metadata.mtime(), metadata.mtime_nsec()],
+                "changed": [metadata.ctime(), metadata.ctime_nsec()], "contents": contents,
+            }),
+        );
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path)? {
+                visit(&entry?.path(), entries)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut entries = BTreeMap::new();
+    visit(root.path(), &mut entries)?;
+    serde_json::to_vec(&entries).context("serialize quarantine snapshot")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_recovers_preparation_proofs_at_the_same_coordinate() -> Result<()> {
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "partial sentinel",
+        "after sentinel sync",
+    ] {
+        let (_temp, repo) = committed_repo();
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("legacy-preparation-retry")?;
+        let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let repository = discover_artifact_repository(&repo)?;
+        assert!(control_family_root(&repository, family.into(), false)?.is_none());
+        let root = open_existing_run_root(&repository, family)?;
+        let source = root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let coordinate = retention_item_quarantine_name(run_id.as_str(), source.identity())?;
+        assert_eq!(
+            coordinate,
+            retention_item_quarantine_name(run_id.as_str(), source.identity())?
+        );
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        assert!(prune_runs(&repo, family, 0, false).is_err(), "{phase}");
+        let quarantine = open_or_create_quarantine(&root)?;
+        let before = quarantine.direct_child_names_bounded(8)?;
+        let has_container = matches!(
+            phase,
+            "after mkdir" | "partial sentinel" | "after sentinel sync"
+        );
+        assert_eq!(
+            quarantine.direct_child_exists(&coordinate)?,
+            has_container,
+            "{phase}"
+        );
+        assert_eq!(before.len(), 1 + usize::from(has_container));
+        assert!(root.direct_child_exists(run_id.as_str())?);
+        // Partial authorizations may fail closed during inventory, but scans
+        // must never repair or delete them without the family lock.
+        let _ = scan_registered_finalization_markers(&repository, None);
+        assert_eq!(quarantine.direct_child_names_bounded(8)?, before);
+        assert_eq!(
+            prune_runs(&repo, family, 0, false)?.deleted_count,
+            1,
+            "{phase}"
+        );
+        assert!(!root.direct_child_exists(run_id.as_str())?);
+        assert!(quarantine.is_empty()?, "{phase}");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_recovers_terminal_preparation_proofs() -> Result<()> {
+    for phase in [
+        "after proof creation",
+        "partial proof",
+        "after authorization",
+        "after mkdir",
+        "after sentinel creation",
+        "partial sentinel",
+        "after sentinel sync",
+    ] {
+        let (_temp, repo) = committed_repo();
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("legacy-terminal-preparation")?;
+        let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let repository = discover_artifact_repository(&repo)?;
+        assert!(control_family_root(&repository, family.into(), false)?.is_none());
+        let root = open_existing_run_root(&repository, family)?;
+        let source = root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let coordinate = retention_item_quarantine_name(run_id.as_str(), source.identity())?;
+        let terminal = crate::safe_state::quarantined_direct_child_cleanup_name(
+            &coordinate,
+            source.identity(),
+        )?;
+        let quarantine = open_or_create_quarantine(&root)?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        crate::safe_state::quarantine_directory_between(
+            &root,
+            OsStr::new(run_id.as_str()),
+            &quarantine,
+            &coordinate,
+            source.identity(),
+        )?;
+        crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        let error = crate::safe_state::remove_quarantined_direct_child_tree(
+            &quarantine,
+            &coordinate,
+            source.identity(),
+            TreeLinkPolicy::RejectLinksAndSpecialFiles,
+        )
+        .expect_err("interrupt terminal wrapper preparation");
+        assert!(format!("{error:#}").contains(phase));
+        assert!(!root.direct_child_exists(run_id.as_str())?);
+        assert!(quarantine.direct_child_exists(&coordinate)?);
+        assert_eq!(
+            quarantine.direct_child_exists(&terminal)?,
+            matches!(
+                phase,
+                "after mkdir"
+                    | "after sentinel creation"
+                    | "partial sentinel"
+                    | "after sentinel sync"
+            )
+        );
+        let before = artifact_quarantine_snapshot(&quarantine)?;
+        // Inventory may refuse a partial authorization, but cannot repair it.
+        let _ = scan_registered_finalization_markers(&repository, None);
+        let _ = prune_runs(&repo, family, 0, true);
+        assert_eq!(
+            artifact_quarantine_snapshot(&quarantine)?,
+            before,
+            "{phase}"
+        );
+        assert_eq!(
+            prune_runs(&repo, family, 0, false)?.deleted_count,
+            0,
+            "{phase}"
+        );
+        assert!(quarantine.is_empty()?, "{phase}");
+        prune_runs(&repo, family, 0, false)?;
+        assert!(quarantine.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_recovers_sentinel_bound_terminal_deletion() -> Result<()> {
+    for phase in [
+        "before move",
+        "after move",
+        "preceding container removed",
+        "terminal missing",
+        "terminal replaced",
+    ] {
+        let (_temp, repo) = committed_repo();
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("legacy-terminal-sentinel")?;
+        finalize_private_test_run(&repo, family, &run_id, "consult");
+        let repository = discover_artifact_repository(&repo)?;
+        assert!(control_family_root(&repository, family.into(), false)?.is_none());
+        let root = open_existing_run_root(&repository, family)?;
+        let source = root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let coordinate = retention_item_quarantine_name(run_id.as_str(), source.identity())?;
+        let terminal = crate::safe_state::quarantined_direct_child_cleanup_name(
+            &coordinate,
+            source.identity(),
+        )?;
+        let quarantine = open_or_create_quarantine(&root)?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        {
+            let root_lock = BoundArtifactLock::acquire(&root, ROOT_LOCK_FILE)?;
+            crate::safe_state::quarantine_directory_between(
+                &root,
+                OsStr::new(run_id.as_str()),
+                &quarantine,
+                &coordinate,
+                source.identity(),
+            )?;
+            // Interrupt after the terminal sentinel is durable and its
+            // preparation proof is gone, before Stage 1's payload moves.
+            crate::safe_state::interrupt_after_quarantine_container_prepare();
+            let error = crate::safe_state::remove_quarantined_direct_child_tree(
+                &quarantine,
+                &coordinate,
+                source.identity(),
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )
+            .expect_err("interrupt terminal preparation after proof removal");
+            assert!(format!("{error:#}").contains("after durable quarantine container preparation"));
+            root_lock.verify(&root)?;
+        }
+        assert_eq!(quarantine.direct_child_names_bounded(4)?.len(), 2);
+        let preceding_path = quarantine.path().join(&coordinate);
+        let terminal_path = quarantine.path().join(&terminal);
+        // Retain the original inode even when modeling its replacement below.
+        let _terminal_binding = SafeRoot::open_existing(&terminal_path)?;
+        assert!(preceding_path.join("payload").is_dir());
+        assert!(!terminal_path.join("payload").exists());
+        if matches!(phase, "after move" | "preceding container removed") {
+            // Model the next crash window without creating either proof.
+            fs::rename(
+                preceding_path.join("payload"),
+                terminal_path.join("payload"),
+            )?;
+            if phase == "preceding container removed" {
+                fs::remove_file(preceding_path.join(".maco-quarantine-container-v1"))?;
+                fs::remove_dir(&preceding_path)?;
+            }
+        }
+        let unverified = matches!(phase, "terminal missing" | "terminal replaced");
+        if unverified {
+            let sentinel_name = ".maco-quarantine-container-v1";
+            let sentinel = fs::read(terminal_path.join(sentinel_name))?;
+            fs::remove_file(terminal_path.join(sentinel_name))?;
+            fs::remove_dir(&terminal_path)?;
+            if phase == "terminal replaced" {
+                let replacement = quarantine.reserve_direct_child_directory(&terminal)?;
+                let replacement = SafeRoot::open_existing(replacement.path())?;
+                crate::safe_state::AtomicStateWriter::write_direct(
+                    &replacement,
+                    sentinel_name,
+                    &sentinel,
+                )?;
+            }
+        }
+        let before = artifact_quarantine_snapshot(&quarantine)?;
+        assert!(ensure_quarantine_empty(&quarantine).is_err());
+        let inspection = scan_registered_finalization_markers(&repository, None);
+        let dry_run = prune_runs(&repo, family, 0, true);
+        if phase == "terminal replaced" {
+            assert!(inspection.is_err());
+            assert!(dry_run.is_err());
+        } else {
+            assert_eq!(inspection?, 1);
+            dry_run?;
+        }
+        assert_eq!(
+            artifact_quarantine_snapshot(&quarantine)?,
+            before,
+            "{phase}"
+        );
+        let retry = prune_runs(&repo, family, 0, false);
+        if unverified {
+            if phase == "terminal replaced" {
+                assert!(retry.is_err());
+            } else {
+                assert_eq!(retry?.deleted_count, 0);
+            }
+            assert!(ensure_quarantine_empty(&quarantine).is_err());
+            assert!(preceding_path.join("payload").is_dir());
+            assert_eq!(
+                artifact_quarantine_snapshot(&quarantine)?,
+                before,
+                "{phase}"
+            );
+            continue;
+        }
+        assert_eq!(retry?.deleted_count, 0, "{phase}");
+        assert!(quarantine.is_empty()?, "{phase}");
+        assert!(!root.direct_child_exists(run_id.as_str())?);
+        prune_runs(&repo, family, 0, false)?;
+        assert!(quarantine.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_recovers_cleanup_proofs_even_without_an_inventory_item() -> Result<()> {
+    for phase in [
+        "sentinel unlinked",
+        "first wrapper removed",
+        "cleanup wrapper removed",
+    ] {
+        let (_temp, repo) = committed_repo();
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("legacy-cleanup-retry")?;
+        let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let repository = discover_artifact_repository(&repo)?;
+        assert!(control_family_root(&repository, family.into(), false)?.is_none());
+        let root = open_existing_run_root(&repository, family)?;
+        let source = root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let coordinate = retention_item_quarantine_name(run_id.as_str(), source.identity())?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        let after_rmdir = phase != "sentinel unlinked";
+        crate::safe_state::interrupt_quarantine_container_cleanup(after_rmdir);
+        assert!(prune_runs(&repo, family, 0, false).is_err());
+        assert!(!root.direct_child_exists(run_id.as_str())?);
+        let quarantine = open_or_create_quarantine(&root)?;
+        if phase == "cleanup wrapper removed" {
+            crate::safe_state::interrupt_quarantine_container_cleanup(true);
+            assert!(crate::safe_state::remove_quarantined_direct_child_tree(
+                &quarantine,
+                &coordinate,
+                source.identity(),
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )
+            .is_err());
+        }
+        assert_eq!(quarantine.direct_child_exists(&coordinate)?, !after_rmdir);
+        let before = quarantine.direct_child_names_bounded(8)?;
+        assert_eq!(before.len(), if after_rmdir { 2 } else { 3 });
+        let snapshot = artifact_quarantine_snapshot(&quarantine)?;
+        if phase == "cleanup wrapper removed" {
+            ensure_quarantine_empty(&quarantine)?;
+        } else {
+            assert!(ensure_quarantine_empty(&quarantine).is_err());
+        }
+        let marker_count = scan_registered_finalization_markers(&repository, None)?;
+        assert_eq!(
+            marker_count,
+            usize::from(phase != "cleanup wrapper removed")
+        );
+        prune_runs(&repo, family, 0, true)?;
+        assert_eq!(quarantine.direct_child_names_bounded(8)?, before);
+        assert_eq!(artifact_quarantine_snapshot(&quarantine)?, snapshot);
+        assert_eq!(prune_runs(&repo, family, 0, false)?.deleted_count, 0);
+        assert!(quarantine.is_empty()?);
+        prune_runs(&repo, family, 0, false)?;
+        assert!(quarantine.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_preparation_recovery_rejects_source_replacement() -> Result<()> {
+    for phase in ["partial proof", "after authorization"] {
+        let (_temp, repo) = committed_repo();
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("legacy-replaced-source")?;
+        let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        let repository = discover_artifact_repository(&repo)?;
+        let root = open_existing_run_root(&repository, family)?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        assert!(prune_runs(&repo, family, 0, false).is_err());
+        let quarantine = open_or_create_quarantine(&root)?;
+        let before = quarantine.direct_child_names_bounded(8)?;
+        let proof_bytes = fs::read(quarantine.path().join(&before[0]))?;
+        fs::rename(
+            root.path().join(run_id.as_str()),
+            root.path().join("retained-source"),
+        )?;
+        root.reserve_direct_child_directory(run_id.as_str())?;
+        assert!(prune_runs(&repo, family, 0, false).is_err());
+        assert_eq!(quarantine.direct_child_names_bounded(8)?, before);
+        assert_eq!(fs::read(quarantine.path().join(&before[0]))?, proof_bytes);
+        assert!(root.direct_child_exists(run_id.as_str())?);
+        assert!(root.direct_child_exists("retained-source")?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_uses_exclusive_slots_when_noreplace_is_unsupported() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let run_id = RunId::new("slot-retention")?;
+    let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+    writer.write_bytes(
+        family.final_report_relative_path(),
+        b"{}",
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    writer.finalize(family.final_report_relative_path(), false)?;
+    let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+    assert_eq!(prune_runs(&repo, family, 0, false)?.deleted_count, 1);
+    assert!(!run_dir(&repo, family, &run_id).exists());
+    assert!(
+        fs::read_dir(run_root(&repo, family).join(QUARANTINE_DIRECTORY))?
+            .next()
+            .is_none()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quarantined_container_markers_still_block_replacement_key_epochs() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let run_id = RunId::new("slot-key-scope")?;
+    let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "consult")?;
+    writer.write_bytes(
+        family.final_report_relative_path(),
+        b"{}",
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    writer.finalize(family.final_report_relative_path(), false)?;
+    let repository = discover_artifact_repository(&repo)?;
+    let root = open_existing_run_root(&repository, family)?;
+    let run = root.bind_existing_direct_child_directory(run_id.as_str())?;
+    let quarantine = open_or_create_quarantine(&root)?;
+    let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+    rename_bound_directory(
+        &root,
+        OsStr::new(run_id.as_str()),
+        run.identity(),
+        &quarantine,
+        OsStr::new("quarantined-run"),
+    )?;
+    assert_eq!(scan_registered_finalization_markers(&repository, None)?, 1);
+    let auth = repository_authenticator_key_only(&repo)?;
+    fs::remove_file(
+        auth.state_root()
+            .path()
+            .join(authentication_key_file_name()),
+    )?;
+    assert!(repository_auth_writer(&repo).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_markers_keep_optional_binding_fields_out_of_canonical_json() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let mut writer =
+        ArtifactRunWriter::reserve(&repo, family, RunId::new("legacy-schema")?, "consult")?;
+    writer.write_bytes(
+        family.final_report_relative_path(),
+        b"{}",
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    let binding = serde_json::to_value(writer.resume_binding()?)?;
+    assert!(binding.get("control_placement").is_none());
+    assert!(binding["files"][0].get("identity").is_none());
+    let marker = writer.finalize(family.final_report_relative_path(), false)?;
+    let json = serde_json::to_value(&marker)?;
+    assert!(json.get("control_placement").is_none());
+    assert!(json["files"][0].get("identity").is_none());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn authentication_reopen_refuses_replaced_repository_binding_before_key_access() -> Result<()> {
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    git2::Repository::init(&first)?;
+    git2::Repository::init(&second)?;
+    let binding = discover_artifact_repository(&first)?;
+    fs::rename(first.join(".git"), first.join("retained-git"))?;
+    fs::rename(second.join(".git"), first.join(".git"))?;
+    assert!(repository_authenticator_key_only_for(&binding).is_err());
+    assert!(open_artifact_auth_writer(&binding).is_err());
+    assert!(!first.join(".git/maco").exists());
+    assert!(!first.join("retained-git/maco").exists());
+    Ok(())
+}
+
 #[test]
 fn sha256_matches_standard_vector() {
     assert_eq!(
@@ -2318,4 +2819,222 @@ fn mode(path: &Path) -> u32 {
         .permissions()
         .mode()
         & 0o777
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn marker_discovery_shares_one_byte_budget_across_markers_without_a_key() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let mut lengths = Vec::new();
+    for id in ["byte-budget-first", "byte-budget-second"] {
+        let mut writer = ArtifactRunWriter::reserve(&repo, family, RunId::new(id)?, "consult")?;
+        writer.write_bytes(
+            family.final_report_relative_path(),
+            b"{}",
+            ArtifactFileDisposition::PrivateEvidence,
+        )?;
+        writer.finalize(family.final_report_relative_path(), false)?;
+        lengths.push(
+            fs::metadata(run_dir(&repo, family, &RunId::new(id)?).join(FINALIZATION_MARKER))?.len(),
+        );
+    }
+    let repository = discover_artifact_repository(&repo)?;
+    assert_eq!(scan_registered_finalization_markers(&repository, None)?, 2);
+    let mut marker_bytes =
+        MAX_MARKER_SCAN_TOTAL_BYTES - lengths.into_iter().max().context("marker lengths")?;
+    let error = registered_finalization_markers(&repository, &mut marker_bytes)
+        .expect_err("second discovery read must exhaust the shared budget");
+    assert!(error.to_string().contains("aggregate budget"));
+    assert!(marker_bytes > MAX_MARKER_SCAN_TOTAL_BYTES);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_artifact_scans_recognize_empty_container_cleanup_and_orphan_proofs() -> Result<()> {
+    for after_rmdir in [false, true] {
+        let (_temp, repo) = committed_repo();
+        let repository = discover_artifact_repository(&repo)?;
+        let root = open_or_create_run_root(&repository, RunArtifactFamily::Consult)?;
+        let quarantine = open_or_create_quarantine(&root)?;
+        let child = quarantine.reserve_direct_child_directory("source")?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        crate::safe_state::quarantine_direct_child_directory(
+            &quarantine,
+            "source",
+            "quarantined-run",
+            child.identity(),
+        )?;
+        // Arm the crash only once removal reaches the terminal tree: the
+        // first wrapper and its cleanup proof have already been removed.
+        let terminal_cleanup = crate::safe_state::set_scavenge_deadline_hook(move |phase| {
+            if phase == "before opening quarantined tree" {
+                crate::safe_state::interrupt_quarantine_container_cleanup(after_rmdir);
+            }
+            false
+        });
+        assert!(crate::safe_state::remove_quarantined_direct_child_tree(
+            &quarantine,
+            "quarantined-run",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )
+        .is_err());
+        drop(terminal_cleanup);
+        // After terminal rmdir there is exactly one orphan proof, with no
+        // remaining payload or preceding-wrapper cleanup authorization.
+        assert_eq!(
+            quarantine.direct_child_names_bounded(4)?.len(),
+            if after_rmdir { 1 } else { 2 }
+        );
+        let before = artifact_quarantine_snapshot(&quarantine)?;
+        ensure_quarantine_empty(&quarantine)?;
+        assert_eq!(scan_registered_finalization_markers(&repository, None)?, 0);
+        assert_eq!(artifact_quarantine_snapshot(&quarantine)?, before);
+        crate::safe_state::remove_quarantined_direct_child_tree(
+            &quarantine,
+            "quarantined-run",
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )?;
+        assert!(quarantine.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_artifact_scans_recognize_interrupted_container_preparation() -> Result<()> {
+    for phase in [
+        "after authorization",
+        "after mkdir",
+        "after sentinel creation",
+        "partial sentinel",
+        "after sentinel sync",
+    ] {
+        let (_temp, repo) = committed_repo();
+        let repository = discover_artifact_repository(&repo)?;
+        let root = open_or_create_run_root(&repository, RunArtifactFamily::Consult)?;
+        let quarantine = open_or_create_quarantine(&root)?;
+        let source = root.reserve_direct_child_directory("source")?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        assert!(crate::safe_state::quarantine_directory_between(
+            &root,
+            OsStr::new("source"),
+            &quarantine,
+            OsStr::new("quarantined-run"),
+            source.identity()
+        )
+        .is_err());
+        let before = quarantine.direct_child_names_bounded(16)?;
+        ensure_quarantine_empty(&quarantine)?;
+        assert_eq!(scan_registered_finalization_markers(&repository, None)?, 0);
+        assert_eq!(quarantine.direct_child_names_bounded(16)?, before);
+        crate::safe_state::quarantine_directory_between(
+            &root,
+            OsStr::new("source"),
+            &quarantine,
+            OsStr::new("quarantined-run"),
+            source.identity(),
+        )?;
+        crate::safe_state::remove_quarantined_direct_child_tree(
+            &quarantine,
+            "quarantined-run",
+            source.identity(),
+            TreeLinkPolicy::UnlinkLinks,
+        )?;
+        assert!(quarantine.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_intent_recovers_orphan_proofs_in_payload_and_control_roots() -> Result<()> {
+    for control_crash in [false, true] {
+        let temp = TempDir::new()?;
+        let payload_root = SafeRoot::open_or_create(temp.path().join("payloads"))?;
+        let quarantine = SafeRoot::open_or_create(temp.path().join("quarantine"))?;
+        let controls = SafeRoot::open_or_create(temp.path().join("controls"))?;
+        let payload = payload_root.reserve_direct_child_directory("retention-run")?;
+        let control = controls.reserve_direct_child_directory("retention-run")?;
+        let intent = ArtifactRetentionIntent {
+            run_id: "retention-run".to_string(),
+            payload_root: payload_root.identity().clone(),
+            payload: payload.identity().clone(),
+            control_runs: controls.identity().clone(),
+            control_run: control.identity().clone(),
+            quarantine: "quarantined-run".to_string(),
+        };
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        if control_crash {
+            crate::safe_state::quarantine_directory_between(
+                &payload_root,
+                OsStr::new(&intent.run_id),
+                &quarantine,
+                OsStr::new(&intent.quarantine),
+                &intent.payload,
+            )?;
+            crate::safe_state::remove_quarantined_direct_child_tree(
+                &quarantine,
+                &intent.quarantine,
+                &intent.payload,
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )?;
+            crate::safe_state::interrupt_quarantine_container_cleanup(true);
+            assert!(remove_direct_child_tree(
+                &controls,
+                &intent.run_id,
+                Some(&intent.control_run),
+                TreeLinkPolicy::RejectLinksAndSpecialFiles
+            )
+            .is_err());
+            assert_eq!(controls.direct_child_names_bounded(8)?.len(), 1);
+        } else {
+            crate::safe_state::interrupt_quarantine_container_cleanup(true);
+            assert!(
+                finish_retention_intent(&payload_root, &quarantine, &controls, &intent).is_err()
+            );
+            let names = quarantine.direct_child_names_bounded(8)?;
+            assert!(names
+                .iter()
+                .any(|name| crate::safe_state::is_empty_container_cleanup_proof(
+                    &quarantine,
+                    name
+                )
+                .unwrap_or(false)));
+        }
+        finish_retention_intent(&payload_root, &quarantine, &controls, &intent)?;
+        // The intent can outlive both completed deletions as well.
+        finish_retention_intent(&payload_root, &quarantine, &controls, &intent)?;
+        assert!(payload_root.is_empty()?);
+        assert!(quarantine.is_empty()?);
+        assert!(controls.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scratch_cleanup_recovers_orphan_proof_after_container_removal() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let mut writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Consult,
+        RunId::new("scratch-orphan-proof")?,
+        "consult",
+    )?;
+    let before = writer.run.direct_child_names_bounded(16)?;
+    let scratch = writer.create_scratch_dir("incoming")?;
+    let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+    crate::safe_state::interrupt_quarantine_container_cleanup(true);
+    assert!(writer.discard_scratch(&scratch).is_err());
+    assert!(!scratch.path().exists());
+    assert_eq!(writer.outstanding_scratches.len(), 1);
+    writer.discard_scratch(&scratch)?;
+    assert!(writer.outstanding_scratches.is_empty());
+    assert_eq!(writer.run.direct_child_names_bounded(16)?, before);
+    Ok(())
 }

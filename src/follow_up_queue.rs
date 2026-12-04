@@ -15,11 +15,14 @@ pub(crate) mod lease;
 use crate::supervise::AssignmentPhase;
 use crate::{
     artifacts::state_auth::{sha256_hex, AuthenticationDomain, RepositoryAuthenticator},
+    decision_claim::DecisionRegistry,
+    decision_ref::check_decision_ref,
+    decision_store::DecisionStore,
     external_agent::EnvironmentFailure,
     gate_denial::{ExternalSideEffectState, GateDenial},
     machine_global::{machine_global_config_content_binding, MachineGlobalRetentionBinding},
     safe_state::FileIdentity,
-    state_journal::{AuthenticatedStateJournal, JournalRecord, JournalSpec},
+    state_journal::{AuthenticatedStateJournal, JournalRecord, JournalSpec, MigratedJournalRecord},
     supervise::{
         validate_generated_follow_up_plan_document_in_repo, AuthenticatedGeneratedFollowUpTerminal,
         GeneratedFollowUpDispatchStatus, GeneratedFollowUpTaskRecord, SupervisorPlan,
@@ -65,7 +68,7 @@ const BATCH_ID_DOMAIN: &[u8] = b"MACO\0generated-follow-up-queue-batch\0v1\0";
 const SUBORDINATE_RUN_GRAPH_VISIT_DOMAIN: &[u8] =
     b"MACO\0generated-follow-up-subordinate-run\0v1\0";
 
-enum GeneratedFollowUpQueueJournalSpec {}
+pub(crate) enum GeneratedFollowUpQueueJournalSpec {}
 
 impl JournalSpec for GeneratedFollowUpQueueJournalSpec {
     const FORMAT_VERSION: u32 = QUEUE_FORMAT_VERSION;
@@ -198,6 +201,11 @@ pub(crate) struct GeneratedFollowUpQueueSource {
     outer_entrypoint: GeneratedFollowUpQueueEntrypoint,
     outer_command_run_id: String,
     repository_id: String,
+    // Historical queue/item/subordinate-run identities survive a key change.
+    // Only migration establishes this authenticated origin; repository_id
+    // always names the epoch that currently owns the journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_repository_id: Option<String>,
     whole_primary_baseline_sha256: String,
     machine_global_retention: GeneratedFollowUpRetentionBinding,
     cascade_depth: u8,
@@ -225,6 +233,7 @@ impl GeneratedFollowUpQueueSource {
             outer_entrypoint: input.outer_entrypoint,
             outer_command_run_id: input.outer_command_run_id,
             repository_id: input.repository_id,
+            origin_repository_id: None,
             whole_primary_baseline_sha256: input.whole_primary_baseline_sha256,
             machine_global_retention: input.machine_global_retention,
             cascade_depth: SOURCE_CASCADE_DEPTH,
@@ -310,6 +319,9 @@ impl GeneratedFollowUpQueueSource {
             bail!("generated follow-up queue source must be observed accepted and publishable");
         }
         validate_sha256_id(&self.repository_id, "repository authentication identity")?;
+        if let Some(origin) = &self.origin_repository_id {
+            validate_sha256_id(origin, "historical repository authentication identity")?;
+        }
         validate_sha256_id(
             &self.whole_primary_baseline_sha256,
             "whole-primary baseline binding",
@@ -1110,7 +1122,68 @@ pub(crate) struct GeneratedFollowUpQueue {
     snapshot: GeneratedFollowUpQueueSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigratedFollowUpQueue {
+    instance_id: String,
+    records: Vec<MigratedJournalRecord>,
+}
+
 impl GeneratedFollowUpQueue {
+    pub(crate) fn migration_export(
+        mut authenticator: impl FnMut() -> Result<RepositoryAuthenticator>,
+        instance_id: &str,
+    ) -> Result<MigratedFollowUpQueue> {
+        let auth = authenticator()?;
+        let repository_id = auth.binding().repository_id.clone();
+        let records = QueueJournal::migration_export(auth, instance_id)?;
+        let registry = DecisionStore::migration_load_registry(authenticator()?)?;
+        let history = MigratedFollowUpQueue {
+            instance_id: instance_id.to_string(),
+            records,
+        };
+        let snapshot = replay_migrated_queue(&history, registry.as_ref())?;
+        if snapshot.source.repository_id != repository_id {
+            bail!("follow-up migration source belongs to a different repository epoch");
+        }
+        Ok(history)
+    }
+
+    /// Preserve immutable execution identities while rebinding the owning
+    /// repository and physical journal to the destination authentication epoch.
+    pub(crate) fn migration_import(
+        mut authenticator: impl FnMut() -> Result<RepositoryAuthenticator>,
+        history: &MigratedFollowUpQueue,
+    ) -> Result<()> {
+        let registry = DecisionStore::migration_load_registry(authenticator()?)?;
+        let snapshot = replay_migrated_queue(history, registry.as_ref())?;
+        let auth = authenticator()?;
+        let mut source = snapshot.source;
+        if source.origin_repository_id.is_none() {
+            source.origin_repository_id = Some(source.repository_id.clone());
+        }
+        source.repository_id = auth.binding().repository_id.clone();
+        verify_source_repository_binding(&auth, &source)?;
+        let instance_id = queue_journal_slot_id(&source)?;
+        let mut migrated = history.clone();
+        migrated.instance_id = instance_id.clone();
+        let first = migrated
+            .records
+            .first_mut()
+            .context("follow-up history is empty")?;
+        let mut created: QueueJournalEvent = serde_json::from_value(first.payload.clone())?;
+        let QueueJournalEvent::Created {
+            source: current, ..
+        } = &mut created
+        else {
+            bail!("follow-up migration must begin with creation");
+        };
+        *current = source;
+        first.payload = serde_json::to_value(created)?;
+        replay_migrated_queue(&migrated, registry.as_ref())?;
+        QueueJournal::migration_import(auth, &instance_id, &migrated.records)
+    }
+
     pub(crate) fn create(
         authenticator: RepositoryAuthenticator,
         source: GeneratedFollowUpQueueSource,
@@ -1160,7 +1233,11 @@ impl GeneratedFollowUpQueue {
             journal.records(),
             Some(journal.authenticator().common_dir()),
         )?;
-        if &snapshot.source != source {
+        let mut expected_source = source.clone();
+        // The journal's authenticated historical origin is retained metadata,
+        // not a caller-selected execution namespace.
+        expected_source.origin_repository_id = snapshot.source.origin_repository_id.clone();
+        if snapshot.source != expected_source {
             bail!("generated follow-up queue source identity changed across reopen");
         }
         Ok(Self { journal, snapshot })
@@ -1773,6 +1850,7 @@ impl GeneratedFollowUpQueue {
             self.snapshot.clone(),
             &event,
             Some(queue_decision_repo(self)),
+            None,
         )?;
         let event_data = queue_event_data(&self.snapshot, &event);
         self.journal
@@ -1782,17 +1860,59 @@ impl GeneratedFollowUpQueue {
     }
 }
 
+fn replay_migrated_queue(
+    history: &MigratedFollowUpQueue,
+    registry: Option<&DecisionRegistry>,
+) -> Result<GeneratedFollowUpQueueSnapshot> {
+    if history.records.len() > MAX_AUTHENTICATED_QUEUE_RECORDS {
+        bail!("follow-up migration exceeds its authenticated record bound");
+    }
+    replay_queue_values(
+        &history.instance_id,
+        history.records.iter().map(|record| {
+            (
+                record.phase.as_str(),
+                record.subject.as_deref(),
+                &record.payload,
+            )
+        }),
+        None,
+        registry,
+    )
+}
+
 fn replay_queue_records(
     journal_slot_id: &str,
     records: &[JournalRecord],
     repo: Option<&Path>,
 ) -> Result<GeneratedFollowUpQueueSnapshot> {
-    let first = records
-        .first()
+    replay_queue_values(
+        journal_slot_id,
+        records.iter().map(|record| {
+            (
+                record.phase.as_str(),
+                record.subject.as_deref(),
+                &record.payload,
+            )
+        }),
+        repo,
+        None,
+    )
+}
+
+fn replay_queue_values<'a>(
+    journal_slot_id: &str,
+    records: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a serde_json::Value)>,
+    repo: Option<&Path>,
+    registry: Option<&DecisionRegistry>,
+) -> Result<GeneratedFollowUpQueueSnapshot> {
+    let mut records = records.into_iter();
+    let (phase, subject, payload) = records
+        .next()
         .context("generated follow-up queue has no authenticated creation record")?;
-    let first_event: QueueJournalEvent = serde_json::from_value(first.payload.clone())
+    let first_event: QueueJournalEvent = serde_json::from_value(payload.clone())
         .context("generated follow-up queue creation payload is malformed")?;
-    if first.phase != first_event.phase() || first.subject.as_deref() != first_event.subject() {
+    if phase != first_event.phase() || subject != first_event.subject() {
         bail!("generated follow-up queue journal phase or subject is inconsistent");
     }
     let QueueJournalEvent::Created { source, bounds } = first_event else {
@@ -1819,13 +1939,13 @@ fn replay_queue_records(
         leases: BTreeMap::new(),
         lease_identity_items: BTreeMap::new(),
     };
-    for record in records.iter().skip(1) {
-        let event: QueueJournalEvent = serde_json::from_value(record.payload.clone())
+    for (phase, subject, payload) in records {
+        let event: QueueJournalEvent = serde_json::from_value(payload.clone())
             .context("generated follow-up queue journal payload is malformed")?;
-        if record.phase != event.phase() || record.subject.as_deref() != event.subject() {
+        if phase != event.phase() || subject != event.subject() {
             bail!("generated follow-up queue journal phase or subject is inconsistent");
         }
-        snapshot = apply_queue_event(snapshot, &event, repo)?;
+        snapshot = apply_queue_event(snapshot, &event, repo, registry)?;
     }
     Ok(snapshot)
 }
@@ -1834,6 +1954,7 @@ fn apply_queue_event(
     mut snapshot: GeneratedFollowUpQueueSnapshot,
     event: &QueueJournalEvent,
     repo: Option<&Path>,
+    registry: Option<&DecisionRegistry>,
 ) -> Result<GeneratedFollowUpQueueSnapshot> {
     match event {
         QueueJournalEvent::Created { .. } => {
@@ -1843,8 +1964,12 @@ fn apply_queue_event(
             if snapshot.enqueue_committed {
                 bail!("generated follow-up queue cannot stage after enqueue commit");
             }
-            let expected_id =
-                generated_follow_up_item_id_in_repo(&snapshot.source, &item.task, repo)?;
+            let expected_id = generated_follow_up_item_id_with_registry(
+                &snapshot.source,
+                &item.task,
+                repo,
+                registry,
+            )?;
             if item.item_id != expected_id {
                 bail!("generated follow-up item id does not match its immutable task record");
             }
@@ -2703,8 +2828,17 @@ fn generated_follow_up_item_id_in_repo(
     task: &GeneratedFollowUpTaskRecord,
     repo: Option<&Path>,
 ) -> Result<String> {
+    generated_follow_up_item_id_with_registry(source, task, repo, None)
+}
+
+fn generated_follow_up_item_id_with_registry(
+    source: &GeneratedFollowUpQueueSource,
+    task: &GeneratedFollowUpTaskRecord,
+    repo: Option<&Path>,
+    registry: Option<&DecisionRegistry>,
+) -> Result<String> {
     source.validate()?;
-    let canonical_task = canonical_validated_task_bytes(task, repo)?;
+    let canonical_task = canonical_validated_task_bytes_with_registry(task, repo, registry)?;
     let queue_instance_id = queue_instance_id(source)?;
     domain_separated_sha256(
         ITEM_ID_DOMAIN,
@@ -2716,7 +2850,15 @@ fn canonical_validated_task_bytes(
     task: &GeneratedFollowUpTaskRecord,
     repo: Option<&Path>,
 ) -> Result<Vec<u8>> {
-    validate_generated_follow_up_task(task, repo)?;
+    canonical_validated_task_bytes_with_registry(task, repo, None)
+}
+
+fn canonical_validated_task_bytes_with_registry(
+    task: &GeneratedFollowUpTaskRecord,
+    repo: Option<&Path>,
+    registry: Option<&DecisionRegistry>,
+) -> Result<Vec<u8>> {
+    validate_generated_follow_up_task(task, repo, registry)?;
     let canonical = serde_json::to_vec(task)
         .context("failed to serialize generated follow-up task canonically")?;
     if canonical.len() > MAX_CANONICAL_TASK_BYTES {
@@ -2738,6 +2880,7 @@ fn canonical_validated_task_bytes(
 fn validate_generated_follow_up_task(
     task: &GeneratedFollowUpTaskRecord,
     repo: Option<&Path>,
+    registry: Option<&DecisionRegistry>,
 ) -> Result<()> {
     let plan = &task.supervisor_plan;
     let context = &plan.generated_follow_up;
@@ -2764,6 +2907,7 @@ fn validate_generated_follow_up_task(
     }
 
     if repo.is_none()
+        && registry.is_none()
         && plan
             .assignments
             .iter()
@@ -2774,8 +2918,20 @@ fn validate_generated_follow_up_task(
         );
     }
 
-    let loaded = validate_generated_follow_up_plan_document_in_repo(plan, repo)?;
-    if loaded != ordinary_plan_from_generated(plan) {
+    // DecisionRefs have stable question/resolution semantics, not epoch MACs.
+    // During migration verify them against the explicitly authenticated registry
+    // before invoking the full plan loader without a selector-dependent lookup.
+    let mut checked_plan = plan.clone();
+    if let Some(registry) = registry {
+        for assignment in &mut checked_plan.assignments {
+            for reference in &assignment.decision_refs {
+                check_decision_ref(registry, reference)?;
+            }
+            assignment.decision_refs.clear();
+        }
+    }
+    let loaded = validate_generated_follow_up_plan_document_in_repo(&checked_plan, repo)?;
+    if loaded != ordinary_plan_from_generated(&checked_plan) {
         bail!("ordinary supervisor plan loader changed the generated follow-up task");
     }
     Ok(())
@@ -2802,7 +2958,11 @@ fn queue_instance_id(source: &GeneratedFollowUpQueueSource) -> Result<String> {
             b"publishable",
             source.outer_entrypoint.as_str().as_bytes(),
             source.outer_command_run_id.as_bytes(),
-            source.repository_id.as_bytes(),
+            source
+                .origin_repository_id
+                .as_deref()
+                .unwrap_or(&source.repository_id)
+                .as_bytes(),
             source.whole_primary_baseline_sha256.as_bytes(),
             source.machine_global_retention.binding_sha256.as_bytes(),
             source.machine_global_retention.root_id.as_bytes(),
@@ -3325,6 +3485,11 @@ fn queue_event_data(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_queue(repo: &Path) -> Result<(String, String)> {
+    tests::seed_migration_queue(repo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3362,6 +3527,135 @@ mod tests {
             .expect("repository auth writer")
             .into_authenticator()
             .expect("repository authenticator")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn seed_migration_queue(repo: &Path) -> Result<(String, String)> {
+        let source = source(repo, "source-external-migration");
+        let mut queue = GeneratedFollowUpQueue::create(authenticator(repo), source, bounds(1))?;
+        queue.enqueue_all_before_dispatch(&[generated_task("external-migration")])?;
+        let item_id = queue.snapshot.pending_item_ids()[0].to_string();
+        queue.claim(&item_id)?;
+        queue.mark_dispatch_started(&item_id)?;
+        Ok((queue.journal.instance_id().to_string(), item_id))
+    }
+
+    #[test]
+    fn migration_rebinds_queue_epoch_preserves_execution_and_resumes_exact_prefix() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let source_repo = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        Repository::init(&source_repo).expect("source repository");
+        Repository::init(&destination).expect("destination repository");
+        for repo in [&source_repo, &destination] {
+            DecisionStore::open(repo)
+                .expect("decision store")
+                .persist_registry(&resolved_registry())
+                .expect("matching authenticated decisions");
+        }
+        let source = source(&source_repo, "source-transfer");
+        let mut queue =
+            GeneratedFollowUpQueue::create(authenticator(&source_repo), source.clone(), bounds(1))
+                .expect("source queue");
+        queue
+            .enqueue_all_before_dispatch(&[cited_generated_task("transfer")])
+            .expect("enqueue with checked decision binding");
+        let item_id = queue.snapshot.pending_item_ids()[0].to_string();
+        queue.claim(&item_id).expect("claim");
+        queue
+            .mark_dispatch_started(&item_id)
+            .expect("ambiguous dispatch");
+        let instance_id = queue.journal.instance_id().to_string();
+        let logical_id = queue.snapshot.queue_instance_id.clone();
+        let source_record = queue
+            .journal
+            .root()
+            .path()
+            .join(&instance_id)
+            .join("00000000000000000001.json");
+        drop(queue);
+        let history = GeneratedFollowUpQueue::migration_export(
+            || Ok(authenticator(&source_repo)),
+            &instance_id,
+        )
+        .expect("authenticated export");
+        let mut partial = history.clone();
+        partial.records.truncate(2);
+        GeneratedFollowUpQueue::migration_import(|| Ok(authenticator(&destination)), &partial)
+            .expect("interrupted transfer");
+        GeneratedFollowUpQueue::migration_import(|| Ok(authenticator(&destination)), &history)
+            .expect("resume transfer");
+        GeneratedFollowUpQueue::migration_import(|| Ok(authenticator(&destination)), &history)
+            .expect("idempotent transfer");
+        let target = GeneratedFollowUpQueue::open_existing_for_source_execution(
+            authenticator(&destination),
+            source.source_supervisor_run_id(),
+            source.source_normalized_plan_sha256(),
+        )
+        .expect("target lookup")
+        .expect("target queue");
+        assert_ne!(target.snapshot.source.repository_id, source.repository_id);
+        assert_eq!(
+            target.snapshot.source.origin_repository_id.as_ref(),
+            Some(&source.repository_id)
+        );
+        assert_eq!(target.snapshot.queue_instance_id, logical_id);
+        assert_eq!(
+            target
+                .snapshot
+                .item(&item_id)
+                .expect("same immutable item")
+                .phase(),
+            GeneratedFollowUpQueuePhase::DispatchStarted
+        );
+        let target_instance = target.journal.instance_id().to_string();
+        let target_record = target
+            .journal
+            .root()
+            .path()
+            .join(&target_instance)
+            .join("00000000000000000001.json");
+        drop(target);
+        let mut current_source = source.clone();
+        current_source.repository_id = authenticator(&destination).binding().repository_id.clone();
+        let reopened = GeneratedFollowUpQueue::open(authenticator(&destination), &current_source)
+            .expect("ordinary target source reopen");
+        assert_eq!(reopened.snapshot.queue_instance_id, logical_id);
+        drop(reopened);
+        assert!(GeneratedFollowUpQueue::migration_import(
+            || Ok(authenticator(&destination)),
+            &partial
+        )
+        .is_err());
+        let mut changed = history.clone();
+        changed.records[0].payload["source"]["whole_primary_baseline_sha256"] =
+            serde_json::Value::from("8".repeat(64));
+        assert!(GeneratedFollowUpQueue::migration_import(
+            || Ok(authenticator(&destination)),
+            &changed
+        )
+        .is_err());
+        fs::write(
+            &target_record,
+            fs::read(&source_record).expect("source record"),
+        )
+        .expect("replay old epoch");
+        assert!(GeneratedFollowUpQueue::migration_export(
+            || Ok(authenticator(&destination)),
+            &target_instance
+        )
+        .is_err());
+        fs::write(&source_record, b"corrupt").expect("corrupt source record");
+        assert!(GeneratedFollowUpQueue::migration_export(
+            || Ok(authenticator(&source_repo)),
+            &instance_id
+        )
+        .is_err());
     }
 
     fn retained_machine_global() -> GeneratedFollowUpRetentionBinding {

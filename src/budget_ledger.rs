@@ -32,7 +32,7 @@ const LEDGER_FORMAT_VERSION: u32 = 1;
 const INSTANCE_ID: &str = "workspace";
 const INSTANCE_LOCK_NAME: &str = ".budget-ledger.lock";
 
-enum BudgetLedgerJournalSpec {}
+pub(crate) enum BudgetLedgerJournalSpec {}
 
 impl JournalSpec for BudgetLedgerJournalSpec {
     const FORMAT_VERSION: u32 = LEDGER_FORMAT_VERSION;

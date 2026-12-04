@@ -25,10 +25,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// Direct child of Git-common `maco/state` reserved for decision-registry snapshots.
 pub const DECISION_STORE_STATE_NAMESPACE: &str = "authenticated-decision-registry-v1";
@@ -44,7 +41,7 @@ const MAX_DECISION_SNAPSHOT_RECORD_BYTES: u64 = 768 * 1024;
 const MAX_DECISION_JOURNAL_BYTES: u64 = 96 * 1024 * 1024;
 const SNAPSHOT_ROLLOVER_INTERVAL: u64 = 128;
 
-enum DecisionRegistrySnapshotSpec {}
+pub(crate) enum DecisionRegistrySnapshotSpec {}
 
 impl JournalSpec for DecisionRegistrySnapshotSpec {
     const FORMAT_VERSION: u32 = 1;
@@ -114,6 +111,39 @@ pub struct DecisionStore {
 }
 
 impl DecisionStore {
+    /// Migration reads the explicitly selected authenticated root, never the
+    /// ordinary selector (which may already point at a pending destination).
+    pub(crate) fn migration_load_registry(
+        authenticator: RepositoryAuthenticator,
+    ) -> Result<Option<DecisionRegistry>> {
+        if !authenticator
+            .state_root()
+            .direct_child_exists(DECISION_STORE_STATE_NAMESPACE)?
+        {
+            authenticator.verify_epoch()?;
+            return Ok(None);
+        }
+        let binding = authenticator.binding().clone();
+        let history = AuthenticatedSnapshotStore::<DecisionRegistrySnapshotSpec, serde_json::Value>::migration_export(
+            authenticator,
+            DECISION_STORE_LOGICAL_ID,
+        )?;
+        let mut latest = None;
+        for snapshot in history {
+            let typed = AuthenticatedSnapshot {
+                version: snapshot.version,
+                generation: snapshot.generation,
+                token: snapshot.token,
+                value: serde_json::from_value::<AuthenticatedDecisionRegistryState>(
+                    snapshot.value,
+                )?,
+            };
+            validate_authenticated_snapshot(&typed, &binding)?;
+            latest = Some(DecisionRegistry::from_snapshot(typed.value.registry)?);
+        }
+        Ok(latest)
+    }
+
     /// Opens or creates the authenticated decision-registry snapshot.
     pub fn open(repo_path: impl AsRef<Path>) -> Result<Self> {
         let store = Self {
@@ -133,24 +163,16 @@ impl DecisionStore {
                 repo_path.as_ref().display()
             )
         })?;
-        let state_path = repo.commondir().join("maco").join("state");
-        match fs::symlink_metadata(&state_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to inspect repository state root {}",
-                        state_path.display()
-                    )
-                });
-            }
+        if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+            return Ok(None);
         }
         let common_root = SafeRoot::open_existing(repo.commondir())
             .context("Git common directory is not safely reachable for decision-registry query")?;
-        let state_root = SafeRoot::open_existing(&state_path)
-            .context("repository state root is unsafe for decision-registry query")?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(&repo, false)?;
         if !state_root.direct_child_exists(DECISION_STORE_STATE_NAMESPACE)? {
+            if let Some(context) = &context {
+                context.revalidate()?;
+            }
             return Ok(None);
         }
         common_root.verify()?;
@@ -162,6 +184,9 @@ impl DecisionStore {
                 .unwrap_or_else(|| repo.path().to_path_buf()),
         };
         store.read_state()?;
+        if let Some(context) = context {
+            context.revalidate()?;
+        }
         Ok(Some(store))
     }
 

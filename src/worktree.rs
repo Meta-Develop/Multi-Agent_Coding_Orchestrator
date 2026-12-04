@@ -3,7 +3,9 @@ use crate::safe_state::scavenge_private_random_directories;
 use crate::{
     artifacts::{
         prune_artifacts_with_policy, repository_authenticator_key_only,
-        state_auth::{random_identifier, AuthenticationDomain, RepositoryAuthBinding},
+        state_auth::{
+            random_identifier, AuthenticationDomain, BoundStateLock, RepositoryAuthBinding,
+        },
         ArtifactRetentionFamily, ArtifactRetentionPolicy, RunArtifactPruneReport,
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
@@ -183,10 +185,10 @@ const MAX_WORKTREE_GC_PROC_FDS: usize = 4096;
 const MAX_WORKTREE_GC_IDENTITY_ANCESTORS: usize = 128;
 #[cfg(target_os = "linux")]
 const WORKTREE_GC_PROC_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-// The total budget starts after the in-process status serializer is acquired.
+// The total budget starts after the per-worktree process serializer is acquired.
 // Queueing behind another caller in this process is not subprocess or private
 // runtime work, so it must not spend the bounded Git execution budget. Once a
-// caller is admitted, the deadline covers the global runtime lock, startup
+// caller is admitted, the deadline covers the runtime lock, startup
 // scavenging, repository/index capture, private Git setup, and Git commands.
 // Final resumable cleanup gets a separate WORKTREE_STATUS_SCAVENGE_LIMITS
 // budget while the lock stays held, even when the main deadline expires. Thus
@@ -202,7 +204,7 @@ pub const O2_LAUNCH_WORKTREE_MAX_COUNT: usize = 10;
 pub const O2_LAUNCH_ARTIFACT_KEEP_COUNT: usize = 10;
 pub const O2_LAUNCH_UNFINALIZED_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-static BOUNDED_STATUS_PROCESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+static BOUNDED_STATUS_PROCESS_LOCK: std::sync::OnceLock<BoundedStatusProcessLocks> =
     std::sync::OnceLock::new();
 
 pub(crate) enum ManagedSnapshotSpec {}
@@ -1243,6 +1245,37 @@ struct AuthenticatedManagedState {
     retired_leases: BTreeMap<String, FileIdentity>,
 }
 
+/// Called only after the offline migration validated the exact legacy bytes
+/// against their repository checksum/binding. Deterministic initial nonces let
+/// an interrupted import reproduce the same pinned export plan.
+pub(crate) fn external_migration_legacy_snapshot(bytes: &[u8]) -> Result<serde_json::Value> {
+    let registry: ManagedWorktreeRegistry = serde_json::from_slice(bytes)?;
+    if !registry.operations.is_empty() {
+        bail!("legacy managed worktree operations must be recovered before external migration");
+    }
+    validate_registry_bounds(&registry)?;
+    let mut incarnations = BTreeMap::new();
+    for name in registry.records.keys() {
+        incarnations.insert(
+            name.clone(),
+            ManagedIncarnation {
+                generation: 1,
+                nonce: crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&(
+                    "external-managed-import-v1",
+                    bytes,
+                    name,
+                ))?),
+                active: true,
+            },
+        );
+    }
+    validate_managed_incarnations(&incarnations, &registry)?;
+    Ok(serde_json::json!({
+        "version": 1, "snapshot_revision": 1, "repository": null,
+        "registry": registry, "incarnations": incarnations, "retired_leases": {},
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ManagedWorktreeOperationKind {
@@ -1551,6 +1584,7 @@ struct ManagedWorktreeRegistryStore {
     repo_path: PathBuf,
     state_root: SafeRoot,
     repository: ManagedRepositoryBinding,
+    context: Option<std::sync::Arc<crate::repository_state::RepositoryStateContext>>,
 }
 
 /// Kernel registry lock plus the same-process FIFO admission permit.
@@ -1559,9 +1593,8 @@ struct ManagedWorktreeRegistryStore {
 /// release of `_admission` on success, `verify_lock` failure, and unwind.
 #[derive(Debug)]
 struct ManagedWorktreeRegistryLock {
-    lock: KernelStateLock,
+    lock: BoundStateLock,
     root_identity: FileIdentity,
-    lock_identity: FileIdentity,
     _admission: ManagedRegistryAdmissionPermit,
 }
 
@@ -1589,6 +1622,12 @@ struct InstalledPrePushGuard {
 /// shared hooks directory. The operation never sets `core.hooksPath`.
 #[cfg(unix)]
 pub fn install_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
+    let repository = crate::git_repository::open(repo_path.as_ref())?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    // The dispatcher and its preserved hooks are executable Git metadata. Do
+    // not relocate only the state: native Git and POSIX Git must agree on the
+    // hook layout. External installation awaits that cross-platform protocol.
+    crate::repository_state::ensure_legacy_allowed(repository.commondir(), selection.as_ref())?;
     let layout = primary_worktree_guard_layout(repo_path.as_ref())?;
     match fs::symlink_metadata(&layout.state_dir) {
         Ok(metadata) => {
@@ -1667,6 +1706,45 @@ pub fn verify_primary_worktree_guard(repo_path: impl AsRef<Path>) -> Result<Work
 #[cfg(not(unix))]
 pub fn verify_primary_worktree_guard(_repo_path: impl AsRef<Path>) -> Result<WorktreeGuardReport> {
     bail!("the POSIX MACO worktree guard is unsupported on this platform")
+}
+
+/// The dispatcher's fixed protocol contains paths and hook hashes, never
+/// authenticated control state. Keep it readable, but only as validated,
+/// read-only Git metadata; no additional payload files may share this carrier.
+pub(crate) fn public_worktree_guard_metadata(common: &Path) -> Result<Option<PathBuf>> {
+    let state = common.join("hooks").join(WORKTREE_GUARD_STATE_DIRECTORY);
+    match fs::symlink_metadata(&state) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("cannot inspect worktree guard metadata"),
+        Ok(_) => {}
+    }
+    #[cfg(unix)]
+    {
+        let root = SafeRoot::open_existing(&state)?;
+        let expected = [
+            "common-dir",
+            "git-dir",
+            "marker",
+            "pre-commit-previous",
+            "pre-merge-commit-previous",
+            "pre-push-previous",
+            "pre-push-target",
+        ];
+        let mut names = root.direct_child_names_bounded(expected.len() + 1)?;
+        names.sort();
+        if names != expected.map(std::ffi::OsString::from) {
+            bail!("worktree guard metadata contains unexpected payloads");
+        }
+        let repository = crate::git_repository::open(common)?;
+        let primary = repository
+            .workdir()
+            .context("guard has no primary worktree")?;
+        verify_primary_worktree_guard(primary)?;
+        root.verify()?;
+        Ok(Some(root.path().to_path_buf()))
+    }
+    #[cfg(not(unix))]
+    bail!("validated worktree guard metadata is unsupported on this platform")
 }
 
 /// Removes only an exactly verified guard and restores hooks that were
@@ -3279,6 +3357,36 @@ impl WorktreeManager {
 
     pub fn list(&self) -> Result<Vec<WorktreeRecord>> {
         self.list_managed_verified()
+    }
+
+    /// Inspect complete managed worktrees without initializing the registry or
+    /// recovering pending creations. Incomplete entries remain visible through
+    /// `pending_operations` instead of becoming authoritative listing records.
+    pub fn query_list(&self) -> Result<Vec<WorktreeRecord>> {
+        let repo = self.open_repository()?;
+        let Some(registry_store) = ManagedWorktreeRegistryStore::open_existing(&repo)? else {
+            return Ok(Vec::new());
+        };
+        let Some(registry) = registry_store.load_existing_read_only()? else {
+            return Ok(Vec::new());
+        };
+        let mut records = Vec::with_capacity(registry.records.len());
+        for binding in registry.records.values() {
+            if binding.creation_lock_pending || registry.operations.contains_key(&binding.name) {
+                continue;
+            }
+            records.push(verified_worktree_record(
+                &repo,
+                &registry_store.repository,
+                binding,
+            )?);
+        }
+        registry_store.state_root.verify()?;
+        if let Some(context) = &registry_store.context {
+            context.revalidate()?;
+        }
+        records.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(records)
     }
 
     /// Returns only worktrees with a durable MACO binding that still matches

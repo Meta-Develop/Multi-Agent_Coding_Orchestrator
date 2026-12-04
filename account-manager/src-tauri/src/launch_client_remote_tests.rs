@@ -189,14 +189,15 @@ impl Fixture {
     }
 
     fn start(&self) -> LaunchOperationStatus {
-        let DesktopLaunch::Remote(status) = self.service.start(&self.adapter).unwrap() else {
+        let DesktopLaunch::Remote(status) = self.service.clone().start(&self.adapter).unwrap()
+        else {
             panic!("expected remote launch")
         };
         status
     }
 
     fn status(&self, handle: &OperationHandle, cancel: bool) -> LaunchOperationStatus {
-        self.service.status(handle, cancel).unwrap()
+        self.service.clone().status(handle, cancel).unwrap()
     }
 
     fn assert_busy(&self) {
@@ -354,7 +355,25 @@ fn remote_launch_handle_retains_authority_custody() {
 
 #[test]
 fn lost_start_reply_retries_frozen_binding_and_key() {
-    let fixture = Fixture::new(false);
+    let mut fixture = Fixture::new(false);
+    let AccountAuthority::Remote(original) = fixture.service.authority.as_ref().unwrap().as_ref()
+    else {
+        panic!("remote fixture")
+    };
+    let original = original.clone();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let calls = loads.clone();
+    fixture.service =
+        ManagedLaunchService::with_loader(move || match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(crate::authority_client::unavailable(
+                "setup-required",
+                "missing connection record",
+            )),
+            1 => Ok(AccountAuthority::Remote(original.clone())),
+            _ => panic!("pending work and issued handles must retain the original authority"),
+        });
+    assert!(fixture.service.start(&fixture.adapter).is_err());
+    assert_eq!(fixture.adapter.declarations.load(Ordering::SeqCst), 0);
     fixture.drop_reply.store(true, Ordering::SeqCst);
     assert!(fixture.service.start(&fixture.adapter).is_err());
     until(|| fixture.root.join("ready").exists());
@@ -386,6 +405,7 @@ fn lost_start_reply_retries_frozen_binding_and_key() {
         assert_eq!(starts[0][field], starts[1][field]);
     }
     assert_eq!(fixture.adapter.declarations.load(Ordering::SeqCst), 1);
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
     drop(requests);
     until(|| {
         matches!(

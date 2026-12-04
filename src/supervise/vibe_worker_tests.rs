@@ -28,6 +28,24 @@ fn vibe_worker_assignment() -> OrchestratorAssignment {
     .expect("minimal Vibe worker assignment must deserialize")
 }
 
+#[test]
+fn capacity_retry_artifacts_cannot_collide_with_other_workers_or_parent_cycles() {
+    use std::path::PathBuf;
+    let ordinary = |worker: &str, attempt| {
+        PathBuf::from("evidence/incoming").join(format!("{worker}.attempt-{attempt}.json"))
+    };
+    let retried = super::vibe_worker::capacity_retry_artifact_path(&ordinary("worker", 1));
+    for worker in ["worker", "worker.capacity-retry-1", "capacity-retry-1"] {
+        for attempt in [1, 2, 3] {
+            assert_ne!(retried, ordinary(worker, attempt));
+        }
+    }
+    assert_ne!(
+        retried,
+        super::vibe_worker::capacity_retry_artifact_path(&ordinary("worker", 2))
+    );
+}
+
 fn assignment_with(overrides: Value) -> OrchestratorAssignment {
     let mut value = json!({
         "id": "vibe-worker",
@@ -466,11 +484,15 @@ fn vibe_worker_settlement_keeps_export_tokens_and_unknown_cost_and_identity() ->
     )
     .with_model_selection(Some("deepseek-v4-1-flash-1017".into()), Some("high".into()));
 
-    for (export, expected_tokens, exit_code) in [
-        (Some(valid), Some(18), 0),
-        (Some(valid), Some(18), 3),
-        (None, None, 0),
-        (Some(&b"malformed"[..]), None, 0),
+    let partial: &[u8] = br#"{"usage":{"input_tokens":1999993,"output_tokens":7,"cached_input_tokens":3,"total_tokens":2000000}}"#;
+    for (export, expected_tokens, exit_code, incomplete) in [
+        (Some(valid), Some(18), 0, false),
+        (Some(valid), Some(18), 3, false),
+        (None, None, 0, false),
+        (Some(&b"malformed"[..]), None, 0, false),
+        (Some(valid), Some(18), 2, false),
+        (None, None, 2, false),
+        (Some(partial), Some(2_000_000), 2, true),
     ] {
         let mut run = ExternalAgentRun {
             command: vec!["vibe-fixture".into()],
@@ -498,6 +520,12 @@ fn vibe_worker_settlement_keeps_export_tokens_and_unknown_cost_and_identity() ->
             codex_parent_evidence: None,
         };
         run.retain_vibe_fixture_for_test(&command, export, stream.as_bytes())?;
+        if incomplete {
+            run.mark_vibe_usage_partial_for_test();
+        }
+        if exit_code == 2 {
+            run.retain_provider_capacity_fixture_for_test(br#"{"status":429,"code":"3505"}"#);
+        }
         assert_eq!(
             external_process_completed(&run, SupervisorRuntime::Vibe),
             exit_code == 0
@@ -512,11 +540,14 @@ fn vibe_worker_settlement_keeps_export_tokens_and_unknown_cost_and_identity() ->
         assert_eq!(identity.model, None);
         assert_eq!(identity.effort, None);
 
-        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(3_000_000),
+            ..Default::default()
+        })?;
         let BudgetAdmission::Admitted { reservation, .. } =
             ledger.reserve(BudgetReservationRequest {
                 role: AgentRole::Worker,
-                tokens: 64,
+                tokens: 400_000,
                 cost_usd: None,
             })?
         else {
@@ -542,7 +573,7 @@ fn vibe_worker_settlement_keeps_export_tokens_and_unknown_cost_and_identity() ->
         assert_eq!(settlement.model, None);
         assert_eq!(
             settlement.reliability,
-            if expected_tokens.is_some() && (exit_code == 0 || exit_code == 3) {
+            if expected_tokens.is_some() && !incomplete {
                 DispatchUsageReliability::Reliable
             } else if expected_tokens.is_some() {
                 DispatchUsageReliability::Estimated
@@ -550,10 +581,20 @@ fn vibe_worker_settlement_keeps_export_tokens_and_unknown_cost_and_identity() ->
                 DispatchUsageReliability::Missing
             }
         );
+        let budget = ledger.report()?;
+        assert_eq!(
+            budget.new_dispatch_allowed,
+            expected_tokens.is_some() && !incomplete
+        );
+        assert_eq!(budget.consumed.tokens, expected_tokens.unwrap_or(400_000));
         if let Some(usage) = settlement.observed_usage {
             assert_eq!(
                 (usage.input_tokens, usage.output_tokens, usage.total_tokens),
-                (11, 7, 18)
+                (
+                    if incomplete { 1_999_993 } else { 11 },
+                    7,
+                    expected_tokens.unwrap()
+                )
             );
         }
         let restored: ExternalAgentRun = serde_json::from_value(serde_json::to_value(&run)?)?;

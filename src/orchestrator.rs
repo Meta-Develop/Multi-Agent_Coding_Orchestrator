@@ -1,9 +1,7 @@
 use crate::{
     artifacts::{
         repository_auth_writer, repository_authenticator_key_only,
-        state_auth::{
-            sensitive_state_root, AuthenticationDomain, AuthenticationTag, RepositoryAuthenticator,
-        },
+        state_auth::{AuthenticationDomain, AuthenticationTag, RepositoryAuthenticator},
         validate_repository_authenticated_state,
     },
     checkpoint_wire::{
@@ -16,7 +14,7 @@ use crate::{
         ProcessSpec, Shell, SideEffectConfinementProfile, StdinMode, StrictOfflineWorkspaceProfile,
         WorkspaceAccess,
     },
-    safe_state::BoundedRegularReader,
+    safe_state::{BoundedRegularReader, SafeRoot},
     secure_output::{ReservedOutputFile, SecureOutputRoot},
     semantic_coord::{
         SemanticConflict, SemanticCoordinationReport, SemanticIntent, SemanticIntentRequest,
@@ -3883,7 +3881,14 @@ fn capture_selected_bound_candidate(
 /// Fail-closed candidate binding and capture messages keep the full anyhow
 /// cause chain so that the outermost context never hides the cause (#1086).
 fn candidate_failure_message(prefix: &str, error: &anyhow::Error) -> String {
-    format!("{prefix}: {error:#}")
+    // Sanitize each cause separately so secret assignments and private keys cannot
+    // swallow later causes. Keep the full sanitized text for every cause.
+    let detail = error
+        .chain()
+        .map(|cause| crate::inbox::sanitize_public_field(&cause.to_string(), usize::MAX))
+        .collect::<Vec<_>>()
+        .join(": ");
+    format!("{prefix}: {detail}")
 }
 
 fn propagate_dependency_failures(

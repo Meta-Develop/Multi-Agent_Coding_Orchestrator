@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use git2::Repository;
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     agent_lifecycle::{AgentLaunchMetadata, AgentRegistry},
     hierarchy_ledger::RoleCategory,
     steering::{
@@ -73,6 +73,7 @@ fn public_api_records_authenticated_inject_evidence_without_checkpoint_state() -
                 agent_id: "operator".to_string(),
             },
             action: SteeringAction::InjectCorrectiveInput {
+                expected_process: None,
                 message: "keep the change inside src/steering.rs".to_string(),
             },
             deadline_unix_ms: now + 10_000,
@@ -136,7 +137,7 @@ fn cancel_stops_a_launched_child_registered_in_the_agent_lifecycle() -> Result<(
     let status = child.0.wait().context("wait stopped child")?;
     assert!(!status.success());
     let leftover = registry.list(
-        &multi_agent_coding_orchestrator::agent_lifecycle::AgentListFilter {
+        &multi_agent_runtime_system::agent_lifecycle::AgentListFilter {
             run_id: Some("run-live".to_string()),
         },
     )?;
@@ -253,7 +254,7 @@ fn cancel_stops_only_the_matching_run_when_assignment_ids_collide() -> Result<()
     assert!(child_b.0.try_wait()?.is_none());
 
     let leftover = registry.list(
-        &multi_agent_coding_orchestrator::agent_lifecycle::AgentListFilter {
+        &multi_agent_runtime_system::agent_lifecycle::AgentListFilter {
             run_id: Some("run-b".to_string()),
         },
     )?;
@@ -321,7 +322,7 @@ fn cancel_already_gone_target_does_not_stop_same_task_on_another_run() -> Result
     assert!(live_child.0.try_wait()?.is_none());
 
     let sibling = registry.list(
-        &multi_agent_coding_orchestrator::agent_lifecycle::AgentListFilter {
+        &multi_agent_runtime_system::agent_lifecycle::AgentListFilter {
             run_id: Some("run-live".to_string()),
         },
     )?;

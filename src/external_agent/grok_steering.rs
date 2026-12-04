@@ -2,7 +2,7 @@
 
 use crate::external_agent::ExternalAgentLifecycleIdentity;
 use crate::runtime_adapter::grok_acp::{GrokAcpCorrection, GrokAcpSteering};
-use crate::steering::{SteeringAction, SteeringOutcome, SteeringPlane};
+use crate::steering::{SteeringAction, SteeringOutcome, SteeringPlane, SteeringProcessGeneration};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ pub(crate) struct GrokAcpSteeringBridge {
     run_id: String,
     assignment_id: String,
     in_flight_action_id: Option<String>,
+    transport_process: Option<SteeringProcessGeneration>,
 }
 
 impl GrokAcpSteeringBridge {
@@ -26,16 +27,55 @@ impl GrokAcpSteeringBridge {
             run_id: identity.run_id.clone(),
             assignment_id: identity.task_id.clone(),
             in_flight_action_id: None,
+            transport_process: None,
         })
     }
 
+    pub(crate) fn bind_transport(
+        &mut self,
+        process: Option<&crate::agent_lifecycle::AgentProcessRecord>,
+    ) {
+        self.transport_process = process
+            .filter(|process| {
+                process.run_id == self.run_id
+                    && process.task_id == self.assignment_id
+                    && process.repo == self.plane.repo()
+            })
+            .map(SteeringProcessGeneration::from_process);
+    }
+
     pub(crate) fn finalize_after_child_exit(&self) -> Result<()> {
-        self.plane
-            .finalize_assignment_execution_pending(&self.run_id, &self.assignment_id)
+        self.plane.finalize_assignment_execution_pending(
+            &self.run_id,
+            &self.assignment_id,
+            self.transport_process.as_ref(),
+        )
     }
 }
 
 impl GrokAcpSteering for GrokAcpSteeringBridge {
+    fn deliver<T>(
+        &mut self,
+        action_id: &str,
+        write: impl FnOnce() -> Result<T, crate::runtime_adapter::grok_acp::GrokAcpError>,
+    ) -> Result<T, crate::runtime_adapter::grok_acp::GrokAcpError> {
+        use crate::runtime_adapter::grok_acp::GrokAcpError;
+        self.plane
+            .with_process_delivery(
+                &self.run_id,
+                &self.assignment_id,
+                action_id,
+                self.transport_process.as_ref(),
+                write,
+            )
+            .map_err(|error| GrokAcpError::Transport {
+                message: error.to_string(),
+            })?
+            .ok_or_else(|| GrokAcpError::Transport {
+                message: "steering process generation changed".into(),
+            })?
+    }
+
     fn next_correction(&mut self) -> Result<Option<GrokAcpCorrection>, String> {
         if self.in_flight_action_id.is_some() {
             return Ok(None);
@@ -58,6 +98,16 @@ impl GrokAcpSteering for GrokAcpSteeringBridge {
         ordered.sort_by(|left, right| left.action_id.cmp(&right.action_id));
 
         for directive in ordered {
+            // A predecessor's still-draining transport must not consume or
+            // refuse a successor's mailbox entries for the same assignment.
+            if let (Some(expected), Some(transport)) = (
+                directive.expected_process.as_ref(),
+                self.transport_process.as_ref(),
+            ) {
+                if expected != transport {
+                    continue;
+                }
+            }
             if !matches!(
                 directive.outcome,
                 SteeringOutcome::Pending | SteeringOutcome::Delivered
@@ -68,7 +118,7 @@ impl GrokAcpSteering for GrokAcpSteeringBridge {
                 continue;
             }
             match &directive.action {
-                SteeringAction::InjectCorrectiveInput { message } => {
+                SteeringAction::InjectCorrectiveInput { message, .. } => {
                     if directive.outcome != SteeringOutcome::Delivered {
                         continue;
                     }
@@ -130,21 +180,159 @@ impl GrokAcpSteering for GrokAcpSteeringBridge {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::agent_lifecycle::{AgentListFilter, AgentRegistry};
+    use crate::agent_lifecycle::{AgentLaunchMetadata, AgentListFilter, AgentRegistry};
     use crate::external_agent::{
         run_external_agent_nonpublishable_simulation, ExternalAgentCommand, ExternalAgentInvocation,
     };
     use crate::process_runner::WorkspaceAccess;
     use crate::runtime_adapter::{RuntimeAdapterConfig, RuntimeId};
-    use crate::steering::{SteeringActor, SteeringRequest, STEERING_REQUEST_VERSION};
+    use crate::steering::{
+        SteeringActor, SteeringRefusal, SteeringRequest, STEERING_REQUEST_VERSION,
+    };
+
     use anyhow::{bail, Context, Result};
     use git2::Repository;
     use std::{
         fs,
         path::{Path, PathBuf},
+        process::{Child, Command},
         thread,
         time::{Duration, Instant},
     };
+
+    // Only this owned inert subprocess is ever killed; no provider is launched.
+    struct GenerationChild(Child);
+
+    impl GenerationChild {
+        fn registered(repo: &Path) -> Result<(Self, crate::agent_lifecycle::AgentProcessRecord)> {
+            let program = [
+                "/run/current-system/sw/bin/sleep",
+                "/usr/bin/sleep",
+                "/bin/sleep",
+            ]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .context("sleep executable")?;
+            let child = Self(Command::new(program).arg("300").spawn()?);
+            let process = AgentRegistry::open(repo)?.register(
+                &AgentLaunchMetadata::new(repo, "worker", "run-generation", "task-generation")?,
+                child.0.id(),
+                vec![program.into(), "300".into()],
+            )?;
+            Ok((child, process))
+        }
+    }
+
+    impl Drop for GenerationChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn predecessor_transport_cannot_consume_or_finalize_successor_mailbox() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        init_git_repo(temp.path())?;
+        let plane = SteeringPlane::open(temp.path())?;
+        let registry = AgentRegistry::open(temp.path())?;
+        let (predecessor_child, predecessor_record) = GenerationChild::registered(temp.path())?;
+        let predecessor = SteeringProcessGeneration::from_process(&predecessor_record);
+        registry.unregister(predecessor.pid, &predecessor.process_start_time)?;
+        let (successor_child, successor_record) = GenerationChild::registered(temp.path())?;
+        let successor = SteeringProcessGeneration::from_process(&successor_record);
+        assert_ne!(predecessor.pid, successor.pid);
+        for process in [&predecessor, &successor] {
+            assert!(crate::agent_lifecycle::supported_process_start_time(
+                process.pid,
+                &process.process_start_time,
+            ));
+            assert!(process.launch_timestamp_ms > 0);
+        }
+        let now = plane.current_unix_ms()?;
+        let request = SteeringRequest {
+            version: STEERING_REQUEST_VERSION,
+            action_id: "act-successor".into(),
+            run_id: "run-generation".into(),
+            assignment_id: "task-generation".into(),
+            actor: SteeringActor::Operator {
+                agent_id: "operator".into(),
+            },
+            action: SteeringAction::InjectCorrectiveInput {
+                message: "successor correction".into(),
+                expected_process: Some(successor.clone()),
+            },
+            deadline_unix_ms: now + 60_000,
+        };
+        let signed = plane.sign(&request)?;
+        for _ in 0..2 {
+            let decision = plane.submit_signed(signed.clone(), now)?;
+            assert_eq!(decision.ack().outcome, SteeringOutcome::Delivered);
+            assert!(!decision.ack().steered);
+        }
+        let mut duplicate = request.clone();
+        if let SteeringAction::InjectCorrectiveInput { message, .. } = &mut duplicate.action {
+            message.push_str(" changed");
+        }
+        assert_eq!(
+            plane.submit_signed(plane.sign(&duplicate)?, now)?.refused(),
+            Some(SteeringRefusal::DuplicateAction)
+        );
+        let inbox = SteeringPlane::open(temp.path())?.inbox("run-generation", "task-generation")?;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].expected_process.as_ref(), Some(&successor));
+        assert_eq!(inbox[0].action, request.action);
+        let before = plane.evidence("run-generation")?;
+        let mut bridge = GrokAcpSteeringBridge {
+            plane: plane.clone(),
+            run_id: "run-generation".into(),
+            assignment_id: "task-generation".into(),
+            in_flight_action_id: None,
+            transport_process: None,
+        };
+        bridge.bind_transport(Some(&predecessor_record));
+        assert!(bridge
+            .next_correction()
+            .map_err(anyhow::Error::msg)?
+            .is_none());
+        drop(predecessor_child);
+        bridge.finalize_after_child_exit()?;
+        let records = plane.evidence("run-generation")?;
+        assert_eq!(records, before);
+        bridge.bind_transport(Some(&successor_record));
+        let correction = bridge
+            .next_correction()
+            .map_err(anyhow::Error::msg)?
+            .context("matching successor correction")?;
+        assert_eq!(correction.action_id, "act-successor");
+        assert_eq!(correction.prompt, "successor correction");
+        assert!(bridge
+            .next_correction()
+            .map_err(anyhow::Error::msg)?
+            .is_none());
+        // An authorized write callback is not a provider application receipt.
+        let mut writes = 0;
+        bridge.deliver(&correction.action_id, || {
+            writes += 1;
+            Ok(())
+        })?;
+        assert_eq!(writes, 1);
+        assert_eq!(plane.evidence("run-generation")?, before);
+        drop(successor_child);
+        bridge.finalize_after_child_exit()?;
+        bridge.finalize_after_child_exit()?;
+        let records = SteeringPlane::open(temp.path())?.evidence("run-generation")?;
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row.event.as_str())
+                .collect::<Vec<_>>(),
+            ["submit", "deliver", "lost_child"]
+        );
+        assert_eq!(records.last().unwrap().outcome, SteeringOutcome::LostChild);
+        assert!(records.iter().all(|row| !row.steered));
+        Ok(())
+    }
 
     const GROK_ACP_STEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
     const PERMANENT_CONTROL_ROOTS: &[&str] = &[".maco", ".maco-cache", ".codex"];
@@ -255,7 +443,10 @@ while True:
 
     fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
         fs::create_dir_all(workspace)?;
-        fs::create_dir_all(workspace.join(".git"))?;
+        let repository = Repository::init(workspace)?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
+        }
         for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
             fs::create_dir_all(workspace.join(root))?;
         }
@@ -341,6 +532,7 @@ while True:
     }
 
     fn operator_inject(
+        plane: &SteeringPlane,
         run_id: &str,
         assignment_id: &str,
         action_id: &str,
@@ -357,6 +549,18 @@ while True:
                 agent_id: "operator".to_string(),
             },
             action: SteeringAction::InjectCorrectiveInput {
+                expected_process: Some(SteeringProcessGeneration::from_process(
+                    &AgentRegistry::open(plane.repo())
+                        .expect("registry")
+                        .inspect()
+                        .expect("inspect")
+                        .into_iter()
+                        .find(|row| {
+                            row.process.run_id == run_id && row.process.task_id == assignment_id
+                        })
+                        .expect("fixture process")
+                        .process,
+                )),
                 message: message.to_string(),
             },
             deadline_unix_ms: now_unix_ms
@@ -421,6 +625,7 @@ while True:
             wait_for_signal(&signal, readiness_deadline)?;
             let now = operator_plane.current_unix_ms()?;
             let request = operator_inject(
+                &operator_plane,
                 "run-steer",
                 "task-steer",
                 "act-steer",
@@ -488,6 +693,7 @@ while True:
             wait_for_signal(&signal, readiness_deadline)?;
             let now = operator_plane.current_unix_ms()?;
             let request = operator_inject(
+                &operator_plane,
                 "run-lost",
                 "task-lost",
                 "act-lost",

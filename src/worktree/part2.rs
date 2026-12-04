@@ -724,6 +724,34 @@ struct WorktreeSweepRootCandidate {
     repository_hint: Option<PathBuf>,
 }
 
+/// Admission uses the same bounded roots and association rules as sweep. A
+/// repository nested elsewhere in the workspace is outside this command's scope.
+pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathBuf>> {
+    let workspace = fs::canonicalize(workspace)
+        .with_context(|| format!("failed to resolve workspace {}", workspace.display()))?;
+    require_plain_directory(&workspace, "workspace")?;
+    let mut roots = discover_workspace_managed_sweep_roots(&workspace)?;
+    roots.extend(discover_repository_local_sweep_roots(&workspace)?);
+    let mut repositories = Vec::new();
+    for root in roots {
+        if !root.plain_directory {
+            continue;
+        }
+        if let Ok(repository) = resolve_sweep_repository(
+            &workspace,
+            &root.worktree_root,
+            &root.group,
+            root.root_kind,
+            root.repository_hint.as_deref(),
+        ) {
+            repositories.push(repository);
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    Ok(repositories)
+}
+
 fn discover_workspace_managed_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {
@@ -2002,7 +2030,9 @@ fn resolve_worktree_root(repo: &Repository, requested_root: Option<PathBuf>) -> 
 }
 
 fn active_claim_agent_ids(repo: &Repository) -> Result<BTreeSet<String>> {
-    let state_root = repo.commondir().join("maco").join("state");
+    let Some(state_root) = crate::repository_state::existing_shared_path(repo)? else {
+        return Ok(BTreeSet::new());
+    };
     if !path_entry_exists(&state_root.join(ClaimsStatePresence::Authenticated.root_name()))?
         && !path_entry_exists(&state_root.join(ClaimsStatePresence::Legacy.file_name()))?
     {
@@ -2268,9 +2298,21 @@ struct LaneRebuildCostRecord {
 
 /// Records the measured wall-clock of the build that produced a lane `target/`.
 ///
-/// The sidecar lives under `.maco/`, which worktree status already excludes, so
-/// recording cost does not dirty the lane against GC.
+/// External state uses the bound worktree namespace. Legacy state keeps its
+/// `.maco/` sidecar, which worktree status excludes from lane dirtiness.
 pub fn record_lane_rebuild_cost(worktree_path: &Path, rebuild_cost_ms: u64) -> Result<()> {
+    if let Some(context) = lane_control_context(worktree_path, true)? {
+        let root = SafeRoot::open_existing(
+            context
+                .worktree_state_path()
+                .context("worktree control namespace is absent")?,
+        )?;
+        let encoded = serde_json::to_vec(&LaneRebuildCostRecord { rebuild_cost_ms })?;
+        AtomicStateWriter::write_direct_fenced(&root, "lane-rebuild-cost.json", &encoded, || {
+            context.revalidate()
+        })?;
+        return context.revalidate();
+    }
     let path = worktree_path.join(LANE_REBUILD_COST_RELATIVE);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| {
@@ -2289,6 +2331,18 @@ pub fn record_lane_rebuild_cost(worktree_path: &Path, rebuild_cost_ms: u64) -> R
 
 /// Loads a recorded rebuild cost, or `None` when the lane has no usable record.
 pub fn load_lane_rebuild_cost(worktree_path: &Path) -> Option<u64> {
+    if let Some(context) = lane_control_context(worktree_path, false).ok()? {
+        let root = SafeRoot::open_existing(context.worktree_state_path()?).ok()?;
+        let bytes = crate::artifacts::state_auth::read_mount_fenced(
+            &root,
+            "lane-rebuild-cost.json",
+            MAX_LANE_REBUILD_COST_BYTES,
+        )
+        .ok()?;
+        let record: LaneRebuildCostRecord = serde_json::from_slice(&bytes).ok()?;
+        context.revalidate().ok()?;
+        return Some(record.rebuild_cost_ms);
+    }
     let path = worktree_path.join(LANE_REBUILD_COST_RELATIVE);
     let metadata = fs::metadata(&path).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LANE_REBUILD_COST_BYTES {
@@ -2298,6 +2352,46 @@ pub fn load_lane_rebuild_cost(worktree_path: &Path) -> Option<u64> {
     serde_json::from_slice::<LaneRebuildCostRecord>(&bytes)
         .ok()
         .map(|record| record.rebuild_cost_ms)
+}
+
+fn lane_control_context(
+    path: &Path,
+    create: bool,
+) -> Result<Option<crate::repository_state::RepositoryStateContext>> {
+    let repo = match crate::git_repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) => {
+            if crate::machine_global::default_repository_state_selection()?
+                .as_ref()
+                .is_some_and(|selection| selection.root().is_some())
+            {
+                return Err(error).context("external lane telemetry requires a repository binding");
+            }
+            return Ok(None);
+        }
+    };
+    let selection = crate::repository_state::control_selection(repo.commondir())?;
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.root().is_some())
+    {
+        return if create {
+            crate::repository_state::RepositoryStateContext::establish_or_open(
+                &repo,
+                selection.as_ref(),
+            )
+            .map(Some)
+        } else {
+            crate::repository_state::RepositoryStateContext::open_existing(
+                &repo,
+                selection.as_ref(),
+            )?
+            .context("external lane telemetry binding is absent")
+            .map(Some)
+        };
+    }
+    crate::repository_state::ensure_legacy_allowed(repo.commondir(), selection.as_ref())?;
+    Ok(None)
 }
 
 /// Landlord / GreedyDual-Size keep order: higher rebuild-cost per byte first.

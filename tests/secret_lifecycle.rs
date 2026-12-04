@@ -4,7 +4,7 @@
 //! an undeclated secret, and that reports, artifacts, errors, and debug
 //! formatting remain free of raw material across serde round-trips.
 
-use multi_agent_coding_orchestrator::secret_lifecycle::{
+use multi_agent_runtime_system::secret_lifecycle::{
     PersistencePolicy, SecretDeclaration, SecretLifecycleError, SecretLifecycleReport,
     SecretPlanBinding, SecretRef, SecretScope, SecretState, SecretVault, SECRET_LIFECYCLE_VERSION,
 };

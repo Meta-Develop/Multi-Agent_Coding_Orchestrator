@@ -73,6 +73,9 @@ pub enum HitlDecisionKind {
 pub enum SteeringAction {
     InjectCorrectiveInput {
         message: String,
+        /// Absent only on historical requests and provider-neutral simulated mailboxes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_process: Option<SteeringProcessGeneration>,
     },
     Pause,
     Resume,
@@ -88,6 +91,25 @@ pub enum SteeringAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replacement: Option<String>,
     },
+}
+
+/// Exact launched process incarnation, authenticated as part of the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteeringProcessGeneration {
+    pub pid: u32,
+    pub process_start_time: String,
+    pub launch_timestamp_ms: u64,
+}
+
+impl SteeringProcessGeneration {
+    pub(crate) fn from_process(process: &crate::agent_lifecycle::AgentProcessRecord) -> Self {
+        Self {
+            pid: process.pid,
+            process_start_time: process.process_start_time.clone(),
+            launch_timestamp_ms: process.launch_timestamp_ms,
+        }
+    }
 }
 
 impl SteeringAction {
@@ -167,6 +189,7 @@ pub enum SteeringRefusal {
     DuplicateAction,
     DeadlineExpired,
     RuntimeUnsupported,
+    ProcessGenerationChanged,
 }
 
 impl SteeringRefusal {
@@ -181,6 +204,7 @@ impl SteeringRefusal {
             Self::DuplicateAction => "duplicate_action",
             Self::DeadlineExpired => "deadline_expired",
             Self::RuntimeUnsupported => "runtime_unsupported",
+            Self::ProcessGenerationChanged => "process_generation_changed",
         }
     }
 }
@@ -227,6 +251,8 @@ pub struct SteeringDirective {
     pub actor_id: String,
     pub deadline_unix_ms: u64,
     pub outcome: SteeringOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_process: Option<SteeringProcessGeneration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,7 +298,7 @@ pub(crate) fn validate_request_shape(request: &SteeringRequest) -> Result<()> {
     validate_identifier("assignment id", &request.assignment_id)?;
     validate_identifier("actor id", request.actor.agent_id())?;
     match &request.action {
-        SteeringAction::InjectCorrectiveInput { message }
+        SteeringAction::InjectCorrectiveInput { message, .. }
         | SteeringAction::CancelAssignment { reason: message } => {
             validate_message("steering message", message)?;
         }
@@ -305,6 +331,21 @@ pub(crate) fn validate_request_shape(request: &SteeringRequest) -> Result<()> {
                 }
                 (HitlDecisionKind::Approve | HitlDecisionKind::Reject, None) => {}
             }
+        }
+    }
+    if let SteeringAction::InjectCorrectiveInput {
+        expected_process: Some(process),
+        ..
+    } = &request.action
+    {
+        if process.pid == 0
+            || process.launch_timestamp_ms == 0
+            || !crate::agent_lifecycle::supported_process_start_time(
+                process.pid,
+                &process.process_start_time,
+            )
+        {
+            bail!("steering process generation is invalid");
         }
     }
     Ok(())

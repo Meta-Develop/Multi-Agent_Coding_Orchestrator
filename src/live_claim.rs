@@ -12,14 +12,19 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+};
+
+#[cfg(target_os = "linux")]
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
@@ -57,6 +62,7 @@ const CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".maco-live-old-v1.";
 #[cfg(target_os = "linux")]
 const CLAIM_FALLBACK_RESIDUE_SUFFIX: &str = ".txn";
 
+#[cfg(target_os = "linux")]
 static CLAIM_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Boot-scoped identity for the MACO process that acquired a durable path claim.
@@ -195,6 +201,8 @@ fn claim_process_liveness_observation_with_probe(
 std::thread_local! {
     static CLAIM_TEST_EXCHANGE_ERRNO: std::cell::Cell<Option<i32>> =
         const { std::cell::Cell::new(None) };
+    static CLAIM_TEST_NOREPLACE_ERRNO: std::cell::Cell<Option<i32>> =
+        const { std::cell::Cell::new(None) };
     static CLAIM_TEST_FALLBACK_CRASH: std::cell::Cell<Option<ClaimFallbackCrashPoint>> =
         const { std::cell::Cell::new(None) };
 }
@@ -316,7 +324,12 @@ impl LiveClock {
 pub fn status(repo: impl AsRef<Path>, now: &LiveClock) -> Result<LiveClaimsStatusReport> {
     let repo = repo.as_ref().to_path_buf();
     let claims_dir = claims_dir(&repo);
-    let claims = load_claims(&claims_dir, now)?;
+    let parsed = load_placed_claims(&repo)?;
+    ensure_claim_board_valid(&parsed)?;
+    let claims = parsed
+        .iter()
+        .map(|claim| summary_from_parsed(claim, now))
+        .collect::<Vec<_>>();
     let lock_count = claims.iter().filter(|claim| claim.is_lock).count();
     Ok(LiveClaimsStatusReport {
         repo,
@@ -331,7 +344,7 @@ pub fn status(repo: impl AsRef<Path>, now: &LiveClock) -> Result<LiveClaimsStatu
 pub fn validate(repo: impl AsRef<Path>, now: &LiveClock) -> Result<LiveClaimsValidationReport> {
     let repo = repo.as_ref().to_path_buf();
     let claims_dir = claims_dir(&repo);
-    let claims = load_parsed_claims(&claims_dir)?;
+    let claims = load_placed_claims(&repo)?;
     let mut validations = Vec::with_capacity(claims.len());
     let mut issue_count = 0usize;
     let mut id_counts = BTreeMap::<String, usize>::new();
@@ -504,15 +517,22 @@ where
     D: FnMut(&Path) -> Result<()>,
     P: FnMut(&Path) -> Result<()>,
 {
-    let claims_path = claims_dir(repo);
-    let root = open_claims_root(&claims_path)?.context("claim board does not exist")?;
-    let lock = acquire_claim_board_lock(&root)?;
-    prepare_claim_board(&root, &lock)?;
-    let bound_draft = BoundClaimDraft::bind(draft, &root)?;
+    let placement = resolve_live_placement(repo, true)?;
+    let root = placement
+        .root
+        .as_ref()
+        .context("claim board does not exist")?;
+    let lock = acquire_claim_board_lock(root)?;
+    if placement.projection.is_some() {
+        AtomicStateWriter::scavenge_direct_temps(root, PROJECTION_MANIFEST)?;
+    }
+    prepare_claim_board(root, &lock)?;
+    sync_projection(&placement, &lock)?;
+    let bound_draft = BoundClaimDraft::bind(draft, root)?;
     after_draft_bind(bound_draft.path())?;
-    let (mut claims, initial_board) = load_stable_claim_board(&root, &lock)?;
+    let (mut claims, initial_board) = load_stable_claim_board(root, &lock)?;
     ensure_claim_board_allows_apply(&claims)?;
-    bound_draft.verify(&root, &initial_board)?;
+    bound_draft.verify(root, &initial_board)?;
 
     let content = std::str::from_utf8(&bound_draft.generation.bytes)
         .context("claim draft is not valid UTF-8")?;
@@ -551,14 +571,16 @@ where
     ensure_claim_valid(&updated_claim)?;
     claims.push(updated_claim);
     ensure_claim_board_allows_apply(&claims)?;
+    begin_projection(&placement, &lock, &file_name, updated.as_bytes())?;
     let final_claims = atomic_publish_claim(
-        &root,
+        root,
         &lock,
         &initial_board,
         &file_name,
         updated.as_bytes(),
         &mut before_publish,
     )?;
+    sync_projection(&placement, &lock)?;
     ensure_claim_board_allows_apply(&final_claims)?;
     let final_claim = final_claims
         .into_iter()
@@ -752,6 +774,7 @@ struct ClaimBoardSnapshot {
     entries: BTreeMap<OsString, ClaimFileGeneration>,
 }
 
+#[cfg(target_os = "linux")]
 fn verify_claim_board_replacement(
     before: &ClaimBoardSnapshot,
     after: &ClaimBoardSnapshot,
@@ -801,11 +824,18 @@ where
     F: FnMut(&Path) -> Result<()>,
 {
     validate_claim_id(claim_id, "requested claim id")?;
-    let claims_path = claims_dir(repo);
-    let root = open_claims_root(&claims_path)?.context("claim board does not exist")?;
-    let lock = acquire_claim_board_lock(&root)?;
-    prepare_claim_board(&root, &lock)?;
-    let (claims, initial_board) = load_stable_claim_board(&root, &lock)?;
+    let placement = resolve_live_placement(repo, true)?;
+    let root = placement
+        .root
+        .as_ref()
+        .context("claim board does not exist")?;
+    let lock = acquire_claim_board_lock(root)?;
+    if placement.projection.is_some() {
+        AtomicStateWriter::scavenge_direct_temps(root, PROJECTION_MANIFEST)?;
+    }
+    prepare_claim_board(root, &lock)?;
+    sync_projection(&placement, &lock)?;
+    let (claims, initial_board) = load_stable_claim_board(root, &lock)?;
     ensure_claim_board_valid(&claims)?;
     let claim = claims
         .into_iter()
@@ -926,14 +956,16 @@ where
         bail!("updated claim identity or owner changed unexpectedly");
     }
 
+    begin_projection(&placement, &lock, &file_name, updated.as_bytes())?;
     let final_claims = atomic_publish_claim(
-        &root,
+        root,
         &lock,
         &initial_board,
         &file_name,
         updated.as_bytes(),
         &mut before_first_fence,
     )?;
+    sync_projection(&placement, &lock)?;
     ensure_claim_board_valid(&final_claims)?;
     let final_claim = final_claims
         .into_iter()
@@ -980,12 +1012,22 @@ where
     .context("claim atomic mutation was refused")?;
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (lock, initial_board, file_name, updated, before_first_fence);
+        let _ = (
+            root,
+            lock,
+            initial_board,
+            file_name,
+            updated,
+            before_first_fence,
+        );
         bail!("claim atomic mutation requires Linux renameat2 CAS support");
     }
 
-    let (final_claims, _) = load_stable_claim_board(root, lock)?;
-    Ok(final_claims)
+    #[cfg(target_os = "linux")]
+    {
+        let (final_claims, _) = load_stable_claim_board(root, lock)?;
+        Ok(final_claims)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1010,8 +1052,9 @@ struct ClaimFallbackTransaction {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimFallbackCrashPoint {
-    AfterOldDisplacement,
-    AfterNewPublication,
+    OldDisplacement,
+    NewPublication,
+    LinkPublication,
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1194,7 +1237,7 @@ fn publish_existing_claim_noreplace_fallback(
     directory
         .sync_all()
         .context("failed to flush old claim displacement")?;
-    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::AfterOldDisplacement)?;
+    maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::OldDisplacement)?;
 
     let transaction_result = (|| -> Result<()> {
         let displaced = read_entry_generation(root, &transaction.name, MAX_CLAIM_BYTES)
@@ -1218,7 +1261,7 @@ fn publish_existing_claim_noreplace_fallback(
         directory
             .sync_all()
             .context("failed to flush no-replace claim publication")?;
-        maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::AfterNewPublication)?;
+        maybe_inject_claim_fallback_crash(ClaimFallbackCrashPoint::NewPublication)?;
 
         let published_board =
             capture_claim_board_snapshot_excluding(root, &[(&transaction.name, initial_target)])?;
@@ -1524,7 +1567,10 @@ fn rename_exchange_is_unsupported(error: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .and_then(std::io::Error::raw_os_error)
             .is_some_and(|code| {
-                code == libc::EINVAL || code == libc::EOPNOTSUPP || code == libc::ENOTSUP
+                code == libc::EINVAL
+                    || code == libc::ENOSYS
+                    || code == libc::EOPNOTSUPP
+                    || code == libc::ENOTSUP
             })
     })
 }
@@ -1706,6 +1752,9 @@ fn cleanup_claim_temp_if_exact(
 
 #[cfg(target_os = "linux")]
 fn rename_claim_entry(directory: &File, source: &OsStr, target: &OsStr, flags: u32) -> Result<()> {
+    if flags == libc::RENAME_NOREPLACE {
+        return move_regular_noreplace(directory, source, target);
+    }
     #[cfg(test)]
     if flags == libc::RENAME_EXCHANGE {
         if let Some(errno) = CLAIM_TEST_EXCHANGE_ERRNO.with(std::cell::Cell::get) {
@@ -1737,15 +1786,6 @@ fn claim_c_string(value: &OsStr) -> Result<std::ffi::CString> {
 
 fn claims_dir(repo: &Path) -> PathBuf {
     repo.join(CLAIMS_DIR)
-}
-
-fn load_claims(claims_dir: &Path, now: &LiveClock) -> Result<Vec<LiveClaimSummary>> {
-    let claims = load_parsed_claims(claims_dir)?;
-    ensure_claim_board_valid(&claims)?;
-    Ok(claims
-        .iter()
-        .map(|claim| summary_from_parsed(claim, now))
-        .collect())
 }
 
 fn load_parsed_claims(claims_dir: &Path) -> Result<Vec<ParsedClaim>> {
@@ -1964,9 +2004,23 @@ fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsSt
     let entries =
         fs::read_dir(root.path()).map_err(|_| anyhow::anyhow!("claim board cannot be listed"))?;
     let mut names = Vec::new();
+    let mut inspected = 0usize;
     for entry in entries {
+        inspected = inspected.saturating_add(1);
+        if inspected > max_entries.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES) {
+            bail!("claim board exceeds its bounded raw entry limit");
+        }
         let entry = entry.map_err(|_| anyhow::anyhow!("claim board entry cannot be listed"))?;
-        names.push(entry.file_name());
+        let name = entry.file_name();
+        if root.path().file_name() == Some(OsStr::new(LIVE_CONTROL_DIRECTORY))
+            && (name == PROJECTION_MANIFEST
+                || is_projection_manifest_temp(&name)
+                || AtomicStateWriter::canonical_direct_temp_target_in(root, &name)?.as_deref()
+                    == Some(OsStr::new(PROJECTION_MANIFEST)))
+        {
+            continue;
+        }
+        names.push(name);
         if names.len() > max_entries {
             bail!("claim board exceeds its bounded entry limit");
         }
@@ -1979,6 +2033,7 @@ fn raw_claim_entry_names(root: &SafeRoot, max_entries: usize) -> Result<Vec<OsSt
 
 #[cfg(target_os = "linux")]
 fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) -> Result<()> {
+    recover_linked_claim_moves(root, lock)?;
     let names = raw_claim_entry_names(
         root,
         MAX_CLAIM_ENTRIES.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES),
@@ -2145,7 +2200,14 @@ fn scavenge_claim_board_residue(root: &SafeRoot) -> Result<()> {
         {
             continue;
         }
-        let mut matched_target = None;
+        // This also binds direct preparation/cleanup proofs to the original
+        // claim temp, including pre-mkdir preparation prefixes.
+        let mut matched_target = AtomicStateWriter::canonical_direct_temp_target_in(root, name)?
+            .filter(|target| {
+                target
+                    .to_str()
+                    .is_some_and(|text| validate_claim_file_name(text).is_ok())
+            });
         for target in &candidate_targets {
             if is_canonical_claim_temp_for(name, target)
                 || is_canonical_claim_quarantine_for(name, target)
@@ -3304,6 +3366,10 @@ fn format_epoch_seconds(epoch_seconds: i64) -> String {
     let second = seconds % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
+
+include!("live_claim/projection.rs");
+include!("live_claim/projection_move.rs");
+include!("live_claim/link_move.rs");
 
 #[cfg(test)]
 mod tests;

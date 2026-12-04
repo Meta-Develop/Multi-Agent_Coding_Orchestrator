@@ -116,6 +116,37 @@ pub(crate) struct JournalRecord {
     pub mac: AuthenticationTag,
 }
 
+/// Authenticated journal contents without source physical or key identities.
+/// Only export from a fully verified journal may authorize migration input.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigratedJournalRecord {
+    pub phase: String,
+    pub subject: Option<String>,
+    pub payload: Value,
+}
+
+/// A checkpoint migration can only be constructed after authenticating its
+/// complete source journal and decoding each consumer-specific transition.
+/// Keeping the fields private prevents callers from substituting unsigned
+/// payloads while retaining the source identity used by signed references.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MigratedCheckpoint {
+    source: JournalIdentity,
+    source_reference: Vec<u8>,
+    records: Vec<MigratedJournalRecord>,
+}
+
+impl MigratedCheckpoint {
+    pub(crate) fn source_identity(&self) -> &JournalIdentity {
+        &self.source
+    }
+
+    pub(crate) fn source_reference(&self) -> &[u8] {
+        &self.source_reference
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournalHead {
@@ -140,6 +171,50 @@ pub(crate) struct AuthenticatedStateJournal<S: JournalSpec> {
 }
 
 pub(crate) type StateJournal = AuthenticatedStateJournal<CheckpointJournalSpec>;
+
+impl StateJournal {
+    pub(crate) fn checkpoint_migration_export(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<MigratedCheckpoint> {
+        let journal = Self::open_instance_read_only(authenticator, instance_id)?;
+        let originating_worktree = crate::orchestrator::validate_checkpoint_migration(
+            journal.records(),
+            instance_id,
+            journal.authenticator(),
+        )?;
+        let export = MigratedCheckpoint {
+            source: journal.identity().clone(),
+            source_reference: crate::orchestrator::checkpoint_migration_source_reference(
+                journal.authenticator(),
+                journal.identity(),
+                originating_worktree.as_deref(),
+            )?,
+            records: journal
+                .records()
+                .iter()
+                .map(|record| MigratedJournalRecord {
+                    phase: record.phase.clone(),
+                    subject: record.subject.clone(),
+                    payload: record.payload.clone(),
+                })
+                .collect(),
+        };
+        journal.verify_boundaries()?;
+        Ok(export)
+    }
+
+    pub(crate) fn checkpoint_migration_import(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        export: &MigratedCheckpoint,
+    ) -> Result<JournalIdentity> {
+        if export.source.run_id != instance_id {
+            bail!("checkpoint migration source belongs to another instance");
+        }
+        Self::migration_import_identity(authenticator, instance_id, &export.records)
+    }
+}
 
 impl<S: JournalSpec> AuthenticatedStateJournal<S> {
     pub(crate) fn existing_root(authenticator: &RepositoryAuthenticator) -> Result<SafeRoot> {
@@ -207,6 +282,14 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         authenticator: RepositoryAuthenticator,
         run_id: &str,
     ) -> Result<Self> {
+        Self::open_or_initialize_for_migration(authenticator, run_id, false)
+    }
+
+    fn open_or_initialize_for_migration(
+        authenticator: RepositoryAuthenticator,
+        run_id: &str,
+        discard_unpublished_initial_temp: bool,
+    ) -> Result<Self> {
         validate_spec::<S>()?;
         validate_instance_id::<S>(run_id)?;
         authenticator.verify_epoch()?;
@@ -231,6 +314,22 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let had_records = !inventory.records.is_empty();
 
         let mut journal = if !had_records {
+            // The enclosing authenticated migration intent pins the complete
+            // replacement input. A sole unpublished first-record temp has no
+            // authoritative effect and can be durably discarded on retry.
+            // Ordinary journal opening retains its stricter refusal semantics.
+            if discard_unpublished_initial_temp
+                && !inventory.head_exists
+                && inventory.head_temps.is_empty()
+            {
+                if let [(1, name)] = inventory.record_temps.as_slice() {
+                    run_lock.verify(&run_root)?;
+                    remove_bound_temp::<S>(&run_root, name)?;
+                    sync_parent_directory(run_root.path())?;
+                    run_lock.verify(&run_root)?;
+                }
+            }
+            let inventory = inventory_run_directory::<S>(&run_root)?;
             if inventory.head_exists
                 || !inventory.record_temps.is_empty()
                 || !inventory.head_temps.is_empty()
@@ -429,6 +528,108 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         Self::open_existing_read_only(authenticator, &identity)
     }
 
+    /// Verify every published source record without recovering or writing it.
+    pub(crate) fn migration_export(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Vec<MigratedJournalRecord>> {
+        let journal = Self::open_instance_read_only(authenticator, instance_id)?;
+        let records = journal
+            .records()
+            .iter()
+            .map(|record| MigratedJournalRecord {
+                phase: record.phase.clone(),
+                subject: record.subject.clone(),
+                payload: record.payload.clone(),
+            })
+            .collect();
+        journal.verify_boundaries()?;
+        Ok(records)
+    }
+
+    /// Export a journal whose writer permits initialization without a first
+    /// record. The legacy format has no durable identity until publication;
+    /// accept that state only under the verified repository epoch and existing
+    /// locks, with no head, record, or temporary publication evidence. Published
+    /// instances still require the complete authenticated chain and exact head.
+    pub(crate) fn migration_export_initialized(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Vec<MigratedJournalRecord>> {
+        validate_spec::<S>()?;
+        validate_instance_id::<S>(instance_id)?;
+        authenticator.verify_epoch()?;
+        {
+            let journal_root = open_existing_journal_root::<S>(&authenticator)?;
+            let root_lock =
+                BoundStateLock::try_acquire_existing_exclusive(&journal_root, S::ROOT_LOCK_NAME)?;
+            let reserved = journal_root.bind_existing_direct_child_directory(instance_id)?;
+            let run_root = SafeRoot::open_existing(reserved.path())?;
+            let run_lock =
+                BoundStateLock::try_acquire_existing_exclusive(&run_root, S::INSTANCE_LOCK_NAME)?;
+            let inventory = inventory_run_directory::<S>(&run_root)?;
+            if inventory.records.is_empty() {
+                if inventory.head_exists
+                    || !inventory.record_temps.is_empty()
+                    || !inventory.head_temps.is_empty()
+                {
+                    bail!("{} empty instance has publication residue", S::NAMESPACE);
+                }
+                run_lock.verify(&run_root)?;
+                reserved.verify(&journal_root)?;
+                root_lock.verify(&journal_root)?;
+                authenticator.verify_epoch()?;
+                return Ok(Vec::new());
+            }
+        }
+        Self::migration_export(authenticator, instance_id)
+    }
+
+    /// Resume a destination journal only if its authenticated contents are an
+    /// exact prefix of the source pinned by the enclosing migration journal.
+    /// New records receive destination physical identities and authentication.
+    pub(crate) fn migration_import(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        records: &[MigratedJournalRecord],
+    ) -> Result<()> {
+        Self::migration_import_identity(authenticator, instance_id, records).map(|_| ())
+    }
+
+    fn migration_import_identity(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        records: &[MigratedJournalRecord],
+    ) -> Result<JournalIdentity> {
+        if records.is_empty() || records.len() > S::MAX_RECORDS {
+            bail!("migrated journal has an invalid record count");
+        }
+        for record in records {
+            validate_phase::<S>(&record.phase)?;
+            if let Some(subject) = &record.subject {
+                validate_subject::<S>(subject)?;
+            }
+        }
+        let mut journal = Self::open_or_initialize_for_migration(authenticator, instance_id, true)?;
+        if journal.records().len() > records.len() {
+            bail!("migrated destination journal exceeds its authenticated source");
+        }
+        for (actual, expected) in journal.records().iter().zip(records) {
+            if actual.phase != expected.phase
+                || actual.subject != expected.subject
+                || actual.payload != expected.payload
+            {
+                bail!("migrated destination journal differs from its authenticated source");
+            }
+        }
+        let imported = journal.records().len();
+        for record in &records[imported..] {
+            journal.append(&record.phase, record.subject.as_deref(), &record.payload)?;
+        }
+        journal.verify_boundaries()?;
+        Ok(journal.identity().clone())
+    }
+
     fn locate_instance(
         authenticator: &RepositoryAuthenticator,
         instance_id: &str,
@@ -479,6 +680,26 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         &self.identity.run_id
     }
 
+    /// Measure the exact destination-authenticated record without publishing
+    /// anything. Oversized individual records fail instead of causing repeated
+    /// rollover attempts; a full current instance simply requests rollover.
+    pub(crate) fn can_append<T: Serialize>(
+        &self,
+        phase: &str,
+        subject: Option<&str>,
+        payload: &T,
+    ) -> Result<bool> {
+        self.verify_boundaries()?;
+        let (_, encoded) = self.encode_next_record(phase, subject, payload)?;
+        validate_record_size::<S>(encoded.len(), 0)?;
+        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
+        let total = self
+            .record_bytes
+            .checked_add(encoded_len)
+            .context("journal byte total overflowed")?;
+        Ok(self.records.len() < S::MAX_RECORDS && total <= S::MAX_TOTAL_BYTES)
+    }
+
     pub(crate) fn append<T: Serialize>(
         &mut self,
         phase: &str,
@@ -497,6 +718,35 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             self.publish_head().context(
                 "checkpoint journal must rewrite a dirty head before appending another record",
             )?;
+        }
+        let (record, encoded) = self.encode_next_record(phase, subject, payload)?;
+        validate_record_size::<S>(encoded.len(), self.record_bytes)?;
+        let name = record_file_name(record.sequence);
+        durable_publish_no_replace::<S>(&self.run_root, &name, record.sequence, &encoded, || {
+            self.verify_boundaries()
+        })?;
+        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
+        self.record_bytes = self
+            .record_bytes
+            .checked_add(encoded_len)
+            .context("journal byte total overflowed")?;
+        self.records.push(record);
+        self.publish_head()?;
+        self.verify_boundaries()?;
+        self.records
+            .last()
+            .context("journal append lost its record")
+    }
+
+    fn encode_next_record<T: Serialize>(
+        &self,
+        phase: &str,
+        subject: Option<&str>,
+        payload: &T,
+    ) -> Result<(JournalRecord, Vec<u8>)> {
+        validate_phase::<S>(phase)?;
+        if let Some(subject) = subject {
+            validate_subject::<S>(subject)?;
         }
         let sequence = u64::try_from(self.records.len())
             .context("checkpoint sequence overflowed")?
@@ -524,22 +774,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut encoded =
             serde_json::to_vec(&record).context("failed to serialize journal record")?;
         encoded.push(b'\n');
-        validate_record_size::<S>(encoded.len(), self.record_bytes)?;
-        let name = record_file_name(sequence);
-        durable_publish_no_replace::<S>(&self.run_root, &name, sequence, &encoded, || {
-            self.verify_boundaries()
-        })?;
-        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
-        self.record_bytes = self
-            .record_bytes
-            .checked_add(encoded_len)
-            .context("journal byte total overflowed")?;
-        self.records.push(record);
-        self.publish_head()?;
-        self.verify_boundaries()?;
-        self.records
-            .last()
-            .context("journal append lost its record")
+        Ok((record, encoded))
     }
 
     pub(crate) fn into_authenticator(self) -> Result<RepositoryAuthenticator> {
@@ -1601,6 +1836,57 @@ mod tests {
     }
 
     #[test]
+    fn migration_resumes_unpublished_initial_record_and_rejects_changed_prefix() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repository");
+        Repository::init(&repo_path).expect("repository");
+        let auth = || {
+            repository_auth_writer(&repo_path)
+                .expect("auth writer")
+                .into_authenticator()
+                .expect("authenticator")
+        };
+        let journal = StateJournal::open_or_initialize(auth(), "transfer").expect("reserve");
+        let temp_name = record_temp_name(1, &random_identifier().expect("nonce"));
+        let temp_path = journal
+            .run_root
+            .direct_child(&temp_name)
+            .expect("temp path");
+        let mut file = open_new_private_file(&temp_path).expect("private temp");
+        file.write_all(b"interrupted incomplete record")
+            .expect("partial write");
+        file.sync_all().expect("persist partial write");
+        drop(file);
+        drop(journal);
+        assert!(StateJournal::open_or_initialize(auth(), "transfer").is_err());
+        let mut records = vec![MigratedJournalRecord {
+            phase: "planned".to_string(),
+            subject: None,
+            payload: serde_json::json!({"value": 1}),
+        }];
+        StateJournal::migration_import(auth(), "transfer", &records).expect("recover import");
+        assert!(!temp_path.exists());
+        records.push(MigratedJournalRecord {
+            phase: "completed".to_string(),
+            subject: Some("worker".to_string()),
+            payload: serde_json::json!({"value": 2}),
+        });
+        StateJournal::migration_import(auth(), "transfer", &records).expect("resume import");
+        StateJournal::migration_import(auth(), "transfer", &records).expect("idempotent import");
+        assert_eq!(
+            StateJournal::migration_export(auth(), "transfer").expect("export"),
+            records
+        );
+        records[0].payload = serde_json::json!({"value": "substituted"});
+        assert!(StateJournal::migration_import(auth(), "transfer", &records).is_err());
+    }
+
+    #[test]
     fn record_publication_preserves_bytes_and_removes_temp() {
         let temp = TempDir::new().expect("tempdir");
         let root = SafeRoot::open_existing(temp.path()).expect("open record directory");
@@ -1983,3 +2269,7 @@ mod tests {
         assert_eq!(reopened.records()[2].phase, "command_finished");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "state_journal/checkpoint_migration_tests.rs"]
+mod checkpoint_migration_tests;

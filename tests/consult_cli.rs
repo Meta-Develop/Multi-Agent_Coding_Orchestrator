@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use git2::{Repository, Signature};
-use multi_agent_coding_orchestrator::{
+use multi_agent_runtime_system::{
     artifacts::{ArtifactFileDisposition, ArtifactRunReader, RunArtifactFamily},
     orchestrator::RunId,
 };
@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[test]
 fn consult_ask_fake_runtime_writes_report_and_artifacts() -> Result<()> {

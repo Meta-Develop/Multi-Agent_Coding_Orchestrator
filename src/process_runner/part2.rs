@@ -784,7 +784,10 @@ impl PreparedProcessTree {
                                 Err(source) => Err(containment_setup_error(
                                     label.to_string(),
                                     command.to_string(),
-                                    with_phase_diagnostics(source, timings.snapshot(Instant::now())),
+                                    with_phase_diagnostics(
+                                        source,
+                                        timings.snapshot(Instant::now()),
+                                    ),
                                 )),
                             }
                         }
@@ -904,11 +907,13 @@ impl PreparedProcessTree {
             #[cfg(target_os = "linux")]
             PreparedContainmentBackend::Systemd(mut unit) => {
                 unit.launcher_spawned = true;
-                if let Err(source) = unit.confirm_attached_timed(child, operation_deadline, cancellation, timings)
+                if let Err(source) =
+                    unit.confirm_attached_timed(child, operation_deadline, cancellation, timings)
                 {
                     // Only the wrapper's fixed phase/gate diagnostics are safe to expose.
                     // Its underlying source may contain launcher output or FIFO paths.
-                    let cancellation_diagnostics = source.get_ref()
+                    let cancellation_diagnostics = source
+                        .get_ref()
                         .and_then(|source| source.downcast_ref::<PhaseDiagnosticSource>())
                         .map(|source| source.diagnostics.clone())
                         .unwrap_or_else(|| timings.snapshot(Instant::now()));
@@ -919,8 +924,14 @@ impl PreparedProcessTree {
                         ));
                     }
                     let rollback_elapsed = rollback_started.elapsed();
-                    tracing::debug!(elapsed_ms = rollback_elapsed.as_millis(), "systemd attachment rollback verified empty");
-                    let rollback_diagnostics = format!("attachment rollback: elapsed_ms={} completed=true", rollback_elapsed.as_millis());
+                    tracing::debug!(
+                        elapsed_ms = rollback_elapsed.as_millis(),
+                        "systemd attachment rollback verified empty"
+                    );
+                    let rollback_diagnostics = format!(
+                        "attachment rollback: elapsed_ms={} completed=true",
+                        rollback_elapsed.as_millis()
+                    );
                     let source = with_phase_diagnostics(source, rollback_diagnostics.clone());
                     return if cancellation.is_cancelled() {
                         Err(ProcessRunError::Cancelled {
@@ -1270,6 +1281,8 @@ fn cleanup_process_tree_backend(
 
 #[cfg(target_os = "linux")]
 struct ResolvedSystemdSandbox {
+    git_metadata_projections: Vec<git_metadata_projection::GitMetadataProjection>,
+    public_system_aliases: Vec<public_system_paths::VerifiedUsrMergeAlias>,
     read_only_input_snapshots: Vec<input_snapshot::MountedInputSnapshot>,
     kind: SideEffectConfinementProfileKind,
     workspace_root: PathBuf,
@@ -1463,6 +1476,14 @@ struct SandboxMountRegion {
 
 #[cfg(target_os = "linux")]
 impl ResolvedSystemdSandbox {
+    fn read_only_root_source(&self, target: &Path) -> PathBuf {
+        self.git_metadata_projections
+            .iter()
+            .find(|projection| projection.target == target)
+            .map(git_metadata_projection::GitMetadataProjection::source)
+            .unwrap_or_else(|| target.to_path_buf())
+    }
+
     fn read_only_file_source(&self, target: &Path) -> PathBuf {
         self.read_only_input_snapshots
             .iter()
@@ -1477,7 +1498,7 @@ impl ResolvedSystemdSandbox {
 
     fn explicitly_binds_program(&self, program: &Path) -> bool {
         std::iter::once(&self.workspace_root)
-            .chain(self.visible_read_only_roots.iter())
+            .chain(self.host_read_only_roots())
             .chain(self.visible_read_write_roots.iter())
             .chain(self.writable_artifact_roots.iter())
             .any(|root| program.starts_with(root))
@@ -1691,6 +1712,9 @@ impl ResolvedSystemdSandbox {
     fn verify_path_identities(&self) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
+        for projection in &self.git_metadata_projections {
+            projection.verify()?;
+        }
         for snapshot in &self.read_only_input_snapshots {
             snapshot.verify()?;
         }
@@ -1702,6 +1726,9 @@ impl ResolvedSystemdSandbox {
         }
         for binding in &self.gemini_online_read_only_file_bindings {
             binding.verify_source()?;
+        }
+        for alias in &self.public_system_aliases {
+            alias.verify()?;
         }
         for identity in &self.path_identities {
             let metadata = fs::symlink_metadata(&identity.path)?;
@@ -1828,7 +1855,34 @@ impl ResolvedSystemdSandbox {
         Ok(())
     }
 
+    fn host_read_only_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        // Synthetic carriers describe private mount scaffolding, not authority
+        // to inspect their host trees. Genuine ancestors/descendants remain in
+        // this iterator and retain their own host-backed access checks.
+        self.visible_read_only_roots.iter().filter(move |root| {
+            !self
+                .git_metadata_projections
+                .iter()
+                .any(|projection| projection.synthetic_only && projection.target == **root)
+        })
+    }
+
+    fn effective_host_path_access(&self, path: &Path) -> io::Result<Option<SandboxMountAccess>> {
+        self.effective_path_access_for_roots(path, self.host_read_only_roots())
+    }
+
+    #[cfg(test)]
     fn effective_path_access(&self, path: &Path) -> std::io::Result<Option<SandboxMountAccess>> {
+        // Namespace layout assertions include private carriers. Host authority
+        // checks must instead use effective_host_path_access.
+        self.effective_path_access_for_roots(path, self.visible_read_only_roots.iter())
+    }
+
+    fn effective_path_access_for_roots<'a>(
+        &self,
+        path: &Path,
+        read_only_roots: impl Iterator<Item = &'a PathBuf>,
+    ) -> std::io::Result<Option<SandboxMountAccess>> {
         let mut selected: Option<(usize, SandboxMountAccess)> = None;
         let mut consider = |boundary: &Path,
                             exact: bool,
@@ -1868,7 +1922,7 @@ impl ResolvedSystemdSandbox {
             },
             false,
         )?;
-        for root in &self.visible_read_only_roots {
+        for root in read_only_roots {
             consider(root, false, SandboxMountAccess::ReadOnly, false)?;
         }
         for file in &self.visible_read_only_files {
@@ -1896,7 +1950,7 @@ impl ResolvedSystemdSandbox {
     fn verify_protected_read_only_hardlink_scope(&self) -> std::io::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let mut protected_roots = self.visible_read_only_roots.clone();
+        let mut protected_roots = self.host_read_only_roots().cloned().collect::<Vec<_>>();
         protected_roots.extend(self.exact_writable_file_parents());
         if self.workspace_access == WorkspaceAccess::ReadOnly {
             protected_roots.push(self.workspace_root.clone());
@@ -1920,7 +1974,7 @@ impl ResolvedSystemdSandbox {
         let mut writable_multilink_inodes: BTreeMap<(u64, u64), PathBuf> = BTreeMap::new();
         for root in &writable_roots {
             scan_sandbox_regular_files(root, true, &mut remaining, |path, metadata| {
-                if self.effective_path_access(path)? == Some(SandboxMountAccess::ReadWrite)
+                if self.effective_host_path_access(path)? == Some(SandboxMountAccess::ReadWrite)
                     && metadata.nlink() > 1
                 {
                     writable_multilink_inodes
@@ -1932,7 +1986,7 @@ impl ResolvedSystemdSandbox {
         }
         for file in &self.visible_read_write_files {
             let metadata = fs::symlink_metadata(file)?;
-            if self.effective_path_access(file)? == Some(SandboxMountAccess::ReadWrite)
+            if self.effective_host_path_access(file)? == Some(SandboxMountAccess::ReadWrite)
                 && metadata.nlink() > 1
             {
                 writable_multilink_inodes
@@ -1946,7 +2000,7 @@ impl ResolvedSystemdSandbox {
 
         let reject_protected_alias =
             |path: &Path, metadata: &fs::Metadata| -> std::io::Result<()> {
-                if self.effective_path_access(path)? != Some(SandboxMountAccess::ReadOnly) {
+                if self.effective_host_path_access(path)? != Some(SandboxMountAccess::ReadOnly) {
                     return Ok(());
                 }
                 if writable_multilink_inodes.contains_key(&(metadata.dev(), metadata.ino())) {
@@ -2437,13 +2491,10 @@ fn verify_sandbox_mount_alias_conflicts(
     mountinfo: &[SandboxMountInfo],
 ) -> std::io::Result<()> {
     let mut boundary_paths = BTreeSet::from([sandbox.workspace_root.clone()]);
-    boundary_paths.extend(
-        sandbox
-            .visible_read_only_roots
-            .iter()
-            .chain(&sandbox.visible_read_only_files)
-            .cloned(),
-    );
+    // Projected scaffolding exposes only private placeholders. Its host-side
+    // mount topology is irrelevant; actual capabilities below it still count.
+    boundary_paths.extend(sandbox.host_read_only_roots().cloned());
+    boundary_paths.extend(sandbox.visible_read_only_files.iter().cloned());
     boundary_paths.extend(
         sandbox
             .visible_read_write_roots
@@ -2454,7 +2505,10 @@ fn verify_sandbox_mount_alias_conflicts(
     );
     boundary_paths.extend(sandbox.exact_writable_file_parents());
     for entry in mountinfo {
-        if sandbox.effective_path_access(&entry.mount_point)?.is_some() {
+        if sandbox
+            .effective_host_path_access(&entry.mount_point)?
+            .is_some()
+        {
             boundary_paths.insert(entry.mount_point.clone());
         }
     }
@@ -2468,7 +2522,7 @@ fn verify_sandbox_mount_alias_conflicts(
         .into_iter()
         .map(|path| {
             let access = sandbox
-                .effective_path_access(&path)?
+                .effective_host_path_access(&path)?
                 .ok_or_else(|| std::io::Error::other("sandbox mount access disappeared"))?;
             Ok((path, access))
         })
@@ -2761,7 +2815,7 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         }
         minimal_hidden_roots.push((root, optional));
     }
-    let optional_hidden_roots = minimal_hidden_roots
+    let mut optional_hidden_roots = minimal_hidden_roots
         .iter()
         .filter(|(_, optional)| *optional)
         .map(|(root, _)| root.clone())
@@ -2776,6 +2830,40 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
             "strict workspace confinement refuses '/' as a hidden root",
         ));
     }
+    if hidden_roots
+        .iter()
+        .any(|root| workspace_root.starts_with(root) || current_dir.starts_with(root))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "a durable hidden root would hide the workspace or current directory",
+        ));
+    }
+    let git_metadata_projections = git_metadata_projection::prepare(
+        &workspace_root,
+        &hidden_roots,
+        &mut visible_read_only_roots,
+        &mut visible_read_only_files,
+        &mut visible_read_write_roots,
+        &mut visible_read_write_files,
+        writable_artifact_roots.iter().cloned().chain(
+            (config.workspace_access == WorkspaceAccess::ReadWrite)
+                .then(|| workspace_root.clone()),
+        ),
+    )?;
+    // The private carrier omits these children even if they exist on the host.
+    // Their absence is durable because the carrier itself is identity-checked
+    // and mounted read-only; an optional host bind would not provide that proof.
+    optional_hidden_roots.extend(
+        hidden_roots
+            .iter()
+            .filter(|path| {
+                git_metadata_projections
+                    .iter()
+                    .any(|projection| path.starts_with(&projection.target))
+            })
+            .cloned(),
+    );
     for capability in &external_managed_read_only_file_capabilities {
         if capability.is_private_home_projection()
             && !hidden_roots
@@ -2788,9 +2876,16 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
             ));
         }
     }
+    let is_synthetic_projection_target = |path: &Path| {
+        git_metadata_projections
+            .iter()
+            .any(|projection| projection.synthetic_only && projection.target == path)
+    };
     if config.isolated_host_view {
         let nix_store = canonical_sandbox_directory(Path::new("/nix/store"), "Nix store root")?;
-        if !visible_read_only_roots.contains(&nix_store) {
+        if !visible_read_only_roots.contains(&nix_store)
+            || is_synthetic_projection_target(&nix_store)
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "isolated host view requires an explicit read-only /nix/store binding",
@@ -2813,8 +2908,13 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
                     && hidden.starts_with(&workspace_root)
                     && hidden.starts_with(visible)
                     && (visible == &workspace_root || visible == &current_dir);
+                let synthetic_carrier_mask = is_synthetic_projection_target(visible)
+                    && hidden != visible
+                    && hidden.starts_with(visible);
                 if visible.starts_with(hidden)
-                    || (hidden.starts_with(visible) && !gemini_candidate_descendant_mask)
+                    || (hidden.starts_with(visible)
+                        && !gemini_candidate_descendant_mask
+                        && !synthetic_carrier_mask)
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
@@ -2834,6 +2934,32 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "Gemini online resolver projection overlaps an inaccessible root",
+            ));
+        }
+    }
+    let public_system_aliases = config.public_system_aliases.clone();
+    for alias in &public_system_aliases {
+        alias.verify()?;
+        if spec.side_effects.kind() != SideEffectConfinementProfileKind::StrictOfflineWorkspace
+            || !config.isolated_host_view
+            || !visible_read_only_roots.contains(&alias.source)
+            || is_synthetic_projection_target(&alias.source)
+            || hidden_roots
+                .iter()
+                .any(|p| alias.target.starts_with(p) || p.starts_with(&alias.target))
+            || std::iter::once(&workspace_root)
+                .chain(visible_read_write_roots.iter())
+                .chain(visible_read_write_files.iter())
+                .chain(writable_artifact_roots.iter())
+                .any(|p| {
+                    alias.target.starts_with(p)
+                        || p.starts_with(&alias.target)
+                        || alias.source.starts_with(p)
+                        || p.starts_with(&alias.source)
+                })
+        {
+            return Err(std::io::Error::other(
+                "public system alias conflicts with sandbox boundaries",
             ));
         }
     }
@@ -2869,6 +2995,26 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         optional_hidden_roots: &optional_hidden_roots,
         isolated_host_view: config.isolated_host_view,
     })?;
+    for projection in &git_metadata_projections {
+        let identity = capture_sandbox_path_identity(&projection.source())?;
+        let check = mount_checks
+            .iter_mut()
+            .find(|check| {
+                check.path == projection.target && check.access == SandboxMountAccess::ReadOnly
+            })
+            .ok_or_else(|| io::Error::other("Git metadata projection has no mount check"))?;
+        (check.device, check.inode) = (identity.device, identity.inode);
+    }
+    for alias in &public_system_aliases {
+        let identity = capture_sandbox_path_identity(&alias.source)?;
+        mount_checks.push(SandboxMountCheck {
+            path: alias.target.clone(),
+            device: identity.device,
+            inode: identity.inode,
+            access: SandboxMountAccess::ReadOnly,
+            optional: false,
+        });
+    }
     for binding in &gemini_online_read_only_file_bindings {
         mount_checks.push(SandboxMountCheck {
             path: binding.target.clone(),
@@ -2925,6 +3071,8 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         (check.device, check.inode) = snapshot.identity()?;
     }
     let sandbox = ResolvedSystemdSandbox {
+        git_metadata_projections,
+        public_system_aliases,
         read_only_input_snapshots,
         kind: spec.side_effects.kind(),
         workspace_root,
@@ -3413,7 +3561,11 @@ fn apply_systemd_sandbox_properties(
     // Both its effective properties and the actual tmpfs root are verified before release.
     command.arg(
         if sandbox.isolated_host_view
-            && sandbox.kind == SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+            && matches!(
+                sandbox.kind,
+                SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                    | SideEffectConfinementProfileKind::StrictOfflineWorkspace
+            )
         {
             "--property=ProtectSystem=no"
         } else {
@@ -3569,9 +3721,28 @@ fn apply_systemd_sandbox_properties(
         });
     }
 
-    for root in &sandbox.visible_read_only_roots {
+    for alias in &sandbox.public_system_aliases {
         command
-            .arg(systemd_path_property("BindReadOnlyPaths=", root, false))
+            .arg(systemd_path_binding_property(
+                "BindReadOnlyPaths=",
+                &alias.source,
+                &alias.target,
+            ))
+            .arg(systemd_path_property(
+                "ReadOnlyPaths=",
+                &alias.target,
+                false,
+            ));
+    }
+    for root in &sandbox.visible_read_only_roots {
+        let source = sandbox.read_only_root_source(root);
+        let binding = if source == *root {
+            systemd_path_property("BindReadOnlyPaths=", root, false)
+        } else {
+            systemd_path_binding_property("BindReadOnlyPaths=", &source, root)
+        };
+        command
+            .arg(binding)
             .arg(systemd_path_property("ReadOnlyPaths=", root, false));
     }
     for binding in &sandbox.gemini_online_read_only_file_bindings {
@@ -3797,10 +3968,24 @@ fn verify_systemd_sandbox_properties(
             )?;
         }
     }
-    for root in &sandbox.visible_read_only_roots {
-        require_property_path(
+    for alias in &sandbox.public_system_aliases {
+        require_property_path_binding(
             "BindReadOnlyPaths",
             property_value(properties, "BindReadOnlyPaths")?,
+            &alias.source,
+            &alias.target,
+        )?;
+        require_property_path(
+            "ReadOnlyPaths",
+            property_value(properties, "ReadOnlyPaths")?,
+            &alias.target,
+        )?;
+    }
+    for root in &sandbox.visible_read_only_roots {
+        require_property_path_binding(
+            "BindReadOnlyPaths",
+            property_value(properties, "BindReadOnlyPaths")?,
+            &sandbox.read_only_root_source(root),
             root,
         )?;
     }
@@ -3914,11 +4099,17 @@ fn verify_exact_systemd_path_properties(
             .iter()
             .map(|binding| binding.target.clone()),
     );
+    read_only.extend(
+        sandbox
+            .public_system_aliases
+            .iter()
+            .map(|a| a.target.clone()),
+    );
     read_only.extend(sandbox.exact_writable_file_parents());
     let mut read_only_bindings = sandbox
         .visible_read_only_roots
         .iter()
-        .map(|path| (path.clone(), path.clone()))
+        .map(|path| (sandbox.read_only_root_source(path), path.clone()))
         .collect::<BTreeSet<_>>();
     read_only_bindings.extend(sandbox.visible_read_only_files.iter().map(|file| {
         (
@@ -3933,6 +4124,12 @@ fn verify_exact_systemd_path_properties(
             .gemini_online_read_only_file_bindings
             .iter()
             .map(|binding| (binding.source.clone(), binding.target.clone())),
+    );
+    read_only_bindings.extend(
+        sandbox
+            .public_system_aliases
+            .iter()
+            .map(|a| (a.source.clone(), a.target.clone())),
     );
     let mut read_write = sandbox
         .visible_read_write_roots
@@ -4005,8 +4202,11 @@ fn verify_isolated_host_view_property(
         |value| {
             value
                 == if sandbox.isolated_host_view
-                    && sandbox.kind
-                        == SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                    && matches!(
+                        sandbox.kind,
+                        SideEffectConfinementProfileKind::CursorProviderlessOfflineUds
+                            | SideEffectConfinementProfileKind::StrictOfflineWorkspace
+                    )
                 {
                     "no"
                 } else {

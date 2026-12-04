@@ -457,11 +457,10 @@ fn refuse_missing_binding_key_with_existing_transactions(state_directory: &Path)
 }
 
 fn refuse_legacy_publication_journals(repository: &Repository) -> Result<()> {
-    let legacy_root = repository
-        .commondir()
-        .join("maco")
-        .join("state")
-        .join("publication-transactions");
+    let Some(state_root) = crate::repository_state::existing_shared_path(repository)? else {
+        return Ok(());
+    };
+    let legacy_root = state_root.join("publication-transactions");
     let metadata = match fs::symlink_metadata(&legacy_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2296,8 +2295,8 @@ impl PublicationGitContext {
                 }
                 None => None,
             };
-            let common_state = fs::canonicalize(merge::ensure_repo_common_state_directory(&repo)?)
-                .context("failed to resolve publication repository state directory")?;
+            merge::ensure_repo_common_state_directory(&repo)?;
+            let state_binding = crate::repository_state::ConfinementStateBinding::bind(&repo)?;
             let common_directory = fs::canonicalize(repo.commondir())
                 .context("failed to resolve publication common Git directory")?;
             let primary_worktree = common_directory
@@ -2359,33 +2358,40 @@ impl PublicationGitContext {
             );
             validate_publication_git_environment(&environment, &global_config)?;
 
-            let profile = TrustedFixedNetworkProfile::read_write(&directory)
+            let mut profile = TrustedFixedNetworkProfile::read_write(&directory)
                 .with_resource_limits(Default::default())
                 .with_visible_read_only_root(&objects)
                 .with_visible_read_only_file(&config_path)
                 .with_visible_read_only_file(&global_config)
                 .with_hidden_root(&primary_worktree)
-                .with_hidden_root(&source_worktree)
-                .with_hidden_root(&common_state);
+                .with_hidden_root(&source_worktree);
+            for root in state_binding.hidden_roots() {
+                profile = profile.with_hidden_root(root);
+            }
+            state_binding.verify()?;
             Ok((
                 environment,
                 PublicationGitBoundary::Https(profile),
                 config_files,
                 Some(token),
                 object_seal,
+                state_binding,
             ))
         })();
         match result {
-            Ok((environment, boundary, config_files, token, object_seal)) => Ok(Self {
-                directory,
-                runtime_directory,
-                environment,
-                boundary,
-                config_files,
-                token,
-                operation,
-                object_seal,
-            }),
+            Ok((environment, boundary, config_files, token, object_seal, state_binding)) => {
+                Ok(Self {
+                    directory,
+                    runtime_directory,
+                    environment,
+                    boundary,
+                    config_files,
+                    token,
+                    operation,
+                    object_seal,
+                    state_binding,
+                })
+            }
             Err(error) => {
                 let erase = erase_private_config_paths_if_present(&[
                     directory.join("config"),
@@ -2430,6 +2436,7 @@ impl PublicationGitContext {
         process_cancellation: Option<&crate::process_runner::ProcessCancellation>,
     ) -> Result<merge::RequiredCommandOutput> {
         let label = self.operation.label();
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private publication Git runtime changed before command execution")?;
@@ -2474,6 +2481,7 @@ impl PublicationGitContext {
             }
         };
         let mut output = output.map_err(|error| self.redact_error(error))?;
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private publication Git runtime changed during command execution")?;
@@ -3810,8 +3818,7 @@ fn ensure_remote_expected_commit_selected(
             invoke_authority: Some(&bundle.coordination),
             process_cancellation: managed_cancellation,
         };
-        let receipt =
-            execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
+        let receipt = execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
         if receipt.provider_id != bundle.transaction.journal.expected_oid {
             bail!("authenticated push receipt did not contain the expected remote OID");
         }
@@ -3828,9 +3835,7 @@ fn ensure_remote_expected_commit_selected(
         )?;
         return Ok(());
     }
-    bail!(
-        "selected remote publication requires a durable git push external-effect WAL binding"
-    );
+    bail!("selected remote publication requires a durable git push external-effect WAL binding");
 }
 
 fn reconcile_github_pr_selected(
@@ -3860,8 +3865,7 @@ fn reconcile_github_pr_selected(
             invoke_authority: Some(&bundle.coordination),
             process_cancellation: managed_cancellation,
         };
-        let receipt =
-            execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
+        let receipt = execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
         let result = provider.view_exact_receipt(&receipt)?;
         let github = verify_github_receipt_with_remote_check(
             worktree_path,
@@ -3878,9 +3882,7 @@ fn reconcile_github_pr_selected(
         )?;
         return Ok(github);
     }
-    bail!(
-        "selected remote publication requires a durable GitHub PR external-effect WAL binding"
-    );
+    bail!("selected remote publication requires a durable GitHub PR external-effect WAL binding");
 }
 
 fn publication_git_push_descriptor(
@@ -3888,9 +3890,9 @@ fn publication_git_push_descriptor(
     request: &ExternalEffectRequest,
 ) -> Result<coordination_effect::PublicationEffectDescriptorV1> {
     use crate::publication::coordination_effect::{
-        GitPushPublicationEffectFieldsV1, PublicationEffectDescriptorBinding,
-        PublicationEffectDescriptorV1,
-        PublicationGitNetworkLocatorV1, git_push_remote_binding_digest,
+        git_push_remote_binding_digest, GitPushPublicationEffectFieldsV1,
+        PublicationEffectDescriptorBinding, PublicationEffectDescriptorV1,
+        PublicationGitNetworkLocatorV1,
     };
     let journal = &transaction.journal;
     let locator = PublicationGitNetworkLocatorV1::try_new(&transaction.remote_url)?;

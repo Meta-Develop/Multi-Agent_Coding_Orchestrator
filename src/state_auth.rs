@@ -2,19 +2,23 @@
 //!
 //! The key bytes never leave this module. Consumers receive only repository
 //! binding evidence and domain-separated sign/verify operations.
+//! External control stores retain the completed repository-state context;
+//! payload execution and confinement have separate admission gates.
 
+#[cfg(not(target_os = "linux"))]
+use crate::safe_state::BoundedRegularReader;
 use crate::{
     field_guide::{FIELD_GUIDE_OPERATION_LOCK, FIELD_GUIDE_ROOT_LOCK, FIELD_GUIDE_STATE_NAMESPACE},
     follow_up_queue::{GENERATED_FOLLOW_UP_QUEUE_ROOT_LOCK, GENERATED_FOLLOW_UP_QUEUE_ROOT_NAME},
     megafile::{MEGAFILE_OPERATION_LOCK, MEGAFILE_ROOT_LOCK, MEGAFILE_STATE_NAMESPACE},
     safe_state::{
-        identity_for_path, AtomicStateWriter, BoundedRegularReader, ExistingExclusiveLock,
-        FileIdentity, KernelStateLock, SafeRoot,
+        identity_for_path, AtomicStateWriter, ExistingExclusiveLock, FileIdentity, KernelStateLock,
+        SafeRoot,
     },
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 #[cfg(unix)]
 use std::os::unix::{
@@ -44,6 +48,19 @@ pub(crate) struct AuthenticatedStateConsumerSource {
 }
 
 const AUTHENTICATED_STATE_CONSUMERS: &[AuthenticatedStateConsumerSource] = &[
+    AuthenticatedStateConsumerSource {
+        root_name: crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME,
+        state_root_lock_names: &[crate::budget_ledger::BUDGET_LEDGER_ROOT_LOCK],
+        description: "authenticated rolling consumption ledger",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: crate::decision_store::DECISION_STORE_STATE_NAMESPACE,
+        state_root_lock_names: &[
+            crate::decision_store::DECISION_STORE_ROOT_LOCK,
+            crate::decision_store::DECISION_STORE_OPERATION_LOCK,
+        ],
+        description: "authenticated decision registry",
+    },
     AuthenticatedStateConsumerSource {
         root_name: "orchestration-checkpoints-v3",
         state_root_lock_names: &[".journals.lock"],
@@ -99,6 +116,29 @@ const AUTHENTICATED_STATE_CONSUMERS: &[AuthenticatedStateConsumerSource] = &[
         state_root_lock_names: &[".supervised-ssh.lock"],
         description: "authenticated supervised SSH receipts and collections",
     },
+    AuthenticatedStateConsumerSource {
+        root_name: "authenticated-steering-state-v1",
+        state_root_lock_names: &[".authenticated-steering.lock", "steering-operation-v1.lock"],
+        description: "authenticated steering history",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "inbox-pr-repair-attempts-v1",
+        state_root_lock_names: &[".inbox-pr-repair-attempts.lock"],
+        description: "authenticated repair attempt reservations",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "inbox-pr-repair-pending-v1",
+        state_root_lock_names: &[".inbox-pr-repair-pending.lock"],
+        description: "authenticated pending repair history",
+    },
+    AuthenticatedStateConsumerSource {
+        root_name: "authenticated-coordination-mode-v1",
+        state_root_lock_names: &[
+            ".authenticated-coordination-mode.lock",
+            "coordination-mode.lock",
+        ],
+        description: "authenticated coordination selection",
+    },
 ];
 
 pub(crate) fn authenticated_state_consumers() -> &'static [AuthenticatedStateConsumerSource] {
@@ -129,17 +169,12 @@ pub(crate) fn random_identifier() -> Result<String> {
 /// Resolves and revalidates the owner-private repository state root that must
 /// be hidden from every untrusted child process. The returned path is only a
 /// mount/confinement target; consumers receive no key material.
+#[cfg(all(test, unix))]
 pub(crate) fn sensitive_state_root(common_dir: &Path) -> Result<std::path::PathBuf> {
-    let common_root = SafeRoot::open_existing(common_dir)
-        .context("Git common directory is not safely reachable for state masking")?;
-    let state_path = common_root.path().join("maco").join("state");
-    let state_root = SafeRoot::open_existing(&state_path).with_context(|| {
-        format!(
-            "repository sensitive state root is missing or unsafe: {}",
-            state_path.display()
-        )
-    })?;
-    common_root.verify()?;
+    let (state_root, context) = crate::repository_state::open_shared_control(common_dir, false)?;
+    if let Some(context) = context {
+        context.revalidate()?;
+    }
     state_root.verify()?;
     Ok(state_root.path().to_path_buf())
 }
@@ -197,11 +232,264 @@ impl AuthenticationDomain {
 pub(crate) struct RepositoryAuthenticator {
     common_root: SafeRoot,
     state_root: SafeRoot,
+    context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
     key: SecretKey,
     binding: RepositoryAuthBinding,
+    migration_pre_epoch: bool,
 }
 
 struct SecretKey([u8; AUTH_KEY_BYTES]);
+
+/// Separate authentication epoch for the owner-controlled external binding registry.
+/// It never opens or initializes the legacy repository authentication store.
+pub(crate) struct RepositoryBindingAuthenticator {
+    root: SafeRoot,
+    key_identity: FileIdentity,
+    key: SecretKey,
+}
+
+/// Mount-confined direct file open. Both the held descriptor and its pathname
+/// must stay on the validated root mount, including same-device bind grafts.
+#[cfg(target_os = "linux")]
+fn open_mount_fenced_file(root: &SafeRoot, name: &str, flags: libc::c_int) -> Result<fs::File> {
+    use std::os::unix::{
+        fs::OpenOptionsExt,
+        io::{AsRawFd, FromRawFd},
+    };
+    root.direct_child(name)?; // validates the single component before openat
+    root.verify()?;
+    // Confinement is relative to the verified parent, independent of filesystem
+    // eligibility. Legacy state may live on tmpfs; external authorities enforce
+    // their durable-filesystem policy separately.
+    let mount = root.linux_mount_id()?;
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.path())?;
+    let metadata = directory.metadata()?;
+    if (FileIdentity {
+        device: metadata.dev(),
+        file: metadata.ino(),
+    }) != *root.identity()
+    {
+        bail!("authoritative file parent changed");
+    }
+    verify_file_mount(&directory, mount, "authoritative parent")?;
+    let file = if flags & libc::O_CREAT != 0 {
+        let component = std::ffi::CString::new(name)?;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                component.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("cannot open mount-fenced state lock");
+        }
+        unsafe { fs::File::from_raw_fd(fd) }
+    } else {
+        crate::safe_state::open_relative_no_follow_linux(
+            directory.as_raw_fd(),
+            Path::new(name),
+            flags | libc::O_NONBLOCK,
+            true,
+        )?
+    };
+    validate_private_file_metadata(&file.metadata()?)?;
+    verify_file_mount(&file, mount, name)?;
+    if root.direct_child_linux_mount_id(name)? != Some(mount) {
+        bail!("authoritative file pathname crosses its root mount");
+    }
+    root.verify_linux_mount_id(mount)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_file_mount(file: &fs::File, expected: u64, name: &str) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("cannot validate authoritative file mount");
+    }
+    let observed = stat.stx_mnt_id;
+    #[cfg(test)]
+    let observed = FILE_MOUNT_MISMATCH.with(|slot| {
+        if slot.get() == Some(name) {
+            slot.set(None);
+            expected ^ 1
+        } else {
+            observed
+        }
+    });
+    let _ = name;
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 || observed != expected {
+        bail!("authoritative file mount mismatch; refusing bind-mounted key, epoch, registration, or lock");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", test))]
+thread_local! {
+    static FILE_MOUNT_MISMATCH: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn validate_private_file_metadata(metadata: &fs::Metadata) -> Result<()> {
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o7777 != 0o600
+    {
+        bail!("authoritative state file is not an owner-private single-link regular file");
+    }
+    Ok(())
+}
+
+pub(crate) fn read_mount_fenced(root: &SafeRoot, name: &str, limit: u64) -> Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let file = open_mount_fenced_file(root, name, libc::O_RDONLY)?;
+        let before = file.metadata()?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take(
+                limit
+                    .checked_add(1)
+                    .context("authoritative read bound overflow")?,
+            )
+            .read_to_end(&mut bytes)?;
+        let rebound = open_mount_fenced_file(root, name, libc::O_RDONLY)?;
+        let generation = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.mode(),
+                m.uid(),
+                m.nlink(),
+            )
+        };
+        if bytes.len() as u64 > limit
+            || generation(&before) != generation(&file.metadata()?)
+            || generation(&before) != generation(&rebound.metadata()?)
+        {
+            zeroize(&mut bytes);
+            bail!("authoritative state file exceeded its bound or changed during read");
+        }
+        verify_file_mount(&file, root.linux_mount_id()?, name)?;
+        root.verify()?;
+        Ok(bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        BoundedRegularReader::read_direct(root, name, limit)
+    }
+}
+
+impl RepositoryBindingAuthenticator {
+    const KEY: &'static str = "repository-state-binding-v1.key";
+
+    pub(crate) fn is_interrupted_bootstrap(root: &SafeRoot, lock_name: &str) -> Result<bool> {
+        if root.direct_child_exists(Self::KEY)? {
+            return Ok(false);
+        }
+        for name in root.direct_child_names_bounded(64)? {
+            if name == lock_name {
+                continue;
+            }
+            // Classify protocol proofs through their verified bootstrap temp
+            // binding, including a direct proof interrupted before mkdir.
+            if AtomicStateWriter::canonical_direct_temp_target_in(root, &name)?.as_deref()
+                != Some(std::ffi::OsStr::new(Self::KEY))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn open(root: &SafeRoot, initialize: bool) -> Result<Self> {
+        crate::repository_state::validate_control_mount(root)?;
+        if !root.direct_child_exists(Self::KEY)? {
+            if !initialize {
+                bail!("repository-state registry authentication key is missing; refusing replacement epoch");
+            }
+            let mut key = SecretKey([0; AUTH_KEY_BYTES]);
+            fill_os_random(&mut key.0)?;
+            AtomicStateWriter::scavenge_direct_temps(root, Self::KEY)?;
+            AtomicStateWriter::write_direct(root, Self::KEY, &key.0)?;
+        }
+        let key_identity = ensure_private_auth_file(&root.direct_child(Self::KEY)?)?;
+        let mut bytes = read_mount_fenced(root, Self::KEY, AUTH_KEY_BYTES as u64)?;
+        if bytes.len() != AUTH_KEY_BYTES {
+            zeroize(&mut bytes);
+            bail!("external binding authentication key has invalid length");
+        }
+        let mut key = SecretKey([0; AUTH_KEY_BYTES]);
+        key.0.copy_from_slice(&bytes);
+        zeroize(&mut bytes);
+        let result = Self {
+            root: root.clone(),
+            key_identity,
+            key,
+        };
+        result.verify()?;
+        Ok(result)
+    }
+
+    pub(crate) fn sign(&self, payload: &[u8]) -> Result<AuthenticationTag> {
+        self.verify()?;
+        let message = framed_auth_message(
+            AuthenticationDomain::new(b"MACO\0repository-state-binding\0v1\0"),
+            payload,
+        )?;
+        let tag = AuthenticationTag(hex_encode(&hmac_sha256(&self.key.0, &message)));
+        self.verify()?;
+        Ok(tag)
+    }
+
+    pub(crate) fn verify_tag(&self, payload: &[u8], tag: &AuthenticationTag) -> Result<()> {
+        tag.validate()?;
+        let expected = self.sign(payload)?;
+        if !constant_time_eq(expected.as_str().as_bytes(), tag.as_str().as_bytes()) {
+            bail!("repository-state binding authentication failed");
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<()> {
+        crate::repository_state::validate_control_mount(&self.root)?;
+        self.root.verify()?;
+        if ensure_private_auth_file(&self.root.direct_child(Self::KEY)?)? != self.key_identity {
+            bail!("repository-state registry key identity changed");
+        }
+        let mut bytes = read_mount_fenced(&self.root, Self::KEY, AUTH_KEY_BYTES as u64)?;
+        let matches = constant_time_eq(&bytes, &self.key.0);
+        zeroize(&mut bytes);
+        if !matches {
+            bail!("repository-state registry key contents changed");
+        }
+        self.root.verify()
+    }
+}
 
 impl Drop for SecretKey {
     fn drop(&mut self) {
@@ -218,12 +506,84 @@ pub(crate) struct RepositoryAuthWriter {
 /// for the full protected operation.
 #[derive(Debug)]
 pub(crate) struct BoundStateLock {
-    lock: KernelStateLock,
+    lock: Option<KernelStateLock>,
+    #[cfg(target_os = "linux")]
+    mount_lock: Option<MountFencedLock>,
+    #[cfg(target_os = "linux")]
+    mount: u64,
     root_identity: FileIdentity,
     lock_identity: FileIdentity,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct MountFencedLock {
+    file: fs::File,
+    #[cfg(test)]
+    path: std::path::PathBuf,
+    name: String,
+    mount: u64,
+}
+
 impl BoundStateLock {
+    /// Registry locks retain the exact mount-confined descriptor that flock
+    /// holds. Reopening a same-inode bind alias cannot satisfy revalidation.
+    pub(crate) fn acquire_mount_fenced(root: &SafeRoot, name: &str) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::{
+                os::unix::io::AsRawFd,
+                time::{Duration, Instant},
+            };
+            crate::repository_state::validate_control_mount(root)?;
+            let file = open_mount_fenced_file(root, name, libc::O_RDWR | libc::O_CREAT)?;
+            let metadata = file.metadata()?;
+            let bound = Self {
+                lock: None,
+                mount: root.linux_mount_id()?,
+                root_identity: root.identity().clone(),
+                lock_identity: FileIdentity {
+                    device: metadata.dev(),
+                    file: metadata.ino(),
+                },
+                mount_lock: Some(MountFencedLock {
+                    file,
+                    #[cfg(test)]
+                    path: root.direct_child(name)?,
+                    name: name.to_owned(),
+                    mount: root.linux_mount_id()?,
+                }),
+            };
+            let held = bound
+                .mount_lock
+                .as_ref()
+                .context("mount-fenced lock descriptor missing")?;
+            let start = Instant::now();
+            loop {
+                bound.verify(root)?;
+                if unsafe { libc::flock(held.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+                {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::WouldBlock {
+                    return Err(error).context("cannot acquire repository registration lock");
+                }
+                if start.elapsed() >= Duration::from_secs(5) {
+                    bail!("timed out waiting for repository registration lock");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            bound.verify(root)?;
+            Ok(bound)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (root, name);
+            bail!("external repository-state registration locks require Linux");
+        }
+    }
+
     pub(crate) fn acquire(root: &SafeRoot, name: &str) -> Result<Self> {
         let lock = KernelStateLock::acquire_direct(root, name)?;
         Self::from_lock(root, lock)
@@ -253,11 +613,15 @@ impl BoundStateLock {
         }
     }
 
-    fn from_lock(root: &SafeRoot, lock: KernelStateLock) -> Result<Self> {
+    pub(crate) fn from_lock(root: &SafeRoot, lock: KernelStateLock) -> Result<Self> {
         let bound = Self {
+            #[cfg(target_os = "linux")]
+            mount: root.linux_mount_id()?,
             root_identity: root.identity().clone(),
             lock_identity: lock.identity().clone(),
-            lock,
+            lock: Some(lock),
+            #[cfg(target_os = "linux")]
+            mount_lock: None,
         };
         bound.verify(root)?;
         Ok(bound)
@@ -268,34 +632,115 @@ impl BoundStateLock {
         if self.root_identity != *root.identity() {
             bail!("state lock was presented with a different root inode");
         }
-        self.lock.verify_direct_binding(root)?;
-        if self.lock.identity() != &self.lock_identity {
-            bail!("state lock identity changed unexpectedly");
+        if let Some(lock) = &self.lock {
+            lock.verify_direct_binding(root)?;
+            if lock.identity() != &self.lock_identity {
+                bail!("state lock identity changed unexpectedly");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let name = lock
+                    .path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .context("invalid state lock name")?;
+                root.verify_linux_mount_id(self.mount)?;
+                // Check the descriptor carrying flock before reopening the
+                // pathname: a same-inode bind alias can pass inode checks.
+                verify_file_mount(lock.held_file(), self.mount, "held state lock")?;
+                let file = open_mount_fenced_file(root, name, libc::O_RDONLY)?;
+                let metadata = file.metadata()?;
+                if (FileIdentity {
+                    device: metadata.dev(),
+                    file: metadata.ino(),
+                }) != self.lock_identity
+                {
+                    bail!("state lock mount-fenced identity changed");
+                }
+            }
+            return Ok(());
         }
-        Ok(())
+        #[cfg(target_os = "linux")]
+        if let Some(lock) = &self.mount_lock {
+            root.verify_linux_mount_id(lock.mount)?;
+            verify_file_mount(&lock.file, lock.mount, &lock.name)?;
+            validate_private_file_metadata(&lock.file.metadata()?)?;
+            let rebound = open_mount_fenced_file(root, &lock.name, libc::O_RDONLY)?;
+            for metadata in [lock.file.metadata()?, rebound.metadata()?] {
+                if (FileIdentity {
+                    device: metadata.dev(),
+                    file: metadata.ino(),
+                }) != self.lock_identity
+                {
+                    bail!("repository registration lock identity changed");
+                }
+            }
+            return root.verify();
+        }
+        bail!("state lock has no retained descriptor")
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        self.lock.path()
+        if let Some(lock) = &self.lock {
+            return lock.path();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(lock) = &self.mount_lock {
+            return &lock.path;
+        }
+        unreachable!("bound locks retain a descriptor")
     }
 }
 
 impl RepositoryAuthenticator {
+    /// Offline migration is the only caller allowed to address a source root
+    /// directly. Ordinary stores must resolve the registered external context.
+    pub(crate) fn open_migration_root(common: &Path, state: &Path) -> Result<Self> {
+        Self::load(
+            SafeRoot::open_existing(common)?,
+            SafeRoot::open_existing(state)?,
+            None,
+        )
+    }
+
+    pub(crate) fn open_migration_source(common: &Path, state: &Path) -> Result<Self> {
+        let mut auth = Self::open_migration_root(common, state)?;
+        // Existing legacy keys predate the sentinel. The migration's immutable
+        // source inventory pins its absence; the target always gets a new epoch.
+        auth.migration_pre_epoch = !auth.state_root.direct_child_exists(AUTH_EPOCH_FILE)?;
+        Ok(auth)
+    }
+
+    pub(crate) fn open_migration_context(
+        context: Arc<crate::repository_state::RepositoryStateContext>,
+    ) -> Result<Self> {
+        Self::load(
+            SafeRoot::open_existing(context.common_dir())?,
+            SafeRoot::open_existing(context.shared_state_path())?,
+            Some(context),
+        )
+    }
+    #[cfg(test)]
     pub(crate) fn open_existing(common_dir: &Path) -> Result<Self> {
         let common_root = SafeRoot::open_existing(common_dir)
             .context("Git common directory is not safely reachable for authentication")?;
-        let state_path = common_root.path().join("maco").join("state");
-        let state_root = SafeRoot::open_existing(&state_path).with_context(|| {
-            format!(
-                "repository authentication state is missing or unsafe: {}",
-                state_path.display()
-            )
-        })?;
-        Self::load(common_root, state_root)
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(common_root.path(), false)?;
+        Self::load(common_root, state_root, context)
     }
 
-    fn load(common_root: SafeRoot, state_root: SafeRoot) -> Result<Self> {
+    pub(crate) fn open_existing_for_repository(repo: &git2::Repository) -> Result<Self> {
+        let common_root = SafeRoot::open_existing(repo.commondir())?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(repo, false)?;
+        Self::load(common_root, state_root, context)
+    }
+
+    fn load(
+        common_root: SafeRoot,
+        state_root: SafeRoot,
+        context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
+    ) -> Result<Self> {
         common_root.verify()?;
         state_root.verify()?;
         if !state_root.direct_child_exists(AUTH_KEY_FILE)? {
@@ -303,8 +748,7 @@ impl RepositoryAuthenticator {
         }
         let key_path = state_root.direct_child(AUTH_KEY_FILE)?;
         let key_identity = ensure_private_auth_file(&key_path)?;
-        let mut contents =
-            BoundedRegularReader::read_direct(&state_root, AUTH_KEY_FILE, AUTH_KEY_BYTES as u64)?;
+        let mut contents = read_mount_fenced(&state_root, AUTH_KEY_FILE, AUTH_KEY_BYTES as u64)?;
         if contents.len() != AUTH_KEY_BYTES {
             let observed = contents.len();
             zeroize(&mut contents);
@@ -328,8 +772,10 @@ impl RepositoryAuthenticator {
         let authenticator = Self {
             common_root,
             state_root,
+            context,
             key,
             binding,
+            migration_pre_epoch: false,
         };
         authenticator.verify()?;
         Ok(authenticator)
@@ -414,17 +860,17 @@ impl RepositoryAuthenticator {
     }
 
     pub(crate) fn verify(&self) -> Result<()> {
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         self.common_root.verify()?;
         self.state_root.verify()?;
         let observed = ensure_private_auth_file(&self.state_root.direct_child(AUTH_KEY_FILE)?)?;
         if observed != self.binding.key_identity {
             bail!("repository authentication key inode was replaced");
         }
-        let mut contents = BoundedRegularReader::read_direct(
-            &self.state_root,
-            AUTH_KEY_FILE,
-            AUTH_KEY_BYTES as u64,
-        )?;
+        let mut contents =
+            read_mount_fenced(&self.state_root, AUTH_KEY_FILE, AUTH_KEY_BYTES as u64)?;
         let key_matches = constant_time_eq(&contents, &self.key.0);
         zeroize(&mut contents);
         if !key_matches {
@@ -440,6 +886,9 @@ impl RepositoryAuthenticator {
         if observed_binding != self.binding {
             bail!("repository authentication binding changed");
         }
+        if let Some(context) = &self.context {
+            context.revalidate()?;
+        }
         Ok(())
     }
 
@@ -449,17 +898,17 @@ impl RepositoryAuthenticator {
     pub(crate) fn verify_epoch(&self) -> Result<()> {
         self.verify()?;
         if !self.state_root.direct_child_exists(AUTH_EPOCH_FILE)? {
+            if self.migration_pre_epoch {
+                return self.verify();
+            }
             bail!(
                 "repository authentication epoch sentinel is missing; refusing ambiguous key state"
             );
         }
         let path = self.state_root.direct_child(AUTH_EPOCH_FILE)?;
         ensure_private_auth_file(&path)?;
-        let mut epoch = BoundedRegularReader::read_direct(
-            &self.state_root,
-            AUTH_EPOCH_FILE,
-            AUTH_EPOCH_BYTES as u64,
-        )?;
+        let mut epoch =
+            read_mount_fenced(&self.state_root, AUTH_EPOCH_FILE, AUTH_EPOCH_BYTES as u64)?;
         if epoch.len() != AUTH_EPOCH_BYTES {
             let observed = epoch.len();
             zeroize(&mut epoch);
@@ -475,25 +924,55 @@ impl RepositoryAuthenticator {
 }
 
 impl RepositoryAuthWriter {
+    pub(crate) fn open_migration_target(
+        context: Arc<crate::repository_state::RepositoryStateContext>,
+    ) -> Result<Self> {
+        let common = SafeRoot::open_existing(context.common_dir())?;
+        let state = SafeRoot::open_existing(context.shared_state_path())?;
+        Self::open_bound(common, state, Some(context), |_| Ok(()))
+    }
+    #[cfg(test)]
     pub(super) fn open_or_create<F>(common_dir: &Path, before_first_key: F) -> Result<Self>
     where
         F: FnOnce(&SafeRoot) -> Result<()>,
     {
         let common_root = SafeRoot::open_existing(common_dir)
             .context("Git common directory is not safely reachable for authentication")?;
-        let state_path = common_root.path().join("maco").join("state");
-        let existed = fs::symlink_metadata(&state_path).is_ok();
-        let state_root = match SafeRoot::open_or_create(&state_path) {
-            Ok(root) => root,
-            Err(error) if existed => {
-                bail!("existing repository authentication root is not owner-private: {error:#}")
-            }
-            Err(error) => {
-                return Err(error).context("failed to create repository authentication root")
-            }
-        };
+        let (state_root, context) =
+            crate::repository_state::open_shared_control(common_root.path(), true)?;
+        Self::open_bound(common_root, state_root, context, before_first_key)
+    }
+
+    pub(super) fn open_or_create_for_repository<F>(
+        repo: &git2::Repository,
+        before_first_key: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&SafeRoot) -> Result<()>,
+    {
+        let common_root = SafeRoot::open_existing(repo.commondir())?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(repo, true)?;
+        Self::open_bound(common_root, state_root, context, before_first_key)
+    }
+
+    fn open_bound<F>(
+        common_root: SafeRoot,
+        state_root: SafeRoot,
+        context: Option<Arc<crate::repository_state::RepositoryStateContext>>,
+        before_first_key: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&SafeRoot) -> Result<()>,
+    {
         let lock = BoundStateLock::acquire(&state_root, AUTH_KEY_LOCK)?;
-        lock.verify(&state_root)?;
+        let verify = || -> Result<()> {
+            lock.verify(&state_root)?;
+            if let Some(context) = &context {
+                context.revalidate()?;
+            }
+            Ok(())
+        };
+        verify()?;
         let key_exists = state_root.direct_child_exists(AUTH_KEY_FILE)?;
         let epoch_exists = state_root.direct_child_exists(AUTH_EPOCH_FILE)?;
         if !key_exists {
@@ -511,9 +990,7 @@ impl RepositoryAuthWriter {
             let mut key = SecretKey([0_u8; AUTH_KEY_BYTES]);
             fill_os_random(&mut key.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_KEY_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_KEY_FILE, &key.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_KEY_FILE, &key.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterKey)?;
 
             // The key is authoritative and must become durable before the
@@ -523,9 +1000,7 @@ impl RepositoryAuthWriter {
             let mut epoch = SecretKey([0_u8; AUTH_EPOCH_BYTES]);
             fill_os_random(&mut epoch.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_EPOCH_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterEpoch)?;
         } else if !epoch_exists {
             // One-time migration for repositories whose key predates the
@@ -533,12 +1008,10 @@ impl RepositoryAuthWriter {
             let mut epoch = SecretKey([0_u8; AUTH_EPOCH_BYTES]);
             fill_os_random(&mut epoch.0)?;
             AtomicStateWriter::scavenge_direct_temps(&state_root, AUTH_EPOCH_FILE)?;
-            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, || {
-                lock.verify(&state_root)
-            })?;
+            AtomicStateWriter::write_direct_fenced(&state_root, AUTH_EPOCH_FILE, &epoch.0, verify)?;
             run_key_bootstrap_fault(KeyBootstrapFaultPoint::AfterEpoch)?;
         }
-        let authenticator = RepositoryAuthenticator::load(common_root, state_root)?;
+        let authenticator = RepositoryAuthenticator::load(common_root, state_root, context)?;
         let writer = Self {
             authenticator,
             lock,
@@ -686,12 +1159,12 @@ fn ensure_private_auth_file(path: &Path) -> Result<FileIdentity> {
 }
 
 #[cfg(unix)]
-fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(windows)]
-fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str()
         .encode_wide()
@@ -700,7 +1173,7 @@ fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
+pub(crate) fn filesystem_path_bytes(path: &Path) -> Vec<u8> {
     path.as_os_str().to_string_lossy().as_bytes().to_vec()
 }
 
@@ -948,6 +1421,108 @@ mod tests {
     use super::*;
     use git2::Repository;
     use tempfile::TempDir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_lock_constructors_and_revalidation_fence_the_held_descriptor() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = SafeRoot::open_or_create(
+            fs::canonicalize(temp.path())
+                .expect("physical tempdir")
+                .join("state"),
+        )
+        .expect("private state");
+        let constructors = [
+            BoundStateLock::acquire,
+            BoundStateLock::try_acquire_exclusive,
+            BoundStateLock::try_acquire_existing_exclusive,
+        ];
+        drop(BoundStateLock::acquire(&root, "state.lock").expect("initial lock"));
+        for acquire in constructors {
+            FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("held state lock")));
+            assert!(acquire(&root, "state.lock").is_err());
+            assert!(FILE_MOUNT_MISMATCH.with(|slot| slot.get()).is_none());
+        }
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("held state lock")));
+        assert!(
+            BoundStateLock::try_acquire_optional_existing_exclusive(&root, "state.lock").is_err()
+        );
+        let lock = BoundStateLock::acquire(&root, "state.lock").expect("ordinary lock");
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("held state lock")));
+        assert!(lock.verify(&root).is_err());
+        assert!(FILE_MOUNT_MISMATCH.with(|slot| slot.get()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_tmpfs_files_allow_parent_mount_but_reject_cross_mount_aliases() {
+        let staging = Path::new("/dev/shm");
+        if !staging.is_dir() {
+            return;
+        }
+        let mounts = crate::host_storage::parse_mountinfo(
+            &fs::read("/proc/self/mountinfo").expect("mountinfo"),
+        )
+        .expect("mount records");
+        if crate::host_storage::mount_for(&mounts, staging)
+            .is_none_or(|mount| mount.filesystem != "tmpfs")
+        {
+            return;
+        }
+        let temp = TempDir::new_in(staging).expect("tmpfs fixture");
+        let root = SafeRoot::open_or_create(
+            fs::canonicalize(temp.path())
+                .expect("physical tmpfs")
+                .join("state"),
+        )
+        .expect("private tmpfs state");
+        assert!(crate::repository_state::validate_control_mount(&root).is_err());
+        AtomicStateWriter::write_direct(&root, "legacy.key", &[1; 32]).expect("legacy key");
+        open_mount_fenced_file(&root, "legacy.key", libc::O_RDONLY).expect("same parent mount");
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("legacy.key")));
+        assert!(open_mount_fenced_file(&root, "legacy.key", libc::O_RDONLY).is_err());
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("authoritative parent")));
+        assert!(open_mount_fenced_file(&root, "legacy.key", libc::O_RDONLY).is_err());
+        drop(BoundStateLock::acquire(&root, "legacy.lock").expect("legacy tmpfs lock"));
+        assert!(RepositoryBindingAuthenticator::open(&root, true).is_err());
+        assert!(!root
+            .path()
+            .join(RepositoryBindingAuthenticator::KEY)
+            .exists());
+        assert!(FILE_MOUNT_MISMATCH.with(|slot| slot.get()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drvfs_bind_graft_mount_ids_refuse_keys_epochs_registrations_and_locks() {
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        let root = SafeRoot::open_or_create(
+            fs::canonicalize(temp.path())
+                .expect("physical tempdir")
+                .join("authority"),
+        )
+        .expect("private native root");
+        let auth = RepositoryBindingAuthenticator::open(&root, true).expect("binding key");
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some(RepositoryBindingAuthenticator::KEY)));
+        assert!(RepositoryBindingAuthenticator::open(&root, false).is_err());
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some(RepositoryBindingAuthenticator::KEY)));
+        assert!(auth.sign(b"revalidation").is_err());
+        for name in [AUTH_KEY_FILE, AUTH_EPOCH_FILE, "registration.json"] {
+            AtomicStateWriter::write_direct(&root, name, &[1; 32]).expect("authoritative file");
+            FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some(name)));
+            assert!(read_mount_fenced(&root, name, 32).is_err());
+        }
+        let lock = BoundStateLock::acquire_mount_fenced(&root, "registration.lock")
+            .expect("registry lock");
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("registration.lock")));
+        assert!(lock.verify(&root).is_err());
+        drop(lock);
+        FILE_MOUNT_MISMATCH.with(|slot| slot.set(Some("registration.lock")));
+        assert!(BoundStateLock::acquire_mount_fenced(&root, "registration.lock").is_err());
+        assert!(FILE_MOUNT_MISMATCH.with(|slot| slot.get()).is_none());
+    }
 
     fn repository() -> (TempDir, std::path::PathBuf) {
         let temp = TempDir::new().expect("tempdir");

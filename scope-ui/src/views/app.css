@@ -149,3 +149,60 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
   margin-top: 0.5rem;
 }
 .chart-empty { color: var(--muted); font: 0.7rem var(--mono); }
+
+.selection-panel {
+  padding: 0.8rem;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  font: 0.78rem/1.55 var(--mono);
+  overflow-wrap: anywhere;
+}
+.selection-panel p { margin: 0 0 0.6rem; }
+#selectionSummary { color: var(--cyan); }
+#routeStatus { color: var(--muted); }
+#exactRunLink { color: var(--cyan); padding: 0.5rem 0; }
+[hidden] { display: none !important; }
+.app-nav a:focus-visible, a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+@media (max-width: 560px) {
+  .masthead { flex-wrap: wrap; gap: 0.6rem; }
+  .connection { font-size: 0.7rem; }
+  button, select, .app-nav a, #exactRunLink { min-height: 44px; }
+  select, input[type="file"] { max-width: 100%; font-size: 16px; }
+  .app-nav a { display: inline-flex; align-items: center; }
+  .panel-heading { flex-wrap: wrap; }
+  .panel-heading .hint { display: inline; margin-left: 0; overflow-wrap: anywhere; }
+  .canvas-wrap { min-height: 0; }
+  #treeCanvas { display: none; }
+  #emptyState { position: static; padding: 1rem; }
+  #treeSummary {
+    position: static;
+    width: auto;
+    height: auto;
+    margin: 0;
+    padding: 0.75rem 0.75rem 0.75rem 2rem;
+    overflow: visible;
+    clip: auto;
+    white-space: normal;
+    font: 0.82rem/1.6 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  #treeSummary:empty { display: none; }
+  #treeSummary li { margin-bottom: 0.7rem; padding-left: 0.2rem; }
+  #treeSummary li[data-status="blocked"], #treeSummary li[data-status="queued"] { color: var(--amber); }
+  #treeSummary li[data-status="rejected"] { color: var(--red); }
+  #treeSummary li[data-status="accepted"] { color: var(--green); }
+  .timeline { display: flex; flex-wrap: wrap; }
+  .timeline #scrubber { flex: 1 1 100%; min-height: 44px; }
+  .timeline .clock { min-width: 0; white-space: normal; overflow-wrap: anywhere; width: 100%; }
+  .event-log { font-size: 0.78rem; }
+  .log-line { grid-template-columns: auto minmax(0, 1fr); }
+  .log-line > :last-child { grid-column: 1 / -1; }
+  .statusbar { flex-direction: column; overflow-wrap: anywhere; }
+  .data-table { display: block; overflow-x: auto; max-width: 100%; }
+  .data-table td { overflow-wrap: anywhere; }
+  .chart-grid, .weight-grid { grid-template-columns: minmax(0, 1fr); }
+  .chart-row { grid-template-columns: minmax(0, 1fr) minmax(2rem, 1fr); }
+  .chart-value { grid-column: 1 / -1; white-space: normal; }
+  .page-panel, .workspace, .chart { min-width: 0; }
+}

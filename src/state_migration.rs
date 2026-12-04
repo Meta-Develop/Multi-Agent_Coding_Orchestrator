@@ -60,6 +60,8 @@ const MAX_STATE_ENTRIES: usize = 4_096;
 const AUTH_KEY_FILE: &str = "artifact_finalization_hmac_v1.key";
 const AUTH_KEY_LOCK: &str = "artifact_finalization_hmac_v1.lock";
 const AUTH_EPOCH_FILE: &str = "repository_auth_epoch_v1";
+
+mod external;
 const LEGACY_STORES: [(&str, &str); 3] = [
     ("claims", "claims.json"),
     ("semantic_intents", "semantic_intents.json"),
@@ -162,6 +164,9 @@ pub(crate) struct StateMigrationReport {
 pub(crate) struct StateMigrationOptions {
     pub acknowledge_unauthenticated_claims_v1: bool,
     pub expected_claims_v1_sha256: Option<String>,
+    /// Original supervisor bindings for pre-locator worker inbox journals.
+    /// Inputs locate candidates only; authenticated replay establishes proof.
+    pub worker_inbox_bindings: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -285,8 +290,8 @@ pub(crate) fn prepare_legacy_retirement<S: SnapshotSpec>(
 ) -> Result<LegacyRetirementPreparation> {
     legacy_fence()?;
     let repository = crate::git_repository::discover(repo_path)?;
-    let common_root = SafeRoot::open_existing(repository.commondir())?;
-    let state_root = SafeRoot::open_existing(common_root.path().join("maco/state"))?;
+    let (state_root, _context) =
+        crate::repository_state::open_shared_control_for(&repository, false)?;
     if state_root.direct_child_exists(file_name)? {
         let bytes =
             BoundedRegularReader::read_direct(&state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
@@ -474,8 +479,8 @@ pub(crate) fn finalize_legacy_retirement<S: SnapshotSpec>(
 ) -> Result<()> {
     legacy_fence()?;
     let repository = crate::git_repository::discover(repo_path)?;
-    let common_root = SafeRoot::open_existing(repository.commondir())?;
-    let state_root = SafeRoot::open_existing(common_root.path().join("maco/state"))?;
+    let (state_root, _context) =
+        crate::repository_state::open_shared_control_for(&repository, false)?;
     let bytes = BoundedRegularReader::read_direct(&state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
     let authenticator = repository_authenticator_key_only(repo_path)?;
     authenticator.verify_repository_binding(&snapshot_identity.repository)?;
@@ -620,6 +625,47 @@ fn verify_retirement_tombstone(
         _ => bail!("legacy retirement tombstone phase fields are inconsistent"),
     }
     Ok(tombstone)
+}
+
+/// Existing-only readers retain the retirement high-water barrier without
+/// calling the mutating finalizer or recovering transitional metadata.
+pub(crate) fn verify_legacy_retirement_existing<S: SnapshotSpec>(
+    authenticator: &RepositoryAuthenticator,
+    consumer: &str,
+    file: &str,
+    generation: u64,
+) -> Result<()> {
+    let bytes = BoundedRegularReader::read_direct(
+        authenticator.state_root(),
+        file,
+        MAX_LEGACY_STATE_BYTES,
+    )?;
+    let tombstone = verify_retirement_tombstone(
+        authenticator,
+        consumer,
+        file,
+        LEGACY_RETIREMENT_DOMAIN,
+        &bytes,
+    )?;
+    if tombstone.phase != LegacyRetirementPhase::Active
+        || tombstone.snapshot_generation != Some(generation)
+    {
+        bail!("authenticated snapshot differs from its legacy retirement generation barrier");
+    }
+    AuthenticatedSnapshotStore::<S, serde_json::Value>::verify_locator_anchor(
+        authenticator,
+        match consumer {
+            "claims" => "claims",
+            "semantic_intents" => "semantic-intents",
+            "managed_worktrees" => "managed-worktrees",
+            _ => bail!("unsupported retirement consumer"),
+        },
+        tombstone
+            .snapshot_identity
+            .as_ref()
+            .context("missing retirement identity")?,
+        generation,
+    )
 }
 
 fn legacy_retirement_payload(tombstone: &LegacyRetirementTombstone) -> Result<Vec<u8>> {
@@ -778,7 +824,10 @@ pub(crate) fn legacy_publication_journals_are_retired(repo_path: &Path) -> Resul
         Ok(root) => root,
         Err(_) => return Ok(false),
     };
-    let state_path = common_root.path().join("maco/state");
+    common_root.verify()?;
+    let Some(state_path) = crate::repository_state::existing_shared_path(&repository)? else {
+        return Ok(false);
+    };
     let state_root = match SafeRoot::open_existing(&state_path) {
         Ok(root) => root,
         Err(_) => return Ok(false),
@@ -821,7 +870,10 @@ pub(crate) fn authenticated_legacy_adoption(
 ) -> Result<LegacyAdoption> {
     let repository = crate::git_repository::discover(repo_path)?;
     let common_root = SafeRoot::open_existing(repository.commondir())?;
-    let state_path = common_root.path().join("maco/state");
+    let Some(state_path) = crate::repository_state::existing_shared_path(&repository)? else {
+        return Ok(LegacyAdoption::Missing);
+    };
+    common_root.verify()?;
     let state_root = match SafeRoot::open_existing(&state_path) {
         Ok(root) => root,
         Err(error) if fs::symlink_metadata(&state_path).is_err() => {
@@ -849,6 +901,64 @@ pub(crate) fn authenticated_legacy_adoption(
     if manifest.repository != manifest_store.identity().repository {
         bail!("signed migration manifest repository binding is inconsistent");
     }
+    verify_authenticated_legacy_entry(&state_root, manifest, store_name, file_name, legacy_exists)
+}
+
+/// Strictly read-only counterpart to `authenticated_legacy_adoption` for
+/// query paths: verifies the signed migration manifest and legacy file
+/// digest without creating locks, scavenging, or adopting state.
+pub(crate) fn authenticated_legacy_adoption_read_only(
+    repo_path: &Path,
+    store_name: &str,
+    file_name: &str,
+) -> Result<LegacyAdoption> {
+    let repository = crate::git_repository::discover(repo_path)?;
+    let common_root = SafeRoot::open_existing(repository.commondir())?;
+    let Some(state_path) = crate::repository_state::existing_shared_path(&repository)? else {
+        return Ok(LegacyAdoption::Missing);
+    };
+    common_root.verify()?;
+    let state_root = match SafeRoot::open_existing(&state_path) {
+        Ok(root) => root,
+        Err(error) if fs::symlink_metadata(&state_path).is_err() => {
+            let _ = error;
+            return Ok(LegacyAdoption::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    let legacy_exists = state_root.direct_child_exists(file_name)?;
+    if !state_root.direct_child_exists(MANIFEST_ROOT_NAME)? {
+        if legacy_exists {
+            bail!("legacy {store_name} require migration before read-only inspection");
+        }
+        return Ok(LegacyAdoption::Missing);
+    }
+    let authenticator = repository_authenticator_key_only(repo_path)?;
+    authenticator.verify_epoch()?;
+    let expected_binding = authenticator.binding().clone();
+    let snapshot = AuthenticatedSnapshotStore::<
+        StateMigrationManifestSpec,
+        StateMigrationManifest,
+    >::read_existing_current(authenticator, MANIFEST_INSTANCE_ID)?;
+    if snapshot.value.repository != expected_binding {
+        bail!("signed migration manifest repository binding is inconsistent");
+    }
+    verify_authenticated_legacy_entry(
+        &state_root,
+        &snapshot.value,
+        store_name,
+        file_name,
+        legacy_exists,
+    )
+}
+
+fn verify_authenticated_legacy_entry(
+    state_root: &SafeRoot,
+    manifest: &StateMigrationManifest,
+    store_name: &str,
+    file_name: &str,
+    legacy_exists: bool,
+) -> Result<LegacyAdoption> {
     let entry = manifest
         .entries
         .iter()
@@ -863,7 +973,7 @@ pub(crate) fn authenticated_legacy_adoption(
     if !legacy_exists {
         bail!("signed migration entry refers to a missing legacy state file");
     }
-    let bytes = BoundedRegularReader::read_direct(&state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
+    let bytes = BoundedRegularReader::read_direct(state_root, file_name, MAX_LEGACY_STATE_BYTES)?;
     let identity = identity_for_path(state_root.direct_child(file_name)?)?;
     let digest = sha256_hex(&bytes);
     if entry.file_identity.as_ref() != Some(&identity)
@@ -984,6 +1094,14 @@ pub(crate) fn migrate_repository_state_with_options(
         )
     })?;
     let common_dir = repository.commondir().to_path_buf();
+    let selection = crate::repository_state::control_selection(&common_dir)?;
+    if let Some(selection) = selection.as_ref().filter(|s| s.root().is_some()) {
+        return external::migrate(&repository, selection, apply, options);
+    }
+    if !options.worker_inbox_bindings.is_empty() {
+        bail!("worker inbox binding recovery requires external repository-state migration");
+    }
+    crate::repository_state::ensure_legacy_allowed(&common_dir, selection.as_ref())?;
     let state_path = common_dir.join("maco/state");
     if fs::symlink_metadata(&state_path).is_err() {
         return Ok(StateMigrationReport {

@@ -1268,6 +1268,101 @@ fn derive_store_integrity_key(
     Ok(StoreIntegrityKey::new(key))
 }
 
+/// Fully replayed events; integrity keys and presented credentials are excluded.
+#[derive(serde::Serialize)]
+pub(crate) struct MigratedMessagingEvents {
+    events: Vec<StoreEvent>,
+    #[serde(skip)]
+    _source_lock: MessagingStore,
+}
+
+pub(crate) fn migration_export(
+    path: &Path,
+    logical_path: &Path,
+    credentials: CredentialRegistry,
+    hierarchy: &HierarchyLedgerSnapshot,
+    limits: MessagingLimits,
+) -> Result<MigratedMessagingEvents, MessagingError> {
+    limits.validate()?;
+    validate_registry_binding(&credentials, &hierarchy.effective_categories)?;
+    validate_registry_limits(&credentials, &limits)?;
+    let path = absolute_normalized_store_path(path)?;
+    // Retirement renames the physical source without changing its authenticated
+    // broker identity. Only offline migration supplies the original path.
+    let logical_path = absolute_normalized_store_path(logical_path)?;
+    let expected_binding = broker_instance_binding(&logical_path, &hierarchy.effective_categories)?;
+    let store = MessagingStore::open_migration_source(
+        &path,
+        &expected_binding,
+        &hierarchy.effective_categories,
+        &limits,
+        derive_store_integrity_key(&credentials)?,
+    )?;
+    let broker = MessagingBroker::from_store(store, credentials, hierarchy, limits)?;
+    Ok(MigratedMessagingEvents {
+        events: broker.store.events().to_vec(),
+        _source_lock: broker.store,
+    })
+}
+
+pub(crate) fn migration_import(
+    path: &Path,
+    credentials: CredentialRegistry,
+    hierarchy: &HierarchyLedgerSnapshot,
+    limits: MessagingLimits,
+    history: &MigratedMessagingEvents,
+) -> anyhow::Result<()> {
+    validate_registry_binding(&credentials, &hierarchy.effective_categories)?;
+    validate_registry_limits(&credentials, &limits)?;
+    let path = absolute_normalized_store_path(path)?;
+    let old_id = match history.events.first() {
+        Some(StoreEvent::Created {
+            broker_instance_id,
+            authority_binding,
+            limits: source_limits,
+        }) if authority_binding == &hierarchy.effective_categories && source_limits == &limits => {
+            broker_instance_id
+        }
+        _ => anyhow::bail!("messaging migration has no matching authenticated creation record"),
+    };
+    let generation = old_id
+        .rsplit_once('-')
+        .map(|(_, generation)| generation)
+        .ok_or_else(|| anyhow::anyhow!("messaging migration broker generation is missing"))?;
+    let new_id = format!(
+        "{}-{generation}",
+        broker_instance_binding(&path, &hierarchy.effective_categories)?
+    );
+    let mut events = history.events.clone();
+    for event in &mut events {
+        match event {
+            StoreEvent::Created {
+                broker_instance_id, ..
+            } => *broker_instance_id = new_id.clone(),
+            StoreEvent::MessageSent { envelope } => {
+                envelope.id = message_id(&new_id, envelope.sequence, &limits)?;
+            }
+            StoreEvent::DeliveryAttempted { message_id, .. }
+            | StoreEvent::Acknowledged { message_id, .. } => {
+                let suffix = message_id
+                    .as_str()
+                    .strip_prefix(old_id)
+                    .filter(|suffix| suffix.starts_with('-'))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "messaging migration reference has a foreign broker identity"
+                        )
+                    })?;
+                *message_id = MessageId::new_with_limits(format!("{new_id}{suffix}"), &limits)?;
+            }
+            StoreEvent::ChannelCreated { .. } => {}
+        }
+    }
+    MessagingStore::migration_import(&path, &events, derive_store_integrity_key(&credentials)?)?;
+    MessagingBroker::open(&path, credentials, hierarchy, limits)?;
+    Ok(())
+}
+
 fn append_key_part(frame: &mut SensitiveBytes, bytes: &[u8]) -> Result<(), MessagingError> {
     let length = u64::try_from(bytes.len()).map_err(|_| MessagingError::IntegrityKeyDerivation)?;
     frame.extend_from_slice(&length.to_be_bytes());

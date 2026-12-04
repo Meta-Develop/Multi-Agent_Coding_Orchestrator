@@ -51,6 +51,37 @@ const MAX_PINNED_ARGUMENT_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainHelperEntrypoint {
+    Maco,
+    Mars,
+}
+
+#[cfg(target_os = "linux")]
+impl MainHelperEntrypoint {
+    fn declaration_relpath(self) -> &'static str {
+        match self {
+            Self::Maco => "share/maco/main-helper.json",
+            Self::Mars => "share/maco/mars-helper.json",
+        }
+    }
+
+    fn schema(self) -> &'static str {
+        match self {
+            Self::Maco => "maco-source-bound-main-helper-v1",
+            Self::Mars => "maco-source-bound-mars-helper-v1",
+        }
+    }
+
+    fn entry_source_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Maco => include_bytes!("bin/maco.rs"),
+            Self::Mars => include_bytes!("bin/mars.rs"),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PinnedDirectExecutable {
     source: ExecutableBinding,
@@ -138,13 +169,14 @@ impl HostRootCustody {
         let namespace = File::open("/proc/self/ns/user")?;
         let namespace_identity = metadata_identity(&namespace.metadata()?);
         let executable = PathBuf::from(OsString::from_vec(helper.executable.path.clone()));
+        let entrypoint = validate_source_bound_helper_layout(&executable)?;
         let prefix = executable
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| invalid_input("main helper package omitted its prefix"))?;
         let paths = [
             executable.clone(),
-            prefix.join("share/maco/main-helper.json"),
+            prefix.join(entrypoint.declaration_relpath()),
             prefix.join("share/maco/source-manifest.json"),
         ];
         let root = OpenOptions::new()
@@ -523,16 +555,16 @@ impl SourceBoundMainHelper {
 
     #[cfg(target_os = "linux")]
     fn capture_packaged(path: &Path) -> io::Result<Self> {
-        validate_source_bound_helper_path(path)?;
+        let entrypoint = validate_source_bound_helper_path(path)?;
         let prefix = path
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| invalid_input("source-bound main helper omitted its package"))?;
-        let declaration_path = prefix.join("share/maco/main-helper.json");
+        let declaration_path = prefix.join(entrypoint.declaration_relpath());
         let manifest_path = prefix.join("share/maco/source-manifest.json");
         let (declaration_bytes, declaration_identity) =
             read_helper_package_file(&declaration_path)?;
-        let declaration = validate_main_helper_declaration(&declaration_bytes)?;
+        let declaration = validate_main_helper_declaration_for(&declaration_bytes, entrypoint)?;
         let source_sha256 = decode_sha256_hex(declaration.source_manifest_sha256.as_bytes())?;
         validate_compiled_source_binding(&source_sha256)?;
         let (manifest_bytes, manifest_identity) = read_helper_package_file(&manifest_path)?;
@@ -551,7 +583,9 @@ impl SourceBoundMainHelper {
                 "source-bound main helper binary did not match its package",
             ));
         }
-        validate_source_bound_helper_path(path)?;
+        if validate_source_bound_helper_path(path)? != entrypoint {
+            return Err(invalid_data("source-bound main helper entrypoint changed"));
+        }
         Ok(Self {
             executable,
             source_sha256,
@@ -605,11 +639,19 @@ impl SourceBoundMainHelper {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn validate_main_helper_declaration(bytes: &[u8]) -> io::Result<MainHelperDeclaration> {
+    validate_main_helper_declaration_for(bytes, MainHelperEntrypoint::Maco)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_main_helper_declaration_for(
+    bytes: &[u8],
+    entrypoint: MainHelperEntrypoint,
+) -> io::Result<MainHelperDeclaration> {
     let declaration: MainHelperDeclaration = serde_json::from_slice(bytes)
         .map_err(|_| invalid_data("main helper package declaration was malformed"))?;
-    if declaration.schema != "maco-source-bound-main-helper-v1" {
+    if declaration.schema != entrypoint.schema() {
         return Err(invalid_data(
             "main helper package declaration schema was unsupported",
         ));
@@ -617,7 +659,7 @@ fn validate_main_helper_declaration(bytes: &[u8]) -> io::Result<MainHelperDeclar
     decode_sha256_hex(declaration.binary_sha256.as_bytes())?;
     decode_sha256_hex(declaration.source_manifest_sha256.as_bytes())?;
     let entry_digest = decode_sha256_hex(declaration.main_entry_sha256.as_bytes())?;
-    if !constant_time_eq(&entry_digest, &sha256(include_bytes!("bin/maco.rs"))?) {
+    if !constant_time_eq(&entry_digest, &sha256(entrypoint.entry_source_bytes())?) {
         return Err(invalid_data(
             "main helper entry source did not match its controller",
         ));
@@ -1926,9 +1968,10 @@ fn permission_mode(metadata: &fs::Metadata) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_source_bound_helper_path(path: &Path) -> io::Result<()> {
-    validate_source_bound_helper_layout(path)?;
-    validate_source_bound_package_path(path, true)
+fn validate_source_bound_helper_path(path: &Path) -> io::Result<MainHelperEntrypoint> {
+    let entrypoint = validate_source_bound_helper_layout(path)?;
+    validate_source_bound_package_path(path, true)?;
+    Ok(entrypoint)
 }
 
 #[cfg(target_os = "linux")]
@@ -2000,7 +2043,7 @@ fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Resu
 }
 
 #[cfg(target_os = "linux")]
-fn validate_source_bound_helper_layout(path: &Path) -> io::Result<()> {
+fn validate_source_bound_helper_layout(path: &Path) -> io::Result<MainHelperEntrypoint> {
     validate_path_bytes(path.as_os_str().as_bytes())?;
     let relative = path
         .strip_prefix("/nix/store")
@@ -2009,7 +2052,7 @@ fn validate_source_bound_helper_layout(path: &Path) -> io::Result<()> {
     if components.len() != 3
         || !matches!(components[0], std::path::Component::Normal(_))
         || components[1] != std::path::Component::Normal(OsStr::new("bin"))
-        || components[2] != std::path::Component::Normal(OsStr::new("maco"))
+        || !matches!(components[2], std::path::Component::Normal(name) if name == "maco" || name == "mars")
         || Path::new("/nix/store").join(relative).as_os_str() != path.as_os_str()
         || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
     {
@@ -2017,7 +2060,11 @@ fn validate_source_bound_helper_layout(path: &Path) -> io::Result<()> {
             "source-bound main helper did not have the exact package layout",
         ));
     }
-    Ok(())
+    if components[2] == std::path::Component::Normal(OsStr::new("mars")) {
+        Ok(MainHelperEntrypoint::Mars)
+    } else {
+        Ok(MainHelperEntrypoint::Maco)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3553,9 +3600,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn source_bound_mars_helper_declaration_requires_its_schema_and_entry() {
+        let source = hex_encode(&sha256(b"frozen manifest").expect("source digest"));
+        let binary = hex_encode(&sha256(b"binary digest parser fixture").expect("binary digest"));
+        let entry = hex_encode(&sha256(include_bytes!("bin/mars.rs")).expect("Mars entry digest"));
+        let declaration = serde_json::json!({
+            "schema": "maco-source-bound-mars-helper-v1", "binary_sha256": binary,
+            "source_manifest_sha256": source, "main_entry_sha256": entry,
+        });
+        validate_main_helper_declaration_for(
+            &serde_json::to_vec(&declaration).expect("json"),
+            MainHelperEntrypoint::Mars,
+        )
+        .expect("exact Mars declaration");
+
+        let mut wrong_schema = declaration.clone();
+        wrong_schema["schema"] = serde_json::json!(MainHelperEntrypoint::Maco.schema());
+        assert!(validate_main_helper_declaration_for(
+            &serde_json::to_vec(&wrong_schema).expect("json"),
+            MainHelperEntrypoint::Mars,
+        )
+        .is_err());
+
+        let mut wrong_entry = declaration;
+        wrong_entry["main_entry_sha256"] = serde_json::json!(hex_encode(
+            &sha256(include_bytes!("bin/maco.rs")).expect("Maco entry digest")
+        ));
+        assert!(validate_main_helper_declaration_for(
+            &serde_json::to_vec(&wrong_entry).expect("json"),
+            MainHelperEntrypoint::Mars,
+        )
+        .is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn source_bound_main_helper_store_rule_is_exact_and_root_owned() {
         let correct = Path::new("/nix/store/package/bin/maco");
-        validate_source_bound_helper_layout(correct).expect("exact layout");
+        assert_eq!(
+            validate_source_bound_helper_layout(correct).expect("exact layout"),
+            MainHelperEntrypoint::Maco,
+        );
+        assert_eq!(
+            validate_source_bound_helper_layout(Path::new("/nix/store/pkg/bin/mars"))
+                .expect("exact Mars layout"),
+            MainHelperEntrypoint::Mars,
+        );
         for wrong in [
             "/home/example/bin/maco",
             "/nix/store-other/package/bin/maco",
@@ -3565,6 +3655,12 @@ mod tests {
             "/nix/store/package/./bin/maco",
             "/nix//store/package/bin/maco",
             "/nix/store/package/bin/maco/",
+            "/home/example/bin/mars",
+            "/nix/store/package/nested/bin/mars",
+            "/nix/store/package/../other/bin/mars",
+            "/nix/store/package/./bin/mars",
+            "/nix//store/package/bin/mars",
+            "/nix/store/package/bin/mars/",
         ] {
             assert!(
                 validate_source_bound_helper_layout(Path::new(wrong)).is_err(),

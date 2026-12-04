@@ -11,7 +11,7 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_multi-agent-coding-orchestrator");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[path = "support/fixture_git.rs"]
 mod fixture_git;
@@ -440,11 +440,11 @@ fn beta_feedback_cli_json_matches_the_published_schema() -> Result<()> {
 }
 
 fn write_beta_feedback_run(repo: &Path, run_id: &str, succeeded: bool) -> Result<()> {
-    use multi_agent_coding_orchestrator::artifacts::{
+    use multi_agent_runtime_system::artifacts::{
         ArtifactFileDisposition, ArtifactRunWriter, RunArtifactFamily,
     };
-    use multi_agent_coding_orchestrator::orchestrator::RunId;
-    use multi_agent_coding_orchestrator::supervise::SupervisorFinalReport;
+    use multi_agent_runtime_system::orchestrator::RunId;
+    use multi_agent_runtime_system::supervise::SupervisorFinalReport;
 
     let status = if succeeded { "succeeded" } else { "failed" };
     let report: SupervisorFinalReport = serde_json::from_value(serde_json::json!({
