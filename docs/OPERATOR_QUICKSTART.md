@@ -69,6 +69,29 @@ Storage inspection creates no locks or probe files and performs no state
 initialization, journal recovery, pruning, or repairs. Review warnings separately
 before a writable launch.
 
+## macOS host status
+
+Local macOS writable-runtime admission remains refused before spawn
+(`MacOsHasNoReviewedProfile`) until a reviewed Darwin containment backend lands.
+`mars doctor --repo PATH` reports the host architecture, trusted `git`/`gh`
+file-policy readiness, and this containment refusal in the existing platform
+row; JSON also includes `storage.observations.macos_route`. These bounded offline
+observations never execute the tools, log in, or qualify a supervised launch.
+
+macOS checks fixed executable entries in `/opt/homebrew/bin`, `/usr/local/bin`,
+`/usr/bin`, then `/bin`, without ambient `PATH` fallback. Homebrew entries still
+require the existing canonical executable and ancestor trust checks: root
+ownership, no group/world write permissions, and symlink-free canonical paths.
+An ordinary user-owned Homebrew installation may therefore be refused.
+
+Use a Linux VM with systemd and cgroup v2, run the matching Linux `mars doctor`
+inside a delegated systemd user service, and qualify containment there. An
+explicit remote Linux executor using `--ssh-trust TRUST.json` is another interim
+route, subject to the existing [supervised SSH limitations and qualification
+gates](qualification/supervised-ssh.md): it is candidate-only and not qualified.
+Neither route grants local macOS writable admission or establishes native macOS
+SSH client support.
+
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
 Keep the distro root VHD below 5 GiB: it holds only the OS, toolchains, `mars`,
