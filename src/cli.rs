@@ -407,6 +407,7 @@ impl Cli {
             Command::Issue(command) => command.run(),
             Command::Sync(command) => command.run(),
             Command::MachineGlobal(command) => command.run(),
+            Command::Peer(command) => command.run(),
             Command::Coord(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
             Command::Supervise(command) => command.run(self.state_dir.as_deref()),
@@ -447,6 +448,7 @@ fn gate_repository_state_selection(
             | ["repo", "query", "symbol" | "path"]
             | ["llm", ..]
             | ["machine-global", ..]
+            | ["peer", ..]
             | ["optimizer", ..]
             | ["orchestrate", "validate"]
             | ["eval-harness", ..]
@@ -971,6 +973,8 @@ enum Command {
     Sync(SyncCommand),
     /// Manage claims and recoverable retention under explicitly declared machine-global roots.
     MachineGlobal(MachineGlobalCommand),
+    /// Explicitly pair and verify owner-scoped peer trust (offline metadata only).
+    Peer(PeerCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
     /// Run local orchestration plans.
