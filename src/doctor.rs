@@ -11,6 +11,9 @@ use serde::Serialize;
 
 use crate::process_runner::STRICT_CONTAINMENT_HELPERS;
 
+#[cfg(any(target_os = "windows", test))]
+mod wsl;
+
 /// Collection is separate from evaluation so tests need no host access.
 struct Snapshot {
     linux: bool,
@@ -21,6 +24,7 @@ struct Snapshot {
     delegated_cgroup: Result<PathBuf, String>,
     runtime_directory: Result<PathBuf, String>,
     storage: crate::host_storage::StorageReport,
+    windows_wsl: Option<crate::host_storage::WslRoute>,
 }
 
 fn collect(repo: &Path) -> Snapshot {
@@ -53,6 +57,16 @@ fn collect(repo: &Path) -> Snapshot {
         delegated_cgroup,
         runtime_directory,
         storage: crate::host_storage::collect(repo),
+        windows_wsl: {
+            #[cfg(target_os = "windows")]
+            {
+                Some(wsl::collect_native())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
+        },
     }
 }
 
@@ -351,13 +365,62 @@ fn evaluate(snapshot: &Snapshot) -> Report {
         }
         checks.push(check(id, Status::Warn, reason, "verify separately"));
     }
+    let mut storage = snapshot.storage.clone();
+    if let Some(route) = snapshot.windows_wsl.as_ref().filter(|_| !snapshot.linux) {
+        let wsl_checks = &route.checks;
+        let blocked = wsl_checks.iter().any(|row| row.status == Status::Fail);
+        let platform_reason = wsl_checks
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.id,
+                    "wsl_distribution"
+                        | "wsl_mars_version"
+                        | "wsl_maco_version"
+                        | "wsl_guest_probe"
+                )
+            })
+            .map(|row| row.reason.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        checks[0] = check(
+            "platform",
+            if blocked { Status::Fail } else { Status::Warn },
+            &format!("Windows WSL2 route: {platform_reason}; observations do not qualify supervised launches"),
+            "resolve storage.observations.wsl_route diagnostics with scripts/mars-wsl-setup.ps1 -Check -Distro <name>; run matching Linux mars doctor and qualify containment inside a delegated systemd user service",
+        );
+        for (index, id) in [
+            (2, "wsl_runtime_executable"),
+            (3, "wsl_containment_helpers"),
+            (4, "wsl_delegated_cgroup"),
+            (5, "wsl_runtime_directory"),
+            (7, "wsl_live_qualification"),
+            (8, "wsl_authentication"),
+        ] {
+            if let Some(row) = wsl_checks.iter().find(|row| row.id == id) {
+                checks[index] = check(checks[index].id, row.status, &row.reason, row.remedy);
+            }
+        }
+        // These rows describe gates that read-only guest observations cannot qualify.
+        for row in &mut checks[6..] {
+            row.status = Status::Warn;
+        }
+        storage.checks[0] = check(
+            "wsl_environment",
+            checks[0].status,
+            &checks[0].reason,
+            checks[0].remedy,
+        );
+        storage.has_failures = storage.checks.iter().any(|row| row.status == Status::Fail);
+        storage.observations.wsl_route = Some(route.clone());
+    }
     Report {
         schema_version: 2,
         scope: "default_codex_host_prerequisites",
         has_failures: checks.iter().any(|check| check.status == Status::Fail)
-            || snapshot.storage.has_failures,
+            || storage.has_failures,
         checks,
-        storage: snapshot.storage.clone(),
+        storage,
     }
 }
 
@@ -465,7 +528,7 @@ pub(crate) mod tests {
         "launch_configuration",
     ];
 
-    fn healthy_doctor_snapshot() -> Snapshot {
+    pub(super) fn healthy_doctor_snapshot() -> Snapshot {
         Snapshot {
             linux: true,
             repository: Ok(PathBuf::from("/checkout")),
@@ -475,6 +538,83 @@ pub(crate) mod tests {
             delegated_cgroup: Ok(PathBuf::from("/sys/fs/cgroup/user.slice/user@1000.service")),
             runtime_directory: Ok(PathBuf::from("/run/user/1000")),
             storage: crate::host_storage::not_checked(),
+            windows_wsl: None,
+        }
+    }
+
+    pub(super) fn assert_report_contract(report: &Report) {
+        let mut json = Vec::new();
+        render(report, true, &mut json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            json.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "checks",
+                "has_failures",
+                "schema_version",
+                "scope",
+                "storage"
+            ]
+        );
+        assert_eq!(json["schema_version"], 2);
+        assert_eq!(json["scope"], "default_codex_host_prerequisites");
+        let checks = json["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 11);
+        assert_eq!(
+            checks
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            DOCTOR_IDS
+        );
+        assert!(checks[6..].iter().all(|row| row["status"] == "WARN"));
+        let storage = json["storage"]["checks"].as_array().unwrap();
+        assert_eq!(storage.len(), 10);
+        assert_eq!(
+            storage
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            crate::host_storage::STORAGE_IDS
+        );
+        assert!(json["storage"]["observations"].is_object());
+        assert_eq!(
+            json["storage"]["has_failures"],
+            storage.iter().any(|row| row["status"] == "FAIL")
+        );
+        assert_eq!(
+            json["has_failures"],
+            checks
+                .iter()
+                .chain(storage)
+                .any(|row| row["status"] == "FAIL")
+        );
+        let mut text = Vec::new();
+        render(report, false, &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 24, "{text}");
+        assert_eq!(lines[0], "default Codex host prerequisites");
+        assert_eq!(lines[12], "storage and WSL diagnostics");
+        for (row, line) in checks
+            .iter()
+            .zip(&lines[1..12])
+            .chain(storage.iter().zip(&lines[13..23]))
+        {
+            assert_eq!(
+                *line,
+                format!(
+                    "{} {}: {}; remedy: {}",
+                    row["status"].as_str().unwrap(),
+                    row["id"].as_str().unwrap(),
+                    row["reason"].as_str().unwrap(),
+                    row["remedy"].as_str().unwrap()
+                )
+            );
         }
     }
 
@@ -634,9 +774,11 @@ pub(crate) mod tests {
     #[test]
     fn doctor_json_has_exact_schema_and_matches_text_rows() {
         let snapshot = healthy_doctor_snapshot();
+        assert_report_contract(&evaluate(&snapshot));
         let mut json = Vec::new();
         write_report(&snapshot, true, &mut json).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(json["storage"]["observations"].get("wsl_route").is_none());
         assert_eq!(
             json.as_object()
                 .unwrap()

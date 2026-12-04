@@ -51,6 +51,8 @@ pub(crate) struct StorageReport {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct StorageObservations {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) wsl_route: Option<WslRoute>,
     wsl_detected: Option<bool>,
     repository_mount: Option<RepositoryMount>,
     worktree_mount: Option<WorktreeMount>,
@@ -60,6 +62,18 @@ pub(crate) struct StorageObservations {
     lingering_footprints: Option<Footprints>,
     worktree_interop: Option<Interop>,
     build_output_location: Option<BuildOutput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct WslRoute {
+    pub(crate) distro: Option<String>,
+    pub(crate) version_parity: Check,
+    pub(crate) systemd: Option<bool>,
+    pub(crate) cgroup_v2: Option<bool>,
+    pub(crate) guest_mars: Option<String>,
+    pub(crate) guest_codex: Option<String>,
+    pub(crate) login_separation: Check,
+    pub(crate) checks: Vec<Check>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1518,6 +1532,7 @@ fn inspect(
         has_failures: checks.iter().any(|c| c.status == Status::Fail),
         checks,
         observations: StorageObservations {
+            wsl_route: None,
             wsl_detected: Some(wsl),
             repository_mount: Some(RepositoryMount {
                 repository,
