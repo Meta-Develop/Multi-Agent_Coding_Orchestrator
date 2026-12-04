@@ -540,6 +540,9 @@ struct CreateWorktreeArgs {
     /// <repo>/.maco/worktrees/<sanitized-repo-name>.
     #[arg(long)]
     worktree_root: Option<PathBuf>,
+    /// Use portable relative links via extensions.relativeWorktrees (requires Git 2.48+).
+    #[arg(long)]
+    pub relative_paths: bool,
     /// After creation, remove eligible older clean worktrees older than this many seconds.
     #[arg(long)]
     gc_max_age_seconds: Option<u64>,

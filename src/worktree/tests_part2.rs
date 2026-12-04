@@ -3035,6 +3035,7 @@
             name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Create,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::CreatePrepared,
                 name: name.clone(),
                 root: root.path().to_path_buf(),
@@ -3103,6 +3104,7 @@
             name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Create,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::CreatePrepared,
                 name: name.clone(),
                 root: root.path().to_path_buf(),
@@ -3168,6 +3170,7 @@
                 name.clone(),
                 ManagedWorktreeOperation {
                     kind: ManagedWorktreeOperationKind::Create,
+                    relative_paths: false,
                     phase: ManagedWorktreeOperationPhase::CreateIntent,
                     name: name.clone(),
                     root: root.path().to_path_buf(),
@@ -3231,6 +3234,7 @@
             name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Create,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::CreateIntent,
                 name: name.clone(),
                 root: root.path().to_path_buf(),
@@ -3648,6 +3652,7 @@
 
         let template_operation = ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreateIntent,
             name: "template".to_string(),
             root: binding.root.clone(),
@@ -3753,6 +3758,7 @@
             binding.name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::RemovePrepared,
                 name: binding.name.clone(),
                 root: binding.root.clone(),
@@ -4116,6 +4122,7 @@
             binding.name.clone(),
             ManagedWorktreeOperation {
                 kind: ManagedWorktreeOperationKind::Remove,
+                relative_paths: false,
                 phase: ManagedWorktreeOperationPhase::RemovePrepared,
                 name: binding.name.clone(),
                 root: binding.root.clone(),
