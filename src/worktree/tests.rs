@@ -2,6 +2,49 @@ use super::*;
 use git2::{Oid, Signature};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+mod relative_tests {
+    use super::*;
+    include!("relative_tests.rs");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn managed_worktree_removal_uses_drvfs_safe_quarantine() -> Result<()> {
+    for phase in [
+        "after authorization",
+        "after mkdir",
+        "after sentinel creation",
+        "partial sentinel",
+        "after sentinel sync",
+        "complete",
+    ] {
+        let temp = TempDir::new()?;
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main")?;
+        let repo = crate::git_repository::open(&repo_path)?;
+        commit_readme(&repo)?;
+        let manager = WorktreeManager::new(&repo_path);
+        let created = manager.create_for_test(WorktreeCreateOptions {
+            agent_id: "lifecycle-slot".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: Some(temp.path().join("worktrees")),
+        })?;
+        let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+        if phase == "complete" {
+            crate::safe_state::interrupt_after_quarantine_container_prepare();
+        } else {
+            crate::safe_state::interrupt_quarantine_container_preparation(phase);
+        }
+        assert!(manager.remove("lifecycle-slot", true, false).is_err());
+        manager.remove("lifecycle-slot", true, false)?;
+        assert!(!created.path.exists());
+        assert!(manager.list()?.is_empty());
+    }
+    Ok(())
+}
+
 fn renamed_manual_worktree(temp: &TempDir) -> (PathBuf, PathBuf) {
     let repo_path = temp.path().join("repo");
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
@@ -492,9 +535,7 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
         .create(options("default-b", None))
         .expect("second default creation");
     assert_eq!(fs::read(&exclude).unwrap(), once);
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_path)
+    let status = crate::test_git::fixture_git_command(&repo_path)
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .output()
         .unwrap();
@@ -534,9 +575,7 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
         "untracked operator edit\n",
     )
     .unwrap();
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo_path)
+    let status = crate::test_git::fixture_git_command(&repo_path)
         .args(["status", "--porcelain=v1", "--untracked-files=all"])
         .output()
         .unwrap();
@@ -952,7 +991,9 @@ fn bounded_status_runtime_root_honors_tmpdir_when_shared_tmp_is_enabled() {
     assert_eq!(
         root.path(),
         tmpdir
-            .join(shared_bounded_status_runtime_root_name())
+            .join(shared_bounded_status_runtime_root_name(
+                &fs::canonicalize(&repo_path).unwrap()
+            ))
             .as_path()
     );
 }
@@ -1077,7 +1118,9 @@ fn bounded_status_runtime_root_test_default_stays_isolated_from_shared_tmp() {
     assert!(
         !root
             .path()
-            .ends_with(shared_bounded_status_runtime_root_name()),
+            .ends_with(shared_bounded_status_runtime_root_name(
+                &fs::canonicalize(&repo_path).unwrap()
+            )),
         "test default used the shared per-user tmp root {}",
         root.path().display()
     );
@@ -1785,6 +1828,7 @@ fn pending_inspection_is_read_only_and_force_cleanup_is_explicit() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreateIntent,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -4006,6 +4050,206 @@ fn gc_targets_only_reclaims_untracked_lane_target_and_keeps_lane_branch_and_orph
 
 #[cfg(target_os = "linux")]
 #[test]
+fn gc_targets_only_reclaims_tracked_dirty_lane_target_and_keeps_files() {
+    skip_without_containment!();
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+    let manager = WorktreeManager::new(&repo_path);
+    let created = create_gc_worktree(&manager, "tracked-target-only-lane", &worktree_root);
+    let readme = b"# Finished worker candidate\n";
+    let notes = b"untracked worker notes\n";
+    fs::write(created.path.join("README.md"), readme).expect("tracked candidate");
+    fs::write(created.path.join("notes.txt"), notes).expect("untracked notes");
+    fs::create_dir_all(created.path.join("target/debug")).expect("lane target");
+    fs::write(created.path.join("target/debug/artifact"), "artifact\n").expect("target artifact");
+
+    let preview = manager
+        .gc_with_target_liveness(
+            gc_targets_only_options(Some(worktree_root.clone()), true),
+            |_| WorktreeTargetLiveness::Clear,
+        )
+        .expect("target-only dry run");
+    let target_bytes = preview.entries[0]
+        .apparent_target_bytes
+        .expect("target byte estimate");
+    assert!(target_bytes > 0);
+    assert_eq!(preview.target_removed_count, 0);
+    assert_eq!(preview.entries[0].status, WorktreeGcStatus::Retained);
+    assert_eq!(
+        preview.entries[0].reason,
+        WorktreeGcReason::TargetWouldRemove
+    );
+    assert_eq!(preview.estimated_reclaimable_bytes, target_bytes);
+    assert_eq!(preview.estimated_reclaimed_bytes, 0);
+    assert!(preview.entries[0].untracked_paths.is_empty());
+    assert!(created.path.join("target").exists());
+
+    let report = manager
+        .gc_with_target_liveness(gc_targets_only_options(Some(worktree_root), false), |_| {
+            WorktreeTargetLiveness::Clear
+        })
+        .expect("tracked-dirty target-only GC");
+
+    assert_eq!(report.removed_count, 0);
+    assert_eq!(report.target_removed_count, 1, "{report:#?}");
+    assert_eq!(report.entries[0].reason, WorktreeGcReason::TargetRemoved);
+    assert_eq!(report.estimated_reclaimable_bytes, target_bytes);
+    assert_eq!(report.estimated_reclaimed_bytes, target_bytes);
+    assert!(report.entries[0].untracked_paths.is_empty());
+    assert!(!created.path.join("target").exists());
+    assert_eq!(
+        fs::read(created.path.join("README.md")).expect("candidate"),
+        readme
+    );
+    assert_eq!(
+        fs::read(created.path.join("notes.txt")).expect("notes"),
+        notes
+    );
+    assert!(repo.find_branch(&created.branch, BranchType::Local).is_ok());
+    assert_eq!(manager.list().expect("retained lane"), vec![created]);
+}
+
+#[test]
+fn gc_targets_only_requires_identical_normalized_tracked_records() {
+    let expected = vec![
+        (PathBuf::from("README.md"), *b" M"),
+        (PathBuf::from("target-other/file"), *b" M"),
+    ];
+    let mut status = vec![
+        expected[1].clone(),
+        expected[0].clone(),
+        expected[0].clone(),
+    ];
+    status.push((PathBuf::from("notes.txt"), *b"??"));
+    let dirtiness = gc_dirtiness_from_status(status).expect("classify status");
+    let WorktreeGcDirtiness::TrackedDirty(records) = &dirtiness else {
+        panic!("expected tracked records");
+    };
+    assert_eq!(records, &expected);
+    let allowed = BTreeSet::new();
+    assert!(matches!(
+        worktree_gc_dirtiness_disposition(dirtiness, true, &allowed, &expected),
+        WorktreeGcDirtinessDisposition::Eligible(paths) if paths.is_empty()
+    ));
+
+    for dirtiness in [
+        WorktreeGcDirtiness::Clean,
+        WorktreeGcDirtiness::UntrackedOnly(vec![PathBuf::from("notes.txt")]),
+        WorktreeGcDirtiness::TrackedDirty(vec![(PathBuf::from("README.md"), *b" D")]),
+    ] {
+        assert!(matches!(
+            worktree_gc_dirtiness_disposition(dirtiness, true, &allowed, &expected),
+            WorktreeGcDirtinessDisposition::Protected {
+                reason: WorktreeGcReason::Dirty,
+                ..
+            }
+        ));
+    }
+    for (path, targets_only, initial_records) in [
+        ("target", true, true),
+        ("target/keep.txt", true, true),
+        ("README.md", true, false),
+        ("README.md", false, true),
+    ] {
+        let records = vec![(PathBuf::from(path), *b" M")];
+        let expected = if initial_records {
+            records.as_slice()
+        } else {
+            &[]
+        };
+        assert!(matches!(
+            worktree_gc_dirtiness_disposition(
+                WorktreeGcDirtiness::TrackedDirty(records.clone()),
+                targets_only,
+                &allowed,
+                expected,
+            ),
+            WorktreeGcDirtinessDisposition::Protected {
+                reason: WorktreeGcReason::Dirty,
+                ..
+            }
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_targets_only_protects_tracked_changes_inside_target() {
+    skip_without_containment!();
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    fs::create_dir_all(repo_path.join("target")).expect("tracked target directory");
+    fs::write(repo_path.join("target/keep.txt"), "tracked target\n").expect("tracked target");
+    let mut index = repo.index().expect("index");
+    index
+        .add_path(Path::new("target/keep.txt"))
+        .expect("add target");
+    index.write().expect("write index");
+    commit_readme(&repo).expect("initial commit with tracked target");
+    let manager = WorktreeManager::new(&repo_path);
+    let created = create_gc_worktree(&manager, "tracked-inside-target", &worktree_root);
+    fs::write(
+        created.path.join("target/keep.txt"),
+        "changed tracked target content\n",
+    )
+    .expect("tracked edit");
+
+    let report = manager
+        .gc_with_target_liveness(gc_targets_only_options(Some(worktree_root), false), |_| {
+            WorktreeTargetLiveness::Clear
+        })
+        .expect("tracked target protection");
+
+    assert_eq!(report.target_removed_count, 0, "{report:#?}");
+    assert_eq!(report.protected_count, 1, "{report:#?}");
+    assert_eq!(report.entries[0].reason, WorktreeGcReason::Dirty);
+    assert!(created.path.join("target").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_targets_only_protects_changed_tracked_status_at_boundary() {
+    skip_without_containment!();
+    let temp = TempDir::new().expect("tempdir");
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+    let manager = WorktreeManager::new(&repo_path);
+    let created = create_gc_worktree(&manager, "tracked-status-boundary", &worktree_root);
+    fs::write(created.path.join("README.md"), "candidate\n").expect("tracked candidate");
+    fs::create_dir_all(created.path.join("target/debug")).expect("lane target");
+    fs::write(created.path.join("target/debug/artifact"), "artifact\n").expect("target artifact");
+    let liveness_calls = std::cell::Cell::new(0usize);
+
+    let report = manager
+        .gc_with_target_liveness(gc_targets_only_options(Some(worktree_root), false), |_| {
+            let call = liveness_calls.get();
+            liveness_calls.set(call.saturating_add(1));
+            if call == 1 {
+                fs::remove_file(created.path.join("README.md")).expect("delete tracked candidate");
+            }
+            WorktreeTargetLiveness::Clear
+        })
+        .expect("changed tracked status protection");
+
+    assert_eq!(liveness_calls.get(), 2, "preflight and boundary probes");
+    assert_eq!(report.target_removed_count, 0, "{report:#?}");
+    assert_eq!(report.protected_count, 1, "{report:#?}");
+    assert_eq!(report.entries[0].reason, WorktreeGcReason::Dirty);
+    assert!(created.path.join("target").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn gc_refuses_live_nested_cargo_target_for_full_and_target_only_reclaim() {
     skip_without_containment!();
     let temp = TempDir::new().expect("tempdir");
@@ -5338,6 +5582,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -5846,6 +6091,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
         name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: name.clone(),
             root: root.path().to_path_buf(),
@@ -6006,6 +6252,7 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
         create_name.clone(),
         ManagedWorktreeOperation {
             kind: ManagedWorktreeOperationKind::Create,
+            relative_paths: false,
             phase: ManagedWorktreeOperationPhase::CreatePrepared,
             name: create_name.clone(),
             root: root.path().to_path_buf(),
@@ -6281,6 +6528,7 @@ fn intent_bystander(
 ) -> ManagedWorktreeOperation {
     ManagedWorktreeOperation {
         kind: ManagedWorktreeOperationKind::Create,
+        relative_paths: false,
         phase: ManagedWorktreeOperationPhase::CreateIntent,
         name: GAP_BYSTANDER.to_string(),
         root: root.to_path_buf(),
@@ -7299,5 +7547,463 @@ fn registry_lock_uses_one_deadline_for_queue_and_kernel() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn guard_protocol_is_validated_public_read_only_metadata() -> Result<()> {
+    let temp = TempDir::new()?;
+    let repository = Repository::init(temp.path().join("primary"))?;
+    let common = fs::canonicalize(repository.commondir())?;
+    let pre_push = common.join("hooks/pre-push");
+    fs::write(&pre_push, HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5)?;
+    fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755))?;
+    install_primary_worktree_guard(repository.workdir().context("primary")?)?;
+    let metadata = common.join("hooks/.maco-worktree-guard");
+    assert_eq!(
+        public_worktree_guard_metadata(&common)?,
+        Some(metadata.clone())
+    );
+    fs::write(metadata.join("private-payload"), b"unexpected")?;
+    assert!(public_worktree_guard_metadata(&common).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_linked_commits_keep_guard_protocol_readable_in_both_state_modes() -> Result<()> {
+    skip_without_containment!(ok);
+    use crate::{
+        machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        },
+        process_runner::{EnvironmentMode, ProcessSpec, SideEffectConfinementProfile, StdinMode},
+        repository_state::{eligible_control_tempdir, hide_control_state, RepositoryStateContext},
+    };
+    for external in [false, true] {
+        let Some(temp) = eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = fs::canonicalize(temp.path())?;
+        let repository = Repository::init(base.join("primary"))?;
+        commit_readme(&repository)?;
+        let common = fs::canonicalize(repository.commondir())?;
+        for name in ["maco", "maco-state-migration-v1"] {
+            SafeRoot::open_or_create(common.join(name))?;
+        }
+        let pre_push = common.join("hooks/pre-push");
+        fs::write(&pre_push, HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5)?;
+        fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755))?;
+        let config_root = SafeRoot::open_or_create(base.join("config"))?;
+        let control = SafeRoot::open_or_create(base.join("control"))?;
+        SafeRoot::open_or_create(base.join("authority"))?;
+        let config = config_root.path().join("machine-global.json");
+        let registry = base.join("authority/registrations");
+        let mut machine = MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: None,
+            roots: Vec::new(),
+        };
+        fs::write(&config, serde_json::to_vec(&machine)?)?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let legacy = RepositoryStateSelection::load(&config)?.with_test_registry(registry.clone());
+        with_test_repository_state_selection(legacy, || {
+            install_primary_worktree_guard(repository.workdir().context("primary")?)
+        })?;
+        let linked_path = base.join("linked");
+        repository.worktree("linked", &linked_path, None)?;
+        let linked = crate::git_repository::open(&linked_path)?;
+        machine.repository_state_root = external.then(|| control.path().to_path_buf());
+        fs::write(&config, serde_json::to_vec(&machine)?)?;
+        let selection = RepositoryStateSelection::load(&config)?.with_test_registry(registry);
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            if external {
+                let context = RepositoryStateContext::establish_or_open(&linked, None)?;
+                assert!(context.require_runtime().is_err());
+            } else {
+                crate::repository_state::open_shared_control_for(&linked, true)?;
+            }
+            let profile = hide_control_state(
+                StrictOfflineWorkspaceProfile::read_write(&linked_path)
+                    .with_visible_read_write_root(&common),
+                &linked,
+            )?;
+            let metadata = common.join("hooks/.maco-worktree-guard");
+            assert!(profile.visible_read_only_roots().contains(&metadata));
+            assert!(!profile
+                .hidden_roots()
+                .iter()
+                .any(|root| metadata.starts_with(root)));
+            let output = run_process(
+                ProcessSpec::direct(
+                    "guarded linked-worktree commit",
+                    crate::merge::resolve_trusted_executable("git")?,
+                    [
+                        "-c",
+                        "user.name=Fixture Owner",
+                        "-c",
+                        "user.email=fixture@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "guard protocol probe",
+                    ]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect::<Vec<_>>(),
+                    &linked_path,
+                    4096,
+                )
+                .with_environment(EnvironmentMode::ClearAndSet(
+                    crate::merge::minimal_network_environment()?,
+                ))
+                .with_stdin(StdinMode::Null)
+                .with_timeout(Some(Duration::from_secs(20)))
+                .with_private_runtime_home(true)
+                .with_side_effect_confinement(
+                    SideEffectConfinementProfile::StrictOfflineWorkspace(profile),
+                ),
+            )?;
+            assert!(output.safety_evidence_verified());
+            assert!(
+                output.status.is_some_and(|status| status.success()),
+                "{}",
+                output.stderr.summarize_chars(4096).text
+            );
+            assert_eq!(common.join("maco/state").exists(), !external);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 include!("tests_part2.rs");
 include!("tests_part3.rs");
+
+#[cfg(target_os = "linux")]
+mod external_status_visibility {
+    use super::*;
+    use crate::{
+        machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        },
+        repository_state::{eligible_control_tempdir, RepositoryStateContext},
+    };
+    use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+
+    #[test]
+    fn private_status_object_projection_preserves_non_utf8_and_newline_bytes() {
+        let temp = TempDir::new().expect("temporary private Git root");
+        let git = SafeRoot::open_or_create(temp.path().join("git")).expect("private Git root");
+        let target = PathBuf::from(OsString::from_vec(b"/objects/\xff\n".to_vec()));
+        create_bounded_status_object_alternate(&git, &target).expect("lossless object projection");
+        assert_eq!(
+            fs::read(git.path().join("objects/info/alternates")).expect("generated alternate"),
+            b"\"\\057\\157\\142\\152\\145\\143\\164\\163\\057\\377\\012\"\n"
+        );
+        assert!(!fs::symlink_metadata(git.path().join("objects"))
+            .expect("private objects directory")
+            .file_type()
+            .is_symlink());
+    }
+
+    struct Fixture {
+        temp: TempDir,
+        repository: Repository,
+        selection: RepositoryStateSelection,
+    }
+
+    impl Fixture {
+        fn new() -> Option<Self> {
+            // The explicit cross-filesystem design depends on the same private
+            // Linux runtime required by the verified process backend.
+            crate::process_runner::trusted_linux_runtime_root().ok()?;
+            let temp = eligible_control_tempdir()?;
+            let base = fs::canonicalize(temp.path()).expect("physical test root");
+            let repository = Repository::init(base.join("repo")).expect("repository");
+            commit_readme(&repository).expect("initial commit");
+            // Existing empty carriers permit durable masks without initializing
+            // legacy state in an externally bound repository.
+            for name in ["maco", "maco-state-migration-v1"] {
+                SafeRoot::open_or_create(repository.commondir().join(name))
+                    .expect("existing private mask carrier");
+            }
+            SafeRoot::open_or_create(base.join("control")).expect("external control root");
+            let config_dir = base.join("config");
+            fs::create_dir(&config_dir).expect("configuration directory");
+            let config = config_dir.join("machine-global.json");
+            fs::write(
+                &config,
+                serde_json::to_vec(&MachineGlobalConfig {
+                    version: 1,
+                    state_root: base.join("machine-state"),
+                    repository_state_root: Some(base.join("control")),
+                    roots: Vec::new(),
+                })
+                .expect("configuration JSON"),
+            )
+            .expect("configuration");
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600))
+                .expect("private configuration");
+            let selection = RepositoryStateSelection::load(&config)
+                .expect("selection")
+                .with_test_registry(base.join("registrations"));
+            Some(Self {
+                temp,
+                repository,
+                selection,
+            })
+        }
+
+        fn run(&self, body: impl FnOnce()) {
+            with_test_repository_state_selection(self.selection.clone(), body);
+        }
+
+        fn establish(&self, repository: &Repository) -> RepositoryStateContext {
+            RepositoryStateContext::establish_or_open(repository, Some(&self.selection))
+                .expect("completed external binding")
+        }
+    }
+
+    #[test]
+    fn external_status_projects_cross_filesystem_roots_without_symlink_escape() {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.run(|| {
+            let context = fixture.establish(&fixture.repository);
+            let state = external_bounded_status_runtime_root(&context).expect("private runtime");
+            let runtime = state
+                .reserve_random_direct_child_directory("visibility-test")
+                .expect("runtime reservation");
+            let runtime_root = SafeRoot::open_existing(runtime.path()).expect("runtime root");
+            let objects = SafeRoot::open_existing(fixture.repository.commondir().join("objects"))
+                .expect("objects");
+            let visibility = BoundedStatusExternalVisibility::bind(
+                &context,
+                &state,
+                &runtime_root,
+                fixture.repository.workdir().expect("worktree"),
+                &objects,
+            )
+            .expect("independent root capabilities");
+            visibility
+                .verify()
+                .expect("unchanged mount and handle identities");
+            let profile = visibility.confine(
+                StrictOfflineWorkspaceProfile::read_write(runtime.path())
+                    .with_visible_read_only_root(fixture.repository.workdir().expect("worktree"))
+                    .with_visible_read_only_root(objects.path()),
+            );
+            assert!(profile.hidden_roots().contains(
+                &fixture
+                    .selection
+                    .root()
+                    .expect("external root")
+                    .to_path_buf()
+            ));
+            assert!(profile
+                .hidden_roots()
+                .contains(&fixture.selection.registry_path().expect("registry")));
+            let absent = fixture.repository.commondir().join("maco/state");
+            assert!(!absent.exists());
+            assert!(profile.hidden_roots().contains(&absent));
+            SafeRoot::open_or_create(&absent).expect("new private state directory");
+            assert!(visibility.verify().is_err(), "absent mask must stay absent");
+            fs::remove_dir(&absent).expect("remove private state fixture");
+            visibility.verify().expect("original absent mask restored");
+            assert!(!runtime.path().join("worktree").exists());
+            assert!(!runtime.path().join("objects").exists());
+            assert_eq!(
+                state.linux_mount_id().expect("state mount"),
+                runtime_root.linux_mount_id().expect("runtime mount")
+            );
+            // The old placement guard still rejects an actual device crossing.
+            if state.identity().device != objects.identity().device {
+                assert!(ensure_bounded_status_runtime_root_on_worktree_filesystem(
+                    fixture.repository.workdir().expect("worktree"),
+                    &state,
+                )
+                .is_err());
+            }
+            drop(visibility);
+            fs::remove_dir(runtime.path()).expect("remove test runtime");
+            fs::remove_dir(state.path()).expect("remove test state root");
+            assert_eq!(
+                context.execution_gate(),
+                crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
+            );
+        });
+    }
+
+    #[test]
+    fn external_status_rejects_primary_and_linked_identity_swaps() {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.run(|| {
+            let linked_path = fixture.temp.path().join("linked");
+            fixture
+                .repository
+                .worktree("linked", &linked_path, None)
+                .expect("linked worktree");
+            let linked = crate::git_repository::open(&linked_path).expect("linked repository");
+            let primary_context = fixture.establish(&fixture.repository);
+            let linked_context = fixture.establish(&linked);
+            let primary_state =
+                external_bounded_status_runtime_root(&primary_context).expect("primary runtime");
+            let linked_state =
+                external_bounded_status_runtime_root(&linked_context).expect("linked runtime");
+            assert_ne!(primary_state.path(), linked_state.path());
+            let mismatched = primary_state
+                .reserve_random_direct_child_directory("mismatched-worktree-test")
+                .expect("runtime reservation");
+            let mismatched_root = SafeRoot::open_existing(mismatched.path()).expect("runtime root");
+            let objects = SafeRoot::open_existing(linked.commondir().join("objects"))
+                .expect("shared objects");
+            assert!(BoundedStatusExternalVisibility::bind(
+                &primary_context,
+                &primary_state,
+                &mismatched_root,
+                linked.workdir().expect("linked worktree"),
+                &objects,
+            )
+            .is_err());
+            fs::remove_dir(mismatched.path()).expect("remove mismatched runtime");
+            for (repository, context, state) in [
+                (&fixture.repository, &primary_context, &primary_state),
+                (&linked, &linked_context, &linked_state),
+            ] {
+                let runtime = state
+                    .reserve_random_direct_child_directory("identity-test")
+                    .expect("runtime reservation");
+                let runtime_root = SafeRoot::open_existing(runtime.path()).expect("runtime root");
+                let objects = SafeRoot::open_existing(repository.commondir().join("objects"))
+                    .expect("objects");
+                let path = repository.workdir().expect("worktree");
+                let visibility = BoundedStatusExternalVisibility::bind(
+                    context,
+                    state,
+                    &runtime_root,
+                    path,
+                    &objects,
+                )
+                .expect("bound visibility");
+                let moved = path.with_extension("held-status-worktree");
+                fs::rename(path, &moved).expect("move held worktree");
+                fs::create_dir(path).expect("replacement worktree");
+                assert!(
+                    visibility.verify().is_err(),
+                    "replacement inode must invalidate visibility"
+                );
+                fs::remove_dir(path).expect("remove replacement");
+                fs::rename(&moved, path).expect("restore worktree");
+                visibility.verify().expect("restored original binding");
+                fs::remove_dir(runtime.path()).expect("remove runtime");
+            }
+            fs::remove_dir(primary_state.path()).expect("remove primary test runtime root");
+            fs::remove_dir(linked_state.path()).expect("remove linked test runtime root");
+        });
+    }
+
+    #[test]
+    fn external_status_rejects_runtime_handle_replacement_and_override_fallback() {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.run(|| {
+            let context = fixture.establish(&fixture.repository);
+            let state = external_bounded_status_runtime_root(&context).expect("private runtime");
+            let config = BoundedStatusRuntimeRootConfig {
+                explicit_root: Some(fixture.temp.path().join("forbidden-fallback")),
+                tmpdir: None,
+                prefer_shared_tmp: false,
+            };
+            assert!(open_bounded_status_runtime_root(
+                fixture.repository.workdir().expect("worktree"),
+                &config
+            )
+            .is_err());
+            assert!(!fixture.temp.path().join("forbidden-fallback").exists());
+            let forged = SafeRoot::open_or_create(fixture.temp.path().join("forged-runtime"))
+                .expect("unbound runtime");
+            let error = bounded_worktree_is_clean_in_runtime(
+                fixture.repository.workdir().expect("worktree"),
+                MAX_WORKTREE_STATUS_ENTRIES,
+                MAX_WORKTREE_STATUS_OUTPUT_BYTES,
+                WORKTREE_STATUS_TIMEOUT,
+                &forged,
+                |_| Ok(()),
+            )
+            .expect_err("external status cannot use an unbound runtime");
+            assert!(error.to_string().contains("external worktree binding"));
+            let runtime = state
+                .reserve_random_direct_child_directory("replacement-test")
+                .expect("runtime reservation");
+            let runtime_root = SafeRoot::open_existing(runtime.path()).expect("runtime root");
+            let objects = SafeRoot::open_existing(fixture.repository.commondir().join("objects"))
+                .expect("objects");
+            let visibility = BoundedStatusExternalVisibility::bind(
+                &context,
+                &state,
+                &runtime_root,
+                fixture.repository.workdir().expect("worktree"),
+                &objects,
+            )
+            .expect("bound visibility");
+            let moved = runtime.path().with_extension("held-status-runtime");
+            fs::rename(runtime.path(), &moved).expect("move held runtime");
+            fs::create_dir(runtime.path()).expect("replacement runtime");
+            fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))
+                .expect("private replacement");
+            assert!(visibility.verify().is_err());
+            fs::remove_dir(runtime.path()).expect("remove replacement");
+            fs::rename(&moved, runtime.path()).expect("restore runtime");
+            visibility.verify().expect("restored original runtime");
+            fs::remove_dir(runtime.path()).expect("remove runtime");
+            fs::remove_dir(state.path()).expect("remove test state root");
+        });
+    }
+
+    #[test]
+    fn external_status_keeps_private_git_semantics_across_filesystems() {
+        skip_without_containment!();
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.run(|| {
+            let context = fixture.establish(&fixture.repository);
+            let state = external_bounded_status_runtime_root(&context).expect("private runtime");
+            let path = fixture.repository.workdir().expect("worktree");
+            let clean = bounded_worktree_is_clean_in_runtime(
+                path,
+                MAX_WORKTREE_STATUS_ENTRIES,
+                MAX_WORKTREE_STATUS_OUTPUT_BYTES,
+                WORKTREE_STATUS_TIMEOUT,
+                &state,
+                |_| Ok(()),
+            )
+            .expect("verified external private Git status");
+            assert!(clean);
+            let original_index = fs::read(fixture.repository.path().join("index"))
+                .expect("original repository index");
+            fs::write(path.join("README.md"), "changed external status input\n")
+                .expect("changed tracked file");
+            assert!(!bounded_worktree_is_clean_in_runtime(
+                path,
+                MAX_WORKTREE_STATUS_ENTRIES,
+                MAX_WORKTREE_STATUS_OUTPUT_BYTES,
+                WORKTREE_STATUS_TIMEOUT,
+                &state,
+                |_| Ok(()),
+            )
+            .expect("dirty external private Git status"));
+            assert_eq!(
+                fs::read(fixture.repository.path().join("index")).expect("repository index"),
+                original_index
+            );
+            fs::remove_file(state.path().join(WORKTREE_STATUS_RUNTIME_LOCK))
+                .expect("remove test runtime lock");
+            fs::remove_dir(state.path()).expect("remove test state root");
+        });
+    }
+}

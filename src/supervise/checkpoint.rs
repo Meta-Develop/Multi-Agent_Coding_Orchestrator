@@ -3,7 +3,7 @@ use crate::{
     artifacts::{
         repository_auth_writer, validate_repository_authenticated_state, ArtifactRunResumeBinding,
     },
-    state_journal::{JournalRecord, StateJournal},
+    state_journal::{CheckpointJournalSpec, JournalRecord, JournalSpec, StateJournal},
 };
 
 const SUPERVISE_CHECKPOINT_VERSION: u32 = 1;
@@ -122,6 +122,11 @@ struct SchedulerClosedCheckpoint {
     budget: RunBudgetReport,
     pending_assignments: Vec<String>,
 }
+
+const _: () = assert!(
+    <CheckpointJournalSpec as JournalSpec>::MAX_RECORD_BYTES
+        >= 2 * MAX_SUPERVISOR_REPORT_BYTES as u64 + 1024 * 1024,
+);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -994,6 +999,33 @@ pub(super) fn open_supervisor_checkpoint(
     let authenticator = repository_authenticator_key_only(repo)?;
     validate_repository_authenticated_state(repo, &authenticator)?;
     let journal = StateJournal::open_instance(authenticator, run_id.as_str())?;
+    checkpoint_writer_and_snapshot(journal, run_id)
+}
+
+pub(super) fn open_supervisor_checkpoint_for_resume(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<(SupervisorCheckpointWriter, SupervisorCheckpointSnapshot)> {
+    let authenticator = repository_authenticator_key_only(repo)?;
+    validate_repository_authenticated_state(repo, &authenticator)?;
+    let journal = StateJournal::open_published_instance(authenticator, run_id.as_str())?;
+    checkpoint_writer_and_snapshot(journal, run_id)
+}
+
+pub(super) fn inspect_supervisor_checkpoint_for_resume(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<SupervisorCheckpointSnapshot> {
+    let authenticator = repository_authenticator_key_only(repo)?;
+    validate_repository_authenticated_state(repo, &authenticator)?;
+    let journal = StateJournal::inspect_published_instance(authenticator, run_id.as_str())?;
+    analyze_checkpoint_records(journal.records(), run_id)
+}
+
+fn checkpoint_writer_and_snapshot(
+    journal: StateJournal,
+    run_id: &RunId,
+) -> Result<(SupervisorCheckpointWriter, SupervisorCheckpointSnapshot)> {
     let snapshot = analyze_checkpoint_records(journal.records(), run_id)?;
     let assignment_states = snapshot
         .completed_assignments
@@ -1022,10 +1054,20 @@ pub(super) fn open_supervisor_checkpoint(
     ))
 }
 
+pub(super) fn read_supervisor_checkpoint(
+    repo: &Path,
+    run_id: &RunId,
+) -> Result<SupervisorCheckpointSnapshot> {
+    let authenticator = repository_authenticator_key_only(repo)?;
+    validate_repository_authenticated_state(repo, &authenticator)?;
+    let journal = StateJournal::open_instance_read_only(authenticator, run_id.as_str())?;
+    analyze_checkpoint_records(journal.records(), run_id)
+}
+
 pub(super) fn authenticated_child_dispatch_started(repo: &Path, run_id: &RunId) -> Result<bool> {
     let authenticator = repository_authenticator_key_only(repo)?;
     validate_repository_authenticated_state(repo, &authenticator)?;
-    let journal = StateJournal::open_instance(authenticator, run_id.as_str())?;
+    let journal = StateJournal::open_instance_read_only(authenticator, run_id.as_str())?;
     let records = journal.records();
     // Opening authenticates the complete chain and repository/key epoch. The
     // supervise analyzer additionally proves that the authenticated records
@@ -1040,6 +1082,14 @@ pub(super) fn authenticated_child_dispatch_started(repo: &Path, run_id: &RunId) 
     Ok(records
         .iter()
         .any(|record| record.phase == PHASE_CHILD_DISPATCH_STARTED))
+}
+
+pub(crate) fn validate_supervisor_checkpoint_migration(
+    records: &[JournalRecord],
+    instance_id: &str,
+) -> Result<()> {
+    let run_id = RunId::new(instance_id)?;
+    analyze_checkpoint_records(records, &run_id).map(|_| ())
 }
 
 fn analyze_checkpoint_records(
@@ -1633,6 +1683,100 @@ mod auditor_failure_probes {
             id: reservation.id,
             binding,
         })
+    }
+
+    #[test]
+    fn operator_status_projects_authenticated_unfinished_progress_without_resume_authority(
+    ) -> Result<()> {
+        let Fixture {
+            _temp,
+            repo,
+            run_id,
+            writer,
+            checkpoint,
+            ..
+        } = prepare("operator-status")?;
+        drop(checkpoint);
+        drop(writer);
+        let status = supervisor_status(&repo, run_id)?;
+        assert!(!status.final_report_exists);
+        assert!(status.final_report.is_none());
+        assert!(status.resume_gate_denial.is_some());
+        let value = serde_json::to_value(status.operator_evidence)?;
+        assert_eq!(value["progress"]["source"], "authenticated_checkpoint");
+        assert_eq!(
+            value["progress"]["assignments"][0]["assignment_id"],
+            "parent"
+        );
+        assert_eq!(
+            value["progress"]["assignments"][0]["checkpoint_state"],
+            "uncertain"
+        );
+        assert_eq!(value["independent_review"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn operator_status_preserves_authenticated_planned_report_without_final_claim() -> Result<()> {
+        let Fixture {
+            _temp,
+            repo,
+            run_id,
+            plan,
+            writer,
+            mut checkpoint,
+            ledger,
+            id,
+            ..
+        } = prepare("operator-ready")?;
+        // Follow the normal before-admission abort path; do not invent budget
+        // state or launch a Worker to create the finalization-ready fixture.
+        ledger.release(id)?;
+        let budget = ledger.report()?;
+        checkpoint.assignment_completed(
+            &plan.assignments[0],
+            0,
+            Some(writer.resume_binding()?),
+            budget.clone(),
+            None,
+            Vec::new(),
+        )?;
+        checkpoint.scheduler_closed(writer.resume_binding()?, budget.clone())?;
+        let report: SupervisorFinalReport = serde_json::from_value(json!({
+            "version": 1, "run_id": run_id, "role": "supervisor", "repo": ".",
+            "plan_file": "plan.json", "run_dir": ".maco/runs/fixture", "runtime": "fake",
+            "publishable": false, "success": false, "accepted": false, "rejected": true,
+            "status": "failed", "remaining_risk": "private", "next_safe_action": "private",
+            "run_budget": budget,
+            "assignment_traceability": [{"assignment_id": "parent", "depth": 1, "flattened_index": 0}],
+            "orchestrator_reports": [{"id": "parent", "role": "child_orchestrator",
+                "accepted": false, "rejected": true, "status": "failed",
+                "audit_reports": [{"id": "parent-review-auditor", "role": "auditor",
+                    "accepted": true, "rejected": false, "status": "succeeded"}]}]
+        }))?;
+        checkpoint.final_report_planned(
+            &report,
+            &serde_json::to_vec(&report)?,
+            writer.resume_binding()?,
+        )?;
+        drop(checkpoint);
+        drop(writer);
+        let status = supervisor_status(&repo, run_id)?;
+        assert_eq!(status.lifecycle, SupervisorRunLifecycle::Resumable);
+        assert!(!status.final_report_exists);
+        assert!(status.final_report.is_none());
+        let value = serde_json::to_value(status.operator_evidence)?;
+        assert_eq!(value["progress"]["source"], "authenticated_checkpoint");
+        assert_eq!(
+            value["independent_review"][0]["auditor_id"],
+            "parent-review-auditor"
+        );
+        assert_eq!(value["independent_review"][0]["qualified"], false);
+        assert_eq!(
+            value["independent_review"][0]["outcome"],
+            serde_json::Value::Null
+        );
+        Ok(())
     }
 
     #[test]

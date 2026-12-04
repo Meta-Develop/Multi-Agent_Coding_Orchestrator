@@ -2,6 +2,8 @@
 //!
 //! Only non-secret metadata and derived managed-home paths cross this boundary.
 //! Vendor credentials stay in place; only their document shape is validated.
+//! `complete` and `refresh-models` may run one catalog-only `codex debug models`
+//! command. Refresh retains a verified backup and restores prior bytes on failure.
 
 use super::*;
 use crate::account_authority::{PendingLoginBinding, StoredAccountRegistry};
@@ -73,12 +75,22 @@ fn validate_vendor_auth(home: &Path) -> Result<()> {
 const USAGE: &str = "Usage: cam-codex-setup [--data-dir ABSOLUTE_PATH] prepare ACCOUNT_ID
        cam-codex-setup [--data-dir ABSOLUTE_PATH] status
        cam-codex-setup [--data-dir ABSOLUTE_PATH] complete ACCOUNT_ID --incarnation INCARNATION
+       cam-codex-setup [--data-dir ABSOLUTE_PATH] refresh-models ACCOUNT_ID
 
 Linux only. Defaults to the CAM application data directory.
+An optional leading --repo PATH selects the lifecycle registry to inspect;
+otherwise the current repository is used, including for standalone refresh.
 prepare creates a new pending home and prints a command for your own terminal;
 it never starts login. status shows metadata, including accountIncarnation.
 complete validates vendor-written auth and explicitly selects the account,
 replacing any previous selection when the pending login lease is available.
+It then runs `codex debug models` in the managed home so the vendor can write
+models_cache.json, and reports how many models have a usable effort menu.
+The vendor runs while that account's use lease is held. A failed refresh
+leaves the account complete and prints the refresh-models command.
+refresh-models repeats only that catalog refresh for one complete account.
+Refresh keeps a private verified backup and restores it on failure. It refuses
+while a supervise run or the target account is in use. No model turn is started.
 Use the incarnation from status for the pending account you prepared.
 No passwords, tokens, auth paths, or default-home import are accepted.
 Account IDs cannot contain double underscores or end with an underscore.
@@ -88,6 +100,7 @@ enum Action<'a> {
     Prepare(&'a str),
     Status,
     Complete { id: &'a str, incarnation: &'a str },
+    RefreshModels(&'a str),
 }
 
 fn setup_account_id_is_safe(id: &str) -> bool {
@@ -99,9 +112,27 @@ fn setup_account_id_is_safe(id: &str) -> bool {
 /// CLI boundary: errors are fixed messages, never vendor bytes, JSON parser
 /// diagnostics, or echoed unknown arguments. Success contains metadata only.
 pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
+    run_with_policy(args, false)
+}
+
+pub fn run_trusted(args: &[String]) -> std::result::Result<String, &'static str> {
+    run_with_policy(args, true)
+}
+
+fn run_with_policy(
+    args: &[String],
+    strict_trusted_codex: bool,
+) -> std::result::Result<String, &'static str> {
     if matches!(args, [help] if help == "--help" || help == "-h") {
         return Ok(USAGE.to_string());
     }
+    let (repo, args) = match args {
+        [flag, path, rest @ ..] if flag == "--repo" => (PathBuf::from(path), rest),
+        _ => (
+            std::env::current_dir().map_err(|_| "current repository unavailable")?,
+            args,
+        ),
+    };
     let (data_dir, args) = match args {
         [flag, path, rest @ ..] if flag == "--data-dir" => (Some(PathBuf::from(path)), rest),
         _ => (None, args),
@@ -116,6 +147,9 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
         {
             Action::Complete { id, incarnation }
         }
+        [command, id] if command == "refresh-models" && setup_account_id_is_safe(id) => {
+            Action::RefreshModels(id)
+        }
         _ => return Err("invalid arguments; see --help"),
     };
     if !cfg!(target_os = "linux") {
@@ -125,18 +159,36 @@ pub fn run(args: &[String]) -> std::result::Result<String, &'static str> {
         .or_else(|| paths::project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
         .ok_or("CAM application data directory unavailable")?;
     let adapter = CodexCliAdapter::default().with_data_dir(data_dir);
-    execute(&adapter, action).map_err(|error| match error {
+    execute_in_repo(&adapter, action, &repo, strict_trusted_codex).map_err(|error| match error {
         Error::StaleAccount { .. } => "stale pending incarnation; inspect status before retrying",
         Error::AccountAuthorityBusy { .. } => "account authority is in use; no selection changed",
+        Error::ConfigWrite { reason, .. }
+            if reason == "model refresh requires an existing complete managed account" =>
+        {
+            "model refresh requires an existing complete managed account"
+        }
         // A durable write may fail after rename (e.g. directory fsync). Do not
         // claim rollback or blindly retry; status resolves the visible state.
         _ => "setup failed; inspect status before retrying (no login was launched)",
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn execute(adapter: &CodexCliAdapter, action: Action<'_>) -> Result<String> {
+    let data = adapter.required_data_dir()?;
+    execute_in_repo(adapter, action, data.parent().unwrap_or(&data), false)
+}
+
+fn execute_in_repo(
+    adapter: &CodexCliAdapter,
+    action: Action<'_>,
+    repo: &Path,
+    strict_trusted_codex: bool,
+) -> Result<String> {
     match action {
-        Action::Prepare(id) | Action::Complete { id, .. } if !setup_account_id_is_safe(id) => {
+        Action::Prepare(id) | Action::Complete { id, .. } | Action::RefreshModels(id)
+            if !setup_account_id_is_safe(id) =>
+        {
             return Err(config_write(
                 "account id is incompatible with the lease format",
             ));
@@ -191,9 +243,167 @@ fn execute(adapter: &CodexCliAdapter, action: Action<'_>) -> Result<String> {
                     validate_vendor_auth(&home)
                 },
             )?;
-            Ok("Completed and selected the managed Codex account.\n".to_string())
+            Ok(catalog_report(
+                id,
+                &data_dir,
+                "setup-complete",
+                "Completed and selected the managed Codex account.\n",
+                refresh_managed_catalog(
+                    adapter,
+                    &registry,
+                    id,
+                    &data_dir,
+                    repo,
+                    strict_trusted_codex,
+                )
+                .ok()
+                .flatten(),
+            ))
+        }
+        Action::RefreshModels(id) => Ok(catalog_report(
+            id,
+            &data_dir,
+            "refresh-models",
+            "",
+            refresh_managed_catalog(
+                adapter,
+                &registry,
+                id,
+                &data_dir,
+                repo,
+                strict_trusted_codex,
+            )?,
+        )),
+    }
+}
+
+fn catalog_report(
+    id: &str,
+    data_dir: &Path,
+    event: &str,
+    preamble: &str,
+    model_count: Option<usize>,
+) -> String {
+    let remediation =
+        crate::providers::catalog_refresh::remediation_command("cam-codex-setup", data_dir, id);
+    crate::providers::catalog_refresh::format_model_refresh_report(
+        preamble,
+        event,
+        id,
+        model_count,
+        &remediation,
+    )
+}
+
+#[cfg(unix)]
+fn refresh_managed_catalog(
+    adapter: &CodexCliAdapter,
+    registry: &StoredAccountRegistry,
+    id: &str,
+    data_dir: &Path,
+    repo: &Path,
+    strict_trusted_codex: bool,
+) -> Result<Option<usize>> {
+    let _catalog = crate::account_authority::ModelCatalogLease::for_refresh(data_dir)?;
+    #[cfg(target_os = "linux")]
+    crate::account_authority::catalog_fence::refuse_legacy_supervise(repo)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = repo;
+    let (_lease, account) = registry
+        .acquire_complete_account_catalog_refresh(PROVIDER_ID, id)
+        .map_err(|error| match error {
+            Error::UnknownAccount(_) => {
+                config_write("model refresh requires an existing complete managed account")
+            }
+            other => other,
+        })?;
+    let home = adapter.managed_oauth_home(&account)?;
+    validate_managed_directories(data_dir, &home, false)?;
+    validate_vendor_auth(&home)?;
+    refresh_catalog_with_backup(&home, strict_trusted_codex)
+}
+
+#[cfg(not(unix))]
+fn refresh_managed_catalog(
+    _adapter: &CodexCliAdapter,
+    _registry: &StoredAccountRegistry,
+    _id: &str,
+    _data_dir: &Path,
+    _repo: &Path,
+    _strict_trusted_codex: bool,
+) -> Result<Option<usize>> {
+    Err(config_write("catalog refresh requires Unix"))
+}
+
+/// The no-follow reader validates ownership, link count, and bounds for both
+/// the original and its backup. A verified backup survives every outcome.
+#[cfg(unix)]
+fn refresh_catalog_with_backup(home: &Path, strict_trusted_codex: bool) -> Result<Option<usize>> {
+    let cache = home.join("models_cache.json");
+    let backup = home.join("models_cache.json.backup");
+    let previous = read_managed_model_cache(&cache)?;
+    let previous_permissions = previous
+        .as_ref()
+        .map(|_| fs::metadata(&cache).map(|metadata| metadata.permissions()))
+        .transpose()?;
+    if let Some(bytes) = &previous {
+        let _ = read_managed_model_cache(&backup)?;
+        fsx::write_atomic(&backup, bytes)?;
+        if read_managed_model_cache(&backup)?.as_ref() != Some(bytes) {
+            return Err(config_write("catalog backup verification failed"));
+        }
+        // Force the catalog-only command past the vendor's cache fast path.
+        fs::remove_file(&cache)?;
+    }
+    let exited = if strict_trusted_codex {
+        crate::providers::catalog_refresh::vendor_catalog_exited_zero_trusted(
+            &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
+            home,
+        )
+    } else {
+        crate::providers::catalog_refresh::vendor_catalog_exited_zero(
+            &crate::providers::catalog_refresh::CODEX_CATALOG_COMMAND,
+            home,
+        )
+    };
+    let models = if exited {
+        read_managed_model_cache(&cache)
+            .ok()
+            .flatten()
+            .and_then(|bytes| parse_managed_model_cache(&bytes).ok())
+    } else {
+        None
+    };
+    if let Some(models) = models {
+        return Ok(crate::providers::catalog_refresh::observed_model_count(
+            &crate::account_authority::CategoryObservation::observed(models),
+        ));
+    }
+    // Atomic replacement never follows a substituted cache symlink. If a
+    // directory prevents restoration the intact backup remains for recovery.
+    if let Some(bytes) = &previous {
+        fsx::write_atomic(&cache, bytes)?;
+        if let Some(permissions) = previous_permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            let restored = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(&cache)?;
+            restored.set_permissions(permissions)?;
+        }
+        if read_managed_model_cache(&cache)?.as_ref() != Some(bytes) {
+            return Err(config_write(
+                "catalog rollback verification failed; backup retained",
+            ));
+        }
+    } else {
+        match fs::remove_file(&cache) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
     }
+    Ok(None)
 }
 
 fn prepare(
@@ -278,7 +488,7 @@ fn reserve_fresh_home(data_dir: &Path, home: &Path) -> Result<()> {
     validate_managed_directories(data_dir, home, false)
 }
 
-fn validate_data_path(path: &Path) -> Result<()> {
+pub(crate) fn validate_data_path(path: &Path) -> Result<()> {
     if !path.is_absolute()
         || path
             .to_str()

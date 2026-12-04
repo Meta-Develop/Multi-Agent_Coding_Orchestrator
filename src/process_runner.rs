@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod git_metadata_projection;
 mod input_snapshot;
 pub(crate) use input_snapshot::ReadOnlyInputSnapshot;
 #[cfg(target_os = "linux")]
@@ -1316,6 +1318,8 @@ fn external_codex_writable_file_identity(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WorkspaceSandboxConfig {
+    #[cfg(target_os = "linux")]
+    public_system_aliases: Vec<public_system_paths::VerifiedUsrMergeAlias>,
     workspace_root: PathBuf,
     workspace_access: WorkspaceAccess,
     visible_read_only_roots: Vec<PathBuf>,
@@ -1337,6 +1341,8 @@ struct WorkspaceSandboxConfig {
 impl WorkspaceSandboxConfig {
     fn new(workspace_root: impl Into<PathBuf>, workspace_access: WorkspaceAccess) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            public_system_aliases: Vec::new(),
             workspace_root: workspace_root.into(),
             workspace_access,
             visible_read_only_roots: Vec::new(),
@@ -1482,6 +1488,22 @@ pub struct StrictOfflineWorkspaceProfile {
 }
 
 impl StrictOfflineWorkspaceProfile {
+    /// First-party public OS inputs only. Alias destinations are fixed, verified
+    /// usr-merge pairs, never caller-supplied paths or general symlink mounts.
+    pub(crate) fn with_public_system_directories(self) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            public_system_paths::configure(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "public system view requires Linux",
+            ))
+        }
+    }
+
     pub fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
@@ -1548,6 +1570,16 @@ impl StrictOfflineWorkspaceProfile {
     pub(crate) const fn isolated_host_view(&self) -> bool {
         self.config.isolated_host_view
     }
+
+    #[cfg(test)]
+    pub(crate) const fn workspace_access(&self) -> WorkspaceAccess {
+        self.config.workspace_access
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writable_artifact_roots(&self) -> &[PathBuf] {
+        &self.config.writable_artifact_roots
+    }
 }
 
 /// Internal providerless Cursor qualification profile.
@@ -1582,7 +1614,7 @@ impl CursorProviderlessOfflineUdsProfile {
 /// This is an opaque capability: external callers can name it but cannot construct one.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::TrustedFixedNetworkProfile;
+/// use multi_agent_runtime_system::process_runner::TrustedFixedNetworkProfile;
 /// let _profile = TrustedFixedNetworkProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1641,7 +1673,7 @@ impl TrustedFixedNetworkProfile {
 /// validated external-Codex launch path is the only authority that may create it.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::ExternalCodexProfile;
+/// use multi_agent_runtime_system::process_runner::ExternalCodexProfile;
 /// let _profile = ExternalCodexProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1762,6 +1794,11 @@ impl ExternalClaudeProfile {
         self
     }
 
+    pub(crate) fn with_resource_limits(mut self, limits: ProcessResourceLimits) -> Self {
+        self.config = self.config.with_resource_limits(limits);
+        self
+    }
+
     pub(crate) fn with_visible_read_only_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_visible_read_only_root(root);
         self
@@ -1834,6 +1871,11 @@ impl ExternalCodexProfile {
         self
     }
 
+    pub(crate) fn with_resource_limits(mut self, limits: ProcessResourceLimits) -> Self {
+        self.config = self.config.with_resource_limits(limits);
+        self
+    }
+
     pub(crate) fn with_visible_read_only_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_visible_read_only_root(root);
         self
@@ -1871,7 +1913,6 @@ impl ExternalCodexProfile {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn writable_artifact_roots(&self) -> &[PathBuf] {
         &self.config.writable_artifact_roots
     }
@@ -1910,7 +1951,7 @@ impl ExternalCodexProfile {
 /// validated Grok launch path is the only authority that may create it.
 ///
 /// ```compile_fail
-/// use multi_agent_coding_orchestrator::process_runner::ExternalGrokProfile;
+/// use multi_agent_runtime_system::process_runner::ExternalGrokProfile;
 /// let _profile = ExternalGrokProfile::read_write(".");
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1936,6 +1977,11 @@ impl ExternalCursorProfile {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
         }
+    }
+
+    pub(crate) fn with_resource_limits(mut self, limits: ProcessResourceLimits) -> Self {
+        self.config = self.config.with_resource_limits(limits);
+        self
     }
 
     pub(crate) fn with_visible_read_only_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -1999,6 +2045,11 @@ impl ExternalGrokProfile {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
         }
+    }
+
+    pub(crate) fn with_resource_limits(mut self, limits: ProcessResourceLimits) -> Self {
+        self.config = self.config.with_resource_limits(limits);
+        self
     }
 
     pub(crate) fn with_visible_read_only_root(mut self, root: impl Into<PathBuf>) -> Self {
@@ -3694,6 +3745,7 @@ fn run_process_cancellable_with_interaction(
             ));
         }
     }
+    let mut lifecycle_process = None;
     if let Some(metadata) = &spec.agent_lifecycle {
         let pid = match attached_process_tree.agent_lifecycle_pid(
             &mut child,
@@ -3731,7 +3783,7 @@ fn run_process_cancellable_with_interaction(
                 None => registry.register(metadata, pid, spec.command.lifecycle_argv()),
             }
         });
-        if let Err(error) = registration {
+        if let Err(error) = &registration {
             let cleanup = attached_process_tree.cleanup(
                 &mut child,
                 &spec.label,
@@ -3764,6 +3816,7 @@ fn run_process_cancellable_with_interaction(
                 },
             ));
         }
+        lifecycle_process = registration.ok();
     }
     #[cfg(target_os = "linux")]
     let private_peer_binding = if interaction.is_some()
@@ -3842,6 +3895,7 @@ fn run_process_cancellable_with_interaction(
                     command: command_display.clone(),
                     source,
                 })?;
+            session.lifecycle_process = lifecycle_process;
             #[cfg(target_os = "linux")]
             if matches!(
                 spec.side_effects.kind(),
@@ -5632,6 +5686,8 @@ impl PreparedTee {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod public_system_paths;
 include!("process_runner/part2.rs");
 include!("process_runner/part3.rs");
 

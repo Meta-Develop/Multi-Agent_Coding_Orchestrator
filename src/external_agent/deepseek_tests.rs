@@ -21,7 +21,10 @@ pub(crate) fn stream(events: &[serde_json::Value]) -> Vec<u8> {
 
 pub(crate) fn command(root: &Path) -> Result<ExternalAgentCommand> {
     let workspace = root.join("workspace");
-    fs::create_dir_all(workspace.join(".git"))?;
+    let repository = git2::Repository::init(&workspace)?;
+    for name in ["maco", "maco-state-migration-v1"] {
+        fs::create_dir_all(repository.commondir().join(name))?;
+    }
     for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
         fs::create_dir_all(workspace.join(root))?;
     }
@@ -92,6 +95,7 @@ pub(crate) fn capture(
         CompletedTargetStaging {
             output: &mut staged,
             codex_home: None,
+            vibe_export: None,
         },
         &mut output,
         &mut log,

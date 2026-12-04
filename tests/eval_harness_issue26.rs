@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use multi_agent_coding_orchestrator::eval_harness::{
+use multi_agent_runtime_system::eval_harness::{
     execute_v2_local_fake, parse_manifest_v2, validate_v2_execution_results,
     EvalHarnessProviderKind, EvalHarnessV2ExecutionError, V2ComparabilityStatus,
 };
@@ -11,8 +11,8 @@ const EXPECTED_PROJECTION: &str =
     include_str!("../src/eval_harness/fixtures/issue26-expected-projection-v3.json");
 
 fn execute() -> Result<(
-    multi_agent_coding_orchestrator::eval_harness::EvalHarnessManifestV2,
-    multi_agent_coding_orchestrator::eval_harness::EvalHarnessV2ExecutionResults,
+    multi_agent_runtime_system::eval_harness::EvalHarnessManifestV2,
+    multi_agent_runtime_system::eval_harness::EvalHarnessV2ExecutionResults,
 )> {
     let manifest = parse_manifest_v2(MANIFEST).context("parse committed issue #26 manifest")?;
     let results = execute_v2_local_fake(&manifest).context("execute deterministic fake harness")?;

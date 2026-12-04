@@ -44,8 +44,8 @@ const RECORD_DOMAIN: AuthenticationDomain =
 const HEAD_DOMAIN: AuthenticationDomain =
     AuthenticationDomain::new(b"MACO\0orchestration-checkpoint-head\0v3\0");
 const MAX_JOURNAL_RECORDS: usize = 4096;
-const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Record bound of journals that do not embed a supervisor final report.
+pub(crate) const STANDARD_JOURNAL_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PHASE_BYTES: usize = 64;
 const MAX_SUBJECT_BYTES: usize = 256;
 const MAX_RUN_ID_BYTES: usize = 128;
@@ -82,8 +82,11 @@ impl JournalSpec for CheckpointJournalSpec {
     const RECORD_DOMAIN: AuthenticationDomain = RECORD_DOMAIN;
     const HEAD_DOMAIN: AuthenticationDomain = HEAD_DOMAIN;
     const MAX_RECORDS: usize = MAX_JOURNAL_RECORDS;
-    const MAX_RECORD_BYTES: u64 = MAX_RECORD_BYTES;
-    const MAX_TOTAL_BYTES: u64 = MAX_JOURNAL_BYTES;
+    // A final_report_planned record embeds a pretty-printed supervisor final
+    // report of up to 8 MiB as an escaped JSON string (at most twice its size)
+    // plus a small envelope.
+    const MAX_RECORD_BYTES: u64 = 24 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
     const MAX_PHASE_BYTES: usize = MAX_PHASE_BYTES;
     const MAX_SUBJECT_BYTES: usize = MAX_SUBJECT_BYTES;
     const MAX_INSTANCE_ID_BYTES: usize = MAX_RUN_ID_BYTES;
@@ -113,6 +116,37 @@ pub(crate) struct JournalRecord {
     pub mac: AuthenticationTag,
 }
 
+/// Authenticated journal contents without source physical or key identities.
+/// Only export from a fully verified journal may authorize migration input.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MigratedJournalRecord {
+    pub phase: String,
+    pub subject: Option<String>,
+    pub payload: Value,
+}
+
+/// A checkpoint migration can only be constructed after authenticating its
+/// complete source journal and decoding each consumer-specific transition.
+/// Keeping the fields private prevents callers from substituting unsigned
+/// payloads while retaining the source identity used by signed references.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MigratedCheckpoint {
+    source: JournalIdentity,
+    source_reference: Vec<u8>,
+    records: Vec<MigratedJournalRecord>,
+}
+
+impl MigratedCheckpoint {
+    pub(crate) fn source_identity(&self) -> &JournalIdentity {
+        &self.source
+    }
+
+    pub(crate) fn source_reference(&self) -> &[u8] {
+        &self.source_reference
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct JournalHead {
@@ -137,6 +171,50 @@ pub(crate) struct AuthenticatedStateJournal<S: JournalSpec> {
 }
 
 pub(crate) type StateJournal = AuthenticatedStateJournal<CheckpointJournalSpec>;
+
+impl StateJournal {
+    pub(crate) fn checkpoint_migration_export(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<MigratedCheckpoint> {
+        let journal = Self::open_instance_read_only(authenticator, instance_id)?;
+        let originating_worktree = crate::orchestrator::validate_checkpoint_migration(
+            journal.records(),
+            instance_id,
+            journal.authenticator(),
+        )?;
+        let export = MigratedCheckpoint {
+            source: journal.identity().clone(),
+            source_reference: crate::orchestrator::checkpoint_migration_source_reference(
+                journal.authenticator(),
+                journal.identity(),
+                originating_worktree.as_deref(),
+            )?,
+            records: journal
+                .records()
+                .iter()
+                .map(|record| MigratedJournalRecord {
+                    phase: record.phase.clone(),
+                    subject: record.subject.clone(),
+                    payload: record.payload.clone(),
+                })
+                .collect(),
+        };
+        journal.verify_boundaries()?;
+        Ok(export)
+    }
+
+    pub(crate) fn checkpoint_migration_import(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        export: &MigratedCheckpoint,
+    ) -> Result<JournalIdentity> {
+        if export.source.run_id != instance_id {
+            bail!("checkpoint migration source belongs to another instance");
+        }
+        Self::migration_import_identity(authenticator, instance_id, &export.records)
+    }
+}
 
 impl<S: JournalSpec> AuthenticatedStateJournal<S> {
     pub(crate) fn existing_root(authenticator: &RepositoryAuthenticator) -> Result<SafeRoot> {
@@ -204,6 +282,14 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         authenticator: RepositoryAuthenticator,
         run_id: &str,
     ) -> Result<Self> {
+        Self::open_or_initialize_for_migration(authenticator, run_id, false)
+    }
+
+    fn open_or_initialize_for_migration(
+        authenticator: RepositoryAuthenticator,
+        run_id: &str,
+        discard_unpublished_initial_temp: bool,
+    ) -> Result<Self> {
         validate_spec::<S>()?;
         validate_instance_id::<S>(run_id)?;
         authenticator.verify_epoch()?;
@@ -228,6 +314,22 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let had_records = !inventory.records.is_empty();
 
         let mut journal = if !had_records {
+            // The enclosing authenticated migration intent pins the complete
+            // replacement input. A sole unpublished first-record temp has no
+            // authoritative effect and can be durably discarded on retry.
+            // Ordinary journal opening retains its stricter refusal semantics.
+            if discard_unpublished_initial_temp
+                && !inventory.head_exists
+                && inventory.head_temps.is_empty()
+            {
+                if let [(1, name)] = inventory.record_temps.as_slice() {
+                    run_lock.verify(&run_root)?;
+                    remove_bound_temp::<S>(&run_root, name)?;
+                    sync_parent_directory(run_root.path())?;
+                    run_lock.verify(&run_root)?;
+                }
+            }
+            let inventory = inventory_run_directory::<S>(&run_root)?;
             if inventory.head_exists
                 || !inventory.record_temps.is_empty()
                 || !inventory.head_temps.is_empty()
@@ -299,6 +401,15 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         authenticator: RepositoryAuthenticator,
         expected: &JournalIdentity,
     ) -> Result<Self> {
+        Self::open_for_recovery(authenticator, expected, false, true)
+    }
+
+    fn open_for_recovery(
+        authenticator: RepositoryAuthenticator,
+        expected: &JournalIdentity,
+        require_published_head: bool,
+        recover: bool,
+    ) -> Result<Self> {
         validate_spec::<S>()?;
         validate_identity::<S>(expected)?;
         authenticator.verify_epoch()?;
@@ -311,8 +422,12 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         if run_root.identity() != &expected.run_directory_identity {
             bail!("authenticated checkpoint run directory identity changed");
         }
-        let run_lock = BoundStateLock::try_acquire_exclusive(&run_root, S::INSTANCE_LOCK_NAME)
-            .with_context(|| format!("{} instance is active elsewhere", S::NAMESPACE))?;
+        let run_lock = if require_published_head {
+            BoundStateLock::try_acquire_existing_exclusive(&run_root, S::INSTANCE_LOCK_NAME)?
+        } else {
+            BoundStateLock::try_acquire_exclusive(&run_root, S::INSTANCE_LOCK_NAME)
+                .with_context(|| format!("{} instance is active elsewhere", S::NAMESPACE))?
+        };
         let mut journal = Self {
             authenticator,
             journal_root,
@@ -324,7 +439,16 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             head_dirty: false,
             spec: PhantomData,
         };
-        journal.load_and_recover()?;
+        // The producer may finish its first append. A supervisor reopening an
+        // existing run needs a published head before it may recover its tail.
+        if require_published_head && !journal.run_root.direct_child_exists(S::HEAD_FILE_NAME)? {
+            bail!("authenticated journal head is missing; recovery is required");
+        }
+        if recover {
+            journal.load_and_recover()?;
+        } else {
+            journal.load_for_recovery()?;
+        }
         journal.verify_boundaries()?;
         Ok(journal)
     }
@@ -349,13 +473,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             bail!("authenticated checkpoint run directory identity changed");
         }
         let run_lock =
-            BoundStateLock::try_acquire_existing_exclusive(&run_root, S::INSTANCE_LOCK_NAME)
-                .with_context(|| {
-                    format!(
-                        "{} instance is active, incomplete, or missing its stable lock",
-                        S::NAMESPACE
-                    )
-                })?;
+            BoundStateLock::try_acquire_existing_exclusive(&run_root, S::INSTANCE_LOCK_NAME)?;
         let mut journal = Self {
             authenticator,
             journal_root,
@@ -380,10 +498,146 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         authenticator: RepositoryAuthenticator,
         instance_id: &str,
     ) -> Result<Self> {
+        let identity = Self::locate_instance(&authenticator, instance_id)?;
+        Self::open(authenticator, &identity)
+    }
+
+    pub(crate) fn open_published_instance(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Self> {
+        let identity = Self::locate_instance(&authenticator, instance_id)?;
+        Self::open_for_recovery(authenticator, &identity, true, true)
+    }
+
+    /// Authenticate a recoverable published instance under its existing lock,
+    /// without removing residue or publishing a repaired head.
+    pub(crate) fn inspect_published_instance(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Self> {
+        let identity = Self::locate_instance(&authenticator, instance_id)?;
+        Self::open_for_recovery(authenticator, &identity, true, false)
+    }
+
+    pub(crate) fn open_instance_read_only(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Self> {
+        let identity = Self::locate_instance(&authenticator, instance_id)?;
+        Self::open_existing_read_only(authenticator, &identity)
+    }
+
+    /// Verify every published source record without recovering or writing it.
+    pub(crate) fn migration_export(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Vec<MigratedJournalRecord>> {
+        let journal = Self::open_instance_read_only(authenticator, instance_id)?;
+        let records = journal
+            .records()
+            .iter()
+            .map(|record| MigratedJournalRecord {
+                phase: record.phase.clone(),
+                subject: record.subject.clone(),
+                payload: record.payload.clone(),
+            })
+            .collect();
+        journal.verify_boundaries()?;
+        Ok(records)
+    }
+
+    /// Export a journal whose writer permits initialization without a first
+    /// record. The legacy format has no durable identity until publication;
+    /// accept that state only under the verified repository epoch and existing
+    /// locks, with no head, record, or temporary publication evidence. Published
+    /// instances still require the complete authenticated chain and exact head.
+    pub(crate) fn migration_export_initialized(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<Vec<MigratedJournalRecord>> {
         validate_spec::<S>()?;
         validate_instance_id::<S>(instance_id)?;
         authenticator.verify_epoch()?;
-        let journal_root = open_existing_journal_root::<S>(&authenticator)?;
+        {
+            let journal_root = open_existing_journal_root::<S>(&authenticator)?;
+            let root_lock =
+                BoundStateLock::try_acquire_existing_exclusive(&journal_root, S::ROOT_LOCK_NAME)?;
+            let reserved = journal_root.bind_existing_direct_child_directory(instance_id)?;
+            let run_root = SafeRoot::open_existing(reserved.path())?;
+            let run_lock =
+                BoundStateLock::try_acquire_existing_exclusive(&run_root, S::INSTANCE_LOCK_NAME)?;
+            let inventory = inventory_run_directory::<S>(&run_root)?;
+            if inventory.records.is_empty() {
+                if inventory.head_exists
+                    || !inventory.record_temps.is_empty()
+                    || !inventory.head_temps.is_empty()
+                {
+                    bail!("{} empty instance has publication residue", S::NAMESPACE);
+                }
+                run_lock.verify(&run_root)?;
+                reserved.verify(&journal_root)?;
+                root_lock.verify(&journal_root)?;
+                authenticator.verify_epoch()?;
+                return Ok(Vec::new());
+            }
+        }
+        Self::migration_export(authenticator, instance_id)
+    }
+
+    /// Resume a destination journal only if its authenticated contents are an
+    /// exact prefix of the source pinned by the enclosing migration journal.
+    /// New records receive destination physical identities and authentication.
+    pub(crate) fn migration_import(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        records: &[MigratedJournalRecord],
+    ) -> Result<()> {
+        Self::migration_import_identity(authenticator, instance_id, records).map(|_| ())
+    }
+
+    fn migration_import_identity(
+        authenticator: RepositoryAuthenticator,
+        instance_id: &str,
+        records: &[MigratedJournalRecord],
+    ) -> Result<JournalIdentity> {
+        if records.is_empty() || records.len() > S::MAX_RECORDS {
+            bail!("migrated journal has an invalid record count");
+        }
+        for record in records {
+            validate_phase::<S>(&record.phase)?;
+            if let Some(subject) = &record.subject {
+                validate_subject::<S>(subject)?;
+            }
+        }
+        let mut journal = Self::open_or_initialize_for_migration(authenticator, instance_id, true)?;
+        if journal.records().len() > records.len() {
+            bail!("migrated destination journal exceeds its authenticated source");
+        }
+        for (actual, expected) in journal.records().iter().zip(records) {
+            if actual.phase != expected.phase
+                || actual.subject != expected.subject
+                || actual.payload != expected.payload
+            {
+                bail!("migrated destination journal differs from its authenticated source");
+            }
+        }
+        let imported = journal.records().len();
+        for record in &records[imported..] {
+            journal.append(&record.phase, record.subject.as_deref(), &record.payload)?;
+        }
+        journal.verify_boundaries()?;
+        Ok(journal.identity().clone())
+    }
+
+    fn locate_instance(
+        authenticator: &RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<JournalIdentity> {
+        validate_spec::<S>()?;
+        validate_instance_id::<S>(instance_id)?;
+        authenticator.verify_epoch()?;
+        let journal_root = open_existing_journal_root::<S>(authenticator)?;
         let reserved = journal_root
             .bind_existing_direct_child_directory(instance_id)
             .with_context(|| format!("{} instance is missing or unsafe", S::NAMESPACE))?;
@@ -403,7 +657,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
                 S::NAMESPACE
             );
         }
-        Self::open(authenticator, &locator.identity)
+        Ok(locator.identity)
     }
 
     pub(crate) fn identity(&self) -> &JournalIdentity {
@@ -426,6 +680,26 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         &self.identity.run_id
     }
 
+    /// Measure the exact destination-authenticated record without publishing
+    /// anything. Oversized individual records fail instead of causing repeated
+    /// rollover attempts; a full current instance simply requests rollover.
+    pub(crate) fn can_append<T: Serialize>(
+        &self,
+        phase: &str,
+        subject: Option<&str>,
+        payload: &T,
+    ) -> Result<bool> {
+        self.verify_boundaries()?;
+        let (_, encoded) = self.encode_next_record(phase, subject, payload)?;
+        validate_record_size::<S>(encoded.len(), 0)?;
+        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
+        let total = self
+            .record_bytes
+            .checked_add(encoded_len)
+            .context("journal byte total overflowed")?;
+        Ok(self.records.len() < S::MAX_RECORDS && total <= S::MAX_TOTAL_BYTES)
+    }
+
     pub(crate) fn append<T: Serialize>(
         &mut self,
         phase: &str,
@@ -444,6 +718,35 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             self.publish_head().context(
                 "checkpoint journal must rewrite a dirty head before appending another record",
             )?;
+        }
+        let (record, encoded) = self.encode_next_record(phase, subject, payload)?;
+        validate_record_size::<S>(encoded.len(), self.record_bytes)?;
+        let name = record_file_name(record.sequence);
+        durable_publish_no_replace::<S>(&self.run_root, &name, record.sequence, &encoded, || {
+            self.verify_boundaries()
+        })?;
+        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
+        self.record_bytes = self
+            .record_bytes
+            .checked_add(encoded_len)
+            .context("journal byte total overflowed")?;
+        self.records.push(record);
+        self.publish_head()?;
+        self.verify_boundaries()?;
+        self.records
+            .last()
+            .context("journal append lost its record")
+    }
+
+    fn encode_next_record<T: Serialize>(
+        &self,
+        phase: &str,
+        subject: Option<&str>,
+        payload: &T,
+    ) -> Result<(JournalRecord, Vec<u8>)> {
+        validate_phase::<S>(phase)?;
+        if let Some(subject) = subject {
+            validate_subject::<S>(subject)?;
         }
         let sequence = u64::try_from(self.records.len())
             .context("checkpoint sequence overflowed")?
@@ -471,22 +774,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         let mut encoded =
             serde_json::to_vec(&record).context("failed to serialize journal record")?;
         encoded.push(b'\n');
-        validate_record_size::<S>(encoded.len(), self.record_bytes)?;
-        let name = record_file_name(sequence);
-        durable_publish_no_replace::<S>(&self.run_root, &name, sequence, &encoded, || {
-            self.verify_boundaries()
-        })?;
-        let encoded_len = u64::try_from(encoded.len()).context("record length overflowed")?;
-        self.record_bytes = self
-            .record_bytes
-            .checked_add(encoded_len)
-            .context("journal byte total overflowed")?;
-        self.records.push(record);
-        self.publish_head()?;
-        self.verify_boundaries()?;
-        self.records
-            .last()
-            .context("journal append lost its record")
+        Ok((record, encoded))
     }
 
     pub(crate) fn into_authenticator(self) -> Result<RepositoryAuthenticator> {
@@ -501,6 +789,17 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
     }
 
     fn load_and_recover(&mut self) -> Result<()> {
+        let (inventory, head_needs_recovery) = self.load_for_recovery()?;
+        // Authenticate the head and its crash window before cleanup, but keep
+        // cleanup durable before publishing the recovered head.
+        self.recover_temporary_files(&inventory)?;
+        if head_needs_recovery {
+            self.write_head()?;
+        }
+        Ok(())
+    }
+
+    fn load_for_recovery(&mut self) -> Result<(RunInventory, bool)> {
         self.verify_boundaries()?;
         let inventory = inventory_run_directory::<S>(&self.run_root)?;
         let mut records = Vec::with_capacity(inventory.records.len());
@@ -514,8 +813,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if *sequence != expected_sequence {
                 bail!("checkpoint journal has a missing, reordered, or duplicate sequence");
             }
-            let bytes =
-                BoundedRegularReader::read_direct(&self.run_root, name, S::MAX_RECORD_BYTES)?;
+            let bytes = self.read_record_for_recovery(&inventory, *sequence, name)?;
             total = total
                 .checked_add(u64::try_from(bytes.len()).context("record length overflowed")?)
                 .context("journal byte total overflowed")?;
@@ -538,9 +836,41 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         }
         self.records = records;
         self.record_bytes = total;
-        self.recover_temporary_files(&inventory)?;
-        self.verify_or_recover_head(inventory.head_exists)?;
-        Ok(())
+        let head_needs_recovery = self.validate_recoverable_head(inventory.head_exists)?;
+        Ok((inventory, head_needs_recovery))
+    }
+
+    fn read_record_for_recovery(
+        &self,
+        inventory: &RunInventory,
+        sequence: u64,
+        name: &std::ffi::OsStr,
+    ) -> Result<Vec<u8>> {
+        #[cfg(unix)]
+        if fs::symlink_metadata(self.run_root.direct_child(name)?)?.nlink() == 2 {
+            self.verify_boundaries()?;
+            // Inventory has proved that only the final published record has
+            // two links, both inside this run and bound to its matching temp.
+            // Read without unlinking: the complete MAC chain must authenticate
+            // before recover_temporary_files may remove the publication temp.
+            let [(temp_sequence, temp_name)] = inventory.record_temps.as_slice() else {
+                bail!("published checkpoint record has ambiguous crash residue");
+            };
+            if *temp_sequence != sequence
+                || inventory.records.keys().next_back().copied() != Some(sequence)
+            {
+                bail!("published checkpoint record has no matching final crash temp");
+            }
+            return BoundedRegularReader::read_direct_published_pair(
+                &self.run_root,
+                name,
+                temp_name,
+                S::MAX_RECORD_BYTES,
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = (inventory, sequence);
+        BoundedRegularReader::read_direct(&self.run_root, name, S::MAX_RECORD_BYTES)
     }
 
     fn load_without_recovery(&mut self) -> Result<()> {
@@ -639,7 +969,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         Ok(())
     }
 
-    fn verify_or_recover_head(&self, head_exists: bool) -> Result<()> {
+    fn validate_recoverable_head(&self, head_exists: bool) -> Result<bool> {
         let last_sequence =
             u64::try_from(self.records.len()).context("checkpoint count overflowed")?;
         let last_mac = self
@@ -651,7 +981,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if last_sequence != 1 {
                 bail!("checkpoint journal head is missing outside the recoverable first append");
             }
-            return self.write_head();
+            return Ok(true);
         }
         let bytes = BoundedRegularReader::read_direct(
             &self.run_root,
@@ -670,7 +1000,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
             if head.last_record_mac != last_mac || head.record_bytes != self.record_bytes {
                 bail!("checkpoint journal head does not match its published tail");
             }
-            return Ok(());
+            return Ok(false);
         }
         if head.sequence.saturating_add(1) != last_sequence {
             bail!("checkpoint journal head rollback exceeds the single crash window");
@@ -684,7 +1014,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         if head.last_record_mac != expected_old_mac || head.record_bytes >= self.record_bytes {
             bail!("checkpoint journal head rollback evidence is inconsistent");
         }
-        self.write_head()
+        Ok(true)
     }
 
     fn publish_head(&mut self) -> Result<()> {
@@ -1109,8 +1439,14 @@ fn durable_publish_no_replace<S: JournalSpec>(
         .context("failed to persist checkpoint record temp")?;
     drop(file);
     fence()?;
+    #[cfg(unix)]
+    let publication = publish_no_replace(&temp_path, &final_path)?;
+    #[cfg(not(unix))]
     publish_no_replace(&temp_path, &final_path)?;
     sync_parent_directory(root.path())?;
+    #[cfg(unix)]
+    cleanup_published_temp_if_linked(&temp_path, &final_path, publication)?;
+    #[cfg(not(unix))]
     cleanup_published_temp_if_linked(&temp_path, &final_path)?;
     sync_parent_directory(root.path())?;
     fence()?;
@@ -1159,13 +1495,51 @@ fn open_new_private_file(path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn publish_no_replace(temp: &Path, final_path: &Path) -> Result<()> {
+enum RecordPublication {
+    #[cfg(target_os = "linux")]
+    Renamed,
+    HardLinked,
+}
+
+#[cfg(unix)]
+fn publish_no_replace(temp: &Path, final_path: &Path) -> Result<RecordPublication> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let source = CString::new(temp.as_os_str().as_bytes())
+            .context("checkpoint temp path contains a NUL byte")?;
+        let destination = CString::new(final_path.as_os_str().as_bytes())
+            .context("checkpoint record path contains a NUL byte")?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0
+        {
+            return Ok(RecordPublication::Renamed);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to publish checkpoint record without replacement: {}",
+                    final_path.display()
+                )
+            });
+        }
+    }
     fs::hard_link(temp, final_path).with_context(|| {
         format!(
             "failed to publish checkpoint record without replacement: {}",
             final_path.display()
         )
-    })
+    })?;
+    Ok(RecordPublication::HardLinked)
 }
 
 #[cfg(target_os = "windows")]
@@ -1304,7 +1678,21 @@ fn sync_parent_directory(_directory: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn cleanup_published_temp_if_linked(temp: &Path, final_path: &Path) -> Result<()> {
+fn cleanup_published_temp_if_linked(
+    temp: &Path,
+    final_path: &Path,
+    publication: RecordPublication,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(publication, RecordPublication::Renamed) {
+        return match fs::symlink_metadata(temp) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).context("failed to inspect checkpoint temp after atomic move"),
+            Ok(_) => bail!("checkpoint temp survived an atomic move unexpectedly"),
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let RecordPublication::HardLinked = publication;
     let temp_identity = identity_for_path(temp)?;
     let final_identity = identity_for_path(final_path)?;
     if temp_identity != final_identity {
@@ -1448,6 +1836,113 @@ mod tests {
     }
 
     #[test]
+    fn migration_resumes_unpublished_initial_record_and_rejects_changed_prefix() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repository");
+        Repository::init(&repo_path).expect("repository");
+        let auth = || {
+            repository_auth_writer(&repo_path)
+                .expect("auth writer")
+                .into_authenticator()
+                .expect("authenticator")
+        };
+        let journal = StateJournal::open_or_initialize(auth(), "transfer").expect("reserve");
+        let temp_name = record_temp_name(1, &random_identifier().expect("nonce"));
+        let temp_path = journal
+            .run_root
+            .direct_child(&temp_name)
+            .expect("temp path");
+        let mut file = open_new_private_file(&temp_path).expect("private temp");
+        file.write_all(b"interrupted incomplete record")
+            .expect("partial write");
+        file.sync_all().expect("persist partial write");
+        drop(file);
+        drop(journal);
+        assert!(StateJournal::open_or_initialize(auth(), "transfer").is_err());
+        let mut records = vec![MigratedJournalRecord {
+            phase: "planned".to_string(),
+            subject: None,
+            payload: serde_json::json!({"value": 1}),
+        }];
+        StateJournal::migration_import(auth(), "transfer", &records).expect("recover import");
+        assert!(!temp_path.exists());
+        records.push(MigratedJournalRecord {
+            phase: "completed".to_string(),
+            subject: Some("worker".to_string()),
+            payload: serde_json::json!({"value": 2}),
+        });
+        StateJournal::migration_import(auth(), "transfer", &records).expect("resume import");
+        StateJournal::migration_import(auth(), "transfer", &records).expect("idempotent import");
+        assert_eq!(
+            StateJournal::migration_export(auth(), "transfer").expect("export"),
+            records
+        );
+        records[0].payload = serde_json::json!({"value": "substituted"});
+        assert!(StateJournal::migration_import(auth(), "transfer", &records).is_err());
+    }
+
+    #[test]
+    fn record_publication_preserves_bytes_and_removes_temp() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = SafeRoot::open_existing(temp.path()).expect("open record directory");
+        let final_name = record_file_name(1);
+        let contents = b"checkpoint bytes\0with a newline\n";
+
+        durable_publish_no_replace::<CheckpointJournalSpec>(
+            &root,
+            &final_name,
+            1,
+            contents,
+            || Ok(()),
+        )
+        .expect("publish record");
+
+        assert_eq!(
+            fs::read(temp.path().join(&final_name)).expect("read record"),
+            contents
+        );
+        let entries = fs::read_dir(temp.path())
+            .expect("list record directory")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, vec![final_name]);
+    }
+
+    #[test]
+    fn record_publication_does_not_replace_existing_record() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = SafeRoot::open_existing(temp.path()).expect("open record directory");
+        let final_name = record_file_name(1);
+        let final_path = temp.path().join(&final_name);
+        let original = b"existing checkpoint\0bytes\n";
+
+        // Introduce the collision after the initial absence check to exercise
+        // the publication operation's no-replace guarantee.
+        let error = durable_publish_no_replace::<CheckpointJournalSpec>(
+            &root,
+            &final_name,
+            1,
+            b"replacement checkpoint",
+            || {
+                open_new_private_file(&final_path)?.write_all(original)?;
+                Ok(())
+            },
+        )
+        .expect_err("existing record must not be replaced");
+
+        assert!(error.to_string().contains("without replacement"));
+        assert_eq!(
+            fs::read(&final_path).expect("read original record"),
+            original
+        );
+    }
+
+    #[test]
     fn journal_round_trip_preserves_contiguous_authenticated_chain() {
         let (_temp, repo_path, identity) = journal_with_two_records();
         let journal = reopen(&repo_path, &identity).expect("reopen journal");
@@ -1557,6 +2052,184 @@ mod tests {
         assert!(run.join(record_file_name(2)).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn published_hardlink_residue_recovers_under_existing_lock_with_stale_head() {
+        for stale_head in [false, true] {
+            let (_temp, repo_path, identity) = journal_with_two_records();
+            let run = repo_path
+                .join(".git/maco/state")
+                .join(JOURNAL_ROOT_NAME)
+                .join(&identity.run_id);
+            let prior_head = fs::read(run.join(HEAD_FILE_NAME)).unwrap();
+            let mut journal = reopen(&repo_path, &identity).unwrap();
+            journal
+                .append("command_finished", None, &serde_json::json!({"v": 3}))
+                .unwrap();
+            drop(journal);
+            if stale_head {
+                fs::write(run.join(HEAD_FILE_NAME), prior_head).unwrap();
+            }
+            let record_name = record_file_name(3);
+            let temp_name = record_temp_name(3, &"a".repeat(64));
+            let record = run.join(&record_name);
+            let temp = run.join(&temp_name);
+            fs::hard_link(&record, &temp).unwrap();
+            let bytes = fs::read(&record).unwrap();
+            let head = fs::read(run.join(HEAD_FILE_NAME)).unwrap();
+            let root = SafeRoot::open_existing(&run).unwrap();
+            // The generic reader remains single-link, and status cannot scavenge.
+            assert!(BoundedRegularReader::read_direct(
+                &root,
+                &record_name,
+                CheckpointJournalSpec::MAX_RECORD_BYTES,
+            )
+            .is_err());
+            let repository = crate::git_repository::open(&repo_path).unwrap();
+            let auth = || RepositoryAuthenticator::open_existing(repository.commondir()).unwrap();
+            assert!(StateJournal::open_instance_read_only(auth(), &identity.run_id).is_err());
+            assert_eq!(fs::read(&record).unwrap(), bytes);
+            assert_eq!(fs::read(run.join(HEAD_FILE_NAME)).unwrap(), head);
+            assert!(temp.exists());
+
+            let lock =
+                BoundStateLock::try_acquire_existing_exclusive(&root, RUN_LOCK_NAME).unwrap();
+            assert!(StateJournal::open_published_instance(auth(), &identity.run_id).is_err());
+            assert!(temp.exists(), "contending opener must not clean residue");
+            assert_eq!(fs::read(run.join(HEAD_FILE_NAME)).unwrap(), head);
+            drop(lock);
+
+            let journal = StateJournal::open_published_instance(auth(), &identity.run_id).unwrap();
+            assert_eq!(journal.records().len(), 3);
+            assert_eq!(fs::read(&record).unwrap(), bytes);
+            assert!(!temp.exists());
+            assert_eq!(fs::symlink_metadata(&record).unwrap().nlink(), 1);
+            assert!(BoundStateLock::try_acquire_existing_exclusive(&root, RUN_LOCK_NAME).is_err());
+            drop(journal);
+            StateJournal::open_instance_read_only(auth(), &identity.run_id)
+                .expect("recovery leaves an authenticated exact head and no residue");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_residue_is_unchanged_when_head_authentication_or_range_fails() {
+        for case in ["malformed", "bad-mac", "ahead", "rollback", "inconsistent"] {
+            let (_temp, repo_path, identity) = journal_with_two_records();
+            let mut journal = reopen(&repo_path, &identity).unwrap();
+            journal
+                .append("command_finished", None, &serde_json::json!({"v": 3}))
+                .unwrap();
+            let run = journal.run_root.path().to_path_buf();
+            let head_path = run.join(HEAD_FILE_NAME);
+            let mut head: JournalHead =
+                serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+            match case {
+                "ahead" => head.sequence = 4,
+                "rollback" => head.sequence = 1,
+                "inconsistent" => head.record_bytes = 1,
+                "bad-mac" => head.record_bytes -= 1,
+                "malformed" => {}
+                _ => unreachable!(),
+            }
+            if case != "bad-mac" {
+                head.mac = journal
+                    .authenticator
+                    .sign(HEAD_DOMAIN, &head_mac_payload(&head).unwrap())
+                    .unwrap();
+            }
+            let head_bytes = if case == "malformed" {
+                b"{}\n".to_vec()
+            } else {
+                serde_json::to_vec(&head).unwrap()
+            };
+            fs::write(&head_path, &head_bytes).unwrap();
+            drop(journal);
+            let record = run.join(record_file_name(3));
+            let temp = run.join(record_temp_name(3, &"a".repeat(64)));
+            fs::hard_link(&record, &temp).unwrap();
+            let record_bytes = fs::read(&record).unwrap();
+            let error = reopen(&repo_path, &identity)
+                .err()
+                .expect("invalid head must refuse");
+            let expected = match case {
+                "malformed" => "head is truncated or malformed",
+                "bad-mac" => "authentication tag verification failed",
+                "ahead" => "published tail was truncated",
+                "rollback" => "rollback exceeds the single crash window",
+                "inconsistent" => "head does not match its published tail",
+                _ => unreachable!(),
+            };
+            assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+            assert_eq!(fs::read(&head_path).unwrap(), head_bytes, "{case}");
+            assert_eq!(fs::read(&record).unwrap(), record_bytes, "{case}");
+            assert_eq!(fs::read(&temp).unwrap(), record_bytes, "{case}");
+            assert_eq!(fs::symlink_metadata(&record).unwrap().nlink(), 2, "{case}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authorized_recovery_cleans_residue_before_head_publication() {
+        let (_temp, repo_path, identity) = journal_with_two_records();
+        let mut journal = reopen(&repo_path, &identity).unwrap();
+        let run = journal.run_root.path().to_path_buf();
+        let head_path = run.join(HEAD_FILE_NAME);
+        let old_head = fs::read(&head_path).unwrap();
+        journal
+            .append("command_finished", None, &serde_json::json!({"v": 3}))
+            .unwrap();
+        fs::write(&head_path, &old_head).unwrap();
+        let record = run.join(record_file_name(3));
+        let temp = run.join(record_temp_name(3, &"a".repeat(64)));
+        fs::hard_link(&record, &temp).unwrap();
+        set_journal_head_write_fault();
+        let error = journal.recover_failed_append().unwrap_err();
+        assert!(format!("{error:#}").contains("injected checkpoint journal head write failure"));
+        assert!(
+            !temp.exists(),
+            "cleanup must precede the attempted head write"
+        );
+        assert_eq!(fs::symlink_metadata(&record).unwrap().nlink(), 1);
+        assert_eq!(fs::read(&head_path).unwrap(), old_head);
+        journal
+            .recover_failed_append()
+            .expect("authorized retry repairs the head");
+        drop(journal);
+        let repository = crate::git_repository::open(&repo_path).unwrap();
+        let auth = RepositoryAuthenticator::open_existing(repository.commondir()).unwrap();
+        StateJournal::open_instance_read_only(auth, &identity.run_id)
+            .expect("authorized recovery leaves an exact authenticated head");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_hardlink_residue_is_not_removed_before_record_authentication() {
+        let (_temp, repo_path, identity) = journal_with_two_records();
+        let run = repo_path
+            .join(".git/maco/state")
+            .join(JOURNAL_ROOT_NAME)
+            .join(&identity.run_id);
+        let record = run.join(record_file_name(2));
+        let temp = run.join(record_temp_name(2, &"a".repeat(64)));
+        fs::hard_link(&record, &temp).unwrap();
+        let mut forged: JournalRecord =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        forged.payload = serde_json::json!({"forged": true});
+        let bytes = serde_json::to_vec(&forged).unwrap();
+        fs::write(&record, &bytes).unwrap();
+        let head = fs::read(run.join(HEAD_FILE_NAME)).unwrap();
+
+        let error = reopen(&repo_path, &identity)
+            .err()
+            .expect("forged record must fail authentication before cleanup");
+        assert!(format!("{error:#}").contains("repository authentication tag verification failed"));
+        assert_eq!(fs::read(&record).unwrap(), bytes);
+        assert_eq!(fs::read(&temp).unwrap(), bytes);
+        assert_eq!(fs::symlink_metadata(&record).unwrap().nlink(), 2);
+        assert_eq!(fs::read(run.join(HEAD_FILE_NAME)).unwrap(), head);
+    }
+
     #[test]
     fn head_write_failure_then_retry_rewrites_dirty_head_instead_of_wedging() {
         let (_temp, repo_path, auth) = auth_repo();
@@ -1596,3 +2269,7 @@ mod tests {
         assert_eq!(reopened.records()[2].phase, "command_finished");
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "state_journal/checkpoint_migration_tests.rs"]
+mod checkpoint_migration_tests;

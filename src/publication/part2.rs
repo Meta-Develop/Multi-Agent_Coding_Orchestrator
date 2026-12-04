@@ -271,6 +271,9 @@ fn load_or_create_remote_binding_secret(state_directory: &Path) -> Result<Zeroiz
                         }
                     }
                     sync_journal_directory(state_directory)?;
+                } else {
+                    #[cfg(unix)]
+                    require_publication_temp_absent(&temporary_path)?;
                 }
                 read_remote_binding_secret(&path)
             }
@@ -297,13 +300,57 @@ enum RemoteBindingSecretPublish {
     Existing,
 }
 
+// Returns whether publication left a hard-linked temp that needs removal.
+#[cfg(unix)]
+fn publish_publication_file_no_replace(
+    temporary_path: &Path,
+    final_path: &Path,
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let source = CString::new(temporary_path.as_os_str().as_bytes())?;
+        let destination = CString::new(final_path.as_os_str().as_bytes())?;
+        // SAFETY: Both paths are NUL-terminated buffers alive for the call.
+        // RENAME_NOREPLACE prevents overwriting a concurrently created file.
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                source.as_ptr(),
+                libc::AT_FDCWD,
+                destination.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } == 0
+        {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(error);
+        }
+    }
+    fs::hard_link(temporary_path, final_path)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn require_publication_temp_absent(temporary_path: &Path) -> Result<()> {
+    match fs::symlink_metadata(temporary_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("failed to inspect publication temp after atomic move"),
+        Ok(_) => bail!("publication temp survived an atomic move unexpectedly"),
+    }
+}
+
 #[cfg(all(test, unix))]
 fn publish_remote_binding_secret_temp(
     temporary_path: &Path,
     final_path: &Path,
 ) -> Result<RemoteBindingSecretPublish> {
-    match fs::hard_link(temporary_path, final_path) {
-        Ok(()) => Ok(RemoteBindingSecretPublish::Published { temp_is_link: true }),
+    match publish_publication_file_no_replace(temporary_path, final_path) {
+        Ok(temp_is_link) => Ok(RemoteBindingSecretPublish::Published { temp_is_link }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Ok(RemoteBindingSecretPublish::Existing)
         }
@@ -410,11 +457,10 @@ fn refuse_missing_binding_key_with_existing_transactions(state_directory: &Path)
 }
 
 fn refuse_legacy_publication_journals(repository: &Repository) -> Result<()> {
-    let legacy_root = repository
-        .commondir()
-        .join("maco")
-        .join("state")
-        .join("publication-transactions");
+    let Some(state_root) = crate::repository_state::existing_shared_path(repository)? else {
+        return Ok(());
+    };
+    let legacy_root = state_root.join("publication-transactions");
     let metadata = match fs::symlink_metadata(&legacy_root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1029,20 +1075,37 @@ impl PublicationTransaction {
                 .context("failed to write publication transaction journal")?;
             file.sync_all()
                 .context("failed to persist publication transaction journal")?;
-            fs::hard_link(&temporary_path, &final_path).with_context(|| {
-                format!(
-                    "failed to atomically publish journal record {}",
-                    final_path.display()
-                )
-            })?;
+            #[cfg(unix)]
+            let temp_is_link = publish_publication_file_no_replace(&temporary_path, &final_path)
+                .with_context(|| {
+                    format!(
+                        "failed to atomically publish journal record {}",
+                        final_path.display()
+                    )
+                })?;
+            #[cfg(not(unix))]
+            let temp_is_link = {
+                fs::hard_link(&temporary_path, &final_path).with_context(|| {
+                    format!(
+                        "failed to atomically publish journal record {}",
+                        final_path.display()
+                    )
+                })?;
+                true
+            };
             published = true;
             sync_journal_directory(&self.directory)?;
-            fs::remove_file(&temporary_path).with_context(|| {
-                format!(
-                    "failed to remove published journal temp file {}",
-                    temporary_path.display()
-                )
-            })?;
+            if temp_is_link {
+                fs::remove_file(&temporary_path).with_context(|| {
+                    format!(
+                        "failed to remove published journal temp file {}",
+                        temporary_path.display()
+                    )
+                })?;
+            } else {
+                #[cfg(unix)]
+                require_publication_temp_absent(&temporary_path)?;
+            }
             sync_journal_directory(&self.directory)?;
             prune_publication_journal(&self.directory, 32)?;
             Ok(())
@@ -2232,8 +2295,8 @@ impl PublicationGitContext {
                 }
                 None => None,
             };
-            let common_state = fs::canonicalize(merge::ensure_repo_common_state_directory(&repo)?)
-                .context("failed to resolve publication repository state directory")?;
+            merge::ensure_repo_common_state_directory(&repo)?;
+            let state_binding = crate::repository_state::ConfinementStateBinding::bind(&repo)?;
             let common_directory = fs::canonicalize(repo.commondir())
                 .context("failed to resolve publication common Git directory")?;
             let primary_worktree = common_directory
@@ -2295,33 +2358,40 @@ impl PublicationGitContext {
             );
             validate_publication_git_environment(&environment, &global_config)?;
 
-            let profile = TrustedFixedNetworkProfile::read_write(&directory)
+            let mut profile = TrustedFixedNetworkProfile::read_write(&directory)
                 .with_resource_limits(Default::default())
                 .with_visible_read_only_root(&objects)
                 .with_visible_read_only_file(&config_path)
                 .with_visible_read_only_file(&global_config)
                 .with_hidden_root(&primary_worktree)
-                .with_hidden_root(&source_worktree)
-                .with_hidden_root(&common_state);
+                .with_hidden_root(&source_worktree);
+            for root in state_binding.hidden_roots() {
+                profile = profile.with_hidden_root(root);
+            }
+            state_binding.verify()?;
             Ok((
                 environment,
                 PublicationGitBoundary::Https(profile),
                 config_files,
                 Some(token),
                 object_seal,
+                state_binding,
             ))
         })();
         match result {
-            Ok((environment, boundary, config_files, token, object_seal)) => Ok(Self {
-                directory,
-                runtime_directory,
-                environment,
-                boundary,
-                config_files,
-                token,
-                operation,
-                object_seal,
-            }),
+            Ok((environment, boundary, config_files, token, object_seal, state_binding)) => {
+                Ok(Self {
+                    directory,
+                    runtime_directory,
+                    environment,
+                    boundary,
+                    config_files,
+                    token,
+                    operation,
+                    object_seal,
+                    state_binding,
+                })
+            }
             Err(error) => {
                 let erase = erase_private_config_paths_if_present(&[
                     directory.join("config"),
@@ -2366,6 +2436,7 @@ impl PublicationGitContext {
         process_cancellation: Option<&crate::process_runner::ProcessCancellation>,
     ) -> Result<merge::RequiredCommandOutput> {
         let label = self.operation.label();
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private publication Git runtime changed before command execution")?;
@@ -2410,6 +2481,7 @@ impl PublicationGitContext {
             }
         };
         let mut output = output.map_err(|error| self.redact_error(error))?;
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private publication Git runtime changed during command execution")?;
@@ -3746,8 +3818,7 @@ fn ensure_remote_expected_commit_selected(
             invoke_authority: Some(&bundle.coordination),
             process_cancellation: managed_cancellation,
         };
-        let receipt =
-            execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
+        let receipt = execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
         if receipt.provider_id != bundle.transaction.journal.expected_oid {
             bail!("authenticated push receipt did not contain the expected remote OID");
         }
@@ -3764,9 +3835,7 @@ fn ensure_remote_expected_commit_selected(
         )?;
         return Ok(());
     }
-    bail!(
-        "selected remote publication requires a durable git push external-effect WAL binding"
-    );
+    bail!("selected remote publication requires a durable git push external-effect WAL binding");
 }
 
 fn reconcile_github_pr_selected(
@@ -3796,8 +3865,7 @@ fn reconcile_github_pr_selected(
             invoke_authority: Some(&bundle.coordination),
             process_cancellation: managed_cancellation,
         };
-        let receipt =
-            execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
+        let receipt = execute_external_effect_exactly_once(worktree_path, request, &mut provider)?;
         let result = provider.view_exact_receipt(&receipt)?;
         let github = verify_github_receipt_with_remote_check(
             worktree_path,
@@ -3814,9 +3882,7 @@ fn reconcile_github_pr_selected(
         )?;
         return Ok(github);
     }
-    bail!(
-        "selected remote publication requires a durable GitHub PR external-effect WAL binding"
-    );
+    bail!("selected remote publication requires a durable GitHub PR external-effect WAL binding");
 }
 
 fn publication_git_push_descriptor(
@@ -3824,9 +3890,9 @@ fn publication_git_push_descriptor(
     request: &ExternalEffectRequest,
 ) -> Result<coordination_effect::PublicationEffectDescriptorV1> {
     use crate::publication::coordination_effect::{
-        GitPushPublicationEffectFieldsV1, PublicationEffectDescriptorBinding,
-        PublicationEffectDescriptorV1,
-        PublicationGitNetworkLocatorV1, git_push_remote_binding_digest,
+        git_push_remote_binding_digest, GitPushPublicationEffectFieldsV1,
+        PublicationEffectDescriptorBinding, PublicationEffectDescriptorV1,
+        PublicationGitNetworkLocatorV1,
     };
     let journal = &transaction.journal;
     let locator = PublicationGitNetworkLocatorV1::try_new(&transaction.remote_url)?;

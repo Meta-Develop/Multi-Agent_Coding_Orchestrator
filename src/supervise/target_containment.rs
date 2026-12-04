@@ -59,6 +59,8 @@ struct RetainedCommandSummary<'a> {
         Vec<crate::external_agent::researcher_inputs::ResearcherInputReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_interruption: Option<&'a crate::external_agent::codex_app_server::BudgetInterruption>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    worker_path_append: &'a [String],
 }
 
 fn receipt_path(summary: &Path) -> PathBuf {
@@ -107,7 +109,17 @@ fn binding(
             .join(&identity.task_id)
             .join("command.json")
     });
-    if summary != &plain && summary != &numbered && nested.as_ref() != Some(summary) {
+    let ordinary_paths = [Some(plain), Some(numbered), nested];
+    let matches_ordinary = ordinary_paths.iter().flatten().any(|path| path == summary);
+    // Exactly one bounded Worker retry is recognized. The complete relative
+    // path remains part of the authenticated binding and summary digest; no
+    // suffix stripping or arbitrary retry directory is accepted.
+    let matches_capacity_retry = identity.role == "worker"
+        && ordinary_paths
+            .iter()
+            .flatten()
+            .any(|path| vibe_worker::capacity_retry_artifact_path(path) == *summary);
+    if !matches_ordinary && !matches_capacity_retry {
         bail!("target receipt command summary does not match the lifecycle attempt");
     }
     Ok(TargetBinding {
@@ -134,6 +146,7 @@ pub(super) fn persist(
         command: &record,
         researcher_input_receipts: run.retained_researcher_input_receipts(),
         budget_interruption: run.budget_interruption(),
+        worker_path_append: run.worker_path_append(),
         command_seal_snapshot: command
             .live_budget_command_seal_snapshot()
             .map_err(|error| anyhow!(error))?,
@@ -613,6 +626,129 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn capacity_retry_receipts_authenticate_direct_isolated_and_nested_paths() {
+        for summary in [
+            "logs/worker.summary.json",
+            "logs/worker.attempt-2.summary.json",
+            "nested/parent/attempt-2/worker/command.json",
+        ] {
+            let mut fixture = fixture();
+            fixture.command = fixture
+                .command
+                .with_agent_lifecycle(&fixture.repo, "worker", fixture.run_id.as_str(), "worker")
+                .with_agent_parent("parent");
+            fixture.artifacts.command_record_relative = summary.into();
+            let original = binding(
+                fixture.writer.run_dir(),
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+            )
+            .unwrap();
+            let run = deterministic_fake_run(&fixture.command, Vec::new());
+            persist(
+                &mut fixture.writer,
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+                &run,
+            )
+            .unwrap();
+            fixture.artifacts.command_record_relative = vibe_worker::capacity_retry_artifact_path(
+                &fixture.artifacts.command_record_relative,
+            );
+            fixture.artifacts.prompt_path =
+                vibe_worker::capacity_retry_artifact_path(&fixture.artifacts.prompt_path);
+            fixture.command.prompt = fixture.artifacts.prompt_path.clone();
+            let retry = binding(
+                fixture.writer.run_dir(),
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+            )
+            .unwrap();
+            persist(
+                &mut fixture.writer,
+                &fixture.artifacts,
+                &fixture.command,
+                SupervisorRuntime::Codex,
+                &run,
+            )
+            .unwrap();
+            let reader = finalize(fixture.writer, &fixture.repo, &fixture.run_id);
+            assert!(matches!(
+                read(&reader, &original).unwrap(),
+                RestoredTargetContainment::Retained(_)
+            ));
+            assert!(matches!(
+                read(&reader, &retry).unwrap(),
+                RestoredTargetContainment::Retained(_)
+            ));
+            assert_ne!(original.command_summary, retry.command_summary);
+            let retry_receipt = reader.read(receipt_path(&retry.command_summary)).unwrap();
+            let summary_bytes = reader.read(&retry.command_summary).unwrap();
+            assert!(validate(&retry_receipt, &original, &summary_bytes).is_err());
+            let mut other = retry.clone();
+            other.parent = Some("other-parent".into());
+            assert!(read(&reader, &other).is_err());
+            other = retry.clone();
+            other.attempt += 1;
+            assert!(read(&reader, &other).is_err());
+        }
+    }
+
+    #[test]
+    fn capacity_retry_receipt_refuses_unbounded_paths_and_non_workers() {
+        // Binding is pure and remains testable where authenticated storage
+        // intentionally refuses unsupported no-follow directory handles.
+        let run_dir = PathBuf::from("target-receipt-test");
+        let dirs = RunDirs {
+            assignments: run_dir.join("assignments"),
+            schemas: run_dir.join("schemas"),
+            reports: run_dir.join("reports"),
+            run_dir: run_dir.clone(),
+        };
+        let mut artifacts = child_attempt_artifacts(
+            &dirs,
+            &run_dir.join("incoming"),
+            &run_dir.join("capture"),
+            "research",
+            2,
+            true,
+        );
+        let mut command = ExternalAgentCommand::codex(
+            "unused-codex",
+            ".",
+            &artifacts.prompt_path,
+            &artifacts.log_path,
+            &artifacts.report_path,
+            Duration::from_secs(1),
+        )
+        .with_agent_lifecycle(".", "worker", "target-receipt-test", "research")
+        .with_agent_parent("parent");
+        command.assignment_process_launch_attempt = Some(2);
+        for path in [
+            "logs/capacity-retry-2/research.attempt-2.summary.json",
+            "logs/capacity-retry-1/capacity-retry-1/research.attempt-2.summary.json",
+            "nested/other-parent/attempt-2/research/capacity-retry-1/command.json",
+            "nested/parent/attempt-3/research/capacity-retry-1/command.json",
+            "nested/parent/attempt-2/other-worker/capacity-retry-1/command.json",
+        ] {
+            artifacts.command_record_relative = path.into();
+            assert!(
+                binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_err(),
+                "accepted {path}"
+            );
+        }
+        artifacts.command_record_relative =
+            "logs/capacity-retry-1/research.attempt-2.summary.json".into();
+        assert!(binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_ok());
+        command.agent_lifecycle.as_mut().unwrap().role = "researcher".into();
+        assert!(binding(&run_dir, &artifacts, &command, SupervisorRuntime::Codex).is_err());
+    }
+
+    #[test]
     fn missing_legacy_target_is_unknown() {
         let mut legacy = fixture();
         let run = deterministic_fake_run(&legacy.command, Vec::new());
@@ -920,5 +1056,39 @@ mod tests {
             &run
         )
         .is_err());
+    }
+
+    #[test]
+    fn retained_summary_records_worker_path_append_only_when_applied() {
+        let fixture = fixture();
+        let run = deterministic_fake_run(&fixture.command, Vec::new());
+        assert!(run.worker_path_append().is_empty());
+        let record = command_record_from_external_for_runtime(
+            &run,
+            &fixture.command,
+            SupervisorRuntime::Codex,
+        );
+        let appended = vec!["/nix/store/example-node/bin".to_string()];
+        let applied = serde_json::to_value(RetainedCommandSummary {
+            command: &record,
+            command_seal_snapshot: None,
+            researcher_input_receipts: Vec::new(),
+            budget_interruption: None,
+            worker_path_append: &appended,
+        })
+        .unwrap();
+        assert_eq!(
+            applied["worker_path_append"],
+            serde_json::json!(["/nix/store/example-node/bin"])
+        );
+        let omitted = serde_json::to_value(RetainedCommandSummary {
+            command: &record,
+            command_seal_snapshot: None,
+            researcher_input_receipts: Vec::new(),
+            budget_interruption: None,
+            worker_path_append: &[],
+        })
+        .unwrap();
+        assert!(omitted.get("worker_path_append").is_none());
     }
 }

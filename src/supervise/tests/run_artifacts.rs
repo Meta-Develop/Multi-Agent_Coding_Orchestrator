@@ -2703,6 +2703,73 @@ fn supervise_scratch_rebind_is_refused_without_deleting_replacement() {
 }
 
 #[test]
+fn status_and_resume_do_not_repair_an_incomplete_checkpoint_head() {
+    let (temp, repo) = injected_repository();
+    let run_id = RunId::new("read-only-status-checkpoint").expect("valid run id");
+    let writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "read-only-status-test",
+    )
+    .expect("reserve active run");
+    let plan = injected_plan(injected_assignment(false), 0);
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("status budget ledger");
+    let checkpoint = SupervisorCheckpointWriter::create(
+        &repo,
+        SupervisorCheckpointPreparation::new(
+            &run_id,
+            &current_head_oid(&repo).expect("status primary base"),
+            normalized_supervisor_plan_sha256(
+                &plan,
+                &SupervisorConsultantPlan::default(),
+                &AssignmentMetadata::new(),
+                &SupervisorPlanMetadata::default(),
+            )
+            .expect("status normalized plan"),
+            1,
+            &plan,
+            writer.resume_binding().expect("status artifact binding"),
+            ledger.report().expect("status initial budget"),
+        ),
+    )
+    .expect("create status checkpoint");
+    drop(checkpoint);
+    drop(writer);
+    let head = repo
+        .join(".git/maco/state")
+        .join(crate::state_journal::JOURNAL_ROOT_NAME)
+        .join(run_id.as_str())
+        .join(".head.json");
+    let saved_head = temp.path().join("saved-head");
+    fs::rename(&head, &saved_head).expect("remove checkpoint head to require recovery");
+
+    let status = supervisor_status(&repo, run_id.clone()).expect("typed read-only status");
+    assert_eq!(status.lifecycle, SupervisorRunLifecycle::Interrupted);
+    assert!(!head.exists(), "status must not repair checkpoint state");
+
+    let resume =
+        resume_supervisor_run(&repo, run_id.clone()).expect("typed read-only resume refusal");
+    assert_eq!(resume.lifecycle, SupervisorRunLifecycle::Interrupted);
+    assert!(!resume.resumed);
+    assert!(
+        !head.exists(),
+        "resume preflight must not repair before admission"
+    );
+
+    fs::rename(saved_head, &head).expect("restore published head");
+    let lock = head.with_file_name(".resume.lock");
+    fs::remove_file(&lock).expect("remove the stable run lock");
+    let status = supervisor_status(&repo, run_id.clone()).expect("status with missing lock");
+    assert_eq!(status.lifecycle, SupervisorRunLifecycle::Interrupted);
+    assert!(!lock.exists());
+    let resume = resume_supervisor_run(&repo, run_id).expect("resume with missing lock");
+    assert_eq!(resume.lifecycle, SupervisorRunLifecycle::Interrupted);
+    assert!(!resume.resumed);
+    assert!(!lock.exists());
+}
+
+#[test]
 fn supervise_status_distinguishes_absent_active_finalized_and_corrupt_runs() {
     let (_temp, repo_path) = injected_repository();
     let absent_id = RunId::new("artifact-status-absent").expect("valid absent id");
@@ -2869,6 +2936,32 @@ fn interrupted_final_report_checkpoint_with_pricing(
     run_id: &RunId,
     loaded: Option<LoadedSupervisorPlan>,
 ) -> (RunBudgetReport, PathBuf, PathClaim) {
+    interrupted_final_report_checkpoint_with_recovery_state(repo, run_id, loaded, false)
+}
+
+fn checkpoint_journal_dir(repo: &Path, run_id: &RunId) -> PathBuf {
+    repo.join(".git/maco/state")
+        .join(crate::state_journal::JOURNAL_ROOT_NAME)
+        .join(run_id.as_str())
+}
+
+fn interrupted_final_report_checkpoint_with_recovery_state(
+    repo: &Path,
+    run_id: &RunId,
+    loaded: Option<LoadedSupervisorPlan>,
+    stale_head: bool,
+) -> (RunBudgetReport, PathBuf, PathClaim) {
+    interrupted_final_report_checkpoint_with_source(repo, run_id, loaded, stale_head, None)
+}
+
+fn interrupted_final_report_checkpoint_with_source(
+    repo: &Path,
+    run_id: &RunId,
+    loaded: Option<LoadedSupervisorPlan>,
+    stale_head: bool,
+    source_head: Option<Oid>,
+) -> (RunBudgetReport, PathBuf, PathClaim) {
+    let write_snapshot = loaded.is_some();
     let LoadedSupervisorPlan {
         plan,
         consultant,
@@ -2889,7 +2982,7 @@ fn interrupted_final_report_checkpoint_with_pricing(
         "resume-checkpoint-test",
     )
     .expect("reserve interrupted artifact run");
-    if plan_metadata.operator_pricing.is_some() {
+    if write_snapshot {
         write_plan_snapshot(
             &mut writer,
             Path::new("assignments/supervisor-plan.json"),
@@ -2916,7 +3009,8 @@ fn interrupted_final_report_checkpoint_with_pricing(
             &plan,
             writer.resume_binding().expect("prepared artifact binding"),
             ledger.report().expect("initial budget report"),
-        ),
+        )
+        .with_inbox_pr_source_head(source_head),
     )
     .expect("create authenticated supervise checkpoint");
     checkpoint
@@ -2984,6 +3078,8 @@ fn interrupted_final_report_checkpoint_with_pricing(
     let mut report = artifact_test_final_report(run_id);
     report.run_budget = Some(budget.clone());
     let report_bytes = encode_final_report(&report).expect("encode planned final report");
+    let head_path = checkpoint_journal_dir(repo, run_id).join(".head.json");
+    let prior_head = stale_head.then(|| fs::read(&head_path).expect("read pre-plan head"));
     install_checkpoint_failure(run_id.as_str(), "after:final_report_planned");
     let error = checkpoint
         .final_report_planned(
@@ -2995,7 +3091,415 @@ fn interrupted_final_report_checkpoint_with_pricing(
     assert!(format!("{error:#}").contains("after phase 'final_report_planned'"));
     drop(checkpoint);
     drop(writer);
+    if let Some(prior_head) = prior_head {
+        fs::write(head_path, prior_head).expect("restore authenticated head one record behind");
+    }
     (budget, side_effect, retained_claim)
+}
+
+type ResumeStateInventory = BTreeMap<
+    PathBuf,
+    (
+        crate::safe_state::FileIdentity,
+        std::time::SystemTime,
+        Vec<u8>,
+    ),
+>;
+
+// Include directories, identities and modification times so status cannot
+// silently create, remove, replace, or rewrite state.
+fn resume_state_inventory(root: &Path) -> ResumeStateInventory {
+    fn visit(root: &Path, path: &Path, files: &mut ResumeStateInventory) {
+        let metadata = fs::symlink_metadata(path).expect("stat resume state");
+        let contents = if metadata.is_dir() {
+            for entry in fs::read_dir(path).expect("list resume state") {
+                visit(root, &entry.expect("resume state entry").path(), files);
+            }
+            Vec::new()
+        } else {
+            fs::read(path).expect("read resume state")
+        };
+        files.insert(
+            path.strip_prefix(root).unwrap().to_path_buf(),
+            (
+                crate::safe_state::identity_for_path(path).unwrap(),
+                metadata.modified().unwrap(),
+                contents,
+            ),
+        );
+    }
+    let mut files = BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+#[test]
+fn cascade_resume_recovers_transitional_checkpoint_while_status_is_read_only() {
+    skip_without_containment!();
+    for injected in [false, true] {
+        for case in [
+            "stale-head",
+            "head-temp",
+            "record-temp",
+            "published-record-temp",
+        ] {
+            if case == "published-record-temp" && !cfg!(unix) {
+                continue;
+            }
+            let (temp, repo) = injected_repository();
+            let run_id = RunId::new(format!("cascade-recovery-{case}-{injected}")).unwrap();
+            let options = injected_options(&repo, temp.path(), run_id.as_str());
+            let plan = injected_plan(injected_assignment(false), 0);
+            let document = serde_json::to_string(&plan).unwrap();
+            fs::write(&options.plan_file, &document).unwrap();
+            let loaded = parse_supervisor_plan_with_consultant(&document).unwrap();
+            let (budget, side_effect, retained_claim) =
+                interrupted_final_report_checkpoint_with_recovery_state(
+                    &repo,
+                    &run_id,
+                    Some(loaded),
+                    case == "stale-head",
+                );
+            let journal = checkpoint_journal_dir(&repo, &run_id);
+            let head: serde_json::Value =
+                serde_json::from_slice(&fs::read(journal.join(".head.json")).unwrap()).unwrap();
+            let tail = head["sequence"].as_u64().unwrap() + u64::from(case == "stale-head");
+            let record: serde_json::Value = serde_json::from_slice(
+                &fs::read(journal.join(format!("{tail:020}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(record["phase"], "final_report_planned");
+            let temp_path = match case {
+                "head-temp" => Some(journal.join(format!(".head-{}.tmp", "a".repeat(64)))),
+                "record-temp" => {
+                    Some(journal.join(format!(".record-{:020}-{}.tmp", tail + 1, "a".repeat(64))))
+                }
+                "published-record-temp" => {
+                    Some(journal.join(format!(".record-{tail:020}-{}.tmp", "a".repeat(64))))
+                }
+                _ => None,
+            };
+            if let Some(path) = &temp_path {
+                if case == "published-record-temp" {
+                    fs::hard_link(journal.join(format!("{tail:020}.json")), path).unwrap();
+                } else {
+                    fs::write(path, b"partial publication\n").unwrap();
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            let before = resume_state_inventory(&repo);
+            let status = supervisor_status(&repo, run_id.clone()).unwrap();
+            assert_eq!(
+                status.lifecycle,
+                SupervisorRunLifecycle::Interrupted,
+                "{case}"
+            );
+            assert_eq!(
+                resume_state_inventory(&repo),
+                before,
+                "status mutated {case}"
+            );
+
+            let outcome = if injected {
+                let mut no_dispatch = |_command: &ExternalAgentCommand| {
+                    panic!("cascade finalization recovery must not redispatch completed work")
+                };
+                resume_supervisor_plan_file_cascade_with_runner(options, &mut no_dispatch)
+            } else {
+                // Exercise the production entrypoint and its Inbox PR admission
+                // guard, not just direct finalization or the injected wrapper.
+                resume_supervisor_plan_file_cascade_with_concurrency_policy(
+                    options,
+                    SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN),
+                )
+            }
+            .unwrap_or_else(|error| panic!("cascade recovery failed for {case}: {error:#}"));
+            assert!(outcome.follow_up_cascade_success, "{outcome:#?}");
+            assert_eq!(outcome.source_report.run_budget.as_ref(), Some(&budget));
+            assert!(outcome.follow_up_reports.is_empty());
+            assert!(outcome.follow_up_gate_denials.is_empty());
+            assert_eq!(fs::read(side_effect).unwrap(), b"execution-count=1\n");
+            assert_eq!(
+                SyncStore::open(&repo).unwrap().snapshot().unwrap(),
+                vec![retained_claim]
+            );
+            if let Some(path) = temp_path {
+                assert!(
+                    !path.exists(),
+                    "resume must clean recoverable crash residue"
+                );
+            }
+            ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id)
+                .expect("cascade resume publishes authenticated finalization");
+            let before = resume_state_inventory(&repo);
+            assert_eq!(
+                supervisor_status(&repo, run_id).unwrap().lifecycle,
+                SupervisorRunLifecycle::Finalized
+            );
+            assert_eq!(resume_state_inventory(&repo), before);
+        }
+    }
+}
+
+#[test]
+fn generic_cascade_resume_refuses_parent_bound_transitional_source_without_mutation() {
+    for case in [
+        "stale-head",
+        "head-temp",
+        "record-temp",
+        "published-record-temp",
+    ] {
+        if case == "published-record-temp" && !cfg!(unix) {
+            continue;
+        }
+        let (temp, repo) = injected_repository();
+        let run_id = RunId::new(format!("parent-bound-transitional-{case}")).unwrap();
+        let options = injected_options(&repo, temp.path(), run_id.as_str());
+        fs::write(
+            &options.plan_file,
+            serde_json::to_vec(&injected_plan(injected_assignment(false), 0)).unwrap(),
+        )
+        .unwrap();
+        let (budget, side_effect, retained_claim) = interrupted_final_report_checkpoint_with_source(
+            &repo,
+            &run_id,
+            None,
+            true,
+            Some(current_head_oid(&repo).unwrap()),
+        );
+        let journal = checkpoint_journal_dir(&repo, &run_id);
+        let temp_path = match case {
+            "head-temp" => Some(journal.join(format!(".head-{}.tmp", "a".repeat(64)))),
+            "record-temp" => {
+                Some(journal.join(format!(".record-{:020}-{}.tmp", 6, "a".repeat(64))))
+            }
+            "published-record-temp" => {
+                Some(journal.join(format!(".record-{:020}-{}.tmp", 5, "a".repeat(64))))
+            }
+            _ => None,
+        };
+        if let Some(path) = &temp_path {
+            if case == "published-record-temp" {
+                fs::hard_link(journal.join(format!("{:020}.json", 5)), path).unwrap();
+            } else {
+                fs::write(path, b"partial publication\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+        }
+        let before = resume_state_inventory(&repo);
+        let error = resume_supervisor_plan_file_cascade_with_concurrency_policy(
+            options.clone(),
+            SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN),
+        )
+        .expect_err("parent-bound source requires parent admission");
+        assert!(
+            format!("{error:#}").contains("source_head_not_execution_base"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resume_state_inventory(&repo),
+            before,
+            "production mutated {case}"
+        );
+        let mut no_dispatch =
+            |_command: &ExternalAgentCommand| panic!("rejected source dispatched");
+        let error = resume_supervisor_plan_file_cascade_with_runner(options, &mut no_dispatch)
+            .expect_err("injected entrypoint must enforce the same admission");
+        assert!(
+            format!("{error:#}").contains("source_head_not_execution_base"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resume_state_inventory(&repo),
+            before,
+            "injected mutated {case}"
+        );
+
+        // The admitted finalization path can still recover this same source.
+        skip_without_containment!();
+        let resumed = resume_supervisor_run(&repo, run_id.clone()).unwrap();
+        assert!(resumed.success && resumed.resumed, "{resumed:#?}");
+        assert_eq!(resumed.lifecycle, SupervisorRunLifecycle::Finalized);
+        assert_eq!(resumed.run_budget.as_ref(), Some(&budget));
+        assert_eq!(fs::read(side_effect).unwrap(), b"execution-count=1\n");
+        assert_eq!(
+            SyncStore::open(&repo).unwrap().snapshot().unwrap(),
+            vec![retained_claim]
+        );
+        if let Some(path) = temp_path {
+            assert!(!path.exists(), "authorized resume must clean {case}");
+        }
+        ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id)
+            .expect("authorized resume publishes authenticated finalization");
+    }
+}
+
+#[test]
+fn cascade_resume_transitional_checkpoint_still_fails_closed() {
+    for case in [
+        "missing-head",
+        "missing-lock",
+        "contention",
+        "corrupt-record",
+        "corrupt-head",
+        "corrupt-head-residue",
+        "bad-mac-head-residue",
+        "external-record-link",
+        "mismatched-record-temp",
+        "extra-record-link",
+        "nonfinal-record-link",
+        "wrong-sequence-temp",
+        "corrupt-published-record",
+        "public-published-record",
+    ] {
+        if !cfg!(unix)
+            && !matches!(
+                case,
+                "missing-head" | "missing-lock" | "contention" | "corrupt-record" | "corrupt-head"
+            )
+        {
+            continue;
+        }
+        let (temp, repo) = injected_repository();
+        let run_id = RunId::new(format!("cascade-recovery-refuses-{case}")).unwrap();
+        let options = injected_options(&repo, temp.path(), run_id.as_str());
+        fs::write(
+            &options.plan_file,
+            serde_json::to_vec(&injected_plan(injected_assignment(false), 0)).unwrap(),
+        )
+        .unwrap();
+        interrupted_final_report_checkpoint_with_recovery_state(&repo, &run_id, None, true);
+        let journal = checkpoint_journal_dir(&repo, &run_id);
+        let _lock = match case {
+            "missing-head" => {
+                fs::remove_file(journal.join(".head.json")).unwrap();
+                None
+            }
+            "missing-lock" => {
+                fs::remove_file(journal.join(".resume.lock")).unwrap();
+                None
+            }
+            "contention" => Some(
+                crate::artifacts::state_auth::BoundStateLock::try_acquire_existing_exclusive(
+                    &crate::safe_state::SafeRoot::open_existing(&journal).unwrap(),
+                    ".resume.lock",
+                )
+                .unwrap(),
+            ),
+            "corrupt-record" => {
+                fs::write(journal.join(format!("{:020}.json", 5)), b"{}\n").unwrap();
+                None
+            }
+            "corrupt-head" | "corrupt-head-residue" | "bad-mac-head-residue" => {
+                if case != "corrupt-head" {
+                    fs::hard_link(
+                        journal.join(format!("{:020}.json", 5)),
+                        journal.join(format!(".record-{:020}-{}.tmp", 5, "a".repeat(64))),
+                    )
+                    .unwrap();
+                }
+                let head_path = journal.join(".head.json");
+                if case == "bad-mac-head-residue" {
+                    let mut head: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&head_path).unwrap()).unwrap();
+                    head["record_bytes"] = json!(0);
+                    fs::write(head_path, serde_json::to_vec(&head).unwrap()).unwrap();
+                } else {
+                    fs::write(head_path, b"{}\n").unwrap();
+                }
+                None
+            }
+            "external-record-link"
+            | "mismatched-record-temp"
+            | "extra-record-link"
+            | "nonfinal-record-link"
+            | "wrong-sequence-temp"
+            | "corrupt-published-record"
+            | "public-published-record" => {
+                let sequence = if case == "nonfinal-record-link" { 4 } else { 5 };
+                let record = journal.join(format!("{sequence:020}.json"));
+                let temp_sequence = sequence + u64::from(case == "wrong-sequence-temp");
+                let publish_temp = journal.join(format!(
+                    ".record-{temp_sequence:020}-{}.tmp",
+                    "a".repeat(64)
+                ));
+                let external = repo.join("external-record-link");
+                if matches!(case, "external-record-link" | "mismatched-record-temp") {
+                    fs::hard_link(&record, &external).unwrap();
+                } else {
+                    fs::hard_link(&record, &publish_temp).unwrap();
+                }
+                if case == "mismatched-record-temp" {
+                    fs::copy(&record, &publish_temp).unwrap();
+                }
+                if case == "extra-record-link" {
+                    fs::hard_link(&record, &external).unwrap();
+                }
+                if case == "corrupt-published-record" {
+                    let mut forged: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                    // Valid syntax and journal structure do not confer authority.
+                    forged["payload"]["forged"] = serde_json::json!(true);
+                    fs::write(&record, serde_json::to_vec(&forged).unwrap()).unwrap();
+                }
+                #[cfg(unix)]
+                if case == "public-published-record" {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                None
+            }
+            _ => unreachable!(),
+        };
+        let before = resume_state_inventory(&repo);
+        let status = supervisor_status(&repo, run_id.clone()).unwrap();
+        assert_eq!(
+            status.lifecycle,
+            if case == "contention" {
+                SupervisorRunLifecycle::Active
+            } else {
+                SupervisorRunLifecycle::Interrupted
+            }
+        );
+        assert_eq!(resume_state_inventory(&repo), before);
+        let error = resume_supervisor_plan_file_cascade_with_concurrency_policy(
+            options.clone(),
+            SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN),
+        )
+        .expect_err("production cascade must refuse unsafe checkpoint state");
+        let expected = match case {
+            "missing-head" => "head is missing",
+            "missing-lock" => "state lock is missing",
+            "contention" => "source run is active",
+            "corrupt-record" => "malformed record",
+            "corrupt-head" | "corrupt-head-residue" => "head is truncated or malformed",
+            "bad-mac-head-residue" => "authentication",
+            "external-record-link" | "wrong-sequence-temp" => "unbound extra hard link",
+            "mismatched-record-temp" => "hard link is not its crash temp",
+            "extra-record-link" | "public-published-record" => "not a bounded private regular file",
+            "nonfinal-record-link" => "non-final published checkpoint record",
+            "corrupt-published-record" => "authentication",
+            _ => unreachable!(),
+        };
+        assert!(format!("{error:#}").contains(expected), "{case}: {error:#}");
+        let mut no_dispatch = |_command: &ExternalAgentCommand| panic!("unsafe resume dispatched");
+        resume_supervisor_plan_file_cascade_with_runner(options, &mut no_dispatch)
+            .expect_err("injected cascade must refuse unsafe checkpoint state");
+        assert_eq!(
+            resume_state_inventory(&repo),
+            before,
+            "refusal mutated {case}"
+        );
+        assert!(ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id).is_err());
+    }
 }
 
 #[test]
@@ -3221,6 +3725,108 @@ fn resume_refuses_scheduler_closed_budget_that_differs_only_in_elapsed_seconds()
             .contains("authenticated planned supervisor report binding is inconsistent"),
         "unexpected integrity error: {error:#}"
     );
+}
+
+#[test]
+fn large_final_report_plan_fits_the_checkpoint_record_bound() {
+    let (_temp, repo) = injected_repository();
+    let run_id = RunId::new("large-final-report-plan").expect("valid large report run id");
+    let assignment = injected_assignment(false);
+    let plan = injected_plan(assignment.clone(), 0);
+    let ledger =
+        RunBudgetLedger::new(RunBudgetLimits::default()).expect("large report budget ledger");
+    let writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "large-final-report-plan-test",
+    )
+    .expect("reserve large report artifact run");
+    let mut checkpoint = SupervisorCheckpointWriter::create(
+        &repo,
+        SupervisorCheckpointPreparation::new(
+            &run_id,
+            &current_head_oid(&repo).expect("large report primary base"),
+            normalized_supervisor_plan_sha256(
+                &plan,
+                &SupervisorConsultantPlan::default(),
+                &AssignmentMetadata::new(),
+                &SupervisorPlanMetadata::default(),
+            )
+            .expect("large report normalized plan"),
+            1,
+            &plan,
+            writer
+                .resume_binding()
+                .expect("large report prepared binding"),
+            ledger.report().expect("large report initial budget"),
+        ),
+    )
+    .expect("create large report checkpoint");
+    checkpoint
+        .assignment_started(
+            &assignment,
+            0,
+            Some(
+                writer
+                    .resume_binding()
+                    .expect("large report assignment start binding"),
+            ),
+            ledger
+                .report()
+                .expect("large report assignment start budget"),
+        )
+        .expect("checkpoint assignment start");
+    let closed_budget = ledger.report().expect("scheduler-closed budget snapshot");
+    checkpoint
+        .scheduler_closed(
+            writer
+                .resume_binding()
+                .expect("large report scheduler close binding"),
+            closed_budget.clone(),
+        )
+        .expect("checkpoint scheduler closure");
+    let mut report = artifact_test_final_report(&run_id);
+    report.run_budget = Some(closed_budget);
+    let quote_finding = Finding {
+        severity: FindingSeverity::Info,
+        message: format!(
+            "large report quote payload {}",
+            char::from(34).to_string().repeat(64 * 1024)
+        ),
+        paths: Vec::new(),
+    };
+    while encode_final_report(&report)
+        .expect("encode growing final report")
+        .len()
+        < 5 * 1024 * 1024
+    {
+        report.findings.push(quote_finding.clone());
+    }
+    let report_bytes = encode_final_report(&report).expect("encode large final report");
+    assert!(
+        report_bytes.len() >= 4718592 && report_bytes.len() <= 7864320,
+        "large final report must stay between 4.5 MiB and 7.5 MiB, got {}",
+        report_bytes.len()
+    );
+    checkpoint
+        .final_report_planned(
+            &report,
+            &report_bytes,
+            writer
+                .resume_binding()
+                .expect("large report final report plan binding"),
+        )
+        .expect("plan large final report");
+    drop(checkpoint);
+    drop(writer);
+
+    let (_opened, snapshot) =
+        open_supervisor_checkpoint(&repo, &run_id).expect("reopen large report checkpoint");
+    let planned = snapshot
+        .final_report
+        .expect("reopened checkpoint exposes the planned large report");
+    assert_eq!(planned.report_bytes, report_bytes);
 }
 
 #[test]
@@ -3846,6 +4452,70 @@ fn authenticated_child_dispatch_evidence_accepts_structurally_valid_checkpoint()
 
     assert!(authenticated_child_dispatch_started(&repo, &run_id)
         .expect("read structurally valid child dispatch evidence"));
+}
+
+#[test]
+fn authenticated_child_dispatch_evidence_inspection_preserves_state() {
+    for case in [
+        "stable",
+        "missing-lock",
+        "lagging-head",
+        "head-temp",
+        "record-temp",
+    ] {
+        let (_temp, repo) = injected_repository();
+        let run_id = RunId::new(format!("dispatch-inspection-{case}")).unwrap();
+        let (writer, mut checkpoint, assignment, ledger) =
+            prepared_dispatch_evidence_checkpoint(&repo, &run_id);
+        checkpoint
+            .assignment_started(
+                &assignment,
+                0,
+                Some(writer.resume_binding().unwrap()),
+                ledger.report().unwrap(),
+            )
+            .unwrap();
+        let journal = checkpoint_journal_dir(&repo, &run_id);
+        let prior_head = fs::read(journal.join(".head.json")).unwrap();
+        checkpoint
+            .dispatch_started(false, &assignment.id, 1)
+            .unwrap();
+        let head: serde_json::Value =
+            serde_json::from_slice(&fs::read(journal.join(".head.json")).unwrap()).unwrap();
+        let next_sequence = head["sequence"].as_u64().unwrap() + 1;
+        drop(checkpoint);
+        drop(writer);
+        match case {
+            "missing-lock" => fs::remove_file(journal.join(".resume.lock")).unwrap(),
+            "lagging-head" => fs::write(journal.join(".head.json"), prior_head).unwrap(),
+            "head-temp" | "record-temp" => {
+                let name = if case == "head-temp" {
+                    format!(".head-{}.tmp", "a".repeat(64))
+                } else {
+                    format!(".record-{next_sequence:020}-{}.tmp", "a".repeat(64))
+                };
+                let path = journal.join(name);
+                fs::write(&path, b"partial publication\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            }
+            _ => {}
+        }
+        let before = resume_state_inventory(&repo);
+        let evidence = authenticated_child_dispatch_started(&repo, &run_id);
+        if case == "stable" {
+            assert!(evidence.unwrap());
+        } else {
+            assert!(evidence.is_err(), "{case} must require recovery");
+        }
+        assert_eq!(resume_state_inventory(&repo), before, "{case}");
+        // Recovery remains explicit; evidence becomes usable after repair.
+        drop(open_supervisor_checkpoint(&repo, &run_id).unwrap());
+        assert!(authenticated_child_dispatch_started(&repo, &run_id).unwrap());
+    }
 }
 
 #[test]
@@ -5078,6 +5748,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
         runtime: SupervisorRuntime::Codex,
         allow_dirty_primary: false,
         allow_live_run_collision: false,
+        development_codex_network: false,
         admission_overrides: crate::supervise::SupervisorAdmissionConfig::default(),
         budget_overrides: crate::supervise::RunBudgetLimits::default(),
         budget_max_duration_seconds: None,
@@ -5530,6 +6201,7 @@ fn bounded_transcript_review_lens() -> ReviewLensConfig {
         backend: ReviewLensBackendConfig::Model {
             backend_id: "bounded-transcript-backend".to_string(),
             model: "bounded-transcript-model".to_string(),
+            model_provider: None,
             reasoning_effort: None,
         },
         information_scope: ReviewInformationScope::FullChildTranscript,
@@ -5720,7 +6392,7 @@ fn bounded_review_transcript_fails_closed_when_required_material_cannot_fit() {
 
 #[test]
 fn retained_large_multibyte_transcript_is_authenticated_before_request_bounding() {
-    const LARGE_TRANSCRIPT_FLOOR_BYTES: usize = 550 * 1024;
+    const LARGE_TRANSCRIPT_FLOOR_BYTES: usize = REVIEW_LENS_REQUEST_LIMIT_BYTES + 32 * 1024;
 
     let (_temp, repo_path) = injected_repository();
     let run_id = RunId::new("review-transcript-large-multibyte").expect("valid run id");

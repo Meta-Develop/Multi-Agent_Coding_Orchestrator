@@ -966,6 +966,7 @@ mod tests {
                 argv: vec!["true".to_string()],
                 command_sha256: "1".repeat(64),
                 observation: crate::merge::held_out::CommandObservation {
+                    materialized_tree: None,
                     status: CommandObservationStatus::Passed,
                     exit_code: Some(0),
                     timed_out: false,
@@ -1001,6 +1002,7 @@ mod tests {
                 backend: crate::review::ReviewLensBackendConfig::Model {
                     backend_id: "openai".to_string(),
                     model: "fixture-model".to_string(),
+                    model_provider: None,
                     reasoning_effort: None,
                 },
                 information_scope: ReviewInformationScope::FullChildTranscript,

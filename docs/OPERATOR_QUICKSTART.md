@@ -4,12 +4,110 @@ One `maco supervise run` on Linux, or on WSL2 when that guest already has a
 systemd user session. Native Windows is refused before spawn. The commands
 below are the ones the CLI accepts.
 
+For a fresh goal without `--runtime`, automatic intake offers only runtimes
+whose configured executable passes the existing device identity and adapter
+qualification checks. It uses the selected CAM account's observed model and
+effort metadata, then applies the loaded routing policy, account access and
+task scope gates. An absent optional Grok or Claude executable does not displace
+an eligible account with a qualified installed runtime. This is scored selection;
+there is no fixed Codex fallback or invented account catalog.
+
+Discovery uses the same executable configuration as dispatch. The Codex candidate
+uses `--runtime-bin`, then `--codex-bin`, then trusted logical `codex`. An explicit
+Codex override must resolve to that same trusted identity before account scoring;
+safe file permissions alone do not qualify a custom Codex executable. Grok uses
+its fixed system entry or absolute `MACO_GROK_BIN`; other adapters use their
+configured binaries and pins. Frozen run bindings remain authoritative and must
+pass the same identity checks. Cursor checks both its launcher and the exact
+managed Node executable returned by source binding, including executable and
+ancestor permissions. An ineligible Node excludes Cursor before account scoring,
+so an eligible alternative can still be selected. Secondary Codex uses its own
+logical default or frozen binding, independently of a non-Codex primary's
+executable. Secondary Codex still requires its authenticated model catalog and
+launch admission.
+Discovery does not run availability probes or search ambient PATH. Permitted system-entry
+or adapter-pin symlinks still resolve
+to their qualified identities; other explicit symlinks remain refused. If no candidate
+can be offered, intake stops before Worker dispatch with `runtime_reasons`:
+`missing_executable`, `unsafe_selection` (identity/configuration/qualification
+refused), or `no_selected_account`, plus the concrete cause. Explicit `--runtime`
+retains its existing behavior. Executable screening grants no account approval,
+protocol, guest-containment or execution-policy exception; launch revalidates
+those requirements independently.
+
 For USD ceilings or rolling USD quotas, prepare a
 [dated operator pricing contract](OPERATOR_PRICING.md) using the deliberately
 invalid [fill-in template](../examples/supervise/operator-pricing.template.json).
 No real prices ship with that template.
 
 ## Host
+
+Run `mars doctor --repo PATH` (or add `--json`) for read-only host and storage
+diagnostics. The original eleven host prerequisite rows are followed by ten
+storage and WSL rows covering mounts, DrvFs metadata and POSIX modes, control
+state placement, filesystem qualification, residue, linked-worktree paths,
+and build output. DrvFs without `metadata` or with group/other write bits fails;
+a safe `0644` index is allowed. Filesystem rename/tmpfile semantics are never
+probed or claimed as qualified by this command.
+
+JSON schema version 2 retains `scope`, `checks`, and `has_failures` and adds
+`storage: {has_failures, checks, observations}`. Observations contain typed mount,
+permission, location, budget, inventory, and link details. Either section's
+FAIL rows make the command fail. Linux-only observations on other platforms
+are WARN with `verify separately`.
+
+The stateless WSL root budget compares **used bytes** from `statvfs("/")` against
+5 GiB (5,368,709,120 bytes); exceeding it warns. Native Linux skips this budget
+policy. Residue inventory walks held directory descriptors without following
+symlinks, including configured build targets, with a shared 4,096-entry,
+six-level depth cap. Incomplete scans report WARN and `total_bytes: null`
+(`total_bytes=unknown` in text); `observed_bytes_lower_bound` retains the bytes
+actually observed. Each inventory entry follows the same total/lower-bound
+contract. Linked-worktree permission checks include the metadata directory
+itself and its mount, in addition to the checkout, common directory, and indexes.
+Storage inspection creates no locks or probe files and performs no state
+initialization, journal recovery, pruning, or repairs. Review warnings separately
+before a writable launch.
+
+For a selected managed Codex account, the existing `catalogs` row reports
+`fetched_at`, `client_version`, and the resolved trusted executable's version.
+A mismatch warns with `client_version_status=stale_or_mismatched`; missing
+metadata or an unavailable bounded `--version` probe reports `unknown`.
+The probe uses an isolated private home and a cleared credential-free environment.
+Diagnostics read existing account JSON directly, without registry or use locks,
+file creation, or migration. Legacy v1 metadata reports unavailable until an
+explicit migration. Diagnostics never refresh or rewrite `models_cache.json`.
+The eleven rows and JSON `schema_version: 2` are retained.
+
+After stopping supervise runs, explicitly refresh one complete managed account:
+
+```sh
+mars refresh-codex-models --account-id ACCOUNT_ID
+# The standalone setup entrypoint is also supported:
+cam-codex-setup refresh-models ACCOUNT_ID
+```
+
+Both commands accept `--data-dir` for an explicit managed account directory.
+The standalone command accepts a leading `--repo PATH` to inspect an explicit
+repository's lifecycle registry; otherwise it uses the current repository.
+Refresh runs only trusted `codex debug models`, with no model turn. It verifies
+a private `models_cache.json.backup` before removing the old cache to force a
+vendor fetch. Failure or invalid vendor output restores the previous bytes and
+permissions; the backup remains available. Unsafe cache or backup paths refuse
+before the vendor runs. A UID-scoped cross-process lease excludes refresh while
+any supervise run is active, including gaps between children and runs with
+different home or account-data environments. Both entrypoints fence legacy live
+or uncertain coordinator records without pruning them. The shared refresh path
+also inspects same-user supervisor processes for runs in other repositories.
+
+Account-observed selection retains the cache timestamp and client version in
+the existing catalog revision string in normalized input and provenance.
+Selection preflight reports these values and their trusted-client comparison;
+file preflight compares against the currently resolved executable. Supervisor
+report schemas are unchanged. Advertisement never overrides shipped model
+ineligibility, access requirements, or effort and capability gates.
+Without a cache receipt in frozen inputs, file preflight reports current account
+metadata as diagnostic-only data; it cannot fill missing selection authority.
 
 Writable runs use the Linux systemd and cgroup v2 backend. Before spawn,
 `delegated_systemd_user_manager_cgroup` reads `/proc/self/cgroup` and accepts
@@ -97,19 +195,49 @@ when building reviewed uncommitted changes. Version identity alone cannot prove
 which uncommitted changes were included. Run the plan checks below with this
 same executable before dispatch.
 
+For toolchains outside the workspace and `/nix/store`, set
+`MACO_WORKER_READ_ONLY_ROOTS=/absolute/toolchain:/absolute/sdk` in the supervising
+`maco` process environment. Each entry must be an existing canonical directory,
+with no `..` components, disjoint from the workspace, private Git metadata,
+hidden roots and writable roots. Invalid entries refuse launch. The directories
+are exposed read-only in both the outer sandbox and Codex permissions, only for
+writable Workers in managed child worktrees. Read-only launches, auditors,
+reviewers and consultants receive no grant. Unset or empty preserves the default
+profile.
+
+Set `MACO_WORKER_MEMORY_MAX_BYTES` in the supervising `maco` process environment
+to a decimal byte count from 16777216 through 17179869184 (16 MiB through 16 GiB,
+inclusive) to change the memory ceiling for writable Workers in managed child
+worktrees, the same launches eligible for the read-only roots grant. Invalid
+values refuse launch; unset or empty keeps the 4 GiB default. A Worker compiling
+a large crate can exceed that default and be killed. Other roles and read-only
+launches keep their default limits; swap remains disabled.
+
+Set `MACO_WORKER_TASKS_MAX` in the supervising `maco` process environment to a
+decimal task count from 1 through 4096 to change the task limit (`TasksMax`) for
+the same writable Worker launches. Invalid values refuse launch; unset or empty
+keeps the default of 256. A Worker whose runtime already uses many threads, such
+as a Codex Worker, can reach that default while `cargo` runs parallel compilers
+and linkers, and the build then aborts with `thread constructor failed`. The
+memory and task controls are independent: setting one keeps the other's value or
+default.
+
 ## Codex runtime
 
 Prerequisites:
 
 - Install **codex-cli 0.162.0 or newer** at the trusted path. The selected
-  account's `codex debug models` catalog must advertise `gpt-6.1-sol`.
-  Every Codex runtime role (supervisor, orchestrator, worker, researcher,
-  reviewer, gate classifier and auditor) uses `gpt-6.1-sol`; assignments differ
-  only by the existing effort selection. Auditor lenses retain the xhigh floor.
-  Missing 6.1 availability fails closed; older Sol and Luna are not fallbacks.
-  `gpt-6-astra` remains prohibited for every role.
-  Use 0.162.0 for this lineup: app-server launches retain an exact protocol
-  qualification gate, so a newer CLI also needs protocol qualification.
+  account's `codex debug models` catalog must advertise `gpt-6.2-sol`
+  (codex-cli 0.169.1 or newer) or `gpt-6.1-sol`. Every Codex
+  runtime role (supervisor, orchestrator, worker, researcher, reviewer, gate
+  classifier and auditor) uses the first of `gpt-6.2-sol` and `gpt-6.1-sol`
+  that the catalog offers as available; assignments differ only by the
+  existing effort selection. Auditor lenses retain the xhigh floor. When
+  neither is available, selection fails closed; older Sol and Luna are not
+  fallbacks. `gpt-6-astra`, `gpt-6.2-astra` and the Terra family remain
+  prohibited for every role. App-server launches retain an exact protocol
+  qualification gate that currently admits 0.144.4, 0.162.0 and 0.169.1; any
+  other version fails closed until it is qualified.
   The 0.162.0 adapter validates asynchronous `account/updated` notices during
   startup and inference, timestamped moderation metadata, request-resolution
   notices, and `turn/started` arriving before its response. These notifications
@@ -122,11 +250,24 @@ Prerequisites:
   canonical file must be a root-owned, executable, non-symlink regular file,
   not group- or world-writable, with non-symlink ancestors. Run
   `--version` on whichever of those three paths exists.
+- To use a newer root-installed CLI for one MACO installation without
+  changing the system default, root may write the pin file
+  `/etc/maco/trusted-codex` containing exactly one absolute path (for
+  example `/usr/lib/codex-0.169.1/bin/codex`) and one optional trailing
+  newline. The pin file must be a root-owned, non-symlink regular file of
+  at most 4096 bytes that is not group- or world-writable, with
+  root-owned, non-writable, non-symlink ancestors. Logical `codex` then
+  resolves to that path; its canonical file must be named `codex` and
+  pass the checks above. An invalid pin fails closed and never falls back
+  to the fixed paths. Remove the file to return to the fixed paths. MACO
+  builds without pin support ignore the file and keep the fixed paths.
 - For the Codex-only command below, pass the canonical trusted file as
   `--runtime-bin`. Logical `--codex-bin codex` is also supported for ordinary
   routing; an absolute path must canonicalize to the same trusted file.
-- Catalog preflight runs `codex debug models` once, with a 30 second limit,
-  and requires a validated `auth.json`.
+- Catalog preflight runs `codex debug models` once, with a 30 second limit.
+  When CAM governs Codex credentials (a configured CAM authority socket, or a
+  selected Codex account in the local CAM registry), it runs without any
+  credential; otherwise it requires a validated `auth.json`.
 - Unset `MACO_CAM_AUTHORITY_SOCKET` and `CODEX_HOME`. With the
   socket unset, a local CAM registry selection is used when one exists.
   Otherwise Codex reads `$CODEX_HOME/auth.json`, or `$HOME/.codex/auth.json`
@@ -172,6 +313,21 @@ gate is bypassed. Omit `--only-runtime` for the mixed plan below.
 
 The durable report is
 `<repo>/.maco/o2/runs/<run-id>/reports/supervisor-final.json`.
+
+## Worker tool PATH
+
+MACO sets `PATH` for every external agent process to the fixed trusted path
+`/run/current-system/sw/bin:/usr/bin:/bin`. To make a tool installed elsewhere
+resolvable by name, for example a Node.js runtime in a Nix store path on a host
+that is not NixOS, set `MACO_WORKER_PATH_APPEND` for the `maco` process to a
+colon-separated list of directories. MACO appends them, in order, after the
+trusted path. Each entry must be an absolute, canonical path (no symlink, `.`
+or `..` component and no trailing slash) to an existing directory that is owned
+by root and is not group- or world-writable. Entries may not repeat each other
+or a trusted-path directory. An invalid entry refuses the launch with an
+environment failure that names the entry. The command report records the
+applied directories as `worker_path_append`. Each listed directory is a trust
+decision: every executable in it becomes resolvable by name inside the Worker.
 
 ## Grok runtime
 
@@ -257,9 +413,10 @@ cam-codex-setup status
 cam-codex-setup complete work --incarnation <n>
 ```
 
-All three commands accept `--data-dir ABSOLUTE_PATH` before the action; omit it
-for the CAM directory MACO uses by default. `--data-dir` overrides setup only;
-it does not redirect MACO's default registry.
+`prepare`, `status`, `complete`, and `refresh-models` accept
+`--data-dir ABSOLUTE_PATH` before the action; omit it for the CAM directory
+MACO uses by default. `--data-dir` overrides setup only; it does not redirect
+MACO's default registry.
 IDs cannot contain `__`, end with `_`, or use the reserved `codex-cli-on-disk` id.
 `prepare` exclusively reserves a private pending home and never starts login.
 `complete` checks for a bounded, regular, non-symlink JSON object and atomically
@@ -279,10 +436,21 @@ explicitly configured socket remains the selection source and must be available.
 
 Use the selected CAM id (`work` here) as the pricing contract scope's
 `account_id`, with exact runtime `codex`, model, and plan id. See
-[operator pricing](OPERATOR_PRICING.md). Login does not populate all catalog
-metadata: CAM observes `{data}/accounts/codex-cli/<id>/models_cache.json`.
-Missing or invalid model/effort metadata still refuses automatic selection;
-setup does not fabricate a cache or make provider calls.
+[operator pricing](OPERATOR_PRICING.md). After `complete` selects the account,
+setup runs `codex debug models` with `CODEX_HOME` set to the managed home and
+the working directory inside that home. The vendor alone writes
+`{data}/accounts/codex-cli/<id>/models_cache.json`. Setup reports the count of
+models with a non-empty known effort menu, in text and one JSON object, and
+holds that account's use lease until the vendor exits. Models that omit
+supported efforts stay unobserved for this report. If the refresh fails, the account
+stays complete and selected, the command exits 0, and the output prints the
+exact `cam-codex-setup refresh-models <id>` command (including `--data-dir`
+when one was resolved). Setup does not fabricate a cache. Missing or invalid
+model/effort metadata still refuses automatic selection. Retry with:
+
+```bash
+cam-codex-setup refresh-models work
+```
 
 Owner device login. `cam-grok-setup` is Linux-only and does not start login.
 The Nix `maco` package includes the binary. From a source checkout:
@@ -304,20 +472,29 @@ cam-grok-setup complete <id> --incarnation <n>
 ```
 `<n>` is `accountIncarnation` from `status` for that pending account.
 `prepare` does not select the account. `complete` validates `auth.json` and
-selects it. `prepare` refuses an id whose managed home already exists. This
-tool has no delete or overwrite command.
+selects it, then runs `grok --no-auto-update models` with `GROK_HOME` set to
+the managed home and with `GROK_AUTH_PATH`, `XAI_API_KEY`, and `OPENAI_API_KEY`
+removed. The vendor alone writes
+`{data}/accounts/grok-cli/<id>/models_cache.json`. Setup reports the count of
+models with a non-empty known effort menu, in text and one JSON object, and
+holds that account's use lease until the vendor exits. Models that omit
+supported efforts stay unobserved for this report. A failed refresh leaves the account
+complete and selected, exits 0, and prints the exact
+`cam-grok-setup refresh-models <id>` command. `refresh-models` repeats only
+that catalog refresh for an existing complete account. Setup does not
+fabricate a cache or start login. `prepare` refuses an id whose managed home
+already exists. This tool has no delete or overwrite command.
 
 Unset:
 ```bash
 unset MACO_CAM_AUTHORITY_SOCKET CODEX_HOME XAI_API_KEY MACO_GROK_INTERACTION_PROTOCOL
 ```
-CAM model observation is separate from login. The Grok adapter reads
-`{data}/accounts/grok-cli/<id>/models_cache.json`; an absent cache produces
-`Unknown` model metadata. An observation without models or supported efforts
-admits no candidates, even if a separate CLI listing succeeds. The native
-cache must contain valid model/effort metadata; do not fabricate metadata or
-copy credentials into it. Fresh device login alone may leave this prerequisite
-unmet. Inspect `normalized_input.catalogs` in the final report's
+CAM model observation reads the managed `models_cache.json` written by the
+vendor catalog command above. An absent or invalid cache produces `Unknown`
+model metadata and setup's unobserved warning. An observation without models
+or supported efforts admits no candidates, even if a separate CLI listing
+succeeds. Do not fabricate metadata or copy credentials into the cache.
+Inspect `normalized_input.catalogs` in the final report's
 `role_economics_profile.execution.selection_decisions[].provenance` for the
 actual admitted catalog. `account-observe-models-unobserved-sha256:` with
 `models: []` means CAM supplied no usable observed models. The work2 account's
@@ -326,6 +503,15 @@ operator-reported native catalog on 2026-10-17 lists `grok-4.7` (default),
 The run must still admit the selected model and effort from CAM-bound metadata.
 
 Set: `repo=/path/to/target-repo`, `base=$XDG_RUNTIME_DIR/maco-e2e`, `run_id=example-1`, `maco=/path/to/target/release/maco`.
+
+A writable fixture repository has to satisfy these conditions before `supervise plan` or `supervise run`. `supervise plan` with `--repo` refuses a writable plan when any condition fails, one message per condition, and does not start a runtime. Launch checks them again because the repository can change before a child starts. Read-only plans skip the repository-local identity check. These checks do not select an account or a catalog.
+
+- Repository-local `user.name` and `user.email`. Global Git identity is not projected.
+- Clone with `git clone --no-hardlinks` and without `--reference`, so Git object storage, refs, and `packed-refs` have no hard-link aliases. Reinstall a hard-linked active `commit-msg` hook.
+- Repository-local `core.hooksPath` must be absent. Install the commit-msg hook in the default Git hooks directory.
+- The worktree and the Git common directory must not be group- or world-writable (no mode bit `022`).
+- Remove stale `maco-private-git-v1` directories retained under `.git/worktrees/` from an earlier run, then start a fresh managed run so private Git config is recreated from the current repository-local policy. Do not edit the retained file in place.
+
 Copy the complete example plan for the exact README append task:
 
 ```bash
@@ -341,8 +527,10 @@ fragment, and worker scope against the bundled frozen policy. Its risk,
 complexity, horizon, and context are explicitly `policy_heuristic`, not measured
 runtime evidence. Omitting it leaves task risk unknown; selection refuses with
 `task.risk must be known before candidate evaluation` even when preclaim passed.
-The non-spawning JSON plan check validates the document and replay; it does not
-check live account/catalog eligibility or run the selector. Notes are opaque to
+The non-spawning JSON plan check validates the document and replay. Loading,
+sniffing, or reopening a recorded queue does not apply repository conditions.
+`supervise plan --repo` refuses a writable plan when those conditions fail. It
+does not check live account/catalog eligibility or run the selector. Notes are opaque to
 that check, so parser success alone does not prove that an older executable
 understands the verification contract. The wrapper also probes goal lowering.
 
@@ -406,8 +594,9 @@ It is a supported routing configuration, not a guarantee of current provider
 availability. Unknown or newer model ids need an evidence-backed operator
 prior via `--prior-data` before use; a similar name is insufficient. Keep
 delegating assignments and all control roles on Codex. The remaining role
-models explicitly use `gpt-6.1-sol` / `xhigh` with fail-closed availability;
-the explicit Worker preference cannot bypass qualification gates.
+models explicitly use `gpt-6.1-sol` / `xhigh` (the 0.162.0 lineup) with
+fail-closed availability; the explicit Worker preference cannot bypass
+qualification gates.
 
 The supervisor plan is **positional**; there is no `--supervisor-plan` flag.
 `--from-goal FILE` is an alternative source that decomposes a goal/spec and
@@ -635,12 +824,13 @@ publication gates, plus selected-account live qualification, remain required.
 Native token charges survive identity refusal. See the
 [identity qualification gate and mapping receipts](qualification/grok-lower-effort.md).
 
-If selection reports that required model `gpt-6.1-sol` is absent or unavailable,
-check `codex --version` at the canonical trusted executable, install at least
-0.162.0, validate the selected account, and rerun `codex debug models`.
-An older CLI's catalog is insufficient even when login succeeds. Do not select
-another Codex model to bypass this refusal. The mixed plan keeps its
-`grok-4.6` / `xhigh` worker and uses 6.1 for Codex control and audit roles.
+If selection reports that no accepted Codex model is available, check `codex
+--version` at the canonical trusted executable, install at least 0.162.0
+(0.169.1 for `gpt-6.2-sol`), validate the selected account, and rerun `codex
+debug models`. An older CLI's catalog is insufficient even when login
+succeeds. Do not select another Codex model to bypass this refusal. The
+mixed plan keeps its `grok-4.6` / `xhigh` worker and uses 6.1 for Codex
+control and audit roles.
 
 A required-edit Grok report with empty `files_changed` and no native
 `tool_call`, `tool_call_update` or `tool_use` event gets one continuation
@@ -657,6 +847,7 @@ acceptance evidence.
 | Codex `exec_command` reports `CreateProcess` / `Failed to create unified exec process` before starting the journal wrapper | The worker may retry once with the exact assigned worktree as tool `workdir`, using the copyable call in its prompt. After a native edit, that corrected post-edit observation must be the next action; never reapply the edit or run an inspection first. The saved Codex stream may omit the rejected call's tool `workdir`; inspect stderr and the worker findings without guessing the missing path. |
 | `wrapped command failed to launch; journal retained`, a timeout, or an executed/possibly executed command fails | Stop and preserve the evidence. These errors do not authorize retry, journal repair, or discarding records, even if no changed paths were observed. The no-launch correction applies only to the explicit rejections above. |
 | `current cgroup <path> is not inside a delegated systemd user manager` | The process is outside `user@<uid>.service`. Re-run under `systemd-run --user --scope --quiet -p Delegate=yes` with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` set as above. The user session must already be up. |
+| `spawned helper is missing a typed containment/quiescence receipt` | Preserve the failed attempt. Inspect the named helper inventory and bound command summary's original setup error, then run the [child-only helper observation check](qualification/helper-observation.md) from a supported host session before a fresh provider run. An isolated systemd scope alone does not prove helper containment; missing evidence cannot be reconstructed from cleanup text. |
 | Sandboxed or hosted runner with no systemd user manager. Tests print `SKIP <test>: current cgroup <path> is not inside a delegated systemd user manager`. | Same admission rule. GitHub-hosted runners do not provide that manager. The delegated-scope CI script is only for those ephemeral runners. |
 | `explicit Grok executable may not be a symlink` | `MACO_GROK_BIN` is a symlink. Set it with `readlink -f` to the real file, then `test -f` and `test ! -L`. |
 | `CAM model/effort metadata is unobserved or unusable` | CAM login completed but no usable model observation was supplied. Check the selected account's native `models_cache.json` and the saved selector catalog; a separate CLI listing does not replace CAM-bound metadata. |
@@ -946,3 +1137,20 @@ isolation and all MACO gates remain in force. The subsequent
 `e2e-mixed-r40s1` and `e2e-codex-r40s1` reports both recorded `success=true`
 and `accepted=true` on `91f416b7`, including the script relocation and
 stricter routing comparison documented here.
+
+### Development Codex network opt-in
+
+For an isolated development trial that needs the Codex named permission
+profile's network capability, add `--development-codex-network` to `maco supervise run`.
+It applies to that invocation's Codex assignments, nested Workers, parent
+continuation turns, review lenses, and generated follow-up runs. It defaults
+to off and must be supplied again when using `maco supervise run` to resume; query commands
+do not enable it.
+
+This changes only `permissions.maco_external_codex.network.enabled`. The filesystem grants,
+private HOME/TMP, shell environment allowlist, approvals, native-agent
+controls, runtime/model binding, and review/test requirements retain their
+existing behavior. Permission evidence records the selected network value
+and the argv digest. Network capability grants no authority for unrelated
+service writes or publication. This development option does not establish
+functional success or release qualification.

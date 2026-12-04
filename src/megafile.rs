@@ -276,22 +276,14 @@ impl MegafileStore {
         })?;
         let common_root = SafeRoot::open_existing(repo.commondir())
             .context("Git common directory is not safely reachable for megafile query")?;
-        let state_path = common_root.path().join("maco").join("state");
-        match fs::symlink_metadata(&state_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to inspect repository state root {}",
-                        state_path.display()
-                    )
-                });
-            }
+        if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+            return Ok(None);
         }
-        let state_root = SafeRoot::open_existing(&state_path)
-            .context("repository state root is unsafe for megafile query")?;
+        let (state_root, context) = crate::repository_state::open_shared_control_for(&repo, false)?;
         if !state_root.direct_child_exists(MegafileSnapshotSpec::ROOT_NAME)? {
+            if let Some(context) = &context {
+                context.revalidate()?;
+            }
             return Ok(None);
         }
         common_root.verify()?;
@@ -301,6 +293,9 @@ impl MegafileStore {
             thresholds,
         };
         store.read_snapshot()?;
+        if let Some(context) = context {
+            context.revalidate()?;
+        }
         Ok(Some(store))
     }
 

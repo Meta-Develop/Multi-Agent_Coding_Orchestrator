@@ -63,7 +63,36 @@ pub(super) fn render_supervisor_operator_summary(report: &SupervisorFinalReport)
             }
         }
     }
-    if !report.environment_failures.is_empty() || !report.gate_denials.is_empty() {
+    let mut gate_outcomes = BTreeMap::new();
+    for outcome in &report.gate_correction_outcomes {
+        let entry = gate_outcomes
+            .entry(outcome.denial_id.as_str())
+            .or_insert((true, 0));
+        entry.0 &= outcome.terminal_class == GateCorrectionTerminalClass::SelfCorrected;
+        entry.1 = outcome.correction_attempts;
+    }
+    let mut unresolved_denials = Vec::new();
+    let mut resolved_denials = Vec::new();
+    let mut resolved_ids = BTreeSet::new();
+    for denial in &report.gate_denials {
+        let id = denial.denial_id.as_str();
+        if let Some((true, attempts)) = gate_outcomes.get(id) {
+            if resolved_ids.insert(id) {
+                resolved_denials.push((denial, attempts));
+            }
+        } else {
+            unresolved_denials.push(denial);
+        }
+    }
+    let error_findings = report
+        .findings
+        .iter()
+        .filter(|finding| finding.severity == FindingSeverity::Error)
+        .collect::<Vec<_>>();
+    if !report.environment_failures.is_empty()
+        || !unresolved_denials.is_empty()
+        || !error_findings.is_empty()
+    {
         lines.push(String::new());
         lines.push("## Failures".to_string());
         lines.push(String::new());
@@ -71,8 +100,24 @@ pub(super) fn render_supervisor_operator_summary(report: &SupervisorFinalReport)
             let failure = sanitize_environment_failure(failure.clone());
             lines.push(format!("- environment: {}", failure.summary));
         }
-        for denial in &report.gate_denials {
+        for denial in unresolved_denials {
             lines.push(format!("- gate: {}", denial.denial_id.as_str()));
+        }
+        for finding in error_findings {
+            let message = sanitize_report_diagnostic(&finding.message)
+                .unwrap_or_else(|| "<no message>".to_string());
+            lines.push(format!("- finding: {message}"));
+        }
+    }
+    if !resolved_denials.is_empty() {
+        lines.push(String::new());
+        lines.push("## Resolved gate denials".to_string());
+        lines.push(String::new());
+        for (denial, attempts) in resolved_denials {
+            lines.push(format!(
+                "- gate: {} (self-corrected; correction attempts: {attempts})",
+                denial.denial_id.as_str()
+            ));
         }
     }
     lines.push(String::new());
@@ -163,6 +208,26 @@ pub(super) fn read_child_report(
     })?;
     let parsed: ParsedReport<OrchestratorReviewReport> = parse_report_json(contents)
         .with_context(|| format!("failed to parse child report {}", display_path.display()))?;
+    reject_child_capacity_recovery_claims(
+        parsed
+            .report
+            .commands_run
+            .iter()
+            .chain(
+                parsed
+                    .report
+                    .worker_reports
+                    .iter()
+                    .flat_map(|worker| &worker.commands_run),
+            )
+            .chain(
+                parsed
+                    .report
+                    .audit_reports
+                    .iter()
+                    .flat_map(|auditor| &auditor.commands_run),
+            ),
+    )?;
     if parsed.report.role != AgentRole::ChildOrchestrator {
         bail!(
             "child report {} declared non-child role {:?}",
@@ -185,12 +250,23 @@ pub(super) fn read_worker_report(
             display_path.display()
         )
     })?;
-    parse_report_json(contents).with_context(|| {
+    let parsed: ParsedReport<WorkerReport> = parse_report_json(contents).with_context(|| {
         format!(
             "failed to parse direct worker report {}",
             display_path.display()
         )
-    })
+    })?;
+    reject_child_capacity_recovery_claims(parsed.report.commands_run.iter())?;
+    Ok(parsed)
+}
+
+fn reject_child_capacity_recovery_claims<'a>(
+    mut records: impl Iterator<Item = &'a CommandRunRecord>,
+) -> Result<()> {
+    if records.any(|record| record.capacity_retry_recovered.is_some()) {
+        bail!("child report attempted to self-assert supervisor-owned capacity retry recovery");
+    }
+    Ok(())
 }
 
 pub(super) fn write_child_report(
@@ -321,8 +397,10 @@ pub(super) fn read_auditor_report(
             display_path.display()
         )
     })?;
-    parse_report_json(contents)
-        .with_context(|| format!("failed to parse auditor report {}", display_path.display()))
+    let parsed: ParsedReport<AuditorReport> = parse_report_json(contents)
+        .with_context(|| format!("failed to parse auditor report {}", display_path.display()))?;
+    reject_child_capacity_recovery_claims(parsed.report.commands_run.iter())?;
+    Ok(parsed)
 }
 
 pub(super) fn assignment_worker_journal_subject_ids(
@@ -344,6 +422,7 @@ pub(super) fn assignment_worker_journal_subject_ids(
         .collect())
 }
 
+#[cfg(all(test, unix))]
 pub(super) fn import_worker_execution_journals(
     writer: &mut ArtifactRunWriter,
     assignment: &OrchestratorAssignment,
@@ -351,6 +430,17 @@ pub(super) fn import_worker_execution_journals(
     external_run: &ExternalAgentRun,
 ) -> Result<WorkerExecutionJournalEvidenceSet> {
     import_worker_execution_journals_at(writer, assignment, incoming_scratch, external_run, None)
+}
+
+pub(super) fn direct_worker_attempt_journal_root(
+    assignment_id: &str,
+    attempt: usize,
+) -> Option<PathBuf> {
+    (attempt > 1).then(|| {
+        PathBuf::from("logs/workers")
+            .join(assignment_id)
+            .join(format!("attempt-{attempt}"))
+    })
 }
 
 pub(crate) fn import_worker_execution_journals_at(
@@ -1052,7 +1142,8 @@ fn external_process_quiescent_for_scratch(
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::DeepSeek => run.scratch_quiescence_verified(),
+        | SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::Vibe => run.scratch_quiescence_verified(),
     }
 }
 
@@ -1079,24 +1170,41 @@ where
         }
     }
 
+    let mut last_object_error = None;
     if let Some(object) = last_top_level_json_object(contents) {
-        if let Ok(report) = serde_json::from_str(object) {
-            return Ok(ParsedReport {
-                report,
-                recovered: true,
-            });
-        }
-    }
-
-    if let Some(stripped) = strip_surrounding_markdown_fence(contents) {
-        if let Some(object) = last_top_level_json_object(stripped) {
-            if let Ok(report) = serde_json::from_str(object) {
+        match serde_json::from_str(object) {
+            Ok(report) => {
                 return Ok(ParsedReport {
                     report,
                     recovered: true,
                 });
             }
+            Err(error) => last_object_error = Some(error),
         }
+    }
+
+    if let Some(stripped) = strip_surrounding_markdown_fence(contents) {
+        if let Some(object) = last_top_level_json_object(stripped) {
+            match serde_json::from_str(object) {
+                Ok(report) => {
+                    return Ok(ParsedReport {
+                        report,
+                        recovered: true,
+                    });
+                }
+                Err(error) => {
+                    if last_object_error.is_none() {
+                        last_object_error = Some(error);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(object_error) = last_object_error {
+        return Err(anyhow!(
+            "report JSON/contract parse failed: {direct_error}; lenient JSON extraction did not produce a contract-valid report; last top-level JSON object failed: {object_error}"
+        ));
     }
 
     Err(anyhow!(
@@ -1180,6 +1288,7 @@ fn environment_failure_category_name(category: EnvironmentFailureCategory) -> &'
         EnvironmentFailureCategory::RuntimeModelCatalogUnavailable => {
             "runtime_model_catalog_unavailable"
         }
+        EnvironmentFailureCategory::OomKilled => "oom_killed",
     }
 }
 
@@ -1201,6 +1310,10 @@ fn sanitize_environment_failure_diagnostic(
         .strip_prefix(canonical_summary)
         .map(|suffix| suffix.strip_prefix(": ").unwrap_or(suffix))
         .unwrap_or(summary);
+    sanitize_report_diagnostic(diagnostic)
+}
+
+fn sanitize_report_diagnostic(diagnostic: &str) -> Option<String> {
     let diagnostic = diagnostic
         .chars()
         .map(|character| match character {
@@ -1247,14 +1360,19 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
         "environment preflight reported {}",
         environment_failure_category_name(failure.category)
     );
-    failure.summary =
-        if failure.category == EnvironmentFailureCategory::RuntimeModelCatalogUnavailable {
-            sanitize_environment_failure_diagnostic(&failure.summary, &canonical_summary)
-                .map(|diagnostic| format!("{canonical_summary}: {diagnostic}"))
-                .unwrap_or(canonical_summary)
-        } else {
-            canonical_summary
-        };
+    failure.summary = if failure.category
+        == EnvironmentFailureCategory::RuntimeModelCatalogUnavailable
+        || (failure.category == EnvironmentFailureCategory::NetworkUnavailable
+            && failure
+                .summary
+                .contains("transient provider capacity rejection: "))
+    {
+        sanitize_environment_failure_diagnostic(&failure.summary, &canonical_summary)
+            .map(|diagnostic| format!("{canonical_summary}: {diagnostic}"))
+            .unwrap_or(canonical_summary)
+    } else {
+        canonical_summary
+    };
     failure.remediation = match failure.category {
         EnvironmentFailureCategory::MissingExecutable
         | EnvironmentFailureCategory::VersionMismatch => vec![
@@ -1303,6 +1421,12 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
                 "inspect the fixed preflight probe evidence and correct the project or host environment before rerunning"
                     .to_string(),
         }],
+        EnvironmentFailureCategory::OomKilled => vec![EnvironmentRemediation {
+            scope: EnvironmentRemediationScope::CapabilityPolicy,
+            guidance:
+                "relaunch after the concurrent host memory pressure has ended; do not raise memory limits automatically"
+                    .to_string(),
+        }],
         EnvironmentFailureCategory::RuntimeModelCatalogUnavailable => vec![
             EnvironmentRemediation {
                 scope: EnvironmentRemediationScope::CapabilityPolicy,
@@ -1317,6 +1441,23 @@ fn sanitize_environment_failure(mut failure: EnvironmentFailure) -> EnvironmentF
         ],
     };
     failure
+}
+
+#[test]
+fn capacity_diagnostic_survives_repeated_report_normalization() {
+    let failure = sanitize_environment_failure(EnvironmentFailure {
+        category: EnvironmentFailureCategory::NetworkUnavailable,
+        requirement: None,
+        summary: "transient provider capacity rejection: HTTP status Some(429), provider error code Some(\"3505\")".into(),
+        remediation: Vec::new(),
+        catalog_probe_receipt: None,
+    });
+    assert!(failure
+        .summary
+        .contains("transient provider capacity rejection"));
+    assert!(failure.summary.contains("429"));
+    assert!(failure.summary.contains("3505"));
+    assert_eq!(sanitize_environment_failure(failure.clone()), failure);
 }
 
 fn sanitized_environment_failures(
@@ -1351,17 +1492,21 @@ fn normalize_command_environment_failures(record: &mut CommandRunRecord) {
 
 fn normalize_command_records_environment_failures(
     records: &mut [CommandRunRecord],
+    allow_capacity_recovery: bool,
 ) -> Vec<EnvironmentFailure> {
     let mut failures = Vec::new();
     for record in records {
         normalize_command_environment_failures(record);
-        append_unique_environment_failures(&mut failures, record.environment_failures.clone());
+        if !allow_capacity_recovery || !capacity_rejection_was_recovered(record) {
+            append_unique_environment_failures(&mut failures, record.environment_failures.clone());
+        }
     }
     failures
 }
 
 fn enforce_worker_environment_failure_outcome(report: &mut WorkerReport) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1373,7 +1518,8 @@ fn enforce_worker_environment_failure_outcome(report: &mut WorkerReport) {
 }
 
 pub(super) fn enforce_auditor_environment_failure_outcome(report: &mut AuditorReport) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1387,7 +1533,8 @@ pub(super) fn enforce_auditor_environment_failure_outcome(report: &mut AuditorRe
 pub(super) fn enforce_orchestrator_environment_failure_outcome(
     report: &mut OrchestratorReviewReport,
 ) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, false);
     report.environment_failures =
         sanitized_environment_failures(std::mem::take(&mut report.environment_failures));
     append_unique_environment_failures(&mut report.environment_failures, command_failures);
@@ -1420,7 +1567,8 @@ pub(super) fn enforce_orchestrator_environment_failure_outcome(
 pub(super) fn enforce_supervisor_final_environment_failure_outcome(
     report: &mut SupervisorFinalReport,
 ) {
-    let command_failures = normalize_command_records_environment_failures(&mut report.commands_run);
+    let command_failures =
+        normalize_command_records_environment_failures(&mut report.commands_run, true);
     for child in &mut report.orchestrator_reports {
         enforce_orchestrator_environment_failure_outcome(child);
     }
@@ -1635,6 +1783,44 @@ pub(super) fn report_failed<T: ReportStatus>(report: &T) -> bool {
     !report.accepted() || report.rejected() || report.status() != ReviewStatus::Succeeded
 }
 
+/// Errors and environment or sandbox failures cannot be repaired by a rerun.
+/// A journal-bound rerun records no exit code on success, so its succeeded status stands for exit 0 (#1111).
+pub(super) fn command_is_repaired_by_later_success(
+    command: &CommandRunRecord,
+    later_commands: &[CommandRunRecord],
+) -> bool {
+    command.error.is_none()
+        && command.environment_failures.is_empty()
+        && command.sandbox_denials.is_empty()
+        && later_commands.iter().any(|later| {
+            later.command == command.command
+                && later.cwd.as_os_str() == command.cwd.as_os_str()
+                && later.status == ReviewStatus::Succeeded
+                && (later.exit_code == Some(0)
+                    || (later.exit_code.is_none() && later.journal_record.is_some()))
+                && !later.timed_out
+                && later.error.is_none()
+                && later.environment_failures.is_empty()
+                && later.sandbox_denials.is_empty()
+        })
+}
+
+/// A journal-bound command that failed only by its exit status and is not one of
+/// the Worker's listed validation commands does not fail an attempt whose listed
+/// validations all succeeded with their commands recorded. The record stays in
+/// `commands_run`, so review still sees it (#1061).
+fn excused_exploratory_failure(worker: &WorkerReport, command: &CommandRunRecord) -> bool {
+    command.journal_record.is_some()
+        && !worker.validation_results.is_empty()
+        && worker.validation_results.iter().all(|validation| {
+            validation.status == ReviewStatus::Succeeded && !validation.command.is_empty()
+        })
+        && !worker
+            .validation_results
+            .iter()
+            .any(|validation| validation.command == command.command)
+}
+
 /// Technical completion is independent of the Worker's self-reported acceptance.
 /// Exceptions require the supervisor's reconciled licensed-failure records.
 pub(super) fn worker_technical_failure(
@@ -1659,18 +1845,27 @@ pub(super) fn worker_technical_failure(
             .validation_results
             .iter()
             .any(|validation| validation_failed(validation) && !licensed_validation(validation))
-        || worker.commands_run.iter().any(|command| {
-            command.timed_out
-                || command.error.is_some()
-                || !command.environment_failures.is_empty()
-                || !command.sandbox_denials.is_empty()
-                || ((command.status != ReviewStatus::Succeeded
-                    || command.exit_code.is_some_and(|code| code != 0))
-                    && !licensed.iter().any(|failure| {
-                        command.stdout.contains(&failure.failure_signature)
-                            || command.stderr.contains(&failure.failure_signature)
-                    }))
-        })
+        || worker
+            .commands_run
+            .iter()
+            .enumerate()
+            .any(|(index, command)| {
+                command.error.is_some()
+                    || !command.environment_failures.is_empty()
+                    || !command.sandbox_denials.is_empty()
+                    || ((command.timed_out
+                        || ((command.status != ReviewStatus::Succeeded
+                            || command.exit_code.is_some_and(|code| code != 0))
+                            && !licensed.iter().any(|failure| {
+                                command.stdout.contains(&failure.failure_signature)
+                                    || command.stderr.contains(&failure.failure_signature)
+                            })
+                            && !excused_exploratory_failure(worker, command)))
+                        && !command_is_repaired_by_later_success(
+                            command,
+                            &worker.commands_run[index + 1..],
+                        ))
+            })
         || worker.findings.iter().any(|finding| {
             finding.severity == FindingSeverity::Error && !licensed_signature(&finding.message)
         })
@@ -2238,7 +2433,8 @@ pub(super) fn external_safety_verified(run: &ExternalAgentRun, runtime: Supervis
         | SupervisorRuntime::Cursor
         | SupervisorRuntime::ClaudeCode
         | SupervisorRuntime::GeminiCli
-        | SupervisorRuntime::DeepSeek => {
+        | SupervisorRuntime::DeepSeek
+        | SupervisorRuntime::Vibe => {
             run.process_tree
                 .is_some_and(ProcessTreeEvidence::is_verified_empty)
                 && run
@@ -2302,6 +2498,17 @@ pub(super) fn external_process_completed(
             && run.error.is_none()
             && crate::runtime_adapter::deepseek::parse_event_stream(run.stdout_bytes(), None)
                 .is_ok_and(|parsed| parsed.completed)
+            && external_safety_verified(run, runtime);
+    }
+    if runtime == SupervisorRuntime::Vibe {
+        // Report completion and usage availability are separate. Missing export
+        // counters stay unavailable in settlement without invalidating a report.
+        return run.publishable
+            && run.exit_code == Some(0)
+            && !run.timed_out
+            && run.error.is_none()
+            && !run.stdout.raw_capture_truncated()
+            && crate::runtime_adapter::vibe::final_assistant_text(run.stdout_bytes()).is_ok()
             && external_safety_verified(run, runtime);
     }
     run.publishable
@@ -2391,6 +2598,23 @@ pub(super) fn external_usage_for_runtime(
         let input_tokens = usize::try_from(input).ok()?;
         let output_tokens = usize::try_from(output).ok()?;
         let total_tokens = usize::try_from(total).ok()?;
+        if input_tokens.checked_add(output_tokens) != Some(total_tokens) {
+            return None;
+        }
+        Some(Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        })
+    } else if runtime == SupervisorRuntime::Vibe {
+        // Only the parent-held export capture is spend evidence. Vibe stdout is
+        // never parsed for Codex-shaped counters, and the export leaf is not
+        // re-read after staging cleanup. `cached_input_tokens` is already a
+        // subset of `input_tokens`, so it is never added a second time.
+        let (captured, _) = run.vibe_usage(command)?;
+        let input_tokens = usize::try_from(captured.input_tokens).ok()?;
+        let output_tokens = usize::try_from(captured.output_tokens).ok()?;
+        let total_tokens = usize::try_from(captured.total_tokens).ok()?;
         if input_tokens.checked_add(output_tokens) != Some(total_tokens) {
             return None;
         }
@@ -2833,6 +3057,7 @@ pub(super) fn command_record_from_external_for_runtime(
         sandbox_denials: sandbox_denials_for_report(run.sandbox_denials()),
         environment_preflight_results: run.environment_preflight_results().to_vec(),
         environment_failures: sanitized_environment_failures(run.environment_failures().to_vec()),
+        capacity_retry_recovered: None,
         error: run.error.clone(),
         grok_stream_usage_evidence: run.grok_stream_usage_evidence.clone(),
         grok_acp_parent_evidence: run.grok_acp_parent_evidence.clone(),
@@ -2841,6 +3066,7 @@ pub(super) fn command_record_from_external_for_runtime(
             run, command, runtime,
         )),
         fixed_version_probe_evidence: run.fixed_version_probe_evidence().cloned(),
+        journal_record: None,
     }
 }
 
@@ -2899,6 +3125,7 @@ pub(super) fn aggregate_environment_failures(
 ) -> Vec<EnvironmentFailure> {
     let failures = command_records
         .iter()
+        .filter(|record| !capacity_rejection_was_recovered(record))
         .flat_map(|record| record.environment_failures.iter())
         .chain(
             reports
@@ -2940,6 +3167,17 @@ pub(super) fn aggregate_environment_failures(
         .cloned()
         .collect::<Vec<_>>();
     sanitized_environment_failures(failures)
+}
+
+/// Resolution is produced from live supervisor custody, never child reports.
+/// Keep even a marked record fatal if it carries another failure or safety fault.
+fn capacity_rejection_was_recovered(record: &CommandRunRecord) -> bool {
+    record.capacity_retry_recovered.is_some()
+        && record.exit_code == Some(2)
+        && !record.timed_out
+        && record.sandbox_denials.is_empty()
+        && record.environment_failures.len() == 1
+        && record.environment_failures[0].category == EnvironmentFailureCategory::NetworkUnavailable
 }
 
 fn serializable_external_command(

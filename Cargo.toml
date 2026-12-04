@@ -4,14 +4,14 @@ resolver = "2"
 default-members = ["."]
 
 [package]
-name = "multi-agent-coding-orchestrator"
+name = "multi-agent-runtime-system"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Local-first multi-agent coding orchestrator"
+description = "Local-first multi-agent runtime system"
 license = "AGPL-3.0-or-later"
 readme = "README.md"
-documentation = "https://docs.rs/multi-agent-coding-orchestrator"
+documentation = "https://docs.rs/multi-agent-runtime-system"
 repository = "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator"
 keywords = ["orchestration", "agents", "git", "worktree", "cli"]
 categories = ["command-line-utilities", "development-tools"]
@@ -23,11 +23,15 @@ exclude = [
     ".maco-cache/**",
     "AGENTS.md",
 ]
-default-run = "maco"
+default-run = "mars"
 autobenches = false
 
 [[bin]]
-name = "multi-agent-coding-orchestrator"
+name = "mars"
+path = "src/bin/mars.rs"
+
+[[bin]]
+name = "multi-agent-runtime-system"
 path = "src/main.rs"
 
 [[bin]]
@@ -55,7 +59,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-url = "2.5.8"
+url = "2.5.9"
 [target.'cfg(target_os = "linux")'.dependencies]
 coding_agent_manager_lib = { path = "account-manager/core", package = "coding-agent-manager", version = "0.1.0", default-features = false }
 

@@ -1,0 +1,545 @@
+{
+  "producer_commit": "ab7457f0a2f0339bb63a362670eac339134800f4",
+  "capabilities": {
+    "start": "operator_task_or_bound_public_github_issue_immutable_snapshot",
+    "cancel": "stop_only_this_run_unit_and_its_cgroup",
+    "questions": "authenticated_preclaim_planning_clarifications_only",
+    "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+    "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+    "answer_verification": "native_typed_existing_file_contracts_required",
+    "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+    "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+    "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+    "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+    "publication": false
+  },
+  "status": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "active",
+      "attempt": 1,
+      "exec_main_code": "1",
+      "exec_main_status": "0",
+      "freshness": "refreshed",
+      "kind": "task",
+      "maco": {
+        "available": true,
+        "final_report_exists": true,
+        "lifecycle": "finalized",
+        "runtime": "codex",
+        "source_report_success": true
+      },
+      "maco_observed_at": 1796024248.7226646,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024248.722087,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "service_result": "success",
+      "state": "exited",
+      "sub_state": "exited",
+      "submission_exit_code": 0,
+      "terminal": true,
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "preview": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "apply_available": true,
+      "apply_reason": "native_validation_pending_before_mutation",
+      "assignment_id": "worker-1",
+      "candidate_binding": {
+        "agent_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "agent_id": "worker-1",
+        "diff_oid": "cccccccccccccccccccccccccccccccccccccccc",
+        "merge_base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "primary_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "version": 1
+      },
+      "candidate_validation_status": "pending",
+      "capabilities": {
+        "apply": "requires_reviewed_direct_worker_and_native_candidate_validation",
+        "apply_branch_configured": true,
+        "correction": "requires_live_grok_acp_worker_and_native_evidence",
+        "hitl_decision": false,
+        "pending_questions": false,
+        "publication": false,
+        "validation_policy_configured": true
+      },
+      "changed_paths": ["src/lib.rs"],
+      "diff": "diff --git a/src/lib.rs b/src/lib.rs\n-old\n+new\n",
+      "diff_truncated": false,
+      "native_readiness": {
+        "blockers": [],
+        "status": "safe"
+      },
+      "native_validation_binding_status": "not_required",
+      "native_validation_evidence_status": "skipped",
+      "native_validation_status": "skipped",
+      "preview_id": "p-82ecf5f1d8e5c9edd641d048769bb2be725bf363492759d05295976ec2950b7d",
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "source_binding": {
+        "agent_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "agent_id": "worker-1",
+        "diff_oid": "cccccccccccccccccccccccccccccccccccccccc",
+        "merge_base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "primary_head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "version": 1
+      },
+      "source_diff": {
+        "available": true,
+        "reason": "exact_source_binding_matches_candidate",
+        "text": "diff --git a/src/lib.rs b/src/lib.rs\n-old\n+new\n",
+        "truncated": false
+      },
+      "source_matches_candidate": true,
+      "source_review_eligible": true,
+      "validation_facts": [
+        {
+          "command_sha256": "77d6addd22fc323fed07b97df3be05095cf4766a3b570ace8ca953bc4fe7b01f",
+          "journal_bound": true,
+          "journal_sha256": "3b5615ceb05de606de443debe54ff258dddf0b78126be66b942c405227b02f19",
+          "name": "unit",
+          "status": "historical_success",
+          "validates_candidate": false
+        }
+      ]
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "apply": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "applied": true,
+      "attempt_id": "attempt-292de84f53dd4184b8824544d6eb46f9",
+      "candidate_validation_status": "passed",
+      "command_exit_code": 0,
+      "native_status": "applied",
+      "preview_id": "p-82ecf5f1d8e5c9edd641d048769bb2be725bf363492759d05295976ec2950b7d",
+      "receipt": "attempt-292de84f53dd4184b8824544d6eb46f9.receipt.json",
+      "review_binding_status": "matched",
+      "review_bound": true,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "state": "observed"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "review": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "active",
+      "attempt": 1,
+      "exec_main_code": "0",
+      "exec_main_status": "0",
+      "freshness": "refreshed",
+      "kind": "review",
+      "maco": {
+        "available": false,
+        "command_exit_code": 1
+      },
+      "maco_observed_at": 1796024261.855025,
+      "native_run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
+      "observed_at": 1796024256.3635495,
+      "run_id": "wb-5e6a9e44e6274391a9101704cffec7de",
+      "service_result": "success",
+      "state": "running",
+      "sub_state": "running",
+      "submission_exit_code": 0,
+      "terminal": false,
+      "unit": "maco-workbench-5e6a9e44e6274391a9101704cffec7de-1.service"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "integrity_stop": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "failed",
+      "attempt": 1,
+      "exec_main_code": "1",
+      "exec_main_status": "1",
+      "freshness": "refreshed",
+      "kind": "task",
+      "maco": {
+        "available": true,
+        "final_report_exists": false,
+        "lifecycle": "interrupted",
+        "runtime": null,
+        "source_report_success": null
+      },
+      "maco_observed_at": 1796024261.8582172,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024261.8578947,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "service_result": "exit-code",
+      "state": "failed",
+      "sub_state": "failed",
+      "submission_exit_code": 0,
+      "terminal": true,
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "retry_denied": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "error": {
+      "code": "retry_unavailable",
+      "message": "Only terminal runs with a MACO resumable finalization checkpoint can retry."
+    },
+    "ok": false,
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "resumable_status": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "failed",
+      "attempt": 1,
+      "exec_main_code": "1",
+      "exec_main_status": "1",
+      "freshness": "refreshed",
+      "kind": "task",
+      "maco": {
+        "available": true,
+        "final_report_exists": false,
+        "lifecycle": "resumable",
+        "runtime": null,
+        "source_report_success": null
+      },
+      "maco_observed_at": 1796024263.3777251,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024262.2588243,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "service_result": "exit-code",
+      "state": "failed",
+      "sub_state": "failed",
+      "submission_exit_code": 0,
+      "terminal": true,
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-1.service"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "retry": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "active",
+      "attempt": 2,
+      "exec_main_code": "0",
+      "exec_main_status": "0",
+      "freshness": "refreshed",
+      "kind": "task",
+      "maco": {
+        "available": true,
+        "final_report_exists": false,
+        "lifecycle": "resumable",
+        "runtime": null,
+        "source_report_success": null
+      },
+      "maco_observed_at": 1796024263.7310624,
+      "native_run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "observed_at": 1796024263.5033338,
+      "run_id": "wb-8303dde8cca24fe39fdd8256d9c99803",
+      "service_result": "success",
+      "state": "running",
+      "sub_state": "running",
+      "submission_exit_code": 0,
+      "terminal": false,
+      "unit": "maco-workbench-8303dde8cca24fe39fdd8256d9c99803-2.service"
+    },
+    "service_id": "s-3428d8ec7b46d1731d83fe5eec1ea6ebc5b7240038b6b997cc7c6cf5e684829d",
+    "version": 1
+  },
+  "planning_status": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "failed",
+      "attempt": 1,
+      "exec_main_code": "1",
+      "exec_main_status": "1",
+      "freshness": "refreshed",
+      "kind": "task",
+      "maco": {
+        "available": true,
+        "final_report_exists": true,
+        "lifecycle": "finalized",
+        "runtime": "codex",
+        "source_report_success": false
+      },
+      "maco_observed_at": 1796024263.8417356,
+      "native_run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+      "observed_at": 1796024263.8410363,
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+      "service_result": "exit-code",
+      "state": "failed",
+      "sub_state": "failed",
+      "submission_exit_code": 0,
+      "terminal": true,
+      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-1.service"
+    },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
+    "version": 1
+  },
+  "questions": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "available": true,
+      "native_agent_questions_available": false,
+      "questions": [
+        {
+          "kind": "planning_clarification",
+          "native_run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+          "observations": [
+            {
+              "assignment_id": "plan-1",
+              "message": "pre-claim viability parked 'plan-1': verdict=park, limited_scope=no, clear_verification_path=yes, autonomously_completable=yes; reason: deterministic viability dimensions: limited_scope=no, clear_verification_path=yes, autonomously_completable=yes",
+              "paths": ["src/lib.rs"]
+            }
+          ],
+          "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate.",
+          "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5"
+        }
+      ],
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09"
+    },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
+    "version": 1
+  },
+  "answer_request": {
+    "command": "answer",
+    "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+    "request_id": "fixture-answer",
+    "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5",
+    "answer": {
+      "confirmed": true,
+      "paths": ["src/lib.rs", "tests/test_parser.py"],
+      "verification_target": "tests/test_parser.py",
+      "task": "Fix the bounded parser regression"
+    }
+  },
+  "answer": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "active",
+      "admission": "native_maco_gates_no_acceptance_inferred",
+      "answer_recorded": true,
+      "attempt": 2,
+      "exec_main_code": "0",
+      "exec_main_status": "0",
+      "freshness": "refreshed",
+      "kind": "planning_clarification",
+      "maco": {
+        "available": false,
+        "command_exit_code": 1
+      },
+      "maco_observed_at": 1796024264.1970801,
+      "native_run_id": "wb-9f6d7e654cbc4d4cb2ee525cff26e950",
+      "observed_at": 1796024264.0387163,
+      "outcome": "new_attempt_observation",
+      "question_id": "pq-32310e85d0e33f2027924a08840b9ea6720d9b0e68a8d738fccb76647ed77bf5",
+      "run_id": "wb-208ed2b87b78454f9d865c3bb9d87e09",
+      "service_result": "success",
+      "state": "running",
+      "sub_state": "running",
+      "submission_exit_code": 0,
+      "terminal": false,
+      "unit": "maco-workbench-208ed2b87b78454f9d865c3bb9d87e09-2.service"
+    },
+    "service_id": "s-be55e7517ceb76e5f309f1ea15572374915b01660abe03e27297686127e1167c",
+    "version": 1
+  },
+  "issue_status": {
+    "capabilities": {
+      "answer": "confirmed_scoped_planning_new_attempt_normal_native_admission",
+      "answer_verification": "native_typed_existing_file_contracts_required",
+      "apply": "exact_stored_preview_trusted_policy_native_candidate_validation_direct_worker_only",
+      "cancel": "stop_only_this_run_unit_and_its_cgroup",
+      "correction": "native_steer_grok_acp_exact_live_worker_evidence_required",
+      "preview": "native_candidate_diff_historical_facts_and_pending_validation",
+      "publication": false,
+      "questions": "authenticated_preclaim_planning_clarifications_only",
+      "retry": "authenticated_safe_finalization_only_not_worker_reexecution",
+      "review": "evidence_only_reaudit_of_authenticated_source_assignment",
+      "start": "operator_task_or_bound_public_github_issue_immutable_snapshot"
+    },
+    "ok": true,
+    "result": {
+      "active_state": "active",
+      "attempt": 1,
+      "exec_main_code": "0",
+      "exec_main_status": "0",
+      "freshness": "refreshed",
+      "issue": {
+        "id": 1234,
+        "number": 43,
+        "repository": "example/project",
+        "sha256": "69d26e990e9b47599f59fcc386c325b7322bfee0db9af084817641a7a6051c7a",
+        "updated_at": "2026-11-30T00:00:00Z",
+        "url": "https://github.com/example/project/issues/43"
+      },
+      "kind": "issue",
+      "maco": {
+        "available": false,
+        "command_exit_code": 1
+      },
+      "maco_observed_at": 1796024264.3107536,
+      "native_run_id": "wb-d125513466754a7b9f6955e16bbdb240",
+      "observed_at": 1796024264.2051282,
+      "run_id": "wb-d125513466754a7b9f6955e16bbdb240",
+      "service_result": "success",
+      "state": "running",
+      "sub_state": "running",
+      "submission_exit_code": 0,
+      "terminal": false,
+      "unit": "maco-workbench-d125513466754a7b9f6955e16bbdb240-1.service"
+    },
+    "service_id": "s-8d7e142be82b1162c4f333ed57f248731af68d48612e194136f9a26e6453fab6",
+    "version": 1
+  }
+}

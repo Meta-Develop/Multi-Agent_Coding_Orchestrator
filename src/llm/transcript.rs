@@ -302,15 +302,11 @@ fn redact_secret_assignment_line(line: &str) -> LineRedaction {
 }
 
 fn find_assignment_delimiter(line: &str) -> Option<(usize, &'static str)> {
-    let equals = line.find('=');
-    let colon = line.find(':');
-
-    match (equals, colon) {
-        (Some(eq), Some(col)) if eq < col => Some((eq, "=")),
-        (Some(_), Some(col)) => Some((col, ":")),
-        (Some(eq), None) => Some((eq, "=")),
-        (None, Some(col)) => Some((col, ":")),
-        (None, None) => None,
+    let index = line.find(['=', ':'])?;
+    if line.as_bytes()[index] == b'=' {
+        Some((index, "="))
+    } else {
+        Some((index, ":"))
     }
 }
 
@@ -443,5 +439,19 @@ mod tests {
         let rule_debug = format!("{rule:?}");
         assert!(!rule_debug.contains(placeholder));
         assert!(rule_debug.contains("<redacted:fixture>"));
+    }
+
+    #[test]
+    fn single_pass_assignment_scan_preserves_repeated_colon_links() {
+        assert_eq!(find_assignment_delimiter("a:b=c"), Some((1, ":")));
+        assert_eq!(find_assignment_delimiter("a=b:c"), Some((1, "=")));
+        assert_eq!(find_assignment_delimiter("a:b"), Some((1, ":")));
+        assert_eq!(find_assignment_delimiter("a=b"), Some((1, "=")));
+        assert_eq!(find_assignment_delimiter("plain"), None);
+
+        let repeated = "[https://x.test](x)".repeat(6_000);
+        let redacted = Redactor::new().redact(&repeated);
+        assert_eq!(redacted.text, repeated);
+        assert_eq!(redacted.summary.total_replacements, 0);
     }
 }

@@ -12,10 +12,12 @@ use super::{
 use crate::{
     artifacts::{
         repository_auth_writer,
-        state_auth::{sha256_hex, AuthenticationDomain},
+        state_auth::{sha256_hex, AuthenticationDomain, RepositoryAuthenticator},
     },
     orchestrator::RunId,
-    state_journal::{AuthenticatedStateJournal, CheckpointJournalSpec, JournalSpec},
+    state_journal::{
+        AuthenticatedStateJournal, CheckpointJournalSpec, JournalSpec, MigratedJournalRecord,
+    },
 };
 use anyhow::{bail, Context, Result};
 use git2::Oid;
@@ -25,7 +27,7 @@ use std::{collections::BTreeSet, path::Path};
 const FORMAT_VERSION: u32 = 1;
 const KEY_DOMAIN: &[u8] = b"MACO\0github-pr-repair-attempt-key\0v1\0";
 
-enum RepairAttemptJournalSpec {}
+pub(crate) enum RepairAttemptJournalSpec {}
 
 impl JournalSpec for RepairAttemptJournalSpec {
     const FORMAT_VERSION: u32 = FORMAT_VERSION;
@@ -42,7 +44,7 @@ impl JournalSpec for RepairAttemptJournalSpec {
     // Reuse the authenticated checkpoint envelope's established size bounds;
     // replay additionally validates every fixed reservation field.
     const MAX_RECORDS: usize = MAX_REVIEW_LOOP_ATTEMPTS;
-    const MAX_RECORD_BYTES: u64 = <CheckpointJournalSpec as JournalSpec>::MAX_RECORD_BYTES;
+    const MAX_RECORD_BYTES: u64 = crate::state_journal::STANDARD_JOURNAL_RECORD_BYTES;
     const MAX_TOTAL_BYTES: u64 = Self::MAX_RECORD_BYTES * Self::MAX_RECORDS as u64;
     const MAX_PHASE_BYTES: usize = <CheckpointJournalSpec as JournalSpec>::MAX_PHASE_BYTES;
     const MAX_SUBJECT_BYTES: usize = <CheckpointJournalSpec as JournalSpec>::MAX_SUBJECT_BYTES;
@@ -51,6 +53,101 @@ impl JournalSpec for RepairAttemptJournalSpec {
 }
 
 type RepairAttemptJournal = AuthenticatedStateJournal<RepairAttemptJournalSpec>;
+
+pub(crate) fn migration_export(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+) -> Result<Vec<MigratedJournalRecord>> {
+    let records = RepairAttemptJournal::migration_export(authenticator, instance)?;
+    validate_migration_records(instance, &records)?;
+    Ok(records)
+}
+
+pub(crate) fn migration_import(
+    authenticator: RepositoryAuthenticator,
+    instance: &str,
+    records: &[MigratedJournalRecord],
+) -> Result<()> {
+    validate_migration_records(instance, records)?;
+    RepairAttemptJournal::migration_import(authenticator, instance, records)
+}
+
+fn validate_migration_records(instance: &str, records: &[MigratedJournalRecord]) -> Result<()> {
+    if records.is_empty() || records.len() > RepairAttemptJournalSpec::MAX_RECORDS {
+        bail!("repair-attempt migration has an invalid record count");
+    }
+    let first: ReservedAttempt = serde_json::from_value(
+        records
+            .first()
+            .context("repair-attempt migration has no records")?
+            .payload
+            .clone(),
+    )?;
+    if !validate_provider_repository_id(&first.provider_repository_id)
+        || first.pr_number == 0
+        || instance_id(&first.provider_repository_id, first.pr_number)? != instance
+    {
+        bail!("repair-attempt migration has a different logical PR identity");
+    }
+    replay_reservation_values(
+        records.iter().map(|record| {
+            (
+                record.phase.as_str(),
+                record.subject.as_deref(),
+                &record.payload,
+            )
+        }),
+        &first.provider_repository_id,
+        first.pr_number,
+    )
+    .map(|_| ())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<std::path::PathBuf> {
+    let repository_id = format!("node:sha256:{}", sha256_hex(b"repair-migration"));
+    let instance = instance_id(&repository_id, 42)?;
+    let event = ReservedAttempt {
+        version: FORMAT_VERSION,
+        provider_repository_id: repository_id,
+        pr_number: 42,
+        attempt_number: 1,
+        inbox_run_id: "repair-migration".into(),
+        item_index: 1,
+        source_snapshot_sha256: "1".repeat(64),
+        head_oid: "a".repeat(40),
+        base_oid: "b".repeat(40),
+        raw_policy_sha256: "2".repeat(64),
+        policy_sha256: "3".repeat(64),
+        policy_max_attempts: 1,
+    };
+    let mut journal = RepairAttemptJournal::open_or_initialize(
+        repository_auth_writer(repo)?.into_authenticator()?,
+        &instance,
+    )?;
+    journal.append("attempt_reserved", None, &event)?;
+    Ok(journal
+        .root()
+        .path()
+        .join(instance)
+        .join("00000000000000000001.json"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn verify_migration_test_history(repo: &Path) -> Result<()> {
+    let instance = instance_id(
+        &format!("node:sha256:{}", sha256_hex(b"repair-migration")),
+        42,
+    )?;
+    let records = migration_export(
+        crate::artifacts::repository_authenticator_key_only(repo)?,
+        &instance,
+    )?;
+    if records.len() != 1 {
+        bail!("repair migration lost its spent reservation");
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -136,12 +233,30 @@ fn replay_reservations(
     provider_repository_id: &str,
     pr_number: u64,
 ) -> Result<BTreeSet<String>> {
+    replay_reservation_values(
+        journal.records().iter().map(|record| {
+            (
+                record.phase.as_str(),
+                record.subject.as_deref(),
+                &record.payload,
+            )
+        }),
+        provider_repository_id,
+        pr_number,
+    )
+}
+
+fn replay_reservation_values<'a>(
+    records: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a serde_json::Value)>,
+    provider_repository_id: &str,
+    pr_number: u64,
+) -> Result<BTreeSet<String>> {
     let mut seen = BTreeSet::new();
-    for (zero_index, record) in journal.records().iter().enumerate() {
-        if record.phase != "attempt_reserved" || record.subject.is_some() {
+    for (zero_index, (phase, subject, payload)) in records.into_iter().enumerate() {
+        if phase != "attempt_reserved" || subject.is_some() {
             bail!("authenticated PR repair journal contains an unknown event");
         }
-        let event: ReservedAttempt = serde_json::from_value(record.payload.clone())
+        let event: ReservedAttempt = serde_json::from_value(payload.clone())
             .context("authenticated PR repair reservation is malformed")?;
         let expected_attempt = zero_index
             .checked_add(1)

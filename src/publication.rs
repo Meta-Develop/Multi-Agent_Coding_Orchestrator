@@ -1879,6 +1879,7 @@ impl GhCommandContext {
         label: &str,
         operation: &AuthenticatedGithubOperation,
     ) -> Result<merge::RequiredCommandOutput> {
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private gh runtime changed before authenticated PR operation")?;
@@ -1910,6 +1911,7 @@ impl GhCommandContext {
         self.runtime_directory
             .verify_identity()
             .context("private gh runtime changed during authenticated PR operation")?;
+        self.state_binding.verify()?;
         verify_private_config_files(&self.config_files)?;
         let mut output = output;
         redact_private_bytes(&mut output.stdout, &self.token.bytes);
@@ -1947,6 +1949,7 @@ impl GhCommandContext {
             self.runtime_directory
                 .verify_identity()
                 .context("private gh runtime changed before coordination journal operation")?;
+            self.state_binding.verify()?;
             verify_private_config_files(&self.config_files)?;
             validate_gh_environment(&self.environment, self.runtime_directory.path())?;
             let output = merge::run_required_network_direct(
@@ -1974,6 +1977,7 @@ impl GhCommandContext {
             self.runtime_directory
                 .verify_identity()
                 .context("private gh runtime changed during coordination journal operation")?;
+            self.state_binding.verify()?;
             verify_private_config_files(&self.config_files)?;
             if let Some(binding) = &actor_binding {
                 verify_private_config_files(std::slice::from_ref(&binding.source_config)).context(
@@ -3550,6 +3554,7 @@ struct PublicationGitContext {
     token: Option<PrivateNetworkToken>,
     operation: PublicationGitOperation,
     object_seal: Option<PrivateObjectClosureSeal>,
+    state_binding: crate::repository_state::ConfinementStateBinding,
 }
 
 struct GhCommandContext {
@@ -3560,6 +3565,7 @@ struct GhCommandContext {
     repository: GithubRepositoryIdentity,
     token: PrivateNetworkToken,
     source_config_path: PathBuf,
+    state_binding: crate::repository_state::ConfinementStateBinding,
 }
 
 type PublicationGitContextSetup = (
@@ -3568,6 +3574,7 @@ type PublicationGitContextSetup = (
     Vec<PrivateConfigFileIdentity>,
     Option<PrivateNetworkToken>,
     Option<PrivateObjectClosureSeal>,
+    crate::repository_state::ConfinementStateBinding,
 );
 
 type GhCommandContextSetup = (
@@ -3576,6 +3583,7 @@ type GhCommandContextSetup = (
     Vec<PrivateConfigFileIdentity>,
     PrivateNetworkToken,
     PathBuf,
+    crate::repository_state::ConfinementStateBinding,
 );
 
 struct ApprovedGithubActorBinding {

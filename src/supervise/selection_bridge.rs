@@ -197,6 +197,9 @@ pub(super) fn bind_test_selector_triple_catalog(
         .models
         .into_iter()
         .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+        .filter(|prior| {
+            crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+        })
         .map(|prior| prior.model)
         .collect::<BTreeSet<_>>();
     slugs.insert(TEST_SELECTOR_TRIPLE_RUNNER_UP_MODEL.to_string());
@@ -1037,9 +1040,84 @@ pub(super) fn initialize_supervisor_selection_with_shapes(
     assessment: Option<&TaskRoutingAssessment>,
     assignment_shapes: &AssignmentSelectionShapes,
 ) -> Result<SupervisorSelectionResolution> {
+    initialize_supervisor_selection_with_task_binding(
+        plan,
+        runtime,
+        catalog,
+        admission,
+        advertised,
+        resolved_objective_profile,
+        quota,
+        history,
+        account_observations,
+        assessment,
+        AssessmentTaskBinding::CurrentPlanTask,
+        assignment_shapes,
+    )
+}
+
+/// Selection entry for an evidence-only re-audit. The copied source assessment
+/// is authenticated against the finalized source run before candidate
+/// evaluation; only that authenticated evidence-only case may supply the
+/// assessed routing dimensions for the rewritten re-audit task.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn initialize_supervisor_selection_with_authenticated_reaudit(
+    plan: &mut SupervisorPlan,
+    runtime: SupervisorRuntime,
+    catalog: &RuntimeModelCatalog,
+    admission: &SupervisorAdmissionPolicyInput,
+    advertised: &AdvertisedCatalogSet,
+    resolved_objective_profile: Option<&ResolvedObjectiveProfile>,
+    quota: SupervisorQuotaSelectionInput<'_>,
+    history: Option<&FrozenOutcomeHistory>,
+    account_observations: &[(SupervisorRuntime, AccountObserveResult)],
+    repo: &Path,
+    operation: &EvidenceOnlyReauditPlan,
+    assessment: Option<&TaskRoutingAssessment>,
+    assignment_shapes: &AssignmentSelectionShapes,
+) -> Result<SupervisorSelectionResolution> {
+    let frozen_policy = crate::selection::routing_policy::current_routing_policy();
+    let assessment = authenticated_reaudit_assessment(
+        repo,
+        plan,
+        operation,
+        assessment,
+        frozen_policy.as_ref(),
+    )?;
+    initialize_supervisor_selection_with_task_binding(
+        plan,
+        runtime,
+        catalog,
+        admission,
+        advertised,
+        resolved_objective_profile,
+        quota,
+        history,
+        account_observations,
+        assessment,
+        AssessmentTaskBinding::AuthenticatedReauditSource,
+        assignment_shapes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_supervisor_selection_with_task_binding(
+    plan: &mut SupervisorPlan,
+    runtime: SupervisorRuntime,
+    catalog: &RuntimeModelCatalog,
+    admission: &SupervisorAdmissionPolicyInput,
+    advertised: &AdvertisedCatalogSet,
+    resolved_objective_profile: Option<&ResolvedObjectiveProfile>,
+    quota: SupervisorQuotaSelectionInput<'_>,
+    history: Option<&FrozenOutcomeHistory>,
+    account_observations: &[(SupervisorRuntime, AccountObserveResult)],
+    assessment: Option<&TaskRoutingAssessment>,
+    task_binding: AssessmentTaskBinding,
+    assignment_shapes: &AssignmentSelectionShapes,
+) -> Result<SupervisorSelectionResolution> {
     let frozen_policy = crate::selection::routing_policy::current_routing_policy();
     let routing_features =
-        routing_features_with_assessment(plan, assessment, frozen_policy.as_ref())?;
+        routing_features_with_task_binding(plan, assessment, frozen_policy.as_ref(), task_binding)?;
     if runtime == SupervisorRuntime::Fake {
         return Ok(SupervisorSelectionResolution {
             mode: SupervisorSelectionMode::LegacyFake,
@@ -1177,6 +1255,13 @@ pub(super) fn initialize_supervisor_selection_with_shapes(
                 } else {
                     account_selection_catalogs(account_observations, &input.task, &input.priors)?
                 };
+                append_vibe_worker_catalog(
+                    &mut input.catalogs,
+                    role,
+                    input.debug_override.as_ref(),
+                    &input.task,
+                    &input.priors,
+                )?;
             }
             selection_preflight::apply_frozen_quota(
                 &mut input,
@@ -1205,8 +1290,12 @@ pub(super) fn initialize_supervisor_selection_with_shapes(
             }
         }
     }
-    let report =
+    let mut report =
         selection_preflight::evaluate_supervisor_selection_preflight(plan, runtime, frozen_inputs)?;
+    selection_preflight::annotate_current_catalog_version(
+        &mut report,
+        crate::codex_catalog::current_trusted_version().as_deref(),
+    );
     let mut decisions = Vec::with_capacity(roles.len());
     for diagnostic in &report.diagnostics {
         if diagnostic.lens_id.is_some() {
@@ -1641,7 +1730,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                 })
                 .unwrap_or_default();
         }
-        let constructed = if state.account_observations.is_empty() {
+        let mut constructed = if state.account_observations.is_empty() {
             constructed_selection_catalogs(
                 runtime,
                 catalog,
@@ -1653,6 +1742,29 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         } else {
             account_selection_catalogs(&state.account_observations, &input.task, &input.priors)?
         };
+        let constructed_count = constructed.len();
+        append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
+        if constructed.len() != constructed_count {
+            let primary_pool = input
+                .pools
+                .iter()
+                .find(|pool| pool.runtime == runtime_name(runtime))
+                .cloned()
+                .context("automatic selector replay has no primary admission pool")?;
+            for pool in pools_for_constructed_catalogs(
+                &constructed[constructed_count..],
+                runtime_name(runtime),
+                primary_pool,
+            ) {
+                if !input
+                    .pools
+                    .iter()
+                    .any(|existing| existing.runtime == pool.runtime)
+                {
+                    input.pools.push(pool);
+                }
+            }
+        }
         input.constraints.allowed_runtimes = constructed
             .iter()
             .map(|runtime_catalog| runtime_catalog.runtime.clone())
@@ -2012,7 +2124,7 @@ pub(super) fn frozen_review_account_binding(
                 .map(|binding| binding.to_selected_binding()),
             SupervisorRuntime::Cursor => authority::cursor_run_account_binding(run)
                 .map(|binding| binding.to_selected_binding()),
-            SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
+            SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
         };
     binding
         .map(Some)
@@ -2387,10 +2499,43 @@ pub(super) fn routing_features_with_assessment(
     assessment: Option<&TaskRoutingAssessment>,
     frozen: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
 ) -> Result<crate::selection::routing_policy::TaskRoutingFeatures> {
+    routing_features_with_task_binding(
+        plan,
+        assessment,
+        frozen,
+        AssessmentTaskBinding::CurrentPlanTask,
+    )
+}
+
+/// How an assessment's declared task must relate to the current plan before
+/// its assessed dimensions may be used for selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AssessmentTaskBinding {
+    /// The declaration's declared_task must equal the current plan task.
+    CurrentPlanTask,
+    /// Authenticated evidence-only re-audit: the plan task is a rewritten
+    /// label of the audited source assignment, so only the frozen-policy
+    /// validation applies after the source-run authentication.
+    AuthenticatedReauditSource,
+}
+
+pub(super) fn routing_features_with_task_binding(
+    plan: &SupervisorPlan,
+    assessment: Option<&TaskRoutingAssessment>,
+    frozen: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
+    task_binding: AssessmentTaskBinding,
+) -> Result<crate::selection::routing_policy::TaskRoutingFeatures> {
     let mut features = routing_features_from_plan(plan);
     if let Some(assessment) = assessment {
         let frozen = frozen.context("task assessment requires its frozen routing policy")?;
-        assessment.validate_for_task(frozen, &plan.task)?;
+        match task_binding {
+            AssessmentTaskBinding::CurrentPlanTask => {
+                assessment.validate_for_task(frozen, &plan.task)?;
+            }
+            AssessmentTaskBinding::AuthenticatedReauditSource => {
+                assessment.validate(frozen)?;
+            }
+        }
         features.complexity = assessment.features.complexity;
         features.risk = assessment.features.risk;
         features.horizon = assessment.features.horizon;
@@ -2401,6 +2546,39 @@ pub(super) fn routing_features_with_assessment(
         );
     }
     Ok(features)
+}
+
+/// Authenticate the copied source assessment of an evidence-only re-audit
+/// against its finalized source run before selection may use it. A source
+/// plan without an assessment stays unassessed: the selector keeps refusing
+/// unknown risk instead of inferring one. An assessment that fails the
+/// frozen policy or differs from the authenticated source run's assessment
+/// is refused before candidate evaluation.
+pub(super) fn authenticated_reaudit_assessment<'a>(
+    repo: &Path,
+    plan: &SupervisorPlan,
+    operation: &EvidenceOnlyReauditPlan,
+    assessment: Option<&'a TaskRoutingAssessment>,
+    frozen: Option<&crate::selection::routing_policy::FrozenRoutingPolicy>,
+) -> Result<Option<&'a TaskRoutingAssessment>> {
+    let assessment = match assessment {
+        Some(assessment) => assessment,
+        None => return Ok(None),
+    };
+    let frozen = frozen.context("task assessment requires its frozen routing policy")?;
+    assessment.validate(frozen)?;
+    let assignment = plan
+        .assignments
+        .iter()
+        .find(|assignment| assignment.id == operation.assignment_id)
+        .context("evidence-only re-audit plan lost its audited assignment")?;
+    super::plan_api::verify_evidence_only_reaudit_source(
+        repo,
+        operation,
+        assignment,
+        Some(assessment),
+    )?;
+    Ok(Some(assessment))
 }
 
 pub(super) fn task_profile_with_assessment(
@@ -2871,7 +3049,7 @@ fn selection_input_for_role_with_assessment(
         .map(|snapshot| snapshot.outcomes_for(&task))
         .unwrap_or_default();
     let runtime_name = runtime_name(runtime);
-    let catalogs = constructed_selection_catalogs(
+    let mut catalogs = constructed_selection_catalogs(
         runtime,
         catalog,
         advertised,
@@ -2879,6 +3057,10 @@ fn selection_input_for_role_with_assessment(
         &priors,
         account_observation,
     )?;
+    // Account catalogs are combined before adding operator-declared lanes.
+    if account_observation.is_none() {
+        append_vibe_worker_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+    }
     let profile = priors
         .objective_profiles
         .first()
@@ -2993,6 +3175,13 @@ fn selection_input_for_role_with_assessment_and_accounts(
     let mut input = combined.context("account catalog set is empty")?;
     let account_catalog_count = input.catalogs.len();
     append_deepseek_research_catalog(&mut input.catalogs, &input.task, &input.priors)?;
+    append_vibe_worker_catalog(
+        &mut input.catalogs,
+        args.role,
+        args.debug_override.as_ref(),
+        &input.task,
+        &input.priors,
+    )?;
     if input.catalogs.len() != account_catalog_count {
         let primary_pool = input
             .pools
@@ -3005,7 +3194,11 @@ fn selection_input_for_role_with_assessment_and_accounts(
             runtime_name(args.runtime),
             primary_pool,
         ));
-        input.constraints.allowed_runtimes.insert("deepseek".into());
+        input.constraints.allowed_runtimes.extend(
+            input.catalogs[account_catalog_count..]
+                .iter()
+                .map(|catalog| catalog.runtime.clone()),
+        );
     }
     if let Some(quota_context) = args.quota_context {
         apply_live_quota_selection_input(
@@ -3266,6 +3459,113 @@ fn append_deepseek_research_catalog(
     Ok(())
 }
 
+/// Vibe is a non-delegating terminal Worker lane. Its operator-declared menu
+/// requires a frozen bound executable and operator prior rows. With both, its
+/// models are automatic Worker candidates ranked by the ordinary selector; an
+/// explicit Worker override for another runtime keeps Vibe out.
+fn append_vibe_worker_catalog(
+    catalogs: &mut Vec<RuntimeCatalog>,
+    role: AgentRole,
+    debug_override: Option<&DebugOverride>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<()> {
+    if role != AgentRole::Worker
+        || debug_override.is_some_and(|request| request.candidate.runtime != "vibe")
+        || task.authority_role != AuthorityRole::TerminalLeaf
+        || catalogs.iter().any(|catalog| catalog.runtime == "vibe")
+    {
+        return Ok(());
+    }
+    let Some(program) = super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe)
+    else {
+        return Ok(());
+    };
+    super::runtime_executables::validate_executable(&program)?;
+    let mut catalog =
+        runtime_catalog_from_priors("vibe", &RuntimeModelCatalog::OperatorDeclared, task, priors)?;
+    if !catalog.models.is_empty() {
+        let binding = serde_json::to_vec(&program)?;
+        catalog.revision = format!(
+            "{};frozen-executable-sha256:{}",
+            catalog.revision,
+            crate::artifacts::state_auth::sha256_hex(&binding)
+        );
+        catalogs.push(catalog);
+    }
+    Ok(())
+}
+
+fn vibe_lane_absence_for_ledger(
+    role: AgentRole,
+    provenance: &SelectionProvenance,
+) -> Option<AssignmentLaneAbsence> {
+    let input = &provenance.normalized_input;
+    if role != AgentRole::Worker
+        || input.task.authority_role != AuthorityRole::TerminalLeaf
+        || input
+            .catalogs
+            .iter()
+            .any(|catalog| catalog.runtime == "vibe")
+    {
+        return None;
+    }
+    if let Some(request) = input.debug_override.as_ref() {
+        if request.candidate.runtime != "vibe" {
+            let runtime = request.candidate.runtime.clone();
+            return Some(AssignmentLaneAbsence {
+                runtime: "vibe".to_string(),
+                code: "debug_override_pins_other_runtime".to_string(),
+                detail: format!(
+                    "a debug override pins runtime '{runtime}', so the Vibe Worker lane was not offered"
+                ),
+            });
+        }
+    }
+    if super::runtime_executables::bound_catalog_program(SupervisorRuntime::Vibe).is_none() {
+        return Some(AssignmentLaneAbsence {
+            runtime: "vibe".to_string(),
+            code: "executable_not_bound".to_string(),
+            detail: "no Vibe executable is bound for this run".to_string(),
+        });
+    }
+    if !input
+        .priors
+        .models
+        .iter()
+        .any(|prior| prior.runtime == "vibe")
+    {
+        return Some(AssignmentLaneAbsence {
+            runtime: "vibe".to_string(),
+            code: "no_prior_rows".to_string(),
+            detail: "the operator prior data has no vibe rows".to_string(),
+        });
+    }
+    let admitted = runtime_catalog_from_priors(
+        "vibe",
+        &RuntimeModelCatalog::OperatorDeclared,
+        &input.task,
+        &input.priors,
+    )
+    .map(|catalog| !catalog.models.is_empty())
+    .unwrap_or(false);
+    if !admitted {
+        return Some(AssignmentLaneAbsence {
+            runtime: "vibe".to_string(),
+            code: "task_shape_not_admitted".to_string(),
+            detail: format!(
+                "no vibe prior row admits task class '{}' at this task shape",
+                input.task.task_class
+            ),
+        });
+    }
+    Some(AssignmentLaneAbsence {
+        runtime: "vibe".to_string(),
+        code: "not_offered_by_selection_path".to_string(),
+        detail: "the Vibe Worker lane is bound and admits this task, but this selection path did not offer it".to_string(),
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn runtime_from_account_provider(provider_id: &str) -> Result<&'static str> {
     match provider_id {
@@ -3388,11 +3688,25 @@ fn runtime_catalog_from_observed_models(
     let revision_material =
         serde_json::to_vec(&(binding, &advertised_at, &normalized_observed, &models))
             .context("failed to normalize account-observed catalog")?;
+    let metadata = if runtime == "codex" {
+        observed
+            .provenance
+            .as_ref()
+            .map(|source| {
+                crate::codex_catalog::revision_metadata(
+                    source.fetched_at.as_deref(),
+                    source.client_version.as_deref(),
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     Ok(RuntimeCatalog {
         runtime: runtime.to_string(),
         revision: format!(
-            "account-observe-sha256:{}",
-            crate::artifacts::state_auth::sha256_hex(&revision_material)
+            "account-observe-sha256:{}{metadata}",
+            crate::artifacts::state_auth::sha256_hex(&revision_material),
         ),
         advertised_at,
         models,
@@ -3406,6 +3720,9 @@ fn catalog_model_from_observed(
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<Option<CatalogModel>> {
+    if model_is_policy_prohibited(&observed.model_id) {
+        return Ok(None);
+    }
     let mut supported_efforts = Vec::new();
     if let Some(raw_efforts) = &observed.supported_efforts {
         for effort in raw_efforts {
@@ -4031,6 +4348,7 @@ pub(super) fn apply_budget_degradations_to_selection_ledger(
         entry.catalog_snapshot_digest = None;
         entry.catalog_revisions.clear();
         entry.rejected_candidates.clear();
+        entry.absent_lanes.clear();
         entry.evidence_gap = Some(
             "the budget-degradation record is authoritative for the final Worker binding; selector candidate provenance described the superseded binding and was discarded, and the degradation decision retained no catalog snapshot digest or revisions"
                 .to_string(),
@@ -4749,6 +5067,7 @@ fn ledger_entry_for_assignment(
             catalog_snapshot_digest: None,
             catalog_revisions: Vec::new(),
             rejected_candidates: Vec::new(),
+            absent_lanes: Vec::new(),
             quota_evidence: None,
             evidence_gap: Some(
                 "legacy fake runtime does not consult a catalog or record eligibility evidence"
@@ -4771,6 +5090,7 @@ fn ledger_entry_for_assignment(
             catalog_snapshot_digest: None,
             catalog_revisions: Vec::new(),
             rejected_candidates: Vec::new(),
+            absent_lanes: Vec::new(),
             quota_evidence: None,
             evidence_gap: Some(
                 "no selector decision was recorded for this assignment role".to_string(),
@@ -4867,6 +5187,9 @@ fn ledger_entry_for_assignment(
             .filter(|digest| !digest.is_empty()),
         catalog_revisions: event.provenance.catalog_revisions.clone(),
         rejected_candidates,
+        absent_lanes: vibe_lane_absence_for_ledger(role, &event.provenance)
+            .into_iter()
+            .collect(),
         quota_evidence,
         evidence_gap,
     }
@@ -4991,6 +5314,7 @@ pub(super) fn runtime_from_name(runtime: &str) -> Result<SupervisorRuntime> {
         "claude-code" | "claude" => Ok(SupervisorRuntime::ClaudeCode),
         "gemini-cli" | "gemini" => Ok(SupervisorRuntime::GeminiCli),
         "deepseek" | "dsh" => Ok(SupervisorRuntime::DeepSeek),
+        "vibe" => Ok(SupervisorRuntime::Vibe),
         _ => bail!("selector runtime '{runtime}' is not executable by the supervisor"),
     }
 }
@@ -5031,6 +5355,335 @@ pub(super) mod tests {
     include!("qualification_selection_tests.rs");
     #[cfg(target_os = "linux")]
     include!("deepseek_selection_tests.rs");
+    #[cfg(target_os = "linux")]
+    include!("vibe_selection_tests.rs");
+    #[cfg(target_os = "linux")]
+    mod normal_intake {
+        include!("normal_intake_tests.rs");
+    }
+    // These tests need the private selection, account and assignment-shape fixtures.
+    #[cfg(target_os = "linux")]
+    mod vibe_selection {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        const MODEL: &str = "deepseek-v4-1-flash-1017";
+
+        fn bind_prior(
+            repo: &Path,
+        ) -> Result<super::super::super::prior_input::OperatorPriorDataGuard> {
+            let mut prior = codex_prior_for(|_| true)?;
+            prior.runtime = "vibe".into();
+            prior.model = MODEL.into();
+            prior.source_id = "synthetic-vibe-selection-regression".into();
+            prior
+                .class_fit
+                .retain(|fit| fit.task_class == AUTOMATIC_SELECTION_TASK_CLASS);
+            for fit in &mut prior.class_fit {
+                fit.effort = SelectorEffort::High;
+            }
+            prior.class_fit.truncate(1);
+            assert_eq!(prior.class_fit.len(), 1);
+            std::fs::write(
+                repo.join("prior.json"),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1, "dataset_id": "vibe-selection-fixture",
+                    "revision": "synthetic-v1", "published_on": "2026-11-04",
+                    "models": [prior], "capability_policy": default_model_capability_policy(),
+                }))?,
+            )?;
+            super::super::super::prior_input::bind_operator_prior_data(repo, "prior.json")
+        }
+
+        fn bind_program(
+            repo: &Path,
+            vibe: bool,
+        ) -> Result<super::super::super::runtime_executables::RuntimeExecutableGuard> {
+            let primary = repo.join("codex-bin");
+            let program = repo.join("vibe-bin");
+            for path in [&primary, &program] {
+                std::fs::write(path, "#!/bin/sh\nexit 0\n")?;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            }
+            super::super::super::runtime_executables::bind_new(
+                repo,
+                &RunId::new("vibe-selection")?,
+                SupervisorRuntime::Codex,
+                &primary,
+                &if vibe {
+                    vec![(SupervisorRuntime::Vibe, program)]
+                } else {
+                    vec![]
+                },
+            )
+        }
+
+        fn plan_for(role: AgentRole) -> Result<SupervisorPlan> {
+            let mut plan = test_plan();
+            plan.task = "Fix one documentation typo".into();
+            plan.assignments = vec![serde_json::from_value(json!({
+                "id": "vibe-selection", "phase": "execution", "role": role,
+                "runtime": "vibe", "assigned_paths": ["README.md"],
+                "role_category": if role == AgentRole::Worker {
+                    Some("non_delegating_terminal_worker")
+                } else { None },
+            }))?];
+            plan.role_models
+                .insert(role, role_selection(MODEL.into(), Some("high")));
+            Ok(plan)
+        }
+
+        fn resolve(
+            plan: &mut SupervisorPlan,
+            accounts: &[(SupervisorRuntime, AccountObserveResult)],
+            declared_shape: bool,
+        ) -> Result<SupervisorSelectionResolution> {
+            let frozen = crate::selection::routing_policy::current_routing_policy()
+                .context("fixture policy")?;
+            let shapes = if declared_shape {
+                let schedule = vec![AssignmentScheduleEntry {
+                    assignment_id: plan.assignments[0].id.clone(),
+                    parent_assignment_id: None,
+                    depth: MIN_SUPERVISOR_DEPTH,
+                    flattened_index: 0,
+                }];
+                plan.assignments[0].assignment_shape = Some(AssignmentShapeDeclaration::assess(
+                    plan,
+                    0,
+                    &schedule,
+                    &frozen,
+                    AssignmentEffects::RepositoryWrite,
+                )?);
+                AssignmentSelectionShapes::validate(plan, &schedule, Some(&frozen))?
+            } else {
+                AssignmentSelectionShapes::default()
+            };
+            let (assessment, _, _) = fixture_task_assessment(plan)?;
+            super::super::initialize_supervisor_selection_with_shapes(
+                plan,
+                SupervisorRuntime::Codex,
+                &codex_catalog()?,
+                &test_admission(),
+                &AdvertisedCatalogSet::empty(),
+                Some(&default_resolved_profile()),
+                SupervisorQuotaSelectionInput::default(),
+                None,
+                accounts,
+                Some(&assessment),
+                &shapes,
+            )
+        }
+
+        #[test]
+        fn vibe_selection_explicit_worker_preserves_codex_roles_and_catalog_rebuilds() -> Result<()>
+        {
+            let _policy = bind_fixture_routing_policy()?;
+            let (_temporary, repo) = super::super::super::tests::injected_repository();
+            let _binding = bind_program(&repo, true)?;
+            let _prior = bind_prior(&repo)?;
+            for accounts in [
+                vec![],
+                vec![(
+                    SupervisorRuntime::Codex,
+                    qualified_account_fixture("codex-cli", FRONTIER_PROFILE_MODEL, "xhigh"),
+                )],
+            ] {
+                for declared_shape in [false, true] {
+                    let mut baseline_plan = plan_for(AgentRole::Worker)?;
+                    baseline_plan.assignments[0].runtime = Some(SupervisorRuntime::Codex);
+                    baseline_plan.role_models.clear();
+                    let baseline = resolve(&mut baseline_plan, &accounts, declared_shape)?;
+                    assert!(baseline.selection_preflight_failure.is_none());
+                    let selected =
+                        resolve(&mut plan_for(AgentRole::Worker)?, &accounts, declared_shape)?;
+                    assert!(
+                        selected.selection_preflight_failure.is_none(),
+                        "{:?}",
+                        selected.selection_preflight_failure
+                    );
+                    for event in &selected.decisions {
+                        let decision = &event.provenance;
+                        let choice = decision.choice.as_ref().context("selected role")?;
+                        if event.role != AgentRole::Worker {
+                            let original = baseline
+                                .decisions
+                                .iter()
+                                .find(|original| original.role == event.role)
+                                .context("baseline Codex role")?;
+                            assert_eq!(
+                                choice.candidate,
+                                original
+                                    .provenance
+                                    .choice
+                                    .as_ref()
+                                    .context("baseline choice")?
+                                    .candidate
+                            );
+                            assert_eq!(choice.candidate.runtime, "codex");
+                            assert!(decision
+                                .candidate_set
+                                .iter()
+                                .all(|candidate| candidate.candidate.runtime != "vibe"));
+                            continue;
+                        }
+                        assert_eq!(
+                            choice.candidate,
+                            CandidateKey {
+                                runtime: "vibe".into(),
+                                model: MODEL.into(),
+                                effort: SelectorEffort::High,
+                            }
+                        );
+                        assert_eq!(choice.reason, selection::ChoiceReason::DebugOverride);
+                        assert_eq!(
+                            decision
+                                .debug_override
+                                .as_ref()
+                                .context("override receipt")?
+                                .disposition,
+                            selection::DebugOverrideDisposition::Applied
+                        );
+                        let input = &decision.normalized_input;
+                        let catalogs = input
+                            .catalogs
+                            .iter()
+                            .filter(|catalog| catalog.runtime == "vibe")
+                            .collect::<Vec<_>>();
+                        assert_eq!(catalogs.len(), 1);
+                        let binding = serde_json::to_vec(&repo.join("vibe-bin"))?;
+                        assert!(catalogs[0].revision.ends_with(&format!(
+                            ";frozen-executable-sha256:{}",
+                            crate::artifacts::state_auth::sha256_hex(&binding)
+                        )));
+                        assert_eq!(
+                            input
+                                .pools
+                                .iter()
+                                .filter(|pool| pool.runtime == "vibe")
+                                .count(),
+                            1
+                        );
+                        assert!(input.constraints.allowed_runtimes.contains("vibe"));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_selection_missing_program_or_prior_rejects_without_fallback() -> Result<()> {
+            let _policy = bind_fixture_routing_policy()?;
+            let (_temporary, repo) = super::super::super::tests::injected_repository();
+            for (program, prior) in [(false, true), (true, false)] {
+                let _binding = bind_program(&repo, program)?;
+                let _prior = if prior {
+                    Some(bind_prior(&repo)?)
+                } else {
+                    None
+                };
+                for accounts in [
+                    vec![],
+                    vec![(
+                        SupervisorRuntime::Codex,
+                        qualified_account_fixture("codex-cli", FRONTIER_PROFILE_MODEL, "xhigh"),
+                    )],
+                ] {
+                    let refused = resolve(&mut plan_for(AgentRole::Worker)?, &accounts, false)?;
+                    assert!(refused.selection_preflight_failure.is_some());
+                    let decision = &refused
+                        .decisions
+                        .iter()
+                        .find(|event| event.role == AgentRole::Worker)
+                        .context("refused Worker")?
+                        .provenance;
+                    assert!(decision.choice.is_none());
+                    assert_eq!(
+                        decision
+                            .debug_override
+                            .as_ref()
+                            .context("override refusal")?
+                            .disposition,
+                        selection::DebugOverrideDisposition::Rejected
+                    );
+                    assert!(decision
+                        .normalized_input
+                        .catalogs
+                        .iter()
+                        .all(|catalog| catalog.runtime != "vibe"));
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_selection_other_roles_reject_without_candidates_or_fallback() -> Result<()> {
+            let _policy = bind_fixture_routing_policy()?;
+            let (_temporary, repo) = super::super::super::tests::injected_repository();
+            let _binding = bind_program(&repo, true)?;
+            let _prior = bind_prior(&repo)?;
+            for role in [
+                AgentRole::Researcher,
+                AgentRole::Auditor,
+                AgentRole::GateClassifier,
+                AgentRole::Supervisor,
+                AgentRole::ChildOrchestrator,
+            ] {
+                let refused = resolve(&mut plan_for(role)?, &[], false)?;
+                assert!(refused.selection_preflight_failure.is_some(), "{role:?}");
+                let decision = &refused
+                    .decisions
+                    .iter()
+                    .find(|event| event.role == role)
+                    .context("refused role")?
+                    .provenance;
+                assert!(decision.choice.is_none(), "{role:?}");
+                assert_eq!(
+                    decision
+                        .debug_override
+                        .as_ref()
+                        .context("override refusal")?
+                        .disposition,
+                    selection::DebugOverrideDisposition::Rejected
+                );
+                assert!(refused.decisions.iter().all(|event| event
+                    .provenance
+                    .candidate_set
+                    .iter()
+                    .all(|candidate| candidate.candidate.runtime != "vibe")));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn vibe_selection_automatic_candidates_and_mandatory_override_effort() -> Result<()> {
+            let _policy = bind_fixture_routing_policy()?;
+            let (_temporary, repo) = super::super::super::tests::injected_repository();
+            let _binding = bind_program(&repo, true)?;
+            let _prior = bind_prior(&repo)?;
+            let mut automatic = plan_for(AgentRole::Worker)?;
+            automatic.assignments[0].runtime = Some(SupervisorRuntime::Codex);
+            automatic.role_models.clear();
+            let selected = resolve(&mut automatic, &[], false)?;
+            assert!(selected.selection_preflight_failure.is_none());
+            // With a bound executable and operator prior rows, the Vibe lane
+            // is now an automatic Worker candidate, not override-only.
+            assert!(selected.decisions.iter().any(|event| event
+                .provenance
+                .candidate_set
+                .iter()
+                .any(|candidate| candidate.candidate.runtime == "vibe")));
+            let mut missing_effort = plan_for(AgentRole::Worker)?;
+            missing_effort
+                .role_models
+                .get_mut(&AgentRole::Worker)
+                .unwrap()
+                .reasoning_effort = None;
+            let error =
+                resolve(&mut missing_effort, &[], false).expect_err("effort remains mandatory");
+            assert!(format!("{error:#}").contains("require a reasoning_effort"));
+            Ok(())
+        }
+    }
     #[cfg(target_os = "linux")]
     use coding_agent_manager_lib::account_authority::{
         CategoryObservation, ObservationError, ObservationErrorKind, SelectedAccountBinding,
@@ -5558,6 +6211,11 @@ pub(super) mod tests {
                     .models
                     .iter()
                     .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+                    .filter(|prior| {
+                        crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(
+                            &prior.model,
+                        )
+                    })
                     .map(|prior| prior.model.clone()),
             )?,
         ))
@@ -5674,6 +6332,67 @@ pub(super) mod tests {
                 reason: "legacy override must fail closed".into(),
             });
             assert!(select_with_live_switch_cost(&absent)?.choice.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_codex_role_uses_62_sol_when_the_catalog_offers_it() -> Result<()> {
+        let _policy = bind_fixture_routing_policy()?;
+        let priors = selection::built_in_prior_dataset()?;
+        let catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(
+            priors
+                .models
+                .iter()
+                .filter(|prior| prior.runtime == runtime_name(SupervisorRuntime::Codex))
+                .map(|prior| prior.model.clone()),
+        )?);
+        let advertised = AdvertisedCatalogSet::empty();
+        let admission = test_admission();
+        let profile = default_resolved_profile();
+        for role in [
+            AgentRole::Supervisor,
+            AgentRole::ChildOrchestrator,
+            AgentRole::Worker,
+            AgentRole::Researcher,
+            AgentRole::GateClassifier,
+            AgentRole::Auditor,
+        ] {
+            let input = selection_input_for_role(SelectionInputForRoleArgs {
+                role,
+                runtime: SupervisorRuntime::Codex,
+                catalog: &catalog,
+                advertised: &advertised,
+                admission: &admission,
+                resolved_objective_profile: &profile,
+                quota_context: None,
+                quota_ledger: None,
+                account_observation: None,
+                signals: DynamicSignals {
+                    retry_count: 0,
+                    budget_signal: BudgetSignal::Continue,
+                    previous_choice: None,
+                    previous_catalog_digest: None,
+                    environment_rejections: Vec::new(),
+                    accepted_task_cost_context: None,
+                    accepted_task_cost_observations: Vec::new(),
+                },
+                debug_override: None,
+                history: None,
+            })?;
+            let decision = select_with_live_switch_cost(&input)?;
+            let choice = decision
+                .choice
+                .as_ref()
+                .with_context(|| format!("{role:?}: {}", decision.decision_reason))?;
+            assert_eq!(choice.candidate.model, "gpt-6.2-sol");
+            if role != AgentRole::Worker {
+                assert_eq!(choice.candidate.effort, SelectorEffort::Xhigh);
+            }
+            assert!(decision
+                .candidate_set
+                .iter()
+                .all(|c| c.candidate.model == "gpt-6.2-sol" || !c.eligible));
         }
         Ok(())
     }
@@ -7169,6 +7888,7 @@ pub(super) mod tests {
             backend: ReviewLensBackendConfig::Model {
                 backend_id: "openai".to_string(),
                 model: other_model,
+                model_provider: None,
                 reasoning_effort: Some("high".to_string()),
             },
             information_scope: ReviewInformationScope::FullChildTranscript,
@@ -7233,6 +7953,7 @@ pub(super) mod tests {
             backend: ReviewLensBackendConfig::Model {
                 backend_id: "openai".to_string(),
                 model: FRONTIER_PROFILE_MODEL.to_string(),
+                model_provider: None,
                 reasoning_effort: Some("xhigh".to_string()),
             },
             information_scope: ReviewInformationScope::DiffOnly,
@@ -10524,6 +11245,7 @@ pub(super) mod tests {
             .provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: false,
             principal_binding: Some(observation.binding.clone()),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -11743,6 +12465,7 @@ pub(super) mod tests {
         cache.provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::ManagedHomeCache,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: true,
             principal_binding: None,
             access_basis: None,
@@ -11761,6 +12484,64 @@ pub(super) mod tests {
             .unwrap()
             .push("high".into());
         assert_eq!(build(&cache)?, cached_source);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refreshed_account_catalog_records_metadata_and_drops_prohibited_models_before_selection(
+    ) -> Result<()> {
+        use coding_agent_manager_lib::account_authority::{
+            ModelCatalogProvenance, ModelCatalogSourceKind,
+        };
+        let observation = account_observe_result("codex-cli", observed_sol_high_xhigh(), None);
+        let mut observed = observation.models.unwrap().content.unwrap();
+        let mut eligible = observed.models[0].clone();
+        eligible.model_id = "gpt-6.2-sol".into();
+        eligible.access =
+            coding_agent_manager_lib::account_authority::ModelAccessOutcome::UnknownAccess;
+        let mut prohibited = eligible.clone();
+        prohibited.model_id = "gpt-6.2-astra".into();
+        observed.models = vec![eligible, prohibited];
+        observed.provenance = Some(ModelCatalogProvenance {
+            source_kind: ModelCatalogSourceKind::ManagedHomeCache,
+            fetched_at: Some("2026-12-03T00:00:00Z".into()),
+            client_version: Some("0.200.0".into()),
+            stale: true,
+            principal_binding: None,
+            access_basis: None,
+        });
+        let task = task_profile_for_role(AgentRole::Worker);
+        let priors = selector_priors_with_terminal_worker_economics()?;
+        let build = |models: &ModelsObservation| {
+            runtime_catalog_from_observed_models(
+                "codex",
+                &observation.binding,
+                models,
+                observation.observed_at.clone(),
+                &task,
+                &priors,
+            )
+        };
+        let catalog = build(&observed)?;
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].model, "gpt-6.2-sol");
+        assert!(catalog
+            .revision
+            .contains(";fetched_at=2026-12-03T00:00:00Z;client_version=0.200.0"));
+        let mut input = crate::selection::selection_test_base_input();
+        input.catalogs = vec![catalog.clone()];
+        let decision = selection::select(&input)?;
+        assert_eq!(
+            decision.normalized_input.catalogs[0].revision,
+            catalog.revision
+        );
+        assert_eq!(decision.catalog_revisions[0].revision, catalog.revision);
+        observed.provenance.as_mut().unwrap().client_version = Some("0.201.0".into());
+        let newer_client = build(&observed)?;
+        assert_ne!(newer_client.revision, catalog.revision);
+        observed.provenance.as_mut().unwrap().fetched_at = Some("2026-12-03T01:00:00Z".into());
+        assert_ne!(build(&observed)?.revision, newer_client.revision);
         Ok(())
     }
 
@@ -11827,6 +12608,7 @@ pub(super) mod tests {
         models.provenance = Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some(observation.observed_at.clone()),
+            client_version: None,
             stale: false,
             principal_binding: Some(observation.binding.clone()),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),

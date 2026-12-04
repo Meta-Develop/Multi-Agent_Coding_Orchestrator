@@ -448,6 +448,18 @@ fn release_unstarted_grants(
     }
 }
 
+/// The managed worktree and lease identity of an isolated Worker in the managed
+/// parent cycle whose source attempt is `parent_attempt`. The first cycle keeps
+/// the authored Worker id; a later cycle gets a fresh sibling, so the worktrees
+/// and evidence of earlier cycles stay intact (#1050).
+pub(super) fn isolated_worker_worktree_id(worker_id: &str, parent_attempt: usize) -> String {
+    if parent_attempt <= 1 {
+        worker_id.to_string()
+    } else {
+        format!("{worker_id}.attempt-{parent_attempt}")
+    }
+}
+
 /// No wire constructor and no Clone: only the held frozen-yield consumer issues it.
 pub(super) struct IsolatedWorkerDispatchAuthority {
     sequence: usize,
@@ -466,6 +478,9 @@ impl IsolatedWorkerDispatchAuthority {
     }
     pub(super) fn worker(&self) -> &WorkerAssignment {
         &self.worker
+    }
+    pub(super) fn worktree_id(&self) -> String {
+        isolated_worker_worktree_id(&self.worker.id, self.parent_attempt)
     }
     pub(super) fn claim(&self) -> &PathClaim {
         &self.claim
@@ -500,6 +515,7 @@ pub(super) struct IsolatedWorkerAttemptEvidence {
     authority: IsolatedWorkerDispatchAuthority,
     lease: crate::worktree::ManagedWorktreeWriteLease,
     worker_attempt: usize,
+    capacity_retry: bool,
     semantic_token: Option<u64>,
     command: ExternalAgentCommand,
     settlement: DispatchUsageSettlement,
@@ -514,6 +530,7 @@ impl IsolatedWorkerAttemptEvidence {
         authority: IsolatedWorkerDispatchAuthority,
         lease: crate::worktree::ManagedWorktreeWriteLease,
         worker_attempt: usize,
+        capacity_retry: bool,
         semantic_token: Option<u64>,
         report: WorkerReport,
         journals: WorkerExecutionJournalEvidenceSet,
@@ -537,6 +554,7 @@ impl IsolatedWorkerAttemptEvidence {
             authority,
             lease,
             worker_attempt,
+            capacity_retry,
             semantic_token,
             command,
             settlement,
@@ -591,6 +609,13 @@ impl IsolatedWorkerAttemptEvidence {
     pub(super) fn worker_attempt(&self) -> usize {
         self.worker_attempt
     }
+
+    /// The managed worktree and lease identity of this Worker's cycle: the
+    /// authored Worker id in the first cycle and `<id>.attempt-<p>` in a later
+    /// cycle with parent attempt p (#1050).
+    pub(super) fn worktree_id(&self) -> String {
+        self.authority.worktree_id()
+    }
     pub(super) fn candidate_snapshots(
         &self,
     ) -> (&PrimaryWorktreeSnapshot, &PrimaryWorktreeSnapshot) {
@@ -613,21 +638,30 @@ impl IsolatedWorkerAttemptEvidence {
             vec![format!("{}.attempt-{}", worker.id, self.worker_attempt)]
         };
         let artifact_matches = stems.iter().any(|stem| {
-            artifacts.raw_report_relative
-                == PathBuf::from("evidence/incoming").join(format!("{stem}.json"))
-                && artifacts.prompt_path
-                    == context.dirs.assignments.join(format!("{stem}.prompt.md"))
+            let report = PathBuf::from("evidence/incoming").join(format!("{stem}.json"));
+            let prompt = context.dirs.assignments.join(format!("{stem}.prompt.md"));
+            let (report, prompt) = if self.capacity_retry {
+                (
+                    vibe_worker::capacity_retry_artifact_path(&report),
+                    vibe_worker::capacity_retry_artifact_path(&prompt),
+                )
+            } else {
+                (report, prompt)
+            };
+            artifacts.raw_report_relative == report && artifacts.prompt_path == prompt
         });
         super::parent_continuation_binding::verified_worker_completion_runtime(
             self.model_provenance(),
             self.run(),
         )?;
+        let worktree_id = self.authority.worktree_id();
         context
             .manager
-            .verify_write_execution_lease(&worker.id, &self.lease)?;
+            .verify_write_execution_lease(&worktree_id, &self.lease)?;
         let changes = primary_integrity_changes(before, after);
         if self.worker_attempt == 0
-            || self.lease.record().name != worker.id
+            || self.worker_attempt != self.authority.parent_attempt
+            || self.lease.record().name != worktree_id
             || self.lease.path() == preflight.worktree.path
             || self.run().cwd != self.lease.path()
             || self.command.cwd != self.lease.path()

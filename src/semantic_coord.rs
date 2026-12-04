@@ -196,6 +196,82 @@ struct PersistedSemanticState {
 }
 
 impl SemanticIntentStore {
+    fn query_state(repo_path: &Path) -> Result<Option<AuthenticatedSemanticState>> {
+        let repo = crate::git_repository::discover(repo_path)?;
+        if crate::repository_state::existing_shared_path(&repo)?.is_none() {
+            return Ok(None);
+        }
+        let state = RepositoryStateRoot::open_existing(
+            &repo,
+            "semantic_intents.json",
+            "semantic_intents.lock",
+        )?;
+        if !state
+            .root()
+            .direct_child_exists(SemanticSnapshotSpec::ROOT_NAME)?
+        {
+            if state.root().direct_child_exists("semantic_intents.json")? {
+                bail!("legacy semantic intents require migration before read-only inspection");
+            }
+            state.root().verify()?;
+            state.verify_context()?;
+            return Ok(None);
+        }
+        let lock = state.lock_existing()?;
+        let authenticator = repository_authenticator_key_only(repo_path)?;
+        let snapshot = AuthenticatedSnapshotStore::<
+            SemanticSnapshotSpec,
+            AuthenticatedSemanticState,
+        >::read_existing_current(authenticator, SEMANTIC_LOGICAL_ID)?;
+        if snapshot.value.version != 1
+            || snapshot.value.snapshot_revision != snapshot.generation
+            || snapshot.value.snapshot_revision != snapshot.token
+        {
+            bail!("authenticated semantic snapshot binding or revision is inconsistent");
+        }
+        let persisted = PersistedSemanticState {
+            version: STATE_VERSION,
+            checksum: String::new(),
+            repository: state.binding().clone(),
+            next_token: snapshot.value.next_token,
+            intents: snapshot.value.intents.clone(),
+        };
+        validate_semantic_state(&persisted)?;
+        let authenticator = repository_authenticator_key_only(repo_path)?;
+        crate::state_migration::verify_legacy_retirement_existing::<SemanticSnapshotSpec>(
+            &authenticator,
+            "semantic_intents",
+            "semantic_intents.json",
+            snapshot.generation,
+        )?;
+        state.verify(&lock)?;
+        Ok(Some(snapshot.value))
+    }
+
+    pub fn query_status(repo_path: impl AsRef<Path>) -> Result<Vec<SemanticIntent>> {
+        Ok(Self::query_state(repo_path.as_ref())?.map_or_else(Vec::new, |state| state.intents))
+    }
+
+    pub fn query_preview(
+        repo_path: impl AsRef<Path>,
+        request: SemanticIntentRequest,
+    ) -> Result<SemanticCoordinationReport> {
+        let repo_path = repo_path.as_ref();
+        let state = Self::query_state(repo_path)?;
+        let (token, active) = state.map_or_else(
+            || (1, Vec::new()),
+            |state| (state.next_token, state.intents),
+        );
+        let repo = crate::git_repository::discover(repo_path)?;
+        let repo_root = SafeRoot::open_existing(
+            repo.workdir()
+                .context("semantic intent store requires a non-bare repository")?,
+        )?;
+        let intent = Self::build_intent_for(repo_root.path(), request, SemanticIntentToken(token))?;
+        repo_root.verify()?;
+        Ok(report_for_intent(intent, &active, false))
+    }
+
     pub fn open(repo_path: impl AsRef<Path>) -> Result<Self> {
         let repo = crate::git_repository::discover(repo_path.as_ref()).with_context(|| {
             format!(
@@ -523,6 +599,14 @@ impl SemanticIntentStore {
         request: SemanticIntentRequest,
         token: SemanticIntentToken,
     ) -> Result<SemanticIntent> {
+        Self::build_intent_for(&self.repo_root, request, token)
+    }
+
+    fn build_intent_for(
+        repo_root: &Path,
+        request: SemanticIntentRequest,
+        token: SemanticIntentToken,
+    ) -> Result<SemanticIntent> {
         let agent_id = normalize_agent_id(&request.agent_id)?;
         let paths = normalize_paths(request.paths)?;
         let notes = sorted_unique_strings(request.notes);
@@ -531,7 +615,7 @@ impl SemanticIntentStore {
             bail!("semantic intent must include at least one path, symbol, or module");
         }
 
-        let map = repo_semantic::scan_repository(&self.repo_root)?;
+        let map = repo_semantic::scan_repository(repo_root)?;
         let symbols = resolve_symbols(&map, &request.symbols)?;
         let modules = resolve_modules(&map, &request.modules)?;
         let impact_sources = impact_source_paths(&map, &paths, &symbols, &modules);
@@ -548,7 +632,8 @@ impl SemanticIntentStore {
             .collect::<Vec<_>>();
         impacted_files.sort();
 
-        let (task_digest, task_excerpt, task_warnings) = self.task_summary(request.task_file)?;
+        let (task_digest, task_excerpt, task_warnings) =
+            Self::task_summary(repo_root, request.task_file)?;
         warnings.extend(task_warnings);
         warnings.sort();
         warnings.dedup();
@@ -568,7 +653,7 @@ impl SemanticIntentStore {
     }
 
     fn task_summary(
-        &self,
+        repo_root: &Path,
         task_file: Option<PathBuf>,
     ) -> Result<(Option<String>, Option<String>, Vec<String>)> {
         let Some(task_file) = task_file else {
@@ -576,7 +661,7 @@ impl SemanticIntentStore {
         };
         let task_file = normalize_repo_relative_path(task_file)?;
         let contents = match BoundedRegularReader::read_relative_utf8(
-            &self.repo_root,
+            repo_root,
             &task_file,
             MAX_TASK_FILE_BYTES,
         ) {
@@ -1023,7 +1108,7 @@ fn normalize_agent_id(agent_id: &str) -> Result<String> {
         bail!("agent id cannot be empty");
     }
     if matches!(trimmed, "." | "..") {
-        bail!("agent id may only contain ASCII letters, digits, '.', '_' and '-'");
+        bail!("agent id cannot be '.' or '..'");
     }
     if !trimmed
         .chars()
@@ -1883,5 +1968,35 @@ pub mod api;
         fn from(builder: RequestBuilder) -> Self {
             builder.inner
         }
+    }
+
+    #[test]
+    fn agent_id_dot_segments_have_their_own_error() {
+        for agent_id in [".", "..", " .. "] {
+            let error = normalize_agent_id(agent_id).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("agent id cannot be '.' or '..'"),
+                "unexpected message for {agent_id:?}: {message}"
+            );
+        }
+        for agent_id in ["", "   "] {
+            let error = normalize_agent_id(agent_id).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("agent id cannot be empty"),
+                "unexpected message for {agent_id:?}: {message}"
+            );
+        }
+        for agent_id in ["a/b", "a b"] {
+            let error = normalize_agent_id(agent_id).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message
+                    .contains("agent id may only contain ASCII letters, digits, '.', '_' and '-'"),
+                "unexpected message for {agent_id:?}: {message}"
+            );
+        }
+        assert_eq!(normalize_agent_id("a.b").unwrap(), "a.b");
     }
 }

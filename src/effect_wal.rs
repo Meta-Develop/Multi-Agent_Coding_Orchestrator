@@ -9,7 +9,7 @@
 
 use crate::{
     artifacts::state_auth::{AuthenticationDomain, RepositoryAuthenticator},
-    authenticated_snapshot::{AuthenticatedSnapshotStore, SnapshotSpec},
+    authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
     state_journal::{JournalIdentity, JournalSpec},
 };
 use anyhow::{bail, Context, Result};
@@ -122,6 +122,29 @@ pub(crate) fn effect_wal_has_nonterminal_operations<S: EffectWalSpec>(wal: &Effe
 }
 
 impl<S: EffectWalSpec> EffectWal<S> {
+    /// Export only authenticated generations whose complete typed event history
+    /// remains a monotonic prefix of each following generation.
+    pub(crate) fn migration_export(
+        authenticator: RepositoryAuthenticator,
+        logical_id: &str,
+    ) -> Result<Vec<AuthenticatedSnapshot<Value>>> {
+        let history =
+            AuthenticatedSnapshotStore::<S, Value>::migration_export(authenticator, logical_id)?;
+        validate_migrated_effect_history::<S>(logical_id, &history)?;
+        Ok(history)
+    }
+
+    /// Resume an exact authenticated prefix, signing every physical record and
+    /// locator with the destination epoch rather than copying source MACs.
+    pub(crate) fn migration_import(
+        authenticator: impl FnMut() -> Result<RepositoryAuthenticator>,
+        logical_id: &str,
+        history: &[AuthenticatedSnapshot<Value>],
+    ) -> Result<()> {
+        validate_migrated_effect_history::<S>(logical_id, history)?;
+        AuthenticatedSnapshotStore::<S, Value>::migration_import(authenticator, logical_id, history)
+    }
+
     pub(crate) fn open_or_create_planned<T: Serialize>(
         mut authenticator: impl FnMut() -> Result<RepositoryAuthenticator>,
         logical_id: &str,
@@ -292,6 +315,32 @@ impl<S: EffectWalSpec> EffectWal<S> {
     }
 }
 
+fn validate_migrated_effect_history<S: EffectWalSpec>(
+    logical_id: &str,
+    history: &[AuthenticatedSnapshot<Value>],
+) -> Result<()> {
+    if history.is_empty() {
+        bail!("effect WAL migration has no authenticated history");
+    }
+    let mut previous: Option<EffectWalState> = None;
+    for snapshot in history {
+        let state: EffectWalState = serde_json::from_value(snapshot.value.clone())
+            .context("effect WAL migration snapshot is malformed")?;
+        validate_effect_state::<S>(&state, logical_id)?;
+        if snapshot.token != u64::try_from(state.events.len())?
+            || (previous.is_none() && state.events.len() != 1)
+            || previous.as_ref().is_some_and(|previous| {
+                state.events.len() != previous.events.len() + 1
+                    || !state.events.starts_with(&previous.events)
+            })
+        {
+            bail!("effect WAL migration rewrites or skips authenticated events");
+        }
+        previous = Some(state);
+    }
+    Ok(())
+}
+
 fn validate_effect_logical_id<S: EffectWalSpec>(logical_id: &str) -> Result<()> {
     if logical_id.is_empty()
         || logical_id.len() > S::MAX_INSTANCE_ID_BYTES
@@ -400,6 +449,94 @@ mod tests {
             .expect("auth writer")
             .into_authenticator()
             .expect("authenticator")
+    }
+
+    #[test]
+    fn migration_reauthenticates_effect_history_resumes_and_rejects_replay() {
+        #[cfg(target_os = "linux")]
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let temp = TempDir::new().expect("tempdir");
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        Repository::init(&source).expect("source repository");
+        Repository::init(&destination).expect("destination repository");
+        let mut wal = DefaultEffectWal::create_planned(
+            authenticator(&source),
+            "transfer",
+            "publish",
+            &"planned",
+        )
+        .expect("source WAL");
+        wal.started("publish", &"started").expect("start");
+        wal.observed("publish", &"observed").expect("observe");
+        wal.completed("publish", &"completed").expect("complete");
+        let source_identity = wal.identity().clone();
+        drop(wal);
+        let history = DefaultEffectWal::migration_export(authenticator(&source), "transfer")
+            .expect("authenticated export");
+        DefaultEffectWal::migration_import(
+            || Ok(authenticator(&destination)),
+            "transfer",
+            &history[..2],
+        )
+        .expect("interrupted prefix");
+        DefaultEffectWal::migration_import(
+            || Ok(authenticator(&destination)),
+            "transfer",
+            &history,
+        )
+        .expect("resume");
+        DefaultEffectWal::migration_import(
+            || Ok(authenticator(&destination)),
+            "transfer",
+            &history,
+        )
+        .expect("idempotent import");
+        let target = DefaultEffectWal::open_instance(authenticator(&destination), "transfer")
+            .expect("target WAL");
+        assert_ne!(
+            target.identity().repository.repository_id,
+            source_identity.repository.repository_id
+        );
+        assert_eq!(target.phase("publish"), Some(EffectPhase::Completed));
+        let target_record = destination
+            .join(".git/maco/state")
+            .join(EFFECT_WAL_ROOT_NAME)
+            .join(&target.identity().run_id)
+            .join("00000000000000000001.json");
+        drop(target);
+        assert!(DefaultEffectWal::migration_import(
+            || Ok(authenticator(&destination)),
+            "transfer",
+            &history[..2]
+        )
+        .is_err());
+        let mut changed = history.clone();
+        changed[0].value["events"][0]["data"] = Value::from("substitution");
+        assert!(DefaultEffectWal::migration_import(
+            || Ok(authenticator(&destination)),
+            "transfer",
+            &changed
+        )
+        .is_err());
+        let source_record = source
+            .join(".git/maco/state")
+            .join(EFFECT_WAL_ROOT_NAME)
+            .join(&source_identity.run_id)
+            .join("00000000000000000001.json");
+        fs::write(
+            &target_record,
+            fs::read(&source_record).expect("source record"),
+        )
+        .expect("cross-epoch replay");
+        assert!(
+            DefaultEffectWal::migration_export(authenticator(&destination), "transfer").is_err()
+        );
+        fs::write(&source_record, b"corrupt").expect("source corruption");
+        assert!(DefaultEffectWal::migration_export(authenticator(&source), "transfer").is_err());
     }
 
     #[test]

@@ -455,6 +455,7 @@ struct SchedulerProgress {
     budget_prevented_dispatch: bool,
     budget_denied_assignment_indices: BTreeSet<usize>,
     circuit_breaker_trip: Option<CircuitBreakerTrip>,
+    breaker_prevented_admission: bool,
     concurrency: SchedulerConcurrencyTracker,
     budget_degradation: BudgetDegradationController,
 }
@@ -485,6 +486,7 @@ impl SchedulerProgress {
             budget_prevented_dispatch: false,
             budget_denied_assignment_indices: BTreeSet::new(),
             circuit_breaker_trip: None,
+            breaker_prevented_admission: false,
             concurrency: SchedulerConcurrencyTracker::new(),
             budget_degradation: BudgetDegradationController::new_with_selection_state(
                 max_concurrent_children,
@@ -1827,6 +1829,7 @@ fn run_serial_assignment_schedule(
             break;
         }
         if !progress.health_breaker.permits_admission() {
+            progress.breaker_prevented_admission = true;
             break;
         }
         let budget_report = context
@@ -2048,6 +2051,7 @@ fn run_concurrent_assignment_schedule(
                     .commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
                 while active.len() < progress.budget_degradation.effective_fan_out {
                     if !progress.health_breaker.permits_admission() {
+                        progress.breaker_prevented_admission |= !pending.is_empty();
                         stop_scheduling = true;
                         break;
                     }
@@ -2360,6 +2364,7 @@ fn run_concurrent_assignment_schedule(
                         // A breaker trip is a graceful scheduler stop: pending assignments are not
                         // admitted, while already-active children retain their cancellation tokens
                         // and are drained.
+                        progress.breaker_prevented_admission |= !pending.is_empty();
                         stop_scheduling = true;
                     }
                 }
@@ -2489,6 +2494,7 @@ struct SupervisorFinalReportConstruction<'context> {
 pub(super) fn nested_workers_lack_observed_usage(
     plan: &SupervisorPlan,
     budget: Option<&RunBudgetReport>,
+    unbound: &[crate::supervise_budget::UnboundWorkerSettlement],
 ) -> bool {
     plan.assignments.iter().any(|parent| {
         parent.worker_assignments.iter().any(|worker| {
@@ -2506,6 +2512,20 @@ pub(super) fn nested_workers_lack_observed_usage(
                                 && charge.role == AgentRole::Worker
                                 && charge.usage_complete
                                 && Some(charge.tokens) == binding.charged_tokens
+                        })
+                }) || unbound.iter().any(|settlement| {
+                    // A Worker launch without a live budget grant (for example
+                    // Vibe) is identified by its parent-held settlement (#1058).
+                    settlement.assignment_id == worker.id
+                        && settlement.parent_id.as_deref() == Some(parent.id.as_str())
+                        && !budget
+                            .dispatch_bindings
+                            .iter()
+                            .any(|binding| binding.reservation_id == settlement.reservation_id)
+                        && budget.charges.iter().any(|charge| {
+                            charge.reservation_id == settlement.reservation_id
+                                && charge.role == AgentRole::Worker
+                                && charge.usage_complete
                         })
                 })
             })
@@ -3012,6 +3032,7 @@ fn build_supervisor_final_report(
         entry.catalog_snapshot_digest = None;
         entry.catalog_revisions.clear();
         entry.rejected_candidates.clear();
+        entry.absent_lanes.clear();
         entry.quota_evidence = None;
         entry.evidence_gap = Some(
             "assignment parked by the pre-claim viability gate before model or effort selection"
@@ -3882,6 +3903,14 @@ fn prepare_supervisor_run(
         mut plan_metadata,
     } = loaded;
     validate_max_concurrent_children(max_concurrent_children)?;
+    super::plan_validation::validate_effective_run_budget_reservations(
+        &plan,
+        &plan_metadata.run_budget,
+        options.budget_overrides,
+        execution_runtime == SupervisorExecutionRuntime::Verified
+            && plan_metadata.execution_target.is_none()
+            && plan_metadata.evidence_only_reaudit.is_none(),
+    )?;
     match worktree_creation {
         SupervisorWorktreeCreation::Bound(_)
         | SupervisorWorktreeCreation::BoundSourceHead(_, _)
@@ -4085,6 +4114,8 @@ fn prepare_supervisor_run(
                 assignment_shapes: Some(&assignment_shapes),
                 repo: &repo,
                 current_run: Some(&options.run_id),
+                codex_bin: (runtime == SupervisorRuntime::Codex)
+                    .then_some(options.codex_bin.as_path()),
                 runtime,
                 execution_runtime,
                 runtime_model_catalog: &runtime_model_catalog,
@@ -4096,6 +4127,21 @@ fn prepare_supervisor_run(
             },
         )?
     };
+    if selection.selection_preflight_failure.is_none() {
+        if let Some(config) = super::decision_shadow::decision_provider_from_env()? {
+            for record in super::decision_shadow::shadow_decision_records(
+                &config,
+                &plan.task,
+                &selection.decisions,
+            ) {
+                artifact_writer.write_json(
+                    super::decision_shadow::shadow_record_path(&record),
+                    &record,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+        }
+    }
     if selection.selection_preflight_failure.is_none() && !selector_plan.assignments.is_empty() {
         plan.role_models = selector_plan.role_models;
         plan.review_lenses = selector_plan.review_lenses;
@@ -4197,6 +4243,8 @@ pub(super) struct PreparedSupervisorSelectionRequest<'a> {
     pub(super) repo: &'a Path,
     pub(super) current_run: Option<&'a RunId>,
     pub(super) runtime: SupervisorRuntime,
+    /// Primary Codex executable, if Codex is primary; secondary Codex uses its default.
+    pub(super) codex_bin: Option<&'a Path>,
     pub(super) execution_runtime: SupervisorExecutionRuntime,
     pub(super) runtime_model_catalog: &'a RuntimeModelCatalogAcquisition,
     pub(super) admission_policy_input: &'a SupervisorAdmissionPolicyInput,
@@ -4211,7 +4259,7 @@ fn cam_provider_id_for_supervisor_runtime(runtime: SupervisorRuntime) -> Option<
         SupervisorRuntime::GeminiCli => Some("gemini-cli"),
         SupervisorRuntime::ClaudeCode => Some("claude-code"),
         SupervisorRuntime::Cursor => Some("cursor"),
-        SupervisorRuntime::DeepSeek | SupervisorRuntime::Fake => None,
+        SupervisorRuntime::DeepSeek | SupervisorRuntime::Vibe | SupervisorRuntime::Fake => None,
     }
 }
 
@@ -5001,6 +5049,7 @@ pub(super) fn install_selected_grok_review_fixture<'a>(
         provenance: Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some("2026-09-19T00:00:00Z".to_string()),
+            client_version: None,
             stale: false,
             principal_binding: Some(binding),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -5470,6 +5519,7 @@ fn install_concurrent_fixture_observations(
         provenance: Some(ModelCatalogProvenance {
             source_kind: ModelCatalogSourceKind::AuthenticatedCatalog,
             fetched_at: Some("2026-09-19T00:00:00Z".to_string()),
+            client_version: None,
             stale: false,
             principal_binding: Some(binding),
             access_basis: Some(ModelAccessBasis::ConfirmedModelEntitlement),
@@ -6180,6 +6230,90 @@ pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) admission_overrides: SupervisorAdmissionConfig,
     pub(crate) max_concurrent_children: usize,
     pub(crate) objective_profile: Option<&'a str>,
+    /// Effective Codex CLI binding: --runtime-bin takes precedence over --codex-bin.
+    pub(crate) codex_bin: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn qualify_normal_intake_runtime(
+    repo: &Path,
+    runtime: SupervisorRuntime,
+    codex_bin: Option<&Path>,
+) -> Result<PathBuf> {
+    crate::runtime_adapter::RuntimeAdapterConfig::try_from_environment(runtime)?;
+    let program = match super::runtime_executables::catalog_program(repo, runtime)? {
+        Some(Some(program)) => program,
+        Some(None) => bail!("runtime has no frozen executable binding"),
+        None => super::assignment_execution::configured_runtime_program(runtime, codex_bin)?,
+    };
+    crate::external_agent::qualify_runtime_executable_for_selection(runtime, &program, repo)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_normal_intake_observations(
+    repo: &Path,
+    run_id: Option<&str>,
+    codex_bin: Option<&Path>,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let runtimes = coding_agent_manager_lib::providers::registry()
+        .iter()
+        .filter_map(|adapter| super::selection_bridge::runtime_for_account_provider(adapter.id()))
+        .filter(|runtime| super::runtime_executables::runtime_allowed(*runtime))
+        .collect::<Vec<_>>();
+    normal_intake_observations(
+        runtimes,
+        |runtime| qualify_normal_intake_runtime(repo, runtime, codex_bin),
+        |runtime| account_observation_for_launch_runtime(runtime, run_id),
+    )
+}
+
+/// Only launchable device candidates reach account/model scoring. Keep concrete
+/// normalized reasons when all candidates are absent, unsafe or unselected.
+#[cfg(target_os = "linux")]
+pub(super) fn normal_intake_observations(
+    runtimes: impl IntoIterator<Item = SupervisorRuntime>,
+    mut qualify: impl FnMut(SupervisorRuntime) -> Result<PathBuf>,
+    mut observe: impl FnMut(SupervisorRuntime) -> Result<Option<AccountObserveResult>>,
+) -> Result<(Vec<(SupervisorRuntime, AccountObserveResult)>, String)> {
+    let mut observations = Vec::new();
+    let mut reasons = Vec::new();
+    for runtime in runtimes {
+        let (reason, detail) = match qualify(runtime) {
+            Ok(_) => match observe(runtime)? {
+                Some(observation) => {
+                    observations.push((runtime, observation));
+                    continue;
+                }
+                None => (
+                    "no_selected_account",
+                    "no selected complete account".to_string(),
+                ),
+            },
+            Err(error) => {
+                let missing = !error
+                    .is::<crate::external_agent::RuntimeExecutableQualificationRefused>()
+                    && error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    });
+                (
+                    if missing {
+                        "missing_executable"
+                    } else {
+                        "unsafe_selection"
+                    },
+                    format!("{error:#}"),
+                )
+            }
+        };
+        reasons.push(json!({"runtime": runtime.as_str(), "reason": reason, "detail": detail}));
+    }
+    let reasons = serde_json::to_string(&reasons)?;
+    if observations.is_empty() {
+        bail!("normal account-bound intake refused before dispatch: no launchable runtime with a selected account; runtime_reasons={reasons}");
+    }
+    Ok((observations, reasons))
 }
 
 pub(crate) fn select_normal_intake(
@@ -6214,22 +6348,11 @@ pub(crate) fn select_normal_intake(
             None,
         )?;
         let objective = resolve_objective_profile(repo, config.objective_profile)?;
-        let mut observations = Vec::new();
-        for adapter in coding_agent_manager_lib::providers::registry() {
-            let runtime = match adapter.id() {
-                "codex-cli" => SupervisorRuntime::Codex,
-                "grok-cli" => SupervisorRuntime::Grok,
-                "cursor" => SupervisorRuntime::Cursor,
-                "claude-code" => SupervisorRuntime::ClaudeCode,
-                "gemini-cli" => SupervisorRuntime::GeminiCli,
-                _ => continue,
-            };
-            if let Some(observation) =
-                account_observation_for_launch_runtime(runtime, Some(run_id.as_str()))?
-            {
-                observations.push((runtime, observation));
-            }
-        }
+        let (observations, runtime_reasons) = discover_normal_intake_observations(
+            repo,
+            Some(run_id.as_str()),
+            Some(config.codex_bin),
+        )?;
         let history = load_frozen_outcome_history(repo, run_id)?;
         let (selected, decision) =
             super::selection_bridge::select_normal_account_intake_with_assessment(
@@ -6240,10 +6363,10 @@ pub(crate) fn select_normal_intake(
                 &objective,
                 Some(&history),
                 Some(assessment),
-            )?;
+            ).with_context(|| format!("normal intake selection refused before dispatch; runtime_reasons={runtime_reasons}"))?;
         let selected = selected.with_context(|| {
             format!(
-                "normal account-bound intake refused before dispatch: {}{}",
+                "normal account-bound intake refused before dispatch: {}{}; runtime_reasons={runtime_reasons}",
                 decision.decision_reason,
                 crate::selection::runtime_model_policy::missing_model_guidance(
                     &decision.normalized_input
@@ -6251,6 +6374,8 @@ pub(crate) fn select_normal_intake(
             )
         })?;
         let runtime = super::selection_bridge::runtime_from_name(&selected.candidate().runtime)?;
+        qualify_normal_intake_runtime(repo, runtime, Some(config.codex_bin))
+            .context("normal intake executable qualification changed before dispatch")?;
         // Check the complete live tuple again before handing this binding to the
         // ordinary supervisor. Execution still performs its own account checks.
         let provider = &selected.account_binding().provider_id;
@@ -6854,11 +6979,14 @@ fn initialize_supervisor_selection_with_catalog_discovery(
         repo,
         current_run,
         runtime,
+        codex_bin,
         execution_runtime,
         runtime_model_catalog,
         admission_policy_input,
         quota,
     } = request;
+    #[cfg(not(target_os = "linux"))]
+    let _ = codex_bin;
     if plan_metadata.resolved_routing_policy.is_none() {
         plan_metadata.resolved_routing_policy =
             Some(crate::selection::routing_policy::load_routing_policy(repo)?);
@@ -6905,6 +7033,7 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                 repo,
                 current_run,
                 runtime,
+                codex_bin,
                 execution_runtime,
                 runtime_model_catalog,
                 admission_policy_input,
@@ -6963,11 +7092,15 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                     assignment.runtime.is_none()
                         || assignment.runtime == Some(SupervisorRuntime::Fake)
                 });
-            let advertised = if local_deterministic_fake {
-                AdvertisedCatalogSet::empty()
-            } else {
-                discover_catalogs(repo)?
-            };
+            // Normal intake already uses account-bound model observations.
+            // Optional live catalog discovery cannot add authority to that
+            // route, and must not launch an absent unrelated runtime.
+            let advertised =
+                if local_deterministic_fake || plan_metadata.normal_intake_selection.is_some() {
+                    AdvertisedCatalogSet::empty()
+                } else {
+                    discover_catalogs(repo)?
+                };
             #[cfg(all(test, target_os = "linux"))]
             let advertised = CAM_OBSERVE_TEST_OVERRIDE
                 .with(|cell| {
@@ -6979,8 +7112,23 @@ fn initialize_supervisor_selection_with_catalog_discovery(
             let frozen_history = current_run
                 .map(|run| load_frozen_outcome_history(repo, run))
                 .transpose()?;
-            let account_observations =
-                account_observations_for_selection(runtime, current_run.map(RunId::as_str))?;
+            let account_observations = if plan_metadata.normal_intake_selection.is_some() {
+                #[cfg(target_os = "linux")]
+                {
+                    discover_normal_intake_observations(
+                        repo,
+                        current_run.map(RunId::as_str),
+                        codex_bin,
+                    )?
+                    .0
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Vec::new()
+                }
+            } else {
+                account_observations_for_selection(runtime, current_run.map(RunId::as_str))?
+            };
             #[cfg(target_os = "linux")]
             let account_observation = account_observations
                 .iter()
@@ -7006,23 +7154,42 @@ fn initialize_supervisor_selection_with_catalog_discovery(
                 // than carrying an earlier advertisement as live access proof.
                 plan_metadata.normal_intake_selection = Some(revalidated);
             }
-            let resolution = super::selection_bridge::initialize_supervisor_selection_with_shapes(
-                plan,
-                runtime,
-                catalog,
-                admission_policy_input,
-                &advertised,
-                plan_metadata.resolved_objective_profile.as_ref(),
-                quota,
-                frozen_history.as_ref(),
-                &account_observations,
-                if plan_metadata.evidence_only_reaudit.is_some() {
-                    None
-                } else {
-                    plan_metadata.task_routing_assessment.as_ref()
-                },
-                assignment_shapes,
-            )?;
+            // The rewritten re-audit task never matches the source
+            // declaration, so an evidence-only re-audit uses its copied
+            // source assessment only after authenticating it against the
+            // finalized source run.
+            let resolution = match plan_metadata.evidence_only_reaudit.as_ref() {
+                Some(operation) => {
+                    super::selection_bridge::initialize_supervisor_selection_with_authenticated_reaudit(
+                        plan,
+                        runtime,
+                        catalog,
+                        admission_policy_input,
+                        &advertised,
+                        plan_metadata.resolved_objective_profile.as_ref(),
+                        quota,
+                        frozen_history.as_ref(),
+                        &account_observations,
+                        repo,
+                        operation,
+                        plan_metadata.task_routing_assessment.as_ref(),
+                        assignment_shapes,
+                    )?
+                }
+                None => super::selection_bridge::initialize_supervisor_selection_with_shapes(
+                    plan,
+                    runtime,
+                    catalog,
+                    admission_policy_input,
+                    &advertised,
+                    plan_metadata.resolved_objective_profile.as_ref(),
+                    quota,
+                    frozen_history.as_ref(),
+                    &account_observations,
+                    plan_metadata.task_routing_assessment.as_ref(),
+                    assignment_shapes,
+                )?,
+            };
             #[cfg(all(test, target_os = "linux"))]
             let resolution = {
                 let mut resolution = resolution;
@@ -7286,6 +7453,36 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    // Before run preparation, provider reservation, or the external runner.
+    #[cfg(target_os = "linux")]
+    let _catalog_guard = {
+        #[cfg(test)]
+        let test_data_dir = CAM_OBSERVE_TEST_OVERRIDE.with(|slot| {
+            slot.borrow().as_ref().and_then(|harness| {
+                harness
+                    .registry
+                    .metadata_path()
+                    .parent()
+                    .map(Path::to_path_buf)
+            })
+        });
+        #[cfg(not(test))]
+        let test_data_dir: Option<PathBuf> = None;
+        let data_dir = test_data_dir
+            .or_else(|| project_dirs().map(|dirs| dirs.data_dir().to_path_buf()))
+            .context("catalog exclusion requires the managed account data directory")?;
+        crate::codex_catalog::RunCatalogGuard::acquire(
+            &data_dir,
+            &options.repo,
+            options.runtime != SupervisorRuntime::Fake,
+        )?
+    };
+    // Launch still rechecks these conditions on the child workspace.
+    // The evaluator opens without searching, so discover the worktree root the same way preparation does.
+    if super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan) {
+        let repo = discover_repo_root(&options.repo)?;
+        super::plan_validation::refuse_writable_static_repository_conditions(&repo)?;
+    }
     let PreparedSupervisorRun {
         plan,
         requested_plan,
@@ -7414,6 +7611,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut budget_degradations = Vec::new();
     let mut assignment_effort_bindings = Vec::new();
     let mut circuit_breaker_trip = None;
+    let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
     let run_result = (|| -> Result<()> {
         initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
@@ -7543,6 +7741,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         budget_degradations.append(&mut progress.budget_degradation.records);
         assignment_effort_bindings
             .append(&mut progress.budget_degradation.assignment_effort_bindings);
+        breaker_prevented_admission = progress.breaker_prevented_admission;
         circuit_breaker_trip = progress.circuit_breaker_trip;
 
         let fatal_errors = collect_indexed_assignment_outcomes(
@@ -7564,7 +7763,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             paths: Vec::new(),
         });
     }
-    let breaker_tripped = circuit_breaker_trip.is_some();
+    let breaker_tripped = circuit_breaker_trip.is_some() && breaker_prevented_admission;
     let mut supervisor_breaker_trip = circuit_breaker_trip.map(|trip| SupervisorBreakerTrip {
         reason: trip.reason,
         window: trip.window,
@@ -7572,14 +7771,25 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         recovery_guidance: BREAKER_RECOVERY_GUIDANCE.to_string(),
     });
     if let Some(trip) = &supervisor_breaker_trip {
-        collected.findings.push(Finding {
-            severity: FindingSeverity::Error,
-            message: format!(
-                "swarm-health circuit breaker opened and drained active assignments: {:?}",
-                trip.reason
-            ),
-            paths: Vec::new(),
-        });
+        if breaker_tripped {
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "swarm-health circuit breaker opened and drained active assignments: {:?}",
+                    trip.reason
+                ),
+                paths: Vec::new(),
+            });
+        } else {
+            collected.findings.push(Finding {
+                severity: FindingSeverity::Warning,
+                message: format!(
+                    "swarm-health circuit breaker opened after every planned assignment had been admitted, so no pending assignment was stopped: {:?}",
+                    trip.reason
+                ),
+                paths: Vec::new(),
+            });
+        }
     }
 
     let mut scheduler_resources = CollectedSchedulerResources::take_from(&mut collected);
@@ -7650,7 +7860,14 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             (None, true)
         }
     };
-    if nested_workers_lack_observed_usage(&plan, run_budget_report.as_ref()) {
+    let unbound_worker_settlements = budget_ledger
+        .unbound_worker_settlements()
+        .unwrap_or_default();
+    if nested_workers_lack_observed_usage(
+        &plan,
+        run_budget_report.as_ref(),
+        &unbound_worker_settlements,
+    ) {
         collected.findings.push(Finding {
             severity: FindingSeverity::Warning,
             message: "separate process usage is unavailable for one or more authored Workers (unlaunched or without verified complete settlements); observed Worker settlements remain included in totals".into(),
@@ -8362,6 +8579,9 @@ mod selection_policy_tests {
                 .models
                 .iter()
                 .filter(|prior| prior.runtime == "codex")
+                .filter(|prior| {
+                    crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+                })
                 .map(|prior| prior.model.clone()),
         )?);
         let admission = SupervisorAdmissionPolicyInput {
@@ -8621,6 +8841,14 @@ mod selection_policy_tests {
         let temporary = tempfile::tempdir().expect("temporary selector repository");
         let repo_path = temporary.path().join("repo");
         let repository = git2::Repository::init(&repo_path).expect("initialize repository");
+        let mut local = git2::Config::open(&repository.path().join("config"))
+            .expect("open selector fixture config");
+        local
+            .set_str("user.name", "maco test")
+            .expect("set selector fixture user.name");
+        local
+            .set_str("user.email", "maco-test@example.invalid")
+            .expect("set selector fixture user.email");
         fs::write(repo_path.join("README.md"), "baseline\n").expect("write baseline");
         fs::create_dir(repo_path.join("tests")).expect("create selector test directory");
         fs::write(
@@ -8658,6 +8886,7 @@ mod selection_policy_tests {
             runtime: SupervisorRuntime::Codex,
             allow_dirty_primary: true,
             allow_live_run_collision: false,
+            development_codex_network: false,
             admission_overrides: SupervisorAdmissionConfig::default(),
             budget_overrides: RunBudgetLimits::default(),
             budget_max_duration_seconds: None,
@@ -8858,6 +9087,7 @@ mod selection_policy_tests {
             backend: ReviewLensBackendConfig::Model {
                 backend_id: "custom-provider".to_string(),
                 model: "custom-auditor".to_string(),
+                model_provider: None,
                 reasoning_effort: Some("ultra".to_string()),
             },
             information_scope: ReviewInformationScope::OutputReportOnly,
@@ -9598,6 +9828,9 @@ mod selection_policy_tests {
             .models
             .iter()
             .filter(|prior| prior.runtime == "codex")
+            .filter(|prior| {
+                crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+            })
         {
             assert!(codex_catalog.contains(&prior.model));
         }
@@ -10068,6 +10301,7 @@ mod selection_policy_tests {
                 repo,
                 current_run: None,
                 runtime: SupervisorRuntime::Codex,
+                codex_bin: None,
                 execution_runtime: SupervisorExecutionRuntime::Verified,
                 runtime_model_catalog: catalog,
                 admission_policy_input: admission,
@@ -10363,6 +10597,108 @@ mod selection_policy_tests {
         }
 
         #[test]
+        fn prepared_normal_intake_uses_qualified_accounts_without_catalog_probes() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _socket = crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(None);
+            let _cam = activate_stub(true, SchedulerObserveStubMode::ObservedModels);
+            let (_temporary, repo, catalog, admission, mut plan, mut metadata) =
+                prepared_selection_fixture()?;
+            let program = repo.parent().unwrap().join("codex");
+            fs::write(&program, "#!/bin/sh\nexit 99\n")?;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o555))?;
+            struct RestoreExecutable;
+            impl Drop for RestoreExecutable {
+                fn drop(&mut self) {
+                    crate::external_agent::set_injected_trusted_codex_executable_for_test(None);
+                }
+            }
+            crate::external_agent::set_injected_trusted_codex_executable_for_test(Some(
+                program.clone(),
+            ));
+            let _executable = RestoreExecutable;
+            assert_eq!(
+                independently_verified_supervisor_catalog_codex_executable(&program, &repo)
+                    .map_err(|failure| anyhow!(failure.summary))?,
+                fs::canonicalize(&program)?,
+            );
+            crate::external_agent::reset_codex_runtime_model_catalog_process_launch_attempts_for_test();
+            plan.task = "Create marker.txt with one line: ready".into();
+            plan.assignments = vec![super::terminal_worker_assignment("normal-worker")];
+            plan.assignments[0].role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+            plan.assignments[0].assigned_paths = vec!["marker.txt".into()];
+            plan.assignments[0].task = Some(plan.task.clone());
+            plan.assignments[0].notes = Some(format!(
+                "maco-preclaim-v1:{}",
+                serde_json::json!({"verification_contract": {
+                    "kind": "direct_explicit_new_file_creation",
+                    "assigned_path": "marker.txt",
+                    "execution_assignment": {
+                        "id": "normal-worker",
+                        "phase": "execution",
+                        "role": "worker",
+                        "role_category": "non_delegating_terminal_worker",
+                        "task_sha256": crate::artifacts::state_auth::sha256_hex(plan.task.as_bytes()),
+                    }
+                }}),
+            ));
+            plan.role_models.clear();
+            let _policy =
+                crate::supervise::bind_assessed_injected_plan(&plan, &repo, &mut metadata)?;
+            let (observations, _) =
+                discover_normal_intake_observations(&repo, None, Some(&program))?;
+            let (selected, _) =
+                super::super::super::selection_bridge::select_normal_account_intake_with_assessment(
+                    &plan,
+                    metadata.resolved_routing_policy.as_ref().unwrap(),
+                    &observations,
+                    &admission,
+                    metadata.resolved_objective_profile.as_ref().unwrap(),
+                    None,
+                    metadata.task_routing_assessment.as_ref(),
+                )?;
+            let selected = selected.context("qualified normal intake")?;
+            assert_eq!(selected.account_binding().provider_id, "codex-cli");
+            assert_eq!(selected.account_binding().account_id, "work");
+            metadata.normal_intake_selection = Some(selected);
+            let mut request = prepared_codex_request(&repo, &catalog, &admission);
+            request.codex_bin = Some(&program);
+            let resolution = initialize_supervisor_selection_with_catalog_discovery(
+                &mut plan,
+                &mut metadata,
+                request,
+                |_| panic!("normal intake must not execute optional runtime catalog probes"),
+            )?;
+            assert!(resolution.selection_preflight_failure.is_none());
+            assert_eq!(plan.assignments[0].runtime, Some(SupervisorRuntime::Codex));
+            // Keep the qualified logical default installed. Revalidation must
+            // still refuse a missing override rather than rediscover that default.
+            let missing_program = repo.parent().unwrap().join("missing-codex");
+            let mut request = prepared_codex_request(&repo, &catalog, &admission);
+            request.codex_bin = Some(&missing_program);
+            let error = initialize_supervisor_selection_with_catalog_discovery(
+                &mut plan,
+                &mut metadata,
+                request,
+                |_| panic!("normal intake must not probe catalogs on refusal"),
+            )
+            .expect_err("missing effective Codex override must fail revalidation");
+            let message = format!("{error:#}");
+            assert!(message.contains("runtime_reasons="), "{message}");
+            assert!(message.contains("missing_executable"), "{message}");
+            assert!(
+                message.contains(&missing_program.display().to_string()),
+                "{message}"
+            );
+            assert_eq!(
+                crate::external_agent::codex_runtime_model_catalog_process_launch_attempts_for_test(
+                ),
+                0,
+            );
+            Ok(())
+        }
+
+        #[test]
         fn prepared_fake_real_runtime_overrides_retain_catalog_discovery_errors() -> Result<()> {
             let (_temporary, repo, _, admission, mut plan, mut metadata) =
                 prepared_selection_fixture()?;
@@ -10420,6 +10756,11 @@ mod selection_policy_tests {
         #[test]
         fn headless_codex_setup_selection_supplies_managed_catalog_and_launch_binding() -> Result<()>
         {
+            if crate::containment_probe::skip_if_host_ownership_unavailable(
+                "supervise::scheduler::selection_policy_tests::account_observe_wire::headless_codex_setup_selection_supplies_managed_catalog_and_launch_binding",
+            )? {
+                return Ok(());
+            }
             use crate::account_authority::{codex_run_account_binding, CodexRunAccountBinding};
             use coding_agent_manager_lib::providers::codex_cli::{device_setup, CodexCliAdapter};
             let _socket = crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard::install(None);
@@ -11477,6 +11818,11 @@ mod selection_policy_tests {
 
         #[test]
         fn scheduler_account_observe_routes_through_configured_authority_socket() -> Result<()> {
+            if crate::containment_probe::skip_if_host_ownership_unavailable(
+                "supervise::scheduler::selection_policy_tests::account_observe_wire::scheduler_account_observe_routes_through_configured_authority_socket",
+            )? {
+                return Ok(());
+            }
             use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
             use coding_agent_manager_lib::account_authority::{
                 listen, resolve_socket_path, AuthorityContext, AuthorityServerConfig,
@@ -11554,7 +11900,10 @@ mod selection_policy_tests {
                 }
             }
 
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::Builder::new()
+                .prefix("maco-t")
+                .tempdir_in("/tmp")
+                .expect("tempdir");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
             let root = fs::canonicalize(dir.path()).expect("canonical");
             let data = root.join("data");
@@ -11601,6 +11950,11 @@ mod selection_policy_tests {
 
         #[test]
         fn scheduler_grok_socket_observe_freezes_selected_binding() -> Result<()> {
+            if crate::containment_probe::skip_if_host_ownership_unavailable(
+                "supervise::scheduler::selection_policy_tests::account_observe_wire::scheduler_grok_socket_observe_freezes_selected_binding",
+            )? {
+                return Ok(());
+            }
             use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
             use crate::account_authority::{
                 admit_grok_run_account_binding, frozen_observed_grok_selection,
@@ -11683,7 +12037,10 @@ mod selection_policy_tests {
             }
 
             let _freeze = FrozenGrokSelectionGuard::pin(None);
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::Builder::new()
+                .prefix("maco-t")
+                .tempdir_in("/tmp")
+                .expect("tempdir");
             fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
             let root = fs::canonicalize(dir.path()).expect("canonical");
             let data = root.join("data");

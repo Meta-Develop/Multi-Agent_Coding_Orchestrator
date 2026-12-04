@@ -9,6 +9,43 @@ const CHILD_ASSERTED_FIXED_VERSION_PROBE_MESSAGE: &str =
 const CHILD_ASSERTED_CODEX_PARENT_EVIDENCE_MESSAGE: &str =
     "child report attempted to self-assert parent-process Codex model, effort, and usage evidence";
 
+pub(super) fn reject_child_asserted_capacity_retry_recovery(
+    report_path: &Path,
+    report: &mut OrchestratorReviewReport,
+) {
+    let mut asserted = false;
+    for record in report
+        .commands_run
+        .iter_mut()
+        .chain(
+            report
+                .worker_reports
+                .iter_mut()
+                .flat_map(|worker| &mut worker.commands_run),
+        )
+        .chain(
+            report
+                .audit_reports
+                .iter_mut()
+                .flat_map(|auditor| &mut auditor.commands_run),
+        )
+    {
+        asserted |= record.capacity_retry_recovered.take().is_some();
+    }
+    if asserted {
+        report.status = ReviewStatus::Failed;
+        report.accepted = false;
+        report.rejected = true;
+        report.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message:
+                "child report attempted to self-assert supervisor-owned capacity retry recovery"
+                    .into(),
+            paths: vec![report_path.to_path_buf()],
+        });
+    }
+}
+
 fn command_records_contain_grok_stream_usage_evidence(records: &[CommandRunRecord]) -> bool {
     records
         .iter()
@@ -385,18 +422,20 @@ pub(super) fn collect_child_report_for_runtime(
     context: ChildReportCollectionContext<'_>,
     runtime: SupervisorRuntime,
 ) -> (OrchestratorReviewReport, Vec<String>) {
-    collect_child_report_from_source(context, runtime, ChildReportSource::CapturedBytes)
+    collect_child_report_from_source(context, runtime, ChildReportSource::CapturedBytes, None)
 }
 
 pub(super) fn collect_managed_parent_report_for_runtime(
     context: ChildReportCollectionContext<'_>,
     runtime: SupervisorRuntime,
     parsed: Result<ParsedReport<OrchestratorReviewReport>>,
+    worker_worktree_bindings: Option<&WorkerJournalWorktreeBindings>,
 ) -> (OrchestratorReviewReport, Vec<String>) {
     collect_child_report_from_source(
         context,
         runtime,
         ChildReportSource::ManagedParentParsed(Box::new(parsed)),
+        worker_worktree_bindings,
     )
 }
 
@@ -415,6 +454,7 @@ fn collect_child_report_from_source(
     context: ChildReportCollectionContext<'_>,
     runtime: SupervisorRuntime,
     source: ChildReportSource,
+    worker_worktree_bindings: Option<&WorkerJournalWorktreeBindings>,
 ) -> (OrchestratorReviewReport, Vec<String>) {
     let ChildReportCollectionContext {
         assignment,
@@ -497,6 +537,7 @@ fn collect_child_report_from_source(
     let mut report = match parsed_report {
         Ok(parsed) => {
             let mut report = parsed.report;
+            reject_child_asserted_capacity_retry_recovery(report_path, &mut report);
             reject_child_asserted_grok_stream_usage_evidence(report_path, &mut report);
             reject_child_asserted_grok_acp_parent_evidence(report_path, &mut report);
             reject_child_asserted_codex_parent_evidence(
@@ -746,12 +787,24 @@ fn collect_child_report_from_source(
     if let Some(source) = evidence_only_source {
         validate_evidence_only_report_preservation(source, report_path, &mut report);
     } else {
-        validate_worker_journal_worktree_binding(
-            worker_journals,
-            worktree_path,
-            child_base_head,
-            &mut report,
-        );
+        if let Some(bindings) = worker_worktree_bindings {
+            validate_worker_journal_bindings(
+                worker_journals,
+                &mut report,
+                |worker_id, observations| {
+                    bindings
+                        .get(worker_id)
+                        .is_some_and(|binding| binding.matches(observations))
+                },
+            );
+        } else {
+            validate_worker_journal_worktree_binding(
+                worker_journals,
+                worktree_path,
+                child_base_head,
+                &mut report,
+            );
+        }
         validate_worker_execution_journal_evidence(
             assignment,
             report_path,
@@ -767,20 +820,7 @@ fn read_direct_worker_report(
     contents: Option<&[u8]>,
     display_path: &Path,
 ) -> Result<ParsedReport<WorkerReport>> {
-    let contents =
-        contents.context("external run did not capture a descriptor-held direct worker report")?;
-    let contents = std::str::from_utf8(contents).with_context(|| {
-        format!(
-            "descriptor-held direct worker report is not UTF-8: {}",
-            display_path.display()
-        )
-    })?;
-    parse_report_json(contents).with_context(|| {
-        format!(
-            "failed to parse direct worker report {}",
-            display_path.display()
-        )
-    })
+    read_worker_report(contents, display_path)
 }
 
 pub(super) fn direct_worker_report_envelope(worker: WorkerReport) -> OrchestratorReviewReport {
@@ -1016,22 +1056,29 @@ fn all_failed_commands_are_licensed(
         .iter()
         .map(|failure| failure.failure_signature.as_str())
         .collect::<Vec<_>>();
-    report
-        .commands_run
-        .iter()
+    std::iter::once(report.commands_run.as_slice())
         .chain(
             report
                 .worker_reports
                 .iter()
-                .flat_map(|worker| worker.commands_run.iter()),
+                .map(|worker| worker.commands_run.as_slice()),
         )
-        .filter(|command| command.status != ReviewStatus::Succeeded)
-        .all(|command| {
-            !command.timed_out
-                && command.error.is_none()
-                && command.environment_failures.is_empty()
-                && signatures.iter().any(|signature| {
-                    command.stdout.contains(*signature) || command.stderr.contains(*signature)
+        .all(|commands| {
+            commands
+                .iter()
+                .enumerate()
+                .filter(|(index, command)| {
+                    command.status != ReviewStatus::Succeeded
+                        && !command_is_repaired_by_later_success(command, &commands[index + 1..])
+                })
+                .all(|(_, command)| {
+                    !command.timed_out
+                        && command.error.is_none()
+                        && command.environment_failures.is_empty()
+                        && signatures.iter().any(|signature| {
+                            command.stdout.contains(*signature)
+                                || command.stderr.contains(*signature)
+                        })
                 })
         })
 }
@@ -1378,6 +1425,120 @@ pub(super) fn collect_parent_auditor_report(
     report
 }
 
+struct ReviewLensAuditorStructure {
+    normalized_paths: Option<Vec<PathBuf>>,
+    normalized_workers: Option<BTreeSet<String>>,
+    failed_requirements: Vec<&'static str>,
+}
+
+fn review_lens_auditor_structure(
+    expected_auditor_id: &str,
+    report: &AuditorReport,
+    licensed_breakage_review: Option<&LicensedBreakageReview>,
+) -> ReviewLensAuditorStructure {
+    let normalized_paths = normalize_paths(report.reviewed_paths.clone()).ok();
+    let normalized_workers = report
+        .reviewed_worker_ids
+        .iter()
+        .map(|worker_id| normalize_agent_id(worker_id))
+        .collect::<Result<BTreeSet<_>>>()
+        .ok();
+    let rejection_kind_requirement =
+        if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
+            (
+                report.rejection_kind.is_none(),
+                "rejection_kind must be absent for an accepted succeeded report",
+            )
+        } else if report.rejected || report.status == ReviewStatus::Rejected {
+            (
+                report.rejection_kind.is_some(),
+                "rejection_kind must be present for a rejected report",
+            )
+        } else {
+            (true, "")
+        };
+    let licensed_breakage_requirement = if licensed_breakage_review.is_some() {
+        "licensed_breakage_review requires exactly one succeeded licensed_breakage_declaration validation whose message matches declaration_sha256"
+    } else {
+        "validation_results must not contain a licensed_breakage_declaration marker without licensed_breakage_review"
+    };
+    let failed_requirements = [
+        (
+            normalized_paths.is_some(),
+            "reviewed_paths must pass repository-relative path normalization",
+        ),
+        (
+            normalized_workers.is_some(),
+            "reviewed_worker_ids must pass agent ID normalization",
+        ),
+        (
+            report.id == expected_auditor_id,
+            "id must match the expected auditor ID",
+        ),
+        (report.role == AgentRole::Auditor, "role must be auditor"),
+        (
+            report.no_further_delegation == Some(true),
+            "no_further_delegation must be true",
+        ),
+        (report.read_only, "read_only must be true"),
+        (
+            !report.commands_run.is_empty(),
+            "commands_run must contain at least one record",
+        ),
+        (
+            !report.validation_results.is_empty(),
+            "validation_results must contain at least one entry",
+        ),
+        (
+            auditor_accepted_licensed_breakage(report, licensed_breakage_review),
+            licensed_breakage_requirement,
+        ),
+        (
+            !report.remaining_risk.trim().is_empty(),
+            "remaining_risk must not be blank",
+        ),
+        (
+            !report.next_safe_action.trim().is_empty(),
+            "next_safe_action must not be blank",
+        ),
+        rejection_kind_requirement,
+    ]
+    .into_iter()
+    .filter_map(|(valid, requirement)| (!valid).then_some(requirement))
+    .collect();
+    ReviewLensAuditorStructure {
+        normalized_paths,
+        normalized_workers,
+        failed_requirements,
+    }
+}
+
+pub(super) fn record_review_lens_structural_findings(
+    lens: &ReviewLensConfig,
+    expected_auditor_id: &str,
+    auditor_report: &AuditorReport,
+    child_report: &mut OrchestratorReviewReport,
+) {
+    let structure = review_lens_auditor_structure(
+        expected_auditor_id,
+        auditor_report,
+        child_report.licensed_breakage_review.as_ref(),
+    );
+    child_report.findings.extend(
+        structure
+            .failed_requirements
+            .into_iter()
+            .map(|requirement| Finding {
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "review lens '{}' has a structurally invalid auditor report: {requirement}",
+                    lens.id
+                ),
+                paths: Vec::new(),
+            }),
+    );
+}
+
 pub(super) fn review_lens_verdict_from_auditor(
     lens: &ReviewLensConfig,
     expected_request: &ReviewLensRequest,
@@ -1387,31 +1548,9 @@ pub(super) fn review_lens_verdict_from_auditor(
     licensed_breakage_review: Option<&LicensedBreakageReview>,
     process_procedural_failure: bool,
 ) -> Result<ReviewLensVerdict> {
-    let normalized_paths = normalize_paths(report.reviewed_paths.clone()).ok();
-    let normalized_workers = report
-        .reviewed_worker_ids
-        .iter()
-        .map(|worker_id| normalize_agent_id(worker_id))
-        .collect::<Result<BTreeSet<_>>>()
-        .ok();
-    let structurally_valid = normalized_paths.is_some()
-        && normalized_workers.is_some()
-        && report.id == expected_auditor_id
-        && report.role == AgentRole::Auditor
-        && report.no_further_delegation == Some(true)
-        && report.read_only
-        && !report.commands_run.is_empty()
-        && !report.validation_results.is_empty()
-        && auditor_accepted_licensed_breakage(report, licensed_breakage_review)
-        && !report.remaining_risk.trim().is_empty()
-        && !report.next_safe_action.trim().is_empty()
-        && if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
-            report.rejection_kind.is_none()
-        } else if report.rejected || report.status == ReviewStatus::Rejected {
-            report.rejection_kind.is_some()
-        } else {
-            true
-        };
+    let structure =
+        review_lens_auditor_structure(expected_auditor_id, report, licensed_breakage_review);
+    let structurally_valid = structure.failed_requirements.is_empty();
     let verdict = if process_procedural_failure || !structurally_valid {
         ReviewLensVerdictStatus::ProceduralFailure
     } else if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
@@ -1422,8 +1561,12 @@ pub(super) fn review_lens_verdict_from_auditor(
         ReviewLensVerdictStatus::ProceduralFailure
     };
     let coverage = ReviewLensCoverage {
-        worker_ids: normalized_workers.unwrap_or_default().into_iter().collect(),
-        paths: normalized_paths.unwrap_or_default(),
+        worker_ids: structure
+            .normalized_workers
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        paths: structure.normalized_paths.unwrap_or_default(),
     };
     let evidence = if verdict == ReviewLensVerdictStatus::ProceduralFailure {
         Vec::new()
@@ -1851,25 +1994,9 @@ pub(super) fn inspect_primary_scope_candidate(
 }
 
 // Decomposition technical success does not derive from the Worker's raw bit.
-// No licensed-failure exceptions authorize decomposition evidence. Unify with
-// reporting::worker_technical_failure(worker, &[]) when that helper lands.
+// No licensed-failure exceptions authorize decomposition evidence.
 pub(super) fn decomposition_worker_technical_failure(worker: &WorkerReport) -> bool {
-    worker.rejected
-        || worker.status != ReviewStatus::Succeeded
-        || !worker.environment_failures.is_empty()
-        || worker.validation_results.iter().any(validation_failed)
-        || worker.commands_run.iter().any(|command| {
-            command.status != ReviewStatus::Succeeded
-                || command.exit_code.is_some_and(|code| code != 0)
-                || command.timed_out
-                || command.error.is_some()
-                || !command.environment_failures.is_empty()
-                || !command.sandbox_denials.is_empty()
-        })
-        || worker
-            .findings
-            .iter()
-            .any(|finding| finding.severity == FindingSeverity::Error)
+    worker_technical_failure(worker, &[])
 }
 
 pub(super) fn bind_supervisor_decomposition_candidate(
@@ -2334,6 +2461,23 @@ fn field_guide_suggestion_bytes(entries: &[FieldGuideEntrySuggestion]) -> Result
     })
 }
 
+/// Restore the declared order when a report lists exactly the declared items in another order (#975).
+pub(super) fn restore_declared_order<T: Ord + Clone>(
+    reported: &mut Vec<T>,
+    declared: &[T],
+) -> bool {
+    if reported.as_slice() == declared {
+        return true;
+    }
+    let reported_set = reported.iter().collect::<BTreeSet<_>>();
+    let declared_set = declared.iter().collect::<BTreeSet<_>>();
+    if reported.len() != declared.len() || reported_set != declared_set {
+        return false;
+    }
+    *reported = declared.to_vec();
+    true
+}
+
 fn normalize_worker_report_plumbing(
     assignment: &OrchestratorAssignment,
     assignment_metadata: &AssignmentMetadata,
@@ -2347,13 +2491,13 @@ fn normalize_worker_report_plumbing(
         && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker)
         && report.id == assignment.id
     {
-        if report.assigned_paths != assignment.assigned_paths {
+        if !restore_declared_order(&mut report.assigned_paths, &assignment.assigned_paths) {
             bail!("assigned_paths do not exactly match the declared direct worker assignment");
         }
-        if report.semantic_symbols != assignment.semantic_symbols {
+        if !restore_declared_order(&mut report.semantic_symbols, &assignment.semantic_symbols) {
             bail!("semantic_symbols do not exactly match the declared direct worker assignment");
         }
-        if report.semantic_modules != assignment.semantic_modules {
+        if !restore_declared_order(&mut report.semantic_modules, &assignment.semantic_modules) {
             bail!("semantic_modules do not exactly match the declared direct worker assignment");
         }
         if report.assignment_kind != AssignmentKind::Ordinary {
@@ -2372,13 +2516,13 @@ fn normalize_worker_report_plumbing(
     let worker = workers_by_id
         .get(report.id.as_str())
         .context("worker is not declared in the assignment")?;
-    if report.assigned_paths != worker.assigned_paths {
+    if !restore_declared_order(&mut report.assigned_paths, &worker.assigned_paths) {
         bail!("assigned_paths do not exactly match the declared worker assignment");
     }
-    if report.semantic_symbols != worker.semantic_symbols {
+    if !restore_declared_order(&mut report.semantic_symbols, &worker.semantic_symbols) {
         bail!("semantic_symbols do not exactly match the declared worker assignment");
     }
-    if report.semantic_modules != worker.semantic_modules {
+    if !restore_declared_order(&mut report.semantic_modules, &worker.semantic_modules) {
         bail!("semantic_modules do not exactly match the declared worker assignment");
     }
     let metadata = worker_assignment_metadata(assignment_metadata, assignment, worker);
@@ -2857,11 +3001,69 @@ pub(super) fn validate_worker_report_evidence(
         "inspect worker reports and rerun the child scope with corrected evidence".to_string();
 }
 
+/// Supervisor-only bindings. Construction verifies a live lease; report and
+/// journal paths never select the directory or base used for acceptance.
+pub(super) struct WorkerJournalWorktreeBinding {
+    directory: crate::safe_state::DirectoryBindingGuard,
+    base: Oid,
+}
+
+pub(super) type WorkerJournalWorktreeBindings = BTreeMap<String, WorkerJournalWorktreeBinding>;
+
+impl WorkerJournalWorktreeBinding {
+    pub(super) fn from_write_lease(
+        manager: &WorktreeManager,
+        worker_id: &str,
+        lease: &ManagedWorktreeWriteLease,
+        base: Oid,
+    ) -> Result<Self> {
+        manager.verify_write_execution_lease(worker_id, lease)?;
+        let directory = crate::safe_state::DirectoryBindingGuard::bind(lease.path())?;
+        manager.verify_write_execution_lease(worker_id, lease)?;
+        Ok(Self { directory, base })
+    }
+
+    fn matches(&self, observations: &[&WorkerJournalObservation]) -> bool {
+        journal_observations_match_worktree(observations, &self.directory, &self.base)
+    }
+}
+
+fn journal_observations_match_worktree(
+    observations: &[&WorkerJournalObservation],
+    directory: &crate::safe_state::DirectoryBindingGuard,
+    base: &Oid,
+) -> bool {
+    let base = base.to_string();
+    observations.iter().all(|observation| {
+        observation.worktree == directory.path()
+            && observation.worktree_identity == *directory.identity()
+            && observation.head_oid.as_deref() == Some(base.as_str())
+    }) && directory.verify().is_ok()
+}
+
 pub(super) fn validate_worker_journal_worktree_binding(
     journals: &WorkerExecutionJournalEvidenceSet,
     worktree: &Path,
     base: &Oid,
     report: &mut OrchestratorReviewReport,
+) {
+    validate_worker_journal_bindings(journals, report, |_, observations| {
+        crate::safe_state::DirectoryBindingGuard::bind(worktree)
+            .as_ref()
+            .is_ok_and(|directory| {
+                observations.iter().all(|observation| {
+                    observation.worktree == worktree
+                        && observation.worktree_identity == *directory.identity()
+                        && observation.head_oid.as_deref() == Some(base.to_string().as_str())
+                }) && directory.verify().is_ok()
+            })
+    });
+}
+
+fn validate_worker_journal_bindings(
+    journals: &WorkerExecutionJournalEvidenceSet,
+    report: &mut OrchestratorReviewReport,
+    matches: impl Fn(&str, &[&WorkerJournalObservation]) -> bool,
 ) {
     for (worker_id, journal) in journals {
         let WorkerExecutionJournalStatus::Loaded(entries) = &journal.status else {
@@ -2874,15 +3076,7 @@ pub(super) fn validate_worker_journal_worktree_binding(
         if observations.is_empty() {
             continue;
         }
-        let binding = crate::safe_state::DirectoryBindingGuard::bind(worktree);
-        let valid = binding.as_ref().is_ok_and(|binding| {
-            observations.iter().all(|observation| {
-                observation.worktree == worktree
-                    && observation.worktree_identity == *binding.identity()
-                    && observation.head_oid.as_deref() == Some(base.to_string().as_str())
-            }) && binding.verify().is_ok()
-        });
-        if !valid {
+        if !matches(worker_id, &observations) {
             let message = format!("worker '{worker_id}' journal observation is not bound to the supervisor's assigned worktree identity and base HEAD");
             let paths = vec![journal.evidence_relative_path.clone()];
             for worker in &mut report.worker_reports {
@@ -3056,18 +3250,56 @@ pub(super) fn validate_worker_execution_journal_evidence(
             blocking_messages.push((message, finding_paths));
         }
 
-        canonicalize_journal_command_references(
+        for message in canonicalize_journal_command_references(
+            &worker_report.id,
             &mut worker_report.commands_run,
             &mut worker_report.validation_results,
             journal,
             entries,
-        );
-        canonicalize_journal_command_references(
+        ) {
+            mark_worker_report_structural_inconsistency(
+                worker_report,
+                message.clone(),
+                vec![journal.evidence_relative_path.clone()],
+            );
+            blocking_messages.push((message, vec![journal.evidence_relative_path.clone()]));
+        }
+        for message in canonicalize_journal_command_references(
+            &worker_report.id,
             &mut report.commands_run,
             &mut report.validation_results,
             journal,
             entries,
-        );
+        ) {
+            mark_worker_report_structural_inconsistency(
+                worker_report,
+                message.clone(),
+                vec![journal.evidence_relative_path.clone()],
+            );
+            blocking_messages.push((message, vec![journal.evidence_relative_path.clone()]));
+        }
+        // Bind reported commands to their journal records (#1075), then complete
+        // the evidence the Worker left out of its own journal (#1053).
+        bind_reported_journal_commands(&mut worker_report.commands_run, entries);
+        if assignment.role == AgentRole::Worker {
+            bind_reported_journal_commands(&mut report.commands_run, entries);
+        }
+        let appended = append_omitted_journal_commands(&mut worker_report.commands_run, entries);
+        if !appended.is_empty() {
+            if assignment.role == AgentRole::Worker && !report.commands_run.is_empty() {
+                report.commands_run.extend(appended.iter().cloned());
+            }
+            worker_report.findings.push(Finding {
+                severity: FindingSeverity::Info,
+                message: format!(
+                    "MACO appended {} commands_run entries for completed or failed records of execution journal {} that worker '{}' did not report",
+                    appended.len(),
+                    journal.evidence_relative_path.display(),
+                    worker_report.id
+                ),
+                paths: vec![journal.evidence_relative_path.clone()],
+            });
+        }
         let journal_commands = entries
             .iter()
             .filter(|entry| {
@@ -3224,12 +3456,59 @@ pub(super) fn validate_worker_execution_journal_evidence(
 }
 
 fn canonicalize_journal_command_references(
+    worker_id: &str,
     commands: &mut [CommandRunRecord],
     validations: &mut [ValidationResult],
     journal: &WorkerExecutionJournalEvidence,
     entries: &[WorkerExecutionJournalEntry],
-) {
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (index, record) in commands.iter_mut().enumerate() {
+        let Some(reference) = record.journal_record.clone() else {
+            continue;
+        };
+        let problem = |condition: &str, problems: &mut Vec<String>| {
+            problems.push(format!(
+                "worker '{}' commands_run[{}] journal_record line {} is invalid: {}",
+                worker_id, index, reference.line, condition
+            ));
+        };
+        let Some(entry) = usize::try_from(reference.line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|position| entries.get(position))
+        else {
+            problem("line is outside the journal", &mut problems);
+            continue;
+        };
+        let finished = entry.observation.as_ref().is_none_or(|observation| {
+            matches!(
+                observation.phase,
+                WorkerJournalObservationPhase::Completed | WorkerJournalObservationPhase::Failed
+            )
+        });
+        if !finished {
+            problem("record is not completed or failed", &mut problems);
+        } else if entry.start_timestamp != reference.start_timestamp {
+            problem(
+                "start_timestamp does not match the journal record",
+                &mut problems,
+            );
+        } else if !record.command.is_empty() && record.command != entry.command {
+            problem(
+                "command is not empty and differs from the journal record",
+                &mut problems,
+            );
+        } else if record.cwd != entry.cwd {
+            problem("cwd does not match the journal record", &mut problems);
+        } else {
+            record.command = entry.command.clone();
+        }
+    }
     for record in commands {
+        if record.journal_record.is_some() {
+            continue;
+        }
         if let Some(command) = journal_command::canonicalize_wrapper(record, journal, entries) {
             record.command = command;
         }
@@ -3247,6 +3526,147 @@ fn canonicalize_journal_command_references(
             }
         }
     }
+    problems
+}
+
+/// The commands_run status of a completed or failed journal record; `None` for
+/// started records, native-edit observations and records without an observation.
+/// A completed record with a nonzero exit code is a failed command.
+fn journal_entry_command_status(entry: &WorkerExecutionJournalEntry) -> Option<ReviewStatus> {
+    let observation = entry.observation.as_ref()?;
+    match observation.phase {
+        WorkerJournalObservationPhase::Completed => match observation.exit_code {
+            Some(0) | None => Some(ReviewStatus::Succeeded),
+            Some(_) => Some(ReviewStatus::Failed),
+        },
+        WorkerJournalObservationPhase::Failed => Some(ReviewStatus::Failed),
+        WorkerJournalObservationPhase::Started | WorkerJournalObservationPhase::NativeEdit => None,
+    }
+}
+
+/// Binds every reported commands_run entry without a `journal_record` to the
+/// first unclaimed completed or failed record of the Worker's execution journal
+/// with the same argv, cwd and status, in journal order (#1075). A reported
+/// command is then judged like the same command left out of the report, which
+/// `append_omitted_journal_commands` appends with a reference. References the
+/// Worker supplied are never changed.
+fn bind_reported_journal_commands(
+    commands: &mut [CommandRunRecord],
+    entries: &[WorkerExecutionJournalEntry],
+) {
+    let mut claimed = vec![false; entries.len()];
+    for reference in commands
+        .iter()
+        .filter_map(|record| record.journal_record.as_ref())
+    {
+        let index = usize::try_from(reference.line)
+            .ok()
+            .and_then(|line| line.checked_sub(1));
+        if let Some(index) = index.filter(|index| *index < entries.len()) {
+            claimed[index] = true;
+        }
+    }
+    for record in commands
+        .iter_mut()
+        .filter(|record| record.journal_record.is_none())
+    {
+        let Some(index) = entries.iter().zip(&claimed).position(|(entry, taken)| {
+            !*taken
+                && entry.command == record.command
+                && entry.cwd == record.cwd
+                && journal_entry_command_status(entry).as_ref() == Some(&record.status)
+        }) else {
+            continue;
+        };
+        let Ok(line) = u64::try_from(index + 1) else {
+            continue;
+        };
+        claimed[index] = true;
+        record.journal_record = Some(JournalRecordReference {
+            line,
+            start_timestamp: entries[index].start_timestamp.clone(),
+        });
+    }
+}
+
+/// Appends one commands_run entry for every completed or failed record of the
+/// Worker's own execution journal that no reported entry matches (#1053).
+/// A reported journal_record reference claims its record; the remaining
+/// entries match records one-to-one by argv, cwd and status in journal order;
+/// a completed record with a nonzero exit code is a failed command.
+/// Started records, native-edit observations and records without an
+/// observation are never appended. Returns the appended entries.
+fn append_omitted_journal_commands(
+    commands: &mut Vec<CommandRunRecord>,
+    entries: &[WorkerExecutionJournalEntry],
+) -> Vec<CommandRunRecord> {
+    let mut claimed = vec![false; entries.len()];
+    let mut used = vec![false; commands.len()];
+    for (position, record) in commands.iter().enumerate() {
+        let Some(index) = record
+            .journal_record
+            .as_ref()
+            .and_then(|reference| usize::try_from(reference.line).ok())
+            .and_then(|line| line.checked_sub(1))
+        else {
+            continue;
+        };
+        if index < entries.len() && !claimed[index] {
+            claimed[index] = true;
+            used[position] = true;
+        }
+    }
+    let mut appended = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(status) = journal_entry_command_status(entry) else {
+            continue;
+        };
+        let Some(observation) = entry.observation.as_ref() else {
+            continue;
+        };
+        if claimed[index] {
+            continue;
+        }
+        if let Some(position) = commands.iter().zip(&used).position(|(record, used)| {
+            !*used
+                && record.command == entry.command
+                && record.cwd == entry.cwd
+                && record.status == status
+        }) {
+            used[position] = true;
+            continue;
+        }
+        let Ok(line) = u64::try_from(index + 1) else {
+            continue;
+        };
+        appended.push(CommandRunRecord {
+            command: entry.command.clone(),
+            cwd: entry.cwd.clone(),
+            exit_code: observation.exit_code,
+            status,
+            timeout_seconds: 0,
+            duration_ms: 0,
+            timed_out: false,
+            stdout: String::new(),
+            stderr: String::new(),
+            sandbox_denials: Vec::new(),
+            environment_preflight_results: Vec::new(),
+            environment_failures: Vec::new(),
+            capacity_retry_recovered: None,
+            error: None,
+            grok_stream_usage_evidence: None,
+            grok_acp_parent_evidence: None,
+            codex_parent_evidence: None,
+            runtime_identity: None,
+            fixed_version_probe_evidence: None,
+            journal_record: Some(JournalRecordReference {
+                line,
+                start_timestamp: entry.start_timestamp.clone(),
+            }),
+        });
+    }
+    commands.extend(appended.iter().cloned());
+    appended
 }
 
 fn mark_worker_report_structural_inconsistency(
@@ -3273,17 +3693,31 @@ pub(super) fn should_retry_child_report(
     if report_shape_problems.is_empty() || attempt > usize::from(max_child_retries) {
         return false;
     }
+    // A direct worker that never captured a report is the token_limit stop
+    // tracked separately; the structural retry only applies to a captured
+    // report that failed to parse or failed its contract.
+    if report_shape_problems
+        .iter()
+        .any(|problem| problem.contains(DIRECT_WORKER_REPORT_NOT_CAPTURED))
+    {
+        return false;
+    }
     if report.worker_reports.iter().any(report_failed)
         || report.validation_results.iter().any(validation_failed)
     {
         return false;
     }
-    !report.findings.iter().any(|finding| {
-        finding.severity == FindingSeverity::Error
-            && !report_shape_problems
+    report.findings.iter().all(|finding| {
+        finding.severity != FindingSeverity::Error
+            || report_shape_problems
                 .iter()
                 .any(|problem| finding.message.contains(problem))
-            && !retryable_cascaded_shape_message(&finding.message)
+            || retryable_cascaded_shape_message(&finding.message)
+            || (report.role == AgentRole::Worker
+                && retryable_direct_worker_cascaded_shape_message(
+                    &finding.message,
+                    report_shape_problems,
+                ))
     })
 }
 
@@ -3292,6 +3726,36 @@ fn retryable_cascaded_shape_message(message: &str) -> bool {
         || message.contains("contained zero worker_reports despite assigned worker IDs")
 }
 
+const DIRECT_WORKER_REPORT_NOT_CAPTURED: &str =
+    "external run did not capture a descriptor-held direct worker report";
+
+// The direct-Worker collection path itself records error findings for the same
+// invalid report; those cascaded findings must not block the structural retry.
+fn retryable_direct_worker_cascaded_shape_message(
+    message: &str,
+    report_shape_problems: &[String],
+) -> bool {
+    if message.contains("0 WorkerReport entries") {
+        return true;
+    }
+    let Some(underlying) = message
+        .strip_prefix("required child report is missing or invalid: ")
+        .or_else(|| direct_worker_contract_failure_error(message))
+    else {
+        return false;
+    };
+    report_shape_problems.iter().any(|problem| {
+        problem
+            .strip_prefix("required assignment report is missing or invalid: ")
+            .is_some_and(|error| error == underlying)
+    })
+}
+
+fn direct_worker_contract_failure_error(message: &str) -> Option<&str> {
+    let prefix_end = message.find("': ")? + "': ".len();
+    let suffix_start = message.find(". Corrective action: ")?;
+    (prefix_end <= suffix_start).then(|| &message[prefix_end..suffix_start])
+}
 pub(super) fn validation_failed(result: &ValidationResult) -> bool {
     result.status != ReviewStatus::Succeeded
 }

@@ -92,8 +92,8 @@ pub fn validate_prior_dataset(priors: &PriorDataset) -> Result<(), SelectionErro
     if priors.schema_version != PRIOR_DATASET_SCHEMA_VERSION {
         return invalid("operator prior dataset has an unsupported schema version");
     }
-    if duplicate_pair(&priors.models, |prior| {
-        (prior.runtime.as_str(), prior.model.as_str())
+    if duplicate_semantic_key(&priors.models, |prior| {
+        (prior.runtime.clone(), prior.model.clone())
     }) {
         return invalid("prior dataset contains a duplicate runtime/model entry");
     }
@@ -1028,6 +1028,13 @@ fn evaluate_candidate(
     let quota = quota_candidate_provenance(input, &candidate)?;
     let ledger = ledger_summary(input, &candidate)?;
     let mut reasons = Vec::new();
+    if crate::supervise::model_is_policy_prohibited(&candidate.model) {
+        reject(
+            &mut reasons,
+            IneligibilityCode::PolicyProhibited,
+            "shipped model capability policy marks the model ineligible",
+        );
+    }
 
     if !model.available || model.access == Some(ModelAccessOutcome::Unavailable) {
         reject(

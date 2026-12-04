@@ -290,6 +290,10 @@ fn map_cam_error(error: CamError) -> anyhow::Error {
         CamError::UnknownAccount(account_id) => {
             anyhow!("Coding Agent Manager account `{account_id}` is not registered")
         }
+        CamError::AccountAuthorityUnavailable { state, .. } => {
+            // Retain the bounded state, never the free-form private context.
+            anyhow!("Coding Agent Manager account authority is unavailable ({state})")
+        }
         CamError::AccountAuthorityBusy { reason } => {
             anyhow!("Coding Agent Manager account authority is busy: {reason}")
         }
@@ -320,6 +324,32 @@ fn map_cam_error(error: CamError) -> anyhow::Error {
 mod tests {
     use super::*;
     use coding_agent_manager_lib::model::{AuthKind, StoredAccountMaterial};
+
+    #[test]
+    fn mapped_unavailable_preserves_state_without_private_context() {
+        let private_dir = "gemini-unavailable-private-context-7f3a";
+        let private_file = "authority-connection-gemini-7f3a.json";
+        let private_token = "FAKE-gemini-unavailable-token-7f3a";
+        let reason = format!(r"failed D:\{private_dir}\{private_file} with {private_token}");
+        for state in ["setup-required", "invalid-configuration", "unavailable"] {
+            let error = map_cam_error(CamError::AccountAuthorityUnavailable {
+                state,
+                reason: reason.clone(),
+            });
+            let expected =
+                format!("Coding Agent Manager account authority is unavailable ({state})");
+            let display = error.to_string();
+            let alternate_display = format!("{error:#}");
+            assert_eq!(display, expected);
+            assert_eq!(alternate_display, expected);
+            for feedback in [display, alternate_display, format!("{error:?}")] {
+                assert!(feedback.starts_with(&expected), "{feedback}");
+                for private in [reason.as_str(), private_dir, private_file, private_token] {
+                    assert!(!feedback.contains(private), "{feedback}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn gemini_selected_lifecycle_covers_production_construction_and_exit() -> Result<()> {

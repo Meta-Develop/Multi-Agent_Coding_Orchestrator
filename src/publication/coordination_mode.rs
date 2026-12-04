@@ -29,7 +29,7 @@ use crate::{
     },
     authenticated_snapshot::{AuthenticatedSnapshot, AuthenticatedSnapshotStore, SnapshotSpec},
     git_repository,
-    safe_state::{BoundedRegularReader, SafeRoot},
+    safe_state::BoundedRegularReader,
     state_journal::JournalSpec,
     sync::{normalize_repo_relative_path, PathClaim},
     sync_store::{ClaimTiming, ClaimsSnapshotSpec, RepositoryStateLock, RepositoryStateRoot},
@@ -457,42 +457,22 @@ fn service_from_stored<R: CoordinationGithubRunner>(
     Ok(service)
 }
 
-fn repository_common_root(repo_path: &Path) -> Result<SafeRoot> {
-    let repo = git_repository::discover(repo_path)?;
-    SafeRoot::open_existing(repo.commondir()).with_context(|| {
-        format!(
-            "Git common directory is not a safe current-user-owned directory: {}",
-            repo.commondir().display()
-        )
-    })
-}
-
-fn open_existing_maco_root(common_root: &SafeRoot) -> Result<SafeRoot> {
-    let maco = common_root
-        .bind_existing_managed_direct_child_directory("maco")
-        .context("MACO state parent directory is unsafe")?;
-    SafeRoot::open_existing(maco.path()).context("MACO state parent binding is unsafe")
-}
-
 fn optional_read_only_authenticator(repo_path: &Path) -> Result<Option<RepositoryAuthenticator>> {
-    let common_root = repository_common_root(repo_path)?;
-    if !common_root.direct_child_exists("maco")? {
-        return Ok(None);
-    }
-    let maco_root = open_existing_maco_root(&common_root)?;
-    if !maco_root.direct_child_exists("state")? {
+    let repo = git_repository::discover(repo_path)?;
+    if crate::repository_state::existing_shared_path(&repo)
+        .context("MACO state parent directory is unsafe")?
+        .is_none()
+    {
         return Ok(None);
     }
     Ok(Some(repository_authenticator_key_only(repo_path)?))
 }
 
 fn active_local_sync_claim_count(repo_path: &Path) -> Result<Option<usize>> {
-    let common_root = repository_common_root(repo_path)?;
-    if !common_root.direct_child_exists("maco")? {
+    let repo = git_repository::discover(repo_path)?;
+    if crate::repository_state::existing_shared_path(&repo)?.is_none() {
         return Ok(None);
     }
-    let _maco_root = open_existing_maco_root(&common_root)?;
-    let repo = git_repository::discover(repo_path)?;
     let state = RepositoryStateRoot::open_existing(&repo, "claims.json", "claims.lock")?;
     if !state
         .root()
@@ -501,12 +481,6 @@ fn active_local_sync_claim_count(repo_path: &Path) -> Result<Option<usize>> {
         return Ok(Some(0));
     }
     let authenticator = repository_authenticator_key_only(repo_path)?;
-    if !AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, ClaimsProbeSnapshot>::initialized(
-        &authenticator,
-        CLAIMS_LOGICAL_ID,
-    )? {
-        return Ok(Some(0));
-    }
     let snapshot = AuthenticatedSnapshotStore::<ClaimsSnapshotSpec, ClaimsProbeSnapshot>::read_existing_current(
         authenticator,
         CLAIMS_LOGICAL_ID,
@@ -585,11 +559,11 @@ fn read_authenticated_state(
     let Some(authenticator) = optional_read_only_authenticator(repo_path)? else {
         return Ok(None);
     };
-    if !AuthenticatedSnapshotStore::<
-        CoordinationModeSnapshotSpec,
-        AuthenticatedCoordinationModeState,
-    >::initialized(&authenticator, COORDINATION_MODE_LOGICAL_ID)?
+    if !authenticator
+        .state_root()
+        .direct_child_exists(CoordinationModeSnapshotSpec::ROOT_NAME)?
     {
+        authenticator.verify_epoch()?;
         return Ok(None);
     }
     let snapshot = AuthenticatedSnapshotStore::<
@@ -650,6 +624,11 @@ pub(crate) fn load_selected_remote_service_with_runner<R: CoordinationGithubRunn
     let Some(stored) = state.selection else {
         return Ok(None);
     };
+    // Remote coordination still allocates private Git mirrors and staging.
+    // Local shared claims do not grant admission to those execution paths.
+    let repository = git_repository::discover(repo)?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    crate::repository_state::ensure_legacy_allowed(repository.commondir(), selection.as_ref())?;
     let service = service_from_stored(&worktree, &stored, runner)?;
     Ok(Some(Arc::new(service)))
 }
@@ -698,6 +677,9 @@ pub(crate) fn configure_remote_coordination_with_runner<R: CoordinationGithubRun
     operator_config_path: &Path,
     runner: R,
 ) -> Result<RemoteCoordinationConfigureReport> {
+    let repository = git_repository::discover(repo)?;
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    crate::repository_state::ensure_legacy_allowed(repository.commondir(), selection.as_ref())?;
     require_supported_operator_config_platform()?;
     let relative_path = normalize_repo_relative_path(operator_config_path)
         .context("coordination operator config path must be repository-relative")?;

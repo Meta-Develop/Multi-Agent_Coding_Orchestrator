@@ -1,5 +1,219 @@
 use super::*;
 
+fn operator_summary_report() -> SupervisorFinalReport {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
+    ))
+    .unwrap()
+}
+
+fn operator_summary_denial(name: &str) -> GateDenial {
+    GateDenial::from_claim_conflict(name, name, ["src/lib.rs"]).unwrap()
+}
+
+fn operator_summary_outcome(
+    denial: &GateDenial,
+    terminal_class: GateCorrectionTerminalClass,
+    correction_attempts: u8,
+) -> GateCorrectionOutcomeRecord {
+    GateCorrectionOutcomeRecord {
+        denial_id: denial.denial_id.as_str().to_string(),
+        correction_correlation_id: denial.correction_correlation_id.as_str().to_string(),
+        route: denial.route,
+        terminal_class,
+        correction_attempts,
+    }
+}
+
+#[test]
+fn operator_summary_resolved_denials_are_unique_ordered_and_use_last_attempts() {
+    let mut report = operator_summary_report();
+    let first = operator_summary_denial("first");
+    let second = operator_summary_denial("second");
+    report.gate_denials = vec![first.clone(), second.clone(), first.clone()];
+    report.gate_correction_outcomes = vec![
+        operator_summary_outcome(&second, GateCorrectionTerminalClass::SelfCorrected, 2),
+        operator_summary_outcome(&first, GateCorrectionTerminalClass::SelfCorrected, 1),
+        operator_summary_outcome(&first, GateCorrectionTerminalClass::SelfCorrected, 3),
+    ];
+
+    let summary = render_supervisor_operator_summary(&report);
+    assert!(!summary.contains("## Failures"));
+    let resolved = summary
+        .split_once("## Resolved gate denials\n\n")
+        .unwrap()
+        .1
+        .split_once("\n\n## Remaining risk")
+        .unwrap()
+        .0;
+    assert_eq!(
+        resolved,
+        format!(
+            "- gate: {} (self-corrected; correction attempts: 3)\n- gate: {} (self-corrected; correction attempts: 2)",
+            first.denial_id.as_str(),
+            second.denial_id.as_str()
+        )
+    );
+}
+
+#[test]
+fn operator_summary_unresolved_denials_remain_failures() {
+    let mut report = operator_summary_report();
+    let exhausted = operator_summary_denial("exhausted");
+    let escalated = operator_summary_denial("escalated");
+    let no_outcome = operator_summary_denial("no-outcome");
+    let mixed = operator_summary_denial("mixed");
+    let mixed_reversed = operator_summary_denial("mixed-reversed");
+    report.gate_denials = vec![
+        exhausted.clone(),
+        escalated.clone(),
+        no_outcome,
+        mixed.clone(),
+        mixed_reversed.clone(),
+    ];
+    report.gate_correction_outcomes = vec![
+        operator_summary_outcome(&exhausted, GateCorrectionTerminalClass::Exhausted, 2),
+        operator_summary_outcome(&escalated, GateCorrectionTerminalClass::Escalated, 1),
+        operator_summary_outcome(&mixed, GateCorrectionTerminalClass::SelfCorrected, 1),
+        operator_summary_outcome(&mixed, GateCorrectionTerminalClass::Exhausted, 2),
+        operator_summary_outcome(&mixed_reversed, GateCorrectionTerminalClass::Exhausted, 2),
+        operator_summary_outcome(
+            &mixed_reversed,
+            GateCorrectionTerminalClass::SelfCorrected,
+            1,
+        ),
+    ];
+
+    let summary = render_supervisor_operator_summary(&report);
+    assert!(!summary.contains("## Resolved gate denials"));
+    let failures = summary
+        .split_once("## Failures\n\n")
+        .unwrap()
+        .1
+        .split_once("\n\n## Remaining risk")
+        .unwrap()
+        .0;
+    assert_eq!(
+        failures,
+        report
+            .gate_denials
+            .iter()
+            .map(|denial| format!("- gate: {}", denial.denial_id.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+#[test]
+fn operator_summary_error_findings_follow_environment_and_gates_in_report_order() {
+    let mut report = operator_summary_report();
+    let unresolved = operator_summary_denial("unresolved");
+    let resolved = operator_summary_denial("resolved");
+    report.gate_denials = vec![resolved.clone(), unresolved.clone()];
+    report.gate_correction_outcomes = vec![operator_summary_outcome(
+        &resolved,
+        GateCorrectionTerminalClass::SelfCorrected,
+        1,
+    )];
+    report.environment_failures = vec![EnvironmentFailure::runtime_model_catalog(
+        "catalog unavailable".to_string(),
+    )];
+    report.findings = [
+        (FindingSeverity::Warning, "warning omitted"),
+        (FindingSeverity::Error, "first error"),
+        (FindingSeverity::Info, "info omitted"),
+        (FindingSeverity::Error, "second error"),
+    ]
+    .into_iter()
+    .map(|(severity, message)| Finding {
+        severity,
+        message: message.to_string(),
+        paths: Vec::new(),
+    })
+    .collect();
+
+    let summary = render_supervisor_operator_summary(&report);
+    let failures = summary
+        .split_once("## Failures\n\n")
+        .unwrap()
+        .1
+        .split_once("\n\n## Resolved gate denials")
+        .unwrap()
+        .0;
+    assert_eq!(
+        failures,
+        format!(
+            "- environment: environment preflight reported runtime_model_catalog_unavailable: catalog unavailable\n- gate: {}\n- finding: first error\n- finding: second error",
+            unresolved.denial_id.as_str()
+        )
+    );
+    assert!(!summary.contains("warning omitted"));
+    assert!(!summary.contains("info omitted"));
+    assert!(summary.contains(&format!(
+        "- gate: {} (self-corrected; correction attempts: 1)\n\n## Remaining risk",
+        resolved.denial_id.as_str()
+    )));
+}
+
+#[test]
+fn operator_summary_findings_are_redacted_single_line_bounded_and_nonempty() {
+    let mut report = operator_summary_report();
+    let secret = "FINDING_SECRET_MARKER_83";
+    report.findings = [
+        format!("first line\r\nAPI_TOKEN={secret}\nlast\tline\u{0000}"),
+        "\r\n\t\u{0000}".to_string(),
+        "é".repeat(MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS + 1),
+    ]
+    .into_iter()
+    .map(|message| Finding {
+        severity: FindingSeverity::Error,
+        message,
+        paths: Vec::new(),
+    })
+    .collect();
+
+    let summary = render_supervisor_operator_summary(&report);
+    assert!(summary.contains("## Failures"));
+    assert!(!summary.contains(secret));
+    assert!(!summary
+        .chars()
+        .any(|character| { character.is_control() && character != '\n' }));
+    let messages = summary
+        .lines()
+        .filter_map(|line| line.strip_prefix("- finding: "))
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[0],
+        "first line API_TOKEN <redacted:secret> last line"
+    );
+    assert_eq!(messages[1], "<no message>");
+    assert_eq!(
+        messages[2].chars().count(),
+        MAX_ENVIRONMENT_FAILURE_DIAGNOSTIC_CHARS
+    );
+    assert!(messages[2].ends_with(ENVIRONMENT_FAILURE_DIAGNOSTIC_TRUNCATION_MARKER));
+    assert!(!summary.contains("## Resolved gate denials"));
+}
+
+#[test]
+fn operator_summary_without_failures_omits_both_sections() {
+    let mut report = operator_summary_report();
+    report.findings = [FindingSeverity::Warning, FindingSeverity::Info]
+        .into_iter()
+        .map(|severity| Finding {
+            severity,
+            message: "non-error finding".to_string(),
+            paths: Vec::new(),
+        })
+        .collect();
+
+    let summary = render_supervisor_operator_summary(&report);
+    assert!(!summary.contains("## Failures"));
+    assert!(!summary.contains("## Resolved gate denials"));
+    assert!(!summary.contains("- finding:"));
+}
+
 fn operator_pricing_fields(value: &Value) -> Value {
     Value::Object(
         [
@@ -972,6 +1186,9 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
                 .models
                 .into_iter()
                 .filter(|prior| prior.runtime == "codex")
+                .filter(|prior| {
+                    crate::selection::runtime_model_policy::offered_by_codex_cli_0_162(&prior.model)
+                })
                 .map(|prior| prior.model),
         )
         .expect("Codex selector catalog"),
@@ -997,6 +1214,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut default_loaded.plan,
         &mut default_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -1012,6 +1230,7 @@ fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidenc
         &mut authored_loaded.plan,
         &mut authored_loaded.plan_metadata,
         PreparedSupervisorSelectionRequest {
+            codex_bin: None,
             assignment_shapes: None,
             repo: &repo_path,
             current_run: None,
@@ -1525,7 +1744,10 @@ fn explicit_ssh_selection_roundtrips_and_never_falls_back() {
     }
 
     let temp = tempfile::tempdir().unwrap();
-    let repo = temp.path().join("uncreated-repository");
+    let repo = temp.path().join("repository");
+    Repository::init(&repo).unwrap();
+    ensure_test_repository_identity(&repo);
+    fs::write(repo.join("README.md"), "baseline\n").unwrap();
     let options = injected_options(&repo, temp.path(), "ssh-must-not-launch");
     let error = run_supervisor_plan_with_runner_and_creation(
         remote,
@@ -1548,7 +1770,7 @@ fn explicit_ssh_selection_roundtrips_and_never_falls_back() {
         assert!(diagnostic.contains(expected), "{diagnostic}");
     }
     assert!(
-        !repo.exists(),
+        !repo.join(".maco").exists(),
         "refusal must precede worktree/artifact creation"
     );
 }
@@ -2180,7 +2402,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
     );
     assert_eq!(
         reparsed.plan.max_gate_corrections,
-        DEFAULT_MAX_GATE_CORRECTIONS
+        GENERATED_PLAN_MAX_GATE_CORRECTIONS
     );
     let renormalized = supervisor_plan_value(
         &reparsed.plan,
@@ -2206,6 +2428,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
             admission_overrides: SupervisorAdmissionConfig::default(),
             max_concurrent_children: 1,
             objective_profile: None,
+            codex_bin: Path::new("codex"),
         },
     ) {
         Ok(_) => panic!("unassessed gap document must refuse normal intake"),
@@ -2517,6 +2740,242 @@ fn plain_text_policy_and_script_task_emits_workstreams() {
             ".agents/skills/agent-orchestration/SKILL.md".to_string(),
         ]])
     );
+}
+
+fn write_per_coordinator_bound_policy(repo: &std::path::Path) {
+    let mut policy = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../selection/data/routing-policy.json"
+    ))
+    .expect("bundled routing policy");
+    policy["tree"]["max_workers_per_coordinator"] = json!(2);
+    fs::write(
+        repo.join(crate::selection::routing_policy::ROUTING_POLICY_FILE),
+        serde_json::to_string(&policy).expect("serialize bounded policy"),
+    )
+    .expect("write bounded routing policy");
+}
+
+fn coordinated_fixture_paths() -> Vec<&'static str> {
+    vec![
+        ".agents/skills/agent-orchestration/SKILL.md",
+        ".agents/skills/agent-orchestration/reference.md",
+        ".agents/scripts/o2-autopilot",
+        ".agents/scripts/o2-audit-trail",
+    ]
+}
+
+fn write_coordinated_fixture(repo: &std::path::Path) {
+    Repository::init(repo).expect("initialize repository");
+    fs::create_dir_all(repo.join(".agents/skills/agent-orchestration")).expect("create skills");
+    fs::create_dir_all(repo.join(".agents/scripts")).expect("create scripts");
+    fs::write(
+        repo.join(".agents/skills/agent-orchestration/SKILL.md"),
+        "# Orchestration\n",
+    )
+    .expect("write skill");
+    fs::write(
+        repo.join(".agents/skills/agent-orchestration/reference.md"),
+        "# Reference\n",
+    )
+    .expect("write reference");
+    fs::write(repo.join(".agents/scripts/o2-autopilot"), "#!/bin/sh\n").expect("write script");
+    fs::write(repo.join(".agents/scripts/o2-audit-trail"), "#!/bin/sh\n")
+        .expect("write helper script");
+}
+
+fn coordinated_task_file(temp: &std::path::Path, paths: &[&str]) -> std::path::PathBuf {
+    let task_file = temp.join("task.md");
+    let task = paths
+        .iter()
+        .map(|path| format!("- Update `{path}`.\n"))
+        .collect::<String>();
+    fs::write(&task_file, task).expect("write task");
+    task_file
+}
+
+fn assert_unbounded_coordinated_baseline(document: &serde_json::Value, expected_workers: usize) {
+    let assignments = document["assignments"].as_array().expect("assignments");
+    assert_eq!(assignments.len(), 1);
+    let parent = &assignments[0];
+    assert!(parent["id"]
+        .as_str()
+        .expect("coordinator id")
+        .starts_with("coordinated-execution-"));
+    assert_eq!(parent["phase"], "execution");
+    assert_eq!(parent["role"], "child_orchestrator");
+    assert_eq!(parent["role_category"], "delegating_coordinator");
+    let workers = parent["worker_assignments"]
+        .as_array()
+        .expect("coordinated workers");
+    assert_eq!(workers.len(), expected_workers);
+    for worker in workers {
+        assert_eq!(worker["role"], "worker");
+        assert_eq!(worker["role_category"], "non_delegating_terminal_worker");
+    }
+}
+
+#[test]
+fn per_coordinator_bound_keeps_two_workstreams_in_one_coordinator() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let paths = coordinated_fixture_paths()[..2].to_vec();
+    write_coordinated_fixture(&repo);
+    let task_file = coordinated_task_file(temp.path(), &paths);
+
+    let unbounded =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan without the bound");
+    assert_unbounded_coordinated_baseline(&unbounded, 2);
+    write_per_coordinator_bound_policy(&repo);
+    let bounded =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan with the bound");
+    assert_eq!(bounded["assignments"], unbounded["assignments"]);
+    assert_eq!(
+        bounded["assignment_schedule"],
+        unbounded["assignment_schedule"]
+    );
+    let decision = &bounded["depth_decision"];
+    assert_eq!(decision["mode"], "applied");
+    assert_eq!(decision["record"]["decision"]["kind"], "selected");
+    assert_eq!(decision["record"]["decision"]["depth"], 2);
+    assert_eq!(decision["record"]["decision"]["workers"], 2);
+    assert_eq!(decision["record"]["decision"]["coordinators"], 1);
+}
+
+#[test]
+fn per_coordinator_bound_nests_four_workstreams_under_a_planning_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let paths = coordinated_fixture_paths();
+    write_coordinated_fixture(&repo);
+    let task_file = coordinated_task_file(temp.path(), &paths);
+
+    let unbounded =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan without the bound");
+    assert_unbounded_coordinated_baseline(&unbounded, 4);
+    write_per_coordinator_bound_policy(&repo);
+
+    let document =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan nested tree");
+    let assignments = document["assignments"].as_array().expect("assignments");
+    assert_eq!(assignments.len(), 3);
+    let root = &assignments[0];
+    let root_id = root["id"].as_str().expect("planning root id");
+    let root_hash = root_id
+        .strip_prefix("coordinated-planning-")
+        .expect("planning root prefix");
+    assert_eq!(root_hash.len(), 16);
+    assert!(root_hash
+        .chars()
+        .all(|ch| matches!(ch, '0'..='9' | 'a'..='f')));
+    assert_eq!(root["phase"], "planning");
+    assert_eq!(root["role"], "child_orchestrator");
+    assert_eq!(root["role_category"], "delegating_coordinator");
+    assert_eq!(root["worker_assignments"], json!([]));
+    let root_paths = root["assigned_paths"].as_array().expect("root paths");
+    assert_eq!(root_paths.len(), 4);
+    let root_task = root["task"].as_str().expect("planning root task");
+    assert!(root_task.contains("Read-only planning gate"));
+    assert!(root["notes"]
+        .as_str()
+        .expect("root notes")
+        .contains("parent-gated"));
+    let coordinator_ids: Vec<String> = (1..=2)
+        .map(|index| format!("coordinated-execution-{root_hash}-{index}"))
+        .collect();
+    for (coordinator, coordinator_id) in assignments[1..].iter().zip(&coordinator_ids) {
+        assert_eq!(coordinator["id"], json!(coordinator_id));
+        assert_eq!(coordinator["phase"], "execution");
+        assert_eq!(coordinator["role"], "child_orchestrator");
+        assert_eq!(coordinator["role_category"], "delegating_coordinator");
+        let workers = coordinator["worker_assignments"]
+            .as_array()
+            .expect("workers");
+        assert_eq!(workers.len(), 2);
+        for worker in workers {
+            assert_eq!(worker["role"], "worker");
+            assert_eq!(worker["role_category"], "non_delegating_terminal_worker");
+        }
+    }
+    let first_workers = assignments[1]["worker_assignments"]
+        .as_array()
+        .expect("first coordinator workers");
+    let second_workers = assignments[2]["worker_assignments"]
+        .as_array()
+        .expect("second coordinator workers");
+    assert_eq!(
+        first_workers[0]["assigned_paths"],
+        json!([".agents/skills/agent-orchestration/SKILL.md"])
+    );
+    assert_eq!(
+        first_workers[1]["assigned_paths"],
+        json!([".agents/skills/agent-orchestration/reference.md"])
+    );
+    assert_eq!(
+        second_workers[0]["assigned_paths"],
+        json!([".agents/scripts/o2-autopilot"])
+    );
+    assert_eq!(
+        second_workers[1]["assigned_paths"],
+        json!([".agents/scripts/o2-audit-trail"])
+    );
+    assert_eq!(
+        assignments[1]["assigned_paths"],
+        json!([
+            ".agents/skills/agent-orchestration/SKILL.md",
+            ".agents/skills/agent-orchestration/reference.md"
+        ])
+    );
+    assert_eq!(
+        assignments[2]["assigned_paths"],
+        json!([
+            ".agents/scripts/o2-audit-trail",
+            ".agents/scripts/o2-autopilot"
+        ])
+    );
+    let schedule = document["assignment_schedule"]
+        .as_array()
+        .expect("schedule");
+    assert_eq!(schedule.len(), 3);
+    assert_eq!(schedule[0]["assignment_id"], json!(root_id));
+    assert_eq!(schedule[0]["parent_assignment_id"], json!(null));
+    assert_eq!(schedule[0]["depth"], 2);
+    assert_eq!(schedule[0]["flattened_index"], 0);
+    for (entry, coordinator_id) in schedule[1..].iter().zip(&coordinator_ids) {
+        assert_eq!(entry["assignment_id"], json!(coordinator_id));
+        assert_eq!(entry["parent_assignment_id"], json!(root_id));
+        assert_eq!(entry["depth"], 3);
+    }
+    assert_eq!(schedule[1]["flattened_index"], 1);
+    assert_eq!(schedule[2]["flattened_index"], 2);
+    assert_eq!(document["max_depth"], 4);
+    let decision = &document["depth_decision"];
+    assert_eq!(decision["mode"], "applied");
+    assert_eq!(decision["record"]["decision"]["kind"], "selected");
+    assert_eq!(decision["record"]["decision"]["depth"], 3);
+    assert_eq!(decision["record"]["decision"]["workers"], 4);
+    assert_eq!(decision["record"]["decision"]["coordinators"], 3);
+    let repeated =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("repeat nested plan");
+    assert_eq!(repeated, document);
+}
+
+#[test]
+fn per_coordinator_bound_refuses_a_single_worker_coordinator() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    let paths = coordinated_fixture_paths()[..3].to_vec();
+    write_coordinated_fixture(&repo);
+    let task_file = coordinated_task_file(temp.path(), &paths);
+
+    let unbounded =
+        supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan without the bound");
+    assert_unbounded_coordinated_baseline(&unbounded, 3);
+    write_per_coordinator_bound_policy(&repo);
+
+    let error = supervisor_plan_document_from_task_file(&repo, &task_file)
+        .expect_err("single-Worker coordinator must fail");
+    let error = format!("{error:#}");
+    assert!(error.contains("a nested Execution coordinator needs at least two Workers"));
 }
 
 #[test]
@@ -3147,6 +3606,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
         0,
     );
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3215,6 +3675,7 @@ fn supervisor_traceability_reports_missing_changes_and_diff_binding() {
 fn supervisor_traceability_binds_ordinary_success_to_observed_paths_and_diff() {
     let plan = injected_multi_plan(vec![injected_named_assignment("child-a", "src/a.rs")], 0);
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3378,6 +3839,7 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         diff_oid: "3333333333333333333333333333333333333333".to_string(),
     };
     let metadata = SupervisorPlanMetadata {
+        bounded_code_change: None,
         operator_pricing: None,
         objective_profile: None,
         resolved_objective_profile: None,
@@ -3533,7 +3995,9 @@ fn verified_supervise_dispatch_consumes_and_persists_the_selector_triple() {
     assignment.assigned_paths = vec![verification_target.clone()];
     assignment.worker_assignments[0].assigned_paths = vec![verification_target];
     let plan = injected_plan(assignment.clone(), 0);
-    let options = injected_options(&repo_path, temp.path(), "verified-selector-triple-dispatch");
+    let mut options =
+        injected_options(&repo_path, temp.path(), "verified-selector-triple-dispatch");
+    options.development_codex_network = true;
     let run_id = options.run_id.clone();
     let (_selector_fixture, catalog) = bind_test_selector_triple_catalog()
         .expect("construct selector-backed Codex catalog with a deterministic runner-up");
@@ -3555,6 +4019,7 @@ fn verified_supervise_dispatch_consumes_and_persists_the_selector_triple() {
         use std::net::TcpStream;
         use std::time::Duration;
 
+        assert!(command.development_codex_network_enabled());
         let name = command
             .output_last_message
             .file_name()
@@ -3675,13 +4140,13 @@ fn verified_supervise_dispatch_consumes_and_persists_the_selector_triple() {
         assert!(!command.codex_managed_worker_requests_enabled());
         assert!(command.assignment_messaging_launch().is_none());
         let final_turn = json!({
-            "version": 1,
+            "version": 2,
             "run_id": run_id.as_str(),
             "parent_id": assignment.id,
             "source_parent_attempt": 1,
             "parent_attempt": 2,
             "completed_worker_ids": [worker_report.id.clone()],
-            "turn": {"outcome": "final_report", "report": &child_report}
+            "turn": assignment_execution::parent_continuation_response::final_turn_for_test(command, &child_report)
         });
         write_injected_json(&command.output_last_message, &final_turn);
         write_injected_usage(command, 8, 3);
@@ -4702,7 +5167,7 @@ fn configured_lens_selection_supersedes_role_effort_and_uses_exact_selector_auth
             auditor_seen = true;
             assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
             assert_eq!(command.model.as_deref(), Some(FRONTIER_PROFILE_MODEL));
-            assert_eq!(command.model_provider.as_deref(), Some("openai"));
+            assert_eq!(command.model_provider.as_deref(), None);
             assert_eq!(
                 AgentRole::Auditor.reasoning_effort_floor(),
                 Some(ReasoningEffort::Low)
@@ -4737,6 +5202,11 @@ fn configured_lens_selection_supersedes_role_effort_and_uses_exact_selector_auth
             assert!(argv
                 .windows(2)
                 .any(|arguments| { arguments == ["-c", "model_reasoning_effort=\"low\""] }));
+            assert!(
+                argv.iter()
+                    .all(|argument| !argument.contains("model_provider")),
+                "lens backend id must not be copied into model_provider argv"
+            );
             let child = injected_child_report(&assignment);
             write_injected_json(
                 &command.output_last_message,
@@ -5543,6 +6013,7 @@ fn stacked_review_lenses_execute_every_configured_boundary_and_aggregate() {
             backend: ReviewLensBackendConfig::Model {
                 backend_id: "provider-alpha".to_string(),
                 model: FRONTIER_PROFILE_MODEL.to_string(),
+                model_provider: None,
                 reasoning_effort: Some("high".to_string()),
             },
             information_scope: ReviewInformationScope::DiffOnly,
@@ -5552,6 +6023,7 @@ fn stacked_review_lenses_execute_every_configured_boundary_and_aggregate() {
             backend: ReviewLensBackendConfig::Model {
                 backend_id: "provider-beta".to_string(),
                 model: FRONTIER_PROFILE_MODEL.to_string(),
+                model_provider: None,
                 reasoning_effort: Some("xhigh".to_string()),
             },
             information_scope: ReviewInformationScope::OutputReportOnly,
@@ -5649,20 +6121,14 @@ fn stacked_review_lenses_execute_every_configured_boundary_and_aggregate() {
     );
     assert_eq!(lens_commands.len(), 2);
     assert_ne!(lens_commands[0].cwd, lens_commands[1].cwd);
-    assert_eq!(
-        lens_commands[0].model_provider.as_deref(),
-        Some("provider-alpha")
-    );
+    assert_eq!(lens_commands[0].model_provider.as_deref(), None);
     assert_eq!(
         lens_commands[0].model.as_deref(),
         Some(FRONTIER_PROFILE_MODEL)
     );
     // Preserve each lens's exact selected effort.
     assert_eq!(lens_commands[0].reasoning_effort.as_deref(), Some("high"));
-    assert_eq!(
-        lens_commands[1].model_provider.as_deref(),
-        Some("provider-beta")
-    );
+    assert_eq!(lens_commands[1].model_provider.as_deref(), None);
     assert_eq!(
         lens_commands[1].model.as_deref(),
         Some(FRONTIER_PROFILE_MODEL)
@@ -6049,7 +6515,7 @@ fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
         plan.review_aggregation_policy,
         ReviewAggregationPolicy::AllMustAccept
     );
-    assert_eq!(plan.max_gate_corrections, DEFAULT_MAX_GATE_CORRECTIONS);
+    assert_eq!(plan.max_gate_corrections, 2);
     assert_eq!(plan.assignments[2].id, "beta");
     assert_eq!(plan.assignments[2].phase, AssignmentPhase::Execution);
 

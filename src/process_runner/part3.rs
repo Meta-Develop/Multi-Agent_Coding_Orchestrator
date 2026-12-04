@@ -278,6 +278,8 @@ struct SystemdUnit {
     launcher_completed: bool,
     observed_owned: bool,
     cleaned: bool,
+    // app.slice memory.events oom_kill counter read when the unit was prepared (#1000).
+    oom_kill_baseline: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -391,6 +393,58 @@ impl Drop for SystemdUnitPermit {
     }
 }
 
+// Fixed candidate order shared by strict containment and the read-only doctor.
+pub(crate) const STRICT_CONTAINMENT_HELPERS: [(&str, &[&str]); 7] = [
+    (
+        "systemd-run",
+        &[
+            "/usr/bin/systemd-run",
+            "/bin/systemd-run",
+            "/run/current-system/sw/bin/systemd-run",
+        ],
+    ),
+    (
+        "sh",
+        &["/bin/sh", "/usr/bin/sh", "/run/current-system/sw/bin/sh"],
+    ),
+    (
+        "systemctl",
+        &[
+            "/usr/bin/systemctl",
+            "/bin/systemctl",
+            "/run/current-system/sw/bin/systemctl",
+        ],
+    ),
+    (
+        "env",
+        &["/usr/bin/env", "/bin/env", "/run/current-system/sw/bin/env"],
+    ),
+    (
+        "sleep",
+        &[
+            "/usr/bin/sleep",
+            "/bin/sleep",
+            "/run/current-system/sw/bin/sleep",
+        ],
+    ),
+    (
+        "stat",
+        &[
+            "/usr/bin/stat",
+            "/bin/stat",
+            "/run/current-system/sw/bin/stat",
+        ],
+    ),
+    (
+        "findmnt",
+        &[
+            "/usr/bin/findmnt",
+            "/bin/findmnt",
+            "/run/current-system/sw/bin/findmnt",
+        ],
+    ),
+];
+
 #[cfg(target_os = "linux")]
 impl SystemdUnit {
     fn prepare(
@@ -410,12 +464,8 @@ impl SystemdUnit {
         let permit = SystemdUnitPermit::acquire(&client_runtime, operation_deadline, cancellation)?;
         timings.enter("containment_preparation", Instant::now());
         let systemd_run = find_trusted_unix_executable(
-            "systemd-run",
-            &[
-                "/usr/bin/systemd-run",
-                "/bin/systemd-run",
-                "/run/current-system/sw/bin/systemd-run",
-            ],
+            STRICT_CONTAINMENT_HELPERS[0].0,
+            STRICT_CONTAINMENT_HELPERS[0].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -424,8 +474,8 @@ impl SystemdUnit {
             )
         })?;
         let shell = find_trusted_unix_executable(
-            "sh",
-            &["/bin/sh", "/usr/bin/sh", "/run/current-system/sw/bin/sh"],
+            STRICT_CONTAINMENT_HELPERS[1].0,
+            STRICT_CONTAINMENT_HELPERS[1].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -434,12 +484,8 @@ impl SystemdUnit {
             )
         })?;
         let systemctl = find_trusted_unix_executable(
-            "systemctl",
-            &[
-                "/usr/bin/systemctl",
-                "/bin/systemctl",
-                "/run/current-system/sw/bin/systemctl",
-            ],
+            STRICT_CONTAINMENT_HELPERS[2].0,
+            STRICT_CONTAINMENT_HELPERS[2].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -448,8 +494,8 @@ impl SystemdUnit {
             )
         })?;
         let env_program = find_trusted_unix_executable(
-            "env",
-            &["/usr/bin/env", "/bin/env", "/run/current-system/sw/bin/env"],
+            STRICT_CONTAINMENT_HELPERS[3].0,
+            STRICT_CONTAINMENT_HELPERS[3].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -458,12 +504,8 @@ impl SystemdUnit {
             )
         })?;
         let sleep_program = find_trusted_unix_executable(
-            "sleep",
-            &[
-                "/usr/bin/sleep",
-                "/bin/sleep",
-                "/run/current-system/sw/bin/sleep",
-            ],
+            STRICT_CONTAINMENT_HELPERS[4].0,
+            STRICT_CONTAINMENT_HELPERS[4].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -472,12 +514,8 @@ impl SystemdUnit {
             )
         })?;
         let stat_program = find_trusted_unix_executable(
-            "stat",
-            &[
-                "/usr/bin/stat",
-                "/bin/stat",
-                "/run/current-system/sw/bin/stat",
-            ],
+            STRICT_CONTAINMENT_HELPERS[5].0,
+            STRICT_CONTAINMENT_HELPERS[5].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -486,12 +524,8 @@ impl SystemdUnit {
             )
         })?;
         let findmnt_program = find_trusted_unix_executable(
-            "findmnt",
-            &[
-                "/usr/bin/findmnt",
-                "/bin/findmnt",
-                "/run/current-system/sw/bin/findmnt",
-            ],
+            STRICT_CONTAINMENT_HELPERS[6].0,
+            STRICT_CONTAINMENT_HELPERS[6].1,
         )
         .ok_or_else(|| {
             std::io::Error::new(
@@ -528,6 +562,7 @@ impl SystemdUnit {
             .to_string_lossy()
             .into_owned();
         let cgroup_path = manager_path.join("app.slice").join(&name);
+        let oom_kill_baseline = cgroup_oom_kill_count(&manager_path.join("app.slice"));
         let runtime_dir = client_runtime
             .clone()
             .join(format!("maco-process-{runner_pid}-{sequence}"));
@@ -583,6 +618,7 @@ impl SystemdUnit {
             launcher_completed: false,
             observed_owned: false,
             cleaned: false,
+            oom_kill_baseline,
         })
     }
 
@@ -1505,6 +1541,22 @@ impl SystemdUnit {
             } else {
                 None
             };
+        // A failed or interrupted unit names an OOM kill seen in its slice (#1000).
+        let oom_failure = if context != "normal process-tree finalization"
+            || _child
+                .try_wait()
+                .ok()
+                .flatten()
+                .is_some_and(|status| !status.success())
+        {
+            let before = self.oom_kill_baseline.take();
+            self.cgroup_path.parent().and_then(|slice| {
+                let after = cgroup_oom_kill_count(slice);
+                oom_kill_failure_message(label, &self.name, slice, before, after)
+            })
+        } else {
+            None
+        };
         let mut error = self.kill_and_verify(label, context).err().map(|error| {
             format!(
                 "{label} {context} could not verify empty systemd containment unit {}: {error}",
@@ -1541,7 +1593,7 @@ impl SystemdUnit {
             side_effects: SideEffectConfinementEvidence::Unverified(
                 SideEffectConfinementProfileKind::TrustedCompatibility,
             ),
-            error: append_error(error, native_failure),
+            error: append_error(append_error(error, native_failure), oom_failure),
         }
     }
 
@@ -1653,7 +1705,13 @@ impl SystemdUnit {
     }
 
     fn remove_runtime_files(&mut self) {
+        let staged_home = self.staged_codex_home.as_deref();
         for path in &self.runtime_file_paths {
+            // A staged Codex home outlives the unit: keep the final bytes of its published
+            // files in memory, so the parent can write rotated credentials back (#1040).
+            if staged_home.is_some() && path.parent() == staged_home {
+                retain_staged_codex_home_file(path);
+            }
             let _ = fs::remove_file(path);
         }
         let _ = fs::remove_file(&self.sandbox_report_path);
@@ -1670,6 +1728,57 @@ impl SystemdUnit {
             let _ = root.close();
         }
     }
+}
+
+/// Largest file published below a staged Codex home that teardown retains (#1040).
+#[cfg(target_os = "linux")]
+const RETAINED_STAGED_CODEX_HOME_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+type RetainedStagedCodexHomeFiles = std::collections::BTreeMap<PathBuf, Vec<u8>>;
+
+/// Final bytes of files published below a staged Codex home, read at unit teardown just
+/// before their removal (#1040). The parent takes them by path to write rotated Codex
+/// credentials back; the files themselves still never outlive the unit.
+#[cfg(target_os = "linux")]
+static RETAINED_STAGED_CODEX_HOME_FILES: std::sync::Mutex<RetainedStagedCodexHomeFiles> =
+    std::sync::Mutex::new(RetainedStagedCodexHomeFiles::new());
+
+/// Reads one published staged-home file, bounded and without following symlinks, and
+/// retains its bytes by path. An unreadable, irregular or oversized file retains nothing.
+#[cfg(target_os = "linux")]
+fn retain_staged_codex_home_file(path: &Path) {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return;
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return;
+    }
+    let mut bytes = Vec::new();
+    let limit = RETAINED_STAGED_CODEX_HOME_FILE_MAX_BYTES;
+    if file.take(limit + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > limit {
+        return;
+    }
+    RETAINED_STAGED_CODEX_HOME_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf(), bytes);
+}
+
+/// Takes the bytes retained at unit teardown for one file published below a staged Codex
+/// home (#1040), or `None` when nothing was retained for that path.
+#[cfg(target_os = "linux")]
+pub(crate) fn take_retained_staged_codex_home_file(path: &Path) -> Option<Vec<u8>> {
+    RETAINED_STAGED_CODEX_HOME_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -1977,7 +2086,7 @@ fn systemd_user_manager_cgroup() -> std::io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn delegated_systemd_user_manager_cgroup(contents: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn delegated_systemd_user_manager_cgroup(contents: &str) -> std::io::Result<PathBuf> {
     let current = contents
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
@@ -2048,6 +2157,46 @@ fn cgroup_populated(path: &Path) -> std::io::Result<Option<bool>> {
     cgroup_populated_from_events_read(fs::read_to_string(path.join("cgroup.events")))
 }
 
+#[cfg(target_os = "linux")]
+fn cgroup_oom_kill_count_from_events(events: &str) -> Option<u64> {
+    events
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill "))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_oom_kill_count(path: &Path) -> Option<u64> {
+    fs::read_to_string(path.join("memory.events"))
+        .ok()
+        .and_then(|events| cgroup_oom_kill_count_from_events(&events))
+}
+
+/// Phrase of the likely OOM kill message; an external agent run that carries it
+/// records a typed `oom_killed` environment failure (#1000).
+pub(crate) const OOM_KILL_FAILURE_MARKER: &str = "was likely killed by the OOM killer";
+
+// memory.events is hierarchical in cgroup v2, so a slice counter also counts kills in sibling
+// units; the message therefore says "likely" instead of naming this unit as the victim (#1000).
+#[cfg(target_os = "linux")]
+fn oom_kill_failure_message(
+    label: &str,
+    unit: &str,
+    slice: &Path,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> Option<String> {
+    let (before, after) = (before?, after?);
+    (after > before).then(|| {
+        format!(
+            "{label} {OOM_KILL_FAILURE_MARKER}: memory.events oom_kill of {} rose \
+             from {before} to {after} while systemd containment unit {unit} ran (the slice \
+             counter also counts other units)",
+            slice.display()
+        )
+    })
+}
+
 #[cfg(unix)]
 fn find_trusted_unix_executable(_name: &str, candidates: &[&str]) -> Option<PathBuf> {
     candidates.iter().find_map(|candidate| {
@@ -2101,7 +2250,14 @@ pub(crate) fn trusted_system_executable(
 ) -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
-        find_trusted_unix_executable(name, candidates).ok_or_else(|| {
+        #[cfg(not(test))]
+        let executable = find_trusted_unix_executable(name, candidates);
+        #[cfg(test)]
+        let executable = trusted_system_executable_with_owners(
+            candidates,
+            crate::merge::trusted_executable_namespace_owners(),
+        );
+        executable.ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
@@ -2118,6 +2274,25 @@ pub(crate) fn trusted_system_executable(
             "fixed trusted executable resolution is not implemented on this platform",
         ))
     }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn trusted_system_executable_with_owners(
+    candidates: &[&str],
+    namespace_owners: Option<(u32, u32)>,
+) -> Option<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    candidates.iter().find_map(|candidate| {
+        let canonical = fs::canonicalize(candidate).ok()?;
+        let metadata = canonical.metadata().ok()?;
+        (metadata.is_file()
+            && crate::merge::trusted_executable_owner(metadata.uid(), None, namespace_owners)
+            && metadata.permissions().mode() & 0o111 != 0
+            && metadata.permissions().mode() & 0o022 == 0)
+            // Do not execute a replaceable alias after validating its target.
+            .then_some(canonical)
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -3081,6 +3256,7 @@ impl PreparedChildIo {
             std::io::Error::other("failed to open contained interactive stdin pipe")
         })?;
         Ok(ContainedProcessSession {
+            lifecycle_process: None,
             #[cfg(target_os = "linux")]
             peer_binding: None,
             #[cfg(target_os = "linux")]
@@ -3129,6 +3305,7 @@ impl ContainedProcessStartGate<'_> {
 }
 
 pub(crate) struct ContainedProcessSession<'a> {
+    lifecycle_process: Option<crate::agent_lifecycle::AgentProcessRecord>,
     #[cfg(target_os = "linux")]
     peer_binding: Option<(u32, String, PathBuf)>,
     #[cfg(target_os = "linux")]
@@ -3226,6 +3403,10 @@ fn private_peer_start_refusal(
 }
 
 impl ContainedProcessSession<'_> {
+    pub(crate) fn lifecycle_process(&self) -> Option<&crate::agent_lifecycle::AgentProcessRecord> {
+        self.lifecycle_process.as_ref()
+    }
+
     /// Verify the kernel peer against the guardian's exact target PID, its
     /// start-time identity and owned cgroup. Only the Gemini profile fills it.
     #[cfg(target_os = "linux")]

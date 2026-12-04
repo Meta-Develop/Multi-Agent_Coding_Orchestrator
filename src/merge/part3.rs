@@ -434,8 +434,7 @@ fn run_isolated_git_process_with_writable_worktree(
     stdin: StdinMode,
     label: &str,
 ) -> Result<GitCommandOutput> {
-    let profile =
-        isolated_git_workspace_profile_with_writable_worktree(context, worktree_path)?;
+    let profile = isolated_git_workspace_profile_with_writable_worktree(context, worktree_path)?;
     run_isolated_git_process_os_with_profile(
         worktree_path,
         context.command_args(worktree_path, operation),
@@ -453,13 +452,7 @@ fn run_isolated_git_process_os(
     label: &str,
 ) -> Result<GitCommandOutput> {
     let profile = isolated_git_workspace_profile(context, worktree_path)?;
-    run_isolated_git_process_os_with_profile(
-        worktree_path,
-        command_args,
-        stdin,
-        label,
-        profile,
-    )
+    run_isolated_git_process_os_with_profile(worktree_path, command_args, stdin, label, profile)
 }
 
 fn run_isolated_git_process_os_with_profile(
@@ -531,16 +524,11 @@ fn configure_isolated_git_workspace_profile(
     worktree_path: &Path,
     profile: StrictOfflineWorkspaceProfile,
 ) -> Result<StrictOfflineWorkspaceProfile> {
-    let common_dir = context
-        .alternate_object_directory
-        .parent()
-        .context("alternate object directory omitted its Git common directory")?;
-    let common_dir = fs::canonicalize(common_dir).with_context(|| {
-        format!(
-            "failed to resolve Git common directory {}",
-            common_dir.display()
-        )
-    })?;
+    context.source_common_directory.verify()?;
+    let common_dir = context.source_common_directory.path();
+    if fs::canonicalize(common_dir.join("objects"))? != context.alternate_object_directory {
+        bail!("isolated Git source object directory changed its repository association");
+    }
     let repository_root = common_dir
         .parent()
         .context("Git common directory omitted its parent repository root")?;
@@ -550,39 +538,24 @@ fn configure_isolated_git_workspace_profile(
             repository_root.display()
         )
     })?;
-    let worktree_root = fs::canonicalize(worktree_path).with_context(|| {
-        format!(
-            "failed to resolve Git worktree {}",
-            worktree_path.display()
-        )
-    })?;
+    let worktree_root = fs::canonicalize(worktree_path)
+        .with_context(|| format!("failed to resolve Git worktree {}", worktree_path.display()))?;
     let mut profile = profile
         .with_writable_artifact_root(&context.directory)
         .with_visible_read_only_root(&context.alternate_object_directory)
-        .with_visible_read_only_root(&common_dir);
+        .with_visible_read_only_root(common_dir);
     if repository_root != worktree_root {
         profile = profile.with_visible_read_only_root(&repository_root);
     }
-    hide_sensitive_state_if_present(profile, &common_dir)
-}
-
-fn hide_sensitive_state_if_present(
-    profile: StrictOfflineWorkspaceProfile,
-    common_dir: &Path,
-) -> Result<StrictOfflineWorkspaceProfile> {
-    let state_path = common_dir.join("maco").join("state");
-    match fs::symlink_metadata(&state_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(profile),
-        Err(error) => Err(error).context(format!(
-            "failed to inspect repository sensitive state {}",
-            state_path.display()
-        )),
-        Ok(_) => Ok(profile.with_hidden_root(
-            crate::artifacts::state_auth::sensitive_state_root(common_dir).context(
-                "repository sensitive state could not be bound for child-process masking",
-            )?,
-        )),
+    // The writable index is disposable Git metadata, not the repository's
+    // control-state domain. Bind masks to the retained source repository;
+    // binding the candidate would project over its writable index directory.
+    let repository = crate::git_repository::open(common_dir)?;
+    if fs::canonicalize(repository.commondir())? != common_dir {
+        bail!("isolated Git source common directory changed its repository association");
     }
+    context.source_common_directory.verify()?;
+    crate::repository_state::hide_control_state(profile, &repository)
 }
 
 fn initialize_isolated_index(
@@ -1240,6 +1213,70 @@ fn trusted_executable_entry_candidates(name: &str) -> [PathBuf; 3] {
 }
 
 #[cfg(unix)]
+pub(crate) fn trusted_executable_owner(
+    owner: u32,
+    ancestor: Option<&Path>,
+    namespace_owners: Option<(u32, u32)>,
+) -> bool {
+    if owner == 0 {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        namespace_owners.is_some_and(|(overflow, effective)| {
+            owner == overflow || (ancestor == Some(Path::new("/")) && owner == effective)
+        })
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (ancestor, namespace_owners);
+        false
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn trusted_executable_namespace_owners() -> Option<(u32, u32)> {
+    #[cfg(all(test, target_os = "linux"))]
+    {
+        let uid_map = fs::read_to_string("/proc/self/uid_map").ok()?;
+        let overflow_uid = fs::read_to_string("/proc/sys/kernel/overflowuid").ok()?;
+        // SAFETY: geteuid has no preconditions and does not access Rust memory.
+        trusted_owner_namespace(&uid_map, &overflow_uid, unsafe { libc::geteuid() })
+    }
+    #[cfg(not(all(test, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(all(test, unix))]
+fn trusted_owner_namespace(
+    uid_map: &str,
+    overflow_uid: &str,
+    effective_uid: u32,
+) -> Option<(u32, u32)> {
+    let mut has_mapping = false;
+    let mut root_mapped = false;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace();
+        let inside = fields.next()?.parse::<u32>().ok()?;
+        let outside = fields.next()?.parse::<u32>().ok()?;
+        let count = fields.next()?.parse::<u32>().ok()?;
+        if fields.next().is_some() || count == 0 {
+            return None;
+        }
+        inside.checked_add(count - 1)?;
+        outside.checked_add(count - 1)?;
+        has_mapping = true;
+        root_mapped |= inside == 0;
+    }
+    if !has_mapping || root_mapped {
+        return None;
+    }
+    Some((overflow_uid.trim().parse().ok()?, effective_uid))
+}
+
+#[cfg(unix)]
 fn validate_trusted_unix_executable(path: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -1249,7 +1286,11 @@ fn validate_trusted_unix_executable(path: &Path) -> Result<()> {
         bail!("trusted executable candidate is not a regular file");
     }
     let mode = metadata.permissions().mode();
-    if metadata.uid() != 0 || mode & 0o022 != 0 || mode & 0o111 == 0 {
+    let namespace_owners = trusted_executable_namespace_owners();
+    if !trusted_executable_owner(metadata.uid(), None, namespace_owners)
+        || mode & 0o022 != 0
+        || mode & 0o111 == 0
+    {
         bail!("trusted executable candidate has unsafe owner or mode");
     }
     let mut ancestor = path.parent();
@@ -1260,11 +1301,13 @@ fn validate_trusted_unix_executable(path: &Path) -> Result<()> {
                 directory.display()
             )
         })?;
+        let trusted_owner =
+            trusted_executable_owner(directory_metadata.uid(), Some(directory), namespace_owners);
         let immutable_nix_store_root = directory == Path::new("/nix/store")
-            && directory_metadata.uid() == 0
+            && trusted_owner
             && directory_metadata.permissions().mode() & 0o1000 != 0;
         if !directory_metadata.file_type().is_dir()
-            || directory_metadata.uid() != 0
+            || !trusted_owner
             || (!immutable_nix_store_root && directory_metadata.permissions().mode() & 0o022 != 0)
         {
             bail!("trusted executable candidate has a writable or non-root ancestor");

@@ -604,32 +604,6 @@ fn sanitized_git_output(
         .context("supervisor Git snapshot failed after transient retries")
 }
 
-fn snapshot_sensitive_state_mask(common_dir: &Path) -> Result<PathBuf> {
-    use crate::safe_state::SafeRoot;
-
-    let common_root = SafeRoot::open_existing(common_dir)?;
-    let maco_path = common_root.direct_child("maco")?;
-    let state_path = maco_path.join("state");
-    // Ordinary repositories (including gitlink submodules) need not have MACO
-    // state. Prove absence relative to a verified, no-follow directory handle;
-    // never turn an unsafe path or an inspection error into an absent root.
-    if common_root.direct_child_exists("maco")? {
-        let maco_root = SafeRoot::open_existing(&maco_path)?;
-        if maco_root.direct_child_exists("state")? {
-            crate::artifacts::state_auth::sensitive_state_root(common_root.path())?;
-        } else {
-            maco_root.ensure_direct_child_absent("state")?;
-        }
-        maco_root.verify()?;
-    } else {
-        common_root.ensure_direct_child_absent("maco")?;
-    }
-    common_root.verify()?;
-    // Keep the mask even when absent: confinement must hide state if it appears
-    // before namespace setup. No authentication state is created by inspection.
-    Ok(state_path)
-}
-
 fn sanitized_git_output_once(
     workdir: &Path,
     args: &[&str],
@@ -683,12 +657,12 @@ fn sanitized_git_output_once(
             // inspections; this does not change the worker's launch confinement.
             let repository = crate::git_repository::open(workdir)
                 .context("failed to resolve snapshot Git administration roots")?;
-            let profile = StrictOfflineWorkspaceProfile::read_only(workdir)
-                .with_visible_read_only_root(repository.commondir())
-                .with_hidden_root(
-                    snapshot_sensitive_state_mask(repository.commondir())
-                        .context("failed to verify snapshot sensitive state mask")?,
-                );
+            let profile = crate::repository_state::hide_control_state(
+                StrictOfflineWorkspaceProfile::read_only(workdir)
+                    .with_visible_read_only_root(repository.commondir()),
+                &repository,
+            )
+            .context("failed to verify snapshot sensitive state masks")?;
             process_spec
                 .with_private_runtime_home(true)
                 .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
@@ -1156,11 +1130,20 @@ mod snapshot_git_retry_tests {
     fn primary_snapshot_verified_keeps_existing_state_hidden_from_git() -> Result<()> {
         let (_temp, repo_path) = crate::supervise::tests::injected_repository();
         let common = repo_path.join(".git");
-        let absent_mask = snapshot_sensitive_state_mask(&common)?;
+        let repository = crate::git_repository::open(&repo_path)?;
+        let masks = crate::repository_state::ConfinementStateBinding::bind(&repository)?;
+        let absent_mask = common.join("maco/state");
+        assert!(masks.hidden_roots().contains(&absent_mask));
         assert_eq!(absent_mask, common.join("maco/state"));
         assert!(!common.join("maco").exists());
         crate::safe_state::SafeRoot::open_or_create(&absent_mask)?;
-        assert_eq!(snapshot_sensitive_state_mask(&common)?, absent_mask);
+        crate::safe_state::SafeRoot::open_or_create(common.join("maco-state-migration-v1"))?;
+        assert!(masks.verify().is_err());
+        assert!(
+            crate::repository_state::ConfinementStateBinding::bind(&repository)?
+                .hidden_roots()
+                .contains(&absent_mask)
+        );
         let public = common.join("snapshot-config");
         let secret = absent_mask.join("snapshot-config");
         for path in [&public, &secret] {

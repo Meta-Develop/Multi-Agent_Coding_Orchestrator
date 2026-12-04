@@ -217,9 +217,8 @@ impl GhCommandContext {
                 capture_private_config_file(&hosts_path)?,
             ];
 
-            let common_state =
-                fs::canonicalize(merge::ensure_repo_common_state_directory(&source)?)
-                    .context("failed to resolve gh repository state directory")?;
+            merge::ensure_repo_common_state_directory(&source)?;
+            let state_binding = crate::repository_state::ConfinementStateBinding::bind(&source)?;
             let common_directory = fs::canonicalize(source.commondir())
                 .context("failed to resolve gh common Git directory")?;
             let primary_worktree = common_directory
@@ -251,31 +250,38 @@ impl GhCommandContext {
             );
             environment.insert("GH_PROMPT_DISABLED".to_string(), "1".to_string());
             validate_gh_environment(&environment, &directory)?;
-            let profile = TrustedFixedNetworkProfile::read_write(&directory)
+            let mut profile = TrustedFixedNetworkProfile::read_write(&directory)
                 .with_resource_limits(Default::default())
                 .with_visible_read_only_file(&config_path)
                 .with_visible_read_only_file(&hosts_path)
                 .with_hidden_root(&primary_worktree)
-                .with_hidden_root(&source_worktree)
-                .with_hidden_root(&common_state);
+                .with_hidden_root(&source_worktree);
+            for root in state_binding.hidden_roots() {
+                profile = profile.with_hidden_root(root);
+            }
+            state_binding.verify()?;
             Ok((
                 environment,
                 profile,
                 config_files,
                 token,
                 source.commondir().join("config"),
+                state_binding,
             ))
         })();
         match result {
-            Ok((environment, profile, config_files, token, source_config_path)) => Ok(Self {
-                runtime_directory,
-                environment,
-                profile,
-                config_files,
-                repository: repository.clone(),
-                token,
-                source_config_path,
-            }),
+            Ok((environment, profile, config_files, token, source_config_path, state_binding)) => {
+                Ok(Self {
+                    runtime_directory,
+                    environment,
+                    profile,
+                    config_files,
+                    repository: repository.clone(),
+                    token,
+                    source_config_path,
+                    state_binding,
+                })
+            }
             Err(error) => {
                 let erase = erase_private_config_paths_if_present(&[
                     directory.join("config.yml"),
@@ -391,6 +397,7 @@ impl GhCommandContext {
         stdin: StdinMode,
         process_cancellation: Option<&crate::process_runner::ProcessCancellation>,
     ) -> Result<merge::RequiredCommandOutput> {
+        self.state_binding.verify()?;
         self.runtime_directory
             .verify_identity()
             .context("private gh runtime changed before command execution")?;
@@ -441,6 +448,7 @@ impl GhCommandContext {
             .context("private gh runtime changed during command execution")?;
         verify_private_config_files(&self.config_files)?;
         let mut output = output;
+        self.state_binding.verify()?;
         redact_private_bytes(&mut output.stdout, &self.token.bytes);
         redact_private_bytes(&mut output.stderr, &self.token.bytes);
         redact_private_bytes(&mut output.stdout, &self.token.basic);
@@ -554,6 +562,15 @@ fn classify_gh_operation(
             validate_external_effect_marker_argument(marker)?;
             Ok(GhOperationClass::Observation)
         }
+        ["issue", "list", "--repo", bound, "--state", "open", "--search", marker, "--limit", limit, "--json", fields]
+            if *bound == selector
+                && *limit == GITHUB_ISSUE_EFFECT_LOOKUP_LIMIT
+                && *fields == GITHUB_ISSUE_EFFECT_FIELDS
+                && matches!(stdin, StdinMode::Null) =>
+        {
+            validate_feedback_marker(marker)?;
+            Ok(GhOperationClass::Observation)
+        }
         ["pr", "view", number, "--repo", bound, "--json", fields]
             if *bound == selector
                 && *fields == GITHUB_PR_SOURCE_FIELDS
@@ -635,15 +652,14 @@ fn classify_gh_operation(
 fn capture_approved_github_actor_binding(
     source_config_path: &Path,
 ) -> Result<ApprovedGithubActorBinding> {
-    let source_config = capture_bound_config_file(source_config_path, false).with_context(|| {
-        format!(
-            "failed to bind repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
-        )
-    })?;
+    let source_config =
+        capture_bound_config_file(source_config_path, false).with_context(|| {
+            format!(
+                "failed to bind repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
+            )
+        })?;
     let config = git2::Config::open(source_config_path).with_context(|| {
-        format!(
-            "failed to read repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration"
-        )
+        format!("failed to read repository-local {APPROVED_GITHUB_LOGIN_CONFIG_KEY} configuration")
     })?;
     let mut values = Vec::new();
     match config.multivar(APPROVED_GITHUB_LOGIN_CONFIG_KEY, None) {
@@ -659,9 +675,7 @@ fn capture_approved_github_actor_binding(
             }
         }
         Err(error) if error.code() == git2::ErrorCode::NotFound => {}
-        Err(error) => {
-            return Err(error).context("failed to enumerate approved GitHub login pins")
-        }
+        Err(error) => return Err(error).context("failed to enumerate approved GitHub login pins"),
     }
     if values.len() != 1 || values[0].is_empty() {
         bail!(
@@ -1908,6 +1922,70 @@ fn create_github_issue(repo: &Path, title: &str, body: &str, labels: &[String]) 
     validate_github_issue_receipt_url(&receipt.url, &github_repository, number)
 }
 
+pub(crate) fn validate_feedback_marker(value: &str) -> Result<()> {
+    let hex = value
+        .strip_prefix("<!-- maco-feedback:")
+        .and_then(|rest| rest.strip_suffix(" -->"))
+        .context("feedback marker was malformed")?;
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("feedback marker fingerprint was malformed");
+    }
+    Ok(())
+}
+
+/// Search open issues for a feedback marker through the same `gh` allowlist as issue creation.
+pub(crate) fn search_open_github_issues_for_feedback_marker(
+    repo: &Path,
+    marker: &str,
+) -> Result<Option<String>> {
+    validate_feedback_marker(marker)?;
+    let repository =
+        crate::git_repository::discover(repo).context("failed to discover the issue repository")?;
+    let remote = remote_url(&repository, "origin")
+        .context("GitHub feedback lookup requires an 'origin' remote")?;
+    let github_repository = github_repository_identity(&remote)?;
+    let selector = github_repository.selector();
+    let context = GhCommandContext::create(repo, &github_repository)?;
+    let output = context.run(
+        "gh issue feedback search",
+        [
+            "issue",
+            "list",
+            "--repo",
+            &selector,
+            "--state",
+            "open",
+            "--search",
+            marker,
+            "--limit",
+            GITHUB_ISSUE_EFFECT_LOOKUP_LIMIT,
+            "--json",
+            GITHUB_ISSUE_EFFECT_FIELDS,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect(),
+        StdinMode::Null,
+    )?;
+    let stdout = required_command_stdout(output, "gh issue feedback search")?;
+    let value: serde_json::Value = serde_json::from_str(&stdout)
+        .context("gh issue feedback search did not return valid JSON")?;
+    let mut matches = github_issue_effect_list_from_json(&value)?
+        .into_iter()
+        .filter(|issue| issue.state == "OPEN" && issue.body.contains(marker))
+        .collect::<Vec<_>>();
+    matches.sort_by(|left, right| {
+        left.number
+            .cmp(&right.number)
+            .then_with(|| left.url.cmp(&right.url))
+    });
+    Ok(matches.into_iter().next().map(|issue| issue.url))
+}
+
 fn required_command_stdout(output: merge::RequiredCommandOutput, label: &str) -> Result<String> {
     if !output.success {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2026,5 +2104,75 @@ fn summarize_text(text: &str, limit: usize) -> OutputSummary {
     OutputSummary {
         text: value,
         truncated: chars.next().is_some(),
+    }
+}
+
+#[cfg(test)]
+mod feedback_marker_allowlist {
+    use super::*;
+    use crate::process_runner::StdinMode;
+    use std::ffi::OsString;
+
+    fn repository() -> GithubRepositoryIdentity {
+        github_repository_identity_from_selector("github.com/example/repo")
+            .expect("canonical selector")
+    }
+
+    fn marker() -> String {
+        format!("<!-- maco-feedback:{} -->", "ab".repeat(32))
+    }
+
+    #[test]
+    fn open_feedback_marker_search_is_allowlisted() {
+        let repository = repository();
+        let marker = marker();
+        let args = [
+            "issue",
+            "list",
+            "--repo",
+            "github.com/example/repo",
+            "--state",
+            "open",
+            "--search",
+            marker.as_str(),
+            "--limit",
+            GITHUB_ISSUE_EFFECT_LOOKUP_LIMIT,
+            "--json",
+            GITHUB_ISSUE_EFFECT_FIELDS,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+        let class = classify_gh_operation(&args, &StdinMode::Null, &repository)
+            .expect("feedback marker search is on the gh allowlist");
+        assert!(matches!(class, GhOperationClass::Observation));
+    }
+
+    #[test]
+    fn feedback_search_rejects_a_short_or_unmarked_query() {
+        let repository = repository();
+        for search in ["<!-- maco-feedback:abcd -->", "open-ended query"] {
+            let args = [
+                "issue",
+                "list",
+                "--repo",
+                "github.com/example/repo",
+                "--state",
+                "open",
+                "--search",
+                search,
+                "--limit",
+                GITHUB_ISSUE_EFFECT_LOOKUP_LIMIT,
+                "--json",
+                GITHUB_ISSUE_EFFECT_FIELDS,
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+            assert!(
+                classify_gh_operation(&args, &StdinMode::Null, &repository).is_err(),
+                "unbounded search must stay outside the allowlist: {search}"
+            );
+        }
     }
 }

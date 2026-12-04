@@ -4,6 +4,62 @@ use crate::external_agent::executor::*;
 use std::collections::VecDeque;
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn migration_validates_attempt_references_and_typed_cleanup_commitments() -> Result<()> {
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let repo = temp.path().join("repository");
+    Repository::init(&repo)?;
+    seed_migration_test_history(&repo)?;
+    let auth = crate::artifacts::repository_authenticator_key_only(&repo)?;
+    let mut history = migration_export(&auth)?;
+    let (instance, records) = history.instances.iter_mut().next().context("SSH history")?;
+    let original = records[1].payload.clone();
+    records[1].payload["checkpoint"]["stage_key"] = json!("9".repeat(64));
+    assert!(validate_migration_history(instance, records).is_err());
+    records[1].payload = original;
+    let mut checkpoint = records[0].payload["checkpoint"].clone();
+    checkpoint["state"] = json!({"Collected": {
+        "session": {"session": "session", "workspace": "workspace", "launch_key": "2".repeat(64)},
+        "pid": 123, "pgid": 123, "start": "process-start",
+    }});
+    let collection = serde_json::to_vec(&json!({
+        "patch": [], "changed_paths": [], "outputs": [], "manifest_digest": "3".repeat(64),
+    }))?;
+    let digest = crate::artifacts::state_auth::sha256_hex(&collection);
+    for (phase, payload) in [
+        ("collection_started", json!({})),
+        ("collection_chunk", serde_json::to_value(&collection)?),
+        (
+            "collection_committed",
+            json!({"digest": digest, "chunks": 1, "checkpoint": checkpoint}),
+        ),
+        ("before_import", json!({"collection_digest": digest})),
+        ("candidate_imported", json!({"collection_digest": digest})),
+        ("candidate_recaptured", json!({"collection_digest": digest})),
+        ("before_cleanup", json!({"collection_digest": digest})),
+        (
+            "cleanup_receipt",
+            json!({"collection_digest": digest, "key": "4".repeat(64), "workspace": "workspace", "receipt": "removed"}),
+        ),
+    ] {
+        records.push(crate::state_journal::MigratedJournalRecord {
+            phase: phase.into(),
+            subject: None,
+            payload,
+        });
+    }
+    validate_migration_history(instance, records)?;
+    records.last_mut().context("cleanup")?.payload["workspace"] = json!("foreign-workspace");
+    assert!(validate_migration_history(instance, records).is_err());
+    records.last_mut().context("cleanup")?.payload["workspace"] = json!("workspace");
+    records.last_mut().context("cleanup")?.payload["key"] = json!("not-a-key");
+    assert!(validate_migration_history(instance, records).is_err());
+    Ok(())
+}
+
 #[derive(Default)]
 struct Observed {
     stages: Vec<StageTransportRequest>,
