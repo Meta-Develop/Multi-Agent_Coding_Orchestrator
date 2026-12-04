@@ -5,6 +5,7 @@ import { invoke } from '@tauri-apps/api/core'
 import Sessions from './Sessions'
 import SessionsSetup from './SessionsSetup'
 import {
+  isValidRepoPathInput,
   savePending,
   type SetupRequest,
   type SetupResult,
@@ -13,6 +14,7 @@ import {
   type WslReadinessResult,
 } from '@/lib/sessions'
 
+const repoLabel = 'Existing repository path (Linux or local Windows drive)'
 const route = { handle: 'installed-wsl' }
 const binding = {
   route: { kind: 'wsl' as const, distribution: 'Chosen Linux' },
@@ -128,16 +130,139 @@ async function fill() {
     screen.getByRole('combobox', { name: 'Session route' }),
     route.handle,
   )
-  await user.type(
-    screen.getByLabelText('Existing Linux repository path'),
-    preview.repo,
-  )
+  await user.type(screen.getByLabelText(repoLabel), preview.repo)
   await user.type(
     screen.getByLabelText('Exact GitHub owner/repository'),
     preview.github_repo,
   )
   return user
 }
+it.each([String.raw`I:\projects\project`, String.raw`\\?\I:\projects\project`])(
+  'previews and checks a local Windows path %s, then confirms its Linux coordinate',
+  async (windows) => {
+    const canonicalLinux = '/mnt/i/projects/project'
+    const canonicalWindows = String.raw`I:\projects\project`
+    selected = { repo: canonicalLinux, windows_repo: canonicalWindows }
+    readiness = {
+      ...readyHost,
+      storage_repo: canonicalLinux,
+      storage_repo_windows: canonicalWindows,
+    }
+    render(
+      <SessionsSetup
+        route={route}
+        label="Selected WSL route"
+        disabled={false}
+        perform={async (action) => action()}
+        onPrepared={async () => {}}
+      />,
+    )
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText(repoLabel), windows)
+    await user.type(
+      screen.getByLabelText('Exact GitHub owner/repository'),
+      preview.github_repo,
+    )
+    const button = screen.getByRole('button', { name: 'Preview project setup' })
+    expect(button).toBeEnabled()
+    await user.click(
+      screen.getByRole('button', { name: 'Check WSL readiness' }),
+    )
+    const storage = await screen.findByRole('region', {
+      name: 'Storage-policy compliance',
+    })
+    expect(storage).toHaveTextContent(canonicalLinux)
+    expect(storage).toHaveTextContent(`Windows path: ${canonicalWindows}`)
+    expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', {
+      route,
+      repo: windows,
+    })
+    await user.click(button)
+    const region = await screen.findByRole('region', {
+      name: 'Project setup preview',
+    })
+    expect(region).toHaveTextContent(`Repository: ${canonicalLinux}`)
+    expect(region).toHaveTextContent(
+      `Windows repository path: ${canonicalWindows}`,
+    )
+    expect(invoke).toHaveBeenLastCalledWith('session_setup', {
+      route,
+      request: { repo: windows, github_repo: preview.github_repo },
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Confirm project setup' }),
+    )
+    await screen.findByText(
+      'Project prepared; sessions loaded from its verified service.',
+    )
+    expect(invoke).toHaveBeenLastCalledWith('session_setup', {
+      route,
+      request: {
+        repo: canonicalLinux,
+        github_repo: preview.github_repo,
+        maco: preview.maco,
+        confirm: preview.preview_id,
+      },
+    })
+  },
+)
+it('disables UNC preview and omits the network path from readiness', async () => {
+  render(
+    <SessionsSetup
+      route={route}
+      label="Selected WSL route"
+      disabled={false}
+      perform={async (action) => action()}
+      onPrepared={async () => {}}
+    />,
+  )
+  const user = userEvent.setup()
+  await user.type(
+    screen.getByLabelText(repoLabel),
+    String.raw`\\server\share\repo`,
+  )
+  await user.type(
+    screen.getByLabelText('Exact GitHub owner/repository'),
+    preview.github_repo,
+  )
+  expect(
+    screen.getByRole('button', { name: 'Preview project setup' }),
+  ).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: 'Check WSL readiness' }))
+  await screen.findByRole('region', { name: 'WSL readiness' })
+  expect(invoke).toHaveBeenLastCalledWith('session_wsl_readiness', { route })
+  expect(calls('session_setup')).toHaveLength(0)
+})
+it.each([
+  '/',
+  '/repo with spaces',
+  '/repo/../project',
+  String.raw`I:\projects\project`,
+  'i:/projects/project',
+  String.raw`\\?\I:\projects\project`,
+  String.raw`I:\作業\プロジェクト`,
+])('accepts repository input %s', (value) => {
+  expect(isValidRepoPathInput(value)).toBe(true)
+})
+it.each([
+  '',
+  'relative',
+  'I:relative',
+  String.raw`I:\repo\..\project`,
+  String.raw`I:\.\repo`,
+  String.raw`\\server\share\repo`,
+  '//server/share/repo',
+  String.raw`\\?\UNC\server\share`,
+  String.raw`\\.\disk`,
+  String.raw`\\?\Volume{123}\repo`,
+  'file://server/repo',
+  '/repo\0',
+  '/repo\r\n',
+  '/repo\u0085',
+  '/' + 'x'.repeat(4096),
+])('rejects invalid repository input %s', (value) => {
+  expect(isValidRepoPathInput(value)).toBe(false)
+})
 it('previews without dispatch and explicitly confirms before first bound list; repeat keeps the same identity', async () => {
   render(<Sessions />)
   const user = await fill()
@@ -197,10 +322,7 @@ it('requires another preview after project edits or route changes, and refuses m
     screen.getByRole('button', { name: 'Preview project setup' }),
   )
   await screen.findByRole('region', { name: 'Project setup preview' })
-  await user.type(
-    screen.getByLabelText('Existing Linux repository path'),
-    '/other',
-  )
+  await user.type(screen.getByLabelText(repoLabel), '/other')
   expect(
     screen.queryByRole('button', { name: 'Confirm project setup' }),
   ).not.toBeInTheDocument()
@@ -216,9 +338,7 @@ it('requires another preview after project edits or route changes, and refuses m
     screen.getByRole('combobox', { name: 'Session route' }),
     'other-wsl',
   )
-  expect(screen.getByLabelText('Existing Linux repository path')).toHaveValue(
-    '',
-  )
+  expect(screen.getByLabelText(repoLabel)).toHaveValue('')
 })
 it('reviews explicit installed executable and authorization scopes and confirms those exact choices', async () => {
   selected = {
@@ -935,10 +1055,7 @@ it('sends the selected repository only on explicit check and discards observatio
     route,
     repo: preview.repo,
   })
-  await user.type(
-    screen.getByLabelText('Existing Linux repository path'),
-    '/changed',
-  )
+  await user.type(screen.getByLabelText(repoLabel), '/changed')
   expect(
     screen.queryByRole('region', { name: 'WSL readiness' }),
   ).not.toBeInTheDocument()
