@@ -1956,6 +1956,7 @@ fn remove_gc_candidate(
     };
     let operation = ManagedWorktreeOperation {
         kind: ManagedWorktreeOperationKind::Remove,
+        relative_paths: false,
         phase: ManagedWorktreeOperationPhase::RemovePrepared,
         name: binding.name.clone(),
         root: binding.root.clone(),

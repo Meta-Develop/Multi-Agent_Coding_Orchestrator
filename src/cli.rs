@@ -4193,7 +4193,8 @@ impl WorktreeCommand {
     fn run(self) -> Result<()> {
         match self.command {
             WorktreeSubcommand::Create(args) => {
-                let manager = WorktreeManager::new(args.repo);
+                let manager =
+                    WorktreeManager::new(args.repo).with_relative_paths(args.relative_paths);
                 let o2_default = args
                     .o2_launch_retention_defaults
                     .then(crate::worktree::o2_launch_worktree_retention_defaults);
