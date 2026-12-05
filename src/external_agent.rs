@@ -11482,10 +11482,13 @@ fn run_cursor_managed_process(
         |interactive| &interactive.process,
     );
     if let Some(usage) = view_use {
-        usage.settle(result.as_ref().map_or_else(
-            |error| private_git_error_is_quiescent(error),
-            |interactive| interactive.process.process_tree.is_verified_empty(),
-        ));
+        usage.settle(
+            result
+                .as_ref()
+                .map_or_else(private_git_error_is_quiescent, |interactive| {
+                    interactive.process.process_tree.is_verified_empty()
+                }),
+        );
     }
     result
 }
@@ -11534,10 +11537,13 @@ fn run_codex_batch_process(
             |(output, _)| output,
         );
         if let Some(usage) = view_use {
-            usage.settle(result.as_ref().map_or_else(
-                |error| private_git_error_is_quiescent(error),
-                |(output, _)| output.process_tree.is_verified_empty(),
-            ));
+            usage.settle(
+                result
+                    .as_ref()
+                    .map_or_else(private_git_error_is_quiescent, |(output, _)| {
+                        output.process_tree.is_verified_empty()
+                    }),
+            );
         }
         return result;
     }
@@ -11591,10 +11597,13 @@ where
             |interactive| &interactive.process,
         );
         if let Some(usage) = view_use {
-            usage.settle(result.as_ref().map_or_else(
-                |error| private_git_error_is_quiescent(error),
-                |interactive| interactive.process.process_tree.is_verified_empty(),
-            ));
+            usage.settle(
+                result
+                    .as_ref()
+                    .map_or_else(private_git_error_is_quiescent, |interactive| {
+                        interactive.process.process_tree.is_verified_empty()
+                    }),
+            );
         }
         return result;
     }
@@ -11852,6 +11861,7 @@ fn validate_read_only_terminal_app_server_outcome(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_duplex_app_server_process_with_auth(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,

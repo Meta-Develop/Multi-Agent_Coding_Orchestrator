@@ -3225,7 +3225,7 @@ fn run_managed_child_git_command_allow_status(
             profile,
         );
     }
-    let result = crate::merge::run_required_direct(
+    crate::merge::run_required_direct(
         label,
         crate::merge::resolve_trusted_executable("git")?,
         args,
@@ -3236,8 +3236,7 @@ fn run_managed_child_git_command_allow_status(
         MATERIALIZATION_GIT_CAPTURE_BYTES,
         MATERIALIZATION_GIT_STDIN_BYTES,
         profile,
-    );
-    result
+    )
 }
 
 #[cfg(target_os = "linux")]

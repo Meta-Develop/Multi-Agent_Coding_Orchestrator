@@ -546,10 +546,13 @@ mod tests {
         let fixture = Fixture::new()?;
         let projection = fixture.projection()?;
         let masks = vec![fixture.authority.clone()];
-        assert!(validate_boundaries(&[projection.clone()], &[], &[]).is_err());
-        assert!(
-            validate_boundaries(&[projection.clone()], &[fixture.source.clone()], &[]).is_err()
-        );
+        assert!(validate_boundaries(std::slice::from_ref(&projection), &[], &[]).is_err());
+        assert!(validate_boundaries(
+            std::slice::from_ref(&projection),
+            std::slice::from_ref(&fixture.source),
+            &[],
+        )
+        .is_err());
         for path in [
             fixture.source.clone(),
             fixture.source.join("objects"),
@@ -558,7 +561,9 @@ mod tests {
             fixture.target.join("index"),
             fixture.target.parent().unwrap().to_path_buf(),
         ] {
-            assert!(validate_boundaries(&[projection.clone()], &masks, &[path]).is_err());
+            assert!(
+                validate_boundaries(std::slice::from_ref(&projection), &masks, &[path]).is_err()
+            );
         }
         for path in [
             fixture.target.clone(),
@@ -568,7 +573,7 @@ mod tests {
         ] {
             let mut hidden = masks.clone();
             hidden.push(path);
-            assert!(validate_boundaries(&[projection.clone()], &hidden, &[]).is_err());
+            assert!(validate_boundaries(std::slice::from_ref(&projection), &hidden, &[]).is_err());
         }
         assert!(validate_boundaries(&[projection.clone(), projection], &masks, &[]).is_err());
         Ok(())
@@ -612,7 +617,7 @@ mod tests {
         )?;
         assert!(validate_boundaries(
             &[projection.clone(), other],
-            &[fixture.authority.clone()],
+            std::slice::from_ref(&fixture.authority),
             &[]
         )
         .is_err());
@@ -627,9 +632,12 @@ mod tests {
             SafeRoot::open_existing(&other_source).map_err(io::Error::other)?,
             SafeRoot::open_existing(&fixture.target).map_err(io::Error::other)?,
         )?;
-        assert!(
-            validate_boundaries(&[projection, other], &[fixture.authority.clone()], &[]).is_err()
-        );
+        assert!(validate_boundaries(
+            &[projection, other],
+            std::slice::from_ref(&fixture.authority),
+            &[],
+        )
+        .is_err());
         Ok(())
     }
 

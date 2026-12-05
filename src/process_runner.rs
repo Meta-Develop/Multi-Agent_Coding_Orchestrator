@@ -1612,17 +1612,6 @@ pub struct CursorProviderlessOfflineUdsProfile {
 }
 
 impl CursorProviderlessOfflineUdsProfile {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_writable_private_git_projection(
-        mut self,
-        projection: WritablePrivateGitProjection,
-    ) -> Self {
-        self.config
-            .writable_private_git_projections
-            .push(projection);
-        self
-    }
-
     #[cfg(test)]
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
@@ -1653,17 +1642,6 @@ pub struct TrustedFixedNetworkProfile {
 }
 
 impl TrustedFixedNetworkProfile {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_writable_private_git_projection(
-        mut self,
-        projection: WritablePrivateGitProjection,
-    ) -> Self {
-        self.config
-            .writable_private_git_projections
-            .push(projection);
-        self
-    }
-
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
@@ -2238,17 +2216,6 @@ pub struct GeminiOfflineBridgeProfile {
 }
 
 impl GeminiOfflineBridgeProfile {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_writable_private_git_projection(
-        mut self,
-        projection: WritablePrivateGitProjection,
-    ) -> Self {
-        self.config
-            .writable_private_git_projections
-            .push(projection);
-        self
-    }
-
     #[cfg(test)]
     pub(crate) fn new(workspace: &Path, control: &Path, profile: &Path) -> Self {
         Self {
@@ -2275,17 +2242,6 @@ pub struct GeminiOnlineBridgeProfile {
 }
 
 impl GeminiOnlineBridgeProfile {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_writable_private_git_projection(
-        mut self,
-        projection: WritablePrivateGitProjection,
-    ) -> Self {
-        self.config
-            .writable_private_git_projections
-            .push(projection);
-        self
-    }
-
     pub(crate) fn new(
         workspace: &Path,
         workspace_access: WorkspaceAccess,

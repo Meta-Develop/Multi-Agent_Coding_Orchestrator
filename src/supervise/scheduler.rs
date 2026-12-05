@@ -7459,7 +7459,8 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     // subprocesses recover that authority instead of inventing another domain.
     let selection = crate::repository_state::control_selection(repository.commondir())?;
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
-    crate::repository_state::inspect_supervisor_plan_state(&repository, writable)?;
+    crate::repository_state::inspect_supervisor_plan_state(&repository, writable)
+        .context("repository state preflight refuses this supervisor plan")?;
     let state_context =
         crate::repository_state::establish_supervisor_state(&repository, selection.as_ref())?;
     state_context.require_supervisor_runtime(writable)?;
