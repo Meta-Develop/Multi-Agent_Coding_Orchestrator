@@ -168,6 +168,8 @@ pub(crate) enum ClaudeCoverageFailure {
     MessageDeltaWithoutStart,
     MessageStopWithoutStart,
     MessageNotStopped,
+    UnexpectedEventOrder,
+    DelegationObserved,
     AssistantWithoutRawMessage,
     AssistantModelConflict,
     MissingInit,
@@ -183,6 +185,7 @@ pub(crate) enum ClaudeCoverageFailure {
     TurnCountConflict,
     ModelCoverageMissing,
     FallbackOrAuxiliaryModel,
+    FallbackObserved,
     CompactionObserved,
     UnknownStreamEvent,
     NativeCoverageWitnessMissing,
@@ -303,6 +306,15 @@ pub(crate) struct ClaudeUsageCounters {
 }
 
 impl ClaudeUsageCounters {
+    fn has_observed_tokens(self) -> bool {
+        self.presence.input_tokens
+            || self.presence.cache_creation_input_tokens
+            || self.presence.cache_read_input_tokens
+            || self.presence.output_tokens
+            || self.presence.cache_creation_5m_input_tokens
+            || self.presence.cache_creation_1h_input_tokens
+    }
+
     fn checked_add(self, other: Self) -> Option<Self> {
         Some(Self {
             input_tokens: self.input_tokens.checked_add(other.input_tokens)?,
@@ -2097,6 +2109,12 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
     let mut model = None;
     let mut usage = None;
     let mut stopped = false;
+    let mut output_delta_seen = false;
+    // A complete JSON value without the SSE event terminator is still a
+    // truncated event, not a complete provider receipt.
+    if !body.ends_with("\n\n") && !body.ends_with("\r\n\r\n") {
+        failures.insert(ClaudeCoverageFailure::BrokerResponseCoverage);
+    }
     let mut events = 0usize;
     for line in body.lines() {
         let Some(data) = line.strip_prefix("data:") else {
@@ -2130,6 +2148,9 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
             failures.insert(ClaudeCoverageFailure::BrokerResponseCoverage);
             continue;
         };
+        if stopped && event.get("type").and_then(Value::as_str) != Some("ping") {
+            failures.insert(ClaudeCoverageFailure::UnexpectedEventOrder);
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("message_start") => {
                 if message_id.is_some() || usage.is_some() {
@@ -2160,6 +2181,7 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
                 usage = Some(counters);
             }
             Some("message_delta") => {
+                check_delta_model(event, model.as_deref(), &mut failures);
                 let Some(counters) = event.get("usage").and_then(Value::as_object) else {
                     failures.insert(ClaudeCoverageFailure::MissingUsage);
                     continue;
@@ -2168,25 +2190,7 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
                     failures.insert(ClaudeCoverageFailure::MessageDeltaWithoutStart);
                     continue;
                 };
-                if usage.presence.output_tokens {
-                    failures.insert(ClaudeCoverageFailure::DuplicateCounter);
-                    continue;
-                }
-                let mut counter_failures = BTreeSet::new();
-                let output = counter(counters, "output_tokens", &mut counter_failures, true);
-                if counters
-                    .keys()
-                    .any(|key| key != "output_tokens" && key != "server_tool_use")
-                {
-                    counter_failures.insert(ClaudeCoverageFailure::DuplicateCounter);
-                }
-                failures.extend(counter_failures);
-                if let Some(output) = output {
-                    usage.output_tokens = output;
-                    usage.presence.output_tokens = true;
-                } else {
-                    failures.insert(ClaudeCoverageFailure::MissingCounter);
-                }
+                output_delta_seen |= update_output_usage(usage, counters, &mut failures);
             }
             Some("message_stop") => {
                 if stopped || usage.is_none() {
@@ -2195,8 +2199,10 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
                 }
                 stopped = true;
             }
-            Some("content_block_start" | "content_block_delta" | "content_block_stop" | "ping") => {
+            Some("content_block_start") => {
+                check_content_block(event.get("content_block"), &mut failures);
             }
+            Some("content_block_delta" | "content_block_stop" | "ping") => {}
             _ => {
                 failures.insert(ClaudeCoverageFailure::BrokerResponseCoverage);
             }
@@ -2205,7 +2211,7 @@ fn parse_broker_sse(body: &[u8]) -> ClaudeBrokerSseEvidence {
     if usage.is_none() {
         failures.insert(ClaudeCoverageFailure::MissingUsage);
     }
-    if !stopped || usage.is_some_and(|usage| !usage.presence.output_tokens) {
+    if !stopped || !output_delta_seen {
         failures.insert(ClaudeCoverageFailure::MessageNotStopped);
     }
     if message_id.is_none() {
@@ -2291,6 +2297,7 @@ impl ClaudeNativeEvidence {
                     | ClaudeCoverageFailure::ConflictingObservedModel
                     | ClaudeCoverageFailure::AssistantModelConflict
                     | ClaudeCoverageFailure::FallbackOrAuxiliaryModel
+                    | ClaudeCoverageFailure::FallbackObserved
             )
         }))
         .then_some(self.observed_model.as_deref())
@@ -2385,6 +2392,9 @@ impl ClaudeNativeEvidence {
         let mut merged_usage = ClaudeUsageCounters::default();
         let mut merged_usage_observed = false;
         for (_, usage) in observed_messages.values() {
+            if !usage.has_observed_tokens() {
+                continue;
+            }
             match merged_usage.checked_add(*usage) {
                 Some(next) => {
                     merged_usage = next;
@@ -2426,7 +2436,9 @@ struct NativeCollector {
     messages: BTreeMap<String, ClaudeNativeMessageEvidence>,
     message_order: Vec<String>,
     active_by_session: BTreeMap<String, String>,
-    assistant_messages: BTreeMap<String, String>,
+    output_delta_messages: BTreeSet<String>,
+    assistant_messages: BTreeMap<String, (String, bool)>,
+    assistant_uuids: BTreeSet<String>,
     failures: BTreeSet<ClaudeCoverageFailure>,
     init_seen: bool,
     result_seen: bool,
@@ -2535,6 +2547,7 @@ impl NativeCollector {
     }
 
     fn collect_delta(&mut self, root: &Map<String, Value>, event: &Map<String, Value>) {
+        check_delta_model(event, self.observed_model.as_deref(), &mut self.failures);
         let Some(session_id) = self.bind_session(root.get("session_id")) else {
             return;
         };
@@ -2546,24 +2559,12 @@ impl NativeCollector {
             self.fail(ClaudeCoverageFailure::MissingUsage);
             return;
         };
-        let output = counter(usage, "output_tokens", &mut self.failures, true);
-        if usage
-            .keys()
-            .any(|key| key != "output_tokens" && key != "server_tool_use")
-        {
-            self.fail(ClaudeCoverageFailure::DuplicateCounter);
-        }
         let Some(message) = self.messages.get_mut(&message_id) else {
             self.fail(ClaudeCoverageFailure::MessageDeltaWithoutStart);
             return;
         };
-        if message.usage.presence.output_tokens {
-            self.fail(ClaudeCoverageFailure::DuplicateCounter);
-            return;
-        }
-        if let Some(output) = output {
-            message.usage.output_tokens = output;
-            message.usage.presence.output_tokens = true;
+        if update_output_usage(&mut message.usage, usage, &mut self.failures) {
+            self.output_delta_messages.insert(message_id);
         }
     }
 
@@ -2579,7 +2580,7 @@ impl NativeCollector {
             self.fail(ClaudeCoverageFailure::MessageStopWithoutStart);
             return;
         };
-        let missing_counter = !message.usage.presence.output_tokens;
+        let missing_counter = !self.output_delta_messages.contains(&message_id);
         message.stopped = true;
         if missing_counter {
             self.fail(ClaudeCoverageFailure::MissingCounter);
@@ -2598,7 +2599,7 @@ impl NativeCollector {
             self.fail(ClaudeCoverageFailure::AssistantWithoutRawMessage);
             return;
         };
-        if let Some(model) = message.get("model").and_then(Value::as_str) {
+        if let Some(model) = self.bind_model(message.get("model")) {
             if self
                 .messages
                 .get(message_id)
@@ -2607,10 +2608,30 @@ impl NativeCollector {
                 self.fail(ClaudeCoverageFailure::AssistantModelConflict);
             }
         }
+        if let Some(content) = message.get("content").and_then(Value::as_array) {
+            for block in content {
+                check_content_block(Some(block), &mut self.failures);
+            }
+        }
+        // One API message can produce multiple complete assistant wrappers,
+        // each with its own CLI UUID. Account the raw message only once, while
+        // refusing a replayed UUID or an unidentifiable repeated wrapper.
+        let uuid = root
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        if root.contains_key("uuid") && uuid.is_none() {
+            self.fail(ClaudeCoverageFailure::DuplicateMessage);
+        }
+        if uuid.is_some_and(|uuid| !self.assistant_uuids.insert(uuid.to_string())) {
+            self.fail(ClaudeCoverageFailure::DuplicateMessage);
+        }
         if self
             .assistant_messages
-            .insert(message_id.to_string(), session_id)
-            .is_some()
+            .insert(message_id.to_string(), (session_id.clone(), uuid.is_some()))
+            .is_some_and(|(previous_session, had_uuid)| {
+                previous_session != session_id || !had_uuid || uuid.is_none()
+            })
         {
             self.fail(ClaudeCoverageFailure::DuplicateMessage);
         }
@@ -2626,19 +2647,20 @@ impl NativeCollector {
         let tools = root
             .get("tools")
             .and_then(Value::as_array)
-            .map(|values| {
+            .filter(|values| values.len() == CLAUDE_NATIVE_TOOLS.len())
+            .and_then(|values| {
                 values
                     .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        if tools != CLAUDE_NATIVE_TOOLS.into_iter().collect::<BTreeSet<_>>() {
+                    .map(Value::as_str)
+                    .collect::<Option<BTreeSet<_>>>()
+            });
+        if tools != Some(CLAUDE_NATIVE_TOOLS.into_iter().collect::<BTreeSet<_>>()) {
             self.fail(ClaudeCoverageFailure::EffectiveToolsConflict);
         }
-        if root
+        if !root
             .get("mcp_servers")
-            .is_some_and(|value| !empty_collection(value))
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
         {
             self.fail(ClaudeCoverageFailure::EffectiveMcpConfiguration);
         }
@@ -2752,6 +2774,9 @@ impl NativeCollector {
         let mut observed = false;
         let mut counter_overflow = false;
         for message in self.messages.values() {
+            if !message.usage.has_observed_tokens() {
+                continue;
+            }
             match total.checked_add(message.usage) {
                 Some(next) => {
                     total = next;
@@ -2815,9 +2840,12 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
     if capture_truncated {
         collector.fail(ClaudeCoverageFailure::CaptureTruncated);
     }
-    if bytes.len() > MAX_NATIVE_STREAM_BYTES {
+    let bytes = if bytes.len() > MAX_NATIVE_STREAM_BYTES {
         collector.fail(ClaudeCoverageFailure::StreamTooLarge);
-    }
+        &bytes[..MAX_NATIVE_STREAM_BYTES]
+    } else {
+        bytes
+    };
     let line_count = bytes.split(|byte| *byte == b'\n').count();
     for (index, line) in bytes.split(|byte| *byte == b'\n').enumerate() {
         if index >= MAX_NATIVE_STREAM_LINES {
@@ -2847,6 +2875,20 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
         };
         let event_type = root.get("type").and_then(Value::as_str);
         let subtype = root.get("subtype").and_then(Value::as_str);
+        if (!collector.init_seen && !(event_type == Some("system") && subtype == Some("init")))
+            || (collector.result_seen && event_type != Some("result"))
+        {
+            collector.fail(ClaudeCoverageFailure::UnexpectedEventOrder);
+        }
+        // Complete subagent messages can share the parent's session ID. They
+        // must not be mistaken for evidence from this non-delegating Worker.
+        if root
+            .get("parent_tool_use_id")
+            .is_some_and(|id| !id.is_null())
+            || root.get("agent_id").is_some_and(|id| !id.is_null())
+        {
+            collector.fail(ClaudeCoverageFailure::DelegationObserved);
+        }
         if event_type.is_some_and(|value| value.contains("compact"))
             || subtype.is_some_and(|value| value.contains("compact"))
         {
@@ -2865,7 +2907,10 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
                     Some("message_start") => collector.collect_start(root, event),
                     Some("message_delta") => collector.collect_delta(root, event),
                     Some("message_stop") => collector.collect_stop(root),
-                    Some("content_block_start" | "content_block_delta" | "content_block_stop") => {}
+                    Some("content_block_start") => {
+                        check_content_block(event.get("content_block"), &mut collector.failures);
+                    }
+                    Some("content_block_delta" | "content_block_stop" | "ping") => {}
                     Some(value) if value.contains("compact") => {
                         collector.fail(ClaudeCoverageFailure::CompactionObserved)
                     }
@@ -2874,6 +2919,14 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
             }
             Some("user" | "tool_progress" | "auth_status" | "rate_limit_event") => {
                 collector.bind_session(root.get("session_id"));
+                if event_type == Some("tool_progress")
+                    && !root
+                        .get("tool_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| CLAUDE_NATIVE_TOOLS.contains(&name))
+                {
+                    collector.fail(ClaudeCoverageFailure::EffectiveToolsConflict);
+                }
             }
             _ => collector.fail(ClaudeCoverageFailure::UnknownStreamEvent),
         }
@@ -2907,13 +2960,11 @@ fn parse_start_usage(
     usage: &Map<String, Value>,
     failures: &mut BTreeSet<ClaudeCoverageFailure>,
 ) -> ClaudeUsageCounters {
+    check_usage_iterations(usage, failures);
     let input_tokens = counter(usage, "input_tokens", failures, true);
     let cache_creation_input_tokens = counter(usage, "cache_creation_input_tokens", failures, true);
     let cache_read_input_tokens = counter(usage, "cache_read_input_tokens", failures, true);
     let output_tokens = counter(usage, "output_tokens", failures, false);
-    if output_tokens.is_some_and(|value| value != 0) {
-        failures.insert(ClaudeCoverageFailure::DuplicateCounter);
-    }
     let cache_creation = usage.get("cache_creation").and_then(Value::as_object);
     if cache_creation.is_none() {
         failures.insert(ClaudeCoverageFailure::MissingCounter);
@@ -2935,14 +2986,16 @@ fn parse_start_usage(
         input_tokens: input_tokens.unwrap_or(0),
         cache_creation_input_tokens: cache_creation_input_tokens.unwrap_or(0),
         cache_read_input_tokens: cache_read_input_tokens.unwrap_or(0),
-        output_tokens: 0,
+        // message_start may already include generated output. Retain this
+        // lower bound; only a later message_delta finalizes the output count.
+        output_tokens: output_tokens.unwrap_or(0),
         cache_creation_5m_input_tokens: cache_creation_5m_input_tokens.unwrap_or(0),
         cache_creation_1h_input_tokens: cache_creation_1h_input_tokens.unwrap_or(0),
         presence: ClaudeCounterPresence {
             input_tokens: input_tokens.is_some(),
             cache_creation_input_tokens: cache_creation_input_tokens.is_some(),
             cache_read_input_tokens: cache_read_input_tokens.is_some(),
-            output_tokens: false,
+            output_tokens: output_tokens.is_some(),
             cache_creation_5m_input_tokens: cache_creation_5m_input_tokens.is_some(),
             cache_creation_1h_input_tokens: cache_creation_1h_input_tokens.is_some(),
         },
@@ -2953,37 +3006,114 @@ fn parse_result_usage(
     usage: &Map<String, Value>,
     failures: &mut BTreeSet<ClaudeCoverageFailure>,
 ) -> ClaudeUsageCounters {
-    let mut required = |name: &str| match usage.get(name).and_then(Value::as_u64) {
-        Some(value) => value,
-        None => {
-            failures.insert(if usage.contains_key(name) {
-                ClaudeCoverageFailure::InvalidCounter
-            } else {
-                ClaudeCoverageFailure::MissingCounter
-            });
-            0
-        }
-    };
-    let input_tokens = required("inputTokens");
-    let cache_creation_input_tokens = required("cacheCreationInputTokens");
-    let cache_read_input_tokens = required("cacheReadInputTokens");
-    let output_tokens = required("outputTokens");
+    let input_tokens = counter(usage, "inputTokens", failures, true);
+    let cache_creation_input_tokens = counter(usage, "cacheCreationInputTokens", failures, true);
+    let cache_read_input_tokens = counter(usage, "cacheReadInputTokens", failures, true);
+    let output_tokens = counter(usage, "outputTokens", failures, true);
     ClaudeUsageCounters {
-        input_tokens,
-        cache_creation_input_tokens,
-        cache_read_input_tokens,
-        output_tokens,
+        input_tokens: input_tokens.unwrap_or(0),
+        cache_creation_input_tokens: cache_creation_input_tokens.unwrap_or(0),
+        cache_read_input_tokens: cache_read_input_tokens.unwrap_or(0),
+        output_tokens: output_tokens.unwrap_or(0),
         cache_creation_5m_input_tokens: 0,
         cache_creation_1h_input_tokens: 0,
-        presence: ClaudeCounterPresence::default(),
+        presence: ClaudeCounterPresence {
+            input_tokens: input_tokens.is_some(),
+            cache_creation_input_tokens: cache_creation_input_tokens.is_some(),
+            cache_read_input_tokens: cache_read_input_tokens.is_some(),
+            output_tokens: output_tokens.is_some(),
+            ..ClaudeCounterPresence::default()
+        },
     }
 }
 
-fn empty_collection(value: &Value) -> bool {
-    value.as_array().is_some_and(Vec::is_empty)
-        || value.as_object().is_some_and(Map::is_empty)
-        || value.is_null()
+/// Both the API SSE and CLI wrappers carry cumulative output counts, not
+/// additive deltas. A regression retains the observed floor and refuses coverage.
+/// Contract: https://platform.claude.com/docs/en/build-with-claude/streaming
+fn update_output_usage(
+    retained: &mut ClaudeUsageCounters,
+    usage: &Map<String, Value>,
+    failures: &mut BTreeSet<ClaudeCoverageFailure>,
+) -> bool {
+    let output = counter(usage, "output_tokens", failures, true);
+    check_usage_iterations(usage, failures);
+    if usage
+        .keys()
+        .any(|key| key != "output_tokens" && key != "server_tool_use")
+    {
+        failures.insert(ClaudeCoverageFailure::DuplicateCounter);
+    }
+    let Some(output) = output else {
+        return false;
+    };
+    if retained.presence.output_tokens && output < retained.output_tokens {
+        failures.insert(ClaudeCoverageFailure::AggregateCounterConflict);
+    }
+    retained.output_tokens = retained.output_tokens.max(output);
+    retained.presence.output_tokens = true;
+    true
 }
+
+fn check_usage_iterations(
+    usage: &Map<String, Value>,
+    failures: &mut BTreeSet<ClaudeCoverageFailure>,
+) {
+    if usage
+        .get("iterations")
+        .is_some_and(|value| !value.is_null())
+    {
+        // This pin has no per-iteration accounting contract. In particular,
+        // fallback attempts must never be hidden by the initial model label.
+        failures.insert(ClaudeCoverageFailure::FallbackObserved);
+    }
+}
+
+fn check_delta_model(
+    event: &Map<String, Value>,
+    expected: Option<&str>,
+    failures: &mut BTreeSet<ClaudeCoverageFailure>,
+) {
+    // A model claim on a delta may corroborate message_start, but must never
+    // conceal a contradiction or replace the response's original identity.
+    if let Some(model) = event.get("delta").and_then(|delta| delta.get("model")) {
+        if model.as_str().filter(|model| !model.is_empty()).is_none() {
+            failures.insert(ClaudeCoverageFailure::MissingObservedModel);
+        } else if model.as_str() != expected {
+            failures.insert(ClaudeCoverageFailure::ConflictingObservedModel);
+        }
+    }
+}
+
+fn check_content_block(value: Option<&Value>, failures: &mut BTreeSet<ClaudeCoverageFailure>) {
+    let Some(block) = value.and_then(Value::as_object) else {
+        failures.insert(ClaudeCoverageFailure::UnknownStreamEvent);
+        return;
+    };
+    match block.get("type").and_then(Value::as_str) {
+        Some("tool_use")
+            if !block
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| CLAUDE_NATIVE_TOOLS.contains(&name)) =>
+        {
+            failures.insert(ClaudeCoverageFailure::EffectiveToolsConflict);
+        }
+        Some("fallback") => {
+            failures.insert(ClaudeCoverageFailure::FallbackObserved);
+        }
+        Some("server_tool_use" | "mcp_tool_use") => {
+            failures.insert(ClaudeCoverageFailure::EffectiveToolsConflict);
+        }
+        None => {
+            failures.insert(ClaudeCoverageFailure::UnknownStreamEvent);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[path = "claude/stream_regressions.rs"]
+mod stream_regressions;
 
 #[cfg(test)]
 mod tests {
@@ -2994,7 +3124,7 @@ mod tests {
         serde_json::to_string(&value).unwrap()
     }
 
-    fn exact_stream(extra: impl IntoIterator<Item = Value>) -> Vec<u8> {
+    pub(super) fn exact_stream(extra: impl IntoIterator<Item = Value>) -> Vec<u8> {
         let mut events = vec![json!({
             "type":"system","subtype":"init","session_id":"session-1",
             "tools":["Read","Glob","Grep","Edit","Write"],"mcp_servers":[]
@@ -3021,7 +3151,7 @@ mod tests {
         ]
     }
 
-    fn identity_stream(model: &str) -> Vec<Value> {
+    pub(super) fn identity_stream(model: &str) -> Vec<Value> {
         let mut events = message_events("msg-identity", model);
         events.push(json!({"type":"result","subtype":"success","is_error":false,
             "session_id":"session-1","num_turns":1,"result":"done",
@@ -3214,7 +3344,7 @@ mod tests {
         assert!(duplicate_input_tokens.messages.is_empty());
     }
 
-    fn broker_binding() -> ClaudeBrokerBinding {
+    pub(super) fn broker_binding() -> ClaudeBrokerBinding {
         ClaudeBrokerBinding::new(
             "parent-nonce-1".to_string(),
             "launch-digest-1".to_string(),
@@ -3226,7 +3356,7 @@ mod tests {
         .unwrap()
     }
 
-    fn broker_request(model: &str, tools: &[&str]) -> Vec<u8> {
+    pub(super) fn broker_request(model: &str, tools: &[&str]) -> Vec<u8> {
         let tools = tools
             .iter()
             .map(|name| json!({"name":name,"input_schema":{"type":"object"}}))
@@ -3472,7 +3602,8 @@ mod tests {
         assert_eq!(message.usage.input_tokens, 10);
         assert_eq!(message.usage.cache_creation_input_tokens, 5);
         assert_eq!(message.usage.cache_read_input_tokens, 3);
-        assert!(!message.usage.presence.output_tokens);
+        // The start reports zero, but supplies no final output delta.
+        assert!(message.usage.presence.output_tokens);
     }
 
     #[test]

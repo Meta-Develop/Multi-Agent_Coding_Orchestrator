@@ -284,7 +284,9 @@ impl DispatchBudgetReservation<'_> {
             // partial attempts retain their lower bound without becoming zero.
             let held = run.gemini_bridge_evidence();
             let usage = held.and_then(|evidence| evidence.usage_for_command(command));
-            let model = usage.and_then(|_| held?.actual_model().map(str::to_owned));
+            let model = held
+                .and_then(|evidence| evidence.observed_model_for_command(command))
+                .map(str::to_owned);
             let reliability = if held.is_some_and(|evidence| evidence.no_release_quiescent)
                 || !external_dispatch_may_have_started(run, launch_runtime)
             {

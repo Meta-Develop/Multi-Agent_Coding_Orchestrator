@@ -16,3 +16,11 @@ tests/fixtures/issue33/agent-files-claims-v1.json text eol=lf
 examples/supervise/mixed-codex-grok-plan.json text eol=lf
 scripts/run-mixed-codex-grok.sh text eol=lf
 scripts/diagnose-grok-launch.sh text eol=lf
+
+# Cursor synthetic CLI fixtures require exact LF bytes for pinned source verification.
+src/runtime_adapter/cursor/fixtures/index.js text eol=lf
+src/runtime_adapter/cursor/fixtures/156.index.js text eol=lf
+src/runtime_adapter/cursor/fixtures/414.index.js text eol=lf
+
+# The captured Cursor catalog provenance binds these exact LF bytes.
+tests/fixtures/runtime_adapter/cursor/captured-minimal-20260820.txt text eol=lf

@@ -13,6 +13,11 @@ use std::{collections::BTreeMap, fmt};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+mod events;
+pub use events::{
+    observe_gemini_stream_usage, GeminiStreamObservation, GeminiStreamTokens, GeminiStreamUsage,
+};
+
 const MAX_TERMINAL_BYTES: usize = 1024 * 1024;
 const MAX_MODELS: usize = 64;
 // The producer accumulates JavaScript Numbers, so larger integers are inexact
@@ -92,11 +97,7 @@ fn observe_document(document: Value) -> Option<GeminiUsageObservation> {
     }
     let mut telemetry_models = BTreeMap::new();
     for (key, value) in models {
-        if key.is_empty()
-            || key.len() > 256
-            || key.trim() != key
-            || key.chars().any(char::is_control)
-        {
+        if !valid_model_key(key) {
             return None;
         }
         let api = value.get("api")?.as_object()?;
@@ -147,6 +148,10 @@ fn observe_document(document: Value) -> Option<GeminiUsageObservation> {
     Some(GeminiUsageObservation::Native(GeminiNativeUsage {
         telemetry_models,
     }))
+}
+
+fn valid_model_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && key.trim() == key && !key.chars().any(char::is_control)
 }
 
 fn safe_integer(value: &Value) -> Option<u64> {

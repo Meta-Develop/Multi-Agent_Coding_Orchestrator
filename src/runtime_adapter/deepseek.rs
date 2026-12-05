@@ -740,6 +740,10 @@ mod tests {
     use super::*;
     use crate::runtime_adapter::{AdapterId, RuntimeAdapterConfig};
 
+    fn fixture_workspace() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("deepseek-fixture-work")
+    }
+
     fn fixture(name: &str) -> Vec<u8> {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("src/runtime_adapter/fixtures/deepseek")
@@ -750,7 +754,20 @@ mod tests {
             if line.starts_with('#') {
                 continue;
             }
-            out.push_str(line);
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            // The documented fixtures use Unix /work paths. Rebase only path
+            // fields so these parser contracts also exercise native Windows
+            // absolute paths, without changing any completion or usage evidence.
+            if event["type"] == "session" {
+                assert_eq!(event["cwd"], "/work");
+                event["cwd"] = serde_json::json!(fixture_workspace());
+            }
+            if event["type"] == "tool_call" && event["tool"] == "read" {
+                assert_eq!(event["input"]["file_path"], "/work/README.md");
+                event["input"]["file_path"] =
+                    serde_json::json!(fixture_workspace().join("README.md"));
+            }
+            out.push_str(&event.to_string());
             out.push('\n');
         }
         out.into_bytes()
@@ -769,7 +786,7 @@ mod tests {
         assert!(parsed
             .successful_reads
             .iter()
-            .any(|path| path == Path::new("/work/README.md")));
+            .any(|path| path == &fixture_workspace().join("README.md")));
         assert!(run_completed(&bytes, Some("deepseek-v4-pro"), Some("high")));
     }
 
@@ -881,8 +898,9 @@ mod tests {
                     changed[call]["input"] = serde_json::json!({"file_path":"README.md"})
                 }
                 "parent-component" => {
-                    changed[call]["input"] =
-                        serde_json::json!({"file_path":"/work/sub/../README.md"})
+                    changed[call]["input"] = serde_json::json!({
+                        "file_path": fixture_workspace().join("sub/../README.md")
+                    })
                 }
                 "truncated-progress" => changed[call-1] = serde_json::json!({"type":"text","text":"bounded progress","truncated":true}),
                 "paged-read" => changed[call+1]["result"] = serde_json::json!("(Showing lines 1-10 of 20. Use offset=11 to continue.)"),
@@ -901,7 +919,7 @@ mod tests {
             ) {
                 assert_eq!(
                     parsed.unwrap().successful_reads,
-                    [PathBuf::from("/work/README.md")]
+                    [fixture_workspace().join("README.md")]
                 );
             } else {
                 assert!(
@@ -914,13 +932,14 @@ mod tests {
 
     #[test]
     fn deepseek_source_paths_compare_exactly_after_workspace_normalization() {
-        let cwd = Path::new("/work");
-        let expected = normalized_source_path(Path::new("README.md"), cwd).unwrap();
-        for same in ["./README.md", "/work/README.md", "sub/../README.md"] {
-            assert_eq!(
-                normalized_source_path(Path::new(same), cwd).unwrap(),
-                expected
-            );
+        let cwd = fixture_workspace();
+        let expected = normalized_source_path(Path::new("README.md"), &cwd).unwrap();
+        for same in [
+            PathBuf::from("./README.md"),
+            cwd.join("README.md"),
+            PathBuf::from("sub/../README.md"),
+        ] {
+            assert_eq!(normalized_source_path(&same, &cwd).unwrap(), expected);
         }
         for other in [
             "not-README.md",
@@ -929,11 +948,12 @@ mod tests {
             "../README.md",
         ] {
             assert_ne!(
-                normalized_source_path(Path::new(other), cwd).unwrap(),
+                normalized_source_path(Path::new(other), &cwd).unwrap(),
                 expected
             );
         }
-        assert!(normalized_source_path(Path::new("/../../README.md"), cwd).is_err());
+        let root_escape = cwd.ancestors().last().unwrap().join("../../README.md");
+        assert!(normalized_source_path(&root_escape, &cwd).is_err());
     }
 
     #[test]

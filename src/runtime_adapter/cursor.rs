@@ -7,6 +7,10 @@
 #[path = "cursor/managed_bridge.rs"]
 pub mod managed_bridge;
 
+#[cfg(any(target_os = "linux", test))]
+#[path = "cursor/usage.rs"]
+pub(crate) mod usage;
+
 use super::AdapterId;
 use crate::{
     artifacts::state_auth::sha256_hex,

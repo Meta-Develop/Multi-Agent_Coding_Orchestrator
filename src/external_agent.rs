@@ -4347,17 +4347,32 @@ impl ExternalAgentCommand {
             {
                 bail!("writable Cursor requires an admitted managed-child account binding");
             }
-            if expected_assignment_id.is_some_and(|expected| {
-                self.writable_runtime_selection
-                    .as_ref()
-                    .is_none_or(|selected| {
-                        selected.runtime != RuntimeId::Cursor
-                            || selected.assignment_id != expected
-                            || !selected.matches_command(self, RuntimeId::Cursor)
-                    })
-            }) {
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .context("writable Cursor selection evidence is missing")?;
+            if !selected.matches_command(self, RuntimeId::Cursor)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
                 bail!("writable Cursor selection evidence is missing or stale");
             }
+            let config = self
+                .runtime_adapter
+                .as_ref()
+                .context("writable Cursor requires its managed adapter configuration")?;
+            if config.binary_path() != self.program.as_path() {
+                bail!("writable Cursor executable differs from its adapter");
+            }
+            // Reuse the same immutable ACP contract as the actual launch. A
+            // selection snapshot alone cannot validate operator overrides,
+            // including overrides already present when the snapshot was made.
+            config.render_managed_cursor_argv(&LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            })?;
             return Ok(crate::runtime_adapter::RuntimeCapabilities::CURSOR_MANAGED);
         }
         if runtime == RuntimeId::Vibe {
@@ -14552,6 +14567,9 @@ mod preflight_quiescence_regression {
 
 #[cfg(all(test, unix))]
 pub(crate) mod deepseek_tests;
+#[cfg(test)]
+#[path = "runtime_adapter/managed_confinement_tests.rs"]
+mod managed_confinement_tests;
 #[cfg(test)]
 mod managed_readonly_route_tests;
 #[cfg(test)]
