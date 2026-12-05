@@ -53,6 +53,8 @@ pub(crate) struct StorageReport {
 pub(crate) struct StorageObservations {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) wsl_route: Option<WslRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) macos_route: Option<MacOsRoute>,
     wsl_detected: Option<bool>,
     repository_mount: Option<RepositoryMount>,
     worktree_mount: Option<WorktreeMount>,
@@ -74,6 +76,15 @@ pub(crate) struct WslRoute {
     pub(crate) guest_codex: Option<String>,
     pub(crate) login_separation: Check,
     pub(crate) checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MacOsRoute {
+    pub(crate) arch: String,
+    pub(crate) trusted_git: Check,
+    pub(crate) trusted_gh: Check,
+    pub(crate) containment_status: Check,
+    pub(crate) interim_routes: Vec<Check>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1533,6 +1544,7 @@ fn inspect(
         checks,
         observations: StorageObservations {
             wsl_route: None,
+            macos_route: None,
             wsl_detected: Some(wsl),
             repository_mount: Some(RepositoryMount {
                 repository,

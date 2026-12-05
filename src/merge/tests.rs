@@ -3330,10 +3330,9 @@ fn trusted_executable_validation_rejects_user_owned_path_shadow() {
     assert!(resolve_trusted_executable("git").is_ok());
 }
 
-#[cfg(unix)]
 #[test]
 fn trusted_executable_candidates_exclude_direct_nix_store_path_entries() {
-    let candidates = trusted_executable_entry_candidates("git");
+    let candidates = trusted_executable_entry_candidates_for_os("git", false);
     assert_eq!(
         candidates,
         [
@@ -3345,6 +3344,27 @@ fn trusted_executable_candidates_exclude_direct_nix_store_path_entries() {
     assert!(candidates
         .iter()
         .all(|candidate| !candidate.starts_with("/nix/store")));
+}
+
+#[test]
+fn macos_trusted_executable_candidates_use_only_fixed_homebrew_and_system_entries() {
+    for name in ["git", "gh"] {
+        assert_eq!(
+            trusted_executable_entry_candidates_for_os(name, true),
+            ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+                .map(|directory| Path::new(directory).join(name))
+        );
+        assert_eq!(
+            trusted_executable_entry_candidates_for_os(name, false),
+            ["/run/current-system/sw/bin", "/usr/bin", "/bin"]
+                .map(|directory| Path::new(directory).join(name))
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            trusted_executable_entry_candidates(name),
+            trusted_executable_entry_candidates_for_os(name, cfg!(target_os = "macos"))
+        );
+    }
 }
 
 #[cfg(unix)]
