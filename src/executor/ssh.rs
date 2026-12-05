@@ -120,11 +120,12 @@ fn create_peer_known_hosts_snapshot(
     material: SshTrustMaterial,
     store: PeerRegistryStore,
 ) -> Result<PeerKnownHostsSnapshot> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let create = || -> Result<PeerKnownHostsSnapshot> {
         let directory = tempfile::Builder::new()
             .prefix("maco-peer-trust-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?;
         let metadata = directory.path().metadata()?;
         // SAFETY: geteuid has no prerequisites or side effects.
@@ -2736,7 +2737,12 @@ mod peer_registry_tests {
     fn registry_store() -> (tempfile::TempDir, PeerRegistryStore) {
         let directory = tempfile::tempdir().unwrap();
         let store = PeerRegistryStore::new(
-            directory.path().canonicalize().unwrap().join("peers.json"),
+            directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("private")
+                .join("peers.json"),
             "alice",
         )
         .unwrap();
@@ -2964,8 +2970,15 @@ mod peer_registry_tests {
         assert!(SshExecutor::with_transport(retained.clone(), Arc::new(OfflineTransport)).is_err());
         drop(retained);
         assert!(!path.exists());
-        let unpaired_store =
-            PeerRegistryStore::new(temp.path().join("unpaired.json"), "alice").unwrap();
+        let unpaired_store = PeerRegistryStore::new(
+            temp.path()
+                .canonicalize()
+                .unwrap()
+                .join("private-unpaired")
+                .join("unpaired.json"),
+            "alice",
+        )
+        .unwrap();
         for (peer_store, key, expected) in [
             (&unpaired_store, KEY, PeerError::Unpaired),
             (&store, CHANGED_KEY, PeerError::FingerprintMismatch),
