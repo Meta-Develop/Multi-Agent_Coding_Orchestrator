@@ -11,6 +11,9 @@ use serde::Serialize;
 
 use crate::process_runner::STRICT_CONTAINMENT_HELPERS;
 
+#[cfg(any(target_os = "macos", test))]
+mod macos;
+
 #[cfg(any(target_os = "windows", test))]
 mod wsl;
 
@@ -25,6 +28,7 @@ struct Snapshot {
     runtime_directory: Result<PathBuf, String>,
     storage: crate::host_storage::StorageReport,
     windows_wsl: Option<crate::host_storage::WslRoute>,
+    macos_route: Option<crate::host_storage::MacOsRoute>,
 }
 
 fn collect(repo: &Path) -> Snapshot {
@@ -63,6 +67,16 @@ fn collect(repo: &Path) -> Snapshot {
                 Some(wsl::collect_native())
             }
             #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
+        },
+        macos_route: {
+            #[cfg(target_os = "macos")]
+            {
+                Some(macos::collect_native())
+            }
+            #[cfg(not(target_os = "macos"))]
             {
                 None
             }
@@ -414,6 +428,29 @@ fn evaluate(snapshot: &Snapshot) -> Report {
         storage.has_failures = storage.checks.iter().any(|row| row.status == Status::Fail);
         storage.observations.wsl_route = Some(route.clone());
     }
+    if let Some(route) = snapshot.macos_route.as_ref().filter(|_| !snapshot.linux) {
+        checks[0] = check(
+            "platform",
+            Status::Fail,
+            &format!(
+                "macOS arch={}; trusted git={} ({}); trusted gh={} ({}); {}; interim routes: {}",
+                route.arch,
+                route.trusted_git.status.as_str(),
+                route.trusted_git.reason,
+                route.trusted_gh.status.as_str(),
+                route.trusted_gh.reason,
+                route.containment_status.reason,
+                route
+                    .interim_routes
+                    .iter()
+                    .map(|row| row.reason.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            "use a Linux VM with systemd and cgroup v2, or an explicit remote Linux executor with --ssh-trust; qualify the Linux route separately; local macOS writable containment remains refused until a reviewed Darwin backend lands",
+        );
+        storage.observations.macos_route = Some(route.clone());
+    }
     Report {
         schema_version: 2,
         scope: "default_codex_host_prerequisites",
@@ -539,6 +576,7 @@ pub(crate) mod tests {
             runtime_directory: Ok(PathBuf::from("/run/user/1000")),
             storage: crate::host_storage::not_checked(),
             windows_wsl: None,
+            macos_route: None,
         }
     }
 

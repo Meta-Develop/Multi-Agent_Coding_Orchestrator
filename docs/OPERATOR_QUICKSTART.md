@@ -153,6 +153,31 @@ adds disposable ext4 storage for Cargo targets only; it does not move source or
 Git metadata into the distro root or scratch disk. Review the performance warning
 alongside `mars doctor` storage/permission results before a writable run.
 
+### macOS host status
+
+Local macOS writable-runtime admission remains refused before spawn
+(`MacOsHasNoReviewedProfile`) until a reviewed Darwin containment backend lands.
+`mars doctor --repo PATH` reports the host architecture, trusted `git`/`gh`
+file-policy readiness, and this containment refusal in the existing platform
+row; JSON also includes `storage.observations.macos_route`. These bounded offline
+observations never execute the tools, log in, or qualify a supervised launch.
+
+macOS checks fixed executable entries in `/opt/homebrew/bin`, `/usr/local/bin`,
+`/usr/bin`, then `/bin`, without ambient `PATH` fallback. Homebrew entries still
+require the existing canonical executable and ancestor trust checks: root
+ownership, no group/world write permissions, and symlink-free canonical paths.
+An ordinary user-owned Homebrew installation may therefore be refused.
+
+Use a Linux VM with systemd and cgroup v2, run the matching Linux `mars doctor`
+inside a delegated systemd user service, and qualify containment there.
+Supervised remote SSH orchestration using `--ssh-trust TRUST.json` currently
+binds only on Linux coordinator hosts: `src/cli.rs` rejects the option on
+non-Linux hosts with `supervised SSH requires Linux`. Use a Linux coordinator
+for that interim route, subject to the existing [supervised SSH limitations and
+qualification gates](qualification/supervised-ssh.md): it is candidate-only and
+not qualified. Neither route grants local macOS writable admission or
+establishes native macOS `--ssh-trust` binding.
+
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
 Keep the distro root VHD below 5 GiB: it holds only the OS, toolchains, `mars`,
