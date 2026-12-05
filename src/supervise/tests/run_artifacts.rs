@@ -3502,6 +3502,56 @@ fn cascade_resume_transitional_checkpoint_still_fails_closed() {
     }
 }
 
+#[cfg(not(unix))]
+#[test]
+fn pricing_resume_gate_denial_refuses_unsupported_state_before_side_effects() {
+    let (_temp, repo) = injected_repository();
+    let run_id = RunId::new("pricing-resume-unsupported-state").expect("valid run id");
+    let error = match ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Supervise,
+        run_id.clone(),
+        "resume-checkpoint-test",
+    ) {
+        Ok(_) => panic!("unsupported safe-state backend must refuse checkpoint creation"),
+        Err(error) => error,
+    };
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic
+            .contains("verified no-follow safe-root handles are unsupported on this platform"),
+        "{diagnostic}"
+    );
+    let refused = plan_api::resume_supervisor_run(&repo, run_id.clone())
+        .expect("unsupported safe-state backend produces a typed resume refusal");
+    assert!(!refused.success);
+    assert!(refused.final_report.is_none());
+    assert_eq!(
+        refused
+            .gate_denial
+            .as_ref()
+            .expect("resume gate denial")
+            .reason,
+        GateDenialReason::ResumeCheckpoint {
+            denial: ResumeCheckpointDenial::IntegrityFailure
+        }
+    );
+    let diagnostic = refused.diagnostic.as_deref().expect("retain refusal cause");
+    assert!(
+        diagnostic
+            .contains("verified no-follow safe-root handles are unsupported on this platform"),
+        "{diagnostic}"
+    );
+    assert!(
+        !repo
+            .join(RunArtifactFamily::Supervise.run_root())
+            .join(run_id.as_str())
+            .exists(),
+        "unsupported checkpoint/resume must not create run artifacts"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn pricing_resume_refusal_retains_diagnostic_and_cascade_gate_denial() {
     skip_without_containment!();

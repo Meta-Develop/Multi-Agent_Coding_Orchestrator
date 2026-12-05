@@ -3290,10 +3290,14 @@ impl PreparedChildIo {
 /// stdio handle can be retained after [`run_process_interactive`] returns.
 /// Read-only identities exposed while a strict Linux target remains blocked at its start gate.
 pub(crate) struct ContainedProcessStartGate<'a> {
+    // This cross-platform callback type retains its borrowed Linux gate identities.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     runtime_directory: &'a Path,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     cgroup_path: &'a Path,
 }
 
+#[cfg(target_os = "linux")]
 impl ContainedProcessStartGate<'_> {
     pub(crate) fn runtime_directory(&self) -> &Path {
         self.runtime_directory
@@ -3459,6 +3463,7 @@ impl ContainedProcessSession<'_> {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn check_private_channel_live(&mut self) -> Result<(), String> {
         self.ensure_interactive_live()?;
         self.output_drainers.drain_ready();

@@ -12,13 +12,13 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::{
     ffi::OsStr,
-    fs::File,
     path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
 use std::{
     ffi::CString,
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
@@ -37,8 +37,10 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 enum ChildSetupFault {
     None,
     #[cfg(test)]
+    #[cfg(unix)]
     BeforeOpen,
     #[cfg(test)]
+    #[cfg(unix)]
     AfterOpen,
 }
 
@@ -46,10 +48,12 @@ enum ChildSetupFault {
 enum AtomicWriteFault {
     None,
     #[cfg(test)]
+    #[cfg(unix)]
     RebindTempBeforeRename {
         sentinel: PathBuf,
     },
     #[cfg(test)]
+    #[cfg(unix)]
     RebindDestinationAfterRename {
         sentinel: PathBuf,
     },
@@ -59,6 +63,7 @@ enum AtomicWriteFault {
 #[derive(Debug)]
 pub(crate) struct SecureOutputRoot {
     path: PathBuf,
+    #[cfg(unix)]
     directory: File,
     #[cfg(unix)]
     device: u64,
@@ -98,8 +103,11 @@ struct CollectBudget {
 #[derive(Debug)]
 pub(crate) struct ReservedOutputFile {
     path: PathBuf,
+    #[cfg(unix)]
     directory: File,
+    #[cfg(unix)]
     file: File,
+    #[cfg(unix)]
     name: std::ffi::OsString,
     #[cfg(unix)]
     root_device: u64,
@@ -204,11 +212,13 @@ impl SecureOutputRoot {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn create_child_failing_before_open(&self, name: &OsStr) -> Result<Self> {
         self.create_child_impl(name, ChildSetupFault::BeforeOpen)
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn create_child_failing_after_open(&self, name: &OsStr) -> Result<Self> {
         self.create_child_impl(name, ChildSetupFault::AfterOpen)
     }
@@ -422,6 +432,7 @@ impl SecureOutputRoot {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn reserve_failing_after_open(&self, name: &OsStr) -> Result<ReservedOutputFile> {
         self.reserve_impl(name, false, true, true)
     }
@@ -809,6 +820,7 @@ impl ReservedOutputFile {
         }
     }
 
+    #[cfg(unix)]
     fn verify_held_file(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -1739,7 +1751,9 @@ fn validate_private_file(metadata: &std::fs::Metadata, path: &Path) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[cfg(unix)]

@@ -24,3 +24,6 @@ src/runtime_adapter/cursor/fixtures/414.index.js text eol=lf
 
 # The captured Cursor catalog provenance binds these exact LF bytes.
 tests/fixtures/runtime_adapter/cursor/captured-minimal-20260820.txt text eol=lf
+
+# Preserve exact published DeepSeek source bytes for provenance hashes.
+src/runtime_adapter/fixtures/deepseek/published/* text eol=lf

@@ -4531,6 +4531,7 @@ mod tests {
 
     #[test]
     fn captured_codex_0162_full_turns_preserve_complete_parent_identity_and_usage() {
+        #[cfg(unix)]
         use super::super::codex_parent_evidence::{
             codex_parent_evidence_from_app_server_run, CodexParentEvidenceInputs,
             CodexParentTurnUsage,
@@ -4594,25 +4595,28 @@ mod tests {
                 usage.reasoning_output_tokens,
                 total["reasoningOutputTokens"].as_u64().unwrap()
             );
-            let temp = tempfile::tempdir().unwrap();
-            let home = crate::secure_output::SecureOutputRoot::open_or_create(
-                &temp.path().join("codex-home"),
-            )
-            .unwrap();
-            let inputs = CodexParentEvidenceInputs {
-                codex_version: Some((0, 162, 0)),
-                cwd: std::path::Path::new("/workspace"),
-                requested_model: Some("gpt-6.1-sol"),
-                requested_effort: Some("xhigh"),
-            };
-            let evidence =
-                codex_parent_evidence_from_app_server_run(&inputs, Some(&outcome), &home);
-            assert_eq!(evidence.resolution_status, "complete");
-            assert_eq!(evidence.usage_model(), Some("gpt-6.1-sol"));
-            assert!(!evidence.model_mismatch);
-            assert!(
-                matches!(evidence.turn_usage, CodexParentTurnUsage::Known { input_tokens, output_tokens, .. } if input_tokens > 0 && output_tokens > 0)
-            );
+            #[cfg(unix)]
+            {
+                let temp = tempfile::tempdir().unwrap();
+                let home = crate::secure_output::SecureOutputRoot::open_or_create(
+                    &temp.path().join("codex-home"),
+                )
+                .unwrap();
+                let inputs = CodexParentEvidenceInputs {
+                    codex_version: Some((0, 162, 0)),
+                    cwd: std::path::Path::new("/workspace"),
+                    requested_model: Some("gpt-6.1-sol"),
+                    requested_effort: Some("xhigh"),
+                };
+                let evidence =
+                    codex_parent_evidence_from_app_server_run(&inputs, Some(&outcome), &home);
+                assert_eq!(evidence.resolution_status, "complete");
+                assert_eq!(evidence.usage_model(), Some("gpt-6.1-sol"));
+                assert!(!evidence.model_mismatch);
+                assert!(
+                    matches!(evidence.turn_usage, CodexParentTurnUsage::Known { input_tokens, output_tokens, .. } if input_tokens > 0 && output_tokens > 0)
+                );
+            }
         }
     }
 

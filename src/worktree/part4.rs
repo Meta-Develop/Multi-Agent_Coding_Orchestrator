@@ -285,7 +285,7 @@ fn lock_bounded_status_process(path: &Path) -> Result<BoundedStatusProcessGuard>
     Ok(BoundedStatusProcessGuard { worktree })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn bounded_worktree_is_clean_in_runtime<F>(
     path: &Path,
     max_entries: usize,
@@ -311,7 +311,7 @@ where
     .map(|records| records.status.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn bounded_worktree_is_clean_in_runtime_unlocked<F>(
     path: &Path,
     max_entries: usize,
@@ -337,7 +337,7 @@ where
     .map(|records| records.status.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn bounded_worktree_status_in_runtime_until<F>(
     path: &Path,
@@ -1550,7 +1550,7 @@ fn finish_with_status_lock_verification<T>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn scavenge_bounded_status_runtimes(
     state_root: &SafeRoot,
     limits: PrivateDirectoryScavengeLimits,

@@ -405,6 +405,7 @@ impl SteeringPlane {
 
     /// Controlled mailbox fixture, never a provider application/ack receipt.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn record_delivered_fixture(
         &self,
         request: &SteeringRequest,

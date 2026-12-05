@@ -1,7 +1,9 @@
 //! Windows-side observations only: never install, start a distro, log in, or qualify a launch.
 //! Compiled for tests on every target; only the native transport is Windows-specific.
 
-use super::{check, Check, Status};
+#[cfg(test)]
+use super::Check;
+use super::{check, Status};
 use serde::Deserialize;
 
 const SETUP: &str = "run scripts/mars-wsl-setup.ps1 -Check -Distro <name>; use its explicit setup mode or mars-wsl-bootstrap.py to repair prerequisites";

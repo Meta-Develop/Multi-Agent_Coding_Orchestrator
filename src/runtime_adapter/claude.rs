@@ -34,9 +34,14 @@ use std::os::unix::{
     fs::PermissionsExt,
     net::{UnixListener, UnixStream},
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::{mpsc, Arc};
+#[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,6 +61,7 @@ const MAX_BROKER_EXCHANGES: usize = 4_096;
 const MAX_BROKER_SSE_EVENTS: usize = 100_000;
 pub(crate) const CLAUDE_MANAGED_PRIMARY_MODEL: &str = "claude-sonnet-4-6";
 pub(crate) const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-20251001";
+#[cfg(any(target_os = "linux", test))]
 const LOCAL_HEAD_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 #[cfg(target_os = "linux")]
@@ -404,6 +410,8 @@ impl ClaudeUsageCounters {
 pub(crate) enum ClaudeTransportAuthMode {
     #[cfg(test)]
     BareApiKey,
+    // Keep the authentication discriminator in the shared evidence binding on unsupported hosts.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     OAuthBearer,
 }
 
@@ -431,6 +439,7 @@ impl fmt::Debug for ClaudeBrokerBinding {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeBrokerBinding {
     pub(crate) fn new(
         parent_nonce: String,
@@ -459,11 +468,13 @@ impl ClaudeBrokerBinding {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct ClaudeTransportCredentialGrant {
     binding: ClaudeBrokerBinding,
     secret: Vec<u8>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl fmt::Debug for ClaudeTransportCredentialGrant {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -474,6 +485,7 @@ impl fmt::Debug for ClaudeTransportCredentialGrant {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeTransportCredentialGrant {
     pub(crate) fn new(binding: ClaudeBrokerBinding, mut secret: Vec<u8>) -> Result<Self, String> {
         if secret.is_empty()
@@ -506,6 +518,7 @@ impl ClaudeTransportCredentialGrant {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for ClaudeTransportCredentialGrant {
     fn drop(&mut self) {
         self.secret.fill(0);
@@ -529,20 +542,24 @@ struct ClaudeBrokerRequest {
     declared_tools: BTreeSet<String>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct ClaudeRequestAuthorization(Vec<u8>);
 
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeRequestAuthorization {
     fn expose(&self) -> &[u8] {
         &self.0
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Drop for ClaudeRequestAuthorization {
     fn drop(&mut self) {
         self.0.fill(0);
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct ParsedClaudeBrokerRequest {
     request: ClaudeBrokerRequest,
     authorization: Option<ClaudeRequestAuthorization>,
@@ -571,18 +588,21 @@ pub(crate) struct ClaudeWholeCallWitness {
     seal: ClaudeBrokerTerminalSeal,
 }
 
+#[cfg(target_os = "linux")]
 impl ClaudeWholeCallWitness {
     pub(crate) fn mark_interrupted(&mut self) {
         self.seal.interrupted = true;
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct ClaudeParentBroker {
     grant: ClaudeTransportCredentialGrant,
     captures: Vec<ClaudeBrokerCapture>,
     unclassified_requests: usize,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl fmt::Debug for ClaudeParentBroker {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -594,6 +614,7 @@ impl fmt::Debug for ClaudeParentBroker {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeParentBroker {
     pub(crate) fn new(grant: ClaudeTransportCredentialGrant) -> Self {
         Self {
@@ -696,6 +717,7 @@ impl ClaudeParentBroker {
         }
     }
 
+    #[cfg(unix)]
     fn record_unclassified_request(&mut self) {
         self.unclassified_requests = self.unclassified_requests.saturating_add(1);
     }
@@ -1499,6 +1521,7 @@ fn read_bounded_http_message(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn http_content_length(head: &str) -> Result<usize, String> {
     let mut length = None;
     for line in head.split("\r\n").skip(1) {
@@ -1758,6 +1781,7 @@ fn remaining_io_timeout(deadline_unix_millis: u64) -> Result<Duration, String> {
     Ok(Duration::from_millis(remaining.min(200)))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     let mut difference = left.len() ^ right.len();
     let length = left.len().max(right.len());
@@ -1767,12 +1791,14 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct ClaudeBrokerUpstreamRequest<'a> {
     request: &'a ClaudeBrokerRequest,
     #[cfg(test)]
     grant: &'a ClaudeTransportCredentialGrant,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl ClaudeBrokerUpstreamRequest<'_> {
     pub(crate) fn request_body(&self) -> &[u8] {
         &self.request.body
@@ -1818,6 +1844,7 @@ struct ClaudeBrokerSseEvidence {
     failures: BTreeSet<ClaudeCoverageFailure>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn broker_child_response(response: &ClaudeBrokerUpstreamResponse) -> Result<Vec<u8>, String> {
     if response.truncated {
         return Err("Claude broker upstream response was incomplete".to_string());
@@ -1845,6 +1872,7 @@ fn broker_child_response(response: &ClaudeBrokerUpstreamResponse) -> Result<Vec<
     Ok(bytes)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_broker_http_request(bytes: &[u8]) -> Result<ParsedClaudeBrokerRequest, String> {
     if bytes.len() > MAX_BROKER_HTTP_BYTES {
         return Err("Claude broker HTTP request exceeds the bounded capture".to_string());

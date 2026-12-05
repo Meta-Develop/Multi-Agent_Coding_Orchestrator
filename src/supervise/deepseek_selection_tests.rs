@@ -1,4 +1,199 @@
 // Providerless selection-to-launch receipts with operator-authored evidence.
+#[test]
+fn deepseek_worker_catalog_requires_archived_intent_in_the_frozen_run_scope() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _policy = bind_fixture_routing_policy()?;
+    let (_temporary, repo) = super::super::tests::injected_repository();
+    let primary = repo.join("codex-bin");
+    let deepseek = repo.join("dsh-bin");
+    for program in [&primary, &deepseek] {
+        std::fs::write(program, "#!/bin/sh\nexit 0\n")?;
+        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let run = RunId::new("deepseek-worker-catalog")?;
+    let _binding = super::super::runtime_executables::bind_new(
+        &repo,
+        &run,
+        SupervisorRuntime::Codex,
+        &primary,
+        &[(SupervisorRuntime::DeepSeek, deepseek.clone())],
+    )?;
+    let _prior = deepseek_selection_prior(&repo)?;
+    let priors = selector_priors_with_terminal_worker_economics()?;
+    let task = task_profile_for_role(AgentRole::Worker);
+    for role in [AgentRole::Supervisor, AgentRole::ChildOrchestrator, AgentRole::Worker, AgentRole::Researcher] {
+        assert!(constructed_selection_catalogs(
+            role, SupervisorRuntime::DeepSeek, &RuntimeModelCatalog::OperatorDeclared,
+            &AdvertisedCatalogSet::empty(), &task_profile_for_role(role), &priors, None,
+        ).is_err(), "DeepSeek cannot become the primary supervisor through {role:?}");
+    }
+    let request = DebugOverride {
+        candidate: CandidateKey {
+            runtime: "deepseek".into(),
+            model: "deepseek-synthetic".into(),
+            effort: SelectorEffort::High,
+        },
+        requested_by: "synthetic-test".into(),
+        reason: "offline qualification regression".into(),
+    };
+    let mut catalogs = Vec::new();
+    append_deepseek_worker_catalog(
+        &mut catalogs,
+        AgentRole::Worker,
+        Some(&request),
+        &task,
+        &priors,
+    )?;
+    assert!(catalogs.is_empty());
+    let flag = super::super::deepseek_qualification::bind_operator_run(&repo, run.as_str())?;
+    append_deepseek_worker_catalog(
+        &mut catalogs,
+        AgentRole::Worker,
+        Some(&request),
+        &task,
+        &priors,
+    )?;
+    assert!(catalogs.is_empty(), "bare flag cannot expose a Worker");
+    drop(flag);
+    let intent = super::super::deepseek_qualification::admit_for_test(
+        &repo,
+        run.as_str(),
+        "worker",
+        "deepseek-synthetic",
+        "high",
+    );
+    append_deepseek_worker_catalog(
+        &mut catalogs,
+        AgentRole::Worker,
+        Some(&request),
+        &task,
+        &priors,
+    )?;
+    assert_eq!(catalogs.len(), 1);
+    assert_eq!(catalogs[0].runtime, "deepseek");
+    assert!(catalogs[0].revision.contains("qualification-only"));
+    let catalog = codex_catalog()?;
+    let mut plan = test_plan();
+    plan.assignments = vec![serde_json::from_value(json!({
+        "id": "worker", "phase": "execution", "role": "worker",
+        "runtime": "deepseek", "role_category": "non_delegating_terminal_worker",
+        "assigned_paths": ["README.md"], "worker_assignments": []
+    }))?];
+    plan.role_models.insert(
+        AgentRole::Worker,
+        role_selection("deepseek-synthetic".into(), Some("high")),
+    );
+    let resolution = initialize_supervisor_selection(
+        &mut plan,
+        SupervisorRuntime::Codex,
+        &catalog,
+        &test_admission(),
+        &AdvertisedCatalogSet::empty(),
+    )?;
+    assert!(resolution.selection_preflight_failure.is_none(), "{:?}", resolution.selection_preflight_failure);
+    bind_selected_assignment_runtimes(&mut plan, &resolution.decisions)?;
+    let command = crate::external_agent::deepseek_tests::command(&repo.join("worker-capture"))?
+        .with_workspace_access(WorkspaceAccess::ReadWrite);
+    let options = SupervisorRunOptions {
+        repo: repo.clone(),
+        plan_file: repo.join("plan.json"),
+        run_id: run.clone(),
+        parent_node: None,
+        codex_bin: primary,
+        runtime: SupervisorRuntime::Codex,
+        allow_dirty_primary: false,
+        allow_live_run_collision: false,
+        development_codex_network: false,
+        admission_overrides: Default::default(),
+        budget_overrides: Default::default(),
+        budget_max_duration_seconds: None,
+        machine_global_retention: None,
+    };
+    let bind = |plan: &SupervisorPlan, options: &SupervisorRunOptions| {
+        super::super::assignment_execution::bind_selected_assignment_launch_for_test(
+            command.clone(), &plan.assignments[0], &AssignmentBudgetPolicy::default(),
+            plan, options, &catalog,
+        )
+    };
+    let (runtime, selected) = bind(&plan, &options)?;
+    assert_eq!(runtime, SupervisorRuntime::DeepSeek);
+    assert_eq!(selected.program, deepseek);
+    assert_eq!(selected.workspace_access, WorkspaceAccess::ReadWrite);
+    assert_eq!(selected.model.as_deref(), Some("deepseek-synthetic"));
+    assert_eq!(selected.reasoning_effort.as_deref(), Some("high"));
+    let mut wrong_options = options.clone();
+    wrong_options.parent_node = Some("parent".into());
+    assert!(bind(&plan, &wrong_options).is_err());
+    wrong_options.parent_node = None;
+    wrong_options.runtime = SupervisorRuntime::Grok;
+    assert!(bind(&plan, &wrong_options).is_err());
+    let unbound = super::super::runtime_executables::install_captured(None);
+    assert!(bind(&plan, &options).is_err(), "ambient discovery cannot admit a qualification Worker");
+    drop(unbound);
+    let mut wrong_plan = plan.clone();
+    wrong_plan.role_models.get_mut(&AgentRole::Worker).unwrap().reasoning_effort = Some("max".into());
+    assert!(bind(&wrong_plan, &options).is_err());
+    wrong_plan.role_models.get_mut(&AgentRole::Worker).unwrap().reasoning_effort = Some("high".into());
+    wrong_plan.role_models.get_mut(&AgentRole::Worker).unwrap().model = Some("other-model".into());
+    assert!(bind(&wrong_plan, &options).is_err());
+    for role in [
+        AgentRole::Supervisor,
+        AgentRole::ChildOrchestrator,
+        AgentRole::Auditor,
+        AgentRole::GateClassifier,
+        AgentRole::Researcher,
+    ] {
+        let mut forbidden = Vec::new();
+        append_deepseek_worker_catalog(
+            &mut forbidden,
+            role,
+            Some(&request),
+            &task_profile_for_role(role),
+            &priors,
+        )?;
+        assert!(forbidden.is_empty(), "{role:?}");
+    }
+    let mut automatic = Vec::new();
+    append_deepseek_worker_catalog(&mut automatic, AgentRole::Worker, None, &task, &priors)?;
+    assert!(automatic.is_empty());
+    let researcher_task = task_profile_for_role(AgentRole::Researcher);
+    for role in [
+        AgentRole::Worker,
+        AgentRole::Supervisor,
+        AgentRole::ChildOrchestrator,
+        AgentRole::Auditor,
+        AgentRole::GateClassifier,
+    ] {
+        let mut forbidden = Vec::new();
+        append_deepseek_research_catalog(&mut forbidden, role, &researcher_task, &priors)?;
+        assert!(forbidden.is_empty(), "a research-shaped {role:?} cannot inherit the Researcher lane");
+    }
+    let mut wrong = request.clone();
+    wrong.candidate.effort = SelectorEffort::Max;
+    append_deepseek_worker_catalog(
+        &mut automatic,
+        AgentRole::Worker,
+        Some(&wrong),
+        &task,
+        &priors,
+    )?;
+    assert!(automatic.is_empty());
+    drop(intent);
+    assert!(bind(&plan, &options).is_err(), "expired intent cannot authorize launch");
+    append_deepseek_worker_catalog(
+        &mut automatic,
+        AgentRole::Worker,
+        Some(&request),
+        &task,
+        &priors,
+    )?;
+    assert!(
+        automatic.is_empty(),
+        "old receipt cannot expose a candidate"
+    );
+    Ok(())
+}
+
 fn deepseek_selection_prior(
     repo: &Path,
 ) -> Result<super::super::prior_input::OperatorPriorDataGuard> {
@@ -268,6 +463,7 @@ fn codex_parent_selects_prior_backed_deepseek_researcher_and_binds_canonical_lau
             AgentRole::Worker,
         ] {
             let catalogs = constructed_selection_catalogs(
+                role,
                 SupervisorRuntime::Codex,
                 &catalog,
                 &AdvertisedCatalogSet::empty(),

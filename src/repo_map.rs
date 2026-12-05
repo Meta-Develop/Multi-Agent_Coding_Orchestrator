@@ -739,6 +739,7 @@ mod tests {
             .any(|entry| entry.path == Path::new("outside-link/secret")));
     }
 
+    #[cfg(unix)]
     fn commit_all(repo: &git2::Repository, message: &str) {
         let mut index = repo.index().expect("open index");
         index

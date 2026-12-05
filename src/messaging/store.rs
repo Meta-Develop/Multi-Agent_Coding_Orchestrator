@@ -445,14 +445,14 @@ impl StorePathBinding {
 
     fn validate_child_regular_before_open(
         &self,
-        name: &OsStr,
+        _name: &OsStr,
         path: &Path,
     ) -> Result<(), StoreError> {
         self.verify_parent()?;
         #[cfg(unix)]
         {
             let stat =
-                unix_child_stat(self.parent.as_raw_fd(), name)?.ok_or_else(|| StoreError::Io {
+                unix_child_stat(self.parent.as_raw_fd(), _name)?.ok_or_else(|| StoreError::Io {
                     operation: "opening direct child at",
                     path: path.to_path_buf(),
                     source: io::Error::from(io::ErrorKind::NotFound),
@@ -627,7 +627,7 @@ impl StorePathBinding {
     fn rename_child(
         &self,
         source: &OsStr,
-        destination: &OsStr,
+        _destination: &OsStr,
         destination_path: &Path,
     ) -> Result<(), StoreError> {
         self.verify_parent()?;
@@ -638,7 +638,7 @@ impl StorePathBinding {
                 path: self.child_path(source),
                 source: io_error,
             })?;
-            let destination_name = unix_name(destination).map_err(|source| StoreError::Io {
+            let destination_name = unix_name(_destination).map_err(|source| StoreError::Io {
                 operation: "encoding tail-anchor publication destination at",
                 path: destination_path.to_path_buf(),
                 source,
@@ -680,10 +680,10 @@ impl StorePathBinding {
         file: &File,
         expected_identity: &DataFileIdentity,
     ) -> Result<(), StoreError> {
-        let path = self.child_path(name);
         self.validate_named_file(name, file, expected_identity)?;
         #[cfg(target_os = "linux")]
         {
+            let path = self.child_path(name);
             let source = unix_name(name).map_err(|source| StoreError::Io {
                 operation: "encoding recoverable publication name at",
                 path: path.clone(),

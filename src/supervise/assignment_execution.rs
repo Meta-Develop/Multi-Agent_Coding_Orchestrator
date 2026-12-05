@@ -396,6 +396,7 @@ fn configure_assignment_phase_command(
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 pub(crate) fn configure_assignment_phase_command_for_test(
     command: ExternalAgentCommand,
     phase: AssignmentPhase,
@@ -650,6 +651,7 @@ fn bind_selected_runtime_launch(
     // researcher or read-only admission, so a selector override cannot bypass
     // the direct execution-phase terminal Worker requirement.
     super::vibe_worker::validate_assignment(assignment, launch_runtime)?;
+    super::deepseek_qualification::validate_assignment(assignment, launch_runtime)?;
     if assignment.role == AgentRole::Researcher {
         validate_researcher_assignment(assignment)?;
         if !matches!(
@@ -664,11 +666,19 @@ fn bind_selected_runtime_launch(
         && assignment.effective_role_category().is_read_only()
         && assignment.worker_assignments.is_empty();
     if launch_runtime == SupervisorRuntime::DeepSeek && !deepseek_read_only {
-        let writable_worker = assignment.phase == AssignmentPhase::Execution
-            && assignment.role == AgentRole::Worker
-            && assignment.effective_role_category() == RoleCategory::NonDelegatingTerminalWorker
-            && assignment.worker_assignments.is_empty();
-        if writable_worker {
+        if options.runtime != SupervisorRuntime::Codex || options.parent_node.is_some() {
+            bail!("DeepSeek writable qualification requires top-level Codex control");
+        }
+        super::runtime_executables::selected_program(launch_runtime, options)?
+            .context("DeepSeek writable qualification requires a frozen executable binding")?;
+        if !super::deepseek_qualification::terminal_worker(assignment) {
+            bail!("DeepSeek headless requires a read-only Researcher or an explicitly qualified non-delegating terminal Worker; authority and delegation roles are refused");
+        }
+        if !super::deepseek_qualification::admits_worker(
+            &options.repo,
+            options.run_id.as_str(),
+            &assignment.id,
+        ) {
             bail!(
                 "{}",
                 super::deepseek_qualification::writable_refusal(
@@ -679,10 +689,21 @@ fn bind_selected_runtime_launch(
                 )
             );
         }
-        bail!("DeepSeek headless is admitted only as a read-only Researcher");
     }
     let configured = effective_role_model_selection(plan, assignment.role);
     let resolution = catalog.resolve_role_model_selection(&configured, launch_runtime)?;
+    if launch_runtime == SupervisorRuntime::DeepSeek
+        && !deepseek_read_only
+        && !super::deepseek_qualification::writable_candidate_matches(
+            &options.repo,
+            options.run_id.as_str(),
+            &assignment.id,
+            resolution.selection.model.as_deref(),
+            resolution.selection.reasoning_effort.as_deref(),
+        )
+    {
+        bail!("DeepSeek writable qualification selected identity differs from archived intent");
+    }
     if launch_runtime == SupervisorRuntime::Vibe {
         // Vibe has no served-effort guarantee, so only the model id is
         // validated: it must be operator-declared by the role catalog and a
@@ -875,6 +896,7 @@ fn bind_selected_native_execution_workspace(
             | SupervisorRuntime::GeminiCli
             | SupervisorRuntime::Cursor
             | SupervisorRuntime::Vibe
+            | SupervisorRuntime::DeepSeek
     ) {
         return Ok(command);
     }
@@ -893,6 +915,8 @@ fn bind_selected_native_execution_workspace(
         crate::external_agent::WRITABLE_GEMINI_TERMINAL_WORKER_REQUIRED
     } else if launch_runtime == SupervisorRuntime::Vibe {
         crate::external_agent::WRITABLE_VIBE_TERMINAL_WORKER_REQUIRED
+    } else if launch_runtime == SupervisorRuntime::DeepSeek {
+        crate::runtime_adapter::deepseek::WRITABLE_ADMISSION_REFUSAL
     } else {
         crate::external_agent::WRITABLE_GROK_TERMINAL_WORKER_REQUIRED
     };
@@ -2502,6 +2526,7 @@ pub(super) struct ParentContinuationLaunch<'evidence> {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 const MAX_PARENT_CONTINUATION_BYTES: usize = 64 * 1024;
 
 impl<'evidence> ParentContinuationLaunch<'evidence> {
@@ -2518,6 +2543,7 @@ impl<'evidence> ParentContinuationLaunch<'evidence> {
     // This does not prove an inbox generation. It is intentionally absent from
     // non-test builds; matching run/attempt/artifact paths cannot open the gate.
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     fn from_unbound_completed_workers_for_test(
         context: &AssignmentExecutionContext<'_, '_>,
         preflight: &AssignmentExecutionPreflight<'_>,
@@ -4049,6 +4075,14 @@ fn bind_assignment_messaging_unless_managed_readonly<'a>(
     task_id: &str,
     command: &mut ExternalAgentCommand,
 ) -> Result<Option<crate::messaging::transport::AssignmentMessagingServer>> {
+    // DeepSeek's pinned headless contract carries no MACO messaging bridge.
+    // Keep this qualification Worker free of a parent/control endpoint.
+    if command.invocation == crate::external_agent::ExternalAgentInvocation::DeepSeek {
+        if command.assignment_messaging_launch().is_some() {
+            bail!("DeepSeek headless cannot inherit assignment messaging authority");
+        }
+        return Ok(None);
+    }
     if command.codex_managed_readonly_continuation_enabled()
         || command.codex_managed_worker_requests_enabled()
     {
@@ -4691,6 +4725,58 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     command,
                     launch_runtime,
                 ));
+            if launch_runtime == SupervisorRuntime::DeepSeek
+                && command.workspace_access == WorkspaceAccess::ReadWrite
+            {
+                let native = external_run.deepseek_writable_qualification_evidence(command);
+                let usage = usage_settlement.reliable_usage();
+                let complete = native
+                    .as_ref()
+                    .ok()
+                    .zip(usage)
+                    .is_some_and(|(evidence, usage)| {
+                        u64::try_from(usage.input_tokens).ok() == Some(evidence.input_tokens)
+                            && u64::try_from(usage.output_tokens).ok()
+                                == Some(evidence.output_tokens)
+                            && u64::try_from(usage.total_tokens).ok() == Some(evidence.total_tokens)
+                    });
+                // Persist refused and incomplete attempts too. Normal lifecycle,
+                // containment and usage diagnostics above must survive this gate.
+                with_supervisor_artifacts(artifacts, |writer, _| {
+                    writer.write_json(
+                        format!("qualification/{}.attempt-{attempt}.json", assignment.id),
+                        &json!({
+                            "schema_version": 1,
+                            "run_id": options.run_id.as_str(),
+                            "assignment_id": assignment.id,
+                            "attempt": attempt,
+                            "qualification_only": true,
+                            "qualification_status": "incomplete",
+                            "result_evidence_complete": complete,
+                            "invocation_wide_usage_qualified": false,
+                            "production_qualified": false,
+                            "native_evidence": native.as_ref().ok(),
+                            "usage_settlement": {
+                                "state": "settled",
+                                "reliability": match usage_settlement.reliability {
+                                    DispatchUsageReliability::Reliable => "reliable",
+                                    DispatchUsageReliability::Estimated => "estimated",
+                                    DispatchUsageReliability::Missing => "missing",
+                                    DispatchUsageReliability::NotStarted => "not_started",
+                                },
+                                "reservation_id": captured.budget_reservation.reservation.id,
+                                "input_tokens": usage.map(|usage| usage.input_tokens),
+                                "output_tokens": usage.map(|usage| usage.output_tokens),
+                                "total_tokens": usage.map(|usage| usage.total_tokens)
+                            }
+                        }),
+                        ArtifactFileDisposition::PrivateEvidence,
+                    )
+                })?;
+                if !complete {
+                    bail!("DeepSeek qualification requires matching held result evidence and complete, reliably settled usage");
+                }
+            }
             Ok(())
         })();
         if let Err(error) = diagnostics {

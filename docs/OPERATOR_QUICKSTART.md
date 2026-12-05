@@ -964,27 +964,37 @@ a clean target repository; the plan copy requires no target-repository change.
 
 ## DeepSeek Harness runtime
 
-MACO can launch DeepSeek Harness (`dsh`) as a read-only Researcher. The
-integration surface is `dsh --profile headless --json`. That profile is the
-documented one-task supervisor contract: the process exits 0 and the NDJSON
-stream contains `final.reason.kind` of `completed`. The ACP profile only serves
-until the client disconnects and is not used.
+MACO's ordinary DeepSeek Harness (`dsh`) adapter is a read-only Researcher. A
+separate bounded single-Worker qualification candidate is available for selection
+and offline evidence validation; target execution remains gated as described
+below. Offline implementation and upstream runtime changes remain; live
+qualification alone cannot open Worker release. The integration surface is
+`dsh --profile headless --json`. Its documented completion contract requires
+both exit 0 and NDJSON
+`final.reason.kind` of `completed`; neither alone establishes task acceptance.
+The ACP profile only serves until the client disconnects and is not used.
 
-The adapter is pinned to deepseek-harness protocol **0.2.2-alpha.3** (headless
-README, CLI help, and the JSON stream projector). The published npm package
-observed separately is `@deepseek-ai/dsh@0.2.1-rc.5`. Those versions are not
-interchangeable. Record `dsh --version` and `node --version` and refuse a
+The adapter and published npm package are pinned to **0.2.2-alpha.3**
+(`@deepseek-ai/dsh@0.2.2-alpha.3`, including the exact published headless/base
+bundles, permission presets, and JSON stream projector). The offline source audit
+and registry integrity values are recorded in
+[`published-contract.json`](../src/runtime_adapter/fixtures/deepseek/published-contract.json).
+Version `0.2.1-rc.5` rejects the permission flags used by this
+adapter. Record `dsh --version` and `node --version` and refuse a
 headless help or flag mismatch. See
 [deepseek-headless qualification](qualification/deepseek-headless.md).
 
-Install Node, then the package. The install note for `npx @deepseek-ai/dsh`
-asks for Node >= 22.19. The pinned protocol source declares
-`engines.node >= 24.9.0`. Use a Node that satisfies the package you install.
+Provision the pinned package and Node in the approved isolated environment. The
+published package declares `engines.node >= 24.9.0`; use that requirement even
+if an older README installation note says Node >= 22.19. The package and all
+runtime dependencies must already be available before attempting qualification.
 
 ```bash
-npx @deepseek-ai/dsh@0.2.1-rc.5 --version
-export MACO_DSH_BIN="$(readlink -f "$(command -v dsh)")"
+export MACO_DSH_BIN="/absolute/canonical/path/to/dsh"
 test -f "$MACO_DSH_BIN" && test ! -L "$MACO_DSH_BIN" || exit 1
+"$MACO_DSH_BIN" --version
+node --version
+"$MACO_DSH_BIN" --profile headless --help
 ```
 
 `MACO_DSH_BIN` must be an absolute path to a non-symlink regular file. Ambient
@@ -1010,31 +1020,100 @@ snapshot of those exact bytes. It disables
 upload contributor (`enabled: false`). Headless has no model or effort flag.
 The same patch sets `agent-default-model` to provider `deepseek-official`, the
 requested model, and `reasoningEffort` of `off`, `low`, `high`, or `max`.
-Requested effort is the identity. A served model is accepted only when an
-event reports one and it matches the request. The argv is
+Requested effort is the identity; it is not a provider-observed effort.
+An absent served model remains unknown; a reported contradiction refuses
+completion. Worker qualification additionally requires a matching served model.
+The read-only argv is
 `--profile headless --patch <patch> --json --permission-mode read-only
 --approval-policy never -`. `--add-dir` is not passed. Supervisor assignments
 start a fresh session and omit `--session-id`.
+
+Both read-only and candidate patches also set `disabled: true` on the published
+subagent service, spawn/fork providers, delegation/control tools, team rows,
+workflow tool/provider/runtime, plugin manager/tools, and HMR. The same supported
+row control disables LLM session titles and compaction, whose calls are outside
+the main-session usage projection. The runtime repair must also disable the known
+`web-search-deepseek` row: its [pinned search provider](https://unpkg.com/@deepseek-ai/dsh-web-search-deepseek@0.2.2-alpha.3/lib/index.js)
+makes a separately billed Messages request through native `fetch`, bypasses
+`ctx.llm` and Session accounting, and drops usage from its result. An
+`llm/stream` observer cannot cover that path. The pinned default headless template
+contains only `dsh-base` and `dsh-headless`; optional team rows may be absent, in which case
+the upstream patcher warns and skips them. These exact row controls do not attest
+an installed profile with renamed, additional, or detached preset plugins.
 
 The parent validates exit status and the NDJSON stream, keeps the redacted
 stream as evidence, and parses the unique completed `final.text` as a native
 read-only ResearcherReport. Inspection requires the exact normalized assigned
 path in the native `read` tool's absolute `file_path` and a matching successful result.
+The ResearcherReport must have empty `commands_run` and `validation_results`;
+shell output and denied calls cannot substitute for native read evidence.
 Truncated or ambiguous evidence fails closed. Raw and JSON-escaped launch
 keys are redacted from captured output, diagnostics and persisted reports.
+Credential-bearing authenticated Worker journals are withheld as invalid rather
+than rewritten; they cannot supply qualification evidence.
 
-Admission is a Linux read-only Researcher with no nested assignments. Writable
-worker launches stay refused with
-`writable_deepseek_headless_qualification_required`.
-`--qualify-deepseek-headless` records an operator marker only;
-`production_qualified` stays false. There is no Coding Agent Manager provider.
-Codex-supervised selection requires a dated operator prior for the exact model
+Ordinary admission is a Linux read-only Researcher with no nested assignments.
+Ordinary writable Worker admission stays refused with
+`writable_deepseek_headless_qualification_required`; `production_qualified` stays
+false. `--qualify-deepseek-headless` can archive bounded operator intent for one
+non-delegating terminal Worker under the exact Codex supervisor and selected
+model/effort/executable. The flag alone grants no admission. Candidate argv uses
+the published `workspace-write` preset and `--approval-policy never`, with exactly
+one `--add-dir <incoming-root>/worker-journals` for the existing canonical journal
+carrier returned by `deepseek_writable::journal_directory`. The launch binder uses
+`render_writable_qualification_argv_with_add_dirs` for this grant. The outer profile
+keeps the carrier read-only and projects only the exact parent-held
+`<incoming-root>/worker-journals/<worker-id>.jsonl` file writable; this inner grant
+adds no outer writable directory or report-root grant. Session resume stays refused.
+Its launch patch retains the same privacy, model, and native row-disable controls
+as the read-only patch.
+Candidate selection requires the explicit matching DeepSeek Worker request,
+archived run-scoped intent, accepted priors and frozen executable custody;
+automatic Worker selection and restored intent receipts grant no exception.
+
+Candidate selection does not release the target. The boundary unconditionally refuses
+execution with `writable_deepseek_profile_and_usage_unqualified`. MACO still needs
+an owned closed Worker profile, strict composition/package validation, immutable
+launch bindings and release-time revalidation. The [pinned profile loader](https://unpkg.com/@deepseek-ai/dsh-app-boot@0.2.2-alpha.3/lib/index.js)
+supports a custom manifest with `dsh.profile.bundles: []` and an owned complete
+patch tree. Bind every bundle/profile/home/invocation/telemetry layer and resolved
+installation/profile dependency; omit delegation, dynamic loaders, presets and
+auxiliary model producers while retaining the required Worker tools and journal.
+Known-row disables and a launcher hash do not prove arbitrary profile closure.
+This implementation and its negative checks require no live provider.
+
+The unmodified pin also cannot satisfy Worker identity and counter-provenance
+gates: the [DeepSeek translator](https://unpkg.com/@deepseek-ai/dsh-llm-deepseek@0.2.2-alpha.3/lib/index.js)
+drops the response model and initializes absent input/output counters to zero;
+the [JSON projector](https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/json-stream-Dc3g2Bl1.js)
+emits no served model. A reviewed runtime change must preserve provider-reported
+model identity and explicit counter presence through transport, durable attempts
+and output, including retries; copying the requested model is insufficient.
+Main Session message/attempt usage can cover the invocation only after closure
+proves all model calls belong to that Agent and every attempt has authoritative
+counters. A live rerun cannot restore discarded metadata. See the
+[implementation and live qualification requirements](qualification/deepseek-headless.md).
+No additional operator flag can open this boundary.
+Managed-worktree confinement, trusted journal, selected identity, bounded
+reservation, settled usage and quiescence remain
+independent requirements. There is no Coding Agent Manager provider.
+Codex-supervised selection requires a dated operator prior for the exact model/effort
 and a frozen executable binding: pass an absolute canonical Codex `--runtime-bin`
 and `--additional-runtime-bin "deepseek=$MACO_DSH_BIN"` with `--prior-data`.
 The prior supplies model and effort evidence; the executable binding admits the
-Researcher catalog. Authority and writable Worker roles stay refused.
-Advisory catalog names from the provider docs, not a hardcoded
-allowlist, are text-and-image `deepseek-flash` and text-only `deepseek-v4-pro`.
+Researcher catalog. Import dated public per-effort comparisons through the
+[public-benchmark prior mechanism](qualification/priors/README.md); catalog names
+and synthetic fixture priors supply no account entitlement or live qualification.
+Authority roles and ordinary production writable Worker roles stay refused;
+the bounded qualification exception does not promote those roles.
+
+Before live qualification, provision the launch key through the approved
+operator credential path and retain non-secret evidence of the exact account,
+provider route, model access, billing/subscription route and available capacity.
+The patch's `deepseek-official` provider selection does not prove a Mistral
+subscription route or permission to enable PAYG. Independently accept read-only
+Researcher and writable Worker results on the actual host/account; static tests,
+published sources, version/help receipts and candidate selection qualify neither.
 
 ## Troubleshooting
 

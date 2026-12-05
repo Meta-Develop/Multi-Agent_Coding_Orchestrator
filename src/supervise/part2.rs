@@ -86,9 +86,11 @@ fn budget_admission_test_hooks() -> &'static Mutex<BTreeMap<String, BudgetAdmiss
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 struct BudgetAdmissionTestHookGuard(String);
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 impl Drop for BudgetAdmissionTestHookGuard {
     fn drop(&mut self) {
         budget_admission_test_hooks()
@@ -99,6 +101,7 @@ impl Drop for BudgetAdmissionTestHookGuard {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn install_budget_admission_test_hook(
     run_id: &str,
     hook: BudgetAdmissionTestHook,
@@ -411,11 +414,14 @@ impl DispatchBudgetReservation<'_> {
                 .vibe_usage(command)
                 .is_some_and(|(_, complete)| complete),
             SupervisorRuntime::DeepSeek => {
-                crate::runtime_adapter::deepseek::run_completed(
-                    run.stdout_bytes(),
-                    command.model.as_deref(),
-                    command.reasoning_effort.as_deref(),
-                ) && external_safety_verified(run, launch_runtime)
+                (command.workspace_access != WorkspaceAccess::ReadWrite
+                    || run.deepseek_writable_qualification_usage(command).is_ok())
+                    && crate::runtime_adapter::deepseek::run_completed(
+                        run.stdout_bytes(),
+                        command.model.as_deref(),
+                        command.reasoning_effort.as_deref(),
+                    )
+                    && external_safety_verified(run, launch_runtime)
                     && run.publishable
                     && run.exit_code == Some(0)
                     && !run.timed_out

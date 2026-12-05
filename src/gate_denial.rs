@@ -793,7 +793,10 @@ fn canonical_reason(reason: GateDenialReason) -> Result<GateDenialReason> {
                 "sandbox policy id",
                 MAX_POLICY_ID_BYTES,
             )?;
-            evidence.path = evidence.path.map(canonical_path).transpose()?;
+            if let Some(path) = &evidence.path {
+                // Validate without replacing the canonical wire '/' separators with host separators.
+                canonical_path(path)?;
+            }
             Ok(GateDenialReason::Sandbox { evidence })
         }
         GateDenialReason::DestructiveTarget { denial } => {
@@ -902,6 +905,9 @@ fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     if normalized_text.len() > MAX_PATH_BYTES || normalized_text.chars().any(char::is_control) {
         return invalid("normalized path is not prompt-safe");
     }
+    // Gate contexts are wire identities; keep their spelling stable across hosts.
+    #[cfg(windows)]
+    let normalized = PathBuf::from(normalized_text.replace('\\', "/"));
     Ok(normalized)
 }
 
@@ -1415,7 +1421,8 @@ mod tests {
     }
 
     fn declared_coordinate(root_id: &str, relative: &str) -> DeclaredPathCoordinate {
-        DeclaredPathCoordinate::new(root_id, relative).expect("declared coordinate")
+        let native_relative = relative.split('/').collect::<PathBuf>();
+        DeclaredPathCoordinate::new(root_id, native_relative).expect("declared coordinate")
     }
 
     #[test]
@@ -1648,6 +1655,50 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_nested_wire_path_survives_gate_denial_round_trip() {
+        let evidence: SandboxDenialEvidence = serde_json::from_str(
+            r#"{"boundary":"inner_codex","policy_id":"maco_external_codex_inner_v1","operation":"write","path":".agents/docs/policy.md","retryability":"requires_declared_exception"}"#,
+        )
+        .expect("validated imported sandbox evidence");
+        let denial = GateDenial::from_sandbox_denial("sandbox-fix", "worker-a", evidence.clone())
+            .expect("nested sandbox denial");
+        let json = denial.to_json().expect("serialize nested sandbox denial");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("denial wire value");
+        assert_eq!(
+            value["reason"]["evidence"]["path"],
+            ".agents/docs/policy.md"
+        );
+
+        let round_trip = GateDenial::from_json(&json).expect("revalidated nested sandbox denial");
+        round_trip
+            .validate()
+            .expect("canonical nested sandbox denial");
+        assert_eq!(round_trip, denial);
+        assert_eq!(round_trip.reason, GateDenialReason::Sandbox { evidence });
+        assert_eq!(round_trip.to_json().expect("reserialize denial"), json);
+    }
+
+    #[test]
+    fn sandbox_gate_denial_rejects_noncanonical_raw_paths() {
+        for path in [
+            ".agents//docs/policy.md",
+            ".agents/./docs/policy.md",
+            ".agents/docs/../policy.md",
+            r".agents\docs\policy.md",
+            "/.agents/docs/policy.md",
+        ] {
+            let evidence = sandbox_evidence(
+                SandboxDenialRetryability::RequiresDeclaredException,
+                Some(path),
+            );
+            assert!(
+                GateDenial::from_sandbox_denial("sandbox-fix", "worker-a", evidence).is_err(),
+                "raw sandbox path must be rejected: {path:?}"
+            );
+        }
+    }
+
+    #[test]
     fn prelaunch_claim_and_merge_unclaimed_edits_have_distinct_routes() {
         let claim = GateDenial::from_claim_conflict("claim-fix", "worker-a", ["src/lib.rs"])
             .expect("claim conflict");
@@ -1744,13 +1795,15 @@ mod tests {
             }
         );
 
-        let outside_target = Path::new("/srv/session-store-outside/private/session");
+        let outside_target = std::env::temp_dir().join("session-store-outside/private/session");
         let undeclared = GateDenial::from_undeclared_destructive_target(
             "cleanup-undeclared",
             "cleanup-agent",
-            outside_target,
+            &outside_target,
         )
         .expect("undeclared target");
+        let outside_wire =
+            serde_json::to_string(&outside_target).expect("absolute fixture wire path");
         for denial in [&claim_denial, &protected_denial, &undeclared] {
             assert_eq!(
                 denial.context.source,
@@ -1765,8 +1818,10 @@ mod tests {
             assert!(denial.context.paths.is_empty());
             let json = denial.to_json().expect("destructive denial JSON");
             assert!(!json.contains(&outside_target.display().to_string()));
+            assert!(!json.contains(&outside_wire));
             let prompt = denial.corrective_prompt().expect("corrective prompt");
             assert!(!prompt.contains(&outside_target.display().to_string()));
+            assert!(!prompt.contains(&outside_wire));
         }
         assert!(claim_denial
             .corrective_prompt()
@@ -1808,7 +1863,7 @@ mod tests {
         let denial = GateDenial::from_undeclared_destructive_target(
             "cleanup-tamper",
             "cleanup-agent",
-            "/outside/state/session",
+            std::env::temp_dir().join("outside/state/session"),
         )
         .expect("undeclared target");
         let mut value = serde_json::to_value(denial).expect("denial value");

@@ -565,7 +565,7 @@ pub(super) fn advance_with_verified_dispositions(
     Ok(state)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{

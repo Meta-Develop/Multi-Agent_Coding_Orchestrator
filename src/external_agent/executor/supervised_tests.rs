@@ -1,13 +1,14 @@
 use super::*;
 use crate::executor::{ExecutorLimits, SshConfig, SshConfigInput};
+#[cfg(unix)]
 use crate::process_runner::ProcessCancellation;
 use std::{
     collections::VecDeque,
     fs,
-    num::NonZeroU32,
-    path::Path,
     sync::{Arc, Mutex},
 };
+#[cfg(unix)]
+use std::{num::NonZeroU32, path::Path};
 use tempfile::TempDir;
 
 #[derive(Default)]
@@ -207,7 +208,7 @@ fn target() -> SshTargetConfig {
     .unwrap()
 }
 
-fn trust(temp: &TempDir) -> SshConfig {
+fn trust_input(temp: &TempDir) -> SshConfigInput {
     let identity_file = temp.path().join("identity");
     let known_hosts_file = temp.path().join("known_hosts");
     fs::write(&identity_file, b"offline fake identity").unwrap();
@@ -219,7 +220,7 @@ fn trust(temp: &TempDir) -> SshConfig {
         fs::set_permissions(&known_hosts_file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let target = target();
-    SshConfig::new(SshConfigInput {
+    SshConfigInput {
         host_id: target.host_id.as_str().into(),
         host: target.endpoint.as_str().into(),
         user: target.user.as_str().into(),
@@ -243,10 +244,15 @@ fn trust(temp: &TempDir) -> SshConfig {
             cancellation_grace_millis: 500,
             poll_interval_millis: 10,
         },
-    })
-    .unwrap()
+    }
 }
 
+#[cfg(unix)]
+fn trust(temp: &TempDir) -> SshConfig {
+    SshConfig::new(trust_input(temp)).unwrap()
+}
+
+#[cfg(unix)]
 fn configured(temp: &TempDir, transport: &FakeTransport) -> SupervisedSshExecutor<FakeTransport> {
     SupervisedSshExecutor::configure(
         &ExecutorSelection::ssh(target()),
@@ -259,6 +265,7 @@ fn configured(temp: &TempDir, transport: &FakeTransport) -> SupervisedSshExecuto
     .unwrap()
 }
 
+#[cfg(unix)]
 fn binding(attempt: u32) -> SupervisedAttemptId {
     SupervisedAttemptId {
         run_id: RunId::new("run-7").unwrap(),
@@ -268,6 +275,7 @@ fn binding(attempt: u32) -> SupervisedAttemptId {
     }
 }
 
+#[cfg(unix)]
 fn payload(root: &Path) -> (InputManifest, LaunchSpec, OutputPolicy) {
     let paths = SupervisedPaths::new(root.to_path_buf()).unwrap();
     let prompt = root.join("input/prompt.txt");
@@ -322,6 +330,7 @@ fn payload(root: &Path) -> (InputManifest, LaunchSpec, OutputPolicy) {
     (manifest, launch, policy)
 }
 
+#[cfg(unix)]
 fn attempt<'a>(
     owner: &'a SupervisedSshExecutor<FakeTransport>,
     temp: &TempDir,
@@ -343,6 +352,7 @@ fn attempt<'a>(
         .unwrap()
 }
 
+#[cfg(unix)]
 fn launch(attempt: &mut SupervisedSshAttempt<'_, FakeTransport>) {
     assert!(matches!(
         attempt.advance().unwrap(),
@@ -359,6 +369,7 @@ fn launch(attempt: &mut SupervisedSshAttempt<'_, FakeTransport>) {
 }
 
 #[test]
+#[cfg(unix)]
 fn selected_transport_binds_host_attempt_and_paths() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();
@@ -399,15 +410,54 @@ fn selected_transport_binds_host_attempt_and_paths() {
 }
 
 #[test]
-fn unavailable_or_mismatched_trust_never_constructs_transport() {
+fn unavailable_trust_never_constructs_transport() {
+    let selection = ExecutorSelection::ssh(target());
+    let result = SupervisedSshExecutor::<FakeTransport>::configure(&selection, None, |_| {
+        panic!("factory must not run")
+    });
+    let Err(error) = result else {
+        panic!("missing trust must refuse transport construction");
+    };
+    assert!(matches!(
+        error,
+        ExecutorError::InvalidField { reason, .. }
+            if reason == "SSH target has no trusted configuration"
+    ));
+}
+
+#[test]
+#[cfg(not(unix))]
+fn unavailable_identity_custody_refuses_before_transport_construction() {
     let temp = TempDir::new().unwrap();
     let selection = ExecutorSelection::ssh(target());
-    assert!(
-        SupervisedSshExecutor::<FakeTransport>::configure(&selection, None, |_| {
-            panic!("factory must not run")
+    let factory_called = std::cell::Cell::new(false);
+    // Inert regular files cannot establish identity custody on this platform.
+    // Exercise the real configuration entry point before attempting the bridge.
+    let result = SshConfig::new(trust_input(&temp)).and_then(|trust| {
+        SupervisedSshExecutor::<FakeTransport>::configure(&selection, Some(trust), |_| {
+            factory_called.set(true);
+            Ok(FakeTransport::default())
         })
-        .is_err()
+        .map_err(anyhow::Error::new)
+    });
+    let Err(error) = result else {
+        panic!("unsupported identity custody must refuse transport construction");
+    };
+    assert_eq!(
+        error.to_string(),
+        "SSH identity_file must not be hard-linked"
     );
+    assert_eq!(
+        error.root_cause().to_string(),
+        "race-resistant workspace staging is unavailable on this platform"
+    );
+    assert!(!factory_called.get());
+}
+
+#[test]
+#[cfg(unix)]
+fn mismatched_trust_never_constructs_transport() {
+    let temp = TempDir::new().unwrap();
     assert!(SupervisedSshExecutor::<FakeTransport>::configure(
         &ExecutorSelection::Local,
         Some(trust(&temp)),
@@ -435,6 +485,7 @@ fn unavailable_or_mismatched_trust_never_constructs_transport() {
 }
 
 #[test]
+#[cfg(unix)]
 fn revoked_trust_refuses_before_stage() {
     for after_stage in [false, true] {
         let temp = TempDir::new().unwrap();
@@ -453,7 +504,7 @@ fn revoked_trust_refuses_before_stage() {
 }
 
 #[test]
-fn translated_paths_refuse_escape_and_attempt_keys_are_distinct() {
+fn translated_paths_refuse_escape() {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("staged");
     let paths = SupervisedPaths::new(root.clone()).unwrap();
@@ -466,6 +517,21 @@ fn translated_paths_refuse_escape_and_attempt_keys_are_distinct() {
     ] {
         assert!(paths.logical(&path).is_err(), "{}", path.display());
     }
+    assert_eq!(
+        paths.logical(&root.join("input/schema.json")).unwrap(),
+        LogicalPath::new("input/schema.json").unwrap()
+    );
+    assert_eq!(
+        paths.argument(&root.join("input/schema.json")).unwrap(),
+        TypedArg::ManifestPath(LogicalPath::new("input/schema.json").unwrap())
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn attempt_keys_are_distinct() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("staged");
     let fake = FakeTransport::default();
     let owner = configured(&temp, &fake);
     let first = attempt(&owner, &temp, ProcessCancellation::new());
@@ -498,6 +564,7 @@ fn translated_paths_refuse_escape_and_attempt_keys_are_distinct() {
 }
 
 #[test]
+#[cfg(unix)]
 fn cancellation_before_launch_never_spawns() {
     for after_stage in [false, true] {
         let temp = TempDir::new().unwrap();
@@ -525,6 +592,7 @@ fn cancellation_before_launch_never_spawns() {
 }
 
 #[test]
+#[cfg(unix)]
 fn lost_launch_reconciles_before_cancellation_without_relaunch() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();
@@ -570,6 +638,7 @@ fn lost_launch_reconciles_before_cancellation_without_relaunch() {
 }
 
 #[test]
+#[cfg(unix)]
 fn cancellation_keeps_custody_until_terminal_proof() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();
@@ -619,6 +688,7 @@ fn cancellation_keeps_custody_until_terminal_proof() {
 }
 
 #[test]
+#[cfg(unix)]
 fn lost_collection_reuses_exact_key_and_never_cleans_up() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();
@@ -645,6 +715,7 @@ fn lost_collection_reuses_exact_key_and_never_cleans_up() {
 }
 
 #[test]
+#[cfg(unix)]
 fn uncertain_stage_and_foreign_status_never_advance_to_collection() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();
@@ -676,6 +747,7 @@ fn uncertain_stage_and_foreign_status_never_advance_to_collection() {
 }
 
 #[test]
+#[cfg(unix)]
 fn rejected_candidate_remains_remote_without_import_or_cleanup() {
     let temp = TempDir::new().unwrap();
     let fake = FakeTransport::default();

@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+use crate::machine_global::machine_global_config_content_binding;
+#[cfg(any(target_os = "linux", test))]
+use crate::machine_global::MachineGlobalConfig;
 use crate::{
     agent::{
         self, AgentRunOptions, AgentRunReport, AgentValidationCommand, AgentWorktreeReusePolicy,
@@ -19,8 +23,7 @@ use crate::{
     live_claim::{self, LiveClock},
     llm::{FakeProvider, PromptContext, ProviderCapabilities, Redactor, RepoExcerpt, WorkProposal},
     machine_global::{
-        machine_global_config_content_binding, DestructiveTargetInput, GateOutcome,
-        MachineGlobalClaimSummary, MachineGlobalClaimToken, MachineGlobalConfig,
+        DestructiveTargetInput, GateOutcome, MachineGlobalClaimSummary, MachineGlobalClaimToken,
         MachineGlobalRetentionBinding, MachineGlobalStore, RetentionOperationId,
         RetentionOperationToken,
     },
@@ -112,6 +115,7 @@ const MAX_PROMPT_EXCERPT_BYTES: u64 = 32 * 1024;
 const MAX_PROMPT_EXCERPT_TOTAL_BYTES: usize = 48 * 1024;
 const MAX_PROMPT_PATHS: usize = 64;
 const MAX_SUPERVISE_GOAL_FILE_BYTES: u64 = 256 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EVALUATION_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVALUATION_PLAN_BYTES: u64 = 16 * 1024 * 1024;
@@ -320,10 +324,12 @@ fn resolve_supervise_machine_global_binding(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
     crate::machine_global::repository_state_config_path()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn select_literal_machine_global_runtime_root<'a>(
     config: &'a MachineGlobalConfig,
     trusted_runtime_root: &Path,
@@ -2008,6 +2014,9 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 None
             };
             let _deepseek_qualification = if args.qualify_deepseek_headless {
+                if runtime != supervise::SupervisorRuntime::Codex || args.parent_node.is_some() {
+                    bail!("--qualify-deepseek-headless requires a top-level --runtime codex run");
+                }
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
                     bail!("--qualify-deepseek-headless requires a fresh explicit supervisor plan");
                 }
@@ -2592,9 +2601,11 @@ struct RunSuperviseArgs {
     /// Recorded in run evidence; does not bypass account, prior, containment or publication gates.
     #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
     qualify_grok47_acp: bool,
-    /// Qualification marker only. Does not admit a writable DeepSeek launch.
-    /// `production_qualified` stays false until a live qualification passes.
-    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
+    /// Enable one bounded DeepSeek terminal Worker qualification candidate.
+    /// Requires archived intent, managed confinement, journals and settled usage.
+    /// Target release requires composed-profile and invocation-wide usage proof.
+    /// This candidate never promotes `production_qualified`.
+    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok47_acp"])]
     qualify_deepseek_headless: bool,
     /// JSON supervisor plan file to run.
     #[arg(
@@ -7016,6 +7027,24 @@ mod cli_integration_tests {
         assert!(supervise_run_args(&argv).qualify_grok47_acp);
         assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
         argv.push("--qualify-deepseek-headless");
+        assert!(Cli::try_parse_from(&argv).is_err());
+    }
+
+    #[test]
+    fn supervise_deepseek_qualification_requires_explicit_top_level_intake() {
+        let mut argv = vec![
+            "maco",
+            "supervise",
+            "run",
+            "plan.json",
+            "--runtime",
+            "codex",
+            "--run-id",
+            "qualification-01",
+        ];
+        argv.extend(LAUNCH_RETENTION);
+        assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
+        argv.push("--qualify-deepseek-headless");
         assert!(supervise_run_args(&argv).qualify_deepseek_headless);
         let no_run_id: Vec<_> = argv
             .iter()
@@ -7023,6 +7052,21 @@ mod cli_integration_tests {
             .filter(|arg| !matches!(*arg, "--run-id" | "qualification-01"))
             .collect();
         assert!(Cli::try_parse_from(no_run_id).is_err());
+        let no_runtime: Vec<_> = argv
+            .iter()
+            .copied()
+            .filter(|arg| !matches!(*arg, "--runtime" | "codex"))
+            .collect();
+        assert!(Cli::try_parse_from(no_runtime).is_err());
+        for forbidden in [
+            vec!["--parent-node", "parent"],
+            vec!["--allow-primary-worktree"],
+            vec!["--qualify-grok47-acp"],
+        ] {
+            let mut invalid = argv.clone();
+            invalid.extend(forbidden);
+            assert!(Cli::try_parse_from(invalid).is_err());
+        }
     }
 
     #[test]

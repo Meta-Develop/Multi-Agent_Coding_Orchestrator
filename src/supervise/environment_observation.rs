@@ -7,6 +7,8 @@
 //! number.
 
 /// Parent-owned account observe outcome used to decide environment cost.
+// Preserve the portable outcome interface; CAM constructs these values only on Linux.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AccountObserveOutcomeKind {
     Unknown,
