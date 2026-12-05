@@ -50,6 +50,7 @@ pub mod optimizer;
 pub mod orchestration_event;
 pub mod orchestrator;
 pub mod peer_capacity;
+pub mod peer_placement;
 pub mod peer_quota;
 pub mod peer_registry;
 pub mod planning;
