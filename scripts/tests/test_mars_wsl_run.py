@@ -65,6 +65,194 @@ class LauncherTests(unittest.TestCase):
                                    '/srv/projects/example', '--', 'doctor'], stdout=output), 0)
         self.process_mock.assert_not_called()
 
+    def test_explicit_state_plan_is_global_and_probe_free(self):
+        state = '/home/operator/.local/state/maco/repositories'
+        for flag in (['--state-dir', state], ['--state-dir=' + state]):
+            with self.subTest(flag=flag):
+                code, output, _ = self.cli(repo=r'C:\projects\example', mode='--plan',
+                                            extra=flag)
+                self.assertEqual(code, 0)
+                plan = json.loads(output)
+                self.assertEqual(plan['state_dir'], state)
+                self.assertEqual(plan['argv'][6:],
+                                 ['mars', '--state-dir', state, 'doctor', '--repo', '.', '--json'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_state_supervise_scope_keeps_explicit_authority_and_literal_values(self):
+        state = "/home/operator/private state;$(id)/repositories"
+        config = "/home/operator/reviewed config;$(id)/machine-global.json"
+        for authority in (['--machine-global-config', config,
+                           '--machine-global-runtime-root-id', 'reviewed.runtime-1'],
+                          ['--machine-global-config=' + config,
+                           '--machine-global-runtime-root-id=reviewed.runtime-1']):
+            with self.subTest(authority=authority):
+                arguments = ['supervise', 'run', '--repo', '.'] + authority
+                code, _, _ = self.cli(repo=r'C:\projects\example', arguments=arguments,
+                                      extra=['--state-dir', state])
+                self.assertEqual(code, 0)
+                argv = self.run.call_args.args[0]
+                self.assertEqual(argv[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
+                self.assertEqual(argv[9:12], ['mars-wsl-run', '/mnt/c/projects/example', 'mars'])
+                self.assertEqual(argv[12:], ['--state-dir', state] + arguments)
+        self.translate.assert_called_with(r'C:\projects\example', 'ExampleLinux', self.run)
+        self.assertEqual(self.parity.call_count, 2)
+        self.assertNotIn(state, RUN.SCOPE_SCRIPT)
+        self.assertNotIn(config, RUN.SCOPE_SCRIPT)
+
+    def test_state_paths_refused_before_translation_or_parity(self):
+        for state in ('', 'state', '~/.local/state', '$HOME/state', r'C:\state',
+                      r'\\server\share\state', 'C:state', '/mnt/c/state', '/mnt/Z/state',
+                      '/', '//home/operator/state', '/home//operator/state',
+                      '/home/operator/state/', '/home/./state', '/home/../state',
+                      '/home/ operator/state', '/home/operator /state',
+                      '/home/operator/state\n', '/home/operator/state\x85',
+                      r'/home\operator\state', '/run/user/1000/state',
+                      '/tmp/state', '/dev/shm/state', '/proc/state', '/sys/state'):
+            with self.subTest(state=state):
+                code, _, errors = self.cli(repo=r'C:\projects\example',
+                                            extra=['--state-dir=' + state])
+                self.assertEqual(code, 1)
+                self.assertEqual(errors[-1]['level'], 'error')
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_state_duplicate_and_forwarded_selectors_refused_before_probes(self):
+        state = '/home/operator/state'
+        for extra, arguments in (
+                (['--state-dir', state, '--state-dir', state], ['doctor']),
+                (['--state-dir=' + state, '--state-dir=/home/operator/other'], ['doctor']),
+                ([], ['--state-dir', state, 'doctor']),
+                ([], ['doctor', '--state-dir', state]),
+                ([], ['doctor', '--state-dir=' + state]),
+                (['--state-dir', state], ['doctor', '--state-dir=' + state])):
+            with self.subTest(extra=extra, arguments=arguments):
+                self.assertEqual(self.cli(repo=r'C:\projects\example', extra=extra,
+                                          arguments=arguments)[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_missing_state_value_is_a_parse_error_without_probes(self):
+        for tail in (['--state-dir'], ['--state-dir', '--execute']):
+            with self.subTest(tail=tail), patch.object(RUN.sys, 'stderr', io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    RUN.main(['--distro', 'ExampleLinux', '--repo', r'C:\example', '--plan'] +
+                             tail + ['--', 'doctor'], run=self.run)
+                self.assertEqual(error.exception.code, 2)
+        self.process_mock.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_state_and_repository_cannot_overlap(self):
+        for repo, state in (('/home/operator/project', '/home/operator/project/state'),
+                            ('/home/operator/project', '/home/operator/project'),
+                            ('/home/operator/project', '/home/operator')):
+            with self.subTest(repo=repo, state=state):
+                code, _, errors = self.cli(repo=repo, extra=['--state-dir', state])
+                self.assertEqual(code, 1)
+                self.assertIn('separate from', errors[-1]['error'])
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+        # A lexical prefix is not a directory overlap.
+        self.assertEqual(self.cli(repo='/home/operator/project',
+                                 extra=['--state-dir', '/home/operator/project-state'])[0], 0)
+
+    def test_translated_repository_is_checked_for_state_overlap(self):
+        self.translate.return_value = '/home/operator/state/project'
+        code, _, errors = self.cli(repo=r'C:\example',
+                                    extra=['--state-dir', '/home/operator/state'])
+        self.assertEqual(code, 1)
+        self.assertIn('separate from', errors[-1]['error'])
+        self.translate.assert_called_once()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_invalid_forwarded_authority_is_refused_without_probes(self):
+        config_flag = '--machine-global-config'
+        root_flag = '--machine-global-runtime-root-id'
+        config = '/home/operator/.config/maco/machine-global.json'
+        values = [[config_flag, config], [root_flag, 'runtime'],
+                  [config_flag], [root_flag], [config_flag + '='], [root_flag + '='],
+                  [config_flag, root_flag, 'runtime'],
+                  [config_flag, config, config_flag + '=' + config, root_flag, 'runtime'],
+                  [config_flag, config, root_flag, 'runtime', root_flag + '=runtime']]
+        values += [[config_flag, path, root_flag, 'runtime'] for path in
+                   (r'C:\config.json', 'relative.json', '//host/config', '/mnt/c/config.json',
+                    '/home/../config', '/home//config', '/home/config/', '/home/ config')]
+        values += [[config_flag, config, root_flag, root] for root in
+                   ('', '.', '..', 'a/b', '/run/user/1000', 'runtime space', 'x' * 129)]
+        for authority in values:
+            with self.subTest(authority=authority):
+                self.assertEqual(self.cli(repo=r'C:\example',
+                                          arguments=['supervise', 'run'] + authority)[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_literal_operands_do_not_become_state_or_authority_options(self):
+        arguments = ['supervise', 'run', '--', '--state-dir=/literal',
+                     '--machine-global-config=literal']
+        self.assertEqual(self.cli(arguments=arguments)[0], 0)
+        self.assertEqual(self.run.call_args.args[0][-len(arguments):], arguments)
+
+    def test_state_selector_cannot_bypass_identity_or_read_only_mismatch_gate(self):
+        state = ['--state-dir', '/home/operator/state']
+        for identity in (version_output(version='0.4.0'), version_output(state='dirty'),
+                         'mars 0.3.0'):
+            for arguments in (['supervise', 'run'], ['doctor']):
+                with self.subTest(identity=identity, arguments=arguments):
+                    self.parity.return_value = (version_output(), identity)
+                    self.assertEqual(self.cli(extra=state, arguments=arguments)[0], 1)
+        self.run.assert_not_called()
+        self.parity.reset_mock()
+        for mode in ('--plan', '--execute'):
+            self.assertEqual(self.cli(repo=r'C:\example', mode=mode,
+                arguments=['supervise', 'run'], extra=state + ['--allow-version-mismatch'])[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+        self.parity.return_value = (version_output(), version_output(version='0.4.0'))
+        self.assertEqual(self.cli(extra=state + ['--allow-version-mismatch'])[0], 0)
+        self.assertIn('--state-dir', self.run.call_args.args[0])
+        self.run.reset_mock()
+        for identity in (version_output(state='dirty'), 'mars 0.3.0'):
+            with self.subTest(invalid_override_identity=identity):
+                self.parity.return_value = (version_output(), identity)
+                self.assertEqual(self.cli(extra=state + ['--allow-version-mismatch'])[0], 1)
+        self.run.assert_not_called()
+
+    def test_state_execute_keeps_hidden_distro_probes_and_child_exit_status(self):
+        state = '/home/operator/private-state'
+        arguments = ['supervise', 'run', '--repo', '.', '--machine-global-config',
+                     '/home/operator/.config/maco/machine-global.json',
+                     '--machine-global-runtime-root-id', 'runtime']
+        self.process_mock.side_effect = [
+            SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
+            SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
+            SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
+            SimpleNamespace(returncode=23)]
+        with patch.object(RUN, 'os', SimpleNamespace(name='nt')), \
+                patch.object(RUN.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True):
+            code, _, _ = self.cli(repo=r'C:\example', extra=['--state-dir', state],
+                arguments=arguments, run=RUN.command, translator=RUN.translate_windows,
+                parity_probe=RUN.probe_parity)
+        self.assertEqual(code, 23)
+        calls = self.process_mock.call_args_list
+        self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--exec', '/usr/bin/wslpath', '-a', '-u', r'C:\example'])
+        self.assertEqual(calls[1].args[0], ['mars.exe', '--version'])
+        self.assertEqual(calls[2].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--exec', 'mars', '--version'])
+        self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT,
+            'mars-wsl-run', '/mnt/q/custom repo', 'mars', '--state-dir', state] + arguments)
+        for call in calls:
+            self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertEqual(call.kwargs['creationflags'], 0x08000000)
+            self.assertFalse(call.kwargs.get('shell', False))
+
     def test_windows_translation_and_structured_9p_warning(self):
         code, _, warnings = self.cli(repo=r'C:\projects\example')
         self.assertEqual(code, 0)

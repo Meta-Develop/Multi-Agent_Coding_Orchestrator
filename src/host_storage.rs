@@ -525,6 +525,9 @@ fn permission_status(p: &DrvfsPermissions) -> Status {
     }
 }
 fn budget(blocks: u64, free: u64, available: u64, fragment: u64) -> RootBudget {
+    if blocks == 0 || fragment == 0 || free > blocks || available > free {
+        return budget_error("statvfs reported invalid block ordering or zero sizes");
+    }
     let values = blocks
         .checked_mul(fragment)
         .zip(
@@ -585,7 +588,9 @@ fn statvfs_budget(stat: &libc::statvfs) -> RootBudget {
     }
 }
 fn budget_status(wsl: bool, b: &RootBudget) -> Status {
-    if wsl && (b.error.is_some() || b.exceeds_budget == Some(true)) {
+    // The public exceeds_budget field retains its literal `>` meaning.
+    // WSL's policy is stricter: usage must remain below the limit.
+    if wsl && (b.error.is_some() || b.used_bytes.is_none_or(|used| used >= b.budget_bytes)) {
         Status::Warn
     } else {
         Status::Pass
@@ -1455,7 +1460,7 @@ fn inspect(
         "place authoritative control state on a native Linux filesystem",
     ));
     checks.push(check(STORAGE_IDS[5], Status::Warn, if !permissions.mounts.is_empty() { "DrvFs: renameat2 RENAME_NOREPLACE/RENAME_EXCHANGE and O_TMPFILE unverified/unsupported without explicit live qualification; no files probed" } else { "renameat2 RENAME_NOREPLACE/RENAME_EXCHANGE and O_TMPFILE semantics were not probed in read-only doctor mode" }, "qualify filesystem semantics separately"));
-    checks.push(check(STORAGE_IDS[6], budget_status(wsl, &root_budget), &if wsl { format!("stateless WSL root budget: 5 GiB ({} bytes); used_bytes={:?}; total_bytes={:?}; available_bytes={:?}; exceeds_budget={:?}; error={:?}", BUDGET_BYTES, root_budget.used_bytes, root_budget.total_bytes, root_budget.available_bytes, root_budget.exceeds_budget, root_budget.error) } else { "not checked: host is not WSL".to_owned() }, "reduce WSL root usage to the 5 GiB stateless budget"));
+    checks.push(check(STORAGE_IDS[6], budget_status(wsl, &root_budget), &if wsl { format!("stateless WSL root budget: required used_bytes < {} (5 GiB); used_bytes={:?}; total_bytes={:?}; available_bytes={:?}; exceeds_budget={:?}; error={:?}", BUDGET_BYTES, root_budget.used_bytes, root_budget.total_bytes, root_budget.available_bytes, root_budget.exceeds_budget, root_budget.error) } else { "not checked: host is not WSL".to_owned() }, "reduce WSL root usage below the 5 GiB stateless budget"));
     let invalid_target = target_value.as_ref().is_some_and(|p| {
         p.is_empty() || p.as_encoded_bytes().contains(&0) || foreign_path(&p.to_string_lossy())
     });
@@ -1972,13 +1977,26 @@ mod tests {
     }
     #[test]
     fn host_storage_budget_exact_boundary_and_overflow() {
+        let below = budget(BUDGET_BYTES - 1, 0, 0, 1);
         let at = budget(BUDGET_BYTES, 0, 0, 1);
         let over = budget(BUDGET_BYTES + 1, 0, 0, 1);
         assert_eq!(at.budget_bytes, 5_368_709_120);
         assert_eq!(at.used_bytes, Some(BUDGET_BYTES));
-        assert_eq!(budget_status(true, &at), Status::Pass);
+        assert_eq!(budget_status(true, &below), Status::Pass);
+        assert_eq!(budget_status(true, &at), Status::Warn);
         assert_eq!(budget_status(true, &over), Status::Warn);
+        assert_eq!(below.exceeds_budget, Some(false));
+        assert_eq!(at.exceeds_budget, Some(false));
+        assert_eq!(over.exceeds_budget, Some(true));
+        assert_eq!(serde_json::to_value(&at).unwrap()["exceeds_budget"], false);
+        assert_eq!(budget_status(false, &below), Status::Pass);
+        assert_eq!(budget_status(false, &at), Status::Pass);
         assert_eq!(budget_status(false, &over), Status::Pass);
+        let mut unknown = at.clone();
+        unknown.used_bytes = None;
+        unknown.exceeds_budget = None;
+        assert_eq!(budget_status(true, &unknown), Status::Warn);
+        assert_eq!(budget_status(false, &unknown), Status::Pass);
         let free = budget(BUDGET_BYTES * 2, BUDGET_BYTES, 1, 1);
         assert_eq!(free.used_bytes, Some(BUDGET_BYTES));
         assert_eq!(free.available_bytes, Some(1));
@@ -1986,10 +2004,15 @@ mod tests {
             budget(u64::MAX, 0, 0, 2),
             budget(1, 2, 0, 1),
             budget(1, 0, u64::MAX, 2),
+            budget(10, 4, 5, 1),
+            budget(10, 4, 3, 0),
+            budget(0, 0, 0, 1),
         ] {
             assert!(b.error.is_some());
             assert_eq!(b.used_bytes, None);
+            assert_eq!(b.exceeds_budget, None);
             assert_eq!(budget_status(true, &b), Status::Warn);
+            assert_eq!(budget_status(false, &b), Status::Pass);
         }
     }
     #[test]
@@ -2012,9 +2035,16 @@ mod tests {
         assert_eq!(statvfs_budget(&stat).total_bytes, Some(40960));
         stat.f_frsize = 512;
         assert_eq!(statvfs_budget(&stat).total_bytes, Some(5120));
+        stat.f_bavail = 3;
+        assert!(statvfs_budget(&stat).error.is_some());
+        stat.f_bavail = 1;
+        stat.f_bfree = 11;
+        assert!(statvfs_budget(&stat).error.is_some());
+        stat.f_bfree = 2;
         stat.f_frsize = 0;
         stat.f_bsize = 0;
         assert!(statvfs_budget(&stat).total_bytes.is_none());
+        assert_eq!(budget_status(true, &statvfs_budget(&stat)), Status::Warn);
     }
     #[test]
     fn host_storage_incomplete_totals_are_null_even_with_observed_bytes() {
@@ -2497,6 +2527,19 @@ mod tests {
             Ok(vec![mount("ext4", "rw"), native("ext4", "rw")]),
             true,
             None,
+        );
+        assert_eq!(root_output.checks[6].status, Status::Warn);
+        assert!(root_output.checks[6]
+            .reason
+            .contains("required used_bytes < 5368709120"));
+        assert_eq!(
+            root_output
+                .observations
+                .root_budget
+                .as_ref()
+                .unwrap()
+                .exceeds_budget,
+            Some(false)
         );
         assert_eq!(root_output.checks[9].status, Status::Warn);
         assert_eq!(

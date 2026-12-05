@@ -15,7 +15,7 @@ use coding_agent_manager_lib::providers::launch_lifecycle::{LaunchFinalization, 
 use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
 use crate::external_agent::{
     run_codex_batch_process, run_codex_interactive_process, run_cursor_managed_process,
-    CursorManagedStart, GrokAcpLimits, GrokAcpTurn, ValidatedCodexAuth,
+    CursorManagedStart, GrokAcpLimits, GrokAcpTurn, ProtectedWorktreeControls, ValidatedCodexAuth,
 };
 use crate::process_runner::{
     with_unproven_start_gate_wait_for_test, ContainmentPolicy, EnvironmentMode,
@@ -97,11 +97,18 @@ fn codex_gate(interactive: bool) -> Result<()> {
                     target(root.path()),
                     &cancellation,
                     Some(&auth),
+                    &ProtectedWorktreeControls::default(),
                     |_| -> Result<(), String> { panic!("refused target reached its protocol") },
                 )
                 .map(|_| ())
             } else {
-                run_codex_batch_process(target(root.path()), &cancellation, Some(&auth)).map(|_| ())
+                run_codex_batch_process(
+                    target(root.path()),
+                    &cancellation,
+                    Some(&auth),
+                    &ProtectedWorktreeControls::default(),
+                )
+                .map(|_| ())
             }
         };
         let error = crate::process_runner::start_gate_fixture_tests::with_paused_child(|| {
@@ -189,6 +196,7 @@ fn cursor_parent_gate_refusal_releases_reaped_custody_and_retains_unproven_wait(
                     assigned_paths: Vec::new(),
                     deadline: Instant::now() + Duration::from_secs(60),
                     parent: &mut parent,
+                    controls: &ProtectedWorktreeControls::default(),
                 },
                 &turn,
                 limits,

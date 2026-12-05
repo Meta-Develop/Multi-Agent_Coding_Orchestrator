@@ -1715,13 +1715,16 @@ impl ArtifactRunWriter {
 impl ArtifactRunReader {
     pub fn open(repo: impl AsRef<Path>, family: RunArtifactFamily, run_id: &RunId) -> Result<Self> {
         let repository = discover_artifact_repository(repo.as_ref())?;
-        artifact_context(&repository, false)?;
+        let _context = artifact_context(&repository, false)?;
         let run_root = open_existing_run_root(&repository, family)?;
         ensure_private_directory(run_root.path())?;
         let reserved = run_root.bind_existing_direct_child_directory(run_id.as_str())?;
         let run = SafeRoot::open_existing(reserved.path())?;
         ensure_private_directory(run.path())?;
         let control = open_artifact_control(&repository, family, run_id.as_str(), false)?;
+        if control.is_none() && external_artifact_selection(&repository)? {
+            bail!("external artifact control placement is absent; refusing payload authority fallback");
+        }
         let marker_root = control.as_ref().map_or(&run, |control| &control.run);
         if !marker_root.direct_child_exists(FINALIZATION_MARKER)? {
             bail!(
@@ -1883,6 +1886,32 @@ pub fn run_dir(repo: &Path, family: RunArtifactFamily, run_id: &RunId) -> PathBu
 
 pub fn final_report_path(repo: &Path, family: RunArtifactFamily, run_id: &RunId) -> PathBuf {
     run_dir(repo, family, run_id).join(family.final_report_relative_path())
+}
+
+/// Existing-only marker selection shared by run/status/collect. External mode
+/// never consults a payload marker or initializes an absent control namespace.
+pub(crate) fn finalization_marker_present(
+    repo: &Path,
+    family: RunArtifactFamily,
+    run_id: &RunId,
+) -> Result<bool> {
+    let repository = discover_artifact_repository(repo)?;
+    let _context = artifact_context(&repository, false)?;
+    if let Some(control) = open_artifact_control(&repository, family, run_id.as_str(), false)? {
+        control.placement()?;
+        return control.run.direct_child_exists(FINALIZATION_MARKER);
+    }
+    if external_artifact_selection(&repository)? {
+        return Ok(false);
+    }
+    let Some(root) = open_optional_run_root(&repository, family)? else {
+        return Ok(false);
+    };
+    if !root.direct_child_exists(run_id.as_str())? {
+        return Ok(false);
+    }
+    let run = SafeRoot::open_existing(root.direct_child(run_id.as_str())?)?;
+    run.direct_child_exists(FINALIZATION_MARKER)
 }
 
 pub fn ensure_run_dir_available(

@@ -263,7 +263,6 @@ fn readonly_probe_plan_uses_no_shell_profiles_setup_login_or_mutation() {
         "--shutdown",
         "--terminate",
         "loginctl",
-        "auth.json",
         "write_text",
         "mkdir",
         "systemctl start",
@@ -272,6 +271,9 @@ fn readonly_probe_plan_uses_no_shell_profiles_setup_login_or_mutation() {
     }
     assert!(GUEST_READ_ONLY.contains("open(path, 'r')"));
     assert!(GUEST_READ_ONLY.contains("stdin=subprocess.DEVNULL"));
+    // Credential names may appear in the metadata inventory exclusion list;
+    // the virtual filesystem regression verifies they are never statted/read.
+    assert!(GUEST_READ_ONLY.contains("'auth.json', 'credentials', 'credentials.json'"));
     // Inspect the native transport without ever executing it, on every target.
     let native = include_str!("native.rs");
     assert!(native.contains(".creation_flags(CREATE_NO_WINDOW)"));

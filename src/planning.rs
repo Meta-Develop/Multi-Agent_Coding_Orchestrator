@@ -2796,6 +2796,12 @@ fn merge_assignment_proposals(
     }
 }
 
+/// Validate only the core text grammar and bounds. This deliberately has no
+/// repository argument, inventory/status, runtime, store or provider access.
+pub(crate) fn validate_task_spec_input(title: &str, body: &str) -> Result<()> {
+    task_spec_fragments(title, body).map(|_| ())
+}
+
 fn task_spec_fragments(title: &str, body: &str) -> Result<Vec<TaskSpecFragment>> {
     let total_bytes = title
         .len()
@@ -3708,6 +3714,32 @@ mod tests {
     use super::*;
     use crate::llm::{FakeOutcome, FakeProvider, ProviderError};
     use std::fs;
+
+    #[test]
+    fn pure_task_input_validation_uses_exact_fragment_rules_without_repository_access() {
+        for (index, (title, body)) in [
+            ("", "".to_string()),
+            ("", " \t\r\n\u{2003}".to_string()),
+            ("", "##\n# \n".to_string()),
+            ("", "x".repeat(TASK_SPEC_MAX_FRAGMENT_BYTES + 1)),
+            ("", "- scope\n".repeat(TASK_SPEC_MAX_FRAGMENTS + 1)),
+            ("", "x".repeat(TASK_SPEC_MAX_TOTAL_BYTES + 1)),
+            ("a valid title", "a valid body".to_string()),
+            ("", "  Review source.rs without edits.\n".to_string()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(validate_task_spec_input(title, &body).is_ok(), index >= 6);
+            assert_eq!(
+                validate_task_spec_input(title, &body).map_err(|error| error.to_string()),
+                task_spec_fragments(title, &body)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        assert!(validate_task_spec_input("", "Review source.rs").is_ok());
+    }
 
     const CONTENTION_RESILIENT_INVENTORY_DURATION: Duration = Duration::from_secs(600);
 

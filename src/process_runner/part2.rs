@@ -1282,6 +1282,7 @@ fn cleanup_process_tree_backend(
 #[cfg(target_os = "linux")]
 struct ResolvedSystemdSandbox {
     git_metadata_projections: Vec<git_metadata_projection::GitMetadataProjection>,
+    writable_private_git_projections: Vec<WritablePrivateGitProjection>,
     public_system_aliases: Vec<public_system_paths::VerifiedUsrMergeAlias>,
     read_only_input_snapshots: Vec<input_snapshot::MountedInputSnapshot>,
     kind: SideEffectConfinementProfileKind,
@@ -1349,6 +1350,10 @@ fn prepared_read_only_filesystem(
         (5, &sandbox.hidden_roots),
     ] {
         path_classes.extend(paths.iter().cloned().map(|path| (class, path)));
+    }
+    for projection in &sandbox.writable_private_git_projections {
+        path_classes.push((6, projection.source().to_path_buf()));
+        path_classes.push((7, projection.target().to_path_buf()));
     }
     let mounts = sandbox
         .mount_checks
@@ -1674,6 +1679,18 @@ impl ResolvedSystemdSandbox {
                 "private unit runtime root overlaps an inaccessible sandbox root",
             ));
         }
+        if self
+            .writable_private_git_projections
+            .iter()
+            .any(|projection| {
+                writable_git_projection::overlaps(root, projection.source())
+                    || writable_git_projection::overlaps(root, projection.target())
+            })
+        {
+            return Err(io::Error::other(
+                "unit runtime overlaps a private Git projection",
+            ));
+        }
         for capability in &self.external_managed_read_only_file_capabilities {
             let Some(target) = capability.private_home_target(root) else {
                 continue;
@@ -1713,6 +1730,9 @@ impl ResolvedSystemdSandbox {
         use std::os::unix::fs::MetadataExt;
 
         for projection in &self.git_metadata_projections {
+            projection.verify()?;
+        }
+        for projection in &self.writable_private_git_projections {
             projection.verify()?;
         }
         for snapshot in &self.read_only_input_snapshots {
@@ -1766,6 +1786,11 @@ impl ResolvedSystemdSandbox {
                 .iter()
                 .cloned()
                 .map(|root| (root, true)),
+        );
+        roots.extend(
+            self.writable_private_git_projections
+                .iter()
+                .map(|projection| (projection.source().to_path_buf(), true)),
         );
         roots.sort_by(|left, right| left.0.cmp(&right.0));
         roots.dedup_by(|left, right| {
@@ -1825,6 +1850,11 @@ impl ResolvedSystemdSandbox {
         }
 
         let mut roots = self.visible_read_write_roots.clone();
+        roots.extend(
+            self.writable_private_git_projections
+                .iter()
+                .map(|projection| projection.source().to_path_buf()),
+        );
         roots.sort();
         roots.dedup();
         let mut minimal_roots: Vec<PathBuf> = Vec::new();
@@ -1868,6 +1898,20 @@ impl ResolvedSystemdSandbox {
     }
 
     fn effective_host_path_access(&self, path: &Path) -> io::Result<Option<SandboxMountAccess>> {
+        for projection in &self.writable_private_git_projections {
+            if path.starts_with(projection.source()) {
+                return Ok(Some(
+                    if projection
+                        .fixed_bindings()
+                        .any(|(source, _)| source == path)
+                    {
+                        SandboxMountAccess::ReadOnly
+                    } else {
+                        SandboxMountAccess::ReadWrite
+                    },
+                ));
+            }
+        }
         self.effective_path_access_for_roots(path, self.host_read_only_roots())
     }
 
@@ -1875,6 +1919,20 @@ impl ResolvedSystemdSandbox {
     fn effective_path_access(&self, path: &Path) -> std::io::Result<Option<SandboxMountAccess>> {
         // Namespace layout assertions include private carriers. Host authority
         // checks must instead use effective_host_path_access.
+        for projection in &self.writable_private_git_projections {
+            if path.starts_with(projection.target()) {
+                return Ok(Some(
+                    if projection
+                        .fixed_bindings()
+                        .any(|(_, target)| target == path)
+                    {
+                        SandboxMountAccess::ReadOnly
+                    } else {
+                        SandboxMountAccess::ReadWrite
+                    },
+                ));
+            }
+        }
         self.effective_path_access_for_roots(path, self.visible_read_only_roots.iter())
     }
 
@@ -1952,6 +2010,11 @@ impl ResolvedSystemdSandbox {
 
         let mut protected_roots = self.host_read_only_roots().cloned().collect::<Vec<_>>();
         protected_roots.extend(self.exact_writable_file_parents());
+        protected_roots.extend(
+            self.writable_private_git_projections
+                .iter()
+                .flat_map(|projection| projection.fixed_bindings().map(|(source, _)| source)),
+        );
         if self.workspace_access == WorkspaceAccess::ReadOnly {
             protected_roots.push(self.workspace_root.clone());
         }
@@ -1959,6 +2022,11 @@ impl ResolvedSystemdSandbox {
 
         let mut writable_roots = self.visible_read_write_roots.clone();
         writable_roots.extend(self.writable_artifact_roots.iter().cloned());
+        writable_roots.extend(
+            self.writable_private_git_projections
+                .iter()
+                .map(|projection| projection.source().to_path_buf()),
+        );
         if self.workspace_access == WorkspaceAccess::ReadWrite {
             writable_roots.push(self.workspace_root.clone());
         }
@@ -2504,6 +2572,10 @@ fn verify_sandbox_mount_alias_conflicts(
             .cloned(),
     );
     boundary_paths.extend(sandbox.exact_writable_file_parents());
+    for projection in &sandbox.writable_private_git_projections {
+        boundary_paths.insert(projection.source().to_path_buf());
+        boundary_paths.extend(projection.fixed_bindings().map(|(source, _)| source));
+    }
     for entry in mountinfo {
         if sandbox
             .effective_host_path_access(&entry.mount_point)?
@@ -2533,6 +2605,18 @@ fn verify_sandbox_mount_alias_conflicts(
         .map(|(visible_path, access)| {
             let (device_major, device_minor, backing_path) =
                 sandbox_mount_backing_region(&visible_path, mountinfo)?;
+            // Physical sources participate in alias checks, but hierarchy is
+            // evaluated at the actual child destination (including fixed files).
+            let visible_path = sandbox
+                .writable_private_git_projections
+                .iter()
+                .find_map(|projection| {
+                    visible_path
+                        .strip_prefix(projection.source())
+                        .ok()
+                        .map(|relative| projection.target().join(relative))
+                })
+                .unwrap_or(visible_path);
             Ok(SandboxMountRegion {
                 visible_path,
                 device_major,
@@ -2798,6 +2882,13 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         .iter()
         .map(|root| resolve_hidden_root(root, "hidden root", allow_hidden_regular_files))
         .collect::<std::io::Result<Vec<_>>>()?;
+    // A projected source reappears at a different child path. Preserve the
+    // original masks for collision checks: minimizing an ancestor mask must
+    // not silently discard a protected descendant inside that source.
+    let requested_hidden_roots = hidden_roots
+        .iter()
+        .map(|(root, _)| root.clone())
+        .collect::<Vec<_>>();
     let mut unique_hidden_roots = BTreeMap::<PathBuf, bool>::new();
     for (root, optional) in hidden_roots {
         unique_hidden_roots
@@ -2847,9 +2938,32 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
         &mut visible_read_write_roots,
         &mut visible_read_write_files,
         writable_artifact_roots.iter().cloned().chain(
-            (config.workspace_access == WorkspaceAccess::ReadWrite)
-                .then(|| workspace_root.clone()),
+            (config.workspace_access == WorkspaceAccess::ReadWrite).then(|| workspace_root.clone()),
         ),
+    )?;
+    let writable_private_git_projections = config.writable_private_git_projections.clone();
+    let mut ordinary_projection_boundaries = std::iter::once(workspace_root.clone())
+        .chain(visible_read_only_roots.iter().cloned())
+        .chain(visible_read_only_files.iter().cloned())
+        .chain(visible_read_write_roots.iter().cloned())
+        .chain(visible_read_write_files.iter().cloned())
+        .chain(writable_artifact_roots.iter().cloned())
+        .collect::<Vec<_>>();
+    ordinary_projection_boundaries.extend(
+        config
+            .public_system_aliases
+            .iter()
+            .flat_map(|alias| [alias.source.clone(), alias.target.clone()]),
+    );
+    ordinary_projection_boundaries.extend(
+        gemini_online_read_only_file_bindings
+            .iter()
+            .flat_map(|binding| [binding.source.clone(), binding.target.clone()]),
+    );
+    writable_git_projection::validate_boundaries(
+        &writable_private_git_projections,
+        &requested_hidden_roots,
+        &ordinary_projection_boundaries,
     )?;
     // The private carrier omits these children even if they exist on the host.
     // Their absence is durable because the carrier itself is identity-checked
@@ -3005,6 +3119,9 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
             .ok_or_else(|| io::Error::other("Git metadata projection has no mount check"))?;
         (check.device, check.inode) = (identity.device, identity.inode);
     }
+    for projection in &writable_private_git_projections {
+        mount_checks.extend(projection.mount_checks()?);
+    }
     for alias in &public_system_aliases {
         let identity = capture_sandbox_path_identity(&alias.source)?;
         mount_checks.push(SandboxMountCheck {
@@ -3072,6 +3189,7 @@ fn resolve_systemd_sandbox(spec: &ProcessSpec) -> std::io::Result<Option<Resolve
     }
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections,
+        writable_private_git_projections,
         public_system_aliases,
         read_only_input_snapshots,
         kind: spec.side_effects.kind(),
@@ -3821,6 +3939,28 @@ fn apply_systemd_sandbox_properties(
                 ));
         }
     }
+    for projection in &sandbox.writable_private_git_projections {
+        command
+            .arg(systemd_path_binding_property(
+                "BindPaths=",
+                projection.source(),
+                projection.target(),
+            ))
+            .arg(systemd_path_property(
+                "ReadWritePaths=",
+                projection.target(),
+                false,
+            ));
+        for (source, target) in projection.fixed_bindings() {
+            command
+                .arg(systemd_path_binding_property(
+                    "BindReadOnlyPaths=",
+                    &source,
+                    &target,
+                ))
+                .arg(systemd_path_property("ReadOnlyPaths=", &target, false));
+        }
+    }
     for root in &sandbox.writable_artifact_roots {
         command
             .arg(systemd_path_property("BindPaths=", root, false))
@@ -4040,6 +4180,32 @@ fn verify_systemd_sandbox_properties(
             &parent,
         )?;
     }
+    for projection in &sandbox.writable_private_git_projections {
+        require_property_path_binding(
+            "BindPaths",
+            property_value(properties, "BindPaths")?,
+            projection.source(),
+            projection.target(),
+        )?;
+        require_property_path(
+            "ReadWritePaths",
+            property_value(properties, "ReadWritePaths")?,
+            projection.target(),
+        )?;
+        for (source, target) in projection.fixed_bindings() {
+            require_property_path_binding(
+                "BindReadOnlyPaths",
+                property_value(properties, "BindReadOnlyPaths")?,
+                &source,
+                &target,
+            )?;
+            require_property_path(
+                "ReadOnlyPaths",
+                property_value(properties, "ReadOnlyPaths")?,
+                &target,
+            )?;
+        }
+    }
     for root in &sandbox.writable_artifact_roots {
         require_property_path("BindPaths", property_value(properties, "BindPaths")?, root)?;
         require_property_path(
@@ -4066,6 +4232,7 @@ fn verify_exact_systemd_path_properties(
             | SideEffectConfinementProfileKind::ExternalGrok
             | SideEffectConfinementProfileKind::ExternalCursor
     ) && !sandbox.isolated_host_view
+        && sandbox.writable_private_git_projections.is_empty()
     {
         return Ok(());
     }
@@ -4159,6 +4326,17 @@ fn verify_exact_systemd_path_properties(
                 sandbox.workspace_root.clone(),
                 sandbox.workspace_root.clone(),
             ));
+        }
+    }
+    for projection in &sandbox.writable_private_git_projections {
+        read_write.insert(projection.target().to_path_buf());
+        read_write_bindings.insert((
+            projection.source().to_path_buf(),
+            projection.target().to_path_buf(),
+        ));
+        for (source, target) in projection.fixed_bindings() {
+            read_only.insert(target.clone());
+            read_only_bindings.insert((source, target));
         }
     }
     read_write.insert(runtime_dir.to_path_buf());
@@ -4535,7 +4713,8 @@ fn verify_sandbox_mount_report(path: &Path, checks: &[SandboxMountCheck]) -> std
             SandboxMountAccess::Inaccessible => continue,
             SandboxMountAccess::IsolatedRoot => continue,
         };
-        if !options.contains(&expected) {
+        let opposite = if expected == "ro" { "rw" } else { "ro" };
+        if !options.contains(&expected) || options.contains(&opposite) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(

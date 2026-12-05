@@ -115,7 +115,8 @@ fn fresh_external_queries_return_empty_without_initializing_any_state() -> Resul
         let worktrees = WorktreeManager::new(fixture.path());
         assert!(worktrees.query_list()?.is_empty());
         assert!(worktrees.pending_operations()?.is_empty());
-        assert!(worktrees.list().is_err());
+        // The mutating lifecycle API `list` may establish separated control
+        // state; CLI/read-only callers deliberately use `query_list` above.
         assert_eq!(inventory(fixture.temp.path())?, before);
         assert!(RepositoryStateContext::open_existing(&fixture.repo, None)?.is_none());
         Ok(())

@@ -224,6 +224,7 @@ pub(super) fn run(
     mut spec: ProcessSpec,
     cancellation: &ProcessCancellation,
     requires_change: bool,
+    controls: &ProtectedWorktreeControls,
 ) -> Result<BatchCapture, ProcessRunError> {
     if spec.timeout.is_none_or(|timeout| timeout.is_zero()) {
         return Err(ProcessRunError::IoSetup {
@@ -241,13 +242,14 @@ pub(super) fn run(
         ..Guard::default()
     };
     let mut final_bytes = None;
-    let mut interactive = run_process_interactive(spec, cancellation, |session| {
-        let result = interact(session, &mut guard);
-        if let Ok(bytes) = &result {
-            final_bytes = Some(bytes.clone());
-        }
-        result.map(|_| ())
-    })?;
+    let mut interactive =
+        run_codex_interactive_process(spec, cancellation, None, controls, |session| {
+            let result = interact(session, &mut guard);
+            if let Ok(bytes) = &result {
+                final_bytes = Some(bytes.clone());
+            }
+            result.map(|_| ())
+        })?;
     if let Err(error) = interactive.interaction {
         interactive.process.process_error =
             append_external_error(interactive.process.process_error.take(), Some(error));
@@ -290,8 +292,13 @@ mod tests {
                 1024,
             )
             .with_timeout(timeout);
-            let error = run(spec, &ProcessCancellation::new(), true)
-                .expect_err("continuation without a deadline must be refused");
+            let error = run(
+                spec,
+                &ProcessCancellation::new(),
+                true,
+                &ProtectedWorktreeControls::default(),
+            )
+            .expect_err("continuation without a deadline must be refused");
             assert!(matches!(error, ProcessRunError::IoSetup { .. }));
             assert!(error.to_string().contains("nonzero operation timeout"));
         }

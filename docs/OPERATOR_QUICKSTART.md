@@ -57,7 +57,8 @@ FAIL rows make the command fail. Linux-only observations on other platforms
 are WARN with `verify separately`.
 
 The stateless WSL root budget compares **used bytes** from `statvfs("/")` against
-5 GiB (5,368,709,120 bytes); exceeding it warns. Native Linux skips this budget
+5 GiB (5,368,709,120 bytes); exceeding it warns. Keep usage strictly below this
+limit; equality leaves no policy headroom. Native Linux skips this budget
 policy. Residue inventory walks held directory descriptors without following
 symlinks, including configured build targets, with a shared 4,096-entry,
 six-level depth cap. Incomplete scans report WARN and `total_bytes: null`
@@ -180,8 +181,14 @@ establishes native macOS `--ssh-trust` binding.
 
 ## Stateless WSL2 Storage Policy (< 5 GiB)
 
-Keep the distro root VHD below 5 GiB: it holds only the OS, toolchains, `mars`,
-and runtime login state. Keep canonical repositories, managed worktrees, bulk
+Keep the distro root's **used bytes** below 5 GiB: it holds the OS, toolchains,
+`mars`, runtime login state, and only the small persistent Linux control-state
+exception permitted by #1144 when separately mounted state is unavailable.
+That exception still counts toward the root budget, needs the retention policy
+below, and must pass the same Linux filesystem/UID/mode checks; it is not a
+license for repository copies, build trees, or bulk logs. Prefer separately
+mounted persistent state so its growth cannot consume the OS budget.
+Keep canonical repositories, managed worktrees, bulk
 temporary files/logs, and payload artifacts on Windows NVMe through
 `/mnt/<drive>`. Place ordinary Cargo targets there too. Monitor both root usage
 and the host VHD's allocated size: deleting guest files does not automatically
@@ -201,8 +208,10 @@ Arrange any required WSL configuration restart separately after stopping work.
 These options do not establish the required systemd user session.
 
 Persistent Linux repository control state is a separate storage scope. Put
-`state_root` on an owner-private persistent **Linux filesystem** mounted outside
-the distro root (for example `/srv/mars-state` on dedicated persistent storage).
+`state_root` (machine-global claims/retention) and `repository_state_root`
+(repository control stores) on owner-private persistent **Linux filesystem**
+directories, preferably outside the distro root (for example separate directories
+on a dedicated persistent mount at `/srv/mars-state`).
 Verify that mount before creating state or launching work, including after every
 reboot; an empty underlying directory is not the intended persistent volume.
 Retain active runs, unresolved claims, effect WALs, migration records, and their
@@ -213,6 +222,160 @@ sockets, and staging, and disappears with the runtime session. Neither that
 directory nor the disposable Cargo disk below can hold persistent control state.
 Windows payload artifacts have their own project retention policy and must not
 be mistaken for the Linux control state that tracks them.
+
+### External repository-state contract and retention
+
+The version-1 machine-global config accepts optional `repository_state_root`
+alongside `state_root` and `roots`. These have distinct purposes: `state_root`
+retains machine-global claims and retention journals; `repository_state_root`
+selects authenticated repository/worktree control namespaces; a declared
+runtime `roots` entry selected by `--machine-global-runtime-root-id` remains
+inside `/run/user/<uid>`. Active runs, checkpoints, locks, claims, registration
+keys, migration records, finalization authority and effect WAL belong on
+persistent Linux storage. Transient IPC/sockets/staging belong under the trusted
+runtime directory. Do not substitute DrvFs, tmpfs, or disposable Cargo storage
+for either persistent state root.
+
+Both persistent directories must already exist with canonical, symlink-free
+paths, current-user ownership and mode `0700`. Keep config mode `0600` and its
+exact established bytes. Linux mount identity, `openat2`, ownership, mode and
+atomic state checks remain fail-closed. DrvFs source/worktrees still require
+`metadata,umask=077`; state relocation does not relax source admission. There
+is no weaker-filesystem fallback, automatic migration, or fallback to
+`.git/maco/state` after external selection. Do not erase a binding to change roots.
+
+MARS's global `--state-dir` is an **exact selector** for the trusted config's
+`repository_state_root`, not a directory-creation or arbitrary path override.
+It differs from the Python workbench service's state directory. For example,
+an explicitly external domain can use this config (replace `UID` literally):
+
+```json
+{
+  "version": 1,
+  "state_root": "/srv/mars-state/maco",
+  "repository_state_root": "/srv/mars-state/repositories",
+  "roots": [
+    {
+      "id": "runtime",
+      "path": "/run/user/UID/maco-e2e/runtime",
+      "protected_paths": [],
+      "quarantine_grace_seconds": 86400
+    }
+  ]
+}
+```
+
+Establish this once at the exact trusted config path; retain those bytes and
+recreate only the transient runtime directory after session loss. Do not replace
+an existing domain's config with this example. After establishing that config,
+this Windows launcher plan
+forwards the selector before the MARS subcommand:
+
+```powershell
+$external = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example', '--state-dir', '/srv/mars-state/repositories')
+python scripts/mars-wsl-run.py @external --plan -- supervise run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
+```
+
+The wrapper's selector occurs once **before its `--` separator**. Explicit
+machine-global config/runtime-root flags occur together after the separator.
+The plan creates nothing and proves neither mount presence nor authority.
+Execution rechecks version parity and Linux admission. The external-state
+private Git/writable-worker projection is still incomplete: external binding
+does **not** qualify writable provider execution. Only migrated control/artifact
+operations and permitted read-only supervisor paths may be used; unsupported
+paths remain refused. Keep the config and migration records for recovery.
+
+Retain resolved run evidence for **at least 30 days (2,592,000 seconds) after
+resolution**. Retain active or unresolved runs/claims, effect WAL, recovery and
+migration records, registration keys and authoritative bindings regardless of
+age. Never use manual `rm`, a scratch-disk discard, or root-budget pressure as
+state pruning. There is no general CLI that ages out all external control state;
+records without a supported lifecycle prune remain retained indefinitely.
+
+The supported run-artifact prune interface is family-scoped, for example:
+
+```bash
+mars supervise artifacts prune --repo /mnt/c/projects/example \
+  --keep 10 --max-age-seconds 2592000 --dry-run --json
+```
+
+It supports `--keep` (default 10), `--max-age-seconds`, `--max-total-bytes`, and
+`--unfinalized-grace-seconds` (default 604800). These are reclamation limits,
+not a 30-day minimum: count/byte limits can select younger runs, and age uses
+artifact age rather than the time an operator resolved a claim. Inspect every
+dry-run candidate against the resolution date before omitting `--dry-run`.
+Do not apply count/byte pressure to evidence inside that retention window.
+Writer leases and finalization checks do not grant permission to delete
+unresolved claims/WAL. Leave `--reclaim-unverifiable` and
+`--acknowledge-external-writers-stopped` unset while state or writers are
+uncertain; grace expiry is not proof of resolution. Artifact pruning does not
+purge the persistent registration domain or machine-global claim/WAL history.
+
+### Reproducible Option A / A' measurement
+
+Run `scripts/mars-wsl-benchmark.py` with Python 3.9+ inside Linux/WSL. Supply two
+existing, caller-owned mode-`0700` benchmark parents **outside every repository**:
+one on Windows DrvFs/9p, the other on a separately mounted ext4 filesystem.
+An ext4 directory in the distro root is refused. Use an approved disposable
+scratch mount for the ext4 parent; do not benchmark inside persistent control
+state. Verify its recorded UUID and acquire a job sentinel under the scratch VHD
+operation lease described below; release that acquired operation lease and retain
+the job sentinel for the script's entire lifetime. The benchmark neither acquires
+those leases nor attaches, formats, remounts or discards storage.
+
+After independently preparing those empty private parents and the lease, use
+literal paths for your own mount and report location:
+
+```bash
+python3 /mnt/c/projects/MACO/scripts/mars-wsl-benchmark.py \
+  --drvfs-parent /mnt/d/benchmarks/mars-private \
+  --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
+  --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25
+# Review the offline JSON plan, then repeat with --execute:
+python3 /mnt/c/projects/MACO/scripts/mars-wsl-benchmark.py \
+  --drvfs-parent /mnt/d/benchmarks/mars-private \
+  --ext4-parent /mnt/wsl/mars-cargo-UUID/benchmark-private \
+  --files 256 --samples 5 --min-ratio 2 --min-saved-seconds 0.25 \
+  --execute > /mnt/d/benchmarks/report-UNIQUE.json
+```
+
+Choose a new report filename; use the shell's noclobber mode (`set -C`) to
+prevent overwriting prior evidence. Planning performs no filesystem probes.
+Execution reads at most 4 MiB of mountinfo (with a one-byte overflow check),
+rejects malformed records or records over 4096 bytes, duplicate mount IDs and
+ambiguous mountpoint matches, and rechecks mount/held-parent identities per sample.
+Options from both columns,
+including 9p semicolon parameters, are evaluated together for writable readiness:
+`drvfs`, or `9p` with the exact `aname=drvfs` token, exactly one `metadata` and
+one valid octal `umask` equal to `077`. Duplicate masks, even equivalent ones,
+`nometadata`, any `fmask`/`dmask` overrides, and read-only/conflicting flags
+are refused before creating a benchmark tree. It alternates target order,
+times create/stat/delete of 128-byte files separately,
+and reports every sample plus medians in JSON. Bounds are 1..4096 files and
+3..15 samples per target (defaults 256 and 5). Each sample uses an exclusively
+created unique private tree; cleanup checks exact directory/file identities,
+never follows symlinks or recursively removes unknown children, and leaves
+uncertain replacements for inspection. After an interruption, inspect any
+remaining exact tree; do not run prefix/glob cleanup. No canonical repository
+is cloned, moved or edited, and no other job, cache or mount is changed. Timings
+include the script's per-file identity bookkeeping and deletion checks.
+
+The configurable default A' **candidate** trigger is both a median total
+DrvFs/ext4 ratio of at least **2.0** and median savings of at least **0.25 s per
+sample**; otherwise the report retains Option A. A zero ext4 median produces
+an unknown ratio and does not trigger. This is a measured local criterion, not
+a promised speedup or product-wide threshold. Retain raw JSON, mount labels,
+sample counts and the selected thresholds. Repeat under comparable idle load
+if scheduling/cache noise affects the choice. The script does not flush caches
+or `fsync`, so it measures cached metadata throughput, not durability.
+
+Cargo builds are deliberately not automated: running a project's build scripts
+would introduce unrelated execution and shared-cache/config writes. Confirm a
+representative bounded Cargo workload separately in an authorized isolated job,
+with pinned toolchain/inputs and unique targets, before selecting A' for build
+throughput. Metadata timing alone does not prove Cargo benefit, kernel security
+checks, provider readiness or live WSL qualification. No live timing results
+are shipped with these commands.
 
 ### Optional Option A': disposable Cargo scratch VHD
 
@@ -366,8 +529,9 @@ The guest must already be running systemd with `user@<uid>.service`; the
 automount stanza above does not enable it.
 
 Reviewed `machine-global.json` (version 1).
-`state_root` and the runtime root are distinct owner-private `0700`
-directories. Verify the persistent Linux mount at `/srv/mars-state` first.
+`state_root`, optional `repository_state_root`, and the runtime root are distinct
+owner-private `0700` directories. Verify the persistent Linux mount at
+`/srv/mars-state` first.
 The runtime root is a canonical directory inside `/run/user/<uid>`.
 The config file is mode `0600`.
 
@@ -391,6 +555,9 @@ install -d -m 0700 "$base" \
   ]
 }
 ```
+This legacy repository-state example leaves `repository_state_root` unset.
+The external variant and its current writable-execution limits are documented
+above; adding that field to an established domain is not an implicit migration.
 For a new shared state domain, write this object once to `$base/machine-global.json`.
 Keep an exact persistent copy with the established Linux control state so it
 can be restored after the transient runtime directory disappears.

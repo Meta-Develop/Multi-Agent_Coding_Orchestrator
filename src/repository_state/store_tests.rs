@@ -1060,12 +1060,227 @@ fn migrated_cli_commands_use_external_stores_and_keep_execution_gated() -> Resul
         );
         assert_eq!(inventory(fixture.temp.path())?, before);
         let before = inventory(fixture.temp.path())?;
-        let error = run_cli(&fixture, &["supervise", "status", "run"])
-            .expect_err("execution remains gated");
-        assert!(error.to_string().contains("unsupported until"));
+        run_cli(&fixture, &["supervise", "status", "run"])?;
         assert_eq!(inventory(fixture.temp.path())?, before);
         assert!(!fixture.path().join(".maco").exists());
         assert!(!fixture.repo.commondir().join("maco").exists());
         Ok(())
     })
+}
+
+#[test]
+fn supervisor_control_permission_preserves_the_private_git_gate_and_root_pins() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        let before = inventory(fixture.temp.path())?;
+        inspect_supervisor_plan_state(&fixture.repo, false)?;
+        assert!(inspect_supervisor_plan_state(&fixture.repo, true).is_err());
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        let context = establish_supervisor_state(&fixture.repo, Some(&fixture.selection))?;
+        context.require_supervisor_runtime(false)?;
+        assert!(context.require_supervisor_runtime(true).is_err());
+        assert!(
+            context.require_runtime().is_err(),
+            "private Git projection stays gated"
+        );
+        assert!(require_supervisor_runtime_binding(&context, None).is_err());
+        let wrong = crate::machine_global::MachineGlobalRetentionBinding {
+            config: fixture.temp.path().join("another.json"),
+            root_id: "runtime".to_string(),
+            owner: "test".to_string(),
+            correction_correlation_id: "test".to_string(),
+        };
+        assert!(require_supervisor_runtime_binding(&context, Some(&wrong)).is_err());
+        assert!(!fixture.repo.commondir().join("maco/state").exists());
+        let root = fixture.selection.root().context("state root")?;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+        assert!(context.require_supervisor_runtime(false).is_err());
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        context.require_supervisor_runtime(false)?;
+        {
+            let _fault = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS);
+            assert!(context.require_supervisor_runtime(false).is_err());
+        }
+        context.require_supervisor_runtime(false)?;
+        let metadata = fs::metadata(root)?;
+        assert!(
+            validate_private_unix_metadata(&metadata, true, metadata.uid().wrapping_add(1))
+                .is_err()
+        );
+        let retained = fixture.temp.path().join("retained-control");
+        fs::rename(root, &retained)?;
+        std::os::unix::fs::symlink(&retained, root)?;
+        assert!(context.require_supervisor_runtime(false).is_err());
+        assert!(RepositoryStateContext::open_existing(&fixture.repo, None).is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn external_control_cannot_be_nested_in_the_canonical_repository() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    let nested = SafeRoot::open_or_create(fixture.path().join("private-control"))?;
+    let mut config: MachineGlobalConfig = serde_json::from_slice(&fs::read(&fixture.config)?)?;
+    config.repository_state_root = Some(nested.path().to_path_buf());
+    fs::write(&fixture.config, serde_json::to_vec(&config)?)?;
+    let selection = RepositoryStateSelection::load(&fixture.config)?
+        .with_test_registry(fixture.temp.path().join("registrations"));
+    let before = inventory(fixture.temp.path())?;
+    assert!(establish_supervisor_state(&fixture.repo, Some(&selection)).is_err());
+    assert_eq!(inventory(fixture.temp.path())?, before);
+    assert!(!fixture.temp.path().join("registrations").exists());
+    assert!(!fixture.repo.commondir().join("maco/state").exists());
+    Ok(())
+}
+
+#[test]
+fn supervisor_state_dir_mismatch_is_refused_before_any_state_writes() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        let before = inventory(fixture.temp.path())?;
+        let argv = vec![
+            std::ffi::OsString::from("maco"),
+            "supervise".into(),
+            "run".into(),
+            "--literal-goal".into(),
+            "review source.rs".into(),
+            "--repo".into(),
+            fixture.path().as_os_str().to_owned(),
+            "--machine-global-config".into(),
+            fixture.config.as_os_str().to_owned(),
+            "--machine-global-runtime-root-id".into(),
+            "runtime".into(),
+            "--state-dir".into(),
+            fixture.temp.path().join("unregistered").into_os_string(),
+        ];
+        let error = crate::cli::Cli::try_parse_from(argv)?
+            .run()
+            .expect_err("root mismatch");
+        assert!(error.to_string().contains("must exactly match"));
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn managed_registry_control_initialization_uses_only_the_external_namespace() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    // Give the lifecycle reader a normal committed source repository.
+    let _linked = fixture.linked()?;
+    fixture.run(|| -> Result<()> {
+        let manager = crate::worktree::WorktreeManager::new(fixture.path());
+        manager.list()?;
+        let context = RepositoryStateContext::open_existing(&fixture.repo, None)?
+            .context("external registry context")?;
+        assert!(context
+            .shared_state_path()
+            .join("managed_worktrees.lock")
+            .is_file());
+        assert!(!fixture.repo.commondir().join("maco/state").exists());
+        assert!(context.require_runtime().is_err());
+        let before = inventory(fixture.temp.path())?;
+        manager.query_list()?;
+        manager.pending_operations()?;
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn supervisor_status_recovers_pinned_authority_over_an_unrelated_legacy_default() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    fixture.run(|| -> Result<()> {
+        establish_supervisor_state(&fixture.repo, Some(&fixture.selection))?;
+        let config = fixture.temp.path().join("legacy-default.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: fixture.temp.path().join("unused-machine-state"),
+                repository_state_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let legacy_default = RepositoryStateSelection::load(&config)?
+            .with_test_registry(fixture.selection.registry_path()?);
+        let before = inventory(fixture.temp.path())?;
+        with_test_repository_state_selection(legacy_default, || -> Result<()> {
+            run_cli(&fixture, &["supervise", "status", "missing-run"])?;
+            let recovered =
+                control_selection(fixture.repo.commondir())?.context("pinned selection")?;
+            assert_eq!(
+                recovered.config_authority(),
+                fixture.selection.config_authority()
+            );
+            run_cli(
+                &fixture,
+                &[
+                    "supervise",
+                    "status",
+                    "missing-run",
+                    "--state-dir",
+                    fixture
+                        .selection
+                        .root()
+                        .context("root")?
+                        .to_str()
+                        .context("fixture UTF-8")?,
+                ],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(inventory(fixture.temp.path())?, before);
+        assert!(!fixture.repo.commondir().join("maco/state").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn external_supervisor_and_machine_global_store_reject_tmpfs_durable_claims() -> Result<()> {
+    let Some(fixture) = Fixture::new(true) else {
+        return Ok(());
+    };
+    let Ok(volatile) = tempfile::Builder::new()
+        .prefix("maco-claims-test-")
+        .tempdir_in("/dev/shm")
+    else {
+        eprintln!("SKIP: tmpfs fixture is unavailable");
+        return Ok(());
+    };
+    fs::set_permissions(volatile.path(), fs::Permissions::from_mode(0o700))?;
+    let root = SafeRoot::open_existing(volatile.path())?;
+    if validate_control_mount(&root).is_ok() {
+        eprintln!("SKIP: /dev/shm is not a rejected transient filesystem");
+        return Ok(());
+    }
+    let mut config: MachineGlobalConfig = serde_json::from_slice(&fs::read(&fixture.config)?)?;
+    config.state_root = volatile.path().to_path_buf();
+    config.roots = vec![crate::machine_global::DeclaredGlobalRootConfig {
+        id: "runtime".to_string(),
+        path: fixture.path().to_path_buf(),
+        protected_paths: Vec::new(),
+        quarantine_grace_seconds: 60,
+    }];
+    fs::write(&fixture.config, serde_json::to_vec(&config)?)?;
+    let selection = RepositoryStateSelection::load(&fixture.config)?
+        .with_test_registry(fixture.temp.path().join("registrations"));
+    let before = inventory(fixture.temp.path())?;
+    let error =
+        inspect_supervisor_runtime_selection(&selection, "runtime").expect_err("tmpfs claims root");
+    assert!(format!("{error:#}").contains("persistent Linux storage"));
+    assert!(crate::machine_global::MachineGlobalStore::open_config(&fixture.config).is_err());
+    assert_eq!(inventory(fixture.temp.path())?, before);
+    assert!(root.direct_child_names_bounded(1)?.is_empty());
+    Ok(())
 }

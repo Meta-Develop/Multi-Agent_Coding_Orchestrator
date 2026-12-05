@@ -7454,6 +7454,21 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
     // Before run preparation, provider reservation, or the external runner.
+    let repository = crate::git_repository::discover(&options.repo)?;
+    // The CLI pins explicit configuration before dispatch; subsequent APIs and
+    // subprocesses recover that authority instead of inventing another domain.
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
+    crate::repository_state::inspect_supervisor_plan_state(&repository, writable)?;
+    let state_context =
+        crate::repository_state::establish_supervisor_state(&repository, selection.as_ref())?;
+    state_context.require_supervisor_runtime(writable)?;
+    if execution_runtime == SupervisorExecutionRuntime::Verified {
+        crate::repository_state::require_supervisor_runtime_binding(
+            &state_context,
+            options.machine_global_retention.as_ref(),
+        )?;
+    }
     #[cfg(target_os = "linux")]
     let _catalog_guard = {
         #[cfg(test)]

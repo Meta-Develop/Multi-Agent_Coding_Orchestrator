@@ -1,5 +1,12 @@
 const ARTIFACT_CONTROL_DIRECTORY: &str = "artifacts-control-v1";
 
+fn external_artifact_selection(repository: &ArtifactRepository) -> Result<bool> {
+    Ok(
+        crate::repository_state::control_selection(&repository.common_dir)?
+            .is_some_and(|selection| selection.root().is_some()),
+    )
+}
+
 fn artifact_context(
     repository: &ArtifactRepository,
     write: bool,
@@ -170,7 +177,13 @@ fn artifact_marker_exists(
 ) -> Result<bool> {
     match open_artifact_control(repository, family, run_id, false)? {
         Some(control) => control.run.direct_child_exists(FINALIZATION_MARKER),
-        None => payload.direct_child_exists(FINALIZATION_MARKER),
+        None => {
+            if external_artifact_selection(repository)? {
+                // A payload marker is never authority in the external domain.
+                return Ok(false);
+            }
+            payload.direct_child_exists(FINALIZATION_MARKER)
+        }
     }
 }
 
@@ -184,6 +197,9 @@ fn retention_run_lock_root(
         if let Some(run) = descend_artifact_control(family_root, &["runs", run_id], false)? {
             return Ok(run);
         }
+    }
+    if external_artifact_selection(repository)? {
+        bail!("external artifact retention requires its private run lock; refusing payload lock fallback");
     }
     Ok(payload.clone())
 }

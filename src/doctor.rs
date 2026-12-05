@@ -425,6 +425,22 @@ fn evaluate(snapshot: &Snapshot) -> Report {
             &checks[0].reason,
             checks[0].remedy,
         );
+        // Keep the standard storage rows/schema stable while exposing the
+        // actual selected guest's observations in both text and JSON output.
+        for (storage_id, route_id) in [
+            ("drvfs_permissions", "wsl_drvfs_mount_options"),
+            ("wsl_root_budget", "wsl_root_budget"),
+            ("lingering_footprints", "wsl_temp_inventory"),
+        ] {
+            if let Some(target) = storage.checks.iter_mut().find(|row| row.id == storage_id) {
+                *target = match wsl_checks.iter().find(|row| row.id == route_id) {
+                    Some(row) => check(storage_id, row.status, &row.reason, row.remedy),
+                    None => check(storage_id, Status::Warn,
+                        "unknown: selected WSL guest storage observation unavailable; no native Windows result substitutes for it",
+                        "start the selected WSL2 distro explicitly and rerun matching mars doctor; no guest is started by doctor"),
+                };
+            }
+        }
         storage.has_failures = storage.checks.iter().any(|row| row.status == Status::Fail);
         storage.observations.wsl_route = Some(route.clone());
     }

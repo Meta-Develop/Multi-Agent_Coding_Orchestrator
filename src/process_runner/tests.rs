@@ -52,6 +52,7 @@ fn nix_store_path_helper(name: &str) -> Option<PathBuf> {
 fn program_visibility_sandbox(workspace_root: &Path) -> ResolvedSystemdSandbox {
     ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
@@ -2306,6 +2307,7 @@ fn protected_alias_scan_skips_read_only_roots_without_a_writable_surface() {
     let irrelevant_read_only_root = temp.path().join("irrelevant-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
@@ -2344,6 +2346,7 @@ fn protected_alias_scan_skips_disjoint_read_only_roots_when_writable_files_are_s
     let disjoint_read_only_root = temp.path().join("disjoint-large-read-only-root");
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
@@ -2394,6 +2397,7 @@ fn protected_alias_scan_ignores_special_entries_but_preserves_writable_checks() 
     fs::write(&protected_file, "policy\n").expect("protected file");
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,
@@ -3611,6 +3615,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
     let incoming = PathBuf::from("/run/maco/incoming");
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
@@ -3673,6 +3678,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
 fn ordinary_external_codex_exact_path_properties_reject_drift() {
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::ExternalCodex,
@@ -4983,6 +4989,7 @@ fn isolated_root_property_requires_exact_single_read_only_root() {
 fn isolated_root_property_and_required_inaccessible_report_fail_closed() {
     let mut sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::CursorProviderlessOfflineUds,
@@ -5121,6 +5128,7 @@ fn gemini_private_root_is_fresh_owned_exact_and_lifetime_bound_for_both_profiles
 
         let mut sandbox = ResolvedSystemdSandbox {
             git_metadata_projections: Vec::new(),
+            writable_private_git_projections: Vec::new(),
             public_system_aliases: Vec::new(),
             read_only_input_snapshots: Vec::new(),
             kind,
@@ -5359,6 +5367,7 @@ fn sandbox_scan_rejects_fifo_and_external_hardlink_alias() {
     assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
+        writable_private_git_projections: Vec::new(),
         public_system_aliases: Vec::new(),
         read_only_input_snapshots: Vec::new(),
         kind: SideEffectConfinementProfileKind::StrictOfflineWorkspace,

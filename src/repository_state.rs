@@ -1,11 +1,11 @@
-//! Typed repository-state placement. External bindings are inspectable, but do
-//! not authorize runtime execution until every store and confinement boundary is
-//! migrated. Namespace digests are locators; authenticated descriptors are proof.
+//! Typed repository-state placement. External bindings support separated control
+//! stores and read-only supervision. Writable private Git projection remains
+//! gated. Namespace digests are locators; authenticated descriptors are proof.
 //!
 //! One OS-account-scoped registry pins the trusted config, root, and completed
 //! namespace identities. Config/XDG overrides cannot establish another domain.
 //! Shared control stores retain this context throughout protected operations.
-//! Payload staging, confinement, and managed lifecycle execution remain gated.
+//! Bulk artifact payloads remain in the worktree; their authority lives here.
 
 use crate::{
     artifacts::state_auth::{
@@ -33,6 +33,7 @@ const DESCRIPTOR: &str = "repository-state-binding-v1.json";
 const WORKTREE_DESCRIPTOR: &str = "worktree-state-binding-v1.json";
 const REGISTRY_LOCK: &str = "repository-state-registration-v1.lock";
 const MAX_DESCRIPTOR: u64 = 64 * 1024;
+const EXTERNAL_WRITABLE_INCOMPLETE: &str = "external repository-state supports read-only supervision only; writable projection integration and Windows payload publication/recovery qualification remain incomplete";
 #[cfg(any(target_os = "linux", test))]
 const MAX_MOUNTINFO: u64 = 4 * 1024 * 1024;
 
@@ -346,6 +347,7 @@ impl RepositoryStateContext {
             bail!("legacy repository state exists; explicit authenticated migration is required");
         }
         let root = open_control_root(root_path)?;
+        validate_external_repository_placement(&common, &worktree, &root)?;
         let registry_path = selection.registry_path()?;
         let registry_existed = existing_directory(&registry_path)?.is_some();
         // Validate the backing mount BEFORE any directory or lock creation.
@@ -576,6 +578,7 @@ impl RepositoryStateContext {
             selection.revalidate()?;
             return Ok(None);
         };
+        validate_external_repository_placement(&common, &worktree, &root)?;
         let Some(authority) = authority else {
             if root.direct_child_exists(&key)? {
                 bail!("external namespace has no trusted registration");
@@ -688,6 +691,17 @@ impl RepositoryStateContext {
         self.execution_gate().require_runtime()
     }
 
+    /// This grants only the already-migrated supervisor control boundary. It
+    /// must never authorize a writable child/private Git projection: those
+    /// callers deliberately continue using `require_runtime`.
+    pub(crate) fn require_supervisor_runtime(&self, writable: bool) -> Result<()> {
+        self.revalidate()?;
+        if matches!(self, Self::External { .. }) && writable {
+            bail!(EXTERNAL_WRITABLE_INCOMPLETE);
+        }
+        Ok(())
+    }
+
     /// Shared control-store location; payload execution needs separate admission.
     pub fn shared_state_path(&self) -> PathBuf {
         match self {
@@ -734,6 +748,7 @@ impl RepositoryStateContext {
                 ..
             } => {
                 root.selection.revalidate()?;
+                validate_external_repository_placement(&root.common, &root.worktree, &root.root)?;
                 for (safe, mount) in &root.mounts {
                     safe.verify_linux_mount_id(*mount)?;
                 }
@@ -910,6 +925,289 @@ fn require_linux() -> Result<()> {
     Ok(())
 }
 
+/// Pin an explicit supervisor configuration before downstream stores recover
+/// selection from the account registry. This does not grant writable execution.
+pub(crate) fn establish_supervisor_state(
+    repo: &Repository,
+    selection: Option<&RepositoryStateSelection>,
+) -> Result<RepositoryStateContext> {
+    let context = RepositoryStateContext::establish_or_open(repo, selection)?;
+    context.require_supervisor_runtime(false)?;
+    Ok(context)
+}
+
+/// Existing-only admission runs before catalog acquisition as well as at the
+/// scheduler seam. A writable plan must not launch even a preflight provider.
+pub(crate) fn inspect_supervisor_plan_state(repo: &Repository, writable: bool) -> Result<()> {
+    let selection = control_selection(repo.commondir())?;
+    inspect_supervisor_plan_selection(repo, selection.as_ref(), writable)
+}
+
+pub(crate) fn inspect_supervisor_plan_selection(
+    repo: &Repository,
+    selection: Option<&RepositoryStateSelection>,
+    writable: bool,
+) -> Result<()> {
+    let context = RepositoryStateContext::open_existing(repo, selection)?;
+    if let Some(context) = context {
+        return context.require_supervisor_runtime(writable);
+    }
+    if writable && selection.is_some_and(|s| s.root().is_some()) {
+        bail!(EXTERNAL_WRITABLE_INCOMPLETE);
+    }
+    Ok(())
+}
+
+/// Verified supervision must use the existing declared machine-global runtime
+/// domain, separately from durable control state. No /tmp or repository fallback.
+pub(crate) fn require_supervisor_runtime_binding(
+    context: &RepositoryStateContext,
+    binding: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
+) -> Result<()> {
+    let RepositoryStateContext::External { root, .. } = context else {
+        return Ok(());
+    };
+    let binding =
+        binding.context("external supervision requires a machine-global runtime binding")?;
+    root.selection.revalidate()?;
+    if filesystem_path_bytes(&binding.config) != filesystem_path_bytes(root.selection.config_path())
+    {
+        bail!("supervisor runtime config differs from its repository-state authority");
+    }
+    let roots = inspect_supervisor_runtime_selection(&root.selection, &binding.root_id)?;
+    roots
+        .context("external runtime selection disappeared")?
+        .revalidate()?;
+    context.revalidate()
+}
+
+/// Retained, existing-only prerequisites. CLI keeps these capabilities alive
+/// while registering/dispatching so a typo or unreadable operand never pins a
+/// permanent account authority first.
+#[derive(Debug)]
+pub(crate) struct SupervisorRuntimeRoots {
+    selection: RepositoryStateSelection,
+    durable: SafeRoot,
+    control: SafeRoot,
+    #[cfg(target_os = "linux")]
+    runtime: SafeRoot,
+    #[cfg(target_os = "linux")]
+    trusted: SafeRoot,
+    #[cfg(target_os = "linux")]
+    runtime_mount: u64,
+}
+
+impl SupervisorRuntimeRoots {
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        self.selection.revalidate()?;
+        verify_control_root(&self.durable)?;
+        verify_control_root(&self.control)?;
+        #[cfg(target_os = "linux")]
+        {
+            verify_private_root(&self.runtime)?;
+            verify_private_root(&self.trusted)?;
+            self.runtime.verify_linux_mount_id(self.runtime_mount)?;
+            self.trusted.verify_linux_mount_id(self.runtime_mount)?;
+        }
+        self.selection.revalidate()
+    }
+}
+
+pub(crate) fn inspect_supervisor_runtime_selection(
+    selection: &RepositoryStateSelection,
+    runtime_id: &str,
+) -> Result<Option<SupervisorRuntimeRoots>> {
+    let Some(control) = selection.root() else {
+        return Ok(None);
+    };
+    selection.revalidate()?;
+    let bytes = crate::safe_state::BoundedRegularReader::read_tree_no_follow(
+        selection.config_path(),
+        1024 * 1024,
+    )?;
+    let config: crate::machine_global::MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+    let mut declared = config.roots.iter().filter(|r| r.id == runtime_id);
+    let runtime = &declared
+        .next()
+        .context("supervisor runtime root is not declared")?
+        .path;
+    if declared.next().is_some() {
+        bail!("supervisor runtime root id is ambiguous");
+    }
+    let control = open_control_root(control)?;
+    let durable = open_control_root(&config.state_root).context(
+        "machine-global state_root requires existing owner-private persistent Linux storage",
+    )?;
+    if paths_overlap(control.path(), durable.path()) {
+        bail!("machine-global durable state must be separate from repository control state");
+    }
+    // External configuration now opens this store existing-only. Reuse its
+    // complete root-id, grace, protected-path and physical-overlap validation
+    // before recording permanent repository authority; no lock/state is opened.
+    let _declared_roots =
+        crate::machine_global::MachineGlobalStore::open_config(selection.config_path())?;
+    #[cfg(target_os = "linux")]
+    let roots = {
+        let trusted =
+            SafeRoot::open_existing(crate::process_runner::trusted_linux_runtime_root()?)?;
+        verify_private_root(&trusted)?;
+        validate_runtime_location(runtime, trusted.path(), control.path())?;
+        validate_runtime_location(runtime, trusted.path(), durable.path())?;
+        if filesystem_path_bytes(&fs::canonicalize(runtime)?) != filesystem_path_bytes(runtime) {
+            bail!("supervisor runtime root must use its exact canonical spelling");
+        }
+        let runtime = SafeRoot::open_existing(runtime)?;
+        verify_private_root(&runtime)?;
+        let mount = trusted.linux_mount_id()?;
+        runtime.verify_linux_mount_id(mount)?;
+        trusted.verify_linux_mount_id(mount)?;
+        SupervisorRuntimeRoots {
+            selection: selection.clone(),
+            durable,
+            control,
+            runtime,
+            trusted,
+            runtime_mount: mount,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = runtime;
+        let _ = (durable, control);
+        bail!("external runtime roots require Linux");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        roots.revalidate()?;
+        Ok(Some(roots))
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn validate_runtime_location(runtime: &Path, trusted: &Path, control: &Path) -> Result<()> {
+    if !runtime.is_absolute()
+        || runtime == trusted
+        || !runtime.starts_with(trusted)
+        || runtime.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        || paths_overlap(runtime, control)
+    {
+        bail!(
+            "supervisor runtime must be a separate canonical descendant of trusted /run/user/<uid>"
+        );
+    }
+    Ok(())
+}
+
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn validate_external_repository_placement(
+    common: &SafeRoot,
+    worktree: &SafeRoot,
+    control: &SafeRoot,
+) -> Result<()> {
+    if paths_overlap(control.path(), common.path())
+        || paths_overlap(control.path(), worktree.path())
+    {
+        bail!(
+            "external repository control state must be separate from the repository and worktree"
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = read_mountinfo()?;
+        for directory in [common, worktree] {
+            let mount = directory.linux_mount_id()?;
+            validate_repository_mountinfo(&bytes, mount, directory.path())?;
+            directory.verify_linux_mount_id(mount)?;
+        }
+    }
+    control.verify()?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_mountinfo() -> Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open("/proc/self/mountinfo")?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MOUNTINFO + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MOUNTINFO {
+        bail!("repository-state mountinfo exceeds its bounded read");
+    }
+    Ok(bytes)
+}
+
+/// Payloads may use DrvFs; control state may never do so. Select by the pinned
+/// mount ID and visible topology, not by a plausible /mnt path alone.
+#[cfg(any(target_os = "linux", test))]
+fn validate_repository_mountinfo(bytes: &[u8], mount: u64, path: &Path) -> Result<()> {
+    let records = crate::host_storage::parse_mountinfo(bytes)?;
+    let selected = crate::host_storage::mount_for(&records, path)
+        .filter(|m| m.mount_id == mount)
+        .context("repository pathname and descriptor disagree on their visible mount")?;
+    if !selected.drvfs() {
+        return Ok(());
+    }
+    let mut components = path.components();
+    let canonical_drive = components.next() == Some(std::path::Component::RootDir)
+        && components.next().is_some_and(|c| c.as_os_str() == "mnt")
+        && components.next().is_some_and(|c| {
+            let drive = c.as_os_str().to_string_lossy();
+            drive.len() == 1 && drive.as_bytes()[0].is_ascii_lowercase()
+        });
+    if !canonical_drive {
+        bail!("DrvFs repositories and worktrees must use canonical /mnt/<drive> paths");
+    }
+    // The shared parser validates record structure and unique IDs first. WSL
+    // transports options both as comma tokens and semicolon aname parameters.
+    let text = std::str::from_utf8(bytes)?;
+    let line = text
+        .lines()
+        .find(|line| {
+            line.split_ascii_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(mount)
+        })
+        .context("repository mount record disappeared")?;
+    let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+    let separator = fields
+        .iter()
+        .position(|v| *v == "-")
+        .context("invalid mount record")?;
+    let options = [fields[5], fields[separator + 3]]
+        .into_iter()
+        .flat_map(|v| v.split([',', ';']))
+        .collect::<Vec<_>>();
+    let masks = options
+        .iter()
+        .filter_map(|v| v.strip_prefix("umask="))
+        .collect::<Vec<_>>();
+    if !options.contains(&"metadata")
+        || options.contains(&"nometadata")
+        || masks.is_empty()
+        || masks
+            .iter()
+            .any(|v| u32::from_str_radix(v, 8).ok() != Some(0o077))
+        || options
+            .iter()
+            .any(|v| v.starts_with("fmask=") || v.starts_with("dmask="))
+    {
+        bail!("DrvFs repository/worktree mounts require metadata,umask=077 without fmask/dmask overrides");
+    }
+    Ok(())
+}
+
 fn selection_when_unset(
     common: &Path,
     selection: Option<&RepositoryStateSelection>,
@@ -1079,6 +1377,10 @@ pub(crate) fn ensure_legacy_allowed(
     #[cfg(target_os = "linux")]
     {
         let common = SafeRoot::open_existing(common_dir)?;
+        let mount = common.linux_mount_id()?;
+        let bytes = read_mountinfo()?;
+        refuse_legacy_drvfs(&bytes, mount, common.path())?;
+        common.verify_linux_mount_id(mount)?;
         let registry_path = match selection {
             Some(selection) => selection.registry_path()?,
             None => crate::machine_global::repository_state_registry_path()?,
@@ -1096,6 +1398,18 @@ pub(crate) fn ensure_legacy_allowed(
         }
         Ok(())
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn refuse_legacy_drvfs(bytes: &[u8], mount: u64, common: &Path) -> Result<()> {
+    let records = crate::host_storage::parse_mountinfo(bytes)?;
+    let selected = crate::host_storage::mount_for(&records, common)
+        .filter(|m| m.mount_id == mount)
+        .context("legacy repository pathname and descriptor disagree on their visible mount")?;
+    if selected.drvfs() {
+        bail!("DrvFs repositories require configured external persistent Linux repository_state_root; refusing repository-local control state");
+    }
+    Ok(())
 }
 
 /// Workspace sweep checks the repositories its bounded root discovery will
@@ -1211,7 +1525,7 @@ fn open_control_root(path: &Path) -> Result<SafeRoot> {
     Ok(root)
 }
 
-fn verify_control_root(root: &SafeRoot) -> Result<()> {
+pub(crate) fn verify_control_root(root: &SafeRoot) -> Result<()> {
     require_linux()?;
     verify_private_root(root)?;
     validate_control_mount(root)
@@ -1348,13 +1662,7 @@ pub(crate) fn validate_control_mount(root: &SafeRoot) -> Result<()> {
     // cannot read mountinfo. Bound the stream explicitly and never follow links.
     #[cfg(target_os = "linux")]
     {
-        use std::{io::Read, os::unix::fs::OpenOptionsExt};
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open("/proc/self/mountinfo")?;
-        let mut bytes = Vec::new();
-        file.take(MAX_MOUNTINFO + 1).read_to_end(&mut bytes)?;
+        let bytes = read_mountinfo()?;
         validate_mountinfo(&bytes, mount)?;
         let mounts = crate::host_storage::parse_mountinfo(&bytes)?;
         if crate::host_storage::mount_for(&mounts, root.path()).map(|m| m.mount_id) != Some(mount) {
@@ -1443,6 +1751,105 @@ mod tests {
         assert!(ExecutionGate::UnsupportedUntilMigrationComplete
             .require_runtime()
             .is_err());
+    }
+
+    #[test]
+    fn repository_drvfs_requires_canonical_drive_and_private_metadata_options() {
+        let record = |options: &str| {
+            format!(
+            "1 0 8:1 / / rw - ext4 disk rw\n2 1 0:2 / /mnt/d rw - 9p drive rw,aname=drvfs;{options}\n"
+        )
+        };
+        for options in [
+            "metadata;umask=077",
+            "metadata;umask=0077",
+            "metadata,umask=077",
+        ] {
+            assert!(validate_repository_mountinfo(
+                record(options).as_bytes(),
+                2,
+                Path::new("/mnt/d/repo/.git")
+            )
+            .is_ok());
+        }
+        for options in [
+            "umask=077",
+            "metadata",
+            "metadata;nometadata;umask=077",
+            "nometadata,metadata,umask=077",
+            "metadata;umask=022",
+            "metadata;umask=077;umask=000",
+            "metadata;umask=077;fmask=000",
+            "metadata;umask=077;dmask=000",
+        ] {
+            assert!(
+                validate_repository_mountinfo(
+                    record(options).as_bytes(),
+                    2,
+                    Path::new("/mnt/d/repo")
+                )
+                .is_err(),
+                "{options}"
+            );
+        }
+        let valid = record("metadata;umask=077");
+        assert!(refuse_legacy_drvfs(valid.as_bytes(), 2, Path::new("/mnt/d/repo/.git")).is_err());
+        assert!(
+            refuse_legacy_drvfs(valid.as_bytes(), 1, Path::new("/home/owner/repo/.git")).is_ok()
+        );
+        assert!(
+            validate_repository_mountinfo(valid.as_bytes(), 1, Path::new("/mnt/d/repo")).is_err()
+        );
+        assert!(validate_repository_mountinfo(
+            valid.replace("/mnt/d", "/drive").as_bytes(),
+            2,
+            Path::new("/drive/repo")
+        )
+        .is_err());
+        assert!(validate_repository_mountinfo(
+            valid.replace("/mnt/d", "/mnt/drive").as_bytes(),
+            2,
+            Path::new("/mnt/drive/repo")
+        )
+        .is_err());
+        let overmount = format!("{valid}3 2 8:3 / /mnt/d/repo rw - ext4 other rw\n");
+        assert!(
+            validate_repository_mountinfo(overmount.as_bytes(), 2, Path::new("/mnt/d/repo"))
+                .is_err()
+        );
+        assert!(validate_repository_mountinfo(b"broken", 2, Path::new("/mnt/d/repo")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_runtime_cannot_replace_or_overlap_persistent_control() {
+        let trusted = Path::new("/run/user/1000");
+        let control = Path::new("/home/owner/control");
+        assert!(validate_runtime_location(
+            Path::new("/run/user/1000/maco/runtime"),
+            trusted,
+            control
+        )
+        .is_ok());
+        for runtime in [
+            "/run/user/1000",
+            "/run/user/1001/runtime",
+            "/tmp/runtime",
+            "/home/owner/control/runtime",
+            "/run/user/1000/../1001/runtime",
+            "relative/runtime",
+        ] {
+            assert!(
+                validate_runtime_location(Path::new(runtime), trusted, control).is_err(),
+                "{runtime}"
+            );
+        }
+        assert!(validate_runtime_location(
+            Path::new("/run/user/1000/maco/runtime"),
+            trusted,
+            Path::new("/run/user/1000/maco")
+        )
+        .is_err());
     }
 
     #[test]
