@@ -283,7 +283,22 @@ pub(crate) fn repository_state_selection_for_config(
 ) -> Result<Option<RepositoryStateSelection>> {
     #[cfg(target_os = "linux")]
     {
-        RepositoryStateSelection::load(path).map(Some)
+        let selection = RepositoryStateSelection::load(path)?;
+        #[cfg(test)]
+        let selection = if let Some(injected) =
+            TEST_REPOSITORY_STATE_SELECTION.with(|slot| slot.borrow().clone())
+        {
+            if selection.config_authority() == injected.config_authority() {
+                // Actual Cli::run tests select an explicit config too. Keep its
+                // exact scoped authority instead of touching the OS registry.
+                selection.with_test_registry(injected.registry_path()?)
+            } else {
+                selection
+            }
+        } else {
+            selection
+        };
+        Ok(Some(selection))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -529,6 +544,7 @@ struct PhysicalRootBinding {
 pub struct MachineGlobalStore {
     state_root: SafeRoot,
     state_root_mount_id: u64,
+    persistent_state_required: bool,
     roots: BTreeMap<String, ValidatedRoot>,
     config_fingerprint: String,
     config_identity: FileIdentity,
@@ -601,8 +617,18 @@ impl MachineGlobalStore {
 
         let state_root_path = require_exact_canonical_directory(&config.state_root)
             .context("machine-global state_root is not an exact canonical directory")?;
-        let state_root = SafeRoot::open_or_create(&state_root_path)
-            .context("machine-global state_root must be owner-private")?;
+        let persistent_state_required = config.repository_state_root.is_some();
+        let state_root = if persistent_state_required {
+            SafeRoot::open_existing(&state_root_path)
+        } else {
+            SafeRoot::open_or_create(&state_root_path)
+        }
+        .context("machine-global state_root must be owner-private")?;
+        if persistent_state_required {
+            crate::repository_state::verify_control_root(&state_root).context(
+                "external repository operation requires persistent Linux machine-global state_root",
+            )?;
+        }
         let state_root_mount_id = state_root
             .linux_mount_id()
             .context("machine-global state_root mount identity is unavailable")?;
@@ -689,6 +715,7 @@ impl MachineGlobalStore {
         Ok(Self {
             state_root,
             state_root_mount_id,
+            persistent_state_required,
             roots,
             config_fingerprint,
             config_identity,
@@ -1209,17 +1236,29 @@ impl MachineGlobalStore {
         Ok(GateOutcome::Allowed(operation))
     }
 
+    fn verify_state_root(&self) -> Result<()> {
+        self.state_root
+            .verify_linux_mount_id(self.state_root_mount_id)?;
+        if self.persistent_state_required {
+            crate::repository_state::verify_control_root(&self.state_root)?;
+        }
+        Ok(())
+    }
+
     fn acquire_lock(&self) -> Result<KernelStateLock> {
+        self.verify_state_root()?;
         self.state_root
             .verify_linux_mount_id(self.state_root_mount_id)?;
         let lock = KernelStateLock::acquire_direct(&self.state_root, LOCK_FILE)
             .context("failed to acquire machine-global kernel state lock")?;
         self.state_root
             .verify_linux_mount_id(self.state_root_mount_id)?;
+        self.verify_state_root()?;
         Ok(lock)
     }
 
     fn load_state(&self, lock: &KernelStateLock) -> Result<StatePayload> {
+        self.verify_state_root()?;
         lock.verify_direct_binding(&self.state_root)?;
         self.state_root
             .verify_linux_mount_id(self.state_root_mount_id)?;
@@ -1255,6 +1294,7 @@ impl MachineGlobalStore {
     }
 
     fn write_state(&self, lock: &KernelStateLock, state: &StatePayload) -> Result<()> {
+        self.verify_state_root()?;
         validate_loaded_state(
             state,
             &self.state_root,
@@ -1275,6 +1315,7 @@ impl MachineGlobalStore {
             bail!("machine-global state exceeds bounded size");
         }
         AtomicStateWriter::write_direct_fenced(&self.state_root, STATE_FILE, &bytes, || {
+            self.verify_state_root()?;
             lock.verify_direct_binding(&self.state_root)
         })
     }

@@ -59,6 +59,28 @@ def executable(value, windows=False):
     return normalized
 
 
+def linux_private_path(value, label, persistent=False):
+    """Check spelling only; Linux MARS must verify filesystem and authority."""
+    require(clean_text(value) and value.startswith('/') and '\\' not in value,
+            label + ' must be an absolute Linux path, never a Windows path')
+    parts = value.split('/')[1:]
+    require(all(part and part not in ('.', '..') and part == part.strip()
+                for part in parts), label + ' has an ambiguous or noncanonical spelling')
+    require(not re.match(r'^/mnt/[a-zA-Z](?:/|$)', value),
+            label + ' must be Linux-private, outside Windows drive mounts')
+    if persistent:
+        require(parts[0] not in ('run', 'tmp', 'dev', 'proc', 'sys'),
+                label + ' requires persistent Linux storage, separate from transient runtime')
+    return value
+
+
+def check_state_separation(state_dir, repo):
+    if state_dir is not None:
+        require(not (state_dir == repo or state_dir.startswith(repo.rstrip('/') + '/')
+                     or repo.startswith(state_dir + '/')),
+                '--state-dir must be separate from the repository and worktree')
+
+
 def command(argv, capture=False, timeout=None):
     """Shell-free host runner; every Windows child is hidden and noninteractive."""
     options = {'stdin': subprocess.DEVNULL, 'check': False,
@@ -130,14 +152,15 @@ exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-direc
 '''
 
 
-def launch_command(distro, repo, mars, arguments):
+def launch_command(distro, repo, mars, arguments, state_dir=None):
     # The script is fixed. Repository, executable and every forwarded argument
     # remain positional values, including spaces, quotes and shell metacharacters.
     prefix = ['wsl.exe', '--distribution', distro, '--cd', repo, '--exec']
+    global_arguments = [] if state_dir is None else ['--state-dir', state_dir]
     if arguments[:2] == ['supervise', 'run']:
         return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-wsl-run',
-                         repo, mars] + arguments
-    return prefix + [mars] + arguments
+                         repo, mars] + global_arguments + arguments
+    return prefix + [mars] + global_arguments + arguments
 
 
 def check_arguments(arguments, repo):
@@ -146,13 +169,38 @@ def check_arguments(arguments, repo):
             'Pass a MARS command after -- (for example supervise run or doctor)')
     require(all(clean_text(value, empty=True) for value in arguments),
             'Forwarded arguments contain controls or are too long')
-    for index, value in enumerate(arguments):
-        if value == '--repo':
-            require(index + 1 < len(arguments) and arguments[index + 1] in ('.', repo),
-                    'Forwarded --repo must be . or the declared Linux repository')
-        elif value.startswith('--repo='):
-            require(value[7:] in ('.', repo),
-                    'Forwarded --repo must be . or the declared Linux repository')
+    authority = {}
+    options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id')
+    index = 0
+    while index < len(arguments):
+        value = arguments[index]
+        if value == '--':
+            break  # Remaining values are literal MARS operands.
+        name, equals, operand = value.partition('=')
+        require(name != '--state-dir',
+                'Pass --state-dir once before the wrapper -- separator')
+        if name in options:
+            require(name not in authority, 'Duplicate forwarded ' + name + ' refused')
+            if not equals:
+                index += 1
+                require(index < len(arguments) and not arguments[index].startswith('--'),
+                        'Missing value for forwarded ' + name)
+                operand = arguments[index]
+            require(bool(operand), 'Missing value for forwarded ' + name)
+            authority[name] = operand
+            if name == '--repo':
+                require(operand in ('.', repo),
+                        'Forwarded --repo must be . or the declared Linux repository')
+            elif name == '--machine-global-config':
+                linux_private_path(operand, 'Forwarded --machine-global-config')
+            else:
+                require(bool(re.fullmatch(r'[A-Za-z0-9_.-]{1,128}', operand))
+                        and operand not in ('.', '..'),
+                        'Forwarded --machine-global-runtime-root-id is invalid')
+        index += 1
+    require(('--machine-global-config' in authority) ==
+            ('--machine-global-runtime-root-id' in authority),
+            'Forward --machine-global-config and --machine-global-runtime-root-id together')
 
 
 def diagnostic_command(arguments):
@@ -193,6 +241,9 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
     parser.add_argument('--repo', required=True)
     parser.add_argument('--windows-mars')
     parser.add_argument('--wsl-mars')
+    parser.add_argument('--state-dir', action='append', metavar='LINUX_STATE_ROOT',
+                        help='Exact registered persistent Linux repository-state root; '
+                             'not Python workbench state or /run/user runtime')
     parser.add_argument('--allow-version-mismatch', action='store_true',
                         help='Diagnostic only: allow differing valid clean build identities, never missing identity or failed probes')
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -205,10 +256,15 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
         kind, path = repo_path(args.repo)
         windows_mars = executable(args.windows_mars, windows=True)
         wsl_mars = executable(args.wsl_mars)
+        require(args.state_dir is None or len(args.state_dir) == 1,
+                'Duplicate --state-dir refused')
+        state_dir = (linux_private_path(args.state_dir[0], '--state-dir', persistent=True)
+                     if args.state_dir else None)
         # Validate all arguments before permitting even a translation probe.
         provisional = ('/mnt/' + path[0].lower() + '/' + path[3:].replace('\\', '/')) if kind == 'windows' else path
         provisional = provisional.rstrip('/') or '/'
         check_arguments(arguments, provisional)
+        check_state_separation(state_dir, provisional)
         require(not args.allow_version_mismatch or diagnostic_command(arguments),
                 '--allow-version-mismatch is restricted to read-only diagnostics '
                 '(doctor, --version, --help)')
@@ -219,15 +275,16 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
         else:
             path = provisional
         check_arguments(arguments, path)
+        check_state_separation(state_dir, path)
         if re.match(r'^/mnt/[a-zA-Z](?:/|$)', path):
             emit_warning(stderr, 'drvfs_9p_repository',
                          "DrvFs/9p Git operations can be slow. Follow Option A's Windows NVMe "
                          "repository layout; Option A' adds disposable ext4 Cargo targets only, "
                          'never source or Git metadata. See docs/OPERATOR_QUICKSTART.md.', repo=path)
-        planned = launch_command(args.distro, path, wsl_mars, arguments)
+        planned = launch_command(args.distro, path, wsl_mars, arguments, state_dir)
         if args.plan:
             print(json.dumps({'schema': 1, 'mode': 'plan', 'distro': args.distro,
-                              'repo': path, 'argv': planned,
+                              'repo': path, 'state_dir': state_dir, 'argv': planned,
                               'translation': 'unverified_standard_drive_mapping' if kind == 'windows' else 'declared_linux_path',
                               'version_parity': 'unchecked; execute probes before launch'},
                              sort_keys=True), file=stdout)

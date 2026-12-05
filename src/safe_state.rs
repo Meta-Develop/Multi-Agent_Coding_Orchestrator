@@ -344,6 +344,32 @@ impl SafeRoot {
         &self.identity
     }
 
+    /// Inspect the retained directory through a mount-confined openat2 lookup.
+    /// External control-root validation requires openat2 even for an existing pin.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_pinned_root_metadata(&self) -> Result<fs::Metadata> {
+        let directory = open_relative_openat2(
+            self.directory.as_raw_fd(),
+            Path::new("."),
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            true,
+        )
+        .with_context(|| {
+            format!(
+                "failed to reopen pinned root with openat2: {}",
+                self.path.display()
+            )
+        })?;
+        let metadata = directory.metadata()?;
+        if identity_from_metadata(&metadata) != self.identity {
+            bail!(
+                "safe root descriptor identity changed at {}",
+                self.path.display()
+            );
+        }
+        Ok(metadata)
+    }
+
     /// Returns the Linux mount id shared by the held directory descriptor and its current
     /// pathname binding.
     ///

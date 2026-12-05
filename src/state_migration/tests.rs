@@ -339,6 +339,41 @@ mod external_migration {
         original: Vec<u8>,
     }
 
+    impl FinalizedRun {
+        fn payload(&self) -> Result<SafeRoot> {
+            SafeRoot::open_existing(self.marker.parent().context("artifact payload")?)
+        }
+
+        fn control_marker(&self, fixture: &Fixture) -> Result<Option<PathBuf>> {
+            let root = fixture.selection.root().context("fixture control")?;
+            let suffix = Path::new("artifacts-control-v1")
+                .join(self.family.label())
+                .join("runs")
+                .join(self.id.as_str())
+                .join(".maco-artifact-final.json");
+            let mut found = None;
+            for entry in fs::read_dir(root)? {
+                let worktrees = entry?.path().join("worktrees");
+                if !worktrees.is_dir() {
+                    continue;
+                }
+                for entry in fs::read_dir(worktrees)? {
+                    let marker = entry?.path().join(&suffix);
+                    if marker.is_file() {
+                        assert!(found.replace(marker).is_none());
+                    }
+                }
+            }
+            Ok(found)
+        }
+    }
+
+    fn payload_snapshots(runs: &[FinalizedRun]) -> Result<Vec<Vec<external::TreeEntry>>> {
+        runs.iter()
+            .map(|run| external::inventory(&run.payload()?))
+            .collect()
+    }
+
     fn finalized_runs(fixture: &Fixture) -> Result<Vec<FinalizedRun>> {
         with_test_repository_state_selection(fixture.legacy_selection()?, || {
             // Exercise reopening an existing ledger as well as marker preflight.
@@ -361,8 +396,17 @@ mod external_migration {
                     &serde_json::json!({"status": "complete"}),
                     ArtifactFileDisposition::PrivateEvidence,
                 )?;
+                writer.write_bytes(
+                    ".artifact.lock.notes",
+                    b"signed ordinary evidence",
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
                 let marker = writer.run_dir().join(".maco-artifact-final.json");
                 writer.finalize(&report, false)?;
+                fs::write(
+                    marker.with_file_name(".artifact.lock"),
+                    b"legacy lock bytes\n",
+                )?;
                 ArtifactRunReader::open(&fixture.path, family, &id)?;
                 runs.push(FinalizedRun {
                     family,
@@ -379,6 +423,8 @@ mod external_migration {
     fn finalized_artifacts_rebind_before_retirement_and_allow_budget_ledger_reopen() -> Result<()> {
         for point in [
             None,
+            Some(external::ExternalFault::ArtifactControlLockReady),
+            Some(external::ExternalFault::ArtifactControlPublished),
             Some(external::ExternalFault::ArtifactFinalization),
             Some(external::ExternalFault::Receipt),
             Some(external::ExternalFault::Retired),
@@ -390,25 +436,48 @@ mod external_migration {
             let old_binding = source_binding(&fixture)?;
             fixture.run(|| -> Result<()> {
                 let before = external::inventory(&fixture.source)?;
+                let payloads = payload_snapshots(&runs)?;
                 assert_eq!(
-                    migrate_repository_state(&fixture.path, false)?.status,
+                    read_only_dry_run(&fixture)?.status,
                     StateMigrationStatus::Ready
                 );
                 assert_eq!(external::inventory(&fixture.source)?, before);
-                for run in &runs {
-                    assert_eq!(fs::read(&run.marker)?, run.original);
-                }
+                assert_eq!(payload_snapshots(&runs)?, payloads);
+                let mut staged = Vec::new();
                 if let Some(point) = point {
                     external::set_fault(point);
                     assert!(migrate_repository_state(&fixture.path, true).is_err());
                     assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
-                    if point == external::ExternalFault::ArtifactFinalization {
-                        // The per-marker fault leaves a genuinely mixed epoch.
-                        let changed = runs
-                            .iter()
-                            .map(|run| fs::read(&run.marker).map(|bytes| bytes != run.original))
-                            .collect::<std::io::Result<Vec<_>>>()?;
-                        assert_eq!(changed.iter().filter(|changed| **changed).count(), 1);
+                    assert!(
+                        ArtifactRunReader::open(&fixture.path, runs[0].family, &runs[0].id)
+                            .is_err()
+                    );
+                    assert_eq!(payload_snapshots(&runs)?, payloads);
+                    for run in &runs {
+                        if let Some(marker) = run.control_marker(&fixture)? {
+                            staged.push((identity_for_path(&marker)?, marker));
+                        }
+                    }
+                    match point {
+                        external::ExternalFault::ArtifactControlLockReady => {
+                            assert!(staged.is_empty());
+                            let marker = &runs[0].marker;
+                            let saved = fixture.path.with_file_name("saved-staged-source");
+                            fs::rename(marker, &saved)?;
+                            let error = read_only_dry_run(&fixture)
+                                .expect_err("staged target must retain its source marker");
+                            assert!(format!("{error:#}").contains(
+                                "staged private artifact run has lost its legacy marker"
+                            ));
+                            assert!(migrate_repository_state(&fixture.path, true).is_err());
+                            assert!(fixture.source.path().exists());
+                            fs::rename(saved, marker)?;
+                        }
+                        external::ExternalFault::ArtifactControlPublished
+                        | external::ExternalFault::ArtifactFinalization => {
+                            assert_eq!(staged.len(), 1)
+                        }
+                        _ => assert_eq!(staged.len(), runs.len()),
                     }
                     assert_eq!(
                         read_only_dry_run(&fixture)?.status,
@@ -420,10 +489,20 @@ mod external_migration {
                     StateMigrationStatus::Applied
                 );
                 assert!(!fixture.source.path().exists());
-                let target = repository_authenticator_key_only(&fixture.path)?;
+                assert_eq!(payload_snapshots(&runs)?, payloads);
+                for (id, marker) in staged {
+                    assert_eq!(identity_for_path(marker)?, id);
+                }
+
+                let repo = crate::git_repository::open(&fixture.path)?;
+                let context = RepositoryStateContext::open_existing(&repo, None)?
+                    .context("completed context")?;
+                let target = RepositoryAuthenticator::open_migration_root(
+                    repo.commondir(),
+                    &context.shared_state_path(),
+                )?;
                 assert_ne!(old_binding.repository_id, target.binding().repository_id);
                 assert_ne!(old_binding.key_identity, target.binding().key_identity);
-                drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
                 let mut rebound = Vec::new();
                 for run in &runs {
                     let reader = ArtifactRunReader::open(&fixture.path, run.family, &run.id)?;
@@ -435,28 +514,75 @@ mod external_migration {
                         reader.finalization().mac_key_identity,
                         target.binding().key_identity
                     );
+                    let marker = run
+                        .control_marker(&fixture)?
+                        .context("migrated control marker")?;
+                    assert_eq!(fs::read(&run.marker)?, run.original);
+                    let private_lock = identity_for_path(marker.with_file_name(".artifact.lock"))?;
+                    assert_eq!(
+                        reader.finalization().writer_evidence.writer_lock_identity,
+                        private_lock
+                    );
+                    assert_ne!(
+                        private_lock,
+                        identity_for_path(run.marker.with_file_name(".artifact.lock"))?
+                    );
+                    assert!(reader.finalization().control_placement.is_some());
+                    assert!(reader
+                        .finalization()
+                        .files
+                        .iter()
+                        .all(|file| file.identity.is_some()));
+                    assert!(reader.read(".maco-artifact-final.json").is_err());
+                    assert!(reader.read(".artifact.lock").is_err());
+                    assert_eq!(
+                        reader.read(".artifact.lock.notes")?,
+                        b"signed ordinary evidence"
+                    );
+                    assert!(!reader
+                        .read(run.family.final_report_relative_path())?
+                        .is_empty());
+
+                    let bytes = fs::read(&marker)?;
                     let mut original: Value = serde_json::from_slice(&run.original)?;
-                    let bytes = fs::read(&run.marker)?;
                     let mut migrated: Value = serde_json::from_slice(&bytes)?;
-                    for field in ["mac_key_id", "mac_key_identity", "checksum", "hmac_sha256"] {
-                        original
+                    assert_eq!(
+                        migrated["legacy_residue"]["marker"]["sha256"].as_str(),
+                        Some(sha256_hex(&run.original).as_str())
+                    );
+                    assert_eq!(migrated["legacy_residue"]["lock"]["name"], ".artifact.lock");
+                    for record in [&mut original, &mut migrated] {
+                        for field in [
+                            "mac_key_id",
+                            "mac_key_identity",
+                            "checksum",
+                            "hmac_sha256",
+                            "control_placement",
+                            "legacy_residue",
+                        ] {
+                            record.as_object_mut().context("marker")?.remove(field);
+                        }
+                        record["writer_evidence"]
                             .as_object_mut()
-                            .context("original marker")?
-                            .remove(field);
-                        migrated
-                            .as_object_mut()
-                            .context("migrated marker")?
-                            .remove(field);
+                            .context("writer evidence")?
+                            .remove("writer_lock_identity");
+                        for file in record["files"].as_array_mut().context("artifact files")? {
+                            file.as_object_mut()
+                                .context("artifact file")?
+                                .remove("identity");
+                        }
                     }
                     assert_eq!(original, migrated, "finalized evidence must be preserved");
-                    rebound.push(bytes);
+                    rebound.push((identity_for_path(&marker)?, marker, bytes));
                 }
                 assert_eq!(
                     migrate_repository_state(&fixture.path, true)?.status,
                     StateMigrationStatus::AlreadyApplied
                 );
-                for (run, bytes) in runs.iter().zip(rebound) {
-                    assert_eq!(fs::read(&run.marker)?, bytes);
+                assert_eq!(payload_snapshots(&runs)?, payloads);
+                for (identity, marker, bytes) in rebound {
+                    assert_eq!(identity_for_path(&marker)?, identity);
+                    assert_eq!(fs::read(marker)?, bytes);
                 }
                 drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
                 Ok(())
@@ -466,9 +592,307 @@ mod external_migration {
     }
 
     #[test]
+    fn finalized_artifact_residue_rebind_and_tamper_preserve_both_stores() -> Result<()> {
+        use crate::artifacts::{ArtifactRetentionPolicy, RunArtifactPruneAction};
+
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let runs = finalized_runs(&fixture)?;
+        let run = &runs[0];
+        let payload = run.payload()?;
+        let empty = payload.reserve_direct_child_directory("legacy-empty")?;
+        fixture.run(|| -> Result<()> {
+            let before = payload_snapshots(&runs)?;
+            external::set_fault(external::ExternalFault::ArtifactControlPublished);
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            let staged = run.control_marker(&fixture)?.context("staged authority")?;
+            let staged_identity = identity_for_path(&staged)?;
+            let staged_bytes = fs::read(&staged)?;
+            for name in [".maco-artifact-final.json", ".artifact.lock"] {
+                let original = payload.direct_child(name)?;
+                let saved = fixture.path.with_file_name("saved-control-residue");
+                let bytes = fs::read(&original)?;
+                let identity = identity_for_path(&original)?;
+                fs::rename(&original, &saved)?;
+                AtomicStateWriter::write_direct(&payload, name, &bytes)?;
+                let replacement = identity_for_path(&original)?;
+                assert_ne!(replacement, identity);
+                let changed = payload_snapshots(&runs)?;
+                assert!(read_only_dry_run(&fixture).is_err());
+                assert!(migrate_repository_state(&fixture.path, true).is_err());
+                assert_eq!(payload_snapshots(&runs)?, changed);
+                fs::remove_file(&original)?;
+                fs::rename(saved, &original)?;
+                fs::write(&original, b"changed residue")?;
+                assert_eq!(identity_for_path(&original)?, identity);
+                assert!(read_only_dry_run(&fixture).is_err());
+                fs::write(&original, bytes)?;
+            }
+            let alias = payload.direct_child(".MACO-ARTIFACT-FINAL.JSON")?;
+            AtomicStateWriter::write_direct(&payload, ".MACO-ARTIFACT-FINAL.JSON", b"alias")?;
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            assert_eq!(fs::read(&alias)?, b"alias");
+            fs::remove_file(alias)?;
+            let saved = fixture.path.with_file_name("saved-empty");
+            fs::rename(empty.path(), &saved)?;
+            let replacement = payload.reserve_direct_child_directory("legacy-empty")?;
+            assert_ne!(replacement.identity(), empty.identity());
+            assert!(read_only_dry_run(&fixture).is_err());
+            fs::remove_dir(replacement.path())?;
+            fs::rename(saved, empty.path())?;
+            assert_eq!(payload_snapshots(&runs)?, before);
+            assert_eq!(identity_for_path(&staged)?, staged_identity);
+            assert_eq!(fs::read(&staged)?, staged_bytes);
+            assert!(fixture.source.path().exists());
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            assert_eq!(identity_for_path(&staged)?, staged_identity);
+
+            let reader = ArtifactRunReader::open(&fixture.path, run.family, &run.id)?;
+            let lock = payload.direct_child(".artifact.lock")?;
+            let lock_bytes = fs::read(&lock)?;
+            fs::write(&lock, b"bad lock")?;
+            assert!(reader
+                .read(run.family.final_report_relative_path())
+                .is_err());
+            assert!(ArtifactRunReader::open(&fixture.path, run.family, &run.id).is_err());
+            assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
+            let mut policy = ArtifactRetentionPolicy::count_only(0);
+            policy.unfinalized_grace = Some(std::time::Duration::ZERO);
+            let prune = |policy: &ArtifactRetentionPolicy, dry_run| -> Result<_> {
+                let report = crate::artifacts::prune_runs_with_policy(
+                    &fixture.path,
+                    run.family,
+                    policy,
+                    dry_run,
+                )?;
+                assert_eq!(report.entries.len(), 1);
+                Ok(report.entries[0].action)
+            };
+            for dry_run in [true, false] {
+                assert_eq!(
+                    prune(&policy, dry_run)?,
+                    RunArtifactPruneAction::RefuseUnfinalized
+                );
+                assert_eq!(fs::read(&lock)?, b"bad lock");
+            }
+
+            let saved_marker = staged.with_extension("saved");
+            fs::rename(&staged, &saved_marker)?;
+            assert!(ArtifactRunReader::open(&fixture.path, run.family, &run.id).is_err());
+            let saved_residue = fixture.path.with_file_name("saved-retention-residue");
+            for residue in [&run.marker, &lock] {
+                fs::rename(residue, &saved_residue)?;
+                assert_eq!(
+                    prune(&policy, false)?,
+                    RunArtifactPruneAction::RefuseUnfinalized
+                );
+                fs::rename(&saved_residue, residue)?;
+            }
+
+            policy.reclaim_unverifiable = true;
+            assert_eq!(prune(&policy, true)?, RunArtifactPruneAction::WouldDelete);
+            let private_lock = staged.with_file_name(".artifact.lock");
+            let saved_private_lock = private_lock.with_extension("saved");
+            fs::rename(&private_lock, &saved_private_lock)?;
+            policy.external_writers_stopped = true;
+            assert_eq!(
+                prune(&policy, false)?,
+                RunArtifactPruneAction::RefuseUnfinalized
+            );
+            fs::rename(&saved_private_lock, &private_lock)?;
+            policy.external_writers_stopped = false;
+            fs::rename(&saved_marker, &staged)?;
+            assert_eq!(prune(&policy, true)?, RunArtifactPruneAction::WouldDelete);
+
+            fs::write(&lock, lock_bytes)?;
+            assert_eq!(payload_snapshots(&runs)?, before);
+            assert_eq!(
+                crate::artifacts::prune_runs(&fixture.path, run.family, 0, true)?.entries[0].action,
+                crate::artifacts::RunArtifactPruneAction::WouldDelete
+            );
+            crate::safe_state::interrupt_quarantine_container_cleanup(true);
+            let fallback = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+            assert!(crate::artifacts::prune_runs(&fixture.path, run.family, 0, false).is_err());
+            assert!(!payload.path().exists());
+            drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::AlreadyApplied
+            );
+            crate::artifacts::prune_runs(&fixture.path, run.family, 0, false)?;
+            assert!(!staged.exists());
+            drop(fallback);
+
+            let ordinary_id = crate::orchestrator::RunId::new("ordinary-external-run")?;
+            let mut writer = ArtifactRunWriter::reserve(
+                &fixture.path,
+                run.family,
+                ordinary_id.clone(),
+                "retention-regression",
+            )?;
+            let ordinary_payload = writer.run_dir().to_path_buf();
+            let report = run.family.final_report_relative_path();
+            writer.write_bytes(&report, b"{}", ArtifactFileDisposition::PrivateEvidence)?;
+            let finalization = writer.finalize(&report, false)?;
+            ArtifactRunReader::open(&fixture.path, run.family, &ordinary_id)?;
+            let ordinary_marker = staged
+                .parent()
+                .and_then(Path::parent)
+                .context("private artifact runs")?
+                .join(ordinary_id.as_str())
+                .join(".maco-artifact-final.json");
+            let mut bad_mac = serde_json::to_value(finalization)?;
+            bad_mac["hmac_sha256"] = Value::String("0".repeat(64));
+            for invalid in [b"not-json".to_vec(), serde_json::to_vec(&bad_mac)?] {
+                fs::write(&ordinary_marker, invalid)?;
+                policy.reclaim_unverifiable = false;
+                assert_eq!(
+                    prune(&policy, false)?,
+                    RunArtifactPruneAction::RefuseUnfinalized
+                );
+                policy.reclaim_unverifiable = true;
+                assert_eq!(prune(&policy, true)?, RunArtifactPruneAction::WouldDelete);
+            }
+            let unselected = ArtifactRetentionPolicy {
+                max_count: usize::MAX,
+                unfinalized_grace: None,
+                ..policy.clone()
+            };
+            assert_eq!(prune(&unselected, false)?, RunArtifactPruneAction::Keep);
+            assert_eq!(prune(&policy, false)?, RunArtifactPruneAction::Delete);
+            assert!(!ordinary_payload.exists());
+            assert!(!ordinary_marker.exists());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn finalized_artifact_unresolved_legacy_retention_is_preserved_before_pin() -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let runs = finalized_runs(&fixture)?;
+        let run = &runs[0];
+        let payload = run.payload()?;
+        let root = SafeRoot::open_existing(payload.path().parent().context("artifact run root")?)?;
+        let quarantine = root.reserve_direct_child_directory(".quarantine")?;
+        fs::rename(payload.path(), quarantine.path().join(run.id.as_str()))?;
+        fixture.run(|| -> Result<()> {
+            let before = external::inventory(&root)?;
+            for apply in [false, true] {
+                let error = migrate_repository_state(&fixture.path, apply)
+                    .expect_err("legacy retention must recover its own quarantine");
+                assert!(format!("{error:#}").contains("unresolved artifact retention quarantine"));
+                assert!(!fixture.selection.registry_path()?.exists());
+                assert_eq!(external::inventory(&root)?, before);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn near_limit_legacy_artifact_marker_migrates_and_replays_with_one_logical_charge() -> Result<()>
+    {
+        use crate::artifacts::{
+            rewrite_legacy_marker_for_test, scan_migrated_marker_budget_for_test,
+            ArtifactFileRecord,
+        };
+
+        const MARKER_LIMIT: usize = 512 * 1024;
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let runs = finalized_runs(&fixture)?;
+        let run = &runs[0];
+        let payload = run.payload()?;
+        let repo = crate::git_repository::open(&fixture.path)?;
+        let auth = RepositoryAuthenticator::open_migration_source(
+            repo.commondir(),
+            fixture.source.path(),
+        )?;
+        let original: Value = serde_json::from_slice(&run.original)?;
+        let mut size = serde_json::to_vec(&original)?.len();
+        let prefix: PathBuf = (0..10).map(|_| "p".repeat(180)).collect();
+        let directory = SafeRoot::open_or_create(payload.path().join(&prefix))?;
+        let mut files = Vec::new();
+        for index in 0.. {
+            let name = format!("evidence-{index:04}.txt");
+            let record = ArtifactFileRecord {
+                path: prefix.join(&name),
+                bytes: 1,
+                sha256: sha256_hex(b"x"),
+                disposition: ArtifactFileDisposition::PrivateEvidence,
+                identity: None,
+            };
+            size += 1 + serde_json::to_vec(&record)?.len();
+            if size > MARKER_LIMIT {
+                break;
+            }
+            AtomicStateWriter::write_direct(&directory, name, b"x")?;
+            files.push(record);
+        }
+        let bytes = rewrite_legacy_marker_for_test(&payload, &auth, &auth, files)?;
+        assert!((MARKER_LIMIT - 2048..=MARKER_LIMIT).contains(&bytes.len()));
+        fs::write(&run.marker, &bytes)?;
+        with_test_repository_state_selection(fixture.legacy_selection()?, || {
+            ArtifactRunReader::open(&fixture.path, run.family, &run.id).map(drop)
+        })?;
+
+        fixture.run(|| -> Result<()> {
+            let before = payload_snapshots(&runs)?;
+            assert_eq!(
+                read_only_dry_run(&fixture)?.status,
+                StateMigrationStatus::Ready
+            );
+            external::set_fault(external::ExternalFault::ArtifactControlPublished);
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
+            let private = run.control_marker(&fixture)?.context("expanded marker")?;
+            assert!(fs::metadata(&private)?.len() > MARKER_LIMIT as u64);
+            let private_inode = identity_for_path(&private)?;
+            assert_eq!(
+                read_only_dry_run(&fixture)?.status,
+                StateMigrationStatus::Ready
+            );
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::Applied
+            );
+            assert_eq!(
+                migrate_repository_state(&fixture.path, true)?.status,
+                StateMigrationStatus::AlreadyApplied
+            );
+            assert_eq!(identity_for_path(private)?, private_inode);
+            assert_eq!(payload_snapshots(&runs)?, before);
+            ArtifactRunReader::open(&fixture.path, run.family, &run.id)?;
+            drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
+            let context =
+                RepositoryStateContext::open_existing(&repo, None)?.context("completed context")?;
+            let target = RepositoryAuthenticator::open_migration_root(
+                repo.commondir(),
+                &context.shared_state_path(),
+            )?;
+            let logical_bytes = (bytes.len() + runs[1].original.len()) as u64;
+            assert_eq!(
+                scan_migrated_marker_budget_for_test(&fixture.path, &target, logical_bytes)?,
+                runs.len()
+            );
+            let error =
+                scan_migrated_marker_budget_for_test(&fixture.path, &target, logical_bytes - 1)
+                    .expect_err("one fewer byte must exhaust the logical catalog budget");
+            assert!(format!("{error:#}").contains("aggregate budget"));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn finalized_artifact_migration_rejects_tampered_source_and_target_markers() -> Result<()> {
         for point in [
             None,
+            Some(external::ExternalFault::ArtifactControlPublished),
             Some(external::ExternalFault::ArtifactFinalization),
             Some(external::ExternalFault::Retired),
             Some(external::ExternalFault::Receipt),
@@ -484,11 +908,14 @@ mod external_migration {
                 }
                 // Alter only the MAC: the existing structural checksum remains
                 // valid, so rejecting this requires real authentication.
-                let marker = &runs[0].marker;
-                let mut forged: Value = serde_json::from_slice(&fs::read(marker)?)?;
+                let run = &runs[0];
+                let marker = run
+                    .control_marker(&fixture)?
+                    .unwrap_or_else(|| run.marker.clone());
+                let mut forged: Value = serde_json::from_slice(&fs::read(&marker)?)?;
                 forged["hmac_sha256"] = Value::String("0".repeat(64));
                 let bytes = serde_json::to_vec_pretty(&forged)?;
-                fs::write(marker, &bytes)?;
+                fs::write(&marker, &bytes)?;
                 assert!(read_only_dry_run(&fixture).is_err());
                 if point.is_none() {
                     assert!(!fixture.selection.registry_path()?.exists());
@@ -513,12 +940,99 @@ mod external_migration {
         fixture.run(|| -> Result<()> {
             migrate_repository_state(&fixture.path, true)?;
             drop(WorkspaceBudgetLedger::open_or_create(&fixture.path)?);
-            let mut forged: Value = serde_json::from_slice(&fs::read(&runs[0].marker)?)?;
+            let marker = runs[0]
+                .control_marker(&fixture)?
+                .context("migrated control marker")?;
+            let mut forged: Value = serde_json::from_slice(&fs::read(&marker)?)?;
             forged["hmac_sha256"] = Value::String("0".repeat(64));
-            fs::write(&runs[0].marker, serde_json::to_vec_pretty(&forged)?)?;
+            fs::write(marker, serde_json::to_vec_pretty(&forged)?)?;
             assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
             assert!(migrate_repository_state(&fixture.path, true).is_err());
             assert!(ArtifactRunReader::open(&fixture.path, runs[0].family, &runs[0].id).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn completed_migration_refuses_old_payload_only_finalization_even_with_target_mac() -> Result<()>
+    {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let runs = finalized_runs(&fixture)?;
+        fixture.run(|| -> Result<()> {
+            migrate_repository_state(&fixture.path, true)?;
+            let repo = crate::git_repository::open(&fixture.path)?;
+            let context =
+                RepositoryStateContext::open_existing(&repo, None)?.context("completed context")?;
+            let target = RepositoryAuthenticator::open_migration_root(
+                repo.commondir(),
+                &context.shared_state_path(),
+            )?;
+            let retired = fixture
+                .source
+                .path()
+                .with_file_name("state-retired-external-v1");
+            let source =
+                RepositoryAuthenticator::open_migration_source(repo.commondir(), &retired)?;
+            let run = &runs[0];
+            let legacy = crate::artifacts::rewrite_legacy_marker_for_test(
+                &run.payload()?,
+                &source,
+                &target,
+                Vec::new(),
+            )?;
+            fs::write(&run.marker, legacy)?;
+            fs::remove_file(run.control_marker(&fixture)?.context("control marker")?)?;
+            let before = payload_snapshots(&runs)?;
+            let error = migrate_repository_state(&fixture.path, true)
+                .expect_err("live marker must have private authority");
+            assert!(format!("{error:#}").contains("outside private control"));
+            assert!(ArtifactRunReader::open(&fixture.path, run.family, &run.id).is_err());
+            assert!(WorkspaceBudgetLedger::open_or_create(&fixture.path).is_err());
+            assert_eq!(payload_snapshots(&runs)?, before);
+            assert!(retired.is_dir());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn finalized_artifact_migration_scopes_equal_run_ids_to_registered_worktrees() -> Result<()> {
+        let Some(fixture) = Fixture::raw()? else {
+            return Ok(());
+        };
+        let repo = crate::git_repository::open(&fixture.path)?;
+        let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+        let signature = git2::Signature::now("Fixture", "fixture@example.invalid")?;
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
+        let linked = fixture.path.with_file_name("linked");
+        repo.worktree("linked", &linked, None)?;
+        let family = RunArtifactFamily::Consult;
+        let run_id = crate::orchestrator::RunId::new("shared-run-id")?;
+        let report = family.final_report_relative_path();
+        with_test_repository_state_selection(fixture.legacy_selection()?, || -> Result<()> {
+            for (worktree, bytes) in [(&fixture.path, b"main"), (&linked, b"link")] {
+                let mut writer =
+                    ArtifactRunWriter::reserve(worktree, family, run_id.clone(), "consult")?;
+                writer.write_bytes(&report, bytes, ArtifactFileDisposition::PrivateEvidence)?;
+                writer.finalize(&report, false)?;
+            }
+            Ok(())
+        })?;
+        fixture.run(|| -> Result<()> {
+            migrate_repository_state(&fixture.path, true)?;
+            let read =
+                |worktree: &Path| ArtifactRunReader::open(worktree, family, &run_id)?.read(&report);
+            assert_eq!(read(&fixture.path)?, b"main");
+            assert_eq!(read(&linked)?, b"link");
+            let marker = |worktree: &Path| {
+                crate::artifacts::run_dir(worktree, family, &run_id)
+                    .join(".maco-artifact-final.json")
+            };
+            fs::write(marker(&linked), fs::read(marker(&fixture.path))?)?;
+            assert_eq!(read(&fixture.path)?, b"main");
+            assert!(read(&linked).is_err());
+            assert!(migrate_repository_state(&fixture.path, true).is_err());
             Ok(())
         })
     }

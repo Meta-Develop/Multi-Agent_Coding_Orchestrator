@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
 mod git_metadata_projection;
+#[cfg(target_os = "linux")]
+mod writable_git_projection;
+#[cfg(target_os = "linux")]
+pub(crate) use writable_git_projection::WritablePrivateGitProjection;
 mod input_snapshot;
 pub(crate) use input_snapshot::ReadOnlyInputSnapshot;
 #[cfg(target_os = "linux")]
@@ -1338,6 +1342,8 @@ struct WorkspaceSandboxConfig {
     external_managed_read_only_file_capabilities: Vec<ExternalManagedReadOnlyFileCapability>,
     #[cfg(target_os = "linux")]
     gemini_online_read_only_file_bindings: Vec<GeminiOnlineReadOnlyFileBinding>,
+    #[cfg(target_os = "linux")]
+    writable_private_git_projections: Vec<WritablePrivateGitProjection>,
     writable_artifact_roots: Vec<PathBuf>,
     hidden_roots: Vec<PathBuf>,
     isolated_host_view: bool,
@@ -1361,6 +1367,8 @@ impl WorkspaceSandboxConfig {
             external_managed_read_only_file_capabilities: Vec::new(),
             #[cfg(target_os = "linux")]
             gemini_online_read_only_file_bindings: Vec::new(),
+            #[cfg(target_os = "linux")]
+            writable_private_git_projections: Vec::new(),
             writable_artifact_roots: Vec::new(),
             hidden_roots: Vec::new(),
             isolated_host_view: false,
@@ -1494,6 +1502,17 @@ pub struct StrictOfflineWorkspaceProfile {
 }
 
 impl StrictOfflineWorkspaceProfile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_writable_private_git_projection(
+        mut self,
+        projection: WritablePrivateGitProjection,
+    ) -> Self {
+        self.config
+            .writable_private_git_projections
+            .push(projection);
+        self
+    }
+
     /// First-party public OS inputs only. Alias destinations are fixed, verified
     /// usr-merge pairs, never caller-supplied paths or general symlink mounts.
     pub(crate) fn with_public_system_directories(self) -> io::Result<Self> {
@@ -1772,6 +1791,17 @@ impl fmt::Debug for ExternalClaudeProfile {
 }
 
 impl ExternalClaudeProfile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_writable_private_git_projection(
+        mut self,
+        projection: WritablePrivateGitProjection,
+    ) -> Self {
+        self.config
+            .writable_private_git_projections
+            .push(projection);
+        self
+    }
+
     pub(crate) fn read_only(
         workspace_root: impl Into<PathBuf>,
         parent_relay_socket: impl Into<PathBuf>,
@@ -1873,6 +1903,17 @@ impl ExternalClaudeProfile {
 }
 
 impl ExternalCodexProfile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_writable_private_git_projection(
+        mut self,
+        projection: WritablePrivateGitProjection,
+    ) -> Self {
+        self.config
+            .writable_private_git_projections
+            .push(projection);
+        self
+    }
+
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite),
@@ -1987,6 +2028,17 @@ pub struct ExternalCursorProfile {
 }
 
 impl ExternalCursorProfile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_writable_private_git_projection(
+        mut self,
+        projection: WritablePrivateGitProjection,
+    ) -> Self {
+        self.config
+            .writable_private_git_projections
+            .push(projection);
+        self
+    }
+
     pub(crate) fn read_only(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadOnly),
@@ -2055,6 +2107,17 @@ impl ExternalCursorProfile {
 }
 
 impl ExternalGrokProfile {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_writable_private_git_projection(
+        mut self,
+        projection: WritablePrivateGitProjection,
+    ) -> Self {
+        self.config
+            .writable_private_git_projections
+            .push(projection);
+        self
+    }
+
     pub(crate) fn read_only(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadOnly),
@@ -4627,6 +4690,15 @@ fn validate_workspace_config_bounds(config: &WorkspaceSandboxConfig) -> std::io:
     }
     #[cfg(target_os = "linux")]
     {
+        if config.writable_private_git_projections.len() > MAX_SANDBOX_PATHS_PER_CLASS {
+            return Err(io::Error::other(
+                "private Git projection vector exceeds its safety bound",
+            ));
+        }
+        for projection in &config.writable_private_git_projections {
+            validate_bounded_path(projection.source(), "private Git projection source")?;
+            validate_bounded_path(projection.target(), "private Git projection target")?;
+        }
         if config.external_codex_writable_file_capabilities.len() > MAX_SANDBOX_PATHS_PER_CLASS {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -4699,7 +4771,15 @@ fn validate_workspace_config_bounds(config: &WorkspaceSandboxConfig) -> std::io:
         .and_then(|total| total.checked_add(config.hidden_roots.len()));
     #[cfg(target_os = "linux")]
     let total = total
-        .and_then(|total| total.checked_add(config.gemini_online_read_only_file_bindings.len()));
+        .and_then(|total| total.checked_add(config.gemini_online_read_only_file_bindings.len()))
+        .and_then(|total| {
+            total.checked_add(
+                config
+                    .writable_private_git_projections
+                    .len()
+                    .checked_mul(3)?,
+            )
+        });
     let total = total.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,

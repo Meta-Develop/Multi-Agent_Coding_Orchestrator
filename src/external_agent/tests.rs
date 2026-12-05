@@ -4139,9 +4139,21 @@ fn managed_child_materialization_profile_exposes_only_primary_authorship_guard()
     assert!(!child
         .join(".agents/scripts/check-human-authorship")
         .exists());
-    let expected = StrictOfflineWorkspaceProfile::read_only(&child)
+    let mut expected = StrictOfflineWorkspaceProfile::read_only(&child)
         .with_writable_artifact_root(boundary.private_git_dir())
         .with_visible_read_only_root(boundary.shared_object_dir());
+    // Exact guard visibility must retain the internal control and account-domain masks.
+    let mut hidden_roots = crate::repository_state::unbound_control_masks()?;
+    hidden_roots.extend([
+        common.join("maco"),
+        common.join("maco/state"),
+        common.join("maco-state-migration-v1"),
+    ]);
+    hidden_roots.sort();
+    hidden_roots.dedup();
+    for root in hidden_roots {
+        expected = expected.with_hidden_root(root);
+    }
     let hook_profile = expected
         .clone()
         .with_visible_read_only_file(common.join("hooks/commit-msg"));
@@ -5024,6 +5036,243 @@ fn managed_private_git_external_parent_is_identity_bound_and_never_falls_back() 
         SafeRoot::open_existing(private.join("objects"))?,
         Some(context),
     )?;
+    if crate::process_runner::trusted_linux_runtime_root().is_ok() {
+        crate::machine_global::with_test_repository_state_selection(
+            selection.clone(),
+            || -> Result<()> {
+                let git = managed_worktree_git_metadata_with_mode(&child, false, false)?
+                    .context("registered private Git")?;
+                let state =
+                    external_control_state_binding(&child)?.context("physical state masks")?;
+                let view = ManagedChildGitView::new(&git, state.hidden_roots(), None)?;
+                let second = ManagedChildGitView::new(&git, state.hidden_roots(), None)?;
+                assert_ne!(
+                    view.git_dir(),
+                    second.git_dir(),
+                    "each launch receives fresh scaffolding"
+                );
+                assert!(view
+                    .git_dir()
+                    .starts_with(crate::process_runner::trusted_linux_runtime_root()?));
+                assert!(!view.git_dir().starts_with(&private));
+                assert!(ManagedChildGitView::new(&git, &[], None).is_err());
+                let mut controls = ProtectedWorktreeControls {
+                    managed_git: Some(git.clone()),
+                    managed_git_view: Some(view.clone()),
+                    control_hidden_roots: state.hidden_roots().to_vec(),
+                    ..Default::default()
+                };
+                let environment = managed_git_environment_for_controls(&git, &controls)?;
+                assert_eq!(environment["GIT_DIR"], view.git_dir().to_string_lossy());
+                assert_eq!(
+                    environment["GIT_OBJECT_DIRECTORY"],
+                    view.object_dir().to_string_lossy()
+                );
+                assert_eq!(
+                    environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"],
+                    git.shared_object_dir.to_string_lossy()
+                );
+                let command = ExternalAgentCommand::codex(
+                    PathBuf::from("/usr/bin/true"),
+                    &child,
+                    child.join("prompt.txt"),
+                    child.join("events.jsonl"),
+                    child.join("incoming/report.json"),
+                    Duration::from_secs(1),
+                )
+                .with_workspace_access(WorkspaceAccess::ReadWrite);
+                let permissions = codex_filesystem_permissions(&command, &controls);
+                assert!(permissions.contains(&toml_basic_string(
+                    view.git_dir().to_str().context("child path")?
+                )));
+                assert!(!permissions
+                    .contains(&toml_basic_string(private.to_str().context("source path")?)));
+                let boundary = ManagedChildGitBoundary {
+                    workspace: fs::canonicalize(&child)?,
+                    metadata: git.clone(),
+                };
+                let profile = complete_managed_child_materialization_git_profile(
+                    &boundary,
+                    StrictOfflineWorkspaceProfile::read_only(&child)
+                        .with_visible_read_only_root(&git.shared_object_dir)
+                        .with_writable_private_git_projection(view.projection()),
+                )?;
+                for hidden in state.hidden_roots() {
+                    assert!(profile.hidden_roots().contains(hidden));
+                }
+                assert!(!profile.writable_artifact_roots().contains(&private));
+                // Execute the real preflight seams through a real paused child.
+                // The Git source inode stays fixed while its authority changes.
+                let probe_program = child.join("registered-view-probe");
+                let marker = child.join("projected-probe-ran");
+                fs::write(
+                    &probe_program,
+                    "#!/bin/sh\nprintf released > projected-probe-ran\nprintf 'codex 0.162.0\\n'\n",
+                )?;
+                fs::set_permissions(&probe_program, fs::Permissions::from_mode(0o700))?;
+                let config_bytes = fs::read(&config)?;
+                let source_before = snapshot_managed_git_tree(&private)?;
+                for version in [true, false] {
+                    for unproven in [false, true] {
+                        let probe_view =
+                            ManagedChildGitView::new(&git, state.hidden_roots(), None)?;
+                        let probe_carrier = SafeRoot::open_existing(
+                            probe_view.git_dir().parent().context("probe carrier")?,
+                        )?;
+                        let mut probe_controls = controls.clone();
+                        probe_controls.managed_git_view = Some(probe_view.clone());
+                        let probe_profile = SideEffectConfinementProfile::StrictOfflineWorkspace(
+                            complete_managed_child_materialization_git_profile(
+                                &boundary,
+                                StrictOfflineWorkspaceProfile::read_only(&child)
+                                    .with_visible_read_only_root(&git.shared_object_dir)
+                                    .with_writable_private_git_projection(probe_view.projection()),
+                            )?,
+                        );
+                        let probe_environment =
+                            managed_git_environment_for_controls(&git, &probe_controls)?;
+                        let mut evidence = EnvironmentPreflightProcessEvidence {
+                            private_git_controls: Some(probe_controls.clone()),
+                            ..Default::default()
+                        };
+                        if version {
+                            fs::write(&config, b"changed-after-projection-construction")?;
+                        } else {
+                            fs::set_permissions(&config, fs::Permissions::from_mode(0o666))?;
+                        }
+                        let mut run = || -> bool {
+                            if version {
+                                let failure = run_fixed_version_probe(
+                                    EnvironmentExecutable::Codex,
+                                    ExternalAgentInvocation::CodexSupervisor,
+                                    &probe_program,
+                                    &child,
+                                    Duration::from_secs(30),
+                                    &ProcessCancellation::new(),
+                                    &probe_environment,
+                                    &probe_profile,
+                                    None,
+                                    None,
+                                    None,
+                                    &mut evidence,
+                                )
+                                .expect_err(
+                                    "registered version probe must veto at the paused gate",
+                                );
+                                assert!(
+                                    failure.summary.contains("registered private Git"),
+                                    "{}",
+                                    failure.summary
+                                );
+                                evidence.started
+                            } else {
+                                let spec = ProcessSpec::direct(
+                                    "projected fixed sandbox probe",
+                                    &probe_program,
+                                    Vec::<OsString>::new(),
+                                    &child,
+                                    4096,
+                                )
+                                .with_environment(EnvironmentMode::ClearAndSet(
+                                    probe_environment.clone(),
+                                ))
+                                .with_side_effect_confinement(probe_profile.clone())
+                                .with_containment(
+                                    crate::process_runner::ContainmentPolicy::Required,
+                                )
+                                .with_timeout(Some(Duration::from_secs(30)));
+                                let error = run_grok_fixed_sandbox_probe(
+                                    spec,
+                                    &ProcessCancellation::new(),
+                                    &probe_controls,
+                                )
+                                .expect_err(
+                                    "registered sandbox probe must veto at the paused gate",
+                                );
+                                assert!(error.pre_release_rollback_evidence().is_some());
+                                true
+                            }
+                        };
+                        let refused =
+                            crate::process_runner::start_gate_fixture_tests::with_paused_child(
+                                || {
+                                    if unproven {
+                                        crate::process_runner::with_unproven_start_gate_wait_for_test(run)
+                                    } else {
+                                        run()
+                                    }
+                                },
+                            );
+                        assert!(refused);
+                        assert!(!marker.exists());
+                        fs::write(&config, &config_bytes)?;
+                        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+                        if unproven {
+                            // A later clean use must not erase the unknown one.
+                            probe_view.begin_use().settle(true);
+                        }
+                        drop(evidence);
+                        drop(probe_profile);
+                        drop(probe_controls);
+                        drop(probe_view);
+                        assert_eq!(
+                            probe_carrier.path().exists(),
+                            unproven,
+                            "probe use must own carrier quiescence"
+                        );
+                        assert_eq!(snapshot_managed_git_tree(&private)?, source_before);
+                        if unproven {
+                            // Only this test's no-descendant paused child has
+                            // actually been killed/waited; production preserves.
+                            let runtime = SafeRoot::open_existing(
+                                crate::process_runner::trusted_linux_runtime_root()?,
+                            )?;
+                            crate::safe_state::remove_direct_child_tree(
+                                &runtime,
+                                probe_carrier.path().file_name().context("carrier name")?,
+                                Some(probe_carrier.identity()),
+                                crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                            )?;
+                        }
+                    }
+                }
+                // A sibling workspace cannot borrow this source's registration.
+                let wrong_workspace =
+                    SafeRoot::open_or_create(temp.path().join("wrong-workspace"))?;
+                let mut wrong = git.clone();
+                wrong.storage_binding.workspace = wrong_workspace;
+                assert!(view.verify(&wrong).is_err());
+                let target = second.git_dir().to_path_buf();
+                let carrier = target.parent().context("carrier")?.to_path_buf();
+                second.before_launch();
+                second.record_quiescence(true);
+                drop(second);
+                assert!(
+                    !carrier.exists(),
+                    "verified quiescence releases only empty scaffolding"
+                );
+                let source_old = private.with_extension("view-retained");
+                fs::rename(&private, &source_old)?;
+                SafeRoot::open_or_create(&private)?;
+                assert!(view.verify(&git).is_err());
+                fs::remove_dir(&private)?;
+                fs::rename(source_old, &private)?;
+                view.verify(&git)?;
+                controls.managed_git_view = None;
+                let carrier = view.git_dir().parent().context("carrier")?.to_path_buf();
+                drop(profile);
+                drop(view);
+                assert!(!carrier.exists());
+                assert!(
+                    private.exists(),
+                    "durable private Git outlives every child view"
+                );
+                Ok(())
+            },
+        )?;
+    } else {
+        eprintln!("SKIP private Git view checks: trusted /run/user runtime unavailable");
+    }
     let old = private.with_extension("retained");
     fs::rename(&private, &old)?;
     SafeRoot::open_or_create(&private)?;
@@ -5338,11 +5587,63 @@ fn managed_git_hooks_path_and_unsafe_commit_hooks_fail_closed() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn contained_managed_commit_uses_private_objects_and_leaves_shared_git_unchanged() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     skip_without_containment!(ok);
     let temp = tempfile::tempdir()?;
-    let (primary, child, common, child_git_dir) = create_linked_git_metadata_fixture(temp.path())?;
+    contained_managed_commit_fixture(temp.path(), false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn contained_external_git_view_commits_and_imports_without_exposing_authority() -> Result<()> {
+    use crate::machine_global::{
+        with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+    };
+    use crate::safe_state::SafeRoot;
+    use std::os::unix::fs::PermissionsExt;
+    skip_without_containment!(ok);
+    let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let base = fs::canonicalize(temp.path())?;
+    let control = SafeRoot::open_or_create(base.join("control"))?;
+    let configuration = SafeRoot::open_or_create(base.join("configuration"))?;
+    let config = configuration.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: Some(control.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let selection =
+        RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+    // Actual namespace/commit test on Linux payloads. It does not qualify DrvFs.
+    with_test_repository_state_selection(selection, || {
+        contained_managed_commit_fixture(&base, true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn contained_managed_commit_fixture(root: &Path, external: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (primary, child, common, child_git_dir) = create_linked_git_metadata_fixture(root)?;
+    if external {
+        fs::remove_dir(common.join("maco/state"))?;
+        fs::remove_dir(common.join("maco"))?;
+        let primary_repository = crate::git_repository::open(&primary)?;
+        crate::repository_state::RepositoryStateContext::establish_or_open(
+            &primary_repository,
+            None,
+        )?;
+        let child_repository = crate::git_repository::open(&child)?;
+        crate::repository_state::RepositoryStateContext::establish_or_open(
+            &child_repository,
+            None,
+        )?;
+    }
     let repository = crate::git_repository::open(&child)?;
     let mut config = repository.config()?;
     config.set_str("user.name", "Approved Owner")?;
@@ -5408,6 +5709,12 @@ exec "$guard"
         &program,
         r#"#!/bin/sh
 set -u
+if [ -n "${MACO_EXTERNAL_PRIVATE_SOURCE:-}" ]; then
+  if test -r "$MACO_EXTERNAL_PRIVATE_SOURCE" || test -r "$MACO_EXTERNAL_CONTROL"; then exit 46; fi
+  if test -r "$GIT_DIR/../worktree-state-binding-v1.json"; then exit 47; fi
+  if printf 'tamper\n' >> "$GIT_DIR/HEAD" 2>/dev/null; then exit 48; fi
+  if printf 'tamper\n' >> "$GIT_DIR/config" 2>/dev/null; then exit 49; fi
+fi
 hook="$(git rev-parse --git-path hooks/commit-msg)"
 guard="$(git rev-parse --show-toplevel)/.agents/scripts/check-human-authorship"
 if printf 'tamper\n' >> "$hook" 2>/dev/null; then
@@ -5439,7 +5746,7 @@ exit 0
     )?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
 
-    let incoming = temp.path().join("incoming");
+    let incoming = root.join("incoming");
     fs::create_dir(&incoming)?;
     let command = managed_git_command(&child, &incoming);
     let controls = protected_worktree_controls(&command)?;
@@ -5453,7 +5760,17 @@ exit 0
         ExternalProgramTrust::TrustedSystemCodex,
         &controls,
     )?;
-    let mut environment = managed_git_environment(git)?;
+    let mut environment = managed_git_environment_for_controls(git, &controls)?;
+    if external {
+        environment.insert(
+            "MACO_EXTERNAL_PRIVATE_SOURCE".into(),
+            git.private_git_dir.display().to_string(),
+        );
+        environment.insert(
+            "MACO_EXTERNAL_CONTROL".into(),
+            git.storage_binding.parent.path().display().to_string(),
+        );
+    }
     environment.extend(BTreeMap::from([
         ("GIT_WORK_TREE".to_string(), child.display().to_string()),
         ("HOME".to_string(), child.display().to_string()),
@@ -5461,7 +5778,41 @@ exit 0
         ("LC_ALL".to_string(), "C".to_string()),
         ("PATH".to_string(), TRUSTED_PATH.to_string()),
     ]));
-    let output = crate::process_runner::run_process(
+    if external {
+        let mut evidence = EnvironmentPreflightProcessEvidence {
+            private_git_controls: Some(controls.clone()),
+            ..Default::default()
+        };
+        run_fixed_version_probe(
+            EnvironmentExecutable::Git,
+            ExternalAgentInvocation::CodexSupervisor,
+            &crate::merge::resolve_trusted_executable("git")?,
+            &child,
+            Duration::from_secs(30),
+            &ProcessCancellation::new(),
+            &environment,
+            &profile,
+            None,
+            None,
+            None,
+            &mut evidence,
+        )
+        .map_err(|failure| {
+            anyhow::anyhow!(
+                "valid projected version preflight refused: {}",
+                failure.summary
+            )
+        })?;
+        assert!(evidence
+            .process_tree
+            .is_some_and(ProcessTreeEvidence::is_verified_empty));
+    }
+    if let Some(view) = &controls.managed_git_view {
+        assert!(external);
+        assert_ne!(view.git_dir(), git.private_git_dir);
+        view.before_launch();
+    }
+    let (output, _) = run_codex_batch_process(
         ProcessSpec::direct(
             "contained managed Git commit proof",
             &program,
@@ -5474,7 +5825,13 @@ exit 0
         .with_side_effect_confinement(profile)
         .with_stdin(StdinMode::Null)
         .with_timeout(Some(Duration::from_secs(10))),
+        &ProcessCancellation::new(),
+        None,
+        &controls,
     )?;
+    if let Some(view) = &controls.managed_git_view {
+        view.record_quiescence(output.process_tree.is_verified_empty());
+    }
 
     assert!(output.safety_evidence_verified());
     assert_eq!(
@@ -5514,6 +5871,20 @@ exit 0
         "initial\ncontained child change\n"
     );
     assert!(child_git_dir.join("index").exists());
+
+    let physical_private = git.private_git_dir.clone();
+    let carrier = controls
+        .managed_git_view
+        .as_ref()
+        .and_then(|view| view.git_dir().parent().map(Path::to_path_buf));
+    drop(controls);
+    if let Some(carrier) = carrier {
+        assert!(!carrier.exists());
+    }
+    assert!(
+        physical_private.exists(),
+        "collection uses durable physical Git after view teardown"
+    );
 
     let imported = collect_and_import_managed_child_git_commit(
         &primary,

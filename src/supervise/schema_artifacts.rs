@@ -4956,27 +4956,19 @@ pub(super) fn read_finalized_supervisor_report(
         }
     };
     validate_active_artifact_run_dir(run_dir, &run_metadata)?;
-    let marker = run_dir.join(ARTIFACT_FINALIZATION_MARKER);
-    match fs::symlink_metadata(&marker) {
-        Ok(_) => {
-            let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)
-                .with_context(|| {
-                    format!(
-                        "supervisor run '{}' is not a verified finalized artifact",
-                        run_id.as_str()
-                    )
-                })?;
-            let report = read_supervisor_final_report(&reader)?;
-            super::target_containment::verify_researcher_inputs(&reader, &report)?;
-            Ok(Some(report))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "failed to inspect supervisor finalization marker {}",
-                marker.display()
-            )
-        }),
+    if crate::artifacts::finalization_marker_present(repo, RunArtifactFamily::Supervise, run_id)? {
+        let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)
+            .with_context(|| {
+                format!(
+                    "supervisor run '{}' is not a verified finalized artifact",
+                    run_id.as_str()
+                )
+            })?;
+        let report = read_supervisor_final_report(&reader)?;
+        super::target_containment::verify_researcher_inputs(&reader, &report)?;
+        Ok(Some(report))
+    } else {
+        Ok(None)
     }
 }
 

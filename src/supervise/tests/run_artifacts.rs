@@ -1,5 +1,101 @@
 use super::*;
 
+/// Exercises real store/marker selection with a simulation runner. This is not
+/// a DrvFs, provider, systemd, or live WSL qualification test.
+#[cfg(target_os = "linux")]
+#[test]
+fn separated_supervisor_run_status_collect_share_external_authority() -> Result<()> {
+    use crate::machine_global::{
+        with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let Some(control_temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let (temp, repo) = injected_repository();
+    let base = fs::canonicalize(control_temp.path())?;
+    let control = crate::safe_state::SafeRoot::open_or_create(base.join("control"))?;
+    let config = base.join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: Some(control.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let selection =
+        RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+    with_test_repository_state_selection(selection, || -> Result<()> {
+        // An empty scheduler fixture isolates run persistence from child launch.
+        // Production plan parsing still requires an actual assignment.
+        let mut plan = injected_plan(injected_assignment(false), 0);
+        plan.assignments.clear();
+        let mut options = injected_options(&repo, temp.path(), "separated-state");
+        options.runtime = SupervisorRuntime::Fake;
+        let run_id = options.run_id.clone();
+        let mut runner = |_command: &ExternalAgentCommand| -> ExternalAgentRun {
+            panic!("simulation must never launch a provider")
+        };
+        let report = run_supervisor_plan_with_runner(
+            plan,
+            SupervisorConsultantPlan::default(),
+            options,
+            SupervisorExecutionRuntime::NonpublishableSimulation,
+            &mut runner,
+        )?;
+        assert!(!report.publishable);
+        let payload = crate::artifacts::run_dir(&repo, RunArtifactFamily::Supervise, &run_id);
+        assert!(!payload.join(ARTIFACT_FINALIZATION_MARKER).exists());
+        assert!(!repo.join(".git/maco/state").exists());
+        assert!(crate::artifacts::finalization_marker_present(
+            &repo,
+            RunArtifactFamily::Supervise,
+            &run_id
+        )?);
+        let status = supervisor_status(&repo, run_id.clone())?;
+        assert_eq!(status.lifecycle, SupervisorRunLifecycle::Finalized);
+        assert_eq!(status.final_report.as_ref(), Some(&report));
+        let collected = collect_supervisor_run(&repo, run_id.clone())?;
+        assert_eq!(collected.run_id, run_id);
+        assert_eq!(collected.run_lifecycle, SupervisorRunLifecycle::Finalized);
+        assert_eq!(collected.success, report.success);
+        for command in ["status", "collect"] {
+            use clap::Parser;
+            crate::cli::Cli::try_parse_from(vec![
+                std::ffi::OsString::from("maco"),
+                "supervise".into(),
+                command.into(),
+                run_id.as_str().into(),
+                "--repo".into(),
+                repo.as_os_str().to_owned(),
+            ])?
+            .run()?;
+        }
+        let repository = crate::git_repository::open(&repo)?;
+        let context =
+            crate::repository_state::RepositoryStateContext::open_existing(&repository, None)?
+                .context("external namespace")?;
+        let marker = context
+            .worktree_state_path()
+            .context("worktree namespace")?
+            .join("artifacts-control-v1/supervise/runs/separated-state")
+            .join(ARTIFACT_FINALIZATION_MARKER);
+        // A copied payload marker cannot replace a missing private authority.
+        let marker_bytes = fs::read(&marker)?;
+        fs::rename(&marker, marker.with_file_name("retained-marker"))?;
+        fs::write(payload.join(ARTIFACT_FINALIZATION_MARKER), marker_bytes)?;
+        assert!(
+            collect_supervisor_run(&repo, run_id.clone())?.run_lifecycle
+                != SupervisorRunLifecycle::Finalized
+        );
+        assert!(ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id).is_err());
+        Ok(())
+    })
+}
+
 fn validate_supervisor_collect_with_advertised_schema(report: &SupervisorCollectReport) {
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("schemas/supervisor-collect-report-v1.schema.json");

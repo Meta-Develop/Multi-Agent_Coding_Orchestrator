@@ -575,14 +575,6 @@ impl std::fmt::Debug for ManagedRegistryAdmissionPermit {
 impl ManagedWorktreeRegistryStore {
     fn open(repo: &Repository) -> Result<Self> {
         let repository = managed_repository_binding(repo)?;
-        let selection = crate::repository_state::control_selection(&repository.common_dir)?;
-        if selection
-            .as_ref()
-            .is_some_and(|selection| selection.root().is_some())
-        {
-            crate::repository_state::ExecutionGate::UnsupportedUntilMigrationComplete
-                .require_runtime()?;
-        }
         let legacy_state_root = repository.common_dir.join("maco").join("state");
         let (state_root, context) =
             crate::repository_state::open_shared_control(&repository.common_dir, true)
@@ -592,9 +584,10 @@ impl ManagedWorktreeRegistryStore {
                         legacy_state_root.display()
                     )
                 })?;
-        // Recheck after opening to preserve the gate if selection changes.
+        // This store contains control records only. Child private Git execution
+        // retains its separate gate in external_agent.
         if let Some(context) = &context {
-            context.require_runtime()?;
+            context.revalidate()?;
         }
         Ok(Self {
             repo_path: repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf(),

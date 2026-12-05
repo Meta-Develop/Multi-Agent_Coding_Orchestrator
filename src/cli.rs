@@ -115,6 +115,9 @@ const MAX_PROMPT_EXCERPT_BYTES: u64 = 32 * 1024;
 const MAX_PROMPT_EXCERPT_TOTAL_BYTES: usize = 48 * 1024;
 const MAX_PROMPT_PATHS: usize = 64;
 const MAX_SUPERVISE_GOAL_FILE_BYTES: u64 = 256 * 1024;
+// Match the core supervisor reader while retaining bytes for its parser;
+// actual external execution consumes the resulting loaded plan in memory.
+const MAX_SUPERVISE_PLAN_PREFLIGHT_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EVALUATION_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
@@ -133,7 +136,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
 #[command(long_version = crate::build_identity::LONG_VERSION)]
 struct CliArgs {
     /// Select the registered Rust repository-state root (not Python workbench state).
-    /// External runtime execution remains gated until all stores and confinement migrate.
+    /// Supports external control state; writable private Git execution remains gated.
     #[arg(long, global = true, value_name = "REGISTERED_REPOSITORY_STATE_ROOT")]
     state_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -587,6 +590,12 @@ fn admit_repository_state_paths(
     check_workspace: bool,
     requested: Option<&Path>,
 ) -> Result<()> {
+    if matches!(command, ["supervise", "run"]) {
+        // Run owns explicit configuration/runtime binding and parsed-plan
+        // admission. Never route it through the legacy generic runtime gate,
+        // including callers entering this helper without the outer Clap gate.
+        return Ok(());
+    }
     let selection = match machine_global_config {
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
         None => crate::machine_global::default_repository_state_selection()?,
@@ -599,13 +608,19 @@ fn admit_repository_state_paths(
         return Ok(());
     }
     if migrated_control_command(command) {
-        require_repository_state_selection(selection.as_ref(), requested)?;
+        if common_directories.is_empty() {
+            require_repository_state_selection(selection.as_ref(), requested)?;
+        }
         for common in common_directories {
             let repo = crate::git_repository::open(common)?;
-            let effective = match &selection {
-                Some(selection) => Some(selection.clone()),
-                None => crate::repository_state::control_selection(common)?,
+            let effective = if machine_global_config.is_some() {
+                selection.clone()
+            } else {
+                // A recorded explicit authority wins over the current default
+                // config, including a default that selects legacy placement.
+                crate::repository_state::control_selection(common)?
             };
+            require_repository_state_selection(effective.as_ref(), requested)?;
             // Admission inspects only. Store writers establish a new binding;
             // queries must never initialize or recover an absent namespace.
             if effective
@@ -674,6 +689,8 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | ["repo", "query", "risk"]
             | ["agents", "list"]
             | ["worktree", "list" | "pending"]
+            | ["supervise", "status" | "collect"]
+            | ["supervise", "artifacts", "list" | "latest" | "prune"]
     )
 }
 
@@ -704,10 +721,432 @@ fn checkpoint_repository_hint_for_admission(path: &Path) -> Option<PathBuf> {
 #[cfg(all(test, target_os = "linux"))]
 mod repository_state_admission_tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct AdmissionInventoryEntry {
+        path: PathBuf,
+        device: u64,
+        inode: u64,
+        mode: u32,
+        uid: u32,
+        contents: Option<Vec<u8>>,
+    }
+
+    // Small fixture inventory: detect authority, lock, payload or Git mutation
+    // without following links or recording access times changed by valid reads.
+    fn admission_inventory(root: &Path) -> Result<Vec<AdmissionInventoryEntry>> {
+        let mut pending = vec![root.to_path_buf()];
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        while let Some(path) = pending.pop() {
+            assert!(entries.len() < 256, "fixture inventory entry bound");
+            let metadata = fs::symlink_metadata(&path)?;
+            let contents = if metadata.is_dir() {
+                for child in fs::read_dir(&path)? {
+                    pending.push(child?.path());
+                }
+                None
+            } else {
+                assert!(
+                    metadata.is_file(),
+                    "fixture must have no links/special files"
+                );
+                let contents = BoundedRegularReader::read_tree_no_follow(&path, 1024 * 1024)?;
+                bytes += contents.len();
+                assert!(bytes <= 2 * 1024 * 1024, "fixture inventory byte bound");
+                Some(contents)
+            };
+            entries.push(AdmissionInventoryEntry {
+                path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                contents,
+            });
+        }
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(entries)
+    }
 
     #[test]
-    fn every_explicit_machine_config_entrypoint_refuses_external_state_before_dispatch(
+    fn actual_read_only_cli_run_reaches_mocked_provider_catalog_after_pure_admission() -> Result<()>
+    {
+        use crate::machine_global::{
+            with_test_repository_state_selection, DeclaredGlobalRootConfig,
+            RepositoryStateSelection,
+        };
+        use crate::safe_state::SafeRoot;
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let Ok(trusted) = crate::process_runner::trusted_linux_runtime_root() else {
+            eprintln!("SKIP: trusted /run/user/<uid> runtime is unavailable");
+            return Ok(());
+        };
+        let runtime = tempfile::Builder::new()
+            .prefix("maco-cli-state-test-")
+            .tempdir_in(trusted)?;
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
+        let base = fs::canonicalize(temp.path())?;
+        let control = SafeRoot::open_or_create(base.join("control"))?;
+        let durable = SafeRoot::open_or_create(base.join("machine-state"))?;
+        let repo_path = base.join("repo");
+        git2::Repository::init(&repo_path)?;
+        fs::write(repo_path.join("source.rs"), "pub fn source() {}\n")?;
+        let config = base.join("machine-global.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: durable.path().to_path_buf(),
+                repository_state_root: Some(control.path().to_path_buf()),
+                roots: vec![DeclaredGlobalRootConfig {
+                    id: "runtime".to_string(),
+                    path: runtime.path().to_path_buf(),
+                    protected_paths: Vec::new(),
+                    quarantine_grace_seconds: 60,
+                }],
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let registry = base.join("registrations");
+        let selection =
+            RepositoryStateSelection::load(&config)?.with_test_registry(registry.clone());
+        let plan = base.join("readonly-plan.json");
+        fs::write(
+            &plan,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1, "task": "review source.rs", "max_depth": 2,
+                "max_child_assignments": 1, "max_child_retries": 0, "child_timeout_seconds": 10,
+                "assignments": [{"id": "research", "role": "researcher", "role_category": "read_only_researcher", "phase": "execution", "assigned_paths": ["source.rs"], "worker_assignments": []}]
+            }))?,
+        )?;
+        let plan_operand = [plan.as_os_str().to_owned()];
+        let missing_goal_operand = [
+            OsString::from("--from-goal"),
+            base.join("missing-goal.txt").into_os_string(),
+        ];
+        let invoke = |runtime_id: &str, operand: &[OsString], run_id: Option<&str>| -> Result<()> {
+            let mut argv = vec![OsString::from("maco"), "supervise".into(), "run".into()];
+            argv.extend_from_slice(operand);
+            argv.extend([
+                "--repo".into(),
+                repo_path.as_os_str().to_owned(),
+                "--machine-global-config".into(),
+                config.as_os_str().to_owned(),
+                "--machine-global-runtime-root-id".into(),
+                runtime_id.into(),
+                "--runtime".into(),
+                "codex".into(),
+                "--max-tokens".into(),
+                "20".into(),
+            ]);
+            if let Some(run_id) = run_id {
+                argv.extend([OsString::from("--run-id"), run_id.into()]);
+            }
+            Cli::try_parse_from(argv)?.run()
+        };
+        let refuse_without_writes = |runtime_id: &str,
+                                     operand: &[OsString],
+                                     run_id: Option<&str>|
+         -> Result<anyhow::Error> {
+            let before = (
+                admission_inventory(&base)?,
+                admission_inventory(runtime.path())?,
+            );
+            let (result, catalog_calls) = supervise::with_test_plan_file_catalog_refusal(|| {
+                invoke(runtime_id, operand, run_id)
+            });
+            let error = result.expect_err("invalid input must refuse before authority writes");
+            assert_eq!(catalog_calls, 0, "invalid input reached provider catalog");
+            assert_eq!(
+                before,
+                (
+                    admission_inventory(&base)?,
+                    admission_inventory(runtime.path())?
+                ),
+                "invalid input changed repository, registry, durable/control or runtime inventory"
+            );
+            assert!(!registry.exists());
+            assert!(control.direct_child_names_bounded(1)?.is_empty());
+            assert!(durable.direct_child_names_bounded(1)?.is_empty());
+            Ok(error)
+        };
+        with_test_repository_state_selection(selection.clone(), || -> Result<()> {
+            let error = refuse_without_writes("typo", &plan_operand, None)?;
+            assert!(format!("{error:#}").contains("not declared"));
+            let error = refuse_without_writes("runtime", &missing_goal_operand, None)?;
+            assert!(format!("{error:#}").contains("failed to read goal/spec"));
+            let goal = base.join("goal.txt");
+            let goal_operand = [OsString::from("--from-goal"), goal.as_os_str().to_owned()];
+            for text in [
+                String::new(),
+                " \t\r\n\u{2003}".to_string(),
+                "##\n# \n".to_string(),
+                "x".repeat(16 * 1024 + 1),
+                "- review source.rs\n".repeat(129),
+            ] {
+                let core_error = crate::planning::validate_task_spec_input("", &text)
+                    .expect_err("core fragment validator rejects this exact operand")
+                    .to_string();
+                fs::write(&goal, &text)?;
+                let error = refuse_without_writes("runtime", &goal_operand, None)?;
+                assert!(format!("{error:#}").contains(&core_error), "{error:#}");
+                let literal_operand = [OsString::from("--literal-goal"), OsString::from(&text)];
+                let error = refuse_without_writes("runtime", &literal_operand, None)?;
+                assert!(format!("{error:#}").contains(&core_error), "{error:#}");
+            }
+            fs::write(&goal, [0xff])?;
+            let error = refuse_without_writes("runtime", &goal_operand, None)?;
+            assert!(format!("{error:#}").contains("failed to read goal/spec"));
+            let over_total_limit = "x".repeat(MAX_SUPERVISE_GOAL_FILE_BYTES as usize + 1);
+            fs::write(&goal, &over_total_limit)?;
+            let error = refuse_without_writes("runtime", &goal_operand, None)?;
+            assert!(format!("{error:#}").contains("failed to read goal/spec"));
+            let core_error = crate::planning::validate_task_spec_input("", &over_total_limit)
+                .expect_err("literal exceeds core total byte bound")
+                .to_string();
+            let literal_operand = [OsString::from("--literal-goal"), over_total_limit.into()];
+            let error = refuse_without_writes("runtime", &literal_operand, None)?;
+            assert!(format!("{error:#}").contains(&core_error), "{error:#}");
+            let roots = crate::repository_state::inspect_supervisor_runtime_selection(
+                &selection, "runtime",
+            )?
+            .context("positive runtime binding")?;
+            roots.revalidate()?;
+            let error = refuse_without_writes("runtime", &plan_operand, Some("../invalid"))?;
+            assert_eq!(
+                error.to_string(),
+                RunId::new("../invalid").unwrap_err().to_string()
+            );
+            let plan_bytes = fs::read(&plan)?;
+            fs::write(&plan, b"{malformed plan")?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(error
+                .chain()
+                .any(|source| source.downcast_ref::<serde_json::Error>().is_some()));
+            let mut semantic_invalid: Value = serde_json::from_slice(&plan_bytes)?;
+            semantic_invalid["version"] = 99.into();
+            fs::write(&plan, serde_json::to_vec(&semantic_invalid)?)?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(format!("{error:#}").contains("version"), "{error:#}");
+            fs::write(&plan, &plan_bytes)?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(
+                format!("{error:#}").contains("run_budget.role_token_reservations"),
+                "{error:#}"
+            );
+            assert!(!format!("{error:#}").contains("unsupported until PR-B2"));
+            assert!(
+                !registry.exists(),
+                "invalid composed budget must not permanently bind a repository"
+            );
+            assert!(!repo_path.join(".git/maco/state").exists());
+            let mut writable: Value = serde_json::from_slice(&fs::read(&plan)?)?;
+            writable["assignments"][0]["role"] = "child_orchestrator".into();
+            writable["assignments"][0]["role_category"] = "delegating_coordinator".into();
+            writable["run_budget"] = serde_json::json!({"role_token_reservations": {"child_orchestrator": 1, "auditor": 1}});
+            fs::write(&plan, serde_json::to_vec(&writable)?)?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(
+                format!("{error:#}").contains("read-only supervision only"),
+                "{error:#}"
+            );
+            let valid_text = "  Review source.rs without changing its public interface.\n";
+            let before_pure = (
+                admission_inventory(&base)?,
+                admission_inventory(runtime.path())?,
+            );
+            crate::planning::validate_task_spec_input("", valid_text)?;
+            assert_eq!(
+                validate_supervise_goal_spec(valid_text.to_string())?,
+                valid_text,
+                "validation must retain the exact core-accepted input for later lowering"
+            );
+            assert_eq!(
+                before_pure,
+                (
+                    admission_inventory(&base)?,
+                    admission_inventory(runtime.path())?
+                )
+            );
+            assert!(
+                !registry.exists(),
+                "pure validation cannot need registration"
+            );
+            fs::write(&goal, valid_text)?;
+            let goal_primary_opt_in = [
+                OsString::from("--from-goal"),
+                goal.as_os_str().to_owned(),
+                "--allow-primary-worktree".into(),
+            ];
+            let error = refuse_without_writes("runtime", &goal_primary_opt_in, None)?;
+            assert_eq!(
+                error.downcast_ref::<supervise::SupervisorExecutionTargetOptInError>(),
+                Some(&supervise::SupervisorExecutionTargetOptInError::MissingPlanDeclaration)
+            );
+            for operand in [goal_operand, ["--literal-goal".into(), valid_text.into()]] {
+                let error = refuse_without_writes("runtime", &operand, None)?;
+                assert!(
+                    format!("{error:#}").contains("read-only supervision only"),
+                    "{error:#}"
+                );
+            }
+            let mut readonly = writable;
+            readonly["assignments"][0]["role"] = "researcher".into();
+            readonly["assignments"][0]["role_category"] = "read_only_researcher".into();
+            readonly["run_budget"] =
+                serde_json::json!({"role_token_reservations": {"researcher": 1, "auditor": 1}});
+            let mut zero_reservation = readonly.clone();
+            zero_reservation["run_budget"]["role_token_reservations"]["researcher"] = 0.into();
+            fs::write(&plan, serde_json::to_vec(&zero_reservation)?)?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(
+                format!("{error:#}").contains("greater than zero"),
+                "{error:#}"
+            );
+            let mut effective_invalid = readonly.clone();
+            effective_invalid["assignments"][0]["role"] = "worker".into();
+            effective_invalid["assignments"][0]["role_category"] =
+                "non_delegating_terminal_worker".into();
+            effective_invalid["run_budget"] =
+                serde_json::json!({"role_token_reservations": {"worker": 1, "auditor": 1}});
+            fs::write(&plan, serde_json::to_vec(&effective_invalid)?)?;
+            let invalid_override = [
+                plan.as_os_str().to_owned(),
+                "--role-category".into(),
+                "read_only_researcher".into(),
+            ];
+            let error = refuse_without_writes("runtime", &invalid_override, None)?;
+            assert!(
+                format!("{error:#}").contains("direct worker assignment"),
+                "{error:#}"
+            );
+            fs::write(&plan, serde_json::to_vec(&readonly)?)?;
+            let mut duplicated_pricing = serde_json::to_vec(&readonly)?;
+            assert_eq!(duplicated_pricing.pop(), Some(b'}'));
+            duplicated_pricing.extend_from_slice(b",\"model_pricing\":{},\"model_pricing\":{}}");
+            fs::write(&plan, duplicated_pricing)?;
+            let error = refuse_without_writes("runtime", &plan_operand, None)?;
+            assert!(format!("{error:#}").contains("pricing fields"), "{error:#}");
+            fs::write(&plan, serde_json::to_vec(&readonly)?)?;
+            let primary_opt_in = [
+                plan.as_os_str().to_owned(),
+                OsString::from("--allow-primary-worktree"),
+            ];
+            let error = refuse_without_writes("runtime", &primary_opt_in, None)?;
+            assert_eq!(
+                error.downcast_ref::<supervise::SupervisorExecutionTargetOptInError>(),
+                Some(&supervise::SupervisorExecutionTargetOptInError::MissingPlanDeclaration)
+            );
+            let (result, catalog_calls) = supervise::with_test_plan_file_catalog_refusal(|| {
+                invoke(
+                    "runtime",
+                    &plan_operand,
+                    Some("readonly-cli-provider-boundary"),
+                )
+            });
+            let error = result.expect_err("bounded mock stops before catalog/provider processes");
+            assert!(
+                format!("{error:#}").contains("test mocked provider catalog boundary reached"),
+                "{error:#}"
+            );
+            assert_eq!(catalog_calls, 1);
+            assert!(registry.exists());
+            let context = crate::repository_state::RepositoryStateContext::open_existing(
+                &crate::git_repository::open(&repo_path)?,
+                None,
+            )?
+            .context("valid public CLI pinned external authority")?;
+            context.revalidate()?;
+            assert!(matches!(
+                context,
+                crate::repository_state::RepositoryStateContext::External { .. }
+            ));
+            assert!(!repo_path.join(".git/maco/state").exists());
+            let mut retained_a = readonly.clone();
+            retained_a["task"] = "retained input A".into();
+            retained_a["assignments"][0]["id"] = "retained-a".into();
+            let retained_bytes = serde_json::to_vec(&retained_a)?;
+            let expected = supervise::prepare_supervisor_plan_input(
+                &retained_bytes,
+                &repo_path,
+                supervise::RunBudgetLimits {
+                    hard_tokens: Some(20),
+                    ..Default::default()
+                },
+                Some(supervise::SupervisorRuntime::Codex),
+                false,
+                None,
+                |document| {
+                    stamp_operator_role_category_override(
+                        document,
+                        OperatorRoleCategory::ReadOnlyResearcher,
+                    )
+                },
+            )?
+            .plan()
+            .clone();
+            let mut valid_b = readonly.clone();
+            valid_b["task"] = "replacement input B".into();
+            valid_b["assignments"][0]["id"] = "replacement-b".into();
+            let mut invalid_budget_b = valid_b.clone();
+            invalid_budget_b["run_budget"] = serde_json::json!({});
+            let overridden_operand = [
+                plan.as_os_str().to_owned(),
+                "--role-category".into(),
+                "read_only_researcher".into(),
+            ];
+            for (index, replacement) in [
+                serde_json::to_vec(&valid_b)?,
+                b"{malformed replacement B".to_vec(),
+                serde_json::to_vec(&invalid_budget_b)?,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                fs::write(&plan, &retained_bytes)?;
+                let mutate_path = plan.clone();
+                let mutate_bytes = replacement.clone();
+                let run_id = format!("retained-input-{index}");
+                let (result, inputs) = supervise::with_test_plan_catalog_inputs(|| {
+                    with_before_prepared_supervisor_dispatch(
+                        move || {
+                            fs::write(&mutate_path, &mutate_bytes)
+                                .expect("mutate original after final CLI checkpoint")
+                        },
+                        || invoke("runtime", &overridden_operand, Some(&run_id)),
+                    )
+                });
+                let error = result.expect_err(
+                    "bounded mock intercepts retained input at actual core catalog seam",
+                );
+                assert!(
+                    format!("{error:#}").contains("test mocked provider catalog boundary reached"),
+                    "{error:#}"
+                );
+                assert_eq!(
+                    fs::read(&plan)?,
+                    replacement,
+                    "the original path really changed"
+                );
+                assert_eq!(
+                    inputs,
+                    vec![expected.clone()],
+                    "actual cascade must consume only effective retained A"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn unmigrated_explicit_machine_config_entrypoints_refuse_external_state_before_dispatch(
     ) -> Result<()> {
         let temp = tempfile::TempDir::new()?;
         let config = fs::canonicalize(temp.path())?.join("machine-global.json");
@@ -772,14 +1211,6 @@ mod repository_state_admission_tests {
         fs::write(&runtime_bin, b"#!/bin/sh\nexit 0\n")?;
         fs::set_permissions(&runtime_bin, fs::Permissions::from_mode(0o700))?;
         let cases = [
-            vec![
-                "supervise",
-                "run",
-                "--literal-goal",
-                "task",
-                "--machine-global-runtime-root-id",
-                "runtime",
-            ],
             vec![
                 "supervise",
                 "re-audit",
@@ -1815,10 +2246,9 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             let selection = crate::machine_global::repository_state_selection_for_config(
                 &machine_global_config,
             )?;
-            require_repository_state_runtime(selection.as_ref(), state_dir)?;
+            require_repository_state_selection(selection.as_ref(), state_dir)?;
             let repository = crate::git_repository::open(&discovered_repo)?;
-            let common = std::fs::canonicalize(repository.commondir())?;
-            crate::repository_state::ensure_legacy_allowed(&common, selection.as_ref())?;
+            let validated_run_id = args.run_id.as_deref().map(RunId::new).transpose()?;
             let quota_config = args.quota_config.clone();
             let prior_data = args.prior_data.clone();
             let rolling_quota = args.budget.rolling_quota();
@@ -1828,22 +2258,34 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 match (args.supervisor_plan, args.from_goal, args.literal_goal) {
                 (Some(plan_file), None, None) => (plan_file, None),
                 (None, Some(goal_file), None) => {
-                    let goal_spec = read_supervise_goal_file(&goal_file)?;
+                    let goal_spec = validate_supervise_goal_spec(read_supervise_goal_file(&goal_file)?)?;
                     (goal_file, Some(goal_spec))
                 }
                 (None, None, Some(goal_spec)) => {
+                    let goal_spec = validate_supervise_goal_spec(goal_spec)?;
                     (PathBuf::from("<literal-instruction>"), Some(goal_spec))
                 }
                 _ => bail!(
                     "supervise run requires exactly one positional SUPERVISOR_PLAN, --from-goal <FILE>, or routed literal instruction"
                 ),
             };
-            let existing = if let Some(explicit) = args.run_id.as_deref() {
+            // Pure goal validation above precedes even existing-only runtime
+            // and durable-store inspection. Hold those bindings through dispatch.
+            let runtime_roots = selection
+                .as_ref()
+                .map(|selection| {
+                    crate::repository_state::inspect_supervisor_runtime_selection(
+                        selection,
+                        &machine_global_runtime_root_id,
+                    )
+                })
+                .transpose()?
+                .flatten();
+            let role_category_override = args.role_category_override.role_category;
+            let existing = if let Some(run_id) = &validated_run_id {
                 let repo = artifacts::discover_repo_root(&args.repo)?;
-                let run_id = RunId::new(explicit)?;
-                let run_dir = repo
-                    .join(RunArtifactFamily::Supervise.run_root())
-                    .join(run_id.as_str());
+                let run_id = run_id.clone();
+                let run_dir = artifacts::run_dir(&repo, RunArtifactFamily::Supervise, &run_id);
                 match std::fs::symlink_metadata(&run_dir) {
                     Ok(_) => Some((repo, run_id)),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1856,13 +2298,78 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             } else {
                 None
             };
+            if existing.is_some() && args.objective_profile.is_some() {
+                bail!("--objective-profile cannot change an existing supervise run; resume uses its frozen objective profile");
+            }
+            if existing.is_some() && role_category_override.is_some() {
+                bail!("--role-category cannot change an existing supervise run; resume uses its frozen role categories");
+            }
+            let prepared_plan = if goal_spec.is_none()
+                && selection.as_ref().is_some_and(|s| s.root().is_some())
+            {
+                let contents = BoundedRegularReader::read_tree_no_follow(
+                    &plan_file,
+                    MAX_SUPERVISE_PLAN_PREFLIGHT_BYTES,
+                )?;
+                let prepared = supervise::prepare_supervisor_plan_input(
+                    &contents,
+                    &discovered_repo,
+                    budget_overrides,
+                    args.runtime,
+                    args.allow_primary_worktree,
+                    args.objective_profile.as_deref(),
+                    |document| {
+                        if let Some(category) = role_category_override {
+                            stamp_operator_role_category_override(document, category)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                crate::repository_state::inspect_supervisor_plan_selection(
+                    &repository,
+                    selection.as_ref(),
+                    supervise::supervisor_plan_has_writable_roles(prepared.plan()),
+                )?;
+                Some(prepared)
+            } else {
+                if goal_spec.is_some() {
+                    // Core goal lowering creates isolated assignments, without
+                    // an authored primary-worktree execution declaration.
+                    supervise::validate_goal_execution_target_opt_in(args.allow_primary_worktree)?;
+                    // Goal lowering generates writable execution roles.
+                    // Its external bounded-status/lowering route is not
+                    // ported: retain the existing writable refusal before
+                    // registering or invoking inventory/runtime work.
+                    if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+                        crate::repository_state::inspect_supervisor_plan_selection(
+                            &repository,
+                            selection.as_ref(),
+                            true,
+                        )?;
+                    }
+                }
+                None
+            };
+            if let Some(roots) = &runtime_roots {
+                roots.revalidate()?;
+            }
+            // Pin only after pure operands and selectors are valid. All stores
+            // and later status/collect processes recover this exact authority.
+            let state_context = crate::repository_state::establish_supervisor_state(
+                &repository,
+                selection.as_ref(),
+            )?;
+            if let Some(roots) = &runtime_roots {
+                roots.revalidate()?;
+            }
+            state_context.require_supervisor_runtime(false)?;
             let (resolved_repo, resolved_run_id, resume_existing) = match existing {
                 Some((repo, run_id)) => (repo, run_id, true),
                 None => {
                     let resolved = resolve_run_id_for_run(
                         &args.repo,
                         RunArtifactFamily::Supervise,
-                        args.run_id.as_deref(),
+                        validated_run_id.as_ref().map(RunId::as_str),
                         args.json,
                     )?;
                     (resolved.repo, resolved.run_id, false)
@@ -1891,6 +2398,11 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                                 .as_deref()
                                 .context("normal intake goal disappeared")?,
                         )?;
+                    crate::repository_state::inspect_supervisor_plan_selection(
+                        &repository,
+                        selection.as_ref(),
+                        supervise::supervisor_plan_has_writable_roles(&plan),
+                    )?;
                     let frozen: crate::selection::routing_policy::FrozenRoutingPolicy =
                         serde_json::from_value(
                             document
@@ -1936,11 +2448,14 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                     normal_document = Some(document);
                     runtime
                 }
+                None if prepared_plan.is_some() => prepared_plan
+                    .as_ref()
+                    .context("prepared plan disappeared")?
+                    .runtime(),
                 None => sniff_supervise_runtime_from_plan(&plan_file, &resolved_repo)?,
             };
             let json = args.json;
             let objective_profile_override = args.objective_profile.clone();
-            let role_category_override = args.role_category_override.role_category;
             if let (Some(document), Some(category)) = (&mut normal_document, role_category_override)
             {
                 stamp_operator_role_category_override(document, category)?;
@@ -1955,7 +2470,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                     "--role-category cannot change an existing supervise run; resume uses its frozen role categories"
                 );
             }
-            let (plan_file, goal_spec) = if normal_document.is_some() {
+            let (plan_file, goal_spec) = if normal_document.is_some() || prepared_plan.is_some() {
                 (plan_file, goal_spec)
             } else {
                 materialize_launch_plan_for_operator_role_category(
@@ -2088,7 +2603,18 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 supervise::require_only_runtime_binding(runtime)?;
             }
             let outcome = (|| {
-                let report = if let Some(document) = normal_document {
+                #[cfg(all(test, target_os = "linux"))]
+                if prepared_plan.is_some() {
+                    run_before_prepared_supervisor_dispatch_hook();
+                }
+                let report = if let Some(prepared) = prepared_plan {
+                    supervise::run_prepared_supervisor_plan_cascade(
+                        options,
+                        prepared,
+                        args.max_concurrent_children,
+                        resume_existing,
+                    )?
+                } else if let Some(document) = normal_document {
                     supervise::run_supervisor_normal_document_cascade(
                         options,
                         document,
@@ -2216,6 +2742,47 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
 fn read_supervise_goal_file(goal_file: &Path) -> Result<String> {
     BoundedRegularReader::read_tree_no_follow_utf8(goal_file, MAX_SUPERVISE_GOAL_FILE_BYTES)
         .with_context(|| format!("failed to read goal/spec file {}", goal_file.display()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static BEFORE_PREPARED_SUPERVISOR_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn with_before_prepared_supervisor_dispatch<T>(
+    hook: impl FnOnce() + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Box<dyn FnOnce()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BEFORE_PREPARED_SUPERVISOR_DISPATCH.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(
+        BEFORE_PREPARED_SUPERVISOR_DISPATCH.with(|slot| slot.replace(Some(Box::new(hook)))),
+    );
+    f()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_before_prepared_supervisor_dispatch_hook() {
+    let hook = BEFORE_PREPARED_SUPERVISOR_DISPATCH.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+fn validate_supervise_goal_spec(spec: String) -> Result<String> {
+    // Only the exact core fragment grammar/bounds, with no repository/status,
+    // inventory, runtime, store or provider access.
+    // Keep the exact validated text for later lowering, without rereading the
+    // operand or introducing a different CLI normalization/text policy.
+    crate::planning::validate_task_spec_input("", &spec)
+        .context("failed to decompose goal/spec into repository workstreams")?;
+    Ok(spec)
 }
 
 #[derive(Debug, Subcommand)]

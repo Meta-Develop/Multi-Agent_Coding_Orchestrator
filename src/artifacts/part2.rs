@@ -4,6 +4,21 @@ fn validate_finalization(finalization: &ArtifactFinalization) -> Result<()> {
     }
     validate_producer(&finalization.provenance.producer)?;
     validate_writer_evidence(&finalization.writer_evidence)?;
+    if finalization.legacy_residue.as_ref().is_some_and(|residue| {
+        finalization.control_placement.is_none()
+            || residue.version != 1
+            || !residue
+                .marker
+                .matches(FINALIZATION_MARKER, MAX_FINALIZATION_BYTES)
+            || residue.marker.bytes == 0
+            || !residue
+                .lock
+                .matches(RUN_LOCK_FILE, MAX_LEGACY_RUN_LOCK_BYTES)
+            || residue.marker.identity == residue.lock.identity
+            || !is_canonical_lower_hex_64(&residue.directories_sha256)
+    }) {
+        bail!("artifact legacy control residue binding is malformed");
+    }
     if !is_canonical_lower_hex_64(&finalization.mac_key_id)
         || finalization.mac_key_identity.file == 0
     {
@@ -159,7 +174,123 @@ fn finalization_checksum(finalization: &ArtifactFinalization) -> Result<String> 
         }
         None => payload,
     };
-    Ok(stable_checksum(&payload))
+    Ok(stable_checksum(&bind_legacy_residue(
+        finalization,
+        payload,
+    )?))
+}
+
+fn bind_legacy_residue(finalization: &ArtifactFinalization, payload: Vec<u8>) -> Result<Vec<u8>> {
+    match &finalization.legacy_residue {
+        Some(residue) => Ok(serde_json::to_vec(&(
+            "artifact-control-residue-v1",
+            payload,
+            residue,
+        ))?),
+        None => Ok(payload),
+    }
+}
+
+impl LegacyControlFile {
+    fn from_bytes(name: &str, identity: FileIdentity, contents: &[u8]) -> Self {
+        Self {
+            name: name.to_owned(),
+            identity,
+            bytes: contents.len() as u64,
+            sha256: sha256_hex(contents),
+        }
+    }
+
+    fn matches(&self, name: &str, max_bytes: u64) -> bool {
+        self.name == name
+            && self.identity.file != 0
+            && self.bytes <= max_bytes
+            && is_canonical_lower_hex_64(&self.sha256)
+    }
+}
+
+#[cfg(unix)]
+fn read_artifact_control_file(
+    run: &SafeRoot,
+    name: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, FileIdentity)> {
+    run.verify()?;
+    let path = run.direct_child(name)?;
+    let mut opened = None;
+    let bytes =
+        BoundedRegularReader::read_tree_no_follow_validated(&path, max_bytes, |metadata| {
+            if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o600 {
+                bail!("artifact control entry is not owner-private: {name}");
+            }
+            ensure_same_device(metadata, run.identity().device, &path)?;
+            opened = Some(FileIdentity {
+                device: metadata.dev(),
+                file: metadata.ino(),
+            });
+            Ok(())
+        })?;
+    let opened = opened.context("artifact control file metadata was not verified")?;
+    if verify_private_artifact_read_path(run, Path::new(name))? != opened {
+        bail!("artifact control entry changed while reading: {name}");
+    }
+    run.verify()?;
+    Ok((bytes, opened))
+}
+
+#[cfg(not(unix))]
+fn read_artifact_control_file(
+    _run: &SafeRoot,
+    _name: &str,
+    _max_bytes: u64,
+) -> Result<(Vec<u8>, FileIdentity)> {
+    bail!("artifact control file validation is unsupported on this platform")
+}
+
+fn verify_legacy_residue(run: &SafeRoot, residue: &LegacyArtifactResidue) -> Result<()> {
+    for (name, expected) in [
+        (FINALIZATION_MARKER, &residue.marker),
+        (RUN_LOCK_FILE, &residue.lock),
+    ] {
+        let (bytes, identity) = read_artifact_control_file(run, name, expected.bytes)?;
+        if LegacyControlFile::from_bytes(name, identity, &bytes) != *expected {
+            bail!("artifact legacy control residue changed: {name}");
+        }
+    }
+    run.verify()
+}
+
+fn verify_legacy_residue_namespace(run: &SafeRoot) -> Result<()> {
+    let max_entries = MAX_ARTIFACT_FILES.saturating_mul(2).saturating_add(128);
+    let names = run.direct_child_names_bounded(max_entries)?;
+    let exact = [OsStr::new(FINALIZATION_MARKER), OsStr::new(RUN_LOCK_FILE)];
+    if exact
+        .iter()
+        .any(|name| !names.iter().any(|entry| entry.as_os_str() == *name))
+        || names
+            .iter()
+            .any(|name| legacy_control_lookalike(name) && !exact.contains(&name.as_os_str()))
+    {
+        bail!("artifact legacy control residue has unexpected namespace entries");
+    }
+    Ok(())
+}
+
+fn verify_finalized_artifact_payload(
+    run: &SafeRoot,
+    finalization: &ArtifactFinalization,
+) -> Result<()> {
+    if let Some(residue) = &finalization.legacy_residue {
+        // Only callers that have authenticated private authority take this path.
+        let audited = audit_migrating_artifact_tree(run)?;
+        if audited.directory_digest()? != residue.directories_sha256 {
+            bail!("artifact payload directory generations changed");
+        }
+        verify_legacy_residue(run, residue)?;
+        return verify_manifest_paths_with_marker(&finalization.files, &audited.files);
+    }
+    let audited = audit_artifact_payload(run, finalization.control_placement.is_some())?;
+    verify_manifest_paths_with_marker(&finalization.files, &audited)
 }
 
 fn verify_manifest_paths(
@@ -255,6 +386,51 @@ fn read_and_verify_record_with_limit(
 }
 
 fn audit_artifact_tree(run: &SafeRoot, require_private: bool) -> Result<BTreeSet<PathBuf>> {
+    Ok(audit_artifact_tree_inner(run, require_private, false)?.files)
+}
+
+fn audit_migrating_artifact_tree(run: &SafeRoot) -> Result<ArtifactTreeAudit> {
+    let audit = audit_artifact_tree_inner(run, true, true)?;
+    if !audit.marker_seen || !audit.lock_seen {
+        bail!("artifact legacy control residue is missing from its exact namespace");
+    }
+    Ok(audit)
+}
+
+#[derive(Default)]
+struct ArtifactTreeAudit {
+    files: BTreeSet<PathBuf>,
+    directories: BTreeMap<PathBuf, FileIdentity>,
+    marker_seen: bool,
+    lock_seen: bool,
+}
+
+impl ArtifactTreeAudit {
+    fn directory_digest(&self) -> Result<String> {
+        let mut canonical = b"MACO\0artifact-payload-directories\0v1\0".to_vec();
+        for (path, identity) in &self.directories {
+            let path = filesystem_path_bytes(path);
+            let len =
+                u32::try_from(path.len()).context("artifact directory path length overflow")?;
+            canonical.extend_from_slice(&len.to_be_bytes());
+            canonical.extend_from_slice(&path);
+            canonical.extend_from_slice(&identity.device.to_be_bytes());
+            canonical.extend_from_slice(&identity.file.to_be_bytes());
+        }
+        Ok(sha256_hex(&canonical))
+    }
+}
+
+fn legacy_control_lookalike(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.eq_ignore_ascii_case(FINALIZATION_MARKER) || name.eq_ignore_ascii_case(RUN_LOCK_FILE)
+}
+
+fn audit_artifact_tree_inner(
+    run: &SafeRoot,
+    require_private: bool,
+    migrating: bool,
+) -> Result<ArtifactTreeAudit> {
     run.verify()?;
     let _metadata = fs::symlink_metadata(run.path())?;
     #[cfg(unix)]
@@ -262,18 +438,18 @@ fn audit_artifact_tree(run: &SafeRoot, require_private: bool) -> Result<BTreeSet
     #[cfg(not(unix))]
     let device = 0u64;
     let mut entries = 0usize;
-    let mut files = BTreeSet::new();
+    let mut audit = ArtifactTreeAudit::default();
     audit_artifact_directory(
         run.path(),
         Path::new(""),
         device,
         0,
         &mut entries,
-        require_private,
-        &mut files,
+        (require_private, migrating),
+        &mut audit,
     )?;
     run.verify()?;
-    Ok(files)
+    Ok(audit)
 }
 
 fn audit_artifact_directory(
@@ -282,8 +458,8 @@ fn audit_artifact_directory(
     device: u64,
     depth: usize,
     entries: &mut usize,
-    require_private: bool,
-    files: &mut BTreeSet<PathBuf>,
+    (require_private, migrating): (bool, bool),
+    audit: &mut ArtifactTreeAudit,
 ) -> Result<()> {
     if depth > MAX_ARTIFACT_PATH_COMPONENTS {
         bail!("artifact tree exceeds its maximum depth");
@@ -302,6 +478,17 @@ fn audit_artifact_directory(
         let child_relative = relative.join(&name);
         let metadata = fs::symlink_metadata(entry.path())?;
         ensure_same_device(&metadata, device, &entry.path())?;
+        let legacy_marker = child_relative == Path::new(FINALIZATION_MARKER);
+        let legacy_lock = child_relative == Path::new(RUN_LOCK_FILE);
+        if migrating
+            && legacy_control_lookalike(&name)
+            && (!metadata.is_file() || !(legacy_marker || legacy_lock))
+        {
+            bail!(
+                "unexpected legacy artifact control entry: {}",
+                child_relative.display()
+            );
+        }
         if metadata.file_type().is_symlink() {
             bail!(
                 "artifact tree contains a symbolic link: {}",
@@ -310,7 +497,13 @@ fn audit_artifact_directory(
         }
         if metadata.file_type().is_dir() {
             if require_private {
-                ensure_private_directory(&entry.path())?;
+                let identity = ensure_private_directory(&entry.path())?;
+                if migrating {
+                    if filesystem_path_bytes(&child_relative).len() > MAX_ARTIFACT_PATH_BYTES {
+                        bail!("artifact directory path exceeds its byte limit");
+                    }
+                    audit.directories.insert(child_relative.clone(), identity);
+                }
             }
             audit_artifact_directory(
                 &entry.path(),
@@ -318,9 +511,14 @@ fn audit_artifact_directory(
                 device,
                 depth.saturating_add(1),
                 entries,
-                require_private,
-                files,
+                (require_private, migrating),
+                audit,
             )?;
+            if migrating
+                && ensure_private_directory(&entry.path())? != audit.directories[&child_relative]
+            {
+                bail!("artifact directory changed during payload audit");
+            }
             continue;
         }
         if !metadata.file_type().is_file() {
@@ -329,10 +527,10 @@ fn audit_artifact_directory(
                 child_relative.display()
             );
         }
-        if child_relative == Path::new(RUN_LOCK_FILE)
-            || child_relative == Path::new(FINALIZATION_MARKER)
-        {
+        if legacy_lock || legacy_marker {
             ensure_private_regular_file(&entry.path())?;
+            audit.marker_seen |= legacy_marker;
+            audit.lock_seen |= legacy_lock;
             continue;
         }
         if require_private {
@@ -341,7 +539,7 @@ fn audit_artifact_directory(
             ensure_regular_single_link(&entry.path())?;
         }
         validate_artifact_relative_path(&child_relative)?;
-        files.insert(child_relative);
+        audit.files.insert(child_relative);
     }
     Ok(())
 }
@@ -621,13 +819,14 @@ fn finalization_hmac_payload(finalization: &ArtifactFinalization) -> Result<Vec<
         finalization.publishable,
     ))
     .context("failed to encode canonical artifact HMAC payload")?;
-    match &finalization.control_placement {
+    let payload = match &finalization.control_placement {
         Some(placement) => {
             serde_json::to_vec(&("external-artifact-control-v1", &payload, placement))
                 .context("failed to encode external artifact HMAC payload")
         }
         None => Ok(payload),
-    }
+    }?;
+    bind_legacy_residue(finalization, payload)
 }
 
 fn finalization_hmac(

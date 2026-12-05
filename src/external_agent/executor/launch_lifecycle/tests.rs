@@ -18,7 +18,7 @@ use crate::account_authority::grok::{
 };
 use crate::external_agent::{
     insert_admitted_grok_home_environment, run_grok_acp_external_process, AdmittedGrokCredentials,
-    ExternalAgentCommand,
+    ExternalAgentCommand, ProtectedWorktreeControls,
 };
 use crate::process_runner::{
     run_process_cancellable, ContainmentBackend, ContainmentPolicy, EnvironmentMode,
@@ -457,6 +457,7 @@ fn production_launch_lifecycle_refuses_expired_revoked_and_failed_construction()
                     &command,
                     "fixture".into(),
                     Duration::from_secs(60),
+                    &ProtectedWorktreeControls::default(),
                     authority.launch_custody().as_deref_mut(),
                 );
                 assert!(matches!(result, Err(ProcessRunError::IoSetup { .. })));
