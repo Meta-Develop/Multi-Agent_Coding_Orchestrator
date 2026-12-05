@@ -184,6 +184,7 @@ fn take_supervisor_primary_worktree_snapshot() -> Option<PrimaryWorktreeSnapshot
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_before_supervisor_final_report_persist_hook(
     hook: impl FnMut(&mut SupervisorFinalReport) + 'static,
 ) {
@@ -223,6 +224,7 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_live_grant_admission_observer(sender: std::sync::mpsc::Sender<usize>) {
     LIVE_GRANT_ADMISSION_OBSERVER.with(|observer| *observer.borrow_mut() = Some(sender));
 }
@@ -1659,8 +1661,7 @@ fn collect_indexed_assignment_outcomes(
             .gate_correction_outcomes
             .extend(outcome.gate_correction_outcomes);
         let mut selection_decisions = outcome.selection_decisions;
-        selection_decisions
-            .sort_by(|left, right| (left.attempt, left.role).cmp(&(right.attempt, right.role)));
+        selection_decisions.sort_by_key(|decision| (decision.attempt, decision.role));
         collected.selection_decisions.extend(selection_decisions);
         collected.assignment_execution_failed |= outcome.assignment_failed;
         if !release_per_assignment {
@@ -4074,6 +4075,13 @@ fn prepare_supervisor_run(
         &plan,
         &plan_metadata.run_budget,
     )?;
+    super::deepseek_qualification::archive_and_admit(
+        &mut artifact_writer,
+        &repo,
+        options,
+        &plan,
+        &plan_metadata.run_budget,
+    )?;
     let quota_context = live_quota_context_for_run(&repo)?;
     if quota_context.is_some() && runtime == SupervisorRuntime::Fake {
         bail!("operator quota config is not valid for the nonpublishable Fake supervisor runtime");
@@ -6226,6 +6234,8 @@ pub(super) fn acquire_normal_intake_catalog(
     })
 }
 
+// Keep the CLI configuration interface intact on hosts where normal intake refuses.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct NormalIntakeConfig<'a> {
     pub(crate) admission_overrides: SupervisorAdmissionConfig,
     pub(crate) max_concurrent_children: usize,
@@ -6527,6 +6537,7 @@ pub(crate) fn account_observations_for_selection(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn account_observation_for_launch_runtime(
     runtime: SupervisorRuntime,
     run_id: Option<&str>,
@@ -6534,7 +6545,7 @@ pub(super) fn account_observation_for_launch_runtime(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (runtime, run_id);
-        return Ok(None);
+        Ok(None)
     }
     #[cfg(target_os = "linux")]
     {

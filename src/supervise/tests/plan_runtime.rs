@@ -1,5 +1,182 @@
 use super::*;
 
+#[test]
+fn deepseek_plan_shapes_allow_qualification_worker_but_refuse_authority_and_delegation(
+) -> Result<()> {
+    let worker: OrchestratorAssignment = serde_json::from_value(json!({
+        "id": "qualification-worker", "phase": "execution", "runtime": "deepseek",
+        "role": "worker", "role_category": "non_delegating_terminal_worker",
+        "assigned_paths": ["README.md"], "worker_assignments": []
+    }))?;
+    let mut plan: SupervisorPlan = serde_json::from_str(include_str!(
+        "../../../examples/supervise/qualification-grok47-acp.json"
+    ))?;
+    plan.assignments = vec![worker.clone()];
+    // Shape validation alone must not reject the in-scope writable Worker,
+    // nor grant any run-scoped exception to it.
+    validate_assignment_phase_contract(&plan)?;
+    assert!(!deepseek_qualification::admits_worker(
+        Path::new("unbound"),
+        "run",
+        &worker.id
+    ));
+    for role in [
+        AgentRole::Supervisor,
+        AgentRole::ChildOrchestrator,
+        AgentRole::Auditor,
+        AgentRole::GateClassifier,
+    ] {
+        let mut changed = plan.clone();
+        changed.assignments[0].role = role;
+        changed.assignments[0].role_category = None;
+        assert!(
+            validate_assignment_phase_contract(&changed).is_err(),
+            "{role:?}"
+        );
+    }
+    let mut planning = plan.clone();
+    planning.assignments[0].phase = AssignmentPhase::Planning;
+    assert!(validate_assignment_phase_contract(&planning).is_err());
+    let mut delegating = plan.clone();
+    delegating.assignments[0].role_category = Some(RoleCategory::DelegatingCoordinator);
+    assert!(validate_assignment_phase_contract(&delegating).is_err());
+    let mut nested = plan.clone();
+    nested.assignments[0]
+        .worker_assignments
+        .push(serde_json::from_value(json!({
+            "id": "nested-worker", "assigned_paths": ["README.md"]
+        }))?);
+    assert!(validate_assignment_phase_contract(&nested).is_err());
+    plan.assignments[0].role = AgentRole::Researcher;
+    plan.assignments[0].role_category = Some(RoleCategory::ReadOnlyResearcher);
+    validate_assignment_phase_contract(&plan)?;
+    plan.assignments[0].role_category = None;
+    assert!(validate_assignment_phase_contract(&plan).is_err());
+    plan.assignments[0].role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+    assert!(validate_assignment_phase_contract(&plan).is_err());
+    Ok(())
+}
+
+// Bounded repository inventory needs Linux containment; parsing authored plans
+// and validating their shapes below remain available on every platform.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn planning_entry_points_reject_unavailable_bounded_inventory() {
+    let (temp, repo) = injected_repository();
+    let spec = "- Update README.md.\n";
+    let task_file = temp.path().join("task.md");
+    fs::write(&task_file, spec).expect("write portable task fixture");
+    let goal_error = supervisor_plan_document_from_goal_spec(&repo, "Update readme", spec)
+        .expect_err("goal planning must reject unavailable bounded inventory");
+    let task_error = supervisor_plan_document_from_task_file(&repo, &task_file)
+        .expect_err("task-file planning must reject unavailable bounded inventory");
+    let config = crate::planning::ProviderPlanningConfig::new("lower", "planner-model");
+    let mut provider = crate::llm::fake::FakeProvider::new("fake-planner", "planner-model");
+    let provider_error = crate::planning::propose_task_decomposition_with_provider(
+        &repo,
+        "Update readme",
+        spec,
+        &mut provider,
+        &config,
+    )
+    .expect_err("provider planning must reject inventory before requesting a proposal");
+    for error in [goal_error, task_error, provider_error] {
+        let diagnostic = format!("{error:#}");
+        assert!(
+            diagnostic.contains("repository inventory failed"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.contains(
+                "bounded worktree status requires the verified Linux containment boundary"
+            ),
+            "{diagnostic}"
+        );
+    }
+}
+
+// The ordinary supervisor core must reject unsupported no-follow state access
+// even for a simulation, a catalog failure, or a malformed objective profile.
+#[cfg(not(unix))]
+#[test]
+fn supervisor_entry_point_rejects_unsupported_state_before_dispatch_or_artifacts() {
+    let (temp, repo) = injected_repository();
+    fs::write(
+        repo.join(crate::objective_profile::OBJECTIVE_PROFILE_OVERRIDE_FILE),
+        br#"{"schema_version":1,"profiles":[],"unexpected":true}"#,
+    )
+    .expect("write invalid objective profile fixture");
+    for (case, runtime) in [
+        ("unsupported-state-codex", SupervisorRuntime::Codex),
+        ("unsupported-state-fake", SupervisorRuntime::Fake),
+        ("unsupported-state-catalog", SupervisorRuntime::Codex),
+    ] {
+        let plan = injected_plan(injected_assignment(false), 0);
+        let mut options = injected_options(&repo, temp.path(), case);
+        options.runtime = runtime;
+        let catalog = if case == "unsupported-state-catalog" {
+            Err(Box::new(EnvironmentFailure::runtime_model_catalog(
+                "injected catalog failure".to_string(),
+            )))
+        } else if runtime == SupervisorRuntime::Fake {
+            Ok(RuntimeModelCatalog::LocalDeterministicFake)
+        } else {
+            Ok(injected_codex_runtime_catalog(&[DEFAULT_PROFILE_MODEL]))
+        };
+        let mut invocations = 0;
+        let mut runner = |_command: &ExternalAgentCommand| {
+            invocations += 1;
+            panic!("unsupported state access must prevent external dispatch")
+        };
+        let error = run_supervisor_plan_with_runtime_model_catalog_and_runner(
+            plan,
+            SupervisorConsultantPlan::default(),
+            options,
+            SupervisorExecutionRuntime::NonpublishableSimulation,
+            catalog,
+            &mut runner,
+        )
+        .expect_err("unsupported state backend must fail closed");
+        let diagnostic = format!("{error:#}");
+        assert!(
+            diagnostic.contains("repository worktree is not safely reachable"),
+            "{case}: {diagnostic}"
+        );
+        assert!(
+            diagnostic
+                .contains("verified no-follow safe-root handles are unsupported on this platform"),
+            "{case}: {diagnostic}"
+        );
+        assert_eq!(invocations, 0, "{case}");
+        assert!(
+            !repo
+                .join(RunArtifactFamily::Supervise.run_root())
+                .join(case)
+                .exists(),
+            "unsupported backend must not create invocation scratch or journals: {case}"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn operator_prior_binding_rejects_unsupported_path_confinement() {
+    let (_temp, repo) = injected_repository();
+    let relative = Path::new("objective-profile-fixture-prior.json");
+    fs::write(repo.join(relative), b"{}\n").expect("write regular prior fixture");
+    let error = match super::prior_input::bind_operator_prior_data(&repo, relative) {
+        Ok(_) => panic!("unsupported prior confinement must not install a binding"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains(
+            "operator prior data requires Unix component-wise repository path confinement"
+        ),
+        "unexpected prior confinement error: {error:#}"
+    );
+    assert!(super::prior_input::captured_binding().is_none());
+}
+
 fn operator_summary_report() -> SupervisorFinalReport {
     serde_json::from_str(include_str!(
         "../../../fixtures/schemas/supervisor-final-report-v1.valid.json"
@@ -411,10 +588,12 @@ fn operator_contract_frozen_bytes_and_resume_reject_mutation_expiry_and_scope() 
         operator_pricing::verify_continuation(&repo, &run_id, Some(&loaded.plan_metadata)).is_err()
     );
 }
+#[cfg(target_os = "linux")]
 use crate::supervise::selection_bridge::{
     bind_test_selector_triple_catalog, selector_effort_as_str,
 };
 
+#[cfg(unix)]
 fn default_resolved_objective_profile() -> ResolvedObjectiveProfile {
     ResolvedObjectiveProfile {
         profile: crate::objective_profile::default_objective_profile()
@@ -512,6 +691,7 @@ fn operator_quota_config_binding_refuses_symlinked_input() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn completed_quota_refresh_switches_the_next_actual_assignment_launch_to_cursor() {
     use crate::{
@@ -979,6 +1159,7 @@ fn completed_quota_refresh_switches_the_next_actual_assignment_launch_to_cursor(
     assert_eq!(cursor.requests, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn fake_runtime_refuses_operator_quota_before_dispatch_and_no_config_stays_legacy() {
     let (temp, repo_path) = injected_repository();
@@ -1087,6 +1268,7 @@ fn objective_profile_request_round_trips_outside_the_public_plan_struct() {
     assert!(format!("{error:#}").contains("objective_profile must be a string"));
 }
 
+#[cfg(unix)]
 #[test]
 fn authored_profile_reaches_verified_scheduler_selection_and_exact_score_evidence() {
     let (temp, repo_path) = injected_repository();
@@ -2248,6 +2430,7 @@ fn recursive_supervisor_plan_flattens_and_preserves_schedule_on_round_trip() {
     assert_eq!(reparsed, loaded);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps() {
     skip_without_containment!();
@@ -2453,6 +2636,7 @@ fn goal_spec_planning_emits_nested_workstream_hierarchies_with_workers_and_gaps(
     assert!(format!("{error:#}").contains("missing field `phase`"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn authoritative_single_file_goal_lowers_to_one_direct_worker() {
     skip_without_containment!();
@@ -2515,6 +2699,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
     assert!(document.get("coverage_gaps").is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn literal_existing_file_edit_lowers_to_direct_grok_eligible_worker() {
     skip_without_containment!();
@@ -2585,6 +2770,7 @@ fn literal_existing_file_edit_lowers_to_direct_grok_eligible_worker() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plain_text_task_without_actionable_scope_returns_guidance() {
     skip_without_containment!();
@@ -2603,6 +2789,7 @@ fn plain_text_task_without_actionable_scope_returns_guidance() {
     assert!(error.contains("documentation, policy, and script files are valid scopes"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plain_text_policy_and_script_task_emits_workstreams() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2742,6 +2929,7 @@ fn plain_text_policy_and_script_task_emits_workstreams() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn write_per_coordinator_bound_policy(repo: &std::path::Path) {
     let mut policy = serde_json::from_str::<serde_json::Value>(include_str!(
         "../../selection/data/routing-policy.json"
@@ -2755,6 +2943,7 @@ fn write_per_coordinator_bound_policy(repo: &std::path::Path) {
     .expect("write bounded routing policy");
 }
 
+#[cfg(target_os = "linux")]
 fn coordinated_fixture_paths() -> Vec<&'static str> {
     vec![
         ".agents/skills/agent-orchestration/SKILL.md",
@@ -2764,6 +2953,7 @@ fn coordinated_fixture_paths() -> Vec<&'static str> {
     ]
 }
 
+#[cfg(target_os = "linux")]
 fn write_coordinated_fixture(repo: &std::path::Path) {
     Repository::init(repo).expect("initialize repository");
     fs::create_dir_all(repo.join(".agents/skills/agent-orchestration")).expect("create skills");
@@ -2783,6 +2973,7 @@ fn write_coordinated_fixture(repo: &std::path::Path) {
         .expect("write helper script");
 }
 
+#[cfg(target_os = "linux")]
 fn coordinated_task_file(temp: &std::path::Path, paths: &[&str]) -> std::path::PathBuf {
     let task_file = temp.join("task.md");
     let task = paths
@@ -2793,6 +2984,7 @@ fn coordinated_task_file(temp: &std::path::Path, paths: &[&str]) -> std::path::P
     task_file
 }
 
+#[cfg(target_os = "linux")]
 fn assert_unbounded_coordinated_baseline(document: &serde_json::Value, expected_workers: usize) {
     assert_eq!(document["max_gate_corrections"], 2);
     let assignments = document["assignments"].as_array().expect("assignments");
@@ -2815,6 +3007,7 @@ fn assert_unbounded_coordinated_baseline(document: &serde_json::Value, expected_
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn per_coordinator_bound_keeps_two_workstreams_in_one_coordinator() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2843,6 +3036,7 @@ fn per_coordinator_bound_keeps_two_workstreams_in_one_coordinator() {
     assert_eq!(decision["record"]["decision"]["coordinators"], 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn per_coordinator_bound_nests_four_workstreams_under_a_planning_root() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2962,6 +3156,7 @@ fn per_coordinator_bound_nests_four_workstreams_under_a_planning_root() {
     assert_eq!(repeated, document);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn per_coordinator_bound_refuses_a_single_worker_coordinator() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -2981,6 +3176,7 @@ fn per_coordinator_bound_refuses_a_single_worker_coordinator() {
     assert!(error.contains("a nested Execution coordinator needs at least two Workers"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plain_text_gitignored_policy_path_emits_workstream() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3039,6 +3235,7 @@ fn plain_text_gitignored_policy_path_emits_workstream() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn plain_text_task_with_missing_named_path_surfaces_cause() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -3415,7 +3612,10 @@ fn supervisor_rejects_normalized_path_symbol_and_module_collisions() {
             "assigned_paths": ["src/lib.rs"]
         }),
     )
-    .contains("path 'src/lib.rs'"));
+    .contains(&format!(
+        "path '{}'",
+        Path::new("src").join("lib.rs").display()
+    )));
     assert!(collision_error(
         json!({
             "id": "child-a",
@@ -3786,9 +3986,21 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         &plan, &schedule, 1
     ));
 
+    #[cfg(windows)]
+    let fixture_root = PathBuf::from(r"C:\tmp");
+    #[cfg(not(windows))]
+    let fixture_root = PathBuf::from("/tmp");
+    let run_dir = fixture_root.join("maco-run");
+    let incoming = run_dir.join("incoming");
+    let report_path = incoming.join("execution-child.json");
+    let schema_path = run_dir
+        .join("schemas")
+        .join("orchestrator-review-report.schema.json");
+    let worker_schema_path = run_dir.join("schemas").join("worker-report.schema.json");
+    let auditor_schema_path = run_dir.join("schemas").join("auditor-report.schema.json");
     let worktree = WorktreeRecord {
         name: execution.id.clone(),
-        path: PathBuf::from("/tmp/maco-nested-execution"),
+        path: fixture_root.join("maco-nested-execution"),
         branch: "maco/execution-child".to_string(),
     };
     let claim = PathClaim {
@@ -3800,12 +4012,12 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
         plan: &plan,
         execution_target: None,
         assignment: &execution,
-        run_dir: Path::new("/tmp/maco-run"),
+        run_dir: &run_dir,
         worktree: &worktree,
-        report_path: Path::new("/tmp/maco-run/incoming/execution-child.json"),
-        schema_path: Path::new("/tmp/maco-run/schemas/orchestrator-review-report.schema.json"),
-        worker_schema_path: Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
-        auditor_schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+        report_path: &report_path,
+        schema_path: &schema_path,
+        worker_schema_path: &worker_schema_path,
+        auditor_schema_path: &auditor_schema_path,
         consultant: &SupervisorConsultantPlan::default(),
         claim_context: ChildPromptClaimContext {
             claim: &claim,
@@ -3815,16 +4027,26 @@ fn admitted_nested_assignment_retains_ordinary_pipeline_and_acceptance_evidence(
     .expect("render ordinary nested execution prompt");
     assert!(prompt.contains("Path claim token: 41"));
     assert!(prompt.contains("Semantic intent token: 43"));
-    assert!(prompt.contains("/tmp/maco-run/incoming/worker-journals/execution-child-worker.jsonl"));
-    let exact_report_contract = concat!(
-        "Collection:\n",
-        "- Artifact-only incoming root: /tmp/maco-run/incoming\n",
-        "- Exact report path for Codex CLI --output-last-message only (never tools): /tmp/maco-run/incoming/execution-child.json\n",
-        "- Source writes only in assigned worktree paths; each worker journal is a separate exact precreated append-only file and the sole non-source write under a nonwritable parent (never create, replace, rename, link, or swap).\n",
-        "- Schemas: OrchestratorReviewReport=/tmp/maco-run/schemas/orchestrator-review-report.schema.json; WorkerReport=/tmp/maco-run/schemas/worker-report.schema.json; AuditorReport=/tmp/maco-run/schemas/auditor-report.schema.json\n",
+    let worker_journal = incoming
+        .join("worker-journals")
+        .join("execution-child-worker.jsonl");
+    assert!(prompt.contains(&worker_journal.display().to_string()));
+    let exact_report_contract = format!(
+        concat!(
+            "Collection:\n",
+            "- Artifact-only incoming root: {}\n",
+            "- Exact report path for Codex CLI --output-last-message only (never tools): {}\n",
+            "- Source writes only in assigned worktree paths; each worker journal is a separate exact precreated append-only file and the sole non-source write under a nonwritable parent (never create, replace, rename, link, or swap).\n",
+            "- Schemas: OrchestratorReviewReport={}; WorkerReport={}; AuditorReport={}\n",
+        ),
+        incoming.display(),
+        report_path.display(),
+        schema_path.display(),
+        worker_schema_path.display(),
+        auditor_schema_path.display(),
     );
     assert!(
-        prompt.contains(exact_report_contract),
+        prompt.contains(&exact_report_contract),
         "nested assignment must retain the exact report-root, output, schema, worker, auditor, and journal capability contract"
     );
     assert!(prompt.contains("Review auditor prompt template:"));
@@ -3981,6 +4203,7 @@ fn role_selection_produces_distinct_launched_role_argv() {
     assert_ne!(child_argv, auditor_argv);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn verified_supervise_dispatch_consumes_and_persists_the_selector_triple() {
     skip_without_containment!();
@@ -4971,6 +5194,7 @@ fn unavailable_model_fallback_is_a_runtime_aware_command_contract() {
     assert!(format!("{invalid_runtime_error:#}").contains("valid only for the fake runtime"));
 }
 
+#[cfg(unix)]
 #[test]
 fn known_unavailable_child_runtime_default_is_refused_as_capability_evidence() {
     let _capability =
@@ -5067,6 +5291,7 @@ fn known_unavailable_child_runtime_default_is_refused_as_capability_evidence() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn invalid_objective_profile_file_fails_before_external_dispatch() {
     let (temp, repo_path) = injected_repository();
@@ -5105,6 +5330,7 @@ fn invalid_objective_profile_file_fails_before_external_dispatch() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn configured_lens_selection_supersedes_role_effort_and_uses_exact_selector_authorized_lens_effort()
 {
@@ -5255,6 +5481,7 @@ fn configured_lens_selection_supersedes_role_effort_and_uses_exact_selector_auth
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn known_unavailable_child_fail_closed_reaches_production_core_without_dispatch_or_scratch() {
     let (temp, repo_path) = injected_repository();
@@ -5314,6 +5541,7 @@ fn known_unavailable_child_fail_closed_reaches_production_core_without_dispatch_
     assert!(run_root.join(ARTIFACT_FINALIZATION_MARKER).exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn local_deterministic_fake_fallback_reaches_shared_supervisor_core_without_external_dispatch() {
     skip_without_containment!();
@@ -5362,6 +5590,7 @@ fn local_deterministic_fake_fallback_reaches_shared_supervisor_core_without_exte
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn runtime_model_catalog_preflight_is_typed_persisted_and_short_circuits_assignment_preflight() {
     let (temp, repo_path) = injected_repository();
@@ -5995,6 +6224,7 @@ fn supervisor_derives_review_coverage_from_assignment_and_run_report() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn stacked_review_lenses_execute_every_configured_boundary_and_aggregate() {
     skip_without_containment!();
@@ -6266,6 +6496,7 @@ fn stacked_review_lenses_execute_every_configured_boundary_and_aggregate() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn unavailable_lens_runtime_selection_is_reported_and_journaled_procedurally() {
     skip_without_containment!();
@@ -6430,6 +6661,7 @@ fn supervisor_input_loader_accepts_direct_regular_files_and_refuses_unsafe_input
     assert!(load_supervisor_plan_file(&fifo).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
     skip_without_containment!();
@@ -6550,6 +6782,7 @@ fn provider_planning_session_lowers_recursive_tree_and_binds_run_identity() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn heuristic_feedback_replan_lowers_remaining_work_only() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -6640,6 +6873,7 @@ fn empty_scope_invalid_plan_json(include_viable_sibling: bool) -> String {
     .expect("serialize empty-scope plan")
 }
 
+#[cfg(target_os = "linux")]
 fn recorded_preclaim_decision_rows(repo_path: &Path, run_id: &RunId) -> Vec<Value> {
     let reader = ArtifactRunReader::open(repo_path, RunArtifactFamily::Supervise, run_id)
         .expect("open empty-scope preclaim artifacts");
@@ -6751,6 +6985,7 @@ fn empty_scope_invalid_loader_still_rejects_malformed_escaping_and_overlap() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn empty_scope_invalid_parks_without_worker_launch_while_sibling_still_dispatches() {
     skip_without_containment!();

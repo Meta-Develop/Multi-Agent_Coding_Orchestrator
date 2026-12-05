@@ -70,6 +70,9 @@ struct Observed {
     collections: Vec<CollectionTransportRequest>,
     cleanups: usize,
     cleanup_keys: Vec<IdempotencyKey>,
+    discards: Vec<StageTransportRequest>,
+    lost_discard: bool,
+    fail_discard_receipt_write: bool,
     lost_cleanup: bool,
     cancel_on_wait: Option<ProcessCancellation>,
     cancel_on_stage: Option<ProcessCancellation>,
@@ -78,6 +81,11 @@ struct Observed {
     not_started_stage: bool,
     not_started_launch: bool,
     preflight_failure: bool,
+    preflight_failure_after_stage: bool,
+    stage_delay: Option<Duration>,
+    staged_preflights: usize,
+    staged_preflight_delay: Option<(usize, Duration)>,
+    next_preflight_delay: Option<Duration>,
     not_started_grace_wait: bool,
     refuse_wait_after_term: bool,
     lost_launch: bool,
@@ -87,6 +95,7 @@ struct Observed {
     lost_wait: bool,
     not_found: usize,
     outside_scope: bool,
+    invalid_patch: bool,
     outcomes: VecDeque<WaitOutcome>,
 }
 
@@ -95,7 +104,22 @@ struct FakeTransport(Arc<Mutex<Observed>>);
 
 impl SshTransport for FakeTransport {
     fn preflight(&self) -> ExecutorResult<()> {
-        if self.0.lock().unwrap().preflight_failure {
+        let mut state = self.0.lock().unwrap();
+        if let Some(delay) = state.next_preflight_delay.take() {
+            std::thread::sleep(delay);
+        }
+        if !state.stages.is_empty() && state.launches.is_empty() {
+            state.staged_preflights += 1;
+            if state
+                .staged_preflight_delay
+                .as_ref()
+                .is_some_and(|(call, _)| *call == state.staged_preflights)
+            {
+                let (_, delay) = state.staged_preflight_delay.take().unwrap();
+                std::thread::sleep(delay);
+            }
+        }
+        if state.preflight_failure {
             return Err(TransportNotStarted::new(
                 "enable delegated local cgroup with Delegate=yes".into(),
             )
@@ -114,6 +138,12 @@ impl SshTransport for FakeTransport {
         if let Some(cancellation) = state.cancel_on_stage.take() {
             cancellation.cancel();
         }
+        if state.preflight_failure_after_stage {
+            state.preflight_failure = true;
+        }
+        if let Some(delay) = state.stage_delay.take() {
+            std::thread::sleep(delay);
+        }
         if state.lost_stage {
             return lost();
         }
@@ -125,6 +155,23 @@ impl SshTransport for FakeTransport {
             SessionId::new("session-3").unwrap(),
             WorkspaceId::new("workspace-3").unwrap(),
         ))
+    }
+
+    fn discard_stage(&self, request: StageTransportRequest) -> TransportCall<DiscardStageReceipt> {
+        let mut state = self.0.lock().unwrap();
+        state.discards.push(request.clone());
+        if std::mem::take(&mut state.lost_discard) {
+            return lost();
+        }
+        if std::mem::take(&mut state.fail_discard_receipt_write) {
+            FAIL_PHASE.with(|slot| slot.replace(Some("receipt".into())));
+        }
+        TransportCall::Response(DiscardStageReceipt {
+            protocol_version: EXECUTOR_PROTOCOL_VERSION,
+            stage_key: request.stage.key().clone(),
+            identity: request.stage.identity().clone(),
+            workspace_removed: true,
+        })
     }
 
     fn launch(&self, request: LaunchTransportRequest) -> TransportCall<LaunchReceipt> {
@@ -244,14 +291,17 @@ impl SshTransport for FakeTransport {
         } else {
             "workspace/src/lib.rs"
         };
-        let patch = CollectedBlob::checksummed(
+        let patch_bytes = if state.invalid_patch {
+            format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ invalid hunk @@\n-old\n+new\n"
+            ).into_bytes()
+        } else {
             format!(
                 "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
-            )
-            .into_bytes(),
-            request.read_limits.patch_max_bytes(),
-        )
-        .unwrap();
+            ).into_bytes()
+        };
+        let patch =
+            CollectedBlob::checksummed(patch_bytes, request.read_limits.patch_max_bytes()).unwrap();
         let paths = vec![path.to_string()];
         let outputs = vec![CollectedOutputEnvelope::from_wire(
             "output/result.json".into(),
@@ -416,9 +466,12 @@ fn payload(root: &Path) -> (InputManifest, LaunchSpec, OutputPolicy) {
 #[derive(Default)]
 struct CaptureState {
     imports: usize,
+    validations: usize,
     recaptures: usize,
     fail_import_after_effect: bool,
     fail_recapture: bool,
+    candidate_only: bool,
+    manifest_drift: bool,
 }
 
 struct Coordinator {
@@ -426,9 +479,46 @@ struct Coordinator {
     state: Mutex<CaptureState>,
 }
 
+impl Coordinator {
+    fn validate_existing_candidate(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        self.state.lock().unwrap().validations += 1;
+        manifest.revalidate()?;
+        if manifest.digest() != result.identity().staged_digest() {
+            bail!("candidate frozen source changed");
+        }
+        if fs::read(command.cwd.join("src/lib.rs"))? != b"new\n" {
+            bail!("persisted candidate drifted");
+        }
+        Ok(())
+    }
+}
+
 impl SupervisedSshCoordinator for Coordinator {
+    fn cleanup_after_candidate_import(&self) -> bool {
+        self.state.lock().unwrap().candidate_only
+    }
     fn prepare(&self, command: &ExternalAgentCommand) -> Result<SupervisedSshInputs> {
         let (manifest, launch, outputs) = payload(&command.cwd);
+        let manifest = if self.state.lock().unwrap().manifest_drift {
+            let mut entries = manifest.entries().to_vec();
+            let source = entries
+                .iter_mut()
+                .find(|entry| entry.path().as_str() == "workspace/src/lib.rs")
+                .context("fixture source entry")?;
+            *source = ManifestEntry::input_file(
+                source.path().clone(),
+                ManifestPurpose::WorkspaceInput,
+                b"changed frozen source\n".to_vec(),
+            )?;
+            InputManifest::new(entries)?
+        } else {
+            manifest
+        };
         Ok(SupervisedSshInputs {
             manifest,
             launch,
@@ -449,6 +539,9 @@ impl SupervisedSshCoordinator for Coordinator {
             result.changed_paths(),
             &[LogicalPath::new("workspace/src/lib.rs")?]
         );
+        self.state.lock().unwrap().imports += 1;
+        // A rejected malformed patch has no candidate publication effect.
+        git2::Diff::from_buffer(result.patch())?;
         let path = command.cwd.join("src/lib.rs");
         let observed = fs::read(&path)?;
         assert!(observed == b"old\n" || observed == b"new\n");
@@ -456,11 +549,19 @@ impl SupervisedSshCoordinator for Coordinator {
             fs::write(path, b"new\n")?;
         }
         let mut state = self.state.lock().unwrap();
-        state.imports += 1;
         if std::mem::take(&mut state.fail_import_after_effect) {
             bail!("injected import reply loss");
         }
         Ok(())
+    }
+
+    fn revalidate_candidate_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        self.validate_existing_candidate(command, result, manifest)
     }
 
     fn recapture(
@@ -483,6 +584,136 @@ impl SupervisedSshCoordinator for Coordinator {
         run.duration_ms = 17;
         Ok(run)
     }
+}
+
+#[test]
+fn candidate_refusal_cleans_terminal_workspace_without_native_recapture_claim() {
+    for reject_import in [false, true] {
+        let fixture = Fixture::new();
+        {
+            let mut state = fixture.coordinator.state.lock().unwrap();
+            state.candidate_only = true;
+            state.fail_import_after_effect = reject_import;
+            state.fail_recapture = !reject_import;
+        }
+        let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+        assert!(
+            !launch_may_have_started(&error),
+            "terminal cleanup released remote custody"
+        );
+        assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
+        let phases = phases(&fixture.repo);
+        assert!(phases.contains(&"collection_committed".into()));
+        assert!(phases.contains(&"candidate_held".into()));
+        assert!(phases.contains(&"cleanup_receipt".into()));
+        assert!(!phases.contains(&"candidate_recaptured".into()));
+        assert_eq!(phases.contains(&"candidate_rejected".into()), reject_import);
+    }
+}
+
+#[test]
+fn candidate_lost_cleanup_keeps_exact_attempt_for_reconciliation() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.coordinator.state.lock().unwrap();
+        state.candidate_only = true;
+        state.fail_recapture = true;
+    }
+    fixture.transport.0.lock().unwrap().lost_cleanup = true;
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(launch_may_have_started(&error));
+    assert!(phases(&fixture.repo).contains(&"cleanup_uncertain".into()));
+    let run = fixture.dispatch(&ProcessCancellation::new()).unwrap();
+    assert!(!run.publishable);
+    let transport = fixture.transport.0.lock().unwrap();
+    assert_eq!(transport.launches.len(), 1);
+    assert_eq!(transport.cleanups, 2);
+    assert_eq!(transport.cleanup_keys[0], transport.cleanup_keys[1]);
+}
+
+#[test]
+fn placement_expiry_blocks_new_launch_but_preserves_submitted_custody() {
+    let mut fixture = Fixture::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let role = RoleCategory::NonDelegatingTerminalWorker;
+    let admission = serde_json::from_value(json!({
+        "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
+        "key_generation":1,"advertised_at":now,"expires_at":now+30,
+        "effective_capacity":1,"runtimes":["codex"],"role_categories":[role],
+        "qualifications":[{"runtime":"codex","role_category":role,
+            "qualified_at":now,"expires_at":now+3600}],
+    })).unwrap();
+    fixture.host = fixture
+        .host
+        .clone()
+        .with_peer_admission(admission)
+        .with_peer_capacity_probe(|_, role| Ok(healthy_peer_capacity(role)))
+        .bind_peer_assignment(PeerAssignmentRequest {
+            peer_id: target().host_id.as_str().into(),
+            runtime: "codex".into(),
+            role_category: role,
+            assignment_id: fixture.identity().assignment_id,
+            worker_id: None,
+        })
+        .unwrap();
+    fixture.transport.0.lock().unwrap().lost_launch = true;
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    fixture.host.peer_admission.as_mut().unwrap().expires_at = now - 1;
+    // The original launch is reconciled; expiry grants no second launch.
+    fixture.dispatch(&ProcessCancellation::new()).unwrap();
+    assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
+    let mut next = fixture.identity();
+    next.attempt = NonZeroU32::new(4).unwrap();
+    assert!(fixture
+        .host
+        .dispatch(
+            &fixture.repo,
+            next,
+            &[PathBuf::from("src")],
+            &fixture.command,
+            &ProcessCancellation::new()
+        )
+        .is_err());
+    assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
+}
+
+fn healthy_peer_capacity(role: RoleCategory) -> crate::peer_capacity::CapacityReport {
+    use crate::peer_capacity::*;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut report = CapacityReport::from_snapshot(
+        PeerCapacitySnapshot {
+            free_cpu_cores: Some(1),
+            free_memory_bytes: Some(4096),
+            free_disk_bytes: Some(4096),
+            qualified_runtimes: Some(vec![crate::runtime_adapter::RuntimeId::Codex]),
+            qualified_role_categories: Some(vec![role]),
+            sampled_at_unix_secs: Some(now),
+            activity_state: HostActivityState::Idle,
+            protected_activity: ActivityProbeStatus::Clear,
+            other_work: ActivityProbeStatus::Clear,
+        },
+        PeerCapacityQueryInput {
+            now_unix_secs: now,
+            ttl_secs: 30,
+        },
+    );
+    report.source = CapacitySource::PairedSsh;
+    report.host_name = Some("test-host".into());
+    report.qualifications = vec![RuntimeRoleEvidence {
+        runtime: crate::runtime_adapter::RuntimeId::Codex,
+        role_category: role,
+        evidence_id: 1,
+        proven: true,
+        qualified_at_unix_secs: now,
+        expires_at_unix_secs: now + 30,
+    }];
+    report
 }
 
 fn phases(repo: &Path) -> Vec<String> {
@@ -579,6 +810,22 @@ impl Fixture {
         )
     }
 
+    fn dispatch_with_admission(
+        &self,
+        admission: &dyn Fn() -> Result<()>,
+    ) -> Result<ExternalAgentRun> {
+        let custody = std::cell::Cell::new(false);
+        self.host.dispatch.dispatch(
+            &self.repo,
+            self.identity(),
+            &[PathBuf::from("src")],
+            &self.command,
+            &ProcessCancellation::new(),
+            admission,
+            &custody,
+        )
+    }
+
     fn journal(&self) -> RemoteJournal {
         let id = crate::artifacts::state_auth::sha256_hex(
             &serde_json::to_vec(&self.identity()).unwrap(),
@@ -592,6 +839,307 @@ impl Fixture {
         )
         .unwrap()
     }
+}
+
+#[test]
+fn admission_refusal_after_stage_discards_without_launch_and_retains_refusal() {
+    for reason in [
+        "capacity advertisement expired",
+        "fresh capacity probe unavailable",
+    ] {
+        let fixture = Fixture::new();
+        let admission = || {
+            if !fixture.transport.0.lock().unwrap().stages.is_empty() {
+                bail!(reason);
+            }
+            Ok(())
+        };
+        let error = fixture.dispatch_with_admission(&admission).unwrap_err();
+        assert!(error.to_string().contains(reason));
+        {
+            let observed = fixture.transport.0.lock().unwrap();
+            assert_eq!(observed.stages.len(), 1);
+            assert_eq!(observed.discards.len(), 1);
+            assert_eq!(observed.discards[0], observed.stages[0]);
+            assert!(observed.launches.is_empty());
+            assert!(observed.statuses.is_empty());
+        }
+        let journal = fixture.journal();
+        let refusal = journal
+            .records()
+            .iter()
+            .find(|record| {
+                record.payload["receipt"].as_str().is_some_and(|receipt| {
+                    receipt.starts_with("prelaunch refusal: ") && receipt.contains(reason)
+                })
+            })
+            .unwrap();
+        assert_eq!(refusal.payload["cancelled"], true);
+        assert_eq!(refusal.payload["checkpoint"]["state"], "Cancelled");
+        drop(journal);
+        // Even newly available capacity cannot revive a durably refused attempt.
+        let error = fixture.dispatch_with_admission(&|| Ok(())).unwrap_err();
+        assert!(error.to_string().contains(reason));
+        let observed = fixture.transport.0.lock().unwrap();
+        assert_eq!(observed.discards.len(), 1);
+        assert!(observed.launches.is_empty());
+    }
+}
+
+#[test]
+fn refused_stage_discard_lost_reply_resumes_exact_stage_without_readmission() {
+    let fixture = Fixture::new();
+    fixture.transport.0.lock().unwrap().lost_discard = true;
+    let error = fixture
+        .dispatch_with_admission(&|| {
+            if !fixture.transport.0.lock().unwrap().stages.is_empty() {
+                bail!("fresh capacity is zero");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("fresh capacity is zero"));
+    assert!(format!("{error:#}").contains("reconciliation"));
+    let error = fixture
+        .dispatch_with_admission(&|| panic!("cancelled stage recovery must not require admission"))
+        .unwrap_err();
+    assert!(error.to_string().contains("fresh capacity is zero"));
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards.len(), 2);
+    assert_eq!(observed.discards[0], observed.discards[1]);
+    assert!(observed.launches.is_empty());
+}
+
+#[test]
+fn refused_stage_cleanup_receipt_failure_retries_exact_discard_without_launch() {
+    let fixture = Fixture::new();
+    // Fail the receipt only after the cancellation receipt has been persisted.
+    fixture
+        .transport
+        .0
+        .lock()
+        .unwrap()
+        .fail_discard_receipt_write = true;
+    let error = fixture
+        .dispatch_with_admission(&|| {
+            if !fixture.transport.0.lock().unwrap().stages.is_empty() {
+                bail!("capacity refused before launch");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("capacity refused before launch"));
+    assert!(format!("{error:#}").contains("publication failure"));
+    assert!(fixture
+        .dispatch_with_admission(&|| { panic!("persisted refusal cannot be readmitted") })
+        .is_err());
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards.len(), 2);
+    assert_eq!(observed.discards[0], observed.discards[1]);
+    assert!(observed.launches.is_empty());
+}
+
+#[test]
+fn resumed_staged_attempt_cleans_up_when_admission_has_expired() {
+    let fixture = Fixture::new();
+    fixture.transport.0.lock().unwrap().not_started_launch = true;
+    assert!(fixture.dispatch_with_admission(&|| Ok(())).is_err());
+    let error = fixture
+        .dispatch_with_admission(&|| bail!("qualification expired during interruption"))
+        .unwrap_err();
+    assert!(error.to_string().contains("qualification expired"));
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards.len(), 1);
+    assert_eq!(observed.discards[0], observed.stages[0]);
+    assert!(observed.launches.is_empty());
+}
+
+// Dispatch includes authenticated journal setup and preflight before stage/launch.
+// Leave headroom for busy CI; the injected stall alone must exceed the full budget.
+const DEADLINE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DEADLINE_TEST_STALL: Duration = Duration::from_secs(6);
+
+#[test]
+fn preflight_and_deadline_failure_after_stage_discard_without_launch() {
+    for deadline in [false, true] {
+        let mut fixture = Fixture::new();
+        {
+            let mut observed = fixture.transport.0.lock().unwrap();
+            if deadline {
+                fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
+                observed.stage_delay = Some(DEADLINE_TEST_STALL);
+            } else {
+                observed.preflight_failure_after_stage = true;
+            }
+        }
+        let error = fixture.dispatch_with_admission(&|| Ok(())).unwrap_err();
+        assert!(error.to_string().contains(if deadline {
+            "deadline expired before launch"
+        } else {
+            "Delegate=yes"
+        }));
+        let observed = fixture.transport.0.lock().unwrap();
+        assert_eq!(observed.stages.len(), 1);
+        assert_eq!(observed.discards.len(), 1);
+        assert_eq!(observed.discards[0], observed.stages[0]);
+        assert!(observed.launches.is_empty());
+    }
+}
+
+#[test]
+fn slow_final_admission_or_preflight_expires_deadline_before_launch() {
+    for boundary in ["admission", "dispatch_preflight", "attempt_preflight"] {
+        let mut fixture = Fixture::new();
+        fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
+        // Provision private journal state before measuring the assignment.
+        drop(fixture.journal());
+        if boundary != "admission" {
+            fixture.transport.0.lock().unwrap().staged_preflight_delay = Some((
+                if boundary == "dispatch_preflight" {
+                    1
+                } else {
+                    2
+                },
+                DEADLINE_TEST_STALL,
+            ));
+        }
+        let slow_probe_ran = std::cell::Cell::new(false);
+        let error = fixture
+            .dispatch_with_admission(&|| {
+                if boundary == "admission" && !fixture.transport.0.lock().unwrap().stages.is_empty()
+                {
+                    slow_probe_ran.set(true);
+                    std::thread::sleep(DEADLINE_TEST_STALL);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("deadline expired before launch"),
+            "{boundary}: {error:#}"
+        );
+        let journal = fixture.journal();
+        assert!(
+            journal.records().iter().any(|record| {
+                record.payload["cancelled"] == true
+                    && record.payload["checkpoint"]["state"] == "Cancelled"
+                    && record.payload["receipt"].as_str().is_some_and(|receipt| {
+                        receipt.starts_with("prelaunch refusal: ")
+                            && receipt.contains("deadline expired")
+                    })
+            }),
+            "{boundary}: expiry must be durable before discard"
+        );
+        drop(journal);
+        {
+            let observed = fixture.transport.0.lock().unwrap();
+            assert_eq!(observed.stages.len(), 1, "{boundary}");
+            assert!(observed.launches.is_empty(), "{boundary}");
+            assert_eq!(observed.discards.len(), 1, "{boundary}");
+            assert_eq!(observed.discards[0], observed.stages[0], "{boundary}");
+            match boundary {
+                "admission" => assert!(slow_probe_ran.get()),
+                "dispatch_preflight" => assert_eq!(observed.staged_preflights, 1),
+                "attempt_preflight" => assert_eq!(observed.staged_preflights, 2),
+                _ => unreachable!(),
+            }
+        }
+        let error = fixture
+            .dispatch_with_admission(&|| panic!("deadline cancellation cannot be readmitted"))
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline expired before launch"));
+        let observed = fixture.transport.0.lock().unwrap();
+        assert!(observed.launches.is_empty());
+        assert!(observed.statuses.is_empty());
+        assert_eq!(
+            observed.discards.len(),
+            1,
+            "completed discard must not repeat"
+        );
+    }
+}
+
+#[test]
+fn deadline_during_submitted_recovery_keeps_custody_and_never_discards_stage() {
+    let mut fixture = Fixture::new();
+    fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
+    drop(fixture.journal());
+    fixture.transport.0.lock().unwrap().lost_launch = true;
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    {
+        let mut observed = fixture.transport.0.lock().unwrap();
+        assert_eq!(observed.launches.len(), 1);
+        observed.next_preflight_delay = Some(DEADLINE_TEST_STALL);
+    }
+    let run = fixture
+        .dispatch_with_admission(&|| {
+            panic!("submitted recovery cannot request new launch admission")
+        })
+        .unwrap();
+    assert!(!run.publishable);
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.statuses.len(), 1);
+    assert!(
+        !observed.controls.is_empty(),
+        "expired launched custody must cancel normally"
+    );
+    assert!(observed.discards.is_empty());
+    assert_eq!(observed.cleanups, 1);
+}
+
+#[test]
+fn admission_changes_never_discard_uncertain_stage_or_submitted_launch() {
+    for launched in [false, true] {
+        let fixture = Fixture::new();
+        {
+            let mut observed = fixture.transport.0.lock().unwrap();
+            observed.lost_stage = !launched;
+            observed.lost_launch = launched;
+        }
+        assert!(fixture.dispatch_with_admission(&|| Ok(())).is_err());
+        let resumed = fixture.dispatch_with_admission(&|| {
+            panic!("uncertain-effect recovery must not be gated on new capacity")
+        });
+        assert_eq!(resumed.is_ok(), launched);
+        let observed = fixture.transport.0.lock().unwrap();
+        assert!(observed.discards.is_empty());
+        assert_eq!(observed.stages.len(), 1);
+        assert_eq!(observed.launches.len(), usize::from(launched));
+    }
+}
+
+#[test]
+fn admission_refusal_publication_failure_never_discards_or_launches() {
+    let fixture = Fixture::new();
+    let first = std::cell::Cell::new(true);
+    assert!(fixture
+        .dispatch_with_admission(&|| {
+            if !fixture.transport.0.lock().unwrap().stages.is_empty() {
+                if first.replace(false) {
+                    FAIL_PHASE.with(|slot| slot.replace(Some("before_effect".into())));
+                }
+                bail!("capacity refused after stage");
+            }
+            Ok(())
+        })
+        .is_err());
+    {
+        let observed = fixture.transport.0.lock().unwrap();
+        assert!(observed.discards.is_empty());
+        assert!(observed.launches.is_empty());
+    }
+    assert!(fixture
+        .dispatch_with_admission(&|| { bail!("capacity still refused") })
+        .is_err());
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards.len(), 1);
+    assert!(observed.launches.is_empty());
 }
 
 #[test]
@@ -706,7 +1254,10 @@ fn finished_resume_recaptures_without_growing_the_journal() {
         assert_eq!(fixture.journal().records().len(), count);
     }
     assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
-    assert_eq!(fixture.coordinator.state.lock().unwrap().recaptures, 9);
+    let state = fixture.coordinator.state.lock().unwrap();
+    assert_eq!(state.recaptures, 9);
+    assert_eq!(state.imports, 1);
+    assert_eq!(state.validations, 8);
 }
 
 #[test]
@@ -747,6 +1298,178 @@ fn lost_launch_receipt_publication_never_relaunches() {
         state.statuses[0].query,
         ExecutionQuery::Submitted(_)
     ));
+}
+
+#[test]
+fn persisted_candidate_recovery_refuses_removal_and_tamper_before_cleanup() {
+    for phase in [
+        "candidate_imported",
+        "candidate_recaptured",
+        "candidate_held",
+        "cleanup_uncertain",
+        "cleanup_receipt",
+    ] {
+        for remove in [false, true] {
+            let fixture = Fixture::new();
+            match phase {
+                "candidate_imported" => {
+                    fixture.coordinator.state.lock().unwrap().fail_recapture = true;
+                }
+                "candidate_recaptured" => {
+                    FAIL_PHASE.with(|slot| slot.replace(Some("before_cleanup".into())));
+                }
+                "candidate_held" => {
+                    let mut state = fixture.coordinator.state.lock().unwrap();
+                    state.candidate_only = true;
+                    state.fail_recapture = true;
+                    FAIL_PHASE.with(|slot| slot.replace(Some("before_cleanup".into())));
+                }
+                "cleanup_uncertain" => fixture.transport.0.lock().unwrap().lost_cleanup = true,
+                "cleanup_receipt" => {}
+                _ => unreachable!(),
+            }
+            let _ = fixture.dispatch(&ProcessCancellation::new());
+            assert!(phases(&fixture.repo).contains(&phase.to_owned()), "{phase}");
+            let candidate = fixture.command.cwd.join("src/lib.rs");
+            if remove {
+                fs::remove_file(&candidate).unwrap();
+            } else {
+                fs::write(&candidate, b"tampered\n").unwrap();
+            }
+            let before = phases(&fixture.repo);
+            let cleanups = fixture.transport.0.lock().unwrap().cleanups;
+            let imports = fixture.coordinator.state.lock().unwrap().imports;
+            let recaptures = fixture.coordinator.state.lock().unwrap().recaptures;
+            let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("revalidation"),
+                "{phase}: {error:#}"
+            );
+            assert_eq!(launch_may_have_started(&error), phase != "cleanup_receipt");
+            assert_eq!(phases(&fixture.repo), before, "{phase}");
+            let state = fixture.coordinator.state.lock().unwrap();
+            assert_eq!(
+                state.imports, imports,
+                "validation must not republish {phase}"
+            );
+            assert_eq!(state.recaptures, recaptures, "{phase}");
+            assert_eq!(state.validations, 1, "{phase}");
+            drop(state);
+            let observed = fixture.transport.0.lock().unwrap();
+            assert_eq!(observed.cleanups, cleanups, "{phase}");
+            assert_eq!(observed.launches.len(), 1);
+            if remove {
+                assert!(
+                    !candidate.exists(),
+                    "missing {phase} candidate must stay absent"
+                );
+            } else {
+                assert_eq!(fs::read(candidate).unwrap(), b"tampered\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_candidate_recovery_preserves_rejection_without_promoting_or_reimporting() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.coordinator.state.lock().unwrap();
+        state.candidate_only = true;
+        state.fail_import_after_effect = true;
+    }
+    FAIL_PHASE.with(|slot| slot.replace(Some("candidate_held".into())));
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    let before = phases(&fixture.repo);
+    assert!(!before.contains(&"candidate_imported".into()));
+    assert!(!before.contains(&"candidate_recaptured".into()));
+    assert_eq!(
+        before
+            .iter()
+            .filter(|phase| *phase == "candidate_rejected")
+            .count(),
+        1
+    );
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    assert_eq!(phases(&fixture.repo), before);
+    let state = fixture.coordinator.state.lock().unwrap();
+    assert_eq!(state.imports, 1);
+    assert_eq!(state.recaptures, 0);
+    assert_eq!(state.validations, 0);
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
+}
+
+#[test]
+fn invalid_patch_rejection_without_candidate_reconciles_lost_cleanup_reply() {
+    let fixture = Fixture::new();
+    fixture.coordinator.state.lock().unwrap().candidate_only = true;
+    {
+        let mut observed = fixture.transport.0.lock().unwrap();
+        observed.invalid_patch = true;
+        observed.lost_cleanup = true;
+    }
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(launch_may_have_started(&error));
+    let before = phases(&fixture.repo);
+    assert!(before.contains(&"candidate_rejected".into()));
+    assert!(before.contains(&"cleanup_uncertain".into()));
+    let candidate = fixture.command.cwd.join("src/lib.rs");
+    assert_eq!(
+        fs::read(&candidate).unwrap(),
+        b"old\n",
+        "no candidate was published"
+    );
+    fs::remove_file(&candidate).unwrap();
+    // A changed frozen source cannot authorize even rejection cleanup.
+    fixture.coordinator.state.lock().unwrap().manifest_drift = true;
+    assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 1);
+    assert_eq!(phases(&fixture.repo), before);
+    fixture.coordinator.state.lock().unwrap().manifest_drift = false;
+    let error = fixture
+        .dispatch_with_admission(&|| {
+            panic!("rejected collection recovery must never request a new launch")
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("previously rejected"));
+    assert!(
+        !candidate.exists(),
+        "rejection recovery must not recreate a candidate"
+    );
+    let completed = phases(&fixture.repo);
+    assert!(completed.contains(&"cleanup_receipt".into()));
+    assert!(!completed.contains(&"candidate_imported".into()));
+    assert!(!completed.contains(&"candidate_recaptured".into()));
+    assert_eq!(
+        completed
+            .iter()
+            .filter(|phase| *phase == "candidate_rejected")
+            .count(),
+        1
+    );
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(
+        !launch_may_have_started(&error),
+        "confirmed rejection cleanup releases custody"
+    );
+    assert_eq!(
+        phases(&fixture.repo),
+        completed,
+        "completed rejection adds no events"
+    );
+    let state = fixture.coordinator.state.lock().unwrap();
+    assert_eq!(state.imports, 1);
+    assert_eq!(state.validations, 0);
+    assert_eq!(state.recaptures, 0);
+    drop(state);
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.collections.len(), 1);
+    assert_eq!(observed.cleanups, 2);
+    assert_eq!(observed.cleanup_keys[0], observed.cleanup_keys[1]);
 }
 
 #[test]

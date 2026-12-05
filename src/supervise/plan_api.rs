@@ -179,7 +179,7 @@ pub(crate) fn validate_goal_execution_target_opt_in(allow_primary_worktree: bool
 // Intercept the real parsed-plan catalog boundary after all public CLI and
 // composed-plan admission. This test seam never acquires a catalog or launches
 // a provider, and is absent from production builds.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static TEST_PLAN_FILE_CATALOG_REFUSAL: std::cell::Cell<Option<usize>> = const {
         std::cell::Cell::new(None)
@@ -189,7 +189,7 @@ thread_local! {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn with_test_plan_file_catalog_refusal<T>(f: impl FnOnce() -> T) -> (T, usize) {
     struct Restore(Option<usize>);
     impl Drop for Restore {
@@ -203,7 +203,7 @@ pub(crate) fn with_test_plan_file_catalog_refusal<T>(f: impl FnOnce() -> T) -> (
     (result, count)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn with_test_plan_catalog_inputs<T>(f: impl FnOnce() -> T) -> (T, Vec<SupervisorPlan>) {
     struct Restore(Option<Vec<SupervisorPlan>>);
     impl Drop for Restore {
@@ -217,7 +217,7 @@ pub(crate) fn with_test_plan_catalog_inputs<T>(f: impl FnOnce() -> T) -> (T, Vec
     (result, inputs)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn test_plan_file_catalog_boundary(plan: &SupervisorPlan) -> Result<()> {
     TEST_PLAN_CATALOG_INPUTS.with(|slot| {
         if let Some(inputs) = &mut *slot.borrow_mut() {
@@ -6932,7 +6932,7 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     }
     let source_loaded = loaded.clone();
     let template = options.clone();
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     test_plan_file_catalog_boundary(&loaded.plan)?;
     let runtime_model_catalog =
         admit_production_supervisor_catalog_preflight_grant(&options, &repo)

@@ -70,6 +70,19 @@ pub(crate) fn captured_binding() -> Option<Arc<BoundRuntimeExecutables>> {
     BOUND.with(|slot| slot.borrow().clone())
 }
 
+/// Selection exposure is scoped by both frozen executable custody and the
+/// archived operator intent for this exact run. It grants no launch authority.
+pub(super) fn deepseek_qualification_selection_allowed(model: &str, effort: &str) -> bool {
+    captured_binding().is_some_and(|binding| {
+        super::deepseek_qualification::selection_matches(
+            &binding.repo,
+            binding.run_id.as_str(),
+            model,
+            effort,
+        )
+    })
+}
+
 pub(crate) fn install_captured(
     binding: Option<Arc<BoundRuntimeExecutables>>,
 ) -> RuntimeExecutableGuard {
@@ -287,6 +300,7 @@ pub(crate) fn require_only_runtime_binding(runtime: SupervisorRuntime) -> Result
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn runtime_allowed(runtime: SupervisorRuntime) -> bool {
     captured_binding().is_none_or(|binding| binding.allowlist.executable_for(runtime).is_some())
 }
@@ -320,6 +334,7 @@ pub(super) fn constrain_selection(input: &mut crate::selection::SelectionInput) 
 
 /// Outer `None` means no explicit run binding; inner `None` means this runtime
 /// was not declared and its ambient catalog must not be consulted.
+#[cfg(any(target_os = "linux", not(test)))]
 pub(crate) fn catalog_program(
     repo: &Path,
     runtime: SupervisorRuntime,
@@ -409,6 +424,7 @@ pub(super) fn validate_plan(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::*;
 
     #[cfg(target_os = "linux")]

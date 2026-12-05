@@ -1847,10 +1847,12 @@ struct InventoryBudget {
     entries_inspected: usize,
     /// Opt-in tolerance for permission-denied directories, set only by the
     /// allow-unreadable walk entry point.
+    #[cfg(unix)]
     allow_unreadable_directories: bool,
     /// Repository-relative paths of directories that could not be opened or
     /// listed because of a permission error while the tolerance above was
     /// enabled.
+    #[cfg(unix)]
     unreadable_directories: Vec<PathBuf>,
 }
 
@@ -1867,13 +1869,16 @@ impl InventoryBudget {
             deadline,
             current_relative_directory: PathBuf::new(),
             entries_inspected: 0,
+            #[cfg(unix)]
             allow_unreadable_directories: false,
+            #[cfg(unix)]
             unreadable_directories: Vec::new(),
         })
     }
 
     /// Enables the opt-in permission-denied directory tolerance for the rest
     /// of this walk.
+    #[cfg(unix)]
     fn enable_unreadable_directory_tolerance(&mut self) {
         self.allow_unreadable_directories = true;
     }
@@ -1941,6 +1946,7 @@ struct InventoryWalkState<'a, F> {
     nested_repository_boundaries: &'a mut Vec<PathBuf>,
 }
 
+#[cfg(unix)]
 pub(crate) fn unsigned_to_u64<T>(value: T) -> u64
 where
     T: TryInto<u64>,
@@ -1964,6 +1970,9 @@ pub(crate) const fn device_id_to_u64(value: libc::dev_t) -> u64 {
     device_id_bits_to_u64(value as i64)
 }
 
+// Portable consumers import this conversion API, including non-Unix test builds;
+// only Unix metadata paths currently call it in production.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn unsigned_to_u32<T>(value: T) -> u32
 where
     T: TryInto<u32>,
@@ -2201,6 +2210,7 @@ where
 
 /// True only for EACCES/EPERM-class failures, which std maps to
 /// `ErrorKind::PermissionDenied`.
+#[cfg(unix)]
 fn is_permission_denied_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -2370,12 +2380,8 @@ fn verified_entry_isolation(
     let mut slot_budget = TreeBudget {
         remaining_entries: 2,
     };
-    let entries = directory_entries_prefix_until(
-        directory.as_raw_fd(),
-        &mut slot_budget,
-        deadline,
-        2,
-    )?;
+    let entries =
+        directory_entries_prefix_until(directory.as_raw_fd(), &mut slot_budget, deadline, 2)?;
     if entries.len() > 1 {
         return Ok(None);
     }
@@ -2435,7 +2441,8 @@ fn audit_directory_unix(
             expected_mount_id,
             "quarantine tree entry during deletion audit",
         )?;
-        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)? {
+        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
+        {
             budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
             // The wrapper is protocol structure; its payload consumes the
             // ordinary logical directory depth when visited below it.
@@ -2517,7 +2524,10 @@ fn remove_directory_contents_unix(
     let mut ordinary_entries = Vec::new();
     for name in directory_entries_until(fd, &mut budget.entries, deadline)? {
         ensure_before_deadline(deadline, "before child recovery classification")?;
-        let is_recovery = if name.as_bytes().starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes()) {
+        let is_recovery = if name
+            .as_bytes()
+            .starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes())
+        {
             let stat = fstatat_no_follow(fd, &c_string(&name)?)?;
             verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?.is_some()
         } else {
@@ -2552,7 +2562,8 @@ fn remove_directory_contents_unix(
         let expected = identity_from_stat(&stat);
         // A fallback isolation slot survives an interrupted unlink. Reuse its
         // verified payload binding rather than nesting another slot around it.
-        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)? {
+        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
+        {
             budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
             if slot.has_payload {
                 remove_isolated_child_unix(

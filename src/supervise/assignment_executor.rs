@@ -19,6 +19,46 @@ pub(super) fn parse_assignment_executor(
     worker_id: Option<&str>,
     metadata: &mut AssignmentMetadata,
 ) -> Result<()> {
+    if let Some(placement) = raw.get("placement") {
+        if raw.get("executor").is_some() {
+            bail!("peer placement cannot also declare an executor");
+        }
+        let mut request: remote_execution::PeerAssignmentRequest =
+            serde_json::from_value(placement.clone()).context("invalid explicit peer placement")?;
+        // Use exact declared requirements; never infer admission from a remote
+        // result or silently qualify a different runtime/role pair.
+        if raw.get("runtime").and_then(Value::as_str) != Some(request.runtime.as_str())
+            || raw
+                .get("role_category")
+                .cloned()
+                .map(serde_json::from_value::<RoleCategory>)
+                .transpose()?
+                != Some(request.role_category)
+        {
+            bail!("peer placement requires matching explicit assignment runtime and role_category");
+        }
+        request.assignment_id = assignment_id.into();
+        request.worker_id = worker_id.map(str::to_string);
+        let hosts = remote_execution::current_hosts();
+        let mut eligible = hosts.iter().filter(|host| {
+            host.selection()
+                .ssh_target()
+                .is_some_and(|target| target.host_id.as_str() == request.peer_id)
+        });
+        let host = eligible
+            .next()
+            .context("explicit peer has no eligible trusted SSH host; no fallback")?;
+        if eligible.next().is_some() {
+            bail!("explicit peer target is ambiguous; no fallback");
+        }
+        let host = host.clone().bind_peer_assignment(request)?;
+        metadata.executors.insert(
+            (assignment_id.into(), worker_id.map(str::to_string)),
+            host.selection().clone(),
+        );
+        metadata.ssh_hosts.push(host);
+        return Ok(());
+    }
     let Some(raw_executor) = raw.get("executor") else {
         return Ok(());
     };
@@ -41,7 +81,11 @@ pub(super) fn parse_assignment_executor(
     // Canonicalize explicit Local to omission so existing plan/checkpoint bindings
     // remain stable. A typed remote declaration is retained, never rewritten Local.
     if selection != ExecutorSelection::Local {
-        metadata.ssh_hosts = remote_execution::current_hosts();
+        for host in remote_execution::current_hosts() {
+            if !metadata.ssh_hosts.iter().any(|existing| existing == &host) {
+                metadata.ssh_hosts.push(host);
+            }
+        }
         metadata.executors.insert(
             (assignment_id.to_string(), worker_id.map(str::to_string)),
             selection,
@@ -57,6 +101,21 @@ pub(super) fn serialize_assignment_executor(
     metadata: &AssignmentMetadata,
 ) -> Result<()> {
     let selection = metadata.executor(assignment_id, worker_id);
+    if let Some(request) = metadata
+        .ssh_hosts
+        .iter()
+        .filter(|host| host.selection() == &selection)
+        .filter_map(|host| host.peer_assignment())
+        .find(|request| {
+            request.assignment_id == assignment_id && request.worker_id.as_deref() == worker_id
+        })
+    {
+        value
+            .as_object_mut()
+            .context("normalized assignment is not an object")?
+            .insert("placement".into(), serde_json::to_value(request)?);
+        return Ok(());
+    }
     if selection != ExecutorSelection::Local {
         value
             .as_object_mut()
@@ -74,7 +133,17 @@ pub(super) fn validate_assignment_executors_pre_dispatch(
             if let Some(host) = metadata
                 .ssh_hosts
                 .iter()
-                .find(|host| host.selection() == selection)
+                .filter(|host| host.peer_assignment().is_some())
+                .chain(
+                    metadata
+                        .ssh_hosts
+                        .iter()
+                        .filter(|host| host.peer_assignment().is_none()),
+                )
+                .find(|host| {
+                    host.selection() == selection
+                        && host.matches_assignment(assignment_id, worker_id.as_deref())
+                })
             {
                 host.validate_trust()?;
                 continue;
@@ -114,7 +183,16 @@ pub(super) fn dispatch_assignment_external(
     let host = metadata
         .ssh_hosts
         .iter()
-        .find(|host| host.selection() == &selection)
+        .filter(|host| host.peer_assignment().is_some())
+        .chain(
+            metadata
+                .ssh_hosts
+                .iter()
+                .filter(|host| host.peer_assignment().is_none()),
+        )
+        .find(|host| {
+            host.selection() == &selection && host.matches_assignment(assignment_id, worker_id)
+        })
         .context("selected SSH target has no trusted supervised dispatch configuration")?;
     if review.is_some() {
         bail!("SSH dispatch cannot substitute for hosted pre-action review authority");

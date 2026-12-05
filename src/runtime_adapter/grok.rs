@@ -11,13 +11,14 @@
 use super::AdapterId;
 pub mod identity;
 #[cfg(target_os = "linux")]
-use crate::process_runner::run_process;
+use crate::process_runner::{
+    run_process, EnvironmentMode, ExternalGrokProfile, SideEffectConfinementProfile, StdinMode,
+};
 use crate::{
     artifacts::state_auth::sha256_hex,
     process_runner::{
-        EnvironmentMode, ExternalGrokProfile, ProcessSpec, ProcessTreeEvidence,
-        SideEffectConfinementEvidence, SideEffectConfinementProfile,
-        SideEffectConfinementProfileKind, StdinMode,
+        ProcessSpec, ProcessTreeEvidence, SideEffectConfinementEvidence,
+        SideEffectConfinementProfileKind,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -25,7 +26,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     str,
@@ -33,7 +33,7 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{
-    fmt,
+    env, fmt,
     fs::{File, OpenOptions},
     sync::Arc,
 };
@@ -55,8 +55,11 @@ const GROK_MODEL_SLUG_MAX_BYTES: usize = 256;
 const GROK_MODEL_DISPLAY_NAME_MAX_BYTES: usize = 768;
 const GROK_CATALOG_TIMEOUT: Duration = Duration::from_secs(30);
 const GROK_DIGEST_FRAMING_VERSION: &[u8] = b"maco.grok.advertised-catalog.v1\n";
+#[cfg(target_os = "linux")]
 const GROK_AUTH_FILE: &str = "auth.json";
+#[cfg(target_os = "linux")]
 const GROK_CONFIG_FILE: &str = "config.toml";
+#[cfg(target_os = "linux")]
 const GROK_MODEL_CACHE_FILE: &str = "models_cache.json";
 
 /// Fixed host entry point used when the operator does not set `MACO_GROK_BIN`.
@@ -2408,6 +2411,7 @@ fn resolve_catalog_program(program: &Path) -> Result<PathBuf> {
 /// Runs only behind the systemd start gate, in the same outer filesystem/network
 /// containment as the admitted command. stdin is a host-only control channel;
 /// the provider gets /dev/null. No eval, ambient executable or new authority.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub(crate) const GROK_WORKER_CONTINUATION_SCRIPT: &str = r#"
 [ "$2" = --no-auto-update ] && [ "$3" = --prompt-file ] || exit 125
 "$@" </dev/null
@@ -2429,7 +2433,9 @@ exit "$code"
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::process_runner::{ContainmentBackend, ProcessCommand};
+    use crate::process_runner::ContainmentBackend;
+    #[cfg(target_os = "linux")]
+    use crate::process_runner::ProcessCommand;
     use std::{cell::RefCell, fs};
 
     #[test]
@@ -3132,8 +3138,15 @@ mod tests {
 
     #[test]
     fn command_spec_is_exact_and_discovery_uses_only_the_injected_runner() -> Result<()> {
-        let spec = GrokCatalogCommandSpec::new("/workspace");
+        let workspace = tempfile::tempdir()?;
+        let program = workspace.path().join("catalog-standin");
+        fs::write(&program, "")?;
+        let spec = GrokCatalogCommandSpec::new(workspace.path());
         assert_eq!(spec.program(), Path::new(default_grok_executable()));
+        assert!(spec.program().has_root());
+
+        let spec = spec.with_program(&program);
+        assert_eq!(spec.program(), program.as_path());
         assert!(spec.program().is_absolute());
         assert_eq!(
             spec.args(),
@@ -3146,7 +3159,7 @@ mod tests {
                 ("TERM".to_string(), "dumb".to_string()),
             ])
         );
-        assert_eq!(spec.current_dir(), Path::new("/workspace"));
+        assert_eq!(spec.current_dir(), workspace.path());
         assert_eq!(spec.capture_limit_bytes(), GROK_CATALOG_MAX_BYTES);
         assert_eq!(spec.timeout(), GROK_CATALOG_TIMEOUT);
 

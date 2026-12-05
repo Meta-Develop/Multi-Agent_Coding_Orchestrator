@@ -9,12 +9,14 @@
 // checkpoint callers continue to use the compatibility alias.
 #![allow(dead_code)]
 
+#[cfg(unix)]
+use crate::safe_state::identity_for_path;
 use crate::{
     artifacts::state_auth::{
         random_identifier, validate_repository_binding, AuthenticationDomain, AuthenticationTag,
         BoundStateLock, RepositoryAuthBinding, RepositoryAuthenticator,
     },
-    safe_state::{identity_for_path, BoundedRegularReader, FileIdentity, SafeRoot},
+    safe_state::{BoundedRegularReader, FileIdentity, SafeRoot},
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1726,10 +1728,11 @@ fn remove_published_hardlink_residue<S: JournalSpec>(
     temp_name: &std::ffi::OsStr,
     final_name: &std::ffi::OsStr,
 ) -> Result<()> {
-    let temp = root.direct_child(temp_name)?;
-    let final_path = root.direct_child(final_name)?;
+    let _temp = root.direct_child(temp_name)?;
+    let _final_path = root.direct_child(final_name)?;
     #[cfg(unix)]
     {
+        let (temp, final_path) = (_temp, _final_path);
         let temp_metadata = fs::symlink_metadata(&temp)?;
         let final_metadata = fs::symlink_metadata(&final_path)?;
         if temp_metadata.dev() != final_metadata.dev()

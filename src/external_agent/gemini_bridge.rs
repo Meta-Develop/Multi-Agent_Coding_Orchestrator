@@ -1,5 +1,6 @@
 //! Parent-held Gemini bootstrap observations. No wire-restorable authority or priced cost.
 use super::*;
+#[cfg(any(target_os = "linux", test))]
 use crate::runtime_adapter::GeminiBootstrapDescriptor as Descriptor;
 mod usage;
 use usage::{InvocationUsage, UsageBinding};
@@ -8,6 +9,7 @@ use usage::{InvocationUsage, UsageBinding};
 pub(crate) struct HeldEvidence {
     pub(crate) tokens: Option<usize>,
     invocation_usage: Option<InvocationUsage>,
+    observed_response_model: Option<String>,
     usage_binding: Option<UsageBinding>,
     pub(crate) provider_released: bool,
     pub(crate) no_release_quiescent: bool,
@@ -38,6 +40,7 @@ struct ReadOnlyLaunchBinding {
 }
 
 impl ReadOnlyLaunchBinding {
+    #[cfg(target_os = "linux")]
     fn bind(command: &ExternalAgentCommand) -> Result<Self> {
         command
             .verified_live_token_grant()
@@ -221,6 +224,9 @@ fn read_only_native_paths(evidence: &HeldEvidence, cwd: &Path) -> Result<Vec<Pat
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
+// The portable receiver decodes the full payload before refusing native events.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct NativeToolEvent {
     action_id: u64,
     kind: String,
@@ -538,6 +544,7 @@ fn native_observation_timestamp() -> Result<String> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct Message {
     nonce: String,
     sequence: u64,
@@ -546,6 +553,7 @@ struct Message {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 enum Body {
     Hello {
         #[serde(rename = "bootstrapSha256")]
@@ -577,6 +585,7 @@ enum Body {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct ClosureEntry {
     path: String,
     original_sha256: String,
@@ -585,6 +594,7 @@ struct ClosureEntry {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct WireEvent {
     kind: String,
     call_id: u64,
@@ -612,6 +622,7 @@ struct WireEvent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct WireUsage {
     prompt_token_count: Option<u64>,
     candidates_token_count: Option<u64>,
@@ -621,6 +632,7 @@ struct WireUsage {
     tool_use_prompt_token_count: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl WireUsage {
     fn counters(&self) -> [Option<u64>; 6] {
         [
@@ -657,6 +669,7 @@ impl WireUsage {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct Protocol {
     nonce: String,
     prompt_sha256: String,
@@ -668,6 +681,7 @@ struct Protocol {
     evidence: HeldEvidence,
     grant: Option<crate::supervise_budget::LiveTokenGrant>,
     release_authority: ReleaseAuthority,
+    #[cfg(target_os = "linux")]
     release_requires_revalidation: bool,
     read_only: bool,
     result_sha256: Option<String>,
@@ -675,8 +689,10 @@ struct Protocol {
     native_journal: Option<NativeToolJournal>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 enum ReleaseAuthority {
     Unavailable,
+    #[cfg(target_os = "linux")]
     ManagedOAuth,
     // This seam drives deterministic state tests only. No launch manifest,
     // environment variable or deserializer can construct it.
@@ -684,6 +700,37 @@ enum ReleaseAuthority {
     DeterministicTransport,
 }
 
+// Protocol failures have already applied the accounting policy in receive().
+// All other receiver failures break custody, including framing, peer/liveness,
+// release revalidation and ACK failures.
+#[cfg(any(target_os = "linux", test))]
+enum ReceiverError {
+    Transport(String),
+    Protocol(String),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl From<String> for ReceiverError {
+    fn from(error: String) -> Self {
+        Self::Transport(error)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl From<&str> for ReceiverError {
+    fn from(error: &str) -> Self {
+        Self::Transport(error.into())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+enum FrameProgress {
+    Buffered,
+    Message,
+    WouldBlock,
+}
+
+#[cfg(any(target_os = "linux", test))]
 impl Protocol {
     fn new(
         nonce: String,
@@ -701,6 +748,7 @@ impl Protocol {
             evidence: HeldEvidence::default(),
             grant,
             release_authority: ReleaseAuthority::Unavailable,
+            #[cfg(target_os = "linux")]
             release_requires_revalidation: false,
             read_only: false,
             result_sha256: None,
@@ -709,15 +757,71 @@ impl Protocol {
         }
     }
 
+    fn stop_receiving(&mut self, invalidate_usage: bool) {
+        self.stopped = true;
+        if invalidate_usage {
+            // Keep observed token floors; broken custody cannot certify either
+            // complete usage or a response model for this invocation.
+            self.evidence.invocation_usage = None;
+            self.evidence.observed_response_model = None;
+        }
+    }
+
+    fn receiver_result<T>(
+        &mut self,
+        result: std::result::Result<T, ReceiverError>,
+    ) -> Result<T, String> {
+        result.map_err(|error| match error {
+            ReceiverError::Transport(error) => {
+                self.stop_receiving(true);
+                error
+            }
+            ReceiverError::Protocol(error) => error,
+        })
+    }
+
+    // Shared by both socket receivers and offline readers on every platform.
+    // Keep one-byte reads so the caller checks peer/liveness between reads.
+    fn receive_frame(
+        &mut self,
+        reader: &mut impl std::io::Read,
+        buffer: &mut Vec<u8>,
+    ) -> std::result::Result<FrameProgress, ReceiverError> {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => Err("Gemini private channel lost".into()),
+            Ok(_) if byte[0] != b'\n' => {
+                buffer.push(byte[0]);
+                if buffer.len() > 16384 {
+                    return Err("Gemini private frame exceeded bound".into());
+                }
+                Ok(FrameProgress::Buffered)
+            }
+            Ok(_) => {
+                self.receive(buffer)
+                    .map_err(|error| ReceiverError::Protocol(error.to_string()))?;
+                buffer.clear();
+                Ok(FrameProgress::Message)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Ok(FrameProgress::WouldBlock)
+            }
+            Err(_) => Err("Gemini private receive failed".into()),
+        }
+    }
+
     fn receive(&mut self, bytes: &[u8]) -> Result<()> {
-        let result = self.receive_inner(bytes);
+        let mut completion_refusal = false;
+        let result = self.receive_inner(bytes, &mut completion_refusal);
         if result.is_err() {
-            self.stopped = true;
+            // A well-formed completion refused for identity/tool policy retains
+            // valid response accounting. It cannot make a run publishable.
+            self.stop_receiving(!completion_refusal);
         }
         result
     }
 
-    fn receive_inner(&mut self, bytes: &[u8]) -> Result<()> {
+    fn receive_inner(&mut self, bytes: &[u8], completion_refusal: &mut bool) -> Result<()> {
         if self.stopped
             || self.terminal
             || bytes.len() > 16384
@@ -790,6 +894,7 @@ impl Protocol {
                 result_sha256,
                 tool_mutation_observed,
             } => {
+                *completion_refusal = true;
                 #[cfg(target_os = "linux")]
                 if !self.native_journal.as_ref().is_some_and(|j| {
                     j.pending.is_none()
@@ -866,6 +971,11 @@ impl Protocol {
             || event.actual_effort.is_some()
             || event.cost.is_some()
             || event.qualified
+            || (event.request_class != "generation"
+                && (event.usage.is_some()
+                    || event.usage_snapshot_complete
+                    || event.usage_lower_bound.is_some()
+                    || event.observed_model_version.is_some()))
             || event.quiescence != "unproven"
             || event.frames > 4096
             || event.wire_bytes > 4 * 1024 * 1024
@@ -907,6 +1017,7 @@ impl Protocol {
             }
             self.attempts.insert(event.attempt_id, event);
             self.evidence.invocation_usage = None;
+            self.evidence.observed_response_model = None;
             return Ok(());
         }
         self.retain_event(event)
@@ -936,7 +1047,10 @@ impl Protocol {
                 // Mark conservatively BEFORE ACK. Lost ACK cannot refund a
                 // potentially released request, even if no usage arrived.
                 self.evidence.provider_released = true;
-                self.release_requires_revalidation = true;
+                #[cfg(target_os = "linux")]
+                {
+                    self.release_requires_revalidation = true;
+                }
             }
             "observation"
                 if old.released
@@ -1019,6 +1133,7 @@ impl Protocol {
         self.attempts.insert(retained.attempt_id, retained);
         self.evidence.tokens = known.then_some(total);
         self.evidence.invocation_usage = usage::complete_invocation(&self.attempts);
+        self.evidence.observed_response_model = usage::observed_response_model(&self.attempts);
         if self
             .grant
             .as_ref()
@@ -1032,11 +1147,13 @@ impl Protocol {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn take_release_revalidation(&mut self) -> bool {
         std::mem::take(&mut self.release_requires_revalidation)
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1044,6 +1161,7 @@ fn is_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn verify_closure(closure: &[ClosureEntry]) -> Result<()> {
     const ROOT: &str =
         "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/share/gemini-cli/";
@@ -1245,6 +1363,34 @@ fn bootstrap_startup_error(error: Option<String>, stderr: &CapturedBytes) -> Opt
 }
 
 #[cfg(target_os = "linux")]
+fn prepare_output_staging(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+) -> Result<ExternalOutputStaging> {
+    let mut staging =
+        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    staging.validate_artifact_root(spec, controls)?;
+    Ok(staging)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_output_staging_and_reservation(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+) -> Result<(ExternalOutputStaging, ReservedOutputFile)> {
+    let mut staging = prepare_output_staging(spec, controls)?;
+    match reserve_external_output(&spec.output_last_message) {
+        Ok(reservation) => Ok((staging, reservation)),
+        Err(error) => {
+            staging.rollback_unused().with_context(|| {
+                format!("failed to roll back output staging after final output reservation failed: {error:#}")
+            })?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux(
     spec: &ExternalAgentCommand,
     cancellation: &ProcessCancellation,
@@ -1286,9 +1432,8 @@ fn run_linux_offline(
         .map_err(anyhow::Error::msg)?
         .cloned();
     let prompt = read_bounded_regular_file_nofollow(&spec.prompt, MAX_PROMPT_BYTES)?;
-    let _controls = protected_worktree_controls(spec)?;
-    let mut staging =
-        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    let controls = protected_worktree_controls(spec)?;
+    let mut staging = prepare_output_staging(spec, &controls)?;
     // Until quiescence is proven the staging owner must retain all control files.
     staging.preserve_unquiescent = true;
     let root = SecureOutputRoot::open_private(staging.root_path())?;
@@ -1405,7 +1550,7 @@ fn run_linux_offline(
     let mut protocol = Protocol::new(nonce.clone(), prompt_hash, grant);
     report.stdout.target_launch_attempted = true;
     let output = run_process_interactive(process, &child_cancel, |session| {
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> std::result::Result<(), ReceiverError> {
             let mut stream = loop {
                 session.check_private_channel_live()?;
                 match listener.accept() {
@@ -1424,20 +1569,9 @@ fn run_linux_offline(
             while !protocol.terminal {
                 session.check_private_channel_live()?;
                 session.verify_private_peer(&stream)?;
-                let mut byte = [0u8; 1];
-                match stream.read(&mut byte) {
-                    Ok(0) => return Err("Gemini private channel lost".into()),
-                    Ok(_) if byte[0] != b'\n' => {
-                        buffer.push(byte[0]);
-                        if buffer.len() > 16384 {
-                            return Err("Gemini private frame exceeded bound".into());
-                        }
-                    }
-                    Ok(_) => {
-                        protocol
-                            .receive(&buffer)
-                            .map_err(|error| error.to_string())?;
-                        buffer.clear();
+                match protocol.receive_frame(&mut stream, &mut buffer)? {
+                    FrameProgress::Buffered => {}
+                    FrameProgress::Message => {
                         // Conservative release state is committed before this write.
                         let reply = format!(
                             "{{\"nonce\":\"{}\",\"sequence\":{},\"ok\":true}}\n",
@@ -1456,16 +1590,13 @@ fn run_linux_offline(
                             }
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(_) => return Err("Gemini private receive failed".into()),
+                    FrameProgress::WouldBlock => std::thread::sleep(Duration::from_millis(2)),
                 }
             }
             Ok(())
         })();
+        let result = protocol.receiver_result(result);
         if result.is_err() {
-            protocol.stopped = true;
             child_cancel.cancel();
         }
         result
@@ -1618,9 +1749,8 @@ fn run_linux_online(
     } else {
         NativeToolJournal::bind(&controls, &spec.cwd)?
     };
-    let mut output_reservation = reserve_external_output(&spec.output_last_message)?;
-    let mut staging =
-        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    let (mut staging, mut output_reservation) =
+        prepare_output_staging_and_reservation(spec, &controls)?;
     // Until quiescence is proven the staging owner must retain all control files.
     staging.preserve_unquiescent = true;
     let root = SecureOutputRoot::open_private(staging.root_path())?;
@@ -1696,11 +1826,11 @@ fn run_linux_online(
     for hidden in &spec.hidden_roots {
         confinement = confinement.with_hidden_root(hidden);
     }
-    // Never expose ambient candidate configuration to vendor discovery.
-    for name in [".env", ".gemini", ".agents", ".git"] {
-        if spec.cwd.join(name).exists() {
-            confinement = confinement.with_hidden_root(spec.cwd.join(name));
-        }
+    // Native file tools already reject dot paths. Also mask the shared
+    // worktree controls from the process view, rather than relying solely on
+    // that tool check to protect coordinator state and ambient configuration.
+    for root in gemini_workspace_hidden_roots(&spec.cwd)? {
+        confinement = confinement.with_hidden_root(root);
     }
     let home = profile.path().to_string_lossy().into_owned();
     let mut environment = BTreeMap::from([
@@ -1788,7 +1918,7 @@ fn run_linux_online(
         &child_cancel,
         || {
             run_process_interactive(process, &child_cancel, |session| {
-                let result = (|| -> Result<(), String> {
+                let result = (|| -> std::result::Result<(), ReceiverError> {
                     let mut stream = loop {
                         session.check_private_channel_live()?;
                         match listener.accept() {
@@ -1808,20 +1938,9 @@ fn run_linux_online(
                     while !protocol.terminal {
                         session.check_private_channel_live()?;
                         session.verify_private_peer(&stream)?;
-                        let mut byte = [0u8; 1];
-                        match stream.read(&mut byte) {
-                            Ok(0) => return Err("Gemini private channel lost".into()),
-                            Ok(_) if byte[0] != b'\n' => {
-                                buffer.push(byte[0]);
-                                if buffer.len() > 16384 {
-                                    return Err("Gemini private frame exceeded bound".into());
-                                }
-                            }
-                            Ok(_) => {
-                                protocol
-                                    .receive(&buffer)
-                                    .map_err(|error| error.to_string())?;
-                                buffer.clear();
+                        match protocol.receive_frame(&mut stream, &mut buffer)? {
+                            FrameProgress::Buffered => {}
+                            FrameProgress::Message => {
                                 if protocol.take_release_revalidation() {
                                     authority.verify_binding_unchanged().map_err(|_| {
                                         "Gemini launch authority changed before release".to_string()
@@ -1847,16 +1966,15 @@ fn run_linux_online(
                                     }
                                 }
                             }
-                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            FrameProgress::WouldBlock => {
                                 std::thread::sleep(Duration::from_millis(2))
                             }
-                            Err(_) => return Err("Gemini private receive failed".into()),
                         }
                     }
                     Ok(())
                 })();
+                let result = protocol.receiver_result(result);
                 if result.is_err() {
-                    protocol.stopped = true;
                     child_cancel.cancel();
                 }
                 result
@@ -1989,6 +2107,28 @@ fn run_linux_online(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn gemini_workspace_hidden_roots(candidate: &Path) -> Result<Vec<PathBuf>> {
+    let mut roots = BTreeSet::new();
+    for name in PERMANENT_CONTROL_ROOTS
+        .iter()
+        .chain(POLICY_CONTROL_ROOTS)
+        .chain(POLICY_CONTROL_FILES)
+        .copied()
+        .chain([".env", ".gemini", ".git", ".aws"])
+    {
+        let path = candidate.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                roots.insert(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(roots.into_iter().collect())
+}
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn test_validate_read_only_launch(command: &ExternalAgentCommand) -> Result<()> {
     refuse_assignment_process_launch_before_preflight(command)?;
@@ -2030,6 +2170,42 @@ mod tests {
     use crate::supervise_budget::{
         BudgetAdmission, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
     };
+
+    #[test]
+    fn gemini_staged_artifact_root_rejects_hidden_roots_and_rolls_back_reservations() -> Result<()>
+    {
+        for control_hidden in [false, true] {
+            let (_temp, command, runtime) =
+                crate::external_agent::tests::staged_artifact_root_reservation_fixture()?;
+            let mut command = command.with_runtime_adapter(
+                RuntimeId::GeminiCli,
+                RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
+            );
+            assert!(command.uses_gemini_bridge());
+            let mut controls = ProtectedWorktreeControls::default();
+            let mut staging = prepare_output_staging(&command, &controls)?;
+            assert_eq!(staging.root_path().parent(), Some(runtime.as_path()));
+            // The success case also remains a pristine, parent-owned allocation.
+            staging.rollback_unused()?;
+            if control_hidden {
+                controls.control_hidden_roots.push(runtime.clone());
+            } else {
+                command.hidden_roots.push(runtime.clone());
+            }
+            for _ in 0..3 {
+                let error = match prepare_output_staging(&command, &controls) {
+                    Ok(_) => bail!("Gemini accepted a hidden output staging root"),
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "staged external-agent writable root overlaps a hidden control-state root"
+                );
+                assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+            }
+        }
+        Ok(())
+    }
 
     type NativeJournalFixture = (
         tempfile::TempDir,
@@ -2085,6 +2261,47 @@ mod tests {
             writer,
             incoming_scratch,
         ))
+    }
+
+    #[test]
+    fn gemini_online_masks_shared_controls_and_dangling_ambient_paths() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let candidate = temp.path().join("candidate");
+        fs::create_dir(&candidate)?;
+        for name in PERMANENT_CONTROL_ROOTS
+            .iter()
+            .chain(POLICY_CONTROL_ROOTS)
+            .copied()
+            .chain([".git", ".gemini", ".aws"])
+        {
+            fs::create_dir(candidate.join(name))?;
+        }
+        for name in POLICY_CONTROL_FILES {
+            fs::write(candidate.join(name), b"parent policy\n")?;
+        }
+        // exists() follows the link and would omit this ambient control.
+        symlink(temp.path().join("absent-profile"), candidate.join(".env"))?;
+        fs::write(
+            candidate.join("sample.txt"),
+            b"permitted candidate source\n",
+        )?;
+        let hidden = gemini_workspace_hidden_roots(&candidate)?;
+        for name in PERMANENT_CONTROL_ROOTS
+            .iter()
+            .chain(POLICY_CONTROL_ROOTS)
+            .chain(POLICY_CONTROL_FILES)
+            .copied()
+            .chain([".git", ".gemini", ".aws", ".env"])
+        {
+            assert!(hidden.contains(&candidate.join(name)), "{name}");
+        }
+        assert!(!hidden.contains(&candidate.join("sample.txt")));
+        assert!(hidden
+            .iter()
+            .all(|path| path.parent() == Some(candidate.as_path())));
+        assert_eq!(hidden.iter().collect::<BTreeSet<_>>().len(), hidden.len());
+        Ok(())
     }
 
     fn native_frame(

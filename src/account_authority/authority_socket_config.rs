@@ -5,13 +5,16 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CamAuthoritySocketEndpoint {
     Explicit(PathBuf),
+    #[cfg(any(target_os = "linux", test))]
     Default(PathBuf),
 }
 
 impl CamAuthoritySocketEndpoint {
     fn into_path(self) -> PathBuf {
         match self {
-            Self::Explicit(path) | Self::Default(path) => path,
+            Self::Explicit(path) => path,
+            #[cfg(any(target_os = "linux", test))]
+            Self::Default(path) => path,
         }
     }
 }
@@ -124,6 +127,7 @@ pub(crate) fn configured_cam_authority_socket() -> Option<PathBuf> {
 
 fn configured_cam_authority_endpoint() -> Option<CamAuthoritySocketEndpoint> {
     let endpoint = cam_authority_endpoint()?;
+    #[cfg(any(target_os = "linux", test))]
     if let CamAuthoritySocketEndpoint::Default(path) = &endpoint {
         let missing = |path: &std::path::Path| {
             std::fs::symlink_metadata(path)

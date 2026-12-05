@@ -86,9 +86,11 @@ fn budget_admission_test_hooks() -> &'static Mutex<BTreeMap<String, BudgetAdmiss
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 struct BudgetAdmissionTestHookGuard(String);
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 impl Drop for BudgetAdmissionTestHookGuard {
     fn drop(&mut self) {
         budget_admission_test_hooks()
@@ -99,6 +101,7 @@ impl Drop for BudgetAdmissionTestHookGuard {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn install_budget_admission_test_hook(
     run_id: &str,
     hook: BudgetAdmissionTestHook,
@@ -251,6 +254,11 @@ impl DispatchBudgetReservation<'_> {
                 self.reservation.role.as_str()
             );
         }
+        if let Some(shared) = &self.ledger.shared_account {
+            shared
+                .claim(self.reservation.id.get(), runtime_name(launch_runtime))
+                .context("shared account dispatch claim refused before provider invocation")?;
+        }
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
@@ -284,7 +292,9 @@ impl DispatchBudgetReservation<'_> {
             // partial attempts retain their lower bound without becoming zero.
             let held = run.gemini_bridge_evidence();
             let usage = held.and_then(|evidence| evidence.usage_for_command(command));
-            let model = usage.and_then(|_| held?.actual_model().map(str::to_owned));
+            let model = held
+                .and_then(|evidence| evidence.observed_model_for_command(command))
+                .map(str::to_owned);
             let reliability = if held.is_some_and(|evidence| evidence.no_release_quiescent)
                 || !external_dispatch_may_have_started(run, launch_runtime)
             {
@@ -404,11 +414,14 @@ impl DispatchBudgetReservation<'_> {
                 .vibe_usage(command)
                 .is_some_and(|(_, complete)| complete),
             SupervisorRuntime::DeepSeek => {
-                crate::runtime_adapter::deepseek::run_completed(
-                    run.stdout_bytes(),
-                    command.model.as_deref(),
-                    command.reasoning_effort.as_deref(),
-                ) && external_safety_verified(run, launch_runtime)
+                (command.workspace_access != WorkspaceAccess::ReadWrite
+                    || run.deepseek_writable_qualification_usage(command).is_ok())
+                    && crate::runtime_adapter::deepseek::run_completed(
+                        run.stdout_bytes(),
+                        command.model.as_deref(),
+                        command.reasoning_effort.as_deref(),
+                    )
+                    && external_safety_verified(run, launch_runtime)
                     && run.publishable
                     && run.exit_code == Some(0)
                     && !run.timed_out
@@ -555,6 +568,9 @@ impl DispatchBudgetReservation<'_> {
 
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
+        if let Some(shared) = &self.ledger.shared_account {
+            shared.finish(self.reservation.id.get());
+        }
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {
                 self.ledger.release(self.reservation.id).map(|_| ())

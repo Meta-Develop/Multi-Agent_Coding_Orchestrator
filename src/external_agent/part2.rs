@@ -525,6 +525,7 @@ fn record_grok_credential_environment_failure(
     );
 }
 
+#[cfg(target_os = "linux")]
 fn insert_admitted_grok_home_environment(
     environment: &mut BTreeMap<String, String>,
     credentials: &AdmittedGrokCredentials,
@@ -953,6 +954,7 @@ fn parse_catalog_client_version(text: &str) -> Option<String> {
 
 /// Refuse when logical `codex` resolution no longer matches the canonical
 /// executable sealed into the supervisor catalog preflight grant.
+#[cfg(target_os = "linux")]
 pub(crate) fn supervisor_catalog_preflight_refuse_sealed_executable_resolution_drift(
     grant: &SupervisorCatalogCodexPreflightGrant,
     resolver_search_base: &Path,
@@ -1004,11 +1006,13 @@ pub(crate) fn inject_admitted_claude_identity_for_test() -> InjectedAdmittedClau
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_injected_trusted_codex_executable_for_test(path: Option<PathBuf>) {
     let _ = replace_injected_trusted_codex_executable_for_test(path);
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn replace_injected_trusted_codex_executable_for_test(path: Option<PathBuf>) -> Option<PathBuf> {
     INJECTED_TRUSTED_CODEX_EXECUTABLE.with(|injected| injected.replace(path))
 }
@@ -1019,16 +1023,19 @@ fn set_injected_trusted_codex_pin_file_for_test(path: Option<PathBuf>) -> Option
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_injected_codex_auth_home_for_test(home: Option<PathBuf>) -> Option<PathBuf> {
     INJECTED_CODEX_AUTH_HOME.with(|injected| injected.replace(home))
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn codex_runtime_model_catalog_process_launch_attempts_for_test() -> usize {
     CODEX_RUNTIME_MODEL_CATALOG_PROCESS_LAUNCH_ATTEMPTS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn reset_codex_runtime_model_catalog_process_launch_attempts_for_test() {
     CODEX_RUNTIME_MODEL_CATALOG_PROCESS_LAUNCH_ATTEMPTS.with(|attempts| attempts.set(0));
 }
@@ -1102,7 +1109,7 @@ fn prepare_codex_runtime_model_catalog_process(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (program, resolver_search_base, timeout, grant);
-        return Err(CodexRuntimeModelCatalogFailureCause::UnsupportedPlatform.into());
+        Err(CodexRuntimeModelCatalogFailureCause::UnsupportedPlatform.into())
     }
 
     #[cfg(target_os = "linux")]
@@ -1318,6 +1325,7 @@ fn execute_prepared_codex_runtime_model_catalog(
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn codex_runtime_model_catalog_process_root(resolved_program: &Path) -> Result<&Path> {
     resolved_program
         .parent()
@@ -1344,14 +1352,19 @@ enum CodexRuntimeModelCatalogFailureCause {
     #[error("catalog_preflight_confinement_mismatch")]
     CatalogPreflightConfinementMismatch,
     #[error("invalid_timeout")]
+    #[cfg(target_os = "linux")]
     InvalidTimeout,
     #[error("trusted_executable_resolution_failed")]
+    #[cfg(target_os = "linux")]
     ExecutableResolutionFailed,
     #[error("trusted_executable_has_no_parent")]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     ExecutableHasNoParent,
     #[error("trusted_executable_identity_failed")]
+    #[cfg(target_os = "linux")]
     ExecutableIdentityFailed,
     #[error("codex_auth_validation_failed")]
+    #[cfg(target_os = "linux")]
     AuthValidationFailed,
     #[error("codex_auth_revalidation_failed")]
     AuthRevalidationFailed,
@@ -2156,7 +2169,7 @@ fn executable_ancestor_permission_decision(
     }
 }
 
-fn validate_external_program_identity(path: &Path, require_root_owned: bool) -> Result<()> {
+fn validate_external_program_identity(path: &Path, _require_root_owned: bool) -> Result<()> {
     validate_packaged_runtime_visibility(path)?;
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
@@ -2176,7 +2189,7 @@ fn validate_external_program_identity(path: &Path, require_root_owned: bool) -> 
                 path.display()
             );
         }
-        if require_root_owned && metadata.uid() != 0 {
+        if _require_root_owned && metadata.uid() != 0 {
             bail!(
                 "default Codex executable must be root-owned: {}",
                 path.display()
@@ -2199,7 +2212,7 @@ fn validate_external_program_identity(path: &Path, require_root_owned: bool) -> 
                 metadata.permissions().mode(),
                 metadata.uid(),
                 metadata.is_dir(),
-                require_root_owned,
+                _require_root_owned,
             ) {
                 ExecutableAncestorPermissionDecision::Accept => {}
                 ExecutableAncestorPermissionDecision::RejectWritable => {
@@ -3893,6 +3906,8 @@ fn validate_managed_child_private_ref_surface(private_git_dir: &Path) -> Result<
     Ok(())
 }
 
+// Keep the paired unsupported-host validator available; materialization callers are Unix-only.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[cfg(not(unix))]
 fn validate_managed_child_private_ref_surface(_private_git_dir: &Path) -> Result<()> {
     bail!("managed child private ref validation is unsupported on this platform")
@@ -4042,6 +4057,7 @@ fn protected_worktree_controls(spec: &ExternalAgentCommand) -> Result<ProtectedW
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn protected_worktree_controls_with_worker_roots(
     spec: &ExternalAgentCommand,
     worker_roots: Option<&OsStr>,
@@ -4290,12 +4306,12 @@ fn validate_exact_read_only_input_files(
         if canonical != normalized {
             bail!("exact read-only input file must already be canonical");
         }
-        let metadata = fs::symlink_metadata(&canonical)
+        let _metadata = fs::symlink_metadata(&canonical)
             .context("failed to inspect exact read-only input file")?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
+            if _metadata.nlink() != 1 {
                 bail!("exact read-only input file has a hard-link alias");
             }
         }
@@ -4965,6 +4981,7 @@ fn managed_child_private_git_parent_with_selection(
     Ok((worktree.clone(), None))
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 enum ManagedChildPreflightRefusal {
     #[error("writable managed child private Git materialization requires repository-local user.name and user.email; configure both with the approved author identity in the source repository, then start a fresh managed run (global identity is not projected)")]
@@ -4972,14 +4989,22 @@ enum ManagedChildPreflightRefusal {
 }
 
 fn managed_child_preflight_failure_category(
-    error: &anyhow::Error,
+    _error: &anyhow::Error,
 ) -> Option<EnvironmentFailureCategory> {
-    error
-        .is::<ManagedChildPreflightRefusal>()
-        .then_some(EnvironmentFailureCategory::MissingGitAttribution)
+    #[cfg(unix)]
+    {
+        _error
+            .is::<ManagedChildPreflightRefusal>()
+            .then_some(EnvironmentFailureCategory::MissingGitAttribution)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(unix)]
 struct ManagedChildProjectedIdentity {
     user_name: Option<String>,
     user_email: Option<String>,
@@ -4988,10 +5013,12 @@ struct ManagedChildProjectedIdentity {
     approved_login: Option<String>,
 }
 
+#[cfg(unix)]
 fn managed_child_private_config(common_config: &[u8], filemode: &str) -> Result<Vec<u8>> {
     managed_child_private_config_with_attribution(common_config, filemode, false)
 }
 
+#[cfg(unix)]
 fn managed_child_private_config_with_attribution(
     common_config: &[u8],
     filemode: &str,
@@ -5025,10 +5052,12 @@ fn managed_child_private_config_with_attribution(
     Ok(config.into_bytes())
 }
 
+#[cfg(unix)]
 fn escape_managed_child_config_value(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+#[cfg(unix)]
 fn parse_managed_child_projected_identity(
     bytes: &[u8],
     require_attribution: bool,
@@ -5143,6 +5172,7 @@ fn parse_managed_child_projected_identity(
     Ok(projected)
 }
 
+#[cfg(unix)]
 fn decode_managed_child_config_value(raw: &[u8]) -> Result<String> {
     let raw = std::str::from_utf8(raw).context("projected Git config value is not UTF-8")?;
     let value = if let Some(quoted) = raw
@@ -6255,17 +6285,93 @@ fn validate_artifact_parent_disjoint(
             }
         }
     }
+    for hidden in &controls.control_hidden_roots {
+        let hidden = normalized_absolute_path(hidden, "hidden root")?;
+        if parent.starts_with(&hidden) || hidden.starts_with(&parent) {
+            bail!("external-agent output parent overlaps a hidden control-state root");
+        }
+    }
+    for hidden in &spec.hidden_roots {
+        let hidden = normalized_absolute_path(hidden, "hidden root")?;
+        if (parent.starts_with(&hidden) || hidden.starts_with(&parent))
+            && !is_designated_parent_auditor_incoming_parent(spec, &parent, &hidden)
+        {
+            bail!("external-agent output parent overlaps a hidden control-state root");
+        }
+    }
+    Ok(parent)
+}
+
+fn is_designated_parent_auditor_incoming_parent(
+    spec: &ExternalAgentCommand,
+    parent: &Path,
+    hidden: &Path,
+) -> bool {
+    if spec.assignment_process_launch_kind != Some(AssignmentProcessLaunchKind::ParentAuditor)
+        || spec.workspace_access != WorkspaceAccess::ReadOnly
+    {
+        return false;
+    }
+    let Ok(relative) = parent.strip_prefix(hidden) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let (
+        Some(std::path::Component::Normal(maco)),
+        Some(std::path::Component::Normal(o2)),
+        Some(std::path::Component::Normal(runs)),
+        Some(std::path::Component::Normal(run_id)),
+        Some(std::path::Component::Normal(incoming_name)),
+        None,
+    ) = (
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+    )
+    else {
+        return false;
+    };
+    if maco != OsStr::new(".maco") || o2 != OsStr::new("o2") || runs != OsStr::new("runs") {
+        return false;
+    }
+    let Some(run_id) = run_id.to_str() else {
+        return false;
+    };
+    if !crate::orchestrator::RunId::new(run_id).is_ok_and(|validated| validated.as_str() == run_id)
+        || !matches!(spec.agent_lifecycle.as_ref(), Some(lifecycle) if lifecycle.run_id == run_id)
+    {
+        return false;
+    }
+    incoming_name == OsStr::new("incoming")
+        || incoming_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("incoming-assignment-"))
+            .and_then(|name| name.strip_suffix("-auditor"))
+            .is_some_and(|digits| {
+                digits.len() >= 4 && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
+fn validate_staged_artifact_root_disjoint(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+    staged_root: &Path,
+) -> Result<PathBuf> {
+    let staged = normalized_absolute_path(staged_root, "staged external-agent writable root")?;
     for hidden in spec
         .hidden_roots
         .iter()
         .chain(&controls.control_hidden_roots)
     {
         let hidden = normalized_absolute_path(hidden, "hidden root")?;
-        if parent.starts_with(&hidden) || hidden.starts_with(&parent) {
-            bail!("external-agent output parent overlaps a hidden control-state root");
+        if staged.starts_with(&hidden) || hidden.starts_with(&staged) {
+            bail!("staged external-agent writable root overlaps a hidden control-state root");
         }
     }
-    Ok(parent)
+    Ok(staged)
 }
 
 fn is_designated_maco_incoming_parent(parent: &Path, maco_root: &Path) -> bool {
@@ -6991,16 +7097,8 @@ impl ExternalProviderProfile {
                     );
                 }
                 (ExternalAgentInvocation::DeepSeek, WorkspaceAccess::ReadWrite, _) => {
-                    let bound = spec.agent_lifecycle.as_ref().is_some_and(|identity| {
-                        crate::supervise::deepseek_qualification::operator_flag_bound(
-                            &identity.registry_repo,
-                            &identity.run_id,
-                        )
-                    });
-                    bail!(
-                        "{}",
-                        crate::supervise::deepseek_qualification::writable_refusal(bound)
-                    );
+                    spec.selected_writable_capabilities(RuntimeId::DeepSeek, None)?;
+                    Self::Codex(ExternalCodexProfile::read_write(&spec.cwd))
                 }
                 (_, WorkspaceAccess::ReadOnly, _) => {
                     Self::Codex(ExternalCodexProfile::read_only(&spec.cwd))
@@ -7149,7 +7247,7 @@ fn external_side_effect_profile_with_claude_relay(
         .with_context(|| format!("executable has no parent: {}", program.display()))?;
     // The parent tee owns and holds `json_log`; the child never needs that directory writable.
     // Only the validated, disjoint incoming final-message directory can become a child artifact
-    // root. Grok is excluded below because MACO captures its stdout and owns publication.
+    // root. Grok, Cursor, and DeepSeek are excluded below because MACO owns publication.
     let artifact_root = protected_controls
         .writable_artifact_root
         .as_ref()
@@ -7350,12 +7448,14 @@ fn external_side_effect_profile_with_claude_relay(
                     profile = profile.with_visible_read_write_file(&artifact.path);
                 }
             }
-            // Grok's bounded streaming-json response is captured and published by the MACO
-            // parent. The child needs only its exact precreated journal file capabilities; it
-            // must never receive the incoming publication directory as a writable root.
+            // MACO captures and publishes Grok, Cursor, and DeepSeek responses. These children
+            // need only their exact precreated journal file capabilities; they must never
+            // receive the incoming publication directory as a writable root.
             if !matches!(
                 spec.invocation,
-                ExternalAgentInvocation::Grok | ExternalAgentInvocation::Cursor
+                ExternalAgentInvocation::Grok
+                    | ExternalAgentInvocation::Cursor
+                    | ExternalAgentInvocation::DeepSeek
             ) {
                 profile = profile.with_writable_artifact_root(artifact_root);
             }
@@ -7633,12 +7733,16 @@ enum CodexAuthValidationFailureCause {
     #[error("auth_home_ancestor_inspection_failed")]
     HomeAncestorInspectionFailed,
     #[error("auth_home_ancestor_not_directory")]
+    #[cfg(unix)]
     HomeAncestorNotDirectory,
     #[error("auth_home_ancestor_writable")]
+    #[cfg(unix)]
     HomeAncestorWritable,
     #[error("auth_home_ancestor_owner_mismatch")]
+    #[cfg(unix)]
     HomeAncestorOwnerMismatch,
     #[error("auth_file_missing")]
+    #[cfg(target_os = "linux")]
     AuthFileMissing,
     #[error("auth_file_inspection_failed")]
     AuthFileInspectionFailed,
@@ -7651,10 +7755,13 @@ enum CodexAuthValidationFailureCause {
     #[error("auth_file_not_bounded_regular")]
     AuthFileNotBoundedRegular,
     #[error("auth_file_owner_mismatch")]
+    #[cfg(any(unix, test))]
     AuthFileOwnerMismatch,
     #[error("auth_file_mode_too_broad")]
+    #[cfg(unix)]
     AuthFileModeTooBroad,
     #[error("auth_file_link_count_invalid")]
+    #[cfg(unix)]
     AuthFileLinkCountInvalid,
     #[error("auth_file_read_failed")]
     AuthFileReadFailed,
@@ -7663,12 +7770,14 @@ enum CodexAuthValidationFailureCause {
     #[error("auth_file_changed_during_read")]
     AuthFileChangedDuringRead,
     #[error("auth_file_identity_changed_during_read")]
+    #[cfg(unix)]
     AuthFileIdentityChangedDuringRead,
     #[error("auth_file_revalidation_inspection_failed")]
     AuthFileRevalidationInspectionFailed,
     #[error("auth_file_revalidation_metadata_changed")]
     AuthFileRevalidationMetadataChanged,
     #[error("auth_file_revalidation_identity_changed")]
+    #[cfg(unix)]
     AuthFileRevalidationIdentityChanged,
     #[cfg(not(unix))]
     #[error("auth_file_unsupported_platform")]
@@ -8433,6 +8542,20 @@ fn runtime_adapter_argv(spec: &ExternalAgentCommand) -> Result<Vec<OsString>> {
         cwd: &spec.cwd,
         output: &spec.output_last_message,
     };
+    if spec.invocation == ExternalAgentInvocation::DeepSeek
+        && spec.workspace_access == WorkspaceAccess::ReadWrite
+    {
+        spec.selected_writable_capabilities(RuntimeId::DeepSeek, None)?;
+        return Ok(
+            crate::runtime_adapter::deepseek::render_writable_qualification_argv_with_add_dirs(
+                &spec.prompt,
+                &[deepseek_writable::journal_directory(spec)?],
+            )?
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        );
+    }
     if spec.invocation == ExternalAgentInvocation::Grok {
         let mut argv = config.render_grok_os_argv(&context, spec.output_schema.as_deref())?;
         if spec.workspace_access == WorkspaceAccess::ReadOnly
@@ -10296,7 +10419,12 @@ mod fixed_version_probe_redaction_tests {
             use std::os::unix::process::ExitStatusExt;
             Some(std::process::ExitStatus::from_raw(101 << 8))
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            Some(std::process::ExitStatus::from_raw(101))
+        };
+        #[cfg(not(any(unix, windows)))]
         let status = None;
 
         let output = ProcessOutput {
@@ -10326,7 +10454,10 @@ mod fixed_version_probe_redaction_tests {
         let retained = evidence
             .fixed_version_probe_evidence
             .expect("structured probe evidence");
+        #[cfg(any(unix, windows))]
         assert_eq!(retained.exit_code, Some(101));
+        #[cfg(not(any(unix, windows)))]
+        assert_eq!(retained.exit_code, None);
         assert!(!retained.stderr.text.contains(SECRET));
         assert_eq!(
             retained.stderr.text,

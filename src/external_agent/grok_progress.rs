@@ -358,7 +358,9 @@ mod tests {
             bytes.push(b'\n');
             bytes
         };
-        let captured = include_bytes!("../../tests/fixtures/grok/r43a2-premature-worker.jsonl");
+        let captured = include_str!("../../tests/fixtures/grok/r43a2-premature-worker.jsonl")
+            .replace("\r\n", "\n");
+        let captured = captured.as_bytes();
         assert!(worker_no_progress(captured, true));
         assert!(!worker_no_progress(captured, false));
         for status in ["pending", "completed", "failed", "accepted", "not_started"] {

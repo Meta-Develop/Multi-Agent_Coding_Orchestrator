@@ -10,6 +10,90 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// Production account-wide admission route. Unlike AccountAdmissionLedger,
+/// this talks to one explicitly provisioned durable coordinator across processes
+/// and hosts. Units are operator-authorized allowance bounds for the entire
+/// dispatch, never inferred token counts or model prices.
+#[derive(Debug, Clone)]
+pub struct CoordinatorAccountAdmission {
+    client: crate::peer_quota::authority::PeerQuotaClient,
+    account_id: u64,
+    host_id: u64,
+    dispatch_units: u64,
+}
+
+impl CoordinatorAccountAdmission {
+    pub(crate) fn compatible_authority(&self, other: &Self) -> bool {
+        self.account_id != other.account_id || self.client.same_authority(&other.client)
+    }
+
+    pub fn new(
+        client: crate::peer_quota::authority::PeerQuotaClient,
+        account_id: u64,
+        host_id: u64,
+        dispatch_units: u64,
+    ) -> Result<Self, crate::peer_quota::PeerQuotaError> {
+        if account_id == 0 || host_id == 0 || dispatch_units == 0 {
+            return Err(crate::peer_quota::PeerQuotaError::InvalidRequest);
+        }
+        Ok(Self {
+            client,
+            account_id,
+            host_id,
+            dispatch_units,
+        })
+    }
+
+    pub fn reserve(
+        &self,
+    ) -> Result<CoordinatorAccountReservation, crate::peer_quota::PeerQuotaError> {
+        let request = self
+            .client
+            .reserve(self.account_id, self.host_id, self.dispatch_units)?;
+        Ok(CoordinatorAccountReservation {
+            client: self.client.clone(),
+            request,
+            claim_attempted: false,
+        })
+    }
+}
+
+/// A durable reservation, with a one-shot dispatch claim. An uncertain claim
+/// must never be retried into another provider invocation. A dropped unclaimed
+/// reservation may be refunded; a claimed/uncertain one requires the authority's
+/// trusted allowance observer, even if a local process exits or tokens are zero.
+#[derive(Debug)]
+pub struct CoordinatorAccountReservation {
+    client: crate::peer_quota::authority::PeerQuotaClient,
+    request: crate::peer_quota::PeerAdmissionRequest,
+    claim_attempted: bool,
+}
+
+impl CoordinatorAccountReservation {
+    pub fn request(&self) -> crate::peer_quota::PeerAdmissionRequest {
+        self.request
+    }
+
+    pub fn claim(&mut self) -> Result<(), crate::peer_quota::PeerQuotaError> {
+        if self.claim_attempted {
+            return Err(crate::peer_quota::PeerQuotaError::AlreadyClaimed);
+        }
+        // Fence locally before I/O. A lost response can mean a committed claim.
+        self.claim_attempted = true;
+        self.client.claim(self.request)
+    }
+}
+
+impl Drop for CoordinatorAccountReservation {
+    fn drop(&mut self) {
+        if !self.claim_attempted {
+            // Failure deliberately leaves the hold at the authority. Never
+            // synthesize a local refund or retry using a per-host allowance.
+            let _ = self.client.cancel_unclaimed(self.request);
+        }
+    }
+}
+
 /// Allowance identity deliberately contains no workspace, host, process, or runtime ID.
 /// Distinct authentication/billing paths remain isolated; any explicit entitlement linking
 /// must resolve to the same canonical key before entering this module.

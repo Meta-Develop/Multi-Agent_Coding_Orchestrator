@@ -8,6 +8,8 @@
 //! transaction outside the state root makes the chmod-to-manifest crash window
 //! forward recoverable.
 
+#[cfg(unix)]
+use crate::safe_state::DirectChildType;
 use crate::{
     artifacts::{
         repository_auth_writer, repository_authenticator_key_only,
@@ -18,8 +20,8 @@ use crate::{
     },
     authenticated_snapshot::{AuthenticatedSnapshotStore, SnapshotSpec},
     safe_state::{
-        identity_for_path, stable_checksum, AtomicStateWriter, BoundedRegularReader,
-        DirectChildType, FileIdentity, KernelStateLock, ReservedDirectory, SafeRoot,
+        identity_for_path, stable_checksum, AtomicStateWriter, BoundedRegularReader, FileIdentity,
+        KernelStateLock, ReservedDirectory, SafeRoot,
     },
     semantic_coord::{
         validate_legacy_semantic_payload, ResolvedSemanticSymbol, SemanticIntent,
@@ -1227,7 +1229,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_migration_after_preflight_hook(hook: impl FnOnce() + 'static) {
     MIGRATION_AFTER_PREFLIGHT_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1243,23 +1245,23 @@ fn run_migration_after_preflight_hook() {
 #[cfg(not(test))]
 fn run_migration_after_preflight_hook() {}
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type MigrationAfterChildBindHook = Option<(String, Box<dyn FnOnce()>)>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     static MIGRATION_AFTER_CHILD_BIND_HOOK: std::cell::RefCell<MigrationAfterChildBindHook> =
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_migration_after_child_bind_hook(name: &str, hook: impl FnOnce() + 'static) {
     MIGRATION_AFTER_CHILD_BIND_HOOK.with(|slot| {
         *slot.borrow_mut() = Some((name.to_string(), Box::new(hook)));
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_migration_after_child_bind_hook(name: &str) {
     let hook = MIGRATION_AFTER_CHILD_BIND_HOOK.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -1274,7 +1276,7 @@ fn run_migration_after_child_bind_hook(name: &str) {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), unix))]
 fn run_migration_after_child_bind_hook(_name: &str) {}
 
 #[cfg(test)]
@@ -1286,7 +1288,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_migration_before_final_verification_hook(hook: impl FnOnce() + 'static) {
     MIGRATION_BEFORE_FINAL_VERIFICATION_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(hook));
@@ -2488,10 +2490,10 @@ fn decode_persisted_path_wire(path: &PersistedPathWire) -> Result<PathBuf> {
     bail!("managed worktree path decoding is unsupported on this platform")
 }
 
-fn encode_persisted_path_wire(path: &Path) -> Result<PersistedPathWire> {
+fn encode_persisted_path_wire(_path: &Path) -> Result<PersistedPathWire> {
     #[cfg(unix)]
     {
-        let bytes = path.as_os_str().as_bytes();
+        let bytes = _path.as_os_str().as_bytes();
         if bytes.is_empty() || bytes.len() > 64 * 1024 || bytes.contains(&0) {
             bail!("managed worktree path exceeds its canonical bound");
         }
@@ -3582,7 +3584,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_migration_fault(point: MigrationFaultPoint, action: MigrationFaultAction) {
     MIGRATION_FAULT.with(|slot| slot.set(Some((point, action))));
 }

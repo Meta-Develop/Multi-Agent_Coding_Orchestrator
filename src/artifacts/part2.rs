@@ -432,11 +432,9 @@ fn audit_artifact_tree_inner(
     migrating: bool,
 ) -> Result<ArtifactTreeAudit> {
     run.verify()?;
-    let metadata = fs::symlink_metadata(run.path())?;
+    let _metadata = fs::symlink_metadata(run.path())?;
     #[cfg(unix)]
-    let device = metadata.dev();
-    #[cfg(not(unix))]
-    let _ = metadata;
+    let device = _metadata.dev();
     #[cfg(not(unix))]
     let device = 0u64;
     let mut entries = 0usize;

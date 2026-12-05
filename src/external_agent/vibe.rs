@@ -184,6 +184,7 @@ pub(super) const CREDENTIAL_ENV: &str = "MISTRAL_API_KEY";
 /// Operator-only dotenv source for the Mistral credential.
 pub(super) const CREDENTIAL_FILE_ENV: &str = "MACO_VIBE_CREDENTIAL_FILE";
 /// Bounded read limit for the operator credential source.
+#[cfg(unix)]
 const CREDENTIAL_FILE_LIMIT_BYTES: usize = 64 * 1024;
 /// Bounded read limit for the child-written export leaf.
 const VIBE_EXPORT_LIMIT_BYTES: usize = 1024 * 1024;
@@ -856,6 +857,7 @@ pub(super) fn capture_usage_with_outcome(
 
 /// Captures usage alone; see [`capture_usage_with_outcome`].
 #[cfg(test)]
+#[cfg(unix)]
 pub(super) fn capture_usage(export: &SecureOutputRoot) -> Result<VibeUsageCapture> {
     capture_usage_with_outcome(export).map(|(usage, _)| usage)
 }

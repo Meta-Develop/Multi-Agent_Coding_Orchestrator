@@ -1,0 +1,34 @@
+{
+  "provenance": "Exact published @deepseek-ai/dsh-headless/base/permission-presets@0.2.2-alpha.3 source audit; see published-contract.json. Offline source evidence, not a live help/provider receipt.",
+  "package": "@deepseek-ai/dsh",
+  "version": "0.2.2-alpha.3",
+  "incompatible_version": "0.2.1-rc.5",
+  "headless_flags": [
+    "--profile",
+    "--patch",
+    "--json",
+    "--permission-mode",
+    "--approval-policy",
+    "--session-id",
+    "--add-dir"
+  ],
+  "permission_presets": [
+    "read-only",
+    "workspace-write",
+    "danger-full-access"
+  ],
+  "approval_policies": [
+    "ask",
+    "never"
+  ],
+  "permission_mode_basis": "Configured preset name resolved by permissionPresets.resolve/set, not a fixed CLI enum; sandbox modes are an exact enum.",
+  "native_disable_surface": "Final --patch row override: - id: <published-row-id> / disabled: true",
+  "native_nondelegation_qualified": false,
+  "profile": "headless",
+  "profile_bundles": [
+    "@deepseek-ai/dsh-base",
+    "@deepseek-ai/dsh-headless"
+  ],
+  "help_provenance": "Published lib/bin.js and dsh-headless lib/startup.js option declarations; source-derived, not captured CLI output.",
+  "usage_provenance": "Published dsh-llm TokenUsage and dsh-llm-deepseek Messages usage mapping; main-session step_end aggregates, not invocation-wide settlement."
+}

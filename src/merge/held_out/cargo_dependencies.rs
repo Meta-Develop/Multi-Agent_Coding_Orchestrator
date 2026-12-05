@@ -26,6 +26,7 @@ pub(crate) struct DependencyFile {
 }
 
 impl CargoDependencies {
+    #[cfg(unix)]
     pub(crate) fn validate(&self, repo: &Path, executable: &Path) -> Result<String> {
         self.visit(repo, executable, None)
     }

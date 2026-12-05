@@ -228,10 +228,12 @@ mod tests {
     fn required_edit_rejects_idle_final_turn_even_in_combined_continuation_capture() {
         let mut spec = command();
         spec.worker_change_required = true;
-        let captured = include_bytes!("../../tests/fixtures/grok/r43a2-premature-worker.jsonl");
+        let captured = include_str!("../../tests/fixtures/grok/r43a2-premature-worker.jsonl")
+            .replace("\r\n", "\n");
+        let captured = captured.as_bytes();
         let mut combined = captured.to_vec();
         combined.extend_from_slice(captured);
-        for data in [captured.as_slice(), combined.as_slice()] {
+        for data in [captured, combined.as_slice()] {
             let error = runtime_adapter_captured_output(&spec, data, b"", true).unwrap_err();
             assert!(
                 error.to_string().contains("worker_no_progress"),

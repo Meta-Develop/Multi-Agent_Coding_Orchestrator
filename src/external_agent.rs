@@ -41,12 +41,14 @@ use crate::process_runner::{
 use crate::protected_path::{DeclaredPathCoordinate, ProtectedPathSpec};
 #[cfg(target_os = "linux")]
 use crate::runtime_adapter::claude::ClaudeManagedRelay;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use crate::runtime_adapter::claude::ClaudeTransportAuthMode;
 #[cfg(target_os = "linux")]
 use crate::runtime_adapter::grok::GrokCredentialSource;
 use crate::runtime_adapter::{
     claude::{
         self, ClaudeAuthMode, ClaudeBrokerBinding, ClaudeManagedLaunchContract,
-        ClaudeNativeEvidence, ClaudeTransportAuthMode, ClaudeWholeCallWitness,
+        ClaudeNativeEvidence, ClaudeWholeCallWitness,
     },
     grok::{
         grok_acp_parent_evidence_from_execution, GrokAcpParentEvidence, GrokAcpParentResolvedField,
@@ -60,7 +62,9 @@ use crate::runtime_adapter::{
     AdapterId, LaunchContext, RuntimeAdapterConfig, RuntimeId, SideEffectConfinement, TypedRuntime,
     TypedRuntimeContract, WritableLaunchTarget,
 };
-use crate::safe_state::{unsigned_to_u32, ReservedDirectory};
+#[cfg(unix)]
+use crate::safe_state::unsigned_to_u32;
+use crate::safe_state::ReservedDirectory;
 use crate::secure_output::{ReservedOutputFile, SecureOutputRoot};
 use crate::supervise::AgentRole;
 use crate::worktree::normalize_agent_id;
@@ -90,7 +94,10 @@ pub(crate) mod codex_app_server;
 mod codex_auth_writeback;
 mod codex_parent_evidence;
 
+#[cfg(test)]
+mod deepseek_boundary_tests;
 mod deepseek_capture;
+mod deepseek_writable;
 mod vibe;
 
 pub use vibe::{ProviderCapacityFailure, VibeUsageCapture};
@@ -129,6 +136,7 @@ pub use crate::protected_path::SandboxDenialRetryability;
 const OUTPUT_CHAR_LIMIT: usize = 32 * 1024;
 const OUTPUT_TEE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_WORKER_JOURNAL_ARTIFACT_BYTES: usize = 1024 * 1024;
 const CODEX_MODEL_CATALOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 const CODEX_MODEL_CATALOG_MAX_MODELS: usize = 512;
@@ -1518,8 +1526,9 @@ fn bind_worker_journal_append_operation(
         && spec.invocation == ExternalAgentInvocation::CodexSupervisor;
     let grok = spec.invocation == ExternalAgentInvocation::Grok;
     let vibe = spec.invocation == ExternalAgentInvocation::Vibe;
+    let deepseek = spec.invocation == ExternalAgentInvocation::DeepSeek;
     if runtime != ExternalExecutionRuntime::Verified
-        || (!codex && !grok && !vibe)
+        || (!codex && !grok && !vibe && !deepseek)
         || spec.workspace_access != WorkspaceAccess::ReadWrite
         || spec.writable_launch_target != WritableLaunchTarget::ManagedChildWorktree
         || spec
@@ -1594,16 +1603,19 @@ fn bind_worker_journal_append_operation(
         }
         None
     } else {
-        // Vibe reuses the established helper binding without any codex-specific
-        // inner argv rule: only the exact qualified native argv/profile and the
-        // writable Vibe confinement proof are required.
-        spec.verified_writable_capabilities(RuntimeId::Vibe)?;
+        // Native Vibe/DeepSeek argv has no Codex inner filesystem rule. Keep
+        // the exact selected argv and require its own writable confinement proof.
+        spec.verified_writable_capabilities(if deepseek {
+            RuntimeId::DeepSeek
+        } else {
+            RuntimeId::Vibe
+        })?;
         if !matches!(
             profile,
             Some(SideEffectConfinementProfile::ExternalCodex(_))
         ) || &*argv != runtime_adapter_argv(spec)?.as_slice()
         {
-            bail!("Vibe worker journal appender requires the exact qualified native argv/profile");
+            bail!("native worker journal appender requires the exact qualified argv/profile");
         }
         None
     };
@@ -1688,6 +1700,15 @@ fn bind_worker_journal_append_operation(
             // Vibe projects this exact held helper together with its shell and
             // config after effective prompt staging, before process construction.
             SideEffectConfinementProfile::ExternalCodex(codex_profile.clone())
+        }
+        Some(SideEffectConfinementProfile::ExternalCodex(codex_profile)) if deepseek => {
+            // DeepSeek receives the effective prompt on stdin. Expose only the
+            // held appender image without changing its immutable native argv.
+            SideEffectConfinementProfile::ExternalCodex(
+                codex_profile
+                    .clone()
+                    .with_visible_read_only_file(&binding.helper_path),
+            )
         }
         Some(SideEffectConfinementProfile::ExternalCodex(codex_profile)) => {
             // Preserve Codex's exact :minimal inner rule as well as the outer mount.
@@ -2040,6 +2061,7 @@ impl ExternalAgentCommand {
         Ok(bound.live_token_grant.as_ref())
     }
 
+    #[cfg(target_os = "linux")]
     fn claude_managed_binding(&self) -> Result<(u64, ClaudeAuthMode), String> {
         self.verified_claude_managed_reservation()?;
         let bound = self.claude_reservation_binding.as_ref().ok_or_else(|| {
@@ -3493,6 +3515,7 @@ impl PartialEq for EnvironmentFailure {
 impl Eq for EnvironmentFailure {}
 
 impl EnvironmentFailure {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn sandbox_unavailable(summary: String) -> Self {
         environment_failure(
             EnvironmentFailureCategory::SandboxUnavailable,
@@ -3651,10 +3674,21 @@ fn validate_sandbox_denial_path(
         return Err("sandbox-denial path is not a safe workspace-relative path");
     }
 
-    let mut normalized = PathBuf::new();
+    // The evidence wire uses '/' on every host. Rebuilding a PathBuf would
+    // introduce Windows separators and reject otherwise canonical wire paths.
+    let mut normalized = String::new();
     for component in path.components() {
         match component {
-            std::path::Component::Normal(component) => normalized.push(component),
+            std::path::Component::Normal(component) => {
+                if !normalized.is_empty() {
+                    normalized.push('/');
+                }
+                normalized.push_str(
+                    component
+                        .to_str()
+                        .ok_or("sandbox-denial path must be valid UTF-8")?,
+                );
+            }
             std::path::Component::CurDir
             | std::path::Component::ParentDir
             | std::path::Component::RootDir
@@ -3663,7 +3697,7 @@ fn validate_sandbox_denial_path(
             }
         }
     }
-    if normalized.as_os_str().is_empty() || normalized.as_os_str() != path.as_os_str() {
+    if normalized.is_empty() || normalized != text {
         return Err("sandbox-denial path must already be normalized");
     }
 
@@ -3897,6 +3931,7 @@ impl ExternalAgentCommand {
     }
 
     /// Account-selected merge admission only; execution qualification remains independent.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_selected_merge_arbiter(
         mut self,
         selected: crate::selection::routing_policy::SelectedLaunchRequest,
@@ -3993,6 +4028,7 @@ impl ExternalAgentCommand {
 
     /// Opt into byte-pinned Linux headless read-only target delivery.
     /// Imported modules, source semantics and effective native permissions remain unqualified.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn with_read_only_target_executable_pin(mut self) -> Result<Self> {
         validate_read_only_target_executable_pin_mode(&self)?;
         if !self.program.is_absolute() {
@@ -4025,15 +4061,10 @@ impl ExternalAgentCommand {
         non_delegating_terminal_worker: bool,
     ) -> Result<Self> {
         if runtime == RuntimeId::DeepSeek {
-            let bound = self.agent_lifecycle.as_ref().is_some_and(|identity| {
-                crate::supervise::deepseek_qualification::operator_flag_bound(
-                    &identity.registry_repo,
-                    &identity.run_id,
-                )
-            });
-            bail!(
-                "{}",
-                crate::supervise::deepseek_qualification::writable_refusal(bound)
+            return deepseek_writable::select(
+                self,
+                assignment_id.into(),
+                non_delegating_terminal_worker,
             );
         }
         if !matches!(
@@ -4344,6 +4375,9 @@ impl ExternalAgentCommand {
         runtime: RuntimeId,
         expected_assignment_id: Option<&str>,
     ) -> Result<crate::runtime_adapter::RuntimeCapabilities> {
+        if runtime == RuntimeId::DeepSeek {
+            return deepseek_writable::selected_capabilities(self, expected_assignment_id);
+        }
         if runtime == RuntimeId::Cursor {
             if self.invocation != ExternalAgentInvocation::Cursor
                 || self.workspace_access != WorkspaceAccess::ReadWrite
@@ -4352,17 +4386,32 @@ impl ExternalAgentCommand {
             {
                 bail!("writable Cursor requires an admitted managed-child account binding");
             }
-            if expected_assignment_id.is_some_and(|expected| {
-                self.writable_runtime_selection
-                    .as_ref()
-                    .is_none_or(|selected| {
-                        selected.runtime != RuntimeId::Cursor
-                            || selected.assignment_id != expected
-                            || !selected.matches_command(self, RuntimeId::Cursor)
-                    })
-            }) {
+            let selected = self
+                .writable_runtime_selection
+                .as_ref()
+                .context("writable Cursor selection evidence is missing")?;
+            if !selected.matches_command(self, RuntimeId::Cursor)
+                || expected_assignment_id.is_some_and(|expected| selected.assignment_id != expected)
+            {
                 bail!("writable Cursor selection evidence is missing or stale");
             }
+            let config = self
+                .runtime_adapter
+                .as_ref()
+                .context("writable Cursor requires its managed adapter configuration")?;
+            if config.binary_path() != self.program.as_path() {
+                bail!("writable Cursor executable differs from its adapter");
+            }
+            // Reuse the same immutable ACP contract as the actual launch. A
+            // selection snapshot alone cannot validate operator overrides,
+            // including overrides already present when the snapshot was made.
+            config.render_managed_cursor_argv(&LaunchContext {
+                prompt: &self.prompt,
+                model: self.model.as_deref(),
+                effort: self.reasoning_effort.as_deref(),
+                cwd: &self.cwd,
+                output: &self.output_last_message,
+            })?;
             return Ok(crate::runtime_adapter::RuntimeCapabilities::CURSOR_MANAGED);
         }
         if runtime == RuntimeId::Vibe {
@@ -4451,6 +4500,9 @@ impl ExternalAgentCommand {
         &self,
         runtime: RuntimeId,
     ) -> Result<crate::runtime_adapter::RuntimeCapabilities> {
+        if runtime == RuntimeId::DeepSeek {
+            return deepseek_writable::verified_capabilities(self);
+        }
         let capabilities = self.selected_writable_capabilities(runtime, None)?;
         if !matches!(
             runtime,
@@ -4713,11 +4765,13 @@ impl ExternalAgentCommand {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn codex_run_account_binding_for_test(&self) -> Option<&CodexRunAccountBinding> {
         self.codex_run_account_binding.as_ref()
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn managed_worker_app_server_selected_for_test(&self) -> Result<bool, String> {
         classify_managed_worker_app_server(self, ExternalExecutionRuntime::Verified)
     }
@@ -5367,6 +5421,7 @@ impl ExternalAgentRun {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn qualify_codex_auditor_effort_for_test(&mut self, spec: &ExternalAgentCommand) {
         self.qualify_codex_auditor_effort(spec);
     }
@@ -5566,6 +5621,7 @@ impl ExternalAgentRun {
     }
 
     /// Same private admission and actual held completion; never wire-restored authority.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn qualified_merge_arbiter_output<'a>(
         &'a self,
         command: &ExternalAgentCommand,
@@ -5627,6 +5683,7 @@ impl ExternalAgentRun {
     }
 
     /// Descriptive held completion only: no selected-account, effort, permission or merge authority.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn held_grok_read_only_completion_facts(
         &self,
     ) -> Option<&HeldGrokReadOnlyCompletionFacts> {
@@ -6405,8 +6462,10 @@ mod grok_native_custody_tests {
     fn nested_writable_command(model: &str, schema: &Path) -> Result<ExternalAgentCommand> {
         let worker = "nested-worker";
         let owner = "parent";
-        let workspace = Path::new("/managed/parent");
-        let incoming = Path::new("/private/incoming");
+        let workspace_path = tests::absolute_test_path("/managed/parent");
+        let workspace = workspace_path.as_path();
+        let incoming_path = tests::absolute_test_path("/private/incoming");
+        let incoming = incoming_path.as_path();
         let binding = FrozenGrokSelectedBinding {
             authority_socket: None,
             authority_id: Some("authority".into()),
@@ -6417,11 +6476,11 @@ mod grok_native_custody_tests {
         };
         crate::account_authority::admit_grok_run_account_binding("run", Some(binding.clone()));
         let mut command = ExternalAgentCommand::codex(
-            "/pinned/grok",
+            tests::absolute_test_path("/pinned/grok"),
             workspace,
-            "/private/prompt.md",
-            "/private/events.jsonl",
-            "/private/report.json",
+            tests::absolute_test_path("/private/prompt.md"),
+            tests::absolute_test_path("/private/events.jsonl"),
+            tests::absolute_test_path("/private/report.json"),
             Duration::from_secs(17),
         )
         .with_runtime_adapter(
@@ -6431,7 +6490,7 @@ mod grok_native_custody_tests {
         .with_model_selection(Some(model.into()), Some("xhigh".into()))
         .with_workspace_access(WorkspaceAccess::ReadWrite)
         .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
-        .with_agent_lifecycle("/repo", "worker", "run", worker)
+        .with_agent_lifecycle(tests::absolute_test_path("/repo"), "worker", "run", worker)
         .with_agent_parent(owner)
         .with_worker_journal_artifact(
             worker,
@@ -6469,13 +6528,14 @@ mod grok_native_custody_tests {
 
     fn direct_writable_command_with_late_process_grant() -> Result<ExternalAgentCommand> {
         let worker = "ordinary-worker";
-        let workspace = Path::new("/managed/ordinary-worker");
+        let workspace_path = tests::absolute_test_path("/managed/ordinary-worker");
+        let workspace = workspace_path.as_path();
         let command = ExternalAgentCommand::codex(
-            "/pinned/grok",
+            tests::absolute_test_path("/pinned/grok"),
             workspace,
-            "/private/prompt.md",
-            "/private/events.jsonl",
-            "/private/report.json",
+            tests::absolute_test_path("/private/prompt.md"),
+            tests::absolute_test_path("/private/events.jsonl"),
+            tests::absolute_test_path("/private/report.json"),
             Duration::from_secs(17),
         )
         .with_runtime_adapter(
@@ -6485,7 +6545,12 @@ mod grok_native_custody_tests {
         .with_model_selection(Some("grok-4.6".into()), Some("xhigh".into()))
         .with_workspace_access(WorkspaceAccess::ReadWrite)
         .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
-        .with_agent_lifecycle("/repo", "worker", "run-direct", worker)
+        .with_agent_lifecycle(
+            tests::absolute_test_path("/repo"),
+            "worker",
+            "run-direct",
+            worker,
+        )
         .with_agent_parent("parent")
         .with_writable_runtime_selection(worker, RuntimeId::Grok, true)?
         .with_worktree_writable_confinement(direct_writable_admission(worker));
@@ -6527,13 +6592,14 @@ mod grok_native_custody_tests {
     fn direct_writable_command_with_finalized_messaging_then_proof_and_late_grant(
     ) -> Result<ExternalAgentCommand> {
         let worker = "ordinary-worker";
-        let workspace = Path::new("/managed/ordinary-worker");
+        let workspace_path = tests::absolute_test_path("/managed/ordinary-worker");
+        let workspace = workspace_path.as_path();
         let mut command = ExternalAgentCommand::codex(
-            "/pinned/grok",
+            tests::absolute_test_path("/pinned/grok"),
             workspace,
-            "/private/prompt.md",
-            "/private/events.jsonl",
-            "/private/report.json",
+            tests::absolute_test_path("/private/prompt.md"),
+            tests::absolute_test_path("/private/events.jsonl"),
+            tests::absolute_test_path("/private/report.json"),
             Duration::from_secs(17),
         )
         .with_runtime_adapter(
@@ -6543,7 +6609,12 @@ mod grok_native_custody_tests {
         .with_model_selection(Some("grok-4.6".into()), Some("xhigh".into()))
         .with_workspace_access(WorkspaceAccess::ReadWrite)
         .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
-        .with_agent_lifecycle("/repo", "worker", "run-direct", worker)
+        .with_agent_lifecycle(
+            tests::absolute_test_path("/repo"),
+            "worker",
+            "run-direct",
+            worker,
+        )
         .with_agent_parent("parent")
         .with_writable_runtime_selection(worker, RuntimeId::Grok, true)?;
         command.timeout = command.timeout.min(Duration::from_secs(9));
@@ -7153,6 +7224,7 @@ impl AdmittedGrokCredentials {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn grok_home_environment(&self) -> Result<&str> {
         #[cfg(target_os = "linux")]
         {
@@ -7831,21 +7903,6 @@ fn run_external_agent_runtime_inner(
         }
     }
     if spec.workspace_access == WorkspaceAccess::ReadWrite {
-        if spec.invocation == ExternalAgentInvocation::DeepSeek {
-            let bound = spec.agent_lifecycle.as_ref().is_some_and(|identity| {
-                crate::supervise::deepseek_qualification::operator_flag_bound(
-                    &identity.registry_repo,
-                    &identity.run_id,
-                )
-            });
-            return failed_external_run(
-                spec,
-                started,
-                command_display(&spec.program, &[]),
-                false,
-                crate::supervise::deepseek_qualification::writable_refusal(bound),
-            );
-        }
         if let Some(adapter) = spec.invocation.adapter_id() {
             let managed_native_runtime = match adapter {
                 AdapterId::Grok => Some(RuntimeId::Grok),
@@ -7853,6 +7910,7 @@ fn run_external_agent_runtime_inner(
                 AdapterId::GeminiCli => Some(RuntimeId::GeminiCli),
                 AdapterId::Cursor => Some(RuntimeId::Cursor),
                 AdapterId::Vibe => Some(RuntimeId::Vibe),
+                AdapterId::DeepSeek => Some(RuntimeId::DeepSeek),
                 _ => None,
             };
             let capabilities =
@@ -7897,6 +7955,19 @@ fn run_external_agent_runtime_inner(
                     ),
                 );
             }
+        }
+    }
+    if spec.invocation == ExternalAgentInvocation::DeepSeek
+        && spec.workspace_access == WorkspaceAccess::ReadWrite
+    {
+        if let Err(error) = deepseek_writable::verify_release(spec) {
+            return failed_external_run(
+                spec,
+                started,
+                command_display(&spec.program, &[]),
+                false,
+                format!("{error:#}"),
+            );
         }
     }
     if spec.uses_gemini_bridge() && runtime == ExternalExecutionRuntime::Verified {
@@ -8146,6 +8217,21 @@ fn run_external_agent_runtime_inner(
                 );
             }
         };
+    let staged_artifact_root =
+        match output_staging.validate_artifact_root(spec, &protected_controls) {
+            Ok(root) => root,
+            Err(error) => {
+                return failed_external_environment_run(
+                    spec,
+                    started,
+                    command_display(&resolved_program, &[]),
+                    false,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    format!("failed to validate private external-agent output staging: {error:#}"),
+                );
+            }
+        };
     let mut target_spec = spec.clone();
     target_spec.output_last_message = match output_staging.path() {
         Ok(path) => path.to_path_buf(),
@@ -8160,7 +8246,7 @@ fn run_external_agent_runtime_inner(
         }
     };
     let mut target_controls = protected_controls.clone();
-    target_controls.writable_artifact_root = Some(output_staging.root_path().to_path_buf());
+    target_controls.writable_artifact_root = Some(staged_artifact_root);
     // Supervisor launches keep their Codex session state in a parent-owned home below the
     // staging root so model, effort, and usage evidence survives unit teardown. Consultants
     // stay on `--ephemeral` and the RuntimeDirectory home: they intentionally yield no rollout.
@@ -8620,7 +8706,7 @@ fn run_external_agent_runtime_inner(
         None
     };
     #[cfg(not(target_os = "linux"))]
-    let mut claude_session: Option<()> = None;
+    let claude_session: Option<()> = None;
     if runtime == ExternalExecutionRuntime::Verified
         && spec.uses_live_claude_managed_worker_budget()
         && !cfg!(target_os = "linux")
@@ -8695,7 +8781,7 @@ fn run_external_agent_runtime_inner(
     } else {
         None
     };
-    let cursor_acp_prompt = if target_spec.invocation == ExternalAgentInvocation::Cursor {
+    let _cursor_acp_prompt = if target_spec.invocation == ExternalAgentInvocation::Cursor {
         match String::from_utf8(prompt.clone()) {
             Ok(prompt) => Some(prompt),
             Err(_) => {
@@ -9317,7 +9403,10 @@ fn run_external_agent_runtime_inner(
             // Already sealed with its effective pathname prompt and credential
             // profile before Grok preflight. Never augment it a second time.
             Ok(None)
-        } else if spec.invocation == ExternalAgentInvocation::Vibe {
+        } else if matches!(
+            spec.invocation,
+            ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+        ) {
             // Output staging changes the pathname output argument. Authenticate
             // the original selected command, then deliver the held effective
             // prompt through the staged target below.
@@ -9326,7 +9415,7 @@ fn run_external_agent_runtime_inner(
                 Err(error) => {
                     record_external_error(
                         &mut report,
-                        format!("Vibe journal argv refused: {error:#}"),
+                        format!("native worker journal argv refused: {error:#}"),
                     );
                     return report;
                 }
@@ -9673,8 +9762,6 @@ fn run_external_agent_runtime_inner(
     } else {
         None
     };
-    #[cfg(not(target_os = "linux"))]
-    let mut claude_relay: Option<()> = None;
     if grok_acp_stdio_protocol_selected(&target_spec) {
         // Override any inherited/configured enablement before ClearAndSet is
         // sealed into the actual ProcessSpec. Never rely on pager-only flags.
@@ -10064,8 +10151,13 @@ fn run_external_agent_runtime_inner(
     };
     let mut retained_gate_denials = Vec::new();
     let mut retained_review_metrics = None;
-    let mut failed_claude_broker_witness: Option<(ClaudeWholeCallWitness, ClaudeBrokerBinding)> =
-        None;
+    #[cfg(target_os = "linux")]
+    let mut failed_claude_broker_witness: Option<(
+        ClaudeWholeCallWitness,
+        ClaudeBrokerBinding,
+    )> = None;
+    #[cfg(not(target_os = "linux"))]
+    let failed_claude_broker_witness: Option<(ClaudeWholeCallWitness, ClaudeBrokerBinding)> = None;
     let target_profile_kind = process_spec.side_effects.kind();
     #[cfg(target_os = "linux")]
     let mut grok_launch_custody = grok_session
@@ -10164,9 +10256,10 @@ fn run_external_agent_runtime_inner(
         #[cfg(not(target_os = "linux"))]
         let output = run_process_cancellable(process_spec, cancellation);
         match output {
-            Ok(output) => {
+            Ok(_output) => {
                 #[cfg(target_os = "linux")]
                 {
+                    let output = _output;
                     let relay = claude_relay
                         .take()
                         .expect("managed Claude launch prepared its parent relay");
@@ -10408,7 +10501,7 @@ fn run_external_agent_runtime_inner(
     } else if target_spec.invocation == ExternalAgentInvocation::Cursor {
         #[cfg(target_os = "linux")]
         {
-            let Some(prompt) = cursor_acp_prompt else {
+            let Some(prompt) = _cursor_acp_prompt else {
                 report.duration_ms = duration_millis(started.elapsed());
                 record_external_error(
                     &mut report,
@@ -10781,7 +10874,10 @@ fn run_external_agent_runtime_inner(
     }
     let mut worker_journal_artifacts =
         capture_worker_journal_artifacts(&protected_controls, report.scratch_quiescence_verified());
-    if matches!(spec.invocation, ExternalAgentInvocation::Vibe) {
+    if matches!(
+        spec.invocation,
+        ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+    ) {
         vibe::withhold_credential_journals(&mut worker_journal_artifacts, &credential_redactor);
     }
     #[cfg(target_os = "linux")]
@@ -11613,6 +11709,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn run_read_only_terminal_app_server_process(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,
@@ -11631,6 +11728,7 @@ fn run_read_only_terminal_app_server_process(
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn run_managed_worker_app_server_process(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,
@@ -11648,7 +11746,7 @@ fn run_managed_worker_app_server_process(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn run_duplex_app_server_process(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,
@@ -13336,6 +13434,59 @@ impl ExternalOutputStaging {
         &self.root_path
     }
 
+    fn validate_artifact_root(
+        &mut self,
+        spec: &ExternalAgentCommand,
+        controls: &ProtectedWorktreeControls,
+    ) -> Result<PathBuf> {
+        match validate_staged_artifact_root_disjoint(spec, controls, self.root_path()) {
+            Ok(root) => Ok(root),
+            Err(error) => {
+                self.rollback_unused().with_context(|| {
+                    format!("failed to roll back rejected output staging: {error}")
+                })?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Roll back only the pristine allocation, before staging data or launching a target.
+    /// Bound roots use the same identity-checked empty-directory rollback as setup failures.
+    fn rollback_unused(&mut self) -> Result<()> {
+        if self.preserve_unquiescent
+            || self.worker_effective_prompt.is_some()
+            || self.codex_home.is_some()
+            || !self.shell_directories.is_empty()
+            || self.vibe.is_some()
+        {
+            bail!("cannot roll back output staging after preparation or launch");
+        }
+        self.root.verify_path_identity()?;
+        self.reservation()?.read_bounded(0)?;
+        if let Some(binding) = &self.machine_global_retention {
+            let store = self
+                .bound_store
+                .as_ref()
+                .context("bound output staging lost its reviewed-root capability")?;
+            store.revalidate_root(&binding.root_id)?;
+            self.reservation
+                .take()
+                .context("private output staging reservation was already cleaned")?
+                .remove()?;
+            store.remove_empty_reserved_direct_child_directory(
+                &binding.root_id,
+                self.bound_root_reservation
+                    .take()
+                    .context("bound output staging lost its directory reservation")?,
+            )?;
+            self.bound_store.take();
+        } else {
+            self.cleanup_inner()?;
+        }
+        self.cleanup_completed = true;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn stage_worker_effective_prompt(
         &mut self,
@@ -14328,11 +14479,13 @@ fn evaluate_environment_requirement(
         }
         EnvironmentRequirement::Network { access } => {
             // The outer Codex profile delegates command networking to the selected inner profile.
-            // The Vibe full unit is network-enabled explicitly; it must never
-            // inherit an offline claim just because the Codex development
-            // network flag is unset.
-            let verified_networked_vibe = invocation == ExternalAgentInvocation::Vibe
-                && verified_confinement == Some(SideEffectConfinementProfileKind::ExternalCodex)
+            // Native Vibe/DeepSeek use the verified network-enabled outer unit;
+            // the Codex development flag describes only Codex's inner sandbox.
+            let verified_networked_native = matches!(
+                invocation,
+                ExternalAgentInvocation::Vibe | ExternalAgentInvocation::DeepSeek
+            ) && verified_confinement
+                == Some(SideEffectConfinementProfileKind::ExternalCodex)
                 && matches!(
                     side_effect_profile,
                     SideEffectConfinementProfile::ExternalCodex(_)
@@ -14340,7 +14493,7 @@ fn evaluate_environment_requirement(
             let enforced_offline = verified_confinement
                 == Some(SideEffectConfinementProfileKind::ExternalCodex)
                 && !codex_network_enabled
-                && !verified_networked_vibe;
+                && !verified_networked_native;
             let verified_networked_codex = (codex_network_enabled
                 && matches!(
                     invocation,
@@ -14352,7 +14505,7 @@ fn evaluate_environment_requirement(
                     side_effect_profile,
                     SideEffectConfinementProfile::ExternalCodex(_)
                 ))
-                || verified_networked_vibe;
+                || verified_networked_native;
             let verified_networked_grok = verified_confinement
                 == Some(SideEffectConfinementProfileKind::ExternalGrok)
                 && matches!(
@@ -14683,6 +14836,9 @@ mod preflight_quiescence_regression {
 
 #[cfg(all(test, unix))]
 pub(crate) mod deepseek_tests;
+#[cfg(test)]
+#[path = "runtime_adapter/managed_confinement_tests.rs"]
+mod managed_confinement_tests;
 #[cfg(test)]
 mod managed_readonly_route_tests;
 #[cfg(test)]

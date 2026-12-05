@@ -2184,6 +2184,7 @@ fn git_show_file(worktree_path: &Path, revision: &str) -> Result<String> {
     String::from_utf8(output.stdout).context("git show output utf8")
 }
 
+#[cfg(target_os = "linux")]
 fn lock_record(pid: u32, operation: &str, process_start_ticks: u64) -> String {
     format!(
         "{{\"version\":3,\"pid\":{pid},\"nonce\":\"held-{pid}\",\"created_unix_seconds\":1,\"operation\":\"{operation}\",\"process_start\":{{\"kind\":\"linux_proc_start_ticks\",\"value\":{process_start_ticks}}}}}\n"

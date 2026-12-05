@@ -727,6 +727,7 @@ pub(crate) mod tests {
         let root = tempfile::tempdir()?;
         let workspace = root.path().join("workspace");
         fs::create_dir(&workspace)?;
+        let workspace = fs::canonicalize(&workspace)?;
         let path = workspace.join("source.diff");
         fs::write(&path, SOURCE)?;
         let mut command = ExternalAgentCommand::codex(

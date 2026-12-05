@@ -29,6 +29,10 @@ struct Target {
     identity_file: PathBuf,
     known_hosts_file: PathBuf,
     limits: ExecutorLimits,
+    #[serde(default)]
+    peer_admission: Option<crate::peer_placement::OperatorPeerAdmission>,
+    #[serde(default)]
+    peer_capacity_probe: Option<crate::peer_capacity::LifecycleCapacityProbeConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +281,10 @@ pub struct OperatorTrust {
     pins: Vec<PinnedFile>,
     binary: PinnedFile,
     targets: Vec<(ExecutorSelection, SshConfig)>,
+    peer_admissions:
+        std::collections::BTreeMap<HostId, crate::peer_placement::OperatorPeerAdmission>,
+    peer_capacity_probes:
+        std::collections::BTreeMap<HostId, crate::peer_capacity::LifecycleCapacityProbeConfig>,
 }
 
 enum TrustSource {
@@ -297,8 +305,16 @@ impl OperatorTrust {
         }
         let mut pins = Vec::new();
         let mut targets = Vec::new();
+        let mut peer_admissions = std::collections::BTreeMap::new();
+        let mut peer_capacity_probes = std::collections::BTreeMap::new();
         let mut ids = std::collections::BTreeSet::new();
         for entry in document.targets {
+            if let Some(probe) = entry.peer_capacity_probe {
+                probe
+                    .validate()
+                    .map_err(|_| anyhow::anyhow!("invalid peer capacity probe configuration"))?;
+                peer_capacity_probes.insert(entry.target.host_id.clone(), probe);
+            }
             if !ids.insert(entry.target.host_id.clone()) {
                 bail!("duplicate operator host ID");
             }
@@ -313,16 +329,44 @@ impl OperatorTrust {
                 known_hosts_file: entry.known_hosts_file.clone(),
                 limits: entry.limits,
             })?;
+            let known_pin = PinnedFile::capture(
+                entry.known_hosts_file.clone(),
+                Role::KnownHosts,
+                1024 * 1024,
+            )?;
+            if let Some(admission) = entry.peer_admission {
+                // Bind coordinator facts to the exact pinned SSH host key, not
+                // an endpoint or a key merely claimed by the peer.
+                let mut snapshot = known_pin.snapshot.try_clone()?;
+                snapshot.seek(SeekFrom::Start(0))?;
+                let mut known = Vec::new();
+                snapshot.read_to_end(&mut known)?;
+                let endpoint = format!(
+                    "ssh://{}:{}",
+                    entry.target.endpoint.as_str(),
+                    entry.target.port
+                );
+                let pinned = crate::peer_registry::SshPublicKey::parse_known_hosts_line(
+                    &endpoint,
+                    std::str::from_utf8(&known)?,
+                )?;
+                let stated = crate::peer_registry::SshPublicKey::parse(&admission.host_key)?;
+                if pinned.fingerprint() != stated.fingerprint()
+                    || admission.key_generation == 0
+                    || admission.runtimes.len() > 32
+                    || admission.role_categories.len() > 32
+                    || admission.qualifications.len() > 128
+                {
+                    bail!("peer placement admission does not match pinned SSH trust or bounds");
+                }
+                peer_admissions.insert(entry.target.host_id.clone(), admission);
+            }
             pins.push(PinnedFile::capture(
                 entry.identity_file,
                 Role::Private,
                 1024 * 1024,
             )?);
-            pins.push(PinnedFile::capture(
-                entry.known_hosts_file,
-                Role::KnownHosts,
-                1024 * 1024,
-            )?);
+            pins.push(known_pin);
             targets.push((ExecutorSelection::ssh(entry.target), config));
         }
         let binary = PinnedFile::capture(document.ssh_binary, Role::Executable, 64 * 1024 * 1024)?;
@@ -335,6 +379,8 @@ impl OperatorTrust {
             pins,
             binary,
             targets,
+            peer_admissions,
+            peer_capacity_probes,
         }))
     }
 
@@ -389,6 +435,8 @@ impl OperatorTrust {
             pins,
             binary,
             targets,
+            peer_admissions: Default::default(),
+            peer_capacity_probes: Default::default(),
         }))
     }
 
@@ -426,8 +474,21 @@ impl OperatorTrust {
         }
         Ok(())
     }
+    pub fn peer_admission(
+        &self,
+        host: &HostId,
+    ) -> Option<&crate::peer_placement::OperatorPeerAdmission> {
+        self.peer_admissions.get(host)
+    }
+
     pub fn targets(&self) -> &[(ExecutorSelection, SshConfig)] {
         &self.targets
+    }
+    pub fn peer_capacity_probe(
+        &self,
+        host: &HostId,
+    ) -> Option<&crate::peer_capacity::LifecycleCapacityProbeConfig> {
+        self.peer_capacity_probes.get(host)
     }
     pub(super) fn binary_fd(&self) -> RawFd {
         self.binary.snapshot.as_raw_fd()

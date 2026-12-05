@@ -1,5 +1,6 @@
 //! Candidate-only operator route. Native runtime authority is never reconstructed
-//! from a remote output file; publication requires a future trusted recapture seam.
+//! from a remote output file. Bounded candidates are imported in isolation;
+//! publication still requires independent trusted native recapture.
 use super::*;
 use crate::{
     external_agent::executor::{
@@ -19,13 +20,45 @@ pub fn operator_ssh_hosts(path: &Path) -> Result<Vec<remote_execution::Supervise
     let trust = OperatorTrust::load(path)?;
     let mut hosts = Vec::new();
     for (selection, config) in trust.targets() {
+        crate::peer_placement::PeerPlacementReceipt::new(
+            selection
+                .ssh_target()
+                .context("SSH target missing")?
+                .host_id
+                .as_str(),
+        )
+        .map_err(|_| anyhow!("operator SSH requires an opaque peer ID, never an IP address"))?;
         let client = LifecycleSshClient::new(trust.clone(), config)?;
-        hosts.push(remote_execution::SupervisedSshHost::configure(
+        let capacity_client = client.clone();
+        let host = remote_execution::SupervisedSshHost::configure(
             selection.clone(),
             Some(config.clone()),
             |_| Ok(client),
             Arc::new(CandidateCoordinator),
-        )?);
+        )?;
+        let host = match trust.peer_admission(
+            &selection
+                .ssh_target()
+                .context("SSH target missing")?
+                .host_id,
+        ) {
+            Some(admission) => host.with_peer_admission(admission.clone()),
+            None => host,
+        };
+        let host = if trust
+            .peer_capacity_probe(
+                &selection
+                    .ssh_target()
+                    .context("SSH target missing")?
+                    .host_id,
+            )
+            .is_some()
+        {
+            host.with_peer_capacity_probe(move |_, _| capacity_client.probe_capacity())
+        } else {
+            host
+        };
+        hosts.push(host);
     }
     Ok(hosts)
 }
@@ -91,6 +124,14 @@ pub fn operator_ssh_hosts_from_peer_registry(
     let trust = OperatorTrust::from_peer_registry(ssh_binary, targets)?;
     let mut hosts = Vec::new();
     for (selection, config) in trust.targets() {
+        crate::peer_placement::PeerPlacementReceipt::new(
+            selection
+                .ssh_target()
+                .context("SSH target missing")?
+                .host_id
+                .as_str(),
+        )
+        .map_err(|_| anyhow!("operator SSH requires an opaque peer ID, never an IP address"))?;
         let client = LifecycleSshClient::new(trust.clone(), config)?;
         hosts.push(remote_execution::SupervisedSshHost::configure(
             selection.clone(),
@@ -101,6 +142,9 @@ pub fn operator_ssh_hosts_from_peer_registry(
     }
     Ok(hosts)
 }
+
+#[path = "remote_candidate.rs"]
+mod candidate;
 
 struct CandidateCoordinator;
 const MAX_INPUT: u64 = 1024 * 1024;
@@ -186,40 +230,13 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
             ManifestPurpose::DeclaredOutput,
             MAX_INPUT,
         )?);
-        let repository = Repository::open(&command.cwd)?;
-        let index = repository.index()?;
-        let mut total = 0;
-        for entry in index.iter() {
-            let relative = std::str::from_utf8(&entry.path)?;
-            let logical = LogicalPath::new(format!("workspace/{relative}"))?;
-            if relative.split('/').any(|p| {
-                matches!(
-                    p,
-                    ".env"
-                        | ".ssh"
-                        | ".maco"
-                        | ".codex"
-                        | "auth.json"
-                        | "credentials.json"
-                        | "credentials"
-                        | "id_rsa"
-                        | "id_ed25519"
-                )
-            }) {
-                bail!("SSH candidate staging refuses hidden or credential-like tracked paths");
-            }
-            let bytes =
-                BoundedRegularReader::read_tree_no_follow(command.cwd.join(relative), MAX_INPUT)?;
-            total += bytes.len();
-            if total > 16 * 1024 * 1024 || entries.len() >= 1024 {
-                bail!("SSH candidate inputs exceed staging bounds");
-            }
-            entries.push(ManifestEntry::input_file(
-                logical,
-                ManifestPurpose::WorkspaceInput,
-                bytes,
-            )?);
-        }
+        let bundle =
+            crate::external_agent::executor::lifecycle::repository::snapshot_bundle(&command.cwd)?;
+        entries.push(ManifestEntry::input_file(
+            LogicalPath::new(crate::external_agent::executor::lifecycle::repository::BUNDLE_PATH)?,
+            ManifestPurpose::Schema,
+            bundle,
+        )?);
         Ok(remote_execution::SupervisedSshInputs {
             manifest: InputManifest::new(entries)?,
             launch: LaunchSpec::new(
@@ -232,7 +249,12 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
                 1024,
                 scopes
                     .iter()
-                    .map(|s| LogicalPath::new(format!("workspace/{}", s.to_string_lossy())))
+                    .map(|s| {
+                        LogicalPath::new(format!(
+                            "workspace/{}",
+                            s.to_string_lossy().replace('\\', "/")
+                        ))
+                    })
                     .collect::<std::result::Result<_, _>>()?,
                 vec![
                     DeclaredOutput::new(
@@ -252,9 +274,44 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     }
 
     fn import_candidate(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<()> {
-        // The authenticated collection journal is the durable local candidate.
-        // A worktree mutation is withheld until native recapture can authorize it.
-        bail!("SSH candidate persisted for inspection; native runtime recapture/import is not implemented; remote workspace retained")
+        bail!("SSH candidate import requires the coordinator's frozen repository manifest")
+    }
+
+    fn import_candidate_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        manifest.revalidate()?;
+        if manifest.digest() != result.identity().staged_digest() {
+            bail!("SSH candidate differs from coordinator's frozen staging manifest");
+        }
+        let bundle = manifest
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.path().as_str()
+                    == crate::external_agent::executor::lifecycle::repository::BUNDLE_PATH
+            })
+            .and_then(ManifestEntry::input_bytes)
+            .context("SSH candidate repository bundle is missing from frozen inputs")?;
+        candidate::import(command, result, bundle).map(|_| ())
+    }
+
+    fn revalidate_candidate_from_inputs(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        candidate::revalidate_from_inputs(command, result, manifest)
+    }
+
+    fn cleanup_after_candidate_import(&self) -> bool {
+        // Durable collection and completed/refused import permit terminal
+        // cleanup only. They never establish native acceptance authority.
+        true
     }
 
     fn recapture(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<ExternalAgentRun> {
@@ -275,6 +332,115 @@ mod tests {
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
     const CHANGED_KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM";
+
+    #[test]
+    fn operator_peer_placement_round_trip_requires_pinned_fresh_admission() {
+        let Some(f) = Fixture::new("remote_cli::operator_peer_placement_round_trip") else {
+            return;
+        };
+        let root = f.binary.parent().unwrap();
+        let known = root.join("placement-known-hosts");
+        write(&known, format!("workstation.local {KEY}\n"), 0o600);
+        let path = root.join("placement-trust.json");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let role = RoleCategory::NonDelegatingTerminalWorker;
+        let admission = serde_json::json!({
+            "host_key": KEY, "key_generation": 1, "advertised_at": now,
+            "expires_at": now + 30, "effective_capacity": 1,
+            "runtimes": ["codex"], "role_categories": [role],
+            "qualifications": [{"runtime": "codex", "role_category": role,
+                "qualified_at": now, "expires_at": now + 3600}],
+        });
+        let document = serde_json::json!({
+            "version": 1, "ssh_binary": f.binary,
+            "targets": [{"target": f.spec.target, "identity_file": f.spec.identity_file,
+                "known_hosts_file": known, "limits": f.spec.limits, "peer_admission": admission}],
+        });
+        write(&path, serde_json::to_vec(&document).unwrap(), 0o600);
+        let hosts = operator_ssh_hosts(&path).unwrap();
+        let _guard = remote_execution::bind_supervised_ssh_hosts(hosts).unwrap();
+        let raw = serde_json::json!({"runtime": "codex", "role_category": role,
+            "placement": {"peer_id": "workstation", "runtime": "codex", "role_category": role}});
+        let mut metadata = AssignmentMetadata::default();
+        assignment_executor::parse_assignment_executor(
+            &raw,
+            "assignment",
+            Some("worker"),
+            &mut metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            metadata.executor("assignment", Some("worker")),
+            ExecutorSelection::ssh(f.spec.target.clone())
+        );
+        assignment_executor::validate_assignment_executors_pre_dispatch(&metadata).unwrap();
+        let mut normalized = serde_json::json!({"runtime":"codex", "role_category":role});
+        assignment_executor::serialize_assignment_executor(
+            &mut normalized,
+            "assignment",
+            Some("worker"),
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(normalized["placement"], raw["placement"]);
+        assert!(normalized.get("executor").is_none());
+        let mut missing = raw.clone();
+        missing["placement"]["peer_id"] = serde_json::json!("missing");
+        assert!(assignment_executor::parse_assignment_executor(
+            &missing,
+            "assignment",
+            None,
+            &mut AssignmentMetadata::default()
+        )
+        .is_err());
+        let mut invalid = raw.clone();
+        invalid["executor"] = serde_json::json!({"kind":"local"});
+        assert!(assignment_executor::parse_assignment_executor(
+            &invalid,
+            "assignment",
+            None,
+            &mut AssignmentMetadata::default()
+        )
+        .is_err());
+        invalid = raw.clone();
+        invalid["placement"]["effective_capacity"] = serde_json::json!(9);
+        assert!(assignment_executor::parse_assignment_executor(
+            &invalid,
+            "assignment",
+            None,
+            &mut AssignmentMetadata::default()
+        )
+        .is_err());
+        invalid = raw;
+        invalid["runtime"] = serde_json::json!("other");
+        assert!(assignment_executor::parse_assignment_executor(
+            &invalid,
+            "assignment",
+            None,
+            &mut AssignmentMetadata::default()
+        )
+        .is_err());
+        let mut untrusted = document.clone();
+        untrusted["targets"][0]["peer_admission"]["host_key"] = serde_json::json!(CHANGED_KEY);
+        write(&path, serde_json::to_vec(&untrusted).unwrap(), 0o600);
+        assert!(operator_ssh_hosts(&path).is_err());
+        let mut expired = document;
+        expired["targets"][0]["peer_admission"]["expires_at"] = serde_json::json!(now - 1);
+        write(&path, serde_json::to_vec(&expired).unwrap(), 0o600);
+        let _expired =
+            remote_execution::bind_supervised_ssh_hosts(operator_ssh_hosts(&path).unwrap())
+                .unwrap();
+        assert!(assignment_executor::parse_assignment_executor(
+            &normalized,
+            "assignment",
+            Some("worker"),
+            &mut AssignmentMetadata::default()
+        )
+        .is_err());
+    }
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -893,7 +1059,7 @@ mod tests {
             .import_candidate(&command, &result)
             .unwrap_err()
             .to_string()
-            .contains("native runtime recapture/import is not implemented"));
+            .contains("repository"));
         assert!(CandidateCoordinator
             .recapture(&command, &result)
             .unwrap_err()

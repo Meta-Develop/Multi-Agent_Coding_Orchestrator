@@ -1,5 +1,7 @@
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(unix)]
 use super::*;
 
 #[cfg(unix)]

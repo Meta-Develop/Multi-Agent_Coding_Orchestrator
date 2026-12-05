@@ -23,13 +23,18 @@ pub(crate) mod vibe;
 
 /// Exact owned bootstrap selection. This is not a capability or identity claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct GeminiBootstrapDescriptor;
 
+#[cfg(any(target_os = "linux", test))]
 impl GeminiBootstrapDescriptor {
+    #[cfg(target_os = "linux")]
     pub(crate) const NODE: &str =
         "/nix/store/6x6v11xjf0psckgqmyhfyhw9bdma0rn6-nodejs-22.22.2/bin/node";
+    #[cfg(target_os = "linux")]
     pub(crate) const NODE_RESOLVED: &str =
         "/nix/store/vs03s8q30qg698zzpbszk08j4shb0gsl-nodejs-slim-22.22.2/bin/node";
+    #[cfg(target_os = "linux")]
     pub(crate) const NODE_SHA256: &str =
         "ee614b3f5d9fb5aa59845aa18fb620e5b259a3cd907353b4fd43d904a76c5191";
     pub(crate) const GEMINI: &str =
@@ -37,6 +42,7 @@ impl GeminiBootstrapDescriptor {
     pub(crate) const BOOTSTRAP: &str = include_str!("gemini_managed_bootstrap.mjs");
     pub(crate) const WIRE: &str = include_str!("gemini_code_assist_wire.mjs");
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn select(config: &RuntimeAdapterConfig, program: &Path) -> Result<Self> {
         let mut expected = RuntimeAdapterConfig::defaults_for(AdapterId::GeminiCli);
         expected.binary = config.binary.clone();
@@ -1242,6 +1248,7 @@ impl RuntimeAdapterConfig {
 
     /// Explicit synthetic transport seam; absent from production builds.
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn execute_scripted_fixture(
         &self,
         context: &LaunchContext<'_>,
@@ -1782,13 +1789,14 @@ mod tests {
 
     #[test]
     fn lower_grok_efforts_keep_exact_launch_and_containment_proof() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
         for effort in ["low", "medium"] {
             let mut config = RuntimeAdapterConfig::defaults(RuntimeId::Grok);
             let context = launch_context(
                 Path::new("prompt"),
                 Some("grok-4.6"),
                 Some(effort),
-                Path::new("/tmp/worker"),
+                workspace.path(),
                 Path::new("report"),
             );
             let proof = config
@@ -1831,7 +1839,7 @@ mod tests {
             Path::new("prompt.txt"),
             Some("grok-4.6"),
             Some("xhigh"),
-            Path::new("/tmp/work"),
+            temp.path(),
             Path::new("out.txt"),
         );
         let spec = config.render_grok_with_output_schema(&context, Some(&schema))?;
@@ -1846,7 +1854,7 @@ mod tests {
                 "--reasoning-effort",
                 "xhigh",
                 "--cwd",
-                "/tmp/work",
+                temp.path().to_string_lossy().as_ref(),
                 "--json-schema",
                 r#"{"required":["accepted"],"type":"object"}"#,
                 "--output-format",
@@ -2118,11 +2126,12 @@ mod tests {
             "--prompt-file {prompt} --permission-mode dontAsk",
         );
         assert_eq!(restored.argument_template, immutable);
+        let workspace = tempfile::tempdir()?;
         let context = launch_context(
             Path::new("prompt.txt"),
             Some("grok-4.6"),
             Some("xhigh"),
-            Path::new("/tmp/work"),
+            workspace.path(),
             Path::new("out.txt"),
         );
         let rendered = restored.render(&context)?;
@@ -2233,17 +2242,17 @@ mod tests {
         assert!(config.working_dir_flag.is_none());
         assert!(config.env_passthrough.is_empty());
         assert_eq!(config.binary_path(), Path::new("/opt/dsh"));
+        let workspace = tempfile::tempdir()?;
+        let prompt = workspace.path().join("prompt.txt");
+        let output = workspace.path().join("out.txt");
         let spec = config.render(&launch_context(
-            Path::new("prompt.txt"),
+            &prompt,
             Some("deepseek-v4-pro"),
             Some("high"),
-            Path::new("/tmp/work"),
-            Path::new("out.txt"),
+            workspace.path(),
+            &output,
         ))?;
-        assert_eq!(
-            spec.argv,
-            deepseek::render_read_only_argv(Path::new("prompt.txt"), None)?
-        );
+        assert_eq!(spec.argv, deepseek::render_read_only_argv(&prompt, None)?);
         assert!(!spec.argv.iter().any(|arg| arg == "--add-dir"));
         assert!(spec.env.is_empty());
         Ok(())
@@ -2868,11 +2877,12 @@ mod tests {
             AdapterId::Grok.capabilities().usage_reporting,
             UsageReporting::None
         );
+        let workspace = tempfile::tempdir()?;
         let context = launch_context(
             Path::new("prompt.txt"),
             Some("grok-4.6"),
             Some("xhigh"),
-            Path::new("/tmp/work"),
+            workspace.path(),
             Path::new("out.txt"),
         );
         let contract = RuntimeAdapterConfig::defaults(RuntimeId::Grok)
@@ -2932,6 +2942,9 @@ mod tests {
 
     #[test]
     fn shared_conformance_suite_covers_every_known_adapter() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let prompt = workspace.path().join("prompt.txt");
+        let output = workspace.path().join("out.txt");
         for adapter in AdapterId::ALL {
             let config = RuntimeAdapterConfig::defaults_for(adapter);
             assert_eq!(
@@ -2966,11 +2979,11 @@ mod tests {
                 continue;
             }
             let spec = config.render(&launch_context(
-                Path::new("prompt.txt"),
+                &prompt,
                 Some("model"),
                 Some("high"),
-                Path::new("/tmp/work"),
-                Path::new("out.txt"),
+                workspace.path(),
+                &output,
             ))?;
             assert_eq!(
                 spec.program,
@@ -2980,7 +2993,7 @@ mod tests {
                     adapter.default_binary()
                 })
             );
-            assert_eq!(spec.cwd, PathBuf::from("/tmp/work"));
+            assert_eq!(spec.cwd, workspace.path());
         }
         Ok(())
     }

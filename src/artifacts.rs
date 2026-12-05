@@ -16,21 +16,21 @@ use crate::{
     orchestrator::RunId,
     repository_state::RepositoryStateContext,
     safe_state::{
-        identity_for_path, stable_checksum, AtomicStateWriter, BoundedRegularReader,
-        BoundedTreeEntryKind, BoundedTreeWalkAction, BoundedTreeWalkLimits, BoundedTreeWalker,
-        ExistingExclusiveLock, FileIdentity, KernelStateLock, ReservedDirectory, SafeRoot,
-        TreeLinkPolicy,
+        stable_checksum, AtomicStateWriter, BoundedRegularReader, BoundedTreeEntryKind,
+        BoundedTreeWalkAction, BoundedTreeWalkLimits, BoundedTreeWalker, ExistingExclusiveLock,
+        FileIdentity, KernelStateLock, ReservedDirectory, SafeRoot, TreeLinkPolicy,
     },
 };
 
+#[cfg(unix)]
+use crate::safe_state::identity_for_path;
 #[cfg(target_os = "linux")]
 use crate::safe_state::remove_direct_child_tree;
 
 #[cfg(test)]
-use self::state_auth::{
-    authentication_key_file_name, authentication_key_length, authentication_key_lock_name,
-    BoundStateLock,
-};
+use self::state_auth::authentication_key_file_name;
+#[cfg(all(test, unix))]
+use self::state_auth::{authentication_key_length, authentication_key_lock_name, BoundStateLock};
 use anyhow::{bail, Context, Result};
 use git2::Repository;
 use serde::{Deserialize, Serialize};
@@ -1887,7 +1887,7 @@ impl ArtifactRunReader {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_artifact_append_fault(point: ArtifactAppendFaultPoint) {
     ARTIFACT_APPEND_FAULT.with(|fault| fault.set(Some(point)));
 }
@@ -4190,7 +4190,7 @@ fn empty_prune_report<F>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn open_or_create_quarantine(root: &SafeRoot) -> Result<SafeRoot> {
     let binding = if root.direct_child_exists(QUARANTINE_DIRECTORY)? {
         root.bind_existing_direct_child_directory(QUARANTINE_DIRECTORY)?

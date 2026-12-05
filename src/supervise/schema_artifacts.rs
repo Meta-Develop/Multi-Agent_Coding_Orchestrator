@@ -5476,15 +5476,13 @@ mod selection_schema_tests {
             }
             for (name, value) in instance {
                 match properties.and_then(|properties| properties.get(name)) {
-                    Some(property_schema) => {
-                        if !schema_accepts_instance(property_schema, value) {
-                            return false;
-                        }
+                    Some(property_schema) if !schema_accepts_instance(property_schema, value) => {
+                        return false;
                     }
                     None if schema.get("additionalProperties") == Some(&json!(false)) => {
                         return false;
                     }
-                    None => {}
+                    _ => {}
                 }
             }
         }
@@ -5638,6 +5636,8 @@ mod selection_schema_tests {
                 boundary: crate::external_agent::SandboxDenialBoundary::InnerCodex,
                 policy_id: "maco_external_codex_inner_v1".to_string(),
                 operation: crate::external_agent::SandboxDeniedOperation::Write,
+                // Sandbox-denial evidence uses workspace-relative '/' wire paths
+                // on every host; native PathBuf::join would change this on Windows.
                 path: Some(PathBuf::from(".maco/schema-test")),
                 retryability: crate::external_agent::SandboxDenialRetryability::NotRetryable,
             }],
@@ -6580,6 +6580,49 @@ mod selection_schema_tests {
             runtime_schema["enum"],
             json!(REACHABLE_SUPERVISOR_RUNTIMES.map(SupervisorRuntime::as_str))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn deepseek_admission_schema_requires_managed_claims_and_verified_confinement() -> Result<()> {
+        let schema = worktree_writable_admission_schema_value();
+        let mut compiler = boon::Compiler::new();
+        compiler.set_default_draft(boon::Draft::V2020_12);
+        let mut schemas = boon::Schemas::new();
+        let id = "https://example.invalid/deepseek-admission";
+        compiler
+            .add_resource(id, schema)
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let index = compiler
+            .compile(id, &mut schemas)
+            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+        let admission = json!({
+            "version": crate::external_agent::WORKTREE_WRITABLE_ADMISSION_SCHEMA_VERSION,
+            "assignment_id": "qualification-worker", "attempt": 1,
+            "target": "managed_child_worktree",
+            "worktree": {"kind": "managed_disposable", "worktree_id": "qualification-worker"},
+            "claims": {"state": "held", "token": 1, "paths": ["README.md"]},
+            "native_sandbox": {"runtime": "deepseek", "workspace_access": "read_write", "side_effect_confinement": "verified"}
+        });
+        // A valid evidence shape does not establish operator authority or make
+        // the unqualified static runtime capability writable.
+        assert!(schemas.validate(&admission, index).is_ok());
+        assert!(!crate::runtime_adapter::RuntimeCapabilities::DEEPSEEK.admits_worktree_writable());
+        for (pointer, value) in [
+            ("/target", json!("primary_worktree")),
+            (
+                "/native_sandbox/side_effect_confinement",
+                json!("unverified"),
+            ),
+            ("/native_sandbox/workspace_access", json!("read_only")),
+            ("/claims/state", json!("released")),
+            ("/claims/token", json!(0)),
+            ("/claims/paths", json!([])),
+        ] {
+            let mut invalid = admission.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(schemas.validate(&invalid, index).is_err(), "{pointer}");
+        }
         Ok(())
     }
 

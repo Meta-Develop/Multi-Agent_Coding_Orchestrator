@@ -6,7 +6,7 @@ mod claude_identity_tests;
 
 #[path = "journal_observation.rs"]
 mod journal_observation;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use journal_observation::run_worker_execution_journal_command;
 pub(crate) use journal_observation::run_worker_execution_journal_command_with_clock;
 pub(super) use journal_observation::validate_worker_journal_observations;
@@ -703,6 +703,7 @@ pub(crate) fn append_worker_execution_journal_record(
 /// The expected identity checks continuity; it does not grant filesystem authority
 /// or replace the parent's private held-descriptor capture and acceptance checks.
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn append_precreated_worker_execution_journal(
     path: &Path,
     expected: &crate::safe_state::FileIdentity,
@@ -2593,6 +2594,11 @@ pub(super) fn external_usage_for_runtime(
     } else if runtime == SupervisorRuntime::GeminiCli {
         run.gemini_bridge_evidence()?.usage_for_command(command)
     } else if runtime == SupervisorRuntime::DeepSeek {
+        if command.workspace_access == WorkspaceAccess::ReadWrite {
+            // Writable qualification uses held launch, journal and containment
+            // evidence. Public stdout counters alone never settle this lane.
+            return run.deepseek_writable_qualification_usage(command).ok();
+        }
         let (input, output, total) =
             crate::runtime_adapter::deepseek::usage_tokens(run.stdout_bytes())?;
         let input_tokens = usize::try_from(input).ok()?;
@@ -2645,6 +2651,7 @@ fn deepseek_completion_usage_and_identity_follow_the_headless_stream() -> Result
         "/work/report.json",
         std::time::Duration::from_secs(30),
     )
+    .with_workspace_access(WorkspaceAccess::ReadOnly)
     .with_model_selection(
         Some("deepseek-v4-pro".to_string()),
         Some("high".to_string()),
@@ -2675,6 +2682,13 @@ fn deepseek_completion_usage_and_identity_follow_the_headless_stream() -> Result
             output_tokens: 9,
             total_tokens: 23,
         })
+    );
+    let writable = command
+        .clone()
+        .with_workspace_access(WorkspaceAccess::ReadWrite);
+    assert!(
+        external_usage_for_runtime(&run, &writable, SupervisorRuntime::DeepSeek).is_none(),
+        "main-session stdout counters alone cannot settle writable qualification"
     );
     let identity = crate::runtime_adapter::RuntimeIdentityObservation::capture(
         &run,
@@ -3099,13 +3113,53 @@ pub(super) fn sandbox_denials_for_report(
             if let Some(path) = denial.path.take() {
                 denial.path = normalize_repo_relative_path(&path)
                     .ok()
-                    .filter(|normalized| normalized == &path);
+                    .filter(|normalized| normalized == &path)
+                    // Preserve the evidence wire spelling after checking components;
+                    // native normalization introduces backslashes on Windows.
+                    .map(|_| path);
             }
             denial
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn command_report_round_trip_preserves_nested_sandbox_denial_wire_path() {
+    let command = ExternalAgentCommand::codex(
+        "codex",
+        ".",
+        "prompt.txt",
+        "capture.jsonl",
+        "report.json",
+        std::time::Duration::from_secs(30),
+    );
+    let mut run_wire = serde_json::to_value(deterministic_fake_run(&command, Vec::new()))
+        .expect("serialize external run fixture");
+    run_wire["sandbox_denials"] = serde_json::json!([{
+        "boundary": "inner_codex",
+        "policy_id": "maco_external_codex_inner_v1",
+        "operation": "write",
+        "path": ".agents/docs/policy.md",
+        "retryability": "requires_declared_exception",
+    }]);
+    let run: ExternalAgentRun =
+        serde_json::from_value(run_wire).expect("import canonical nested wire evidence");
+    let record = command_record_from_external_for_runtime(&run, &command, SupervisorRuntime::Codex);
+    let report_wire = serde_json::to_value(&record).expect("serialize adapted command report");
+    assert_eq!(
+        report_wire["sandbox_denials"][0]["path"],
+        ".agents/docs/policy.md"
+    );
+    let decoded: CommandRunRecord =
+        serde_json::from_value(report_wire.clone()).expect("revalidate command report evidence");
+    assert_eq!(decoded, record);
+    assert_eq!(
+        serde_json::to_value(&decoded).expect("reserialize command report evidence"),
+        report_wire
+    );
 }
 
 pub(super) fn aggregate_sandbox_denials(

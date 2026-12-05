@@ -22,9 +22,12 @@ pub(crate) fn maybe_run_claude_helper_from_args() -> io::Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
+#[cfg(any(target_os = "linux", test))]
+use std::env;
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    env,
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     fmt,
     fs::{self, File, OpenOptions},
@@ -44,6 +47,8 @@ use thiserror::Error;
 
 #[cfg(all(test, target_os = "linux"))]
 use crate::pinned_exec;
+#[cfg(target_os = "linux")]
+use crate::pinned_exec::PINNED_EXEC_DESCRIPTOR_NAME;
 
 use crate::{
     agent_lifecycle::{
@@ -52,7 +57,7 @@ use crate::{
     },
     external_agent::EnvironmentFailure,
     mutation_taxonomy::ConsumedMechanicalExecutorProof,
-    pinned_exec::{PinnedDirectExecutable, PINNED_EXEC_DESCRIPTOR_NAME},
+    pinned_exec::PinnedDirectExecutable,
 };
 
 mod nested_usage;
@@ -83,6 +88,7 @@ const MAX_SHELL_COMMAND_BYTES: usize = 1024 * 1024;
 const MAX_SANDBOX_PATHS_PER_CLASS: usize = 128;
 const MAX_SANDBOX_TOTAL_PATHS: usize = 512;
 const MAX_SANDBOX_PATH_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
 const MAX_SANDBOX_MOUNT_CHECKS: usize = 768;
 #[cfg(target_os = "linux")]
 const MAX_PRIVATE_RUNTIME_FILE_BYTES: usize = 1024 * 1024;
@@ -1571,31 +1577,37 @@ impl StrictOfflineWorkspaceProfile {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_only_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_only_roots
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_write_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_write_roots
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn hidden_roots(&self) -> &[PathBuf] {
         &self.config.hidden_roots
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) const fn isolated_host_view(&self) -> bool {
         self.config.isolated_host_view
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) const fn workspace_access(&self) -> WorkspaceAccess {
         self.config.workspace_access
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn writable_artifact_roots(&self) -> &[PathBuf] {
         &self.config.writable_artifact_roots
     }
@@ -1613,6 +1625,7 @@ pub struct CursorProviderlessOfflineUdsProfile {
 
 impl CursorProviderlessOfflineUdsProfile {
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite)
@@ -1622,6 +1635,7 @@ impl CursorProviderlessOfflineUdsProfile {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_hidden_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_hidden_root(root);
         self
@@ -1712,6 +1726,7 @@ pub(crate) struct ClaudeContainmentOwnerIdentity {
 #[derive(Clone, Default)]
 pub(crate) struct ClaudeContainmentOwnerBinding(Arc<OnceLock<ClaudeContainmentOwnerIdentity>>);
 
+#[cfg(target_os = "linux")]
 impl ClaudeContainmentOwnerBinding {
     pub(crate) fn new() -> Self {
         Self::default()
@@ -1866,18 +1881,22 @@ impl ExternalClaudeProfile {
         self
     }
 
+    #[cfg(target_os = "linux")]
     fn parent_relay_socket(&self) -> &Path {
         &self.parent_relay_socket
     }
 
+    #[cfg(target_os = "linux")]
     const fn deadline_unix_millis(&self) -> u64 {
         self.deadline_unix_millis
     }
 
+    #[cfg(target_os = "linux")]
     fn helper_registration_nonce(&self) -> &str {
         &self.helper_registration_nonce
     }
 
+    #[cfg(target_os = "linux")]
     fn containment_owner(&self) -> &ClaudeContainmentOwnerBinding {
         &self.containment_owner
     }
@@ -1969,6 +1988,7 @@ impl ExternalCodexProfile {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_only_files(&self) -> &[PathBuf] {
         &self.config.visible_read_only_files
     }
@@ -2178,31 +2198,37 @@ impl ExternalGrokProfile {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn writable_artifact_roots(&self) -> &[PathBuf] {
         &self.config.writable_artifact_roots
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn workspace_access(&self) -> WorkspaceAccess {
         self.config.workspace_access
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_only_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_only_roots
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_only_files(&self) -> &[PathBuf] {
         &self.config.visible_read_only_files
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_write_roots(&self) -> &[PathBuf] {
         &self.config.visible_read_write_roots
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(crate) fn visible_read_write_files(&self) -> &[PathBuf] {
         &self.config.visible_read_write_files
     }
@@ -2217,6 +2243,7 @@ pub struct GeminiOfflineBridgeProfile {
 
 impl GeminiOfflineBridgeProfile {
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn new(workspace: &Path, control: &Path, profile: &Path) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace, WorkspaceAccess::ReadOnly)
@@ -2228,6 +2255,7 @@ impl GeminiOfflineBridgeProfile {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_hidden_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_hidden_root(root);
         self
@@ -2241,6 +2269,7 @@ pub struct GeminiOnlineBridgeProfile {
     config: WorkspaceSandboxConfig,
 }
 
+#[cfg(target_os = "linux")]
 impl GeminiOnlineBridgeProfile {
     pub(crate) fn new(
         workspace: &Path,
@@ -2588,6 +2617,7 @@ impl ProcessSpec {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_consumed_mechanical_executor_proof(
         mut self,
         proof: ConsumedMechanicalExecutorProof,
@@ -2932,7 +2962,7 @@ struct SettledReadOnlyFilesystem {
     verified: Box<VerifiedReadOnlyFilesystem>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn filesystem_capture_ready(output: &ProcessOutput, cancelled: bool) -> bool {
     output.status.is_some()
         && !output.timed_out
@@ -4738,32 +4768,24 @@ fn validate_workspace_config_bounds(config: &WorkspaceSandboxConfig) -> std::io:
         .and_then(|total| total.checked_add(config.visible_read_write_roots.len()))
         .and_then(|total| total.checked_add(config.visible_read_write_files.len()))
         .and_then(|total| total.checked_add(config.writable_artifact_roots.len()))
-        .and_then(|total| total.checked_add(config.hidden_roots.len()))
+        .and_then(|total| total.checked_add(config.hidden_roots.len()));
+    #[cfg(target_os = "linux")]
+    let total = total
+        .and_then(|total| total.checked_add(config.gemini_online_read_only_file_bindings.len()))
         .and_then(|total| {
-            #[cfg(target_os = "linux")]
-            {
-                total
-                    .checked_add(config.gemini_online_read_only_file_bindings.len())
-                    .and_then(|total| {
-                        total.checked_add(
-                            config
-                                .writable_private_git_projections
-                                .len()
-                                .checked_mul(3)?,
-                        )
-                    })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Some(total)
-            }
-        })
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "sandbox path vector size overflow",
+            total.checked_add(
+                config
+                    .writable_private_git_projections
+                    .len()
+                    .checked_mul(3)?,
             )
-        })?;
+        });
+    let total = total.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sandbox path vector size overflow",
+        )
+    })?;
     if total > MAX_SANDBOX_TOTAL_PATHS {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -5345,6 +5367,7 @@ fn finish_child_io(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn finish_output_drainers_after_exit(
     output_drainers: &mut OutputDrainers,
     grace: Duration,

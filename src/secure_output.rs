@@ -12,13 +12,13 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::{
     ffi::OsStr,
-    fs::File,
     path::{Path, PathBuf},
 };
 
 #[cfg(unix)]
 use std::{
     ffi::CString,
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
@@ -37,8 +37,10 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 enum ChildSetupFault {
     None,
     #[cfg(test)]
+    #[cfg(unix)]
     BeforeOpen,
     #[cfg(test)]
+    #[cfg(unix)]
     AfterOpen,
 }
 
@@ -46,10 +48,12 @@ enum ChildSetupFault {
 enum AtomicWriteFault {
     None,
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     RebindTempBeforeRename {
         sentinel: PathBuf,
     },
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     RebindDestinationAfterRename {
         sentinel: PathBuf,
     },
@@ -59,6 +63,7 @@ enum AtomicWriteFault {
 #[derive(Debug)]
 pub(crate) struct SecureOutputRoot {
     path: PathBuf,
+    #[cfg(unix)]
     directory: File,
     #[cfg(unix)]
     device: u64,
@@ -98,8 +103,11 @@ struct CollectBudget {
 #[derive(Debug)]
 pub(crate) struct ReservedOutputFile {
     path: PathBuf,
+    #[cfg(unix)]
     directory: File,
+    #[cfg(unix)]
     file: File,
+    #[cfg(unix)]
     name: std::ffi::OsString,
     #[cfg(unix)]
     root_device: u64,
@@ -204,11 +212,13 @@ impl SecureOutputRoot {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn create_child_failing_before_open(&self, name: &OsStr) -> Result<Self> {
         self.create_child_impl(name, ChildSetupFault::BeforeOpen)
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn create_child_failing_after_open(&self, name: &OsStr) -> Result<Self> {
         self.create_child_impl(name, ChildSetupFault::AfterOpen)
     }
@@ -422,6 +432,7 @@ impl SecureOutputRoot {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn reserve_failing_after_open(&self, name: &OsStr) -> Result<ReservedOutputFile> {
         self.reserve_impl(name, false, true, true)
     }
@@ -634,7 +645,7 @@ impl ReservedOutputFile {
         self.write_bytes_atomic_impl(bytes, max_bytes, AtomicWriteFault::None)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     fn write_bytes_atomic_with_temp_rebind(
         &mut self,
         bytes: &[u8],
@@ -650,7 +661,7 @@ impl ReservedOutputFile {
         )
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     fn write_bytes_atomic_with_destination_rebind(
         &mut self,
         bytes: &[u8],
@@ -680,7 +691,7 @@ impl ReservedOutputFile {
         }
         #[cfg(unix)]
         {
-            #[cfg(not(test))]
+            #[cfg(not(all(test, target_os = "linux")))]
             let _ = fault;
             self.verify_path_identity()?;
             let temp_name = std::ffi::OsString::from(format!(
@@ -734,7 +745,7 @@ impl ReservedOutputFile {
                         self.path.display()
                     );
                 }
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "linux"))]
                 if let AtomicWriteFault::RebindTempBeforeRename { sentinel } = &fault {
                     rebind_name_to_sentinel_for_test(&self.directory, &temp_c, sentinel)?;
                 }
@@ -754,7 +765,7 @@ impl ReservedOutputFile {
                         .context("failed to atomically replace secure output");
                 }
                 renamed = true;
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "linux"))]
                 if let AtomicWriteFault::RebindDestinationAfterRename { sentinel } = &fault {
                     rebind_name_to_sentinel_for_test(&self.directory, &name_c, sentinel)?;
                 }
@@ -809,6 +820,7 @@ impl ReservedOutputFile {
         }
     }
 
+    #[cfg(unix)]
     fn verify_held_file(&self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -1567,7 +1579,7 @@ fn restore_reserved_leaf(
     slot.verify_path_identity()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 fn rebind_name_to_sentinel_for_test(parent: &File, name: &CString, sentinel: &Path) -> Result<()> {
     // SAFETY: unlinkat unlinks only the descriptor-relative name. Its original held descriptor
     // remains open, deterministically emulating a same-UID name rebind.
@@ -1739,7 +1751,9 @@ fn validate_private_file(metadata: &std::fs::Metadata, path: &Path) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     #[cfg(unix)]

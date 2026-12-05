@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+#[cfg(any(target_os = "linux", test))]
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
@@ -52,9 +53,13 @@ pub(crate) struct FrozenCodexSelectedBinding {
 /// A missing selection from a configured socket is always a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CodexRunAccountBinding {
+    // Portable launch/pricing contracts match these states; only Linux admits them.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Missing,
     /// No socket or local selection was configured when this run was admitted.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     LocalAuth,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Selected(FrozenCodexSelectedBinding),
 }
 
@@ -543,6 +548,7 @@ pub(crate) fn record_observed_claude_selection(
     frozen
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn admit_claude_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenClaudeSelectedBinding>,
@@ -570,6 +576,7 @@ pub(crate) fn claude_run_account_binding(run_id: &str) -> Option<FrozenClaudeSel
         .cloned()
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn require_carried_claude_launch_binding(
     carried: Option<&FrozenClaudeSelectedBinding>,
     cam_socket_configured: bool,
@@ -610,6 +617,7 @@ pub(crate) fn record_observed_gemini_selection(
 ///
 /// Clearing another run id cannot drop this run's evidence. Multiple reads clone the
 /// same admitted binding. Launch still copies the value onto the run/launch contract.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn admit_grok_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenGrokSelectedBinding>,
@@ -638,6 +646,7 @@ pub(crate) fn grok_run_account_binding(run_id: &str) -> Option<FrozenGrokSelecte
         .cloned()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn admit_gemini_run_account_binding(
     run_id: &str,
     frozen: Option<FrozenGeminiSelectedBinding>,
@@ -665,6 +674,7 @@ pub(crate) fn gemini_run_account_binding(run_id: &str) -> Option<FrozenGeminiSel
         .cloned()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn require_carried_gemini_launch_binding(
     carried: Option<&FrozenGeminiSelectedBinding>,
     _cam_socket_configured: bool,
@@ -728,6 +738,7 @@ pub(crate) fn cursor_run_account_binding(run_id: &str) -> Option<FrozenCursorSel
 ///
 /// A configured CAM socket with no binding for this run refuses, even if another run
 /// left evidence in ambient process state.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn require_carried_grok_launch_binding(
     carried: Option<&FrozenGrokSelectedBinding>,
     cam_socket_configured: bool,

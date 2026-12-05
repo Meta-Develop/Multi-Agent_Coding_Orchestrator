@@ -36,6 +36,11 @@ pub trait SshTransport: Send + Sync {
     fn control(&self, request: ControlTransportRequest) -> TransportCall<ControlReceipt>;
     fn collect(&self, request: CollectionTransportRequest) -> TransportCall<CollectionReceipt>;
     fn cleanup(&self, request: CleanupTransportRequest) -> TransportCall<CleanupReceipt>;
+    fn discard_stage(&self, _request: StageTransportRequest) -> TransportCall<DiscardStageReceipt> {
+        TransportCall::NotStarted(TransportNotStarted::new(
+            "transport does not support safe prelaunch stage cleanup".into(),
+        ))
+    }
 }
 
 #[derive(Debug)]

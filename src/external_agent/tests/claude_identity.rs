@@ -15,6 +15,17 @@ pub(crate) fn record_claude_completion_for_test(
     root: &Path,
     access: WorkspaceAccess,
 ) -> Result<(ExternalAgentCommand, ExternalAgentRun)> {
+    let stream = exact_claude_native_stream();
+    record_claude_completion_with_stream(root, access, stream.clone(), stream, true)
+}
+
+fn record_claude_completion_with_stream(
+    root: &Path,
+    access: WorkspaceAccess,
+    stream: Vec<u8>,
+    upstream_stream: Vec<u8>,
+    attach_witness: bool,
+) -> Result<(ExternalAgentCommand, ExternalAgentRun)> {
     create_mandatory_control_roots(root)?;
     let incoming = root.join("incoming");
     fs::create_dir(&incoming)?;
@@ -65,8 +76,7 @@ pub(crate) fn record_claude_completion_for_test(
             unreachable!("HEAD is terminated by the broker")
         })
         .map_err(anyhow::Error::msg)?;
-    let stream = exact_claude_native_stream();
-    let events = std::str::from_utf8(&stream)?
+    let events = std::str::from_utf8(&upstream_stream)?
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -153,8 +163,146 @@ pub(crate) fn record_claude_completion_for_test(
             grok_acp_parent_evidence: None,
             grok_acp_launch_schema_identity: None,
             grok_headless_schema: None,
-            claude_broker_witness: Some((&witness, &binding)),
+            claude_broker_witness: attach_witness.then_some((&witness, &binding)),
         },
     );
     Ok((command, run))
+}
+
+#[test]
+fn completion_refuses_missing_witness_malformed_tail_and_subagent_attribution() -> Result<()> {
+    for case in ["missing-witness", "malformed-tail", "subagent"] {
+        let root = tempfile::tempdir()?;
+        let wire = exact_claude_native_stream();
+        let mut stream = wire.clone();
+        if case == "malformed-tail" {
+            stream.extend_from_slice(b"\n{\"type\":");
+        } else if case == "subagent" {
+            let mut events = fixture_events(&stream)?;
+            events[4]["parent_tool_use_id"] = serde_json::json!("forbidden-child");
+            stream = encode_fixture(&events);
+        }
+        let (_, run) = record_claude_completion_with_stream(
+            root.path(),
+            WorkspaceAccess::ReadWrite,
+            stream,
+            wire,
+            case != "missing-witness",
+        )?;
+        assert!(!run.publishable, "{case}");
+        assert!(run.error.is_some(), "{case}");
+        assert!(!run.authenticated_claude_usage_complete(), "{case}");
+        assert!(run.authenticated_claude_usage().is_none(), "{case}");
+        assert_eq!(
+            run.authenticated_claude_usage_lower_bound()
+                .unwrap()
+                .total_tokens,
+            25,
+            "{case}"
+        );
+        assert_eq!(run.authenticated_claude_effort(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn completion_refuses_provider_model_mismatch_without_dropping_private_usage() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mismatch = String::from_utf8(exact_claude_native_stream())?
+        .replace(CLAUDE_MANAGED_PRIMARY_MODEL, "claude-other")
+        .into_bytes();
+    let (command, run) = record_claude_completion_with_stream(
+        root.path(),
+        WorkspaceAccess::ReadWrite,
+        mismatch.clone(),
+        mismatch,
+        true,
+    )?;
+    assert_eq!(command.model.as_deref(), Some(CLAUDE_MANAGED_PRIMARY_MODEL));
+    assert!(!run.publishable);
+    assert!(run.authenticated_claude_model().is_none());
+    assert!(!run.authenticated_claude_usage_complete());
+    assert_eq!(
+        run.authenticated_claude_usage_lower_bound()
+            .unwrap()
+            .total_tokens,
+        25
+    );
+    Ok(())
+}
+
+#[test]
+fn completion_with_no_reported_native_counters_keeps_usage_unknown() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut events = fixture_events(&exact_claude_native_stream())?;
+    events[1]["event"]["message"]["usage"] = serde_json::json!({});
+    events[2]["event"]["usage"] = serde_json::json!({});
+    let stream = encode_fixture(&events);
+    let (_, run) = record_claude_completion_with_stream(
+        root.path(),
+        WorkspaceAccess::ReadWrite,
+        stream.clone(),
+        stream,
+        true,
+    )?;
+    assert!(!run.publishable);
+    assert!(!run.authenticated_claude_usage_complete());
+    assert!(run.authenticated_claude_usage().is_none());
+    assert!(run.authenticated_claude_usage_lower_bound().is_none());
+    Ok(())
+}
+
+#[test]
+fn selected_claude_worktree_rejects_parent_sibling_and_extra_directory_grants() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let _identity = inject_admitted_claude_identity_for_test();
+    let admitted = selected_writable_claude_command(root.path())?
+        .with_worktree_writable_confinement(writable_claude_confinement());
+    assert!(admitted
+        .verified_writable_capabilities(RuntimeId::ClaudeCode)?
+        .admits_worktree_writable());
+    for widened in [
+        root.path().to_path_buf(),
+        root.path().join("sibling"),
+        admitted.cwd.join(".."),
+    ] {
+        let mut drifted = admitted.clone();
+        drifted.cwd = widened;
+        assert!(drifted
+            .verified_writable_capabilities(RuntimeId::ClaudeCode)
+            .is_err());
+    }
+    for arguments in [
+        vec!["--add-dir", ".."],
+        vec!["--agents", "{}"],
+        vec!["--tools", "Read,Glob,Grep,Edit,Write,Agent"],
+    ] {
+        let mut drifted = admitted.clone();
+        drifted
+            .runtime_adapter
+            .as_mut()
+            .unwrap()
+            .argument_template
+            .extend(arguments.into_iter().map(str::to_string));
+        assert!(drifted
+            .verified_writable_capabilities(RuntimeId::ClaudeCode)
+            .is_err());
+    }
+    Ok(())
+}
+
+fn fixture_events(stream: &[u8]) -> Result<Vec<serde_json::Value>> {
+    std::str::from_utf8(stream)?
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(anyhow::Error::from))
+        .collect()
+}
+
+fn encode_fixture(events: &[serde_json::Value]) -> Vec<u8> {
+    events
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes()
 }

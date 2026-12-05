@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+use crate::machine_global::machine_global_config_content_binding;
+#[cfg(any(target_os = "linux", test))]
+use crate::machine_global::MachineGlobalConfig;
 use crate::{
     agent::{
         self, AgentRunOptions, AgentRunReport, AgentValidationCommand, AgentWorktreeReusePolicy,
@@ -19,8 +23,7 @@ use crate::{
     live_claim::{self, LiveClock},
     llm::{FakeProvider, PromptContext, ProviderCapabilities, Redactor, RepoExcerpt, WorkProposal},
     machine_global::{
-        machine_global_config_content_binding, DestructiveTargetInput, GateOutcome,
-        MachineGlobalClaimSummary, MachineGlobalClaimToken, MachineGlobalConfig,
+        DestructiveTargetInput, GateOutcome, MachineGlobalClaimSummary, MachineGlobalClaimToken,
         MachineGlobalRetentionBinding, MachineGlobalStore, RetentionOperationId,
         RetentionOperationToken,
     },
@@ -115,6 +118,7 @@ const MAX_SUPERVISE_GOAL_FILE_BYTES: u64 = 256 * 1024;
 // Match the core supervisor reader while retaining bytes for its parser;
 // actual external execution consumes the resulting loaded plan in memory.
 const MAX_SUPERVISE_PLAN_PREFLIGHT_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EVALUATION_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVALUATION_PLAN_BYTES: u64 = 16 * 1024 * 1024;
@@ -323,10 +327,12 @@ fn resolve_supervise_machine_global_binding(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn physical_xdg_machine_global_config_path() -> Result<PathBuf> {
     crate::machine_global::repository_state_config_path()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn select_literal_machine_global_runtime_root<'a>(
     config: &'a MachineGlobalConfig,
     trusted_runtime_root: &Path,
@@ -1404,8 +1410,8 @@ enum Command {
     Sync(SyncCommand),
     /// Manage claims and recoverable retention under explicitly declared machine-global roots.
     MachineGlobal(MachineGlobalCommand),
-    /// Explicitly pair and verify owner-scoped peer trust (offline metadata only).
-    Peer(PeerCommand),
+    /// Manage explicit peer trust and query read-only host capacity on demand.
+    Peer(PeerCapacityCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
     /// Run local orchestration plans.
@@ -2207,6 +2213,14 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             print_query_report(&plan, json)
         }
         SuperviseSubcommand::Run(args) => {
+            // Bind before selection/execution can create a RunBudgetLedger;
+            // keep the guard alive across the entire supervised cascade.
+            // An explicit empty binding also prevents embedding-only ambient
+            // configuration from changing CLI admission when this flag is absent.
+            let _shared_account_binding = match args.shared_account_trust.as_deref() {
+                Some(path) => crate::shared_quota_cli::bind_operator_shared_accounts(path)?,
+                None => supervise::account_quota::bind_shared_account_routes(Vec::new())?,
+            };
             #[cfg(target_os = "linux")]
             let _ssh_binding = args
                 .ssh_trust
@@ -2515,6 +2529,9 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 None
             };
             let _deepseek_qualification = if args.qualify_deepseek_headless {
+                if runtime != supervise::SupervisorRuntime::Codex || args.parent_node.is_some() {
+                    bail!("--qualify-deepseek-headless requires a top-level --runtime codex run");
+                }
                 if resume_existing || goal_spec.is_some() || normal_document.is_some() {
                     bail!("--qualify-deepseek-headless requires a fresh explicit supervisor plan");
                 }
@@ -2586,7 +2603,7 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 supervise::require_only_runtime_binding(runtime)?;
             }
             let outcome = (|| {
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "linux"))]
                 if prepared_plan.is_some() {
                     run_before_prepared_supervisor_dispatch_hook();
                 }
@@ -2727,13 +2744,13 @@ fn read_supervise_goal_file(goal_file: &Path) -> Result<String> {
         .with_context(|| format!("failed to read goal/spec file {}", goal_file.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static BEFORE_PREPARED_SUPERVISOR_DISPATCH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn with_before_prepared_supervisor_dispatch<T>(
     hook: impl FnOnce() + 'static,
     f: impl FnOnce() -> T,
@@ -2750,7 +2767,7 @@ fn with_before_prepared_supervisor_dispatch<T>(
     f()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn run_before_prepared_supervisor_dispatch_hook() {
     let hook = BEFORE_PREPARED_SUPERVISOR_DISPATCH.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -3140,6 +3157,10 @@ fn validate_supervise_only_runtime(
 
 #[derive(Debug, Args)]
 struct RunSuperviseArgs {
+    /// Explicit owner-private shared allowance authority/routes JSON (Unix).
+    /// Dispatch units are allowance units, never tokens; omission keeps local admission.
+    #[arg(long, value_name = "FILE")]
+    shared_account_trust: Option<PathBuf>,
     /// Explicit operator trust file for candidate-only supervised SSH (Linux).
     #[arg(long)]
     ssh_trust: Option<PathBuf>,
@@ -3147,9 +3168,11 @@ struct RunSuperviseArgs {
     /// Recorded in run evidence; does not bypass account, prior, containment or publication gates.
     #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
     qualify_grok47_acp: bool,
-    /// Qualification marker only. Does not admit a writable DeepSeek launch.
-    /// `production_qualified` stays false until a live qualification passes.
-    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree"])]
+    /// Enable one bounded DeepSeek terminal Worker qualification candidate.
+    /// Requires archived intent, managed confinement, journals and settled usage.
+    /// Target release requires composed-profile and invocation-wide usage proof.
+    /// This candidate never promotes `production_qualified`.
+    #[arg(long, requires_all = ["runtime", "run_id"], conflicts_with_all = ["from_goal", "literal_goal", "allow_primary_worktree", "parent_node", "qualify_grok47_acp"])]
     qualify_deepseek_headless: bool,
     /// JSON supervisor plan file to run.
     #[arg(
@@ -6529,6 +6552,149 @@ fn decision_ref_error_in_chain(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<DecisionRefError>().is_some())
 }
 
+/// Add capacity alongside the existing registry commands without changing their
+/// storage/verification semantics or their included implementation.
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Capacity is a read-only hint, never a reservation or placement authorization. Protected, busy, stale, uncertain or unqualified hosts advertise zero. Snapshot mode is offline inspection only. Pairing and rotation require prior out-of-band identity verification; verify checks supplied public metadata, not a network handshake."
+)]
+struct PeerCapacityCommand {
+    #[arg(long, global = true, value_name = "PATH")]
+    registry: Option<PathBuf>,
+    #[arg(long, global = true, default_value = "local")]
+    owner: String,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: PeerCapacitySubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum PeerCapacitySubcommand {
+    /// Read local resources and fresh operator evidence; missing evidence means zero.
+    Capacity(PeerCapacityArgs),
+    #[command(flatten)]
+    Registry(PeerSubcommand),
+}
+
+#[derive(Debug, Args)]
+struct PeerCapacityArgs {
+    /// Filesystem whose available space is sampled. No file is written.
+    #[arg(long, default_value = ".", conflicts_with_all = ["snapshot", "ssh_target"])]
+    disk_path: PathBuf,
+    /// Explicit owner-private, host-bound activity and exact runtime/role evidence.
+    #[arg(long, conflicts_with_all = ["snapshot", "ssh_target"])]
+    evidence: Option<PathBuf>,
+    /// Evaluate a captured snapshot offline; output is labelled snapshot, not authenticated.
+    #[arg(long, conflicts_with = "ssh_target")]
+    snapshot: Option<PathBuf>,
+    /// Explicit paired/pinned target JSON. Requires --registry; never falls back locally.
+    #[arg(long, value_name = "PATH")]
+    ssh_target: Option<PathBuf>,
+    /// Bound both advertisement lifetime and accepted observation age (1-300 seconds).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=300))]
+    ttl_secs: u64,
+}
+
+impl PeerCapacityCommand {
+    fn run(self) -> Result<()> {
+        let args = match self.command {
+            PeerCapacitySubcommand::Capacity(args) => args,
+            PeerCapacitySubcommand::Registry(command) => {
+                return PeerCommand {
+                    registry: self.registry,
+                    owner: self.owner,
+                    json: self.json,
+                    command,
+                }
+                .run();
+            }
+        };
+        use crate::peer_capacity::{self, PeerCapacityQueryInput};
+        let result = (|| -> Result<()> {
+            let input = PeerCapacityQueryInput {
+                now_unix_secs: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .context("capacity clock unavailable")?
+                    .as_secs(),
+                ttl_secs: args.ttl_secs,
+            };
+            let report = if let Some(path) = args.ssh_target {
+                let registry = self
+                    .registry
+                    .context("remote capacity requires --registry; no ambient trust fallback")?;
+                let store = crate::peer_registry::PeerRegistryStore::new(registry, &self.owner)?;
+                let target = peer_capacity::read_capacity_json::<
+                    peer_capacity::PairedSshCapacityTarget,
+                >(&path)
+                .map_err(|_| {
+                    anyhow::anyhow!("invalid or unavailable bounded SSH capacity target")
+                })?;
+                peer_capacity::probe_paired_ssh_capacity(&store, &target, input).map_err(|_| {
+                    anyhow::anyhow!("paired SSH capacity probe refused; no fallback was attempted")
+                })?
+            } else if let Some(path) = args.snapshot {
+                let snapshot = peer_capacity::read_capacity_json::<
+                    peer_capacity::PeerCapacitySnapshot,
+                >(&path)
+                .map_err(|_| anyhow::anyhow!("invalid or unavailable bounded capacity snapshot"))?;
+                peer_capacity::CapacityReport::from_snapshot(snapshot, input)
+            } else {
+                peer_capacity::probe_local_capacity(
+                    &args.disk_path,
+                    args.evidence.as_deref(),
+                    input,
+                )
+            };
+            print_query_report(&report, self.json)
+        })();
+        if self.json && result.is_err() {
+            eprintln!(
+                "{}",
+                serde_json::json!({"status":"refused", "code":"capacity_probe_refused", "reason":"capacity probe unavailable, invalid or untrusted; no fallback was attempted"})
+            );
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod peer_capacity_cli_tests {
+    use super::*;
+
+    #[test]
+    fn capacity_routes_without_repository_or_pairing_for_local_probe() -> Result<()> {
+        for binary in ["maco", "mars"] {
+            let routed = route_literal_instruction_args([binary, "peer", "capacity", "--json"]);
+            let cli = Cli::try_parse_from(routed)?;
+            gate_repository_state_selection(&cli.matches, None)?;
+            assert!(matches!(
+                cli.command,
+                Command::Peer(PeerCapacityCommand {
+                    command: PeerCapacitySubcommand::Capacity(_),
+                    ..
+                })
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_refuses_ambiguous_modes_and_unbounded_lifetimes() {
+        for args in [
+            vec!["--snapshot", "snapshot.json", "--ssh-target", "target.json"],
+            vec!["--evidence", "evidence.json", "--snapshot", "snapshot.json"],
+            vec!["--ttl-secs", "0"],
+            vec!["--ttl-secs", "301"],
+            vec!["--ssh-command", "ssh host"],
+        ] {
+            assert!(
+                Cli::try_parse_from([vec!["maco", "peer", "capacity"], args].concat()).is_err()
+            );
+        }
+    }
+}
+
 include!("cli/part2.rs");
 
 mod steering_commands;
@@ -7382,6 +7548,35 @@ mod cli_integration_tests {
     ];
 
     #[test]
+    fn supervise_shared_account_trust_is_explicit_for_plan_goal_and_literal_routes() {
+        for source in [
+            vec!["plan.json"],
+            vec!["--from-goal", "goal.txt"],
+            vec!["--literal-goal", "inspect parser"],
+        ] {
+            let mut argv = vec!["maco", "supervise", "run"];
+            argv.extend(source);
+            argv.extend(LAUNCH_RETENTION);
+            assert!(supervise_run_args(&argv).shared_account_trust.is_none());
+            argv.extend(["--shared-account-trust", "operator-trust.json"]);
+            assert_eq!(
+                supervise_run_args(&argv).shared_account_trust.as_deref(),
+                Some(Path::new("operator-trust.json"))
+            );
+            argv.extend(["--shared-account-trust", "other.json"]);
+            assert!(Cli::try_parse_from(argv).is_err());
+        }
+    }
+
+    #[test]
+    fn supervise_shared_account_trust_requires_a_file_argument() {
+        let mut argv = vec!["maco", "supervise", "run", "plan.json"];
+        argv.extend(LAUNCH_RETENTION);
+        argv.push("--shared-account-trust");
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
+
+    #[test]
     fn supervise_grok47_acp_qualification_is_explicit_cli_only() {
         let mut argv = vec![
             "maco",
@@ -7399,6 +7594,24 @@ mod cli_integration_tests {
         assert!(supervise_run_args(&argv).qualify_grok47_acp);
         assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
         argv.push("--qualify-deepseek-headless");
+        assert!(Cli::try_parse_from(&argv).is_err());
+    }
+
+    #[test]
+    fn supervise_deepseek_qualification_requires_explicit_top_level_intake() {
+        let mut argv = vec![
+            "maco",
+            "supervise",
+            "run",
+            "plan.json",
+            "--runtime",
+            "codex",
+            "--run-id",
+            "qualification-01",
+        ];
+        argv.extend(LAUNCH_RETENTION);
+        assert!(!supervise_run_args(&argv).qualify_deepseek_headless);
+        argv.push("--qualify-deepseek-headless");
         assert!(supervise_run_args(&argv).qualify_deepseek_headless);
         let no_run_id: Vec<_> = argv
             .iter()
@@ -7406,6 +7619,21 @@ mod cli_integration_tests {
             .filter(|arg| !matches!(*arg, "--run-id" | "qualification-01"))
             .collect();
         assert!(Cli::try_parse_from(no_run_id).is_err());
+        let no_runtime: Vec<_> = argv
+            .iter()
+            .copied()
+            .filter(|arg| !matches!(*arg, "--runtime" | "codex"))
+            .collect();
+        assert!(Cli::try_parse_from(no_runtime).is_err());
+        for forbidden in [
+            vec!["--parent-node", "parent"],
+            vec!["--allow-primary-worktree"],
+            vec!["--qualify-grok47-acp"],
+        ] {
+            let mut invalid = argv.clone();
+            invalid.extend(forbidden);
+            assert!(Cli::try_parse_from(invalid).is_err());
+        }
     }
 
     #[test]

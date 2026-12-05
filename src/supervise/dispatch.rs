@@ -121,6 +121,12 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
                     return Err(error.into());
                 }
             }
+            if let Some(shared) = &ledger.shared_account {
+                if let Err(error) = shared.reserve(reservation.id.get(), runtime_name(runtime)) {
+                    ledger.release(reservation.id)?;
+                    return Err(error).context("shared account admission refused before dispatch");
+                }
+            }
             Ok(DispatchBudgetAdmission::Admitted(
                 DispatchBudgetReservation {
                     ledger,
