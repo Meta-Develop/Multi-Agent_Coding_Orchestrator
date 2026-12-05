@@ -8141,6 +8141,21 @@ fn run_external_agent_runtime_inner(
                 );
             }
         };
+    let staged_artifact_root =
+        match output_staging.validate_artifact_root(spec, &protected_controls) {
+            Ok(root) => root,
+            Err(error) => {
+                return failed_external_environment_run(
+                    spec,
+                    started,
+                    command_display(&resolved_program, &[]),
+                    false,
+                    EnvironmentFailureCategory::SandboxUnavailable,
+                    Some(external_sandbox_requirement(spec.invocation)),
+                    format!("failed to validate private external-agent output staging: {error:#}"),
+                );
+            }
+        };
     let mut target_spec = spec.clone();
     target_spec.output_last_message = match output_staging.path() {
         Ok(path) => path.to_path_buf(),
@@ -8155,7 +8170,7 @@ fn run_external_agent_runtime_inner(
         }
     };
     let mut target_controls = protected_controls.clone();
-    target_controls.writable_artifact_root = Some(output_staging.root_path().to_path_buf());
+    target_controls.writable_artifact_root = Some(staged_artifact_root);
     // Supervisor launches keep their Codex session state in a parent-owned home below the
     // staging root so model, effort, and usage evidence survives unit teardown. Consultants
     // stay on `--ephemeral` and the RuntimeDirectory home: they intentionally yield no rollout.
@@ -13216,6 +13231,59 @@ impl ExternalOutputStaging {
 
     fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    fn validate_artifact_root(
+        &mut self,
+        spec: &ExternalAgentCommand,
+        controls: &ProtectedWorktreeControls,
+    ) -> Result<PathBuf> {
+        match validate_staged_artifact_root_disjoint(spec, controls, self.root_path()) {
+            Ok(root) => Ok(root),
+            Err(error) => {
+                self.rollback_unused().with_context(|| {
+                    format!("failed to roll back rejected output staging: {error}")
+                })?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Roll back only the pristine allocation, before staging data or launching a target.
+    /// Bound roots use the same identity-checked empty-directory rollback as setup failures.
+    fn rollback_unused(&mut self) -> Result<()> {
+        if self.preserve_unquiescent
+            || self.worker_effective_prompt.is_some()
+            || self.codex_home.is_some()
+            || !self.shell_directories.is_empty()
+            || self.vibe.is_some()
+        {
+            bail!("cannot roll back output staging after preparation or launch");
+        }
+        self.root.verify_path_identity()?;
+        self.reservation()?.read_bounded(0)?;
+        if let Some(binding) = &self.machine_global_retention {
+            let store = self
+                .bound_store
+                .as_ref()
+                .context("bound output staging lost its reviewed-root capability")?;
+            store.revalidate_root(&binding.root_id)?;
+            self.reservation
+                .take()
+                .context("private output staging reservation was already cleaned")?
+                .remove()?;
+            store.remove_empty_reserved_direct_child_directory(
+                &binding.root_id,
+                self.bound_root_reservation
+                    .take()
+                    .context("bound output staging lost its directory reservation")?,
+            )?;
+            self.bound_store.take();
+        } else {
+            self.cleanup_inner()?;
+        }
+        self.cleanup_completed = true;
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
