@@ -74,18 +74,21 @@ pub(crate) fn registry_lock_path(metadata_path: &Path) -> PathBuf {
 }
 
 pub(crate) fn open_regular_lock_file(path: &Path, label: &str) -> Result<File> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return create_regular_lock_file(path, label);
+            create_regular_lock_file(path, label)
         }
-        Err(error) => {
-            return Err(metadata_write_error(
-                "account-metadata",
-                format!("{label} cannot be inspected ({})", error.kind()),
-            ));
-        }
-    };
+        _ => open_existing_regular_lock_file(path, label),
+    }
+}
+
+fn open_existing_regular_lock_file(path: &Path, label: &str) -> Result<File> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        metadata_write_error(
+            "account-metadata",
+            format!("{label} cannot be inspected ({})", error.kind()),
+        )
+    })?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(metadata_write_error(
             "account-metadata",
@@ -110,9 +113,15 @@ fn create_regular_lock_file(path: &Path, label: &str) -> Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options
-        .open(path)
-        .map_err(|error| lock_error(path, error))?;
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process may have created the rendezvous first. Reopen
+            // through the same non-symlink checks; never replace or truncate it.
+            return open_existing_regular_lock_file(path, label);
+        }
+        Err(error) => return Err(lock_error(path, error)),
+    };
     if !open_file_identity_matches_path(&file, path, label)? {
         return Err(metadata_write_error(
             "account-metadata",
@@ -205,6 +214,50 @@ fn lock_error(path: &Path, source: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_creator_reopens_the_same_lock_without_replacing_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("codex-model-catalog.lock");
+        let first = create_regular_lock_file(&path, "model catalog lease").unwrap();
+        fs::write(&path, b"unchanged").unwrap();
+        FileExt::try_lock_shared(&first).unwrap();
+
+        // Deterministically model both callers observing NotFound, followed by
+        // the first caller winning create_new before the second attempts it.
+        let second = create_regular_lock_file(&path, "model catalog lease").unwrap();
+        assert!(open_file_identity_matches_path(&first, &path, "first").unwrap());
+        assert!(open_file_identity_matches_path(&second, &path, "second").unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        FileExt::try_lock_shared(&second).unwrap();
+        let exclusive = open_regular_lock_file(&path, "model catalog lease").unwrap();
+        assert!(is_lock_contention(
+            &FileExt::try_lock_exclusive(&exclusive).unwrap_err()
+        ));
+        drop(first);
+        assert!(is_lock_contention(
+            &FileExt::try_lock_exclusive(&exclusive).unwrap_err()
+        ));
+        drop(second);
+        FileExt::try_lock_exclusive(&exclusive).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_creator_rejects_symlink_without_touching_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        fs::write(&target, b"unchanged").unwrap();
+        let path = temp.path().join("codex-model-catalog.lock");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(create_regular_lock_file(&path, "model catalog lease").is_err());
+        assert!(fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+    }
 
     #[test]
     fn only_native_lock_contention_maps_to_authority_busy() {
