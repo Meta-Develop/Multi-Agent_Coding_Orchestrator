@@ -6021,17 +6021,93 @@ fn validate_artifact_parent_disjoint(
             }
         }
     }
+    for hidden in &controls.control_hidden_roots {
+        let hidden = normalized_absolute_path(hidden, "hidden root")?;
+        if parent.starts_with(&hidden) || hidden.starts_with(&parent) {
+            bail!("external-agent output parent overlaps a hidden control-state root");
+        }
+    }
+    for hidden in &spec.hidden_roots {
+        let hidden = normalized_absolute_path(hidden, "hidden root")?;
+        if (parent.starts_with(&hidden) || hidden.starts_with(&parent))
+            && !is_designated_parent_auditor_incoming_parent(spec, &parent, &hidden)
+        {
+            bail!("external-agent output parent overlaps a hidden control-state root");
+        }
+    }
+    Ok(parent)
+}
+
+fn is_designated_parent_auditor_incoming_parent(
+    spec: &ExternalAgentCommand,
+    parent: &Path,
+    hidden: &Path,
+) -> bool {
+    if spec.assignment_process_launch_kind != Some(AssignmentProcessLaunchKind::ParentAuditor)
+        || spec.workspace_access != WorkspaceAccess::ReadOnly
+    {
+        return false;
+    }
+    let Ok(relative) = parent.strip_prefix(hidden) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let (
+        Some(std::path::Component::Normal(maco)),
+        Some(std::path::Component::Normal(o2)),
+        Some(std::path::Component::Normal(runs)),
+        Some(std::path::Component::Normal(run_id)),
+        Some(std::path::Component::Normal(incoming_name)),
+        None,
+    ) = (
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+    )
+    else {
+        return false;
+    };
+    if maco != OsStr::new(".maco") || o2 != OsStr::new("o2") || runs != OsStr::new("runs") {
+        return false;
+    }
+    let Some(run_id) = run_id.to_str() else {
+        return false;
+    };
+    if !crate::orchestrator::RunId::new(run_id).is_ok_and(|validated| validated.as_str() == run_id)
+        || !matches!(spec.agent_lifecycle.as_ref(), Some(lifecycle) if lifecycle.run_id == run_id)
+    {
+        return false;
+    }
+    incoming_name == OsStr::new("incoming")
+        || incoming_name
+            .to_str()
+            .and_then(|name| name.strip_prefix("incoming-assignment-"))
+            .and_then(|name| name.strip_suffix("-auditor"))
+            .is_some_and(|digits| {
+                digits.len() >= 4 && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
+fn validate_staged_artifact_root_disjoint(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+    staged_root: &Path,
+) -> Result<PathBuf> {
+    let staged = normalized_absolute_path(staged_root, "staged external-agent writable root")?;
     for hidden in spec
         .hidden_roots
         .iter()
         .chain(&controls.control_hidden_roots)
     {
         let hidden = normalized_absolute_path(hidden, "hidden root")?;
-        if parent.starts_with(&hidden) || hidden.starts_with(&parent) {
-            bail!("external-agent output parent overlaps a hidden control-state root");
+        if staged.starts_with(&hidden) || hidden.starts_with(&staged) {
+            bail!("staged external-agent writable root overlaps a hidden control-state root");
         }
     }
-    Ok(parent)
+    Ok(staged)
 }
 
 fn is_designated_maco_incoming_parent(parent: &Path, maco_root: &Path) -> bool {

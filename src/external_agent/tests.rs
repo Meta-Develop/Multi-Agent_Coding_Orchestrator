@@ -13639,6 +13639,405 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
     Ok(())
 }
 
+fn parent_auditor_hidden_output_fixture() -> Result<(tempfile::TempDir, ExternalAgentCommand)> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let workspace = temp.path().join("maco-review-lens-fixture");
+    let output =
+        repo.join(".maco/o2/runs/qual-1085-v6/incoming-assignment-0000-auditor/lens-0.json");
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        &workspace,
+        workspace.join("prompt.md"),
+        workspace.join("events.jsonl"),
+        output,
+        Duration::from_secs(1),
+    )
+    .with_workspace_access(WorkspaceAccess::ReadOnly)
+    .with_agent_lifecycle(&repo, "auditor", "qual-1085-v6", "assignment-0000-auditor")
+    .with_hidden_root(&repo)
+    .with_hidden_root(repo.join(".maco/worktrees/assignment-0000"));
+    command.assignment_process_launch_kind = Some(AssignmentProcessLaunchKind::ParentAuditor);
+    Ok((temp, command))
+}
+
+#[test]
+fn parent_auditor_hidden_incoming_requires_readonly_matching_launch_identity() -> Result<()> {
+    let (_temp, command) = parent_auditor_hidden_output_fixture()?;
+    let controls = ProtectedWorktreeControls::default();
+    let run = command.hidden_roots[0].join(".maco/o2/runs/qual-1085-v6");
+    for name in ["incoming", "incoming-assignment-0000-auditor"] {
+        let mut command = command.clone();
+        command.output_last_message = run.join(name).join("lens-0.json");
+        validate_artifact_parent_disjoint(&command, &controls)?;
+        for variant in [
+            "assignment-child",
+            "no-kind",
+            "writable",
+            "no-lifecycle",
+            "wrong-run",
+        ] {
+            let mut changed = command.clone();
+            match variant {
+                "assignment-child" => {
+                    changed.assignment_process_launch_kind =
+                        Some(AssignmentProcessLaunchKind::AssignmentChild);
+                }
+                "no-kind" => changed.assignment_process_launch_kind = None,
+                "writable" => changed.workspace_access = WorkspaceAccess::ReadWrite,
+                "no-lifecycle" => changed.agent_lifecycle = None,
+                "wrong-run" => {
+                    changed.agent_lifecycle.as_mut().unwrap().run_id = "other-run".into()
+                }
+                _ => unreachable!(),
+            }
+            let error = validate_artifact_parent_disjoint(&changed, &controls).expect_err(variant);
+            assert_eq!(
+                error.to_string(),
+                "external-agent output parent overlaps a hidden control-state root",
+                "{name}: {variant}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parent_auditor_hidden_incoming_requires_canonical_run_and_scratch_layout() -> Result<()> {
+    let (_temp, command) = parent_auditor_hidden_output_fixture()?;
+    let repo = &command.hidden_roots[0];
+    let controls = ProtectedWorktreeControls::default();
+    let run = repo.join(".maco/o2/runs/qual-1085-v6");
+    for name in [
+        "incoming",
+        "incoming-assignment-0000-auditor",
+        "incoming-assignment-12345-auditor",
+    ] {
+        let mut changed = command.clone();
+        changed.output_last_message = run.join(name).join("lens-0.json");
+        validate_artifact_parent_disjoint(&changed, &controls)?;
+    }
+    for name in [
+        "incoming-other",
+        "incoming-auditor",
+        "incoming/nested",
+        "incoming-assignment-0000-attempt-01",
+        "incoming-assignment-123-auditor",
+        "incoming-assignment-0000-auditor-extra",
+        "incoming-assignment--auditor",
+        "incoming-assignment-000a-auditor",
+        "incoming-assignment-１２３４-auditor",
+        "reports",
+        "src",
+        "incoming-assignment-0000-auditor/nested",
+    ] {
+        let mut changed = command.clone();
+        changed.output_last_message = run.join(name).join("lens-0.json");
+        assert!(
+            validate_artifact_parent_disjoint(&changed, &controls).is_err(),
+            "{name}"
+        );
+    }
+    for relative in [
+        ".maco/o2/runs/qual-1085-v6",
+        "o2/runs/qual-1085-v6/incoming-assignment-0000-auditor",
+        ".maco/consult/runs/qual-1085-v6/incoming-assignment-0000-auditor",
+        ".maco/o2/runs/qual-1085-v6/extra/incoming-assignment-0000-auditor",
+        ".maco/o2/runs/qual-1085-v6/../incoming-assignment-0000-auditor",
+        ".maco/o2/runs/qual-1085-v6/extra/incoming",
+        ".maco/o2/qual-1085-v6/incoming",
+    ] {
+        let mut changed = command.clone();
+        changed.output_last_message = repo.join(relative).join("lens-0.json");
+        assert!(
+            validate_artifact_parent_disjoint(&changed, &controls).is_err(),
+            "{relative}"
+        );
+    }
+    for run_id in ["invalid run", " qual-1085-v6 "] {
+        let mut changed = command.clone();
+        changed.agent_lifecycle.as_mut().unwrap().run_id = run_id.into();
+        changed.output_last_message = repo
+            .join(".maco/o2/runs")
+            .join(run_id)
+            .join("incoming-assignment-0000-auditor/lens-0.json");
+        assert!(
+            validate_artifact_parent_disjoint(&changed, &controls).is_err(),
+            "{run_id}"
+        );
+    }
+    let mut changed = command.clone();
+    changed
+        .hidden_roots
+        .push(required_parent(&command.output_last_message)?.to_path_buf());
+    assert!(validate_artifact_parent_disjoint(&changed, &controls).is_err());
+    Ok(())
+}
+
+#[test]
+fn parent_auditor_hidden_incoming_never_exempts_external_control_state() -> Result<()> {
+    let (_temp, command) = parent_auditor_hidden_output_fixture()?;
+    let run = command.hidden_roots[0].join(".maco/o2/runs/qual-1085-v6");
+    for name in ["incoming", "incoming-assignment-0000-auditor"] {
+        let mut command = command.clone();
+        command.output_last_message = run.join(name).join("lens-0.json");
+        let parent = required_parent(&command.output_last_message)?;
+        for hidden in [
+            &command.hidden_roots[0],
+            &parent.to_path_buf(),
+            &parent.join("nested"),
+        ] {
+            let controls = ProtectedWorktreeControls {
+                control_hidden_roots: vec![hidden.clone()],
+                ..ProtectedWorktreeControls::default()
+            };
+            let error = validate_artifact_parent_disjoint(&command, &controls).expect_err(
+                "external control-state overlap must never receive the auditor exception",
+            );
+            assert_eq!(
+                error.to_string(),
+                "external-agent output parent overlaps a hidden control-state root"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_artifact_root_rejects_all_hidden_root_overlaps() -> Result<()> {
+    let (temp, command) = parent_auditor_hidden_output_fixture()?;
+    let controls = ProtectedWorktreeControls::default();
+    let staged = temp.path().join("runtime/.maco-external-output-fixture");
+    assert_eq!(
+        validate_staged_artifact_root_disjoint(&command, &controls, &staged)?,
+        staged
+    );
+    // Even the designated incoming exception applies only to the parent destination.
+    assert!(validate_staged_artifact_root_disjoint(
+        &command,
+        &controls,
+        required_parent(&command.output_last_message)?
+    )
+    .is_err());
+    for hidden in [
+        staged.clone(),
+        staged.join("nested"),
+        temp.path().join("runtime"),
+    ] {
+        let mut changed = command.clone();
+        changed.hidden_roots.push(hidden.clone());
+        let control_state = ProtectedWorktreeControls {
+            control_hidden_roots: vec![hidden],
+            ..ProtectedWorktreeControls::default()
+        };
+        for (spec, controls) in [(&changed, &controls), (&command, &control_state)] {
+            let error = validate_staged_artifact_root_disjoint(spec, controls, &staged)
+                .expect_err("staged writable overlap must fail closed in either direction");
+            assert_eq!(
+                error.to_string(),
+                "staged external-agent writable root overlaps a hidden control-state root"
+            );
+        }
+    }
+    for invalid in [PathBuf::from("relative/staging"), staged.join("../alias")] {
+        assert!(validate_staged_artifact_root_disjoint(&command, &controls, &invalid).is_err());
+    }
+    let mut changed = command;
+    changed.hidden_roots.push(PathBuf::from("relative/hidden"));
+    assert!(validate_staged_artifact_root_disjoint(&changed, &controls, &staged).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn staged_artifact_root_reservation_fixture(
+) -> Result<(tempfile::TempDir, ExternalAgentCommand, PathBuf)> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    // The fixture root also serves as the parent of the reserved output and event log.
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
+    let workspace = temp.path().join("workspace");
+    let runtime = temp.path().join("runtime");
+    let state = temp.path().join("state");
+    for path in [&workspace, &runtime, &state] {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let config = temp.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1, "state_root": state,
+            "roots": [{"id": "runtime", "path": runtime,
+                       "protected_paths": [], "quarantine_grace_seconds": 60}]
+        }))?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        &workspace,
+        workspace.join("prompt.md"),
+        temp.path().join("events.jsonl"),
+        temp.path().join("output.json"),
+        Duration::from_secs(1),
+    );
+    command.machine_global_retention = Some(ExternalMachineGlobalRetentionBinding {
+        config,
+        root_id: "runtime".into(),
+        owner: "staging-test".into(),
+        correction_correlation_id: "staging-validation".into(),
+    });
+    Ok((temp, command, runtime))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staged_artifact_root_rejection_rolls_back_bound_and_unbound_reservations() -> Result<()> {
+    for bound in [false, true] {
+        for control_hidden in [false, true] {
+            let (_temp, mut command, runtime) = staged_artifact_root_reservation_fixture()?;
+            let mut controls = ProtectedWorktreeControls::default();
+            if control_hidden {
+                controls.control_hidden_roots.push(runtime.clone());
+            } else {
+                command.hidden_roots.push(runtime.clone());
+            }
+            for _ in 0..3 {
+                let mut staging = ExternalOutputStaging::create_under_with_retention(
+                    &runtime,
+                    &command.cwd,
+                    bound.then(|| command.machine_global_retention.clone().unwrap()),
+                )?;
+                let root = staging.root_path().to_path_buf();
+                let leaf = staging.path()?.to_path_buf();
+                let error = staging
+                    .validate_artifact_root(&command, &controls)
+                    .expect_err("hidden staging root must fail before launch");
+                assert_eq!(
+                    error.to_string(),
+                    "staged external-agent writable root overlaps a hidden control-state root"
+                );
+                assert!(staging.cleanup_completed);
+                assert!(!leaf.exists());
+                assert!(!root.exists());
+                drop(staging);
+                assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+            }
+            if bound {
+                let store = MachineGlobalStore::open_config(
+                    &command.machine_global_retention.as_ref().unwrap().config,
+                )?;
+                assert!(store.status()?.retention_operations.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemini_staged_artifact_root_rejection_allows_same_output_path_retry() -> Result<()> {
+    for control_hidden in [false, true] {
+        let (_temp, command, runtime) = staged_artifact_root_reservation_fixture()?;
+        let mut command = command.with_runtime_adapter(
+            RuntimeId::GeminiCli,
+            RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
+        );
+        assert!(command.uses_gemini_bridge());
+        let output_path = command.output_last_message.clone();
+        let mut controls = ProtectedWorktreeControls::default();
+        if control_hidden {
+            controls.control_hidden_roots.push(runtime.clone());
+        } else {
+            command.hidden_roots.push(runtime.clone());
+        }
+        for _ in 0..3 {
+            let error = gemini_bridge::prepare_output_staging_and_reservation(&command, &controls)
+                .err()
+                .context("Gemini must reject a hidden output staging root")?;
+            assert_eq!(
+                error.to_string(),
+                "staged external-agent writable root overlaps a hidden control-state root"
+            );
+            assert!(!output_path.exists());
+            assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+        }
+        command.hidden_roots.clear();
+        controls.control_hidden_roots.clear();
+        let (mut staging, reservation) =
+            gemini_bridge::prepare_output_staging_and_reservation(&command, &controls)?;
+        assert_eq!(reservation.path(), output_path);
+        assert!(output_path.exists());
+        reservation.remove()?;
+        staging.rollback_unused()?;
+        assert!(!output_path.exists());
+        assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemini_staged_artifact_root_rolls_back_when_final_output_is_reserved() -> Result<()> {
+    let (_temp, command, runtime) = staged_artifact_root_reservation_fixture()?;
+    let controls = ProtectedWorktreeControls::default();
+    let mut existing = reserve_external_output(&command.output_last_message)?;
+    existing.write_bytes_atomic(b"existing output", OUTPUT_TEE_LIMIT_BYTES)?;
+    for _ in 0..3 {
+        assert!(
+            gemini_bridge::prepare_output_staging_and_reservation(&command, &controls).is_err()
+        );
+        assert_eq!(
+            existing.read_bounded(OUTPUT_TEE_LIMIT_BYTES)?,
+            b"existing output"
+        );
+        assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+    }
+    existing.remove()?;
+    let (mut staging, reservation) =
+        gemini_bridge::prepare_output_staging_and_reservation(&command, &controls)?;
+    reservation.remove()?;
+    staging.rollback_unused()?;
+    assert!(!command.output_last_message.exists());
+    assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parent_auditor_hidden_incoming_uses_isolated_controls_and_disjoint_output_staging() -> Result<()>
+{
+    let (temp, mut command) = parent_auditor_hidden_output_fixture()?;
+    create_mandatory_control_roots(&command.cwd)?;
+    fs::create_dir_all(required_parent(&command.output_last_message)?)?;
+    let controls = protected_worktree_controls(&command)?;
+    assert_eq!(
+        controls.writable_artifact_root.as_deref(),
+        command.output_last_message.parent()
+    );
+    assert!(controls
+        .iter()
+        .any(|control| control.absolute == command.cwd.join(".maco")));
+    assert!(!controls
+        .iter()
+        .any(|control| control.absolute == command.hidden_roots[0].join(".maco")));
+    let runtime = temp.path().join("runtime");
+    fs::create_dir(&runtime)?;
+    let staging = ExternalOutputStaging::create_under(&runtime, &command.cwd)?;
+    validate_staged_artifact_root_disjoint(&command, &controls, staging.root_path())?;
+
+    // The hidden-root exception never relaxes an actual workspace .maco control.
+    command.cwd = command.hidden_roots[0].clone();
+    create_mandatory_control_roots(&command.cwd)?;
+    let error = protected_worktree_controls(&command)
+        .expect_err("workspace .maco must remain protected even for a parent auditor");
+    assert_eq!(
+        error.to_string(),
+        "external-agent output parent overlaps a protected worktree control"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn artifact_parent_allows_only_designated_maco_incoming_layouts() -> Result<()> {
