@@ -9,6 +9,7 @@
 //!   A single API message can emit several assistant wrappers with unique UUIDs.
 //! - https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
 //!   fallback blocks and usage.iterations expose model handoffs.
+//!
 //! Local Windows CLI --version is 2.1.322; --help confirms stream-json, partial
 //! messages, and the explicit --tools allowlist. It does not qualify or replace
 //! the separately pinned Linux managed executable, version 2.1.137.

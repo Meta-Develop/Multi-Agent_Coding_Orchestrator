@@ -2875,7 +2875,7 @@ pub(crate) fn collect_native_stream(bytes: &[u8], capture_truncated: bool) -> Cl
         };
         let event_type = root.get("type").and_then(Value::as_str);
         let subtype = root.get("subtype").and_then(Value::as_str);
-        if (!collector.init_seen && !(event_type == Some("system") && subtype == Some("init")))
+        if !(collector.init_seen || event_type == Some("system") && subtype == Some("init"))
             || (collector.result_seen && event_type != Some("result"))
         {
             collector.fail(ClaudeCoverageFailure::UnexpectedEventOrder);
