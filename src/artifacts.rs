@@ -3238,6 +3238,7 @@ fn scan_authenticated_finalization_markers(
                     payload,
                     control,
                     retiring,
+                    ..
                 } => {
                     if let Some(control) = control
                         .filter(|control| control.has_marker)
@@ -3368,6 +3369,7 @@ enum MarkerLocation<'a> {
         payload: Option<(&'a SafeRoot, SafeRoot)>,
         control: Option<Box<ArtifactControlLocation>>,
         retiring: Option<&'a ArtifactRetentionIntent>,
+        worktree_context: &'a mut Option<Arc<RepositoryStateContext>>,
     },
     Quarantined(SafeRoot),
 }
@@ -3381,7 +3383,7 @@ fn scan_registered_marker_locations(
     let mut payload_entries = 0;
     let mut private_entries = 0;
     for registered in registered_artifact_repositories(repository)? {
-        let context = control_context(&registered)?;
+        let mut context = control_context(&registered)?;
         for family in [
             RunArtifactFamily::Autopilot,
             RunArtifactFamily::Consult,
@@ -3512,6 +3514,7 @@ fn scan_registered_marker_locations(
                         payload,
                         control,
                         retiring,
+                        worktree_context: &mut context,
                     },
                 )?;
             }

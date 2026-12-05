@@ -82,6 +82,7 @@ fn visit_finalization_markers(
                 name,
                 payload,
                 control,
+                worktree_context,
                 ..
             } = location
             else {
@@ -147,9 +148,22 @@ fn visit_finalization_markers(
                 control
             } else {
                 let repo = reopen_bound_artifact_repository(registered)?;
-                let context =
-                    control_context(&repo, true)?.context("artifact migration context missing")?;
-                open_artifact_control_at(Arc::new(context), family, run_id, true)?
+                let context = worktree_context
+                    .as_ref()
+                    .context("artifact migration scan context missing")?;
+                let context = if context.worktree_state_path().is_some() {
+                    Arc::clone(context)
+                } else {
+                    context.revalidate()?;
+                    let established = control_context(&repo, true)?
+                        .context("artifact migration context missing")?;
+                    let established = Arc::new(established);
+                    // The scan must use the binding established by this cutover
+                    // when it visits the remaining families in this worktree.
+                    *worktree_context = Some(Arc::clone(&established));
+                    established
+                };
+                open_artifact_control_at(context, family, run_id, true)?
                     .context("cannot establish private artifact run")?
             };
             held.push(legacy.publish(control, target, *hook, &mut physical)?);
