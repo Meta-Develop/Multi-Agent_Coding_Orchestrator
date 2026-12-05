@@ -32,6 +32,7 @@ pub mod execution_replay;
 pub mod executor;
 pub mod external_agent;
 pub mod field_guide;
+pub mod first_run;
 pub mod gate_denial;
 pub mod hierarchy_ledger;
 pub(crate) mod host_storage;
