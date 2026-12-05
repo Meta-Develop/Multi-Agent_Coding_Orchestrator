@@ -1,0 +1,274 @@
+use super::*;
+use crate::supervise::*;
+
+#[cfg(unix)]
+fn fixture(
+    limit: u64,
+) -> (
+    tempfile::TempDir,
+    crate::peer_quota::authority::PeerQuotaStore,
+    SharedAccountRoute,
+) {
+    use crate::peer_quota::{authority::*, AccountQuotaState, SharedQuotaLedger};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = PeerQuotaStore::new(
+        directory.path(),
+        AuthorityIdentity {
+            authority_id: 7,
+            generation: 1,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    store
+        .provision(
+            SharedQuotaLedger::new(
+                60,
+                2,
+                BTreeMap::from([(
+                    1,
+                    AccountQuotaState::new(limit, 0, crate::budget_ledger::unix_now().unwrap()),
+                )]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let admission = CoordinatorAccountAdmission::new(
+        PeerQuotaClient::CoordinatorLocal(store.clone()),
+        1,
+        11,
+        10,
+    )
+    .unwrap();
+    (
+        directory,
+        store,
+        SharedAccountRoute {
+            runtime: "fake".into(),
+            admission,
+        },
+    )
+}
+
+fn plan() -> SupervisorPlan {
+    SupervisorPlan {
+        version: SUPERVISOR_SCHEMA_VERSION,
+        task: "shared account admission fixture".into(),
+        task_file: None,
+        max_depth: 2,
+        max_child_assignments: 1,
+        max_child_retries: 0,
+        max_gate_corrections: 0,
+        child_timeout_seconds: 10,
+        semantic_coordination: SemanticCoordinationMode::Off,
+        role_models: BTreeMap::new(),
+        model_pricing: BTreeMap::new(),
+        review_lenses: Vec::new(),
+        review_lens_correlation: Default::default(),
+        review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+        assignments: Vec::new(),
+    }
+}
+
+fn budget() -> SupervisorBudgetConfig {
+    SupervisorBudgetConfig {
+        limits: RunBudgetLimits::default(),
+        worker_live_token_limits: BTreeMap::new(),
+        role_token_reservations: BTreeMap::from([
+            (AgentRole::Worker, 1),
+            (AgentRole::Auditor, 1),
+            (AgentRole::ChildOrchestrator, 1),
+        ]),
+    }
+}
+
+fn command(path: &std::path::Path) -> ExternalAgentCommand {
+    ExternalAgentCommand::codex(
+        "never-invoke",
+        path,
+        "prompt",
+        "events",
+        "report",
+        std::time::Duration::from_secs(1),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn production_dispatch_reserves_claims_and_exhausts_same_account_after_run_restart() {
+    let (directory, store, route) = fixture(10);
+    let guard = bind_shared_account_routes(vec![route.clone()]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    drop(guard);
+    // The run captures its route once; scheduler threads do not need ambient
+    // bindings. No provider executable is launched anywhere in this fixture.
+    let path = directory.path().to_path_buf();
+    std::thread::spawn(move || {
+        let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+            &plan(),
+            &budget(),
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Fake),
+            &command(&path),
+        )
+        .unwrap() else {
+            panic!("first dispatch must be admitted")
+        };
+        held.mark_invoked_for_runtime(SupervisorRuntime::Fake)
+            .unwrap();
+        drop(held); // interruption/unknown allowance usage retains the hold
+    })
+    .join()
+    .unwrap();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let restarted = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    assert!(reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &restarted,
+        (AgentRole::Auditor, SupervisorRuntime::Fake),
+        &command(directory.path())
+    )
+    .is_err());
+    assert_eq!(restarted.report().unwrap().active_reservations, 0);
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preparation_failure_refunds_only_never_claimed_shared_reservation() {
+    let (directory, _store, route) = fixture(10);
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    for role in [
+        AgentRole::ChildOrchestrator,
+        AgentRole::Auditor,
+        AgentRole::Worker,
+    ] {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let DispatchBudgetAdmission::Admitted(held) = reserve_dispatch_budget(
+            &plan(),
+            &budget(),
+            &ledger,
+            (role, SupervisorRuntime::Fake),
+            &command(directory.path()),
+        )
+        .unwrap() else {
+            panic!("unclaimed preparation should refund prior hold")
+        };
+        drop(held);
+        assert_eq!(ledger.report().unwrap().active_reservations, 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn authority_removed_between_reservation_and_launch_prevents_invocation() {
+    let (directory, _store, route) = fixture(10);
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Fake),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("reservation")
+    };
+    let state = directory.path().join("peer-quota-authority.json");
+    std::fs::rename(&state, directory.path().join("offline.json")).unwrap();
+    assert!(held
+        .mark_invoked_for_runtime(SupervisorRuntime::Fake)
+        .is_err());
+    assert_eq!(
+        held.state,
+        DispatchBudgetReservationState::Reserved(SupervisorRuntime::Fake)
+    );
+    drop(held);
+    assert!(
+        !state.exists(),
+        "dispatch must not create a replacement authority"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_change_or_replayed_claim_cannot_bypass_original_account_hold() {
+    let (_directory, _store, route) = fixture(20);
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let dispatch = capture().unwrap().unwrap();
+    dispatch.reserve(1, "fake").unwrap();
+    assert_eq!(
+        dispatch.claim(1, "codex"),
+        Err(PeerQuotaError::ReservationConflict)
+    );
+    dispatch.claim(1, "fake").unwrap();
+    assert_eq!(
+        dispatch.claim(1, "fake"),
+        Err(PeerQuotaError::AlreadyClaimed)
+    );
+    assert_eq!(
+        dispatch.claim(1, "codex"),
+        Err(PeerQuotaError::ReservationConflict)
+    );
+    dispatch.finish(1);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_runtime_routes_share_the_same_entitlement_and_cannot_refill_each_other() {
+    let (directory, _store, route) = fixture(10);
+    let second = SharedAccountRoute {
+        runtime: "codex".into(),
+        ..route.clone()
+    };
+    let _guard = bind_shared_account_routes(vec![route, second]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let DispatchBudgetAdmission::Admitted(mut first) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Fake),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("first reservation")
+    };
+    first
+        .mark_invoked_for_runtime(SupervisorRuntime::Fake)
+        .unwrap();
+    assert!(reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path())
+    )
+    .is_err());
+}
+
+#[test]
+fn unconfigured_dispatch_keeps_existing_local_admission() {
+    let _guard = bind_shared_account_routes(Vec::new()).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    assert!(ledger.shared_account.is_none());
+    let directory = tempfile::tempdir().unwrap();
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Fake),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("existing local admission")
+    };
+    held.mark_invoked_for_runtime(SupervisorRuntime::Fake)
+        .unwrap();
+}

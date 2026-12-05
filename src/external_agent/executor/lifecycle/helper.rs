@@ -4,7 +4,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             process::{CommandExt, ExitStatusExt},
         },
     },
@@ -13,6 +13,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+#[path = "capacity_tests.rs"]
+mod capacity_tests;
 
 /// Internal fixed subcommands, intercepted before the ordinary CLI/router.
 pub fn maybe_run_helper() -> std::io::Result<bool> {
@@ -50,6 +54,14 @@ fn private_dir(path: &Path) -> Result<()> {
         bail!("helper directory must be canonical without symlinks");
     }
     Ok(())
+}
+
+fn entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn create_dir(path: &Path) -> Result<()> {
@@ -98,9 +110,13 @@ fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
 }
 
 fn serve(root: &Path, host: &str) -> Result<()> {
+    let request: Request = read_frame(&mut std::io::stdin().lock(), MAX_FRAME)?;
+    serve_request(root, host, request, &mut std::io::stdout().lock())
+}
+
+fn serve_request(root: &Path, host: &str, request: Request, writer: &mut impl Write) -> Result<()> {
     private_dir(root)?;
     HostId::new(host)?;
-    let request: Request = read_frame(&mut std::io::stdin().lock(), MAX_FRAME)?;
     if request.target().host_id.as_str() != host
         || request.target().root.as_str() != root.to_string_lossy()
     {
@@ -110,6 +126,15 @@ fn serve(root: &Path, host: &str) -> Result<()> {
         != fs::canonicalize(std::env::current_exe()?)?
     {
         bail!("helper executable binding mismatch");
+    }
+    // A capacity query must never open/create a lifecycle lock or workspace.
+    // The exact same host/root/helper bindings above still apply.
+    if let Request::Capacity(request) = request {
+        return write_frame(
+            writer,
+            &capacity_reply(request)?,
+            crate::peer_capacity::MAX_CAPACITY_BYTES as u64,
+        );
     }
     let lock = OpenOptions::new()
         .create(true)
@@ -124,14 +149,16 @@ fn serve(root: &Path, host: &str) -> Result<()> {
         return Err(std::io::Error::last_os_error().into());
     }
     let reply = dispatch(root, request)?;
-    write_frame(&mut std::io::stdout().lock(), &reply, MAX_FRAME)
+    write_frame(writer, &reply, MAX_FRAME)
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 enum Reply {
+    Capacity(crate::peer_capacity::CapacityReport),
     Stage(StageTransportReceipt),
+    DiscardStage(DiscardStageReceipt),
     Launch(LaunchReceipt),
     Status(StatusReceipt),
     Wait(WaitReceipt),
@@ -140,8 +167,43 @@ enum Reply {
     Cleanup(CleanupReceipt),
 }
 
+fn capacity_reply(request: CapacityRequest) -> Result<Reply> {
+    use crate::peer_capacity::{
+        probe_local_capacity, PeerCapacityQueryInput, MAX_CAPACITY_TTL_SECS,
+    };
+    request
+        .observations
+        .validate()
+        .map_err(|_| anyhow::anyhow!("invalid capacity observations"))?;
+    if request.ttl_secs == 0 || request.ttl_secs > MAX_CAPACITY_TTL_SECS {
+        bail!("invalid capacity query lifetime");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    // probe_local_capacity explicitly uses LocalHostProbe and rereads private
+    // evidence. No evidence means zero; counters alone never establish idle.
+    let report = probe_local_capacity(
+        Path::new(&request.observations.remote_disk_path),
+        request
+            .observations
+            .remote_evidence_file
+            .as_deref()
+            .map(Path::new),
+        PeerCapacityQueryInput {
+            now_unix_secs: now,
+            ttl_secs: request.ttl_secs,
+        },
+    );
+    if report.host_name.as_deref() != Some(request.observations.expected_host_name.as_str()) {
+        bail!("capacity host identity mismatch");
+    }
+    Ok(Reply::Capacity(report))
+}
+
 fn dispatch(root: &Path, request: Request) -> Result<Reply> {
     match request {
+        Request::Capacity(_) => bail!("capacity queries must bypass lifecycle mutation"),
         Request::Stage(request) => {
             let stage = &request.stage;
             // Reconstruct authority rather than trust deserialized cached digests.
@@ -165,89 +227,178 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             super::super::ssh::validate_manifest_launch_spec(&stage.manifest, &stage.launch_spec)?;
             let dir = root.join(stage.key.as_str());
-            if dir.exists() {
+            if entry_exists(&dir)? {
+                private_dir(&dir)?;
                 let old: StageState = read(&dir.join("stage.json"))?;
                 if old.request != request {
                     bail!("stage key collision");
                 }
                 return Ok(Reply::Stage(old.receipt));
             }
-            create_dir(&dir)?;
-            let files = dir.join("files");
-            create_dir(&files)?;
-            create_dir(&files.join("workspace"))?;
-            for entry in stage.manifest.entries() {
-                let logical = entry.path().as_str();
-                let prefix = match entry.purpose() {
-                    ManifestPurpose::WorkspaceInput => "workspace/",
-                    ManifestPurpose::Prompt | ManifestPurpose::Schema => "input/",
-                    _ => "output/",
-                };
-                if !logical.starts_with(prefix)
-                    || logical
-                        .split('/')
-                        .any(|part| part.eq_ignore_ascii_case(".git"))
+            // Reserve atomically: never acquire ownership of a collided directory.
+            let owned_root = crate::safe_state::SafeRoot::open_existing(root)?;
+            let owned = owned_root.reserve_direct_child_directory(stage.key.as_str())?;
+            let staged = (|| -> Result<Reply> {
+                let files = dir.join("files");
+                create_dir(&files)?;
+                for entry in stage.manifest.entries() {
+                    let logical = entry.path().as_str();
+                    let prefix = match entry.purpose() {
+                        ManifestPurpose::WorkspaceInput => "workspace/",
+                        ManifestPurpose::Prompt | ManifestPurpose::Schema => "input/",
+                        _ => "output/",
+                    };
+                    if !logical.starts_with(prefix)
+                        || logical
+                            .split('/')
+                            .any(|part| part.eq_ignore_ascii_case(".git"))
+                    {
+                        bail!(
+                            "manifest path is outside its namespace or uses reserved Git metadata"
+                        );
+                    }
+                    let path = files.join(logical);
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(path.parent().context("manifest parent")?)?;
+                    if let Some(bytes) = entry.input_bytes() {
+                        let mut file = OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .mode(0o600)
+                            .open(path)?;
+                        file.write_all(bytes)?;
+                        file.sync_all()?;
+                    }
+                }
+                if let Some(bundle) = stage
+                    .manifest
+                    .entries()
+                    .iter()
+                    .find(|entry| entry.path().as_str() == super::repository::BUNDLE_PATH)
                 {
-                    bail!("manifest path is outside its namespace or uses reserved Git metadata");
+                    if stage
+                        .manifest
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.purpose() == ManifestPurpose::WorkspaceInput)
+                    {
+                        bail!("repository bundle cannot be mixed with loose workspace inputs");
+                    }
+                    let repo = git2::Repository::init(&files)?;
+                    let base = super::repository::fetch_bundle(
+                        &repo,
+                        bundle
+                            .input_bytes()
+                            .context("repository bundle must be an input")?,
+                    )?;
+                    let tree = repo.find_commit(base)?.tree()?;
+                    super::repository::materialize(&repo, &tree, &files)?;
+                    let mut index = repo.index()?;
+                    index.read_tree(&tree)?;
+                    index.write()?;
+                } else {
+                    // Only workspace inputs enter the baseline. Prompt/schema/output are separate.
+                    let repo = git2::Repository::init(&files)?;
+                    let mut index = repo.index()?;
+                    for entry in stage
+                        .manifest
+                        .entries()
+                        .iter()
+                        .filter(|e| e.purpose() == ManifestPurpose::WorkspaceInput)
+                    {
+                        index.add_path(Path::new(entry.path().as_str()))?;
+                    }
+                    index.write()?;
+                    let tree_id = index.write_tree()?;
+                    let tree = repo.find_tree(tree_id)?;
+                    let signature = git2::Signature::new(
+                        "maco lifecycle",
+                        "lifecycle@invalid",
+                        &git2::Time::new(0, 0),
+                    )?;
+                    repo.commit(
+                        Some("HEAD"),
+                        &signature,
+                        &signature,
+                        "staged inputs",
+                        &tree,
+                        &[],
+                    )?;
                 }
-                let path = files.join(logical);
-                fs::create_dir_all(path.parent().context("manifest parent")?)?;
-                if let Some(bytes) = entry.input_bytes() {
-                    let mut file = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(path)?;
-                    file.write_all(bytes)?;
-                    file.sync_all()?;
+                create_dir(&files.join("workspace"))?;
+                let receipt = StageTransportReceipt::from_wire(
+                    EXECUTOR_PROTOCOL_VERSION,
+                    stage.key.clone(),
+                    stage.identity.clone(),
+                    stage.manifest.digest().clone(),
+                    SessionId::new(stage.key.as_str())?,
+                    WorkspaceId::new(stage.key.as_str())?,
+                );
+                atomic(
+                    &dir.join("stage.json"),
+                    &StageState {
+                        request: request.clone(),
+                        receipt: receipt.clone(),
+                    },
+                )?;
+                Ok(Reply::Stage(receipt))
+            })();
+            if staged.is_err() {
+                // Stage has no launch effect. Only this reserved inode is removable.
+                if let Err(cleanup) = crate::safe_state::remove_direct_child_tree(
+                    &owned_root,
+                    stage.key.as_str(),
+                    Some(owned.identity()),
+                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                ) {
+                    return Err(staged
+                        .err()
+                        .context("stage failure")?
+                        .context(format!("owned partial-stage cleanup refused: {cleanup:#}")));
                 }
             }
-            // Only workspace inputs enter the baseline. Prompt/schema/output are separate.
-            let repo = git2::Repository::init(&files)?;
-            let mut index = repo.index()?;
-            for entry in stage
-                .manifest
-                .entries()
-                .iter()
-                .filter(|e| e.purpose() == ManifestPurpose::WorkspaceInput)
-            {
-                index.add_path(Path::new(entry.path().as_str()))?;
+            staged
+        }
+        Request::DiscardStage(request) => {
+            let key = request.stage.key();
+            let dir = root.join(key.as_str());
+            let receipt = DiscardStageReceipt {
+                protocol_version: EXECUTOR_PROTOCOL_VERSION,
+                stage_key: key.clone(),
+                identity: request.stage.identity().clone(),
+                workspace_removed: true,
+            };
+            if !entry_exists(&dir)? {
+                return Ok(Reply::DiscardStage(receipt));
             }
-            index.write()?;
-            let tree_id = index.write_tree()?;
-            let tree = repo.find_tree(tree_id)?;
-            let signature = git2::Signature::new(
-                "maco lifecycle",
-                "lifecycle@invalid",
-                &git2::Time::new(0, 0),
-            )?;
-            repo.commit(
-                Some("HEAD"),
-                &signature,
-                &signature,
-                "staged inputs",
-                &tree,
-                &[],
-            )?;
-            let receipt = StageTransportReceipt::from_wire(
-                EXECUTOR_PROTOCOL_VERSION,
-                stage.key.clone(),
-                stage.identity.clone(),
-                stage.manifest.digest().clone(),
-                SessionId::new(stage.key.as_str())?,
-                WorkspaceId::new(stage.key.as_str())?,
-            );
-            atomic(
-                &dir.join("stage.json"),
-                &StageState {
-                    request,
-                    receipt: receipt.clone(),
-                },
-            )?;
-            Ok(Reply::Stage(receipt))
+            private_dir(&dir)?;
+            let state: StageState = read(&dir.join("stage.json"))?;
+            if state.request != request || entry_exists(&dir.join("launch-intent.json"))? {
+                bail!("stage cleanup refuses mismatched or possibly launched assignment");
+            }
+            // Keep the tombstone even if removal loses its reply. Launch checks
+            // this intent before spawning, under the same helper lock.
+            atomic(&dir.join("discard-stage.json"), &receipt)?;
+            let files = dir.join("files");
+            if entry_exists(&files)? {
+                let owned_root = crate::safe_state::SafeRoot::open_existing(&dir)?;
+                let identity = crate::safe_state::identity_for_path(&files)?;
+                crate::safe_state::remove_direct_child_tree(
+                    &owned_root,
+                    "files",
+                    Some(&identity),
+                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                )?;
+            }
+            Ok(Reply::DiscardStage(receipt))
         }
         Request::Launch(request) => {
             let dir = session(root, request.submitted.session_id())?;
+            if entry_exists(&dir.join("discard-stage.json"))? {
+                bail!("cancelled stage cannot be launched");
+            }
             let state: StageState = read(&dir.join("stage.json"))?;
             let expected = submitted(&state);
             if request.submitted != expected
@@ -394,7 +545,8 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 .pathspec("workspace")
                 .include_untracked(true)
                 .recurse_untracked_dirs(true)
-                .show_untracked_content(true);
+                .show_untracked_content(true)
+                .show_binary(true);
             let diff = repo.diff_tree_to_workdir_with_index(
                 Some(&repo.head()?.peel_to_tree()?),
                 Some(&mut options),
@@ -478,9 +630,15 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             );
             atomic(&dir.join("cleanup-intent.json"), &receipt)?;
             let files = dir.join("files");
-            if files.exists() {
-                private_dir(&files)?;
-                fs::remove_dir_all(files)?;
+            if entry_exists(&files)? {
+                let owned_root = crate::safe_state::SafeRoot::open_existing(&dir)?;
+                let identity = crate::safe_state::identity_for_path(&files)?;
+                crate::safe_state::remove_direct_child_tree(
+                    &owned_root,
+                    "files",
+                    Some(&identity),
+                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                )?;
             }
             atomic(&dir.join("cleanup.json"), &receipt)?;
             // Keep bounded receipts and the identity tombstone for exact-key reconciliation.
@@ -692,6 +850,7 @@ fn runner(dir: &Path) -> Result<()> {
         PathBuf::from(&args[0])
     };
     let profile = StrictOfflineWorkspaceProfile::read_write(files.join("workspace"))
+        .with_visible_read_only_root(files.join(".git"))
         .with_visible_read_only_root(files.join("input"))
         .with_writable_artifact_root(files.join("output"));
     let profile = if program.is_absolute() {
@@ -778,6 +937,173 @@ fn runner(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod bound_tests {
     use super::*;
+
+    fn private_tempdir() -> Result<tempfile::TempDir> {
+        Ok(tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+
+    fn stage_fixture(root: &Path, bundle: Vec<u8>) -> Result<StageTransportRequest> {
+        let target = serde_json::from_value(serde_json::json!({
+            "host_id":"offline-peer", "endpoint":"offline.invalid", "port":22,
+            "user":"runner", "root":root, "helper":"/usr/bin/offline-unused",
+        }))?;
+        let prompt = LogicalPath::new("input/prompt")?;
+        Ok(StageTransportRequest {
+            target,
+            stage: StageRequest::new(
+                AssignmentIdentity::new(
+                    HostId::new("offline-peer")?,
+                    RunId::new("offline-run")?,
+                    AssignmentId::new("offline-assignment")?,
+                    Nonce::new("offline-attempt")?,
+                ),
+                InputManifest::new(vec![
+                    ManifestEntry::input_file(
+                        prompt.clone(),
+                        ManifestPurpose::Prompt,
+                        b"edit".to_vec(),
+                    )?,
+                    ManifestEntry::input_file(
+                        LogicalPath::new(super::super::repository::BUNDLE_PATH)?,
+                        ManifestPurpose::Schema,
+                        bundle,
+                    )?,
+                ])?,
+                LaunchSpec::new(
+                    TypedArgv::new(vec![
+                        TypedArg::Literal(BoundedLiteral::new("offline-unused")?),
+                        TypedArg::FinalStdinMarker,
+                    ])?,
+                    prompt,
+                    BoundedMillis::new(1000)?,
+                ),
+                OutputPolicy::new(4096, 8, vec![LogicalPath::new("workspace")?], vec![], 1024)?,
+            )?,
+        })
+    }
+
+    fn source_bundle() -> Result<Vec<u8>> {
+        let temp = tempfile::tempdir()?;
+        let repo = git2::Repository::init(temp.path())?;
+        fs::write(temp.path().join("a.txt"), b"pinned\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("a.txt"))?;
+        index.write()?;
+        super::super::repository::snapshot_bundle(temp.path())
+    }
+
+    #[test]
+    fn loose_workspace_stage_is_private_and_idempotent() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut request = stage_fixture(&root, Vec::new())?;
+        request.stage = StageRequest::new(
+            request.stage.identity().clone(),
+            InputManifest::new(vec![
+                ManifestEntry::input_file(
+                    LogicalPath::new("input/prompt")?,
+                    ManifestPurpose::Prompt,
+                    b"edit".to_vec(),
+                )?,
+                ManifestEntry::input_file(
+                    LogicalPath::new("workspace/nested/a.txt")?,
+                    ManifestPurpose::WorkspaceInput,
+                    b"pinned\n".to_vec(),
+                )?,
+            ])?,
+            request.stage.launch_spec().clone(),
+            request.stage.collection.policy().clone(),
+        )?;
+        let Reply::Stage(receipt) = dispatch(&root, Request::Stage(request.clone()))? else {
+            bail!("expected stage receipt");
+        };
+        let files = root.join(request.stage.key().as_str()).join("files");
+        for directory in ["input", "workspace", "workspace/nested"] {
+            assert_eq!(fs::metadata(files.join(directory))?.mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read(files.join("workspace/nested/a.txt"))?, b"pinned\n");
+        let repo = git2::Repository::open(&files)?;
+        let tree = repo.head()?.peel_to_tree()?;
+        assert!(tree.get_path(Path::new("workspace/nested/a.txt")).is_ok());
+        assert!(tree.get_path(Path::new("input/prompt")).is_err());
+        let Reply::Stage(replayed) = dispatch(&root, Request::Stage(request))? else {
+            bail!("expected replayed stage receipt");
+        };
+        assert_eq!(receipt, replayed);
+        Ok(())
+    }
+
+    #[test]
+    fn bundle_stage_discard_round_trip_is_private_and_idempotent() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let request = stage_fixture(&root, source_bundle()?)?;
+        let key = request.stage.key().as_str().to_string();
+        assert!(matches!(
+            dispatch(&root, Request::Stage(request.clone()))?,
+            Reply::Stage(_)
+        ));
+        let dir = root.join(&key);
+        assert_eq!(fs::metadata(&dir)?.mode() & 0o777, 0o700);
+        assert_eq!(fs::read(dir.join("files/workspace/a.txt"))?, b"pinned\n");
+        assert!(!dir.join("files/.git/objects/info/alternates").exists());
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let launch = LaunchTransportRequest {
+            target: request.target.clone(),
+            submitted: submitted(&state),
+            argv: request.stage.launch_spec().argv().clone(),
+            stdin: request.stage.launch_spec().stdin().clone(),
+            deadline: request.stage.launch_spec().deadline(),
+        };
+        for _ in 0..2 {
+            let Reply::DiscardStage(receipt) =
+                dispatch(&root, Request::DiscardStage(request.clone()))?
+            else {
+                bail!("expected stage cleanup receipt");
+            };
+            assert!(receipt.workspace_removed);
+            assert_eq!(receipt.identity.host_id().as_str(), "offline-peer");
+            assert!(!dir.join("files").exists());
+        }
+        assert!(
+            dispatch(&root, Request::Launch(launch)).is_err(),
+            "tombstone must prohibit later launch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_stage_failure_cleans_only_owned_directory_and_preserves_collisions() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let request = stage_fixture(&root, b"invalid bundle".to_vec())?;
+        let dir = root.join(request.stage.key().as_str());
+        assert!(dispatch(&root, Request::Stage(request.clone())).is_err());
+        assert!(!dir.exists(), "owned partial stage must be removed");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("unrelated"), b"keep")?;
+        assert!(dispatch(&root, Request::Stage(request)).is_err());
+        assert_eq!(fs::read(dir.join("unrelated"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_refuses_lost_launch_intent_and_mismatched_assignment() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let request = stage_fixture(&root, source_bundle()?)?;
+        dispatch(&root, Request::Stage(request.clone()))?;
+        let dir = root.join(request.stage.key().as_str());
+        // A durable launch intent without a reply is uncertain custody, even
+        // with no PID/terminal receipt. Never remove this workspace.
+        fs::write(dir.join("launch-intent.json"), b"unresolved launch")?;
+        assert!(dispatch(&root, Request::DiscardStage(request)).is_err());
+        assert_eq!(fs::read(dir.join("files/workspace/a.txt"))?, b"pinned\n");
+        Ok(())
+    }
+
     #[test]
     fn oversized_patch_line_does_not_grow_buffer() {
         let mut patch = b"keep".to_vec();

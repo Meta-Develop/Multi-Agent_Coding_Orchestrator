@@ -448,6 +448,7 @@ mod vibe_worker;
 #[path = "supervise/vibe_worker_tests.rs"]
 mod vibe_worker_tests;
 
+pub mod account_quota;
 mod dispatch;
 pub(crate) mod operator_pricing;
 mod pricing_provenance;

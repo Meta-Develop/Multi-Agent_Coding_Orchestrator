@@ -15,6 +15,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod authority;
+
 /// Fixed, credential-free failures. Messages describe the recovery action and
 /// never echo a request, serialized input, or transport error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -46,6 +48,12 @@ pub enum PeerQuotaError {
     SettlementConflict,
     #[error("usage arithmetic overflow; reconcile authoritative account accounting")]
     ArithmeticOverflow,
+    #[error("shared quota authority identity changed; restore the explicitly trusted coordinator binding")]
+    AuthorityMismatch,
+    #[error("reservation was already claimed; recover its dispatch instead of launching it again")]
+    AlreadyClaimed,
+    #[error("shared quota storage is unsupported on this platform")]
+    UnsupportedPlatform,
 }
 
 /// Units are integers in a single coordinator-configured accounting unit and
@@ -174,6 +182,35 @@ impl SharedQuotaLedger {
         self.accounts.get(&account_id)
     }
 
+    /// Refresh a window from a trusted, account-wide observation. Refreshes can
+    /// only tighten the ceiling and increase accounted usage; they never mint
+    /// capacity, discard uncertain work, or silently roll to another window.
+    /// Provisioning a new window requires an explicit administrative migration.
+    pub fn reconcile_account(
+        &mut self,
+        account_id: u64,
+        quota_limit: u64,
+        observed_used_units: u64,
+        observed_at_secs: u64,
+    ) -> Result<(), PeerQuotaError> {
+        self.validate()?;
+        let state = self
+            .accounts
+            .get_mut(&account_id)
+            .ok_or(PeerQuotaError::AccountUnknown)?;
+        if observed_at_secs <= state.observed_at_secs || observed_at_secs < state.updated_at_secs {
+            return Err(PeerQuotaError::ClockSkew);
+        }
+        let used = state.used_units.max(observed_used_units);
+        used.checked_add(state.reserved_units()?)
+            .ok_or(PeerQuotaError::ArithmeticOverflow)?;
+        state.quota_limit = state.quota_limit.min(quota_limit);
+        state.used_units = used;
+        state.observed_at_secs = observed_at_secs;
+        state.updated_at_secs = observed_at_secs;
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), PeerQuotaError> {
         if self.max_staleness_secs == 0 || self.max_clock_skew_secs > self.max_staleness_secs {
             return Err(PeerQuotaError::LedgerCorrupt);
@@ -212,7 +249,6 @@ impl SharedQuotaLedger {
                     || receipt.reserved_units == 0
                     || receipt.combined_used_units < settlement.actual_units
                     || receipt.combined_used_units > state.used_units
-                    || receipt.settled_at_secs < state.observed_at_secs
                     || receipt.settled_at_secs > state.updated_at_secs
                     || receipt
                         .combined_used_units

@@ -2,6 +2,7 @@
 mod client;
 mod helper;
 mod process;
+pub(crate) mod repository;
 mod trust;
 
 pub use client::LifecycleSshClient;
@@ -26,7 +27,9 @@ const WORK_CHUNK_BYTES: usize = 16 * 1024;
     deny_unknown_fields
 )]
 enum Request {
+    Capacity(CapacityRequest),
     Stage(StageTransportRequest),
+    DiscardStage(StageTransportRequest),
     Launch(LaunchTransportRequest),
     Status(StatusTransportRequest),
     Wait(WaitTransportRequest),
@@ -35,10 +38,20 @@ enum Request {
     Cleanup(CleanupTransportRequest),
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityRequest {
+    target: SshTargetConfig,
+    observations: crate::peer_capacity::LifecycleCapacityProbeConfig,
+    ttl_secs: u64,
+}
+
 impl Request {
     fn target(&self) -> &SshTargetConfig {
         match self {
+            Self::Capacity(r) => &r.target,
             Self::Stage(r) => &r.target,
+            Self::DiscardStage(r) => &r.target,
             Self::Launch(r) => &r.target,
             Self::Status(r) => &r.target,
             Self::Wait(r) => &r.target,

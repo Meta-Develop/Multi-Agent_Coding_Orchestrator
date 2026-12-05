@@ -628,12 +628,15 @@ pub(super) enum BudgetError {
     QuotaPoolUnavailable(String),
     #[error("failed to create a unique run-budget ledger session: {0}")]
     SessionIdentityUnavailable(String),
+    #[error("shared-account quota configuration or authority is unavailable: {0}")]
+    SharedAccountUnavailable(crate::peer_quota::PeerQuotaError),
 }
 
 pub(super) type Result<T> = std::result::Result<T, BudgetError>;
 
 #[derive(Debug, Clone)]
 pub(super) struct RunBudgetLedger {
+    pub(crate) shared_account: Option<crate::supervise::account_quota::SharedAccountDispatch>,
     pub(super) operator_pricing: Option<crate::supervise::operator_pricing::RunPricing>,
     limits: RunBudgetLimits,
     max_duration_seconds: Option<u64>,
@@ -848,6 +851,8 @@ impl RunBudgetLedger {
                 },
             });
         let mut ledger = Self {
+            shared_account: crate::supervise::account_quota::capture()
+                .map_err(BudgetError::SharedAccountUnavailable)?,
             operator_pricing: None,
             limits,
             max_duration_seconds,

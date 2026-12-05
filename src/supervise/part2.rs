@@ -251,6 +251,11 @@ impl DispatchBudgetReservation<'_> {
                 self.reservation.role.as_str()
             );
         }
+        if let Some(shared) = &self.ledger.shared_account {
+            shared
+                .claim(self.reservation.id.get(), runtime_name(launch_runtime))
+                .context("shared account dispatch claim refused before provider invocation")?;
+        }
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
@@ -557,6 +562,9 @@ impl DispatchBudgetReservation<'_> {
 
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
+        if let Some(shared) = &self.ledger.shared_account {
+            shared.finish(self.reservation.id.get());
+        }
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {
                 self.ledger.release(self.reservation.id).map(|_| ())

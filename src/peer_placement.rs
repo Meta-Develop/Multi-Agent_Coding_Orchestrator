@@ -9,7 +9,7 @@
 
 use crate::external_agent::executor::ExecutorSelection;
 use crate::supervise::RoleCategory;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A task must name its peer explicitly. There is no automatic peer scheduling.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -226,6 +226,83 @@ pub struct PlacementClock {
     pub max_qualification_age: u64,
 }
 
+/// Coordinator-authored facts loaded only from the private operator trust
+/// capability. Never deserialize this from a plan or from remote stdout.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorPeerAdmission {
+    pub host_key: String,
+    pub key_generation: u64,
+    pub advertised_at: u64,
+    pub expires_at: u64,
+    pub effective_capacity: u32,
+    pub runtimes: Vec<String>,
+    pub role_categories: Vec<RoleCategory>,
+    pub qualifications: Vec<OperatorPeerQualification>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorPeerQualification {
+    pub runtime: String,
+    pub role_category: RoleCategory,
+    pub qualified_at: u64,
+    pub expires_at: u64,
+}
+
+impl OperatorPeerAdmission {
+    /// Freshness is coordinator policy, not a peer-controlled age tolerance.
+    pub fn select(
+        &self,
+        peer_id: &str,
+        runtime: &str,
+        role: RoleCategory,
+        now: u64,
+    ) -> Result<SelectedPeer, PlacementRefusal> {
+        let public = crate::peer_registry::SshPublicKey::parse(&self.host_key)
+            .map_err(|_| PlacementRefusal::NoEligiblePeer)?;
+        let key = PeerKeyIdentity::new(public.fingerprint().into(), self.key_generation)?;
+        let candidates = [PeerPlacementCandidate {
+            peer_id: peer_id.into(),
+            paired: true,
+            verified_fingerprint: Some(key.clone()),
+            advertisement: Some(PeerCapacityAdvertisement {
+                authenticated: true,
+                key,
+                advertised_at: self.advertised_at,
+                expires_at: self.expires_at,
+                effective_capacity: self.effective_capacity,
+                runtimes: self.runtimes.clone(),
+                role_categories: self.role_categories.clone(),
+            }),
+        }];
+        let qualifications = self
+            .qualifications
+            .iter()
+            .map(|q| CoordinatorPeerQualification {
+                peer_id: peer_id.into(),
+                runtime: q.runtime.clone(),
+                role_category: q.role_category,
+                verified: true,
+                qualified_at: q.qualified_at,
+                expires_at: q.expires_at,
+            })
+            .collect::<Vec<_>>();
+        select_named_peer(
+            peer_id,
+            runtime,
+            role,
+            &candidates,
+            &qualifications,
+            PlacementClock {
+                now,
+                max_advertisement_age: 30,
+                max_qualification_age: 3600,
+            },
+        )
+    }
+}
+
 /// Select only the named peer. An ineligible or ambiguous target is an error,
 /// even when other peers have capacity. No caller should interpret an error as
 /// permission to reroute the assignment.
@@ -239,18 +316,37 @@ pub fn select_peer_for_assignment(
     let PlacementMode::ExplicitPeer { peer_id } = &assignment.mode else {
         return Ok(PlacementSelection::LocalDefault);
     };
+    select_named_peer(
+        peer_id,
+        &assignment.required_runtime,
+        assignment.required_role,
+        candidates,
+        qualifications,
+        clock,
+    )
+    .map(PlacementSelection::ExplicitPeer)
+}
+
+fn select_named_peer(
+    peer_id: &str,
+    runtime: &str,
+    role: RoleCategory,
+    candidates: &[PeerPlacementCandidate],
+    qualifications: &[CoordinatorPeerQualification],
+    clock: PlacementClock,
+) -> Result<SelectedPeer, PlacementRefusal> {
     if !valid_opaque_id(peer_id) {
         return Err(PlacementRefusal::InvalidReceiptIdentity);
     }
-    let mut matches = candidates.iter().filter(|peer| &peer.peer_id == peer_id);
+    let mut matches = candidates.iter().filter(|peer| peer.peer_id == peer_id);
     let peer = matches.next().ok_or(PlacementRefusal::NoEligiblePeer)?;
-    if matches.next().is_some() || !peer.paired || assignment.required_runtime.trim().is_empty() {
+    if matches.next().is_some() || !peer.paired || runtime.trim().is_empty() {
         return Err(PlacementRefusal::NoEligiblePeer);
     }
     if !qualifications.iter().any(|qualification| {
-        &qualification.peer_id == peer_id
-            && qualification.runtime == assignment.required_runtime
-            && qualification.role_category == assignment.required_role
+        qualification.peer_id == peer_id
+            && qualification.runtime == runtime
+            && qualification.role_category == role
             && qualification.is_valid_at(clock.now, clock.max_qualification_age)
     }) {
         return Err(PlacementRefusal::NoEligiblePeer);
@@ -272,17 +368,16 @@ pub fn select_peer_for_assignment(
         || advertisement.expires_at <= clock.now
         || !advertisement
             .runtimes
-            .contains(&assignment.required_runtime)
-        || !advertisement
-            .role_categories
-            .contains(&assignment.required_role)
+            .iter()
+            .any(|candidate| candidate == runtime)
+        || !advertisement.role_categories.contains(&role)
     {
         return Err(PlacementRefusal::NoEligiblePeer);
     }
-    Ok(PlacementSelection::ExplicitPeer(SelectedPeer {
-        peer_id: peer_id.clone(),
+    Ok(SelectedPeer {
+        peer_id: peer_id.into(),
         key: key.clone(),
-    }))
+    })
 }
 
 /// A fresh directory relative to the explicit SSH target's private root.
@@ -671,7 +766,7 @@ fn within(path: &str, scope: &str) -> bool {
             .is_some_and(|tail| tail.starts_with('/'))
 }
 
-fn valid_repo_path(path: &str) -> bool {
+pub(crate) fn valid_repo_path(path: &str) -> bool {
     // Identical conservative spelling on Linux, macOS and Windows. No path
     // normalization that could hide traversal, drive prefixes or NTFS streams.
     !path.is_empty()

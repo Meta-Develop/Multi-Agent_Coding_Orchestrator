@@ -650,10 +650,60 @@ printf '{"candidate":true}' > "$result"
             &ProcessCancellation::new(),
         )
         .unwrap_err();
-    assert!(format!("{error:#}").contains("native runtime recapture/import is not implemented"));
+    assert!(
+        format!("{error:#}").contains("native acceptance refused"),
+        "{error:#}"
+    );
     assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
-    assert_eq!(f.count_requests("\"operation\":\"cleanup\""), 0);
+    assert_eq!(f.count_requests("\"operation\":\"cleanup\""), 1);
     assert_eq!(fs::read(repo_path.join("a.txt")).unwrap(), b"old\n");
+    let candidates = f.temp.path().join("ssh-candidates");
+    let imports = fs::read_dir(&candidates)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .collect::<Vec<_>>();
+    assert_eq!(imports.len(), 1);
+    let imported = imports[0].path();
+    assert_eq!(
+        fs::read(imported.join("workspace/a.txt")).unwrap(),
+        b"new\n"
+    );
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(imported.join("candidate.json")).unwrap()).unwrap();
+    assert_eq!(receipt["peer_id"], "offline");
+    assert!(!receipt.to_string().contains("offline.invalid"));
+    assert_eq!(
+        fs::metadata(&imported).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    for session in fs::read_dir(f.temp.path().join("remote"))
+        .unwrap()
+        .filter_map(Result::ok)
+    {
+        if session.path().join("cleanup.json").exists() {
+            assert!(!session.path().join("files").exists());
+        }
+    }
+    // The identical attempt resumes its persisted candidate without relaunch or
+    // another cleanup. No native runtime flags are manufactured on reentry.
+    let retry = hosts[0]
+        .dispatch(
+            &repo_path,
+            SshDispatchIdentity {
+                run_id: "candidate-run".into(),
+                assignment_id: "candidate".into(),
+                worker_id: None,
+                attempt: 1.try_into().unwrap(),
+            },
+            &[PathBuf::from("a.txt")],
+            &command,
+            &ProcessCancellation::new(),
+        )
+        .unwrap_err();
+    assert!(format!("{retry:#}").contains("native acceptance refused"));
+    assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
+    assert_eq!(f.count_requests("\"operation\":\"cleanup\""), 1);
     let journal = repo.path().join("maco/state/supervised-ssh-v1");
     let mut committed = false;
     for dir in fs::read_dir(journal)
@@ -670,7 +720,10 @@ printf '{"candidate":true}' > "$result"
             committed |= value["phase"] == "collection_committed";
         }
     }
-    assert!(committed, "candidate must be durable before import refusal");
+    assert!(
+        committed,
+        "candidate must be durable before native acceptance refusal"
+    );
 }
 
 #[test]

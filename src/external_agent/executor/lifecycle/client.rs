@@ -24,6 +24,62 @@ impl LifecycleSshClient {
         })
     }
 
+    /// Authenticated query through the same sealed SSH executable, pinned keys,
+    /// fixed helper, deadline, and containment as lifecycle operations.
+    pub fn probe_capacity(&self) -> Result<crate::peer_capacity::CapacityReport> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(
+                self.config.limits().execution_timeout_millis,
+            ))
+            .context("capacity probe deadline overflow")?;
+        let (selection, _) = self
+            .trust
+            .targets()
+            .iter()
+            .find(|(_, config)| config == &self.config)
+            .context("capacity target missing from operator trust")?;
+        let target = selection
+            .ssh_target()
+            .context("capacity target requires SSH")?;
+        let observations = self
+            .trust
+            .peer_capacity_probe(&target.host_id)
+            .context("peer has no operator capacity probe configuration")?
+            .clone();
+        observations
+            .validate()
+            .map_err(|_| anyhow::anyhow!("invalid capacity observations"))?;
+        let mut spawned = false;
+        let report: crate::peer_capacity::CapacityReport = self.exchange(
+            Request::Capacity(CapacityRequest {
+                target: target.clone(),
+                observations: observations.clone(),
+                ttl_secs: 30,
+            }),
+            crate::peer_capacity::MAX_CAPACITY_BYTES as u64,
+            &mut spawned,
+        )?;
+        // Revocation/source changes during the round trip invalidate its answer.
+        self.trust.validate_until(Some(deadline))?;
+        let bytes = serialize_bounded(
+            &report,
+            crate::peer_capacity::MAX_CAPACITY_BYTES as u64,
+            Some(deadline),
+        )?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let report = crate::peer_capacity::validate_authenticated_capacity_reply(
+            &bytes,
+            &observations.expected_host_name,
+            now,
+            30,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid authenticated capacity response"))?;
+        check_deadline(Some(deadline))?;
+        Ok(report)
+    }
+
     fn call<T: DeserializeOwned + Send + 'static>(
         &self,
         request: Request,
@@ -141,6 +197,9 @@ impl SshTransport for LifecycleSshClient {
 
     fn stage(&self, r: StageTransportRequest) -> TransportCall<StageTransportReceipt> {
         self.call(Request::Stage(r), 64 * 1024)
+    }
+    fn discard_stage(&self, r: StageTransportRequest) -> TransportCall<DiscardStageReceipt> {
+        self.call(Request::DiscardStage(r), 64 * 1024)
     }
     fn launch(&self, r: LaunchTransportRequest) -> TransportCall<LaunchReceipt> {
         self.call(Request::Launch(r), 64 * 1024)
