@@ -346,6 +346,7 @@ pub fn probe_local_capacity(
 
 #[cfg(target_os = "linux")]
 fn native_observation(disk_path: &Path) -> (Option<String>, HostResourceObservation) {
+    use crate::safe_state::unsigned_to_u64;
     use std::{ffi::CString, io::Read, os::unix::ffi::OsStrExt};
     // Kernel virtual files have length zero, so read through a fixed byte cap.
     let kernel_text = |path| -> Option<String> {
@@ -393,7 +394,7 @@ fn native_observation(disk_path: &Path) -> (Option<String>, HostResourceObservat
             }
             // SAFETY: successful statvfs initialized every field.
             let stat = unsafe { stat.assume_init() };
-            (stat.f_bavail as u64).checked_mul(stat.f_frsize as u64)
+            unsigned_to_u64(stat.f_bavail).checked_mul(unsigned_to_u64(stat.f_frsize))
         });
     (
         host,

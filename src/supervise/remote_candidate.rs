@@ -69,7 +69,7 @@ fn import_or_validate(
     } else {
         SafeRoot::open_or_create(parent.join("ssh-candidates"))?
     };
-    let key = result.collection_key().as_str();
+    let key = result.binding().collection_key().as_str();
     let _lock = KernelStateLock::acquire_direct(&root, format!(".import-{key}.lock"))?;
     let destination = root.path().join(key);
     if require_existing && !destination.try_exists()? {
@@ -96,7 +96,7 @@ fn import_or_validate(
         .peer_id()
         .into(),
         collection_key: key.into(),
-        manifest_digest: result.manifest_digest().as_str().into(),
+        manifest_digest: result.binding().manifest_digest().as_str().into(),
         patch_digest: result.patch_digest().as_str().into(),
         base_commit: base.to_string(),
         candidate_tree: candidate_tree.to_string(),

@@ -661,7 +661,7 @@ pub fn serve_stdio_once(
     use std::os::fd::AsRawFd;
     let deadline = Instant::now() + MAX_TIMEOUT;
     let input = std::io::stdin().lock();
-    let mut read = |bytes: &mut [u8]| -> Result<(), PeerQuotaError> {
+    let read = |bytes: &mut [u8]| -> Result<(), PeerQuotaError> {
         let mut offset = 0;
         while offset < bytes.len() {
             let remaining = deadline
