@@ -999,6 +999,7 @@ mod tests {
         assert!(parse_exec_stream(br#"{"type":"response.completed","response":{"status":"completed","model":"one","model":"two"}}"#).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn ephemeral_app_server_settings_are_requested_identity_without_rollout() {
         use super::super::codex_app_server::{

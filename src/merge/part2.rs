@@ -232,7 +232,9 @@ impl TemporaryIndex {
                 "isolated Git index refuses a redirected source object directory",
             ));
         }
-        source_common_directory.verify().map_err(std::io::Error::other)?;
+        source_common_directory
+            .verify()
+            .map_err(std::io::Error::other)?;
         let result = (|| -> Result<()> {
             let object_directory = directory.join("objects");
             let refs_heads = directory.join("refs/heads");
@@ -518,8 +520,12 @@ impl Drop for PrivateRuntimeRootLock {
     }
 }
 
+#[cfg(unix)]
 fn reserve_owner_only_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -528,6 +534,7 @@ fn reserve_owner_only_directory(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+#[cfg(unix)]
 fn write_private_runtime_owner(directory: &Path, owner: &PrivateRuntimeOwner) -> Result<()> {
     let owner_path = owner.kind.owner_path(directory);
     let owner_parent = owner_path
@@ -558,6 +565,7 @@ fn write_private_runtime_owner(directory: &Path, owner: &PrivateRuntimeOwner) ->
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn scavenge_private_runtime_orphans(runtime_root: &Path) -> Result<PrivateRuntimeScavengeReport> {
     let boot_id = private_runtime_boot_id()?;
     scavenge_private_runtime_orphans_with(runtime_root, boot_id.as_deref(), |pid| {
@@ -566,6 +574,7 @@ fn scavenge_private_runtime_orphans(runtime_root: &Path) -> Result<PrivateRuntim
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn scavenge_private_runtime_orphans_with(
     runtime_root: &Path,
     current_boot_id: Option<&str>,
@@ -576,11 +585,17 @@ fn scavenge_private_runtime_orphans_with(
     scavenge_private_runtime_orphans_locked_with(runtime_root, current_boot_id, process_identity)
 }
 
+#[cfg(unix)]
 fn scavenge_private_runtime_orphans_locked_with(
     runtime_root: &Path,
     current_boot_id: Option<&str>,
-    mut process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
+    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<PrivateRuntimeScavengeReport> {
+    #[cfg(target_os = "linux")]
+    let mut process_identity = process_identity;
+    #[cfg(not(target_os = "linux"))]
+    let _ = process_identity;
+
     let mut managed = Vec::new();
     for entry in fs::read_dir(runtime_root)
         .with_context(|| format!("failed to scan private runtime {}", runtime_root.display()))?
@@ -713,6 +728,7 @@ fn scavenge_private_runtime_orphans_locked_with(
     Ok(report)
 }
 
+#[cfg(unix)]
 fn validate_incomplete_private_runtime_name(path: &Path, kind: PrivateRuntimeKind) -> Result<()> {
     let name = path
         .file_name()
@@ -745,6 +761,7 @@ fn validate_incomplete_private_runtime_name(path: &Path, kind: PrivateRuntimeKin
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_runtime_kind_for_name(name: &OsStr) -> Result<Option<PrivateRuntimeKind>> {
     let kinds = [
         PrivateRuntimeKind::CandidateCapture,
@@ -931,6 +948,7 @@ fn validate_private_runtime_owner_file_metadata(
     Ok(())
 }
 
+#[cfg(unix)]
 fn validate_private_runtime_owner(
     directory: &Path,
     owner: &PrivateRuntimeOwner,
@@ -965,6 +983,7 @@ fn validate_private_runtime_owner(
     Ok(())
 }
 
+#[cfg(unix)]
 fn private_runtime_owner_boot_matches(
     owner: &PrivateRuntimeOwner,
     current_boot_id: Option<&str>,
@@ -1048,6 +1067,8 @@ fn remove_private_runtime_directory_by_identity(
     #[cfg(unix)]
     {
         remove_private_runtime_directory_unix(runtime_root, path, expected_directory_metadata)?;
+        sync_managed_directory(runtime_root)?;
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -1057,8 +1078,6 @@ fn remove_private_runtime_directory_by_identity(
             path.display()
         );
     }
-    sync_managed_directory(runtime_root)?;
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1414,6 +1433,7 @@ fn get_unix_errno() -> i32 {
     target_os = "netbsd",
     target_os = "dragonfly"
 )))]
+#[cfg(unix)]
 fn set_unix_errno(_value: i32) {}
 
 #[cfg(not(any(
@@ -1426,6 +1446,7 @@ fn set_unix_errno(_value: i32) {}
     target_os = "netbsd",
     target_os = "dragonfly"
 )))]
+#[cfg(unix)]
 fn get_unix_errno() -> i32 {
     0
 }
@@ -1474,6 +1495,7 @@ fn same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn private_runtime_current_process_start_identity() -> Result<Option<ProcessStartIdentity>> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
@@ -1496,13 +1518,16 @@ fn private_runtime_boot_id() -> Result<Option<String>> {
     Ok(Some(value))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), unix))]
 fn private_runtime_boot_id() -> Result<Option<String>> {
     Ok(None)
 }
 
 pub(crate) fn create_private_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -1538,7 +1563,10 @@ pub(crate) fn write_git_alternates_file(object_directory: &Path, alternate: &Pat
         )
     })?;
     let info = object_directory.join("info");
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -1680,14 +1708,14 @@ fn hash_optional_file(path: &Path) -> Result<Option<Oid>> {
     #[cfg(windows)]
     let path_metadata = &path_snapshot.metadata;
     #[cfg(not(windows))]
-    let path_metadata = match fs::symlink_metadata(path) {
+    let path_metadata = &match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()))
         }
     };
-    validate_repository_index_metadata(path, &path_metadata, None)?;
+    validate_repository_index_metadata(path, path_metadata, None)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1708,7 +1736,7 @@ fn hash_optional_file(path: &Path) -> Result<Option<Oid>> {
     #[cfg(windows)]
     let identity_matches = path_snapshot.identity == file_identity;
     #[cfg(not(windows))]
-    let identity_matches = same_filesystem_identity(&path_metadata, &file_metadata);
+    let identity_matches = same_filesystem_identity(path_metadata, &file_metadata);
     if !identity_matches {
         bail!(
             "repository index {} changed while it was opened",
@@ -1738,13 +1766,13 @@ fn hash_optional_file(path: &Path) -> Result<Option<Oid>> {
     #[cfg(windows)]
     let after = &after_snapshot.metadata;
     #[cfg(not(windows))]
-    let after = fs::symlink_metadata(path)
+    let after = &fs::symlink_metadata(path)
         .with_context(|| format!("failed to recheck {}", path.display()))?;
-    validate_repository_index_metadata(path, &after, None)?;
+    validate_repository_index_metadata(path, after, None)?;
     #[cfg(windows)]
     let identity_matches = file_identity == after_snapshot.identity;
     #[cfg(not(windows))]
-    let identity_matches = same_filesystem_identity(&file_metadata, &after);
+    let identity_matches = same_filesystem_identity(&file_metadata, after);
     if !identity_matches || after.len() != file_metadata.len() {
         bail!(
             "repository index {} changed after it was read",

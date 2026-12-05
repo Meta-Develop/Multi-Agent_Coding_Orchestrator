@@ -168,6 +168,7 @@ fn worker_journal_credential_key(
 /// Execute shell argv under the existing confinement, or observe an immediately
 /// preceding native edit. The journal lock is held across observation and action.
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn run_worker_execution_journal_command(
     path: &Path,
     expected: &crate::safe_state::FileIdentity,
@@ -180,6 +181,7 @@ pub(crate) fn run_worker_execution_journal_command(
 /// Test-only variant with an injected environment so the credential refusal can
 /// be exercised without touching the test process environment.
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn run_worker_execution_journal_command_with_environment(
     path: &Path,
     expected: &crate::safe_state::FileIdentity,

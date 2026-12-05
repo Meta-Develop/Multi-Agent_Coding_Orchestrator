@@ -352,6 +352,7 @@ where
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
     manifest: &ExperimentManifest,
     request: HeldOutRealProviderExperimentRequest,

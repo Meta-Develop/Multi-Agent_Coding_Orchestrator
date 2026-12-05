@@ -11,6 +11,7 @@ pub(super) struct UsageBinding {
 }
 
 impl UsageBinding {
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn bind(command: &ExternalAgentCommand) -> Self {
         Self {
             launch: Box::new(command.clone()),
@@ -48,6 +49,7 @@ impl InvocationUsage {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn complete_invocation(attempts: &BTreeMap<u64, WireEvent>) -> Option<InvocationUsage> {
     let mut invocation: Option<InvocationUsage> = None;
     for attempt in attempts.values() {
@@ -103,6 +105,7 @@ pub(super) fn complete_invocation(attempts: &BTreeMap<u64, WireEvent>) -> Option
 
 /// Response-field identity can survive absent counters. It must never fall
 /// back to a telemetry key or selected model, nor certify complete usage.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn observed_response_model(attempts: &BTreeMap<u64, WireEvent>) -> Option<String> {
     let mut model: Option<&str> = None;
     for attempt in attempts

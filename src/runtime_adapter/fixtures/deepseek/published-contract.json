@@ -1,0 +1,341 @@
+{
+  "provenance": "Exact published npm tarballs fetched without installation or package execution; archive SHA-512 matched registry integrity. Excerpts retain original source line numbers. Offline source audit, not a live help/provider or installed-profile qualification receipt.",
+  "packages": [
+    {
+      "package": "@deepseek-ai/cordis-plugin-include",
+      "version": "1.0.11-alpha.2",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-include/-/cordis-plugin-include-1.0.11-alpha.2.tgz",
+      "integrity": "sha512-XNmzyZXrfGCWvD6Er0JUiR4adQGlO0Jw/ZyIv46yb8we7HyfdKe70nAOs1kQypZavIXRj84WGPmeJROhHvF7Vw=="
+    },
+    {
+      "package": "@deepseek-ai/cordis-plugin-loader",
+      "version": "1.0.7-alpha.2",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/cordis-plugin-loader/-/cordis-plugin-loader-1.0.7-alpha.2.tgz",
+      "integrity": "sha512-6iMp4SeaD3tHzsC3fa2bIOmLSM/mW6U5Z1KTnIKla62NmnesOodpPXl9hNckEx0Ah2xxwVddVJhtvvDiFdmj2g=="
+    },
+    {
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-ffV06fOgiOeIJOmA3EgPj+U6azJrsLACiscLj9t+AfM7p9p14bMzErWRhgeC8nizBTyQ2ckxkPQtj4Pqon8mGw=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-base",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-base/-/dsh-base-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-Clt8mwocwogeV8/DMXMyAWMG8nWHCOlkkIEUUQzYfgJ6q+8Ppvs+FxjBVSACLhNMqVz33inNTocLLQiAPnt7KA=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-compaction-basic",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-compaction-basic/-/dsh-compaction-basic-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-q4AnnUWeFrCllRPQ2eVW0o0d5qQnMb+YOeQVbs+u7ztUmw97AjhCD9DAwEofSn2sBv/FnvVaQWaTgEzcdjZ8WQ=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-experimental-agent-team-profile",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-experimental-agent-team-profile/-/dsh-experimental-agent-team-profile-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-t11Rei9UaDIDHhqswJWUsVYAuyXQa5FJUveBthzdywONQKlDbJOWB+brk/Ws9Hxy+zMOED57dHGQ9Tfv1B8i6Q=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-headless/-/dsh-headless-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-qEMHP0MfygRQejMSX5quNrJGYzeo8TTEAEp/MHjwK9qrXSnp1+z4yzKcpRMt6x/AT29rEFF0e29rbEKmIGoyAw=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-official-bundles",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-official-bundles/-/dsh-official-bundles-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-rcF6odIiQ6v4nDNNthf3e91XwM5FyeY1QcYRVQZoI3fSazHMtWypkjE6AnEpYYyvnJntYW2eofk8NAaEQtrW+Q=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-permission-presets",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-permission-presets/-/dsh-permission-presets-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-WsKdabF/W45bgtTvFWJJN/4qGxbSvxSwHoQaAY9DYORZMWf+anZc6nSgEi+QzZm40LvfMNpRDYucjRpfqohuUA=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-session-title-first-prompt-llm",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-session-title-first-prompt-llm/-/dsh-session-title-first-prompt-llm-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-hjy1TaLOrC4f2iQ95Zc5h8Og6VBT1BwV2TlFnZm36mCTke2WLsGkzjMWrcmccIXwhWeTxznD8WaBmGcqzjEqDQ=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-tool-cordis",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-tool-cordis/-/dsh-tool-cordis-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-1+NZ74cNEa3eN91gZGIZrL7GEhIPp5flepKOMzfwTHo/syjmBQVlxKq9x617aBPT0qpA+6yXqDLkd83O/MEzjg=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-tool-subagent-control",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-tool-subagent-control/-/dsh-tool-subagent-control-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-aDEwkItD0QUKbHs9Q7XoPlmEx/73N8ZGJemC8IC0RN/varHmknTN3gMDFG1FXWxs3N9xvhH3sT2mw+pNkHyILA=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-tool-subagent",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-tool-subagent/-/dsh-tool-subagent-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-kN+pcVZYAgvZ7QhNeBx2qzvj3HNQFQxbsEinBI8DxiItKZe9f2QU88IitqE91GH7iDzrEZNwf7CPEO0u8vNEDg=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-workflow-ptc",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-workflow-ptc/-/dsh-workflow-ptc-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-YValswVTZUa5ZiHWdgH1KeaIpn07AXg67FQJ209tKEnNXvS1DAyuBIBiqAzNIYdncEO4/9qbZzjnQgQa+vuBNA=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-llm",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-llm/-/dsh-llm-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-38zhgIebeyxHjXQvoB8XSVvSX1rq4orwc2A2XwqvAFB3MubIdXMQp4BMFbEnFo2cp/HzUczOhMTgUNcnHPVnpQ=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-llm-deepseek",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-llm-deepseek/-/dsh-llm-deepseek-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-Xk/Xtnqbhjk87/bHwi5DBV1/CFrFyvi04I5Z1GKchkTU8ZhIwO9xYAzAbQZ3+S3omA25gde5D3hBJVB1dvafBQ=="
+    },
+    {
+      "package": "@deepseek-ai/dsh-user-approval",
+      "version": "0.2.2-alpha.3",
+      "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh-user-approval/-/dsh-user-approval-0.2.2-alpha.3.tgz",
+      "integrity": "sha512-agVBcmxMFU+TTAbSX357TGHnNhV+szV5qzjP1Prxl1Y8H0oN7DNzJCSVD88c2K5jwSWUp5hRXkvgHlMtgxQuZw=="
+    }
+  ],
+  "sources": [
+    {
+      "package": "@deepseek-ai/dsh-base",
+      "version": "0.2.2-alpha.3",
+      "path": "cordis.patch.yml",
+      "fixture": "published/base.patch.yml",
+      "sha256": "b65a86e55f02d863286bb6faac8ae292c18fffca3c8aa4491b600fa4dd6b48d0",
+      "url": "https://unpkg.com/@deepseek-ai/dsh-base@0.2.2-alpha.3/cordis.patch.yml"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "cordis.patch.yml",
+      "fixture": "published/headless.patch.yml",
+      "sha256": "dfc81e1e44e1080263ac24c86ff2dec5831676e9c5b76096e6bc7ecf6aa817a3",
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/cordis.patch.yml"
+    },
+    {
+      "package": "@deepseek-ai/dsh-experimental-agent-team-profile",
+      "version": "0.2.2-alpha.3",
+      "path": "cordis.patch.yml",
+      "fixture": "published/team.patch.yml",
+      "sha256": "54e60f7895fce1fc0b61e78c957ed53bea5ffe19ee575a4bde97f78e13a711fe",
+      "url": "https://unpkg.com/@deepseek-ai/dsh-experimental-agent-team-profile@0.2.2-alpha.3/cordis.patch.yml"
+    }
+  ],
+  "excerpts": [
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/startup.js",
+      "sha256": "b1974e90a1385549bdcb083ab000577c894125923c381930da49209ae1255a58",
+      "line_start": 35,
+      "line_end": 44,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/startup.js",
+      "text": "*/\nfunction headlessCommand() {\n\treturn new Command().name(\"dsh --profile headless\").description(\"Answer one task and exit; the answer goes to stdout and diagnostics to stderr.\").helpOption(\"-h, --help\", \"show this help\").option(\"--json\", \"write newline-delimited run events to stdout instead of the final message\").option(\"--session-id <id>\", \"adopt the persisted Session with this id; an unknown id is an error\").option(\"--permission-mode <preset>\", \"select a configured permission preset for this task, including on resume\").addOption(new Option(\"--approval-policy <policy>\", \"set approval behavior after selecting the permission preset\").choices([...APPROVAL_POLICIES])).option(\"--add-dir <path>\", \"allow an additional physical absolute directory under workspace-write (repeatable)\", (value, previous) => [...previous ?? [], value]).argument(\"[task...]\", \"the task text; multiple words are joined by spaces, and `-` reads stdin\").addHelpText(\"after\", `\nExamples:\n  dsh --profile headless \"run the tests\"          answer one task and exit\n  echo \"run the tests\" | dsh --profile headless   read the task from stdin\n  dsh --profile headless --json \"run the tests\"   emit machine-readable run events\n  dsh --profile headless --session-id session-\u2026 \"continue\"   resume an existing Session\n  dsh --profile headless --permission-mode workspace-write --add-dir /repo/.git \"commit the fix\"\n                                                        grant shared Git metadata for this task"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "1841d209840a77041def352fac399cfc9560c663b5221ee931a0dae10484b5b3",
+      "line_start": 304,
+      "line_end": 313,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/index.js",
+      "text": "\tif (config.sessionId !== void 0 && config.sessionId.trim() === \"\") throw new Error(\"headless-runner: sessionId must not be blank\");\n\tconst startup = ctx.get(\"headlessStartup\");\n\tconst permissionMode = startup?.permissionMode ?? config.permissionMode;\n\tconst approvalPolicy = startup?.approvalPolicy ?? config.approvalPolicy;\n\tconst approval = ctx.get(\"approval\");\n\tconst permissions = ctx.get(\"permissionPresets\");\n\tif (permissionMode !== void 0) {\n\t\tif (permissions === void 0) throw new Error(\"headless --permission-mode requires the permissionPresets service\");\n\t\tpermissions.resolve(permissionMode);\n\t}"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "1841d209840a77041def352fac399cfc9560c663b5221ee931a0dae10484b5b3",
+      "line_start": 342,
+      "line_end": 346,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/index.js",
+      "text": "\tawait agent.whenIdle();\n\tif (config.sessionId !== void 0) assertAdoptable(agent.session.header, liveEvents(agent.session), sessionId, cwd);\n\tif (permissionMode !== void 0 && permissions !== void 0) permissions.set(agent.session, permissionMode);\n\tif (approvalPolicy !== void 0 && approval?.overrideOf(agent.session) !== approvalPolicy) setApprovalPolicy(agent.session, approvalPolicy);\n\tconst firstSeq = agent.session.seq;"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/json-stream-Dc3g2Bl1.js",
+      "sha256": "b3855e7169b03abf0d747dc672c7ee6a39be4cb019ddb2ba51433a308c093db1",
+      "line_start": 130,
+      "line_end": 208,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/json-stream-Dc3g2Bl1.js",
+      "text": "*/\nfunction addUsage(state, next) {\n\tif (next === void 0) return {\n\t\tusage: state.usage,\n\t\tcomplete: false\n\t};\n\tif (state.usage === void 0) return {\n\t\tusage: next,\n\t\tcomplete: state.complete\n\t};\n\tconst total = state.usage;\n\tconst sum = (a, b) => a === void 0 || b === void 0 ? void 0 : a + b;\n\tconst totalTokens = sum(total.totalTokens, next.totalTokens);\n\tconst cacheReadTokens = sum(total.cacheReadTokens, next.cacheReadTokens);\n\tconst cacheWriteTokens = sum(total.cacheWriteTokens, next.cacheWriteTokens);\n\tconst reasoningTokens = sum(total.reasoningTokens, next.reasoningTokens);\n\treturn {\n\t\tusage: {\n\t\t\tinputTokens: total.inputTokens + next.inputTokens,\n\t\t\toutputTokens: total.outputTokens + next.outputTokens,\n\t\t\t...totalTokens === void 0 ? {} : { totalTokens },\n\t\t\t...cacheReadTokens === void 0 ? {} : { cacheReadTokens },\n\t\t\t...cacheWriteTokens === void 0 ? {} : { cacheWriteTokens },\n\t\t\t...reasoningTokens === void 0 ? {} : { reasoningTokens }\n\t\t},\n\t\tcomplete: state.complete\n\t};\n}\n/**\n* Project one Agent's run as newline-delimited JSON on `sink`.\n*\n* The opening `session` event is written before the subscription starts, so a\n* caller must invoke this before submitting the task. Text and reasoning are\n* emitted only when the step's `assistant/message` commits them, and the\n* terminal `final` event carries the exact Session identity, the durable turn\n* reason (null without a terminal turn), and the lossless answer. It is not bounded.\n* Tool results include any durable structured error under the ordinary output bounds.\n* @param ctx - plugin context carrying the live Session feed.\n* @param agent - the exact Agent whose events belong to this invocation.\n* @param sink - stdout sink receiving one JSON object per line.\n* @param options - projection tunables.\n* @returns the projection handle that finishes or disposes the stream.\n*/\nfunction projectJsonRun(ctx, agent, sink, options = {}) {\n\tconst maxStringBytes = options.maxStringBytes ?? 8192;\n\tlet disposed = false;\n\tlet stepUsage = {\n\t\tusage: void 0,\n\t\tcomplete: true\n\t};\n\tconst write = (event) => {\n\t\tsink.write(`${boundJsonLine(event, maxStringBytes)}\\n`);\n\t};\n\tconst onSessionEvent = (session, event) => {\n\t\tif (session !== agent.session) return;\n\t\tswitch (event.type) {\n\t\t\tcase \"turn/start\":\n\t\t\t\twrite({\n\t\t\t\t\ttype: \"status\",\n\t\t\t\t\tphase: \"turn_start\",\n\t\t\t\t\tturn: event.data.turn\n\t\t\t\t});\n\t\t\t\treturn;\n\t\t\tcase \"step/start\":\n\t\t\t\twrite({\n\t\t\t\t\ttype: \"status\",\n\t\t\t\t\tphase: \"step_start\",\n\t\t\t\t\tturn: event.data.turn,\n\t\t\t\t\tstep: event.data.step\n\t\t\t\t});\n\t\t\t\treturn;\n\t\t\tcase \"assistant/attempt\":\n\t\t\t\tstepUsage = addUsage(stepUsage, streamUsage(event.data.stream));\n\t\t\t\treturn;\n\t\t\tcase \"assistant/message\":\n\t\t\t\tstepUsage = addUsage(stepUsage, event.data.usage ?? streamUsage(event.data.stream));\n\t\t\t\tfor (const block of event.data.message.content) if (block.type === \"reasoning\") write({\n\t\t\t\t\ttype: \"thinking\",\n\t\t\t\t\ttext: block.text"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/json-stream-Dc3g2Bl1.js",
+      "sha256": "b3855e7169b03abf0d747dc672c7ee6a39be4cb019ddb2ba51433a308c093db1",
+      "line_start": 209,
+      "line_end": 237,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/json-stream-Dc3g2Bl1.js",
+      "text": "\t\t\t\t});\n\t\t\t\telse if (block.type === \"text\") write({\n\t\t\t\t\ttype: \"text\",\n\t\t\t\t\ttext: block.text\n\t\t\t\t});\n\t\t\t\treturn;\n\t\t\tcase \"step/end\": {\n\t\t\t\tconst { usage, complete } = stepUsage;\n\t\t\t\tstepUsage = {\n\t\t\t\t\tusage: void 0,\n\t\t\t\t\tcomplete: true\n\t\t\t\t};\n\t\t\t\twrite({\n\t\t\t\t\ttype: \"status\",\n\t\t\t\t\tphase: \"step_end\",\n\t\t\t\t\tturn: event.data.turn,\n\t\t\t\t\tstep: event.data.step,\n\t\t\t\t\t...complete && usage !== void 0 ? { usage } : {}\n\t\t\t\t});\n\t\t\t\treturn;\n\t\t\t}\n\t\t\tcase \"turn/end\":\n\t\t\t\twrite({\n\t\t\t\t\ttype: \"status\",\n\t\t\t\t\tphase: \"turn_end\",\n\t\t\t\t\tturn: event.data.turn,\n\t\t\t\t\treason: event.data.reason\n\t\t\t\t});\n\t\t\t\treturn;"
+    },
+    {
+      "package": "@deepseek-ai/cordis-plugin-include",
+      "version": "1.0.11-alpha.2",
+      "path": "lib/index.js",
+      "sha256": "067dbc75da6d18e243b9ec72ce1d12a36c1a03663f48e58eee85036ee8568594",
+      "line_start": 218,
+      "line_end": 269,
+      "url": "https://unpkg.com/@deepseek-ai/cordis-plugin-include@1.0.11-alpha.2/lib/index.js",
+      "text": "function applyPatches(data, patches, warn) {\n\tdata = structuredClone(data);\n\tif (!patches?.length) return data;\n\tconst entryMap = /* @__PURE__ */ new Map();\n\tconst buildMap = (entries) => {\n\t\tfor (const entry of entries) {\n\t\t\tif (entry.id) entryMap.set(entry.id, entry);\n\t\t\tif (entry.group && Array.isArray(entry.config)) buildMap(entry.config);\n\t\t}\n\t};\n\tbuildMap(data);\n\tfor (const patch of patches) {\n\t\tconst { id, insert, name, ...overrides } = patch;\n\t\tif (insert) {\n\t\t\tconst clone = structuredClone(insert);\n\t\t\tif (id) {\n\t\t\t\tconst target = entryMap.get(id);\n\t\t\t\tif (!target) {\n\t\t\t\t\twarn(\"patch insert: entry %C not found\", id);\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\t\t\t\tif (!target.group) {\n\t\t\t\t\twarn(\"patch insert: entry %C is not a group\", id);\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\t\t\t\tif (!Array.isArray(target.config)) target.config = [];\n\t\t\t\ttarget.config.push(...clone);\n\t\t\t} else data.push(...clone);\n\t\t\tbuildMap(clone);\n\t\t\tcontinue;\n\t\t}\n\t\tif (!id) {\n\t\t\twarn(\"patch: id is required for non-insert patches\");\n\t\t\tcontinue;\n\t\t}\n\t\tconst target = entryMap.get(id);\n\t\tif (!target) {\n\t\t\twarn(\"patch: entry %C not found\", id);\n\t\t\tcontinue;\n\t\t}\n\t\tif (name && name !== target.name) {\n\t\t\twarn(\"patch: name mismatch for %C (expected %C, got %C), skipping\", id, target.name, name);\n\t\t\tcontinue;\n\t\t}\n\t\tfor (const [key, value] of Object.entries(overrides)) {\n\t\t\tif (key === \"id\") continue;\n\t\t\ttarget[key] = value;\n\t\t}\n\t}\n\treturn data;\n}\nvar PatchIndex = class {"
+    },
+    {
+      "package": "@deepseek-ai/cordis-plugin-loader",
+      "version": "1.0.7-alpha.2",
+      "path": "lib/index.js",
+      "sha256": "4f0a93a1ef5bb09bd6e1c64b30df11be25efd46c316b9505c5ddf308974367a6",
+      "line_start": 462,
+      "line_end": 498,
+      "url": "https://unpkg.com/@deepseek-ai/cordis-plugin-loader@1.0.7-alpha.2/lib/index.js",
+      "text": "\t/** True when this entry or any owning parent entry is disabled. */\n\tget disabled() {\n\t\tif (this.options.group) return false;\n\t\tlet entry = this;\n\t\tdo {\n\t\t\tif (this._resolveDisabled(entry.options)) return true;\n\t\t\tentry = entry.parent.ctx.fiber.entry;\n\t\t} while (entry);\n\t\treturn false;\n\t}\n\t/**\n\t* Effective disabled state: a `!!js` expression evaluates against the loader\n\t* context. The raw node stays in the options, so write-back keeps the form.\n\t*/\n\t_resolveDisabled(options) {\n\t\treturn isJsExpr(options.disabled) ? Boolean(this.evaluate(options.disabled.__jsExpr)) : Boolean(options.disabled);\n\t}\n\tevaluate(expr) {\n\t\treturn evaluate(this.ctx, expr);\n\t}\n\tasync _patchContext(diff) {\n\t\tawait this.context.waterfall(\"loader/patch-context\", this, async () => {\n\t\t\tObject.setPrototypeOf(this.ctx, this.parent.ctx);\n\t\t\tif (this.fiber?.uid && (diff.includes(\"config\") || this.options.group)) {\n\t\t\t\tconst fiber = this.fiber.ctx.fiber;\n\t\t\t\tfor (const name of Object.keys(fiber.inject)) fiber._checkImpl(name);\n\t\t\t\tawait fiber.update(this.options.config, true);\n\t\t\t}\n\t\t});\n\t}\n\tasync refresh() {\n\t\tif (this.fiber) return;\n\t\tif (this.disabled) return;\n\t\tawait this.init();\n\t}\n\t/** Merge new options, restart as needed, and persist through the parent tree. */\n\tasync update(options, create = false, force = false) {"
+    },
+    {
+      "package": "@deepseek-ai/dsh-permission-presets",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "08f06dac668d2639e963753c127230ec8818b47be72e5aed7f5bf637c9f6c16e",
+      "line_start": 64,
+      "line_end": 72,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-permission-presets@0.2.2-alpha.3/lib/index.js",
+      "text": "\tpreset: z$1.string().nullable(),\n\tsandbox: z$1.union([\n\t\tz$1.literal(\"read-only\"),\n\t\tz$1.literal(\"workspace-write\"),\n\t\tz$1.literal(\"danger-full-access\")\n\t]).nullable(),\n\tapproval: z$1.union([z$1.literal(\"ask\"), z$1.literal(\"never\")]).nullable(),\n\tseeded: z$1.boolean()\n}).strict();"
+    },
+    {
+      "package": "@deepseek-ai/dsh-official-bundles",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "5c73437f17397f70df11441abce125240c363e05aca0f9aa47bbbe107e634a3a",
+      "line_start": 3,
+      "line_end": 10,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-official-bundles@0.2.2-alpha.3/lib/index.js",
+      "text": "/** The shipped profile templates auto-initialized on first use, by name. */\nconst PROFILE_TEMPLATES = {\n\tacp: { bundles: [\"@deepseek-ai/dsh-base\", \"@deepseek-ai/dsh-acp-app\"] },\n\tweb: { bundles: [\"@deepseek-ai/dsh-base\", \"@deepseek-ai/dsh-web-app\"] },\n\theadless: { bundles: [\"@deepseek-ai/dsh-base\", \"@deepseek-ai/dsh-headless\"] },\n\tsdk: { bundles: [\"@deepseek-ai/dsh-base\", \"@deepseek-ai/dsh-sdk-app\"] },\n\t\"sdk-minimal\": { bundles: [\"@deepseek-ai/dsh-sdk-minimal\"] }\n};"
+    },
+    {
+      "package": "@deepseek-ai/dsh-session-title-first-prompt-llm",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "ba92e9e6bf2cae9aad6b24eeaeca7150a2d0a48a2036147f6c79d26074a8947a",
+      "line_start": 92,
+      "line_end": 116,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-session-title-first-prompt-llm@0.2.2-alpha.3/lib/index.js",
+      "text": "*/\nfunction apply(ctx, config) {\n\tconst resolved = resolveConfig(config);\n\tconst titleProvider = SessionTitleProviderId(name);\n\tctx.sessionTitle.register({\n\t\tid: titleProvider,\n\t\tautomatic: \"first-prompt\",\n\t\tasync generate(request) {\n\t\t\tconst first = request.messages[0];\n\t\t\tif (first === void 0) throw new Error(\"first-prompt title provider requires one human message\");\n\t\t\tconst response = await executeSessionTitleLlm(ctx, resolved, request, titleProvider, {\n\t\t\t\tsystem: systemPrompt(resolved),\n\t\t\t\tinput: frameMessages([first]),\n\t\t\t\tmessageSeqs: [first.seq],\n\t\t\t\tselectReasoningEffort\n\t\t\t});\n\t\t\treturn {\n\t\t\t\ttitle: titleFromResponse(response),\n\t\t\t\tmessageSeqs: [first.seq],\n\t\t\t\tmodel: response.model\n\t\t\t};\n\t\t}\n\t});\n}\n//#endregion"
+    },
+    {
+      "package": "@deepseek-ai/dsh-compaction-basic",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "eafe4adbccc2b87377e4839f1a6093ebe1a0858caadc6c3dbffef19cb1dbc54b",
+      "line_start": 904,
+      "line_end": 918,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-compaction-basic@0.2.2-alpha.3/lib/index.js",
+      "text": "\t\t\treturn { kind: \"retry\" };\n\t\t});\n\t}\n\t/**\n\t* Summarize the replayed conversation region through a direct one-shot\n\t* `ctx.llm.stream()` call whose prefix reuses the conversation's own system\n\t* prompt, tools, and messages so the provider's KV cache is not invalidated.\n\t* Override this sole hook for a template or remote summarizer.\n\t* @param input - replayed conversation prefix (system, tools, and leading messages) to condense.\n\t* @param agent - supplies routed-model history, fallback model, and session id.\n\t* @param signal - optional cancellation forwarded to the adapter.\n\t* @returns safe text summary blocks and the exact auxiliary call envelope and output.\n\t*/\n\tasync summarize(input, agent, signal) {\n\t\tconst target = conversationTarget(agent);"
+    },
+    {
+      "package": "@deepseek-ai/dsh-workflow-ptc",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "8111023934ecdff247f118faa9fb8ebf5d8851491ec010b99c32bb28e017455b",
+      "line_start": 327,
+      "line_end": 342,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-workflow-ptc@0.2.2-alpha.3/lib/index.js",
+      "text": "\tasync startChild(request) {\n\t\tthis.requireActive();\n\t\tconst callId = ++this.started;\n\t\tconst run = await this.subagents.startActivation({\n\t\t\tprovider: this.provider,\n\t\t\tlabel: `${this.meta.name} child ${callId}`,\n\t\t\tdelivery: \"caller\",\n\t\t\tsignal: this.controller.signal,\n\t\t\trequest: {\n\t\t\t\tcwd: await this.cwd,\n\t\t\t\tprompt: [{\n\t\t\t\t\ttype: \"text\",\n\t\t\t\t\ttext: request.prompt\n\t\t\t\t}],\n\t\t\t\tparent: this.parent,\n\t\t\t\t...request.schema === void 0 ? {} : { outputSchema: request.schema },"
+    },
+    {
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.2-alpha.3",
+      "path": "package.json",
+      "sha256": "f50975cd7583415320289561127e38d7d0f3b7e112e99df118ccac5d2cb458af",
+      "line_start": 1,
+      "line_end": 6,
+      "url": "https://unpkg.com/@deepseek-ai/dsh@0.2.2-alpha.3/package.json",
+      "text": "{\n  \"name\": \"@deepseek-ai/dsh\",\n  \"description\": \"dsh CLI: profile launch, plugin management, and configuration inspection\",\n  \"version\": \"0.2.2-alpha.3\",\n  \"publishConfig\": {\n    \"access\": \"public\""
+    },
+    {
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/bin.js",
+      "sha256": "b6640801a5a65aae9f53ca21bcce3b2ea28bd9e9554c939c1ff7c4448d91fa18",
+      "line_start": 95,
+      "line_end": 113,
+      "url": "https://unpkg.com/@deepseek-ai/dsh@0.2.2-alpha.3/lib/bin.js",
+      "text": "* error.\n* @param argv - arguments after the Node binary and script.\n* @param version - version string printed by `--version`.\n* @param manageDesktopProfile - permit Desktop's installed carrier to manage its reserved profile's plugins.\n* @returns the resolved invocation.\n*/\nfunction parseDshArgs(argv, version, manageDesktopProfile = false) {\n\tconst first = argv[0];\n\tlet resolved;\n\tconst program = new Command();\n\tprogram.name(\"dsh\").version(version, \"-V, --version\", \"output the version number\").usage(\"[--profile] <name> [options] [app-args...]\\n       dsh plugin --profile <name> <pnpm-args...>\").description(\"dsh: boot a DeepSeek Harness profile \u2014 an ordered stack of plugin-bundle patch layers under your own overrides.\").addHelpText(\"after\", HELP_EXAMPLES).exitOverride().helpOption(false).helpCommand(false).allowUnknownOption().passThroughOptions().enablePositionalOptions().argument(\"[args...]\", \"arguments for the booted profile's app (see: dsh --profile <name> --help)\").option(\"--profile <name>\", \"the profile under $DSH_HOME/profiles to boot\", selectProfile).option(\"--from-default-profile <name>\", \"replace a custom profile with a fresh copy of a shipped profile template\").option(\"--patch <path>\", \"extra patch-list overlay applied after the profile layer (repeatable)\", collect).option(\"--dump-config\", \"print the composed profile tree and exit\").option(\"--dump-config-schema\", \"print JSON Schema for profile entries and patches without mounting\").option(\"--dump-default-config\", \"print the profile tree without its user layer or --patch overlays and exit\").action((args, options) => {\n\t\tif (options.profile === void 0) {\n\t\t\tif (args.some((argument) => argument === \"-h\" || argument === \"--help\")) program.help();\n\t\t\tprogram.error(\"error: --profile <name> is required\");\n\t\t}\n\t\tconst profile = options.profile;\n\t\tif (profile === \"\") program.error(\"error: --profile needs a name\");\n\t\trejectElectronProfile(program, profile);\n\t\tresolved = resolveBoot(program, profile, options, args);"
+    },
+    {
+      "package": "@deepseek-ai/dsh",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/bin.js",
+      "sha256": "b6640801a5a65aae9f53ca21bcce3b2ea28bd9e9554c939c1ff7c4448d91fa18",
+      "line_start": 207,
+      "line_end": 211,
+      "url": "https://unpkg.com/@deepseek-ai/dsh@0.2.2-alpha.3/lib/bin.js",
+      "text": "async function runCli(options = {}) {\n\tconst version = getDshRuntimeVersion();\n\tconst { manageDesktopProfile, ...profileOptions } = options;\n\tconst invocation = parseDshArgs(process.argv.slice(2), version, manageDesktopProfile);\n\tswitch (invocation.mode) {"
+    },
+    {
+      "package": "@deepseek-ai/dsh-headless",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/startup.js",
+      "sha256": "b1974e90a1385549bdcb083ab000577c894125923c381930da49209ae1255a58",
+      "line_start": 86,
+      "line_end": 102,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-headless@0.2.2-alpha.3/lib/startup.js",
+      "text": "\t\tconst sessionId = options.sessionId;\n\t\tif (sessionId !== void 0 && sessionId.trim() === \"\") program.error(\"error: --session-id requires a non-empty session id\");\n\t\tif (options.permissionMode !== void 0 && options.permissionMode.trim() === \"\") program.error(\"error: --permission-mode requires a non-empty preset name\");\n\t\tif (options.addDir?.some((path) => !isAbsolute(path) || path.includes(\"\\0\")) === true) program.error(\"error: --add-dir requires an absolute directory path in the execution environment\");\n\t\tctx.provide(HEADLESS_STARTUP_SERVICE, {\n\t\t\ttask,\n\t\t\tsessionId,\n\t\t\tjson: options.json === true,\n\t\t\t...options.permissionMode === void 0 ? {} : { permissionMode: options.permissionMode.trim() },\n\t\t\t...options.approvalPolicy === void 0 ? {} : { approvalPolicy: options.approvalPolicy },\n\t\t\t...options.addDir === void 0 ? {} : { additionalWritableRoots: [...new Set(options.addDir)] }\n\t\t});\n\t});\n\tparseCmdline(ctx, program);\n}\n//#endregion\nexport { HEADLESS_STARTUP_SERVICE, apply, inject, name };"
+    },
+    {
+      "package": "@deepseek-ai/dsh-user-approval",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "45b7c170b6897f15a338037b1951997a1b99018c30b5fc95f7e08ad798075be2",
+      "line_start": 35,
+      "line_end": 39,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-user-approval@0.2.2-alpha.3/lib/index.js",
+      "text": "];\n/** Every {@link ApprovalPolicy}, for option advertisement and runtime validation of untrusted policy strings. */\nconst APPROVAL_POLICIES = [\"ask\", \"never\"];\n/** Model-facing statement for the deterministic `'never'` policy. */\nconst NEVER_SENTENCE = \"Approval prompts are disabled in this session: actions that require approval are rejected automatically \u2014 do not request sandbox escalation (do not set `sandbox_permissions`).\";"
+    },
+    {
+      "package": "@deepseek-ai/dsh-llm",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/types/types.d.ts",
+      "sha256": "456d2f417065b73ea3308437c0c23cb12c895d371a6e669ec8610d032a5ff6e3",
+      "line_start": 159,
+      "line_end": 181,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-llm@0.2.2-alpha.3/lib/types/types.d.ts",
+      "text": "/**\n * Token accounting for one model call (cache fields are optional).\n *\n * Counts are DISJOINT: `inputTokens` is uncached input only; cached input is\n * reported separately as `cacheReadTokens`/`cacheWriteTokens` (billed input =\n * sum of the three). Adapters whose providers fold cache hits into a total\n * prompt count (DeepSeek's `prompt_tokens`) subtract them out.\n */\nexport interface TokenUsage {\n    inputTokens: number;\n    outputTokens: number;\n    /**\n     * Exact full-call total including aggregate prompt and output tokens.\n     *\n     * Adapters preserve a provider total or derive it from authoritative\n     * aggregate prompt/output counters; they omit it when unavailable or\n     * inconsistent.\n     */\n    totalTokens?: number;\n    cacheReadTokens?: number;\n    cacheWriteTokens?: number;\n    reasoningTokens?: number;\n}"
+    },
+    {
+      "package": "@deepseek-ai/dsh-llm-deepseek",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "955dc7bc7ca6c857ff4a7e373b87c143b96a4c43fc80325b67dc0982600dcc75",
+      "line_start": 1834,
+      "line_end": 1848,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-llm-deepseek@0.2.2-alpha.3/lib/index.js",
+      "text": "function updateUsage(usage, raw) {\n\tconst fields = object(raw);\n\tfor (const [wire, local] of Object.entries({\n\t\tinput_tokens: \"inputTokens\",\n\t\toutput_tokens: \"outputTokens\",\n\t\tcache_read_input_tokens: \"cacheReadTokens\",\n\t\tcache_creation_input_tokens: \"cacheWriteTokens\"\n\t})) {\n\t\tconst value = fields[wire];\n\t\tif (value === void 0) continue;\n\t\tif (!Number.isSafeInteger(value) || value < 0) return malformed(`invalid ${wire}`);\n\t\tusage[local] = value;\n\t}\n}\nfunction startBlock(event, index) {"
+    },
+    {
+      "package": "@deepseek-ai/dsh-llm-deepseek",
+      "version": "0.2.2-alpha.3",
+      "path": "lib/index.js",
+      "sha256": "955dc7bc7ca6c857ff4a7e373b87c143b96a4c43fc80325b67dc0982600dcc75",
+      "line_start": 2017,
+      "line_end": 2025,
+      "url": "https://unpkg.com/@deepseek-ai/dsh-llm-deepseek@0.2.2-alpha.3/lib/index.js",
+      "text": "\t\t\t\tobject(parsed);\n\t\t\t}\n\t\t\tusage.totalTokens = usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);\n\t\t\tyield {\n\t\t\t\ttype: \"usage\",\n\t\t\t\tusage\n\t\t\t};\n\t\t\tyield {\n\t\t\t\ttype: \"finish\","
+    }
+  ],
+  "qualification": {
+    "native_row_disable_supported": true,
+    "installed_composed_profile_qualified": false,
+    "invocation_wide_usage_qualified": false,
+    "production_qualified": false
+  }
+}

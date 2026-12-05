@@ -7,8 +7,10 @@
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
 use std::{
-    collections::{hash_map::RandomState, BTreeMap, BTreeSet},
+    collections::{hash_map::RandomState, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, Hash, Hasher},
@@ -37,7 +39,9 @@ use std::os::windows::{
 
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_TREE_DEPTH: usize = 128;
+#[cfg(unix)]
 const MAX_TREE_ENTRIES: usize = 1_000_000;
 #[cfg(target_os = "linux")]
 const ENTRY_QUARANTINE_PREFIX: &str = ".maco-entry-quarantine-";
@@ -47,7 +51,7 @@ const TEMP_QUARANTINE_PREFIX: &str = ".maco-temp-quarantine-";
 const TEMP_QUARANTINE_V2_PREFIX: &str = ".maco-temp-quarantine-v2-";
 #[cfg(unix)]
 const TEMP_QUARANTINE_V2_DOMAIN: &[u8] = b"MACO\0temp-quarantine\0v2\0";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DELETION_QUARANTINE_PREFIX: &str = ".maco-delete-";
 #[cfg(unix)]
 const DELETION_QUARANTINE_V2_PREFIX: &str = ".maco-delete-v2-";
@@ -76,17 +80,21 @@ pub struct SafeRoot {
 #[derive(Debug)]
 pub struct ReservedDirectory {
     path: PathBuf,
+    #[cfg(unix)]
     name: OsString,
     identity: FileIdentity,
+    #[cfg(unix)]
     directory: File,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectChildType {
     SingleLinkRegularFile,
     Directory,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct DirectChildBinding {
     name: OsString,
@@ -96,6 +104,7 @@ pub(crate) struct DirectChildBinding {
     file: File,
 }
 
+#[cfg(unix)]
 impl DirectChildBinding {
     pub(crate) fn verify(&self, root: &SafeRoot) -> Result<()> {
         root.verify()?;
@@ -193,23 +202,23 @@ impl DirectChildBinding {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 type DirectChildBeforeQuarantineUnlinkHook = Option<Box<dyn FnOnce()>>;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static DIRECT_CHILD_BEFORE_QUARANTINE_UNLINK_HOOK: std::cell::RefCell<DirectChildBeforeQuarantineUnlinkHook> =
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn set_direct_child_before_quarantine_unlink_hook(hook: impl FnOnce() + 'static) {
     DIRECT_CHILD_BEFORE_QUARANTINE_UNLINK_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(hook));
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn run_direct_child_before_quarantine_unlink_hook() {
     let hook = DIRECT_CHILD_BEFORE_QUARANTINE_UNLINK_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
@@ -217,7 +226,7 @@ fn run_direct_child_before_quarantine_unlink_hook() {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "linux"))]
 fn run_direct_child_before_quarantine_unlink_hook() {}
 
 impl ReservedDirectory {
@@ -392,18 +401,18 @@ impl SafeRoot {
     pub fn direct_child_linux_mount_id(&self, name: impl AsRef<OsStr>) -> Result<Option<u64>> {
         let name = name.as_ref();
         validate_single_component(name)?;
-        let root_mount_id = self.linux_mount_id()?;
+        let _root_mount_id = self.linux_mount_id()?;
         #[cfg(target_os = "linux")]
         {
             let name_c = c_string(name)?;
             let Some(stat) = fstatat_optional_no_follow(self.directory.as_raw_fd(), &name_c)?
             else {
-                self.verify_linux_mount_id(root_mount_id)?;
+                self.verify_linux_mount_id(_root_mount_id)?;
                 return Ok(None);
             };
             let mount =
                 linux_mount_identity_at(self.directory.as_raw_fd(), &name_c, &stat)?.mount_id;
-            self.verify_linux_mount_id(root_mount_id)?;
+            self.verify_linux_mount_id(_root_mount_id)?;
             Ok(Some(mount))
         }
         #[cfg(not(target_os = "linux"))]
@@ -540,6 +549,7 @@ impl SafeRoot {
         bail!("handle-relative direct-child inspection is unsupported on this platform")
     }
 
+    #[cfg(unix)]
     pub(crate) fn bind_owned_direct_child(
         &self,
         name: impl AsRef<OsStr>,
@@ -590,6 +600,7 @@ impl SafeRoot {
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn set_directory_permissions_fenced(&self, mode: u32) -> Result<()> {
         self.verify()?;
         #[cfg(unix)]
@@ -1269,7 +1280,7 @@ impl BoundedTreeWalker {
         root_binding: &DirectoryBindingGuard,
         limits: BoundedTreeWalkLimits,
         options: BoundedTreeWalkOptions,
-        mut action: F,
+        action: F,
         allow_unreadable_directories: bool,
     ) -> Result<BoundedTreeWalkResult>
     where
@@ -1279,6 +1290,7 @@ impl BoundedTreeWalker {
 
         #[cfg(unix)]
         {
+            let mut action = action;
             let root_stat = fstat(root_binding.directory.as_raw_fd())?;
             #[cfg(target_os = "linux")]
             let root_mount_id = if limits.same_device {
@@ -1324,7 +1336,7 @@ impl BoundedTreeWalker {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (root_binding, limits, &mut action);
+            let _ = (root_binding, limits, action);
             bail!("descriptor-relative bounded tree walks are unsupported on this platform")
         }
     }
@@ -2788,9 +2800,14 @@ pub enum TreeLinkPolicy {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PrivateDirectoryScavengeLimits {
+    // Keep the shared limits shape for callers of the fail-closed non-Linux API.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub max_root_entries: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub max_directories: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub max_tree_entries: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub max_total_bytes: u64,
     pub max_duration: Duration,
 }
@@ -2805,7 +2822,7 @@ pub(crate) struct PrivateDirectoryScavengeLimits {
 /// Live directories are atomically quarantined before recursive deletion.
 /// Existing deletion quarantines are resumed in place, so an interrupted
 /// cleanup remains recoverable on the next lock-held invocation.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn scavenge_private_random_directories(
     root: &SafeRoot,
     stable_lock_file: impl AsRef<OsStr>,

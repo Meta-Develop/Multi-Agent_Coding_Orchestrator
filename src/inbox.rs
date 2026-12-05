@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::io::Read;
 pub(crate) mod repair_attempts;
 pub mod review_loop;
 pub mod review_loop_entry;
@@ -56,12 +58,14 @@ use git2::Repository;
 use git2::{Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, StatusOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    fs::{self, File},
+    io::Write,
     path::{Component, Path, PathBuf},
     process, thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -140,6 +144,7 @@ const APPROVED_GITHUB_ACTOR_CAPTURE_LIMIT: usize = 4 * 1024;
 const APPROVED_GITHUB_ACTOR_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_GITHUB_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_PR_OBSERVATION_DETAIL_CHARS: usize = 256;
+#[cfg(unix)]
 const MAX_REPOSITORY_CONFIG_BYTES: usize = 128 * 1024;
 
 pub const DEFAULT_ROLLING_WINDOW_SECONDS: u64 =
@@ -7762,10 +7767,12 @@ include!("inbox/part2.rs");
 #[cfg(test)]
 mod pr_intake_always_on_audit_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use crate::hierarchy_ledger::RoleCategory;
+    #[cfg(target_os = "linux")]
+    use crate::mutation_taxonomy::AssignmentProcessLaunchGrantError;
     use crate::mutation_taxonomy::{
-        AssignmentProcessLaunchGrantError, AssignmentProcessLaunchKind,
-        INBOX_INDEPENDENT_AUDITOR_PROCESS_DUTY,
+        AssignmentProcessLaunchKind, INBOX_INDEPENDENT_AUDITOR_PROCESS_DUTY,
     };
     use std::cell::Cell;
 

@@ -55,11 +55,11 @@ pub(super) use assignment_selection::AssignmentSelectionShapes;
 /// Account observation is a Linux-only CAM type. Non-Linux keeps
 /// `account_observation=None` and the advertised-catalog path.
 #[cfg(target_os = "linux")]
-pub(super) type AccountObserveResult =
+pub(crate) type AccountObserveResult =
     coding_agent_manager_lib::account_authority::AccountObserveResult;
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone, Debug)]
-pub(super) enum AccountObserveResult {}
+pub(crate) enum AccountObserveResult {}
 
 const AUTOMATIC_SELECTION_TASK_CLASS: &str = "localized_code_change";
 const JUDGMENT_SELECTION_TASK_CLASS: &str = "review_gate";
@@ -149,12 +149,12 @@ thread_local! {
     static TEST_SELECTOR_TRIPLE_RUNNER_UP_ENABLED: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) struct TestAdvertisedCatalogBindGuard {
     previous: Option<AdvertisedCatalogSet>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for TestAdvertisedCatalogBindGuard {
     fn drop(&mut self) {
         TEST_ADVERTISED_CATALOGS.with(|slot| {
@@ -163,7 +163,7 @@ impl Drop for TestAdvertisedCatalogBindGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn bind_test_cursor_catalog_fixture(
     path: &Path,
 ) -> Result<TestAdvertisedCatalogBindGuard> {
@@ -175,13 +175,13 @@ pub(super) fn bind_test_cursor_catalog_fixture(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) struct TestSelectorTripleCatalogBindGuard {
     previous_runner_up_enabled: bool,
     _model_capability: InstalledModelCapabilityPolicy,
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for TestSelectorTripleCatalogBindGuard {
     fn drop(&mut self) {
         TEST_SELECTOR_TRIPLE_RUNNER_UP_ENABLED.with(|enabled| {
@@ -190,7 +190,7 @@ impl Drop for TestSelectorTripleCatalogBindGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn bind_test_selector_triple_catalog(
 ) -> Result<(TestSelectorTripleCatalogBindGuard, RuntimeModelCatalog)> {
     let mut slugs = selection::built_in_prior_dataset()?
@@ -1245,6 +1245,7 @@ fn initialize_supervisor_selection_with_task_binding(
                     .unwrap_or_default();
                 input.catalogs = if account_observations.is_empty() {
                     constructed_selection_catalogs(
+                        role,
                         runtime,
                         catalog,
                         advertised,
@@ -1253,9 +1254,21 @@ fn initialize_supervisor_selection_with_task_binding(
                         account_observation,
                     )?
                 } else {
-                    account_selection_catalogs(account_observations, &input.task, &input.priors)?
+                    account_selection_catalogs(
+                        role,
+                        account_observations,
+                        &input.task,
+                        &input.priors,
+                    )?
                 };
                 append_vibe_worker_catalog(
+                    &mut input.catalogs,
+                    role,
+                    input.debug_override.as_ref(),
+                    &input.task,
+                    &input.priors,
+                )?;
+                append_deepseek_worker_catalog(
                     &mut input.catalogs,
                     role,
                     input.debug_override.as_ref(),
@@ -1732,6 +1745,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
         }
         let mut constructed = if state.account_observations.is_empty() {
             constructed_selection_catalogs(
+                role,
                 runtime,
                 catalog,
                 &advertised,
@@ -1740,7 +1754,12 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                 state.account_observation.as_ref(),
             )?
         } else {
-            account_selection_catalogs(&state.account_observations, &input.task, &input.priors)?
+            account_selection_catalogs(
+                role,
+                &state.account_observations,
+                &input.task,
+                &input.priors,
+            )?
         };
         let constructed_count = constructed.len();
         append_vibe_worker_catalog(&mut constructed, role, None, &input.task, &input.priors)?;
@@ -3050,6 +3069,7 @@ fn selection_input_for_role_with_assessment(
         .unwrap_or_default();
     let runtime_name = runtime_name(runtime);
     let mut catalogs = constructed_selection_catalogs(
+        role,
         runtime,
         catalog,
         advertised,
@@ -3060,6 +3080,13 @@ fn selection_input_for_role_with_assessment(
     // Account catalogs are combined before adding operator-declared lanes.
     if account_observation.is_none() {
         append_vibe_worker_catalog(&mut catalogs, role, debug_override.as_ref(), &task, &priors)?;
+        append_deepseek_worker_catalog(
+            &mut catalogs,
+            role,
+            debug_override.as_ref(),
+            &task,
+            &priors,
+        )?;
     }
     let profile = priors
         .objective_profiles
@@ -3174,7 +3201,14 @@ fn selection_input_for_role_with_assessment_and_accounts(
     }
     let mut input = combined.context("account catalog set is empty")?;
     let account_catalog_count = input.catalogs.len();
-    append_deepseek_research_catalog(&mut input.catalogs, &input.task, &input.priors)?;
+    append_deepseek_research_catalog(&mut input.catalogs, args.role, &input.task, &input.priors)?;
+    append_deepseek_worker_catalog(
+        &mut input.catalogs,
+        args.role,
+        args.debug_override.as_ref(),
+        &input.task,
+        &input.priors,
+    )?;
     append_vibe_worker_catalog(
         &mut input.catalogs,
         args.role,
@@ -3213,6 +3247,7 @@ fn selection_input_for_role_with_assessment_and_accounts(
 }
 
 fn account_selection_catalogs(
+    role: AgentRole,
     accounts: &[(SupervisorRuntime, AccountObserveResult)],
     task: &TaskProfile,
     priors: &selection::PriorDataset,
@@ -3232,12 +3267,12 @@ fn account_selection_catalogs(
                 priors,
             )?);
         }
-        append_deepseek_research_catalog(&mut catalogs, task, priors)?;
+        append_deepseek_research_catalog(&mut catalogs, role, task, priors)?;
         Ok(catalogs)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (accounts, task, priors);
+        let _ = (role, accounts, task, priors);
         bail!("account catalog sets require the managed Linux runtime");
     }
 }
@@ -3257,12 +3292,10 @@ fn live_operational_observations(input: &SelectionInput) -> LiveOperationalObser
             let consumed = pool
                 .entitlement_capacity_units
                 .saturating_sub(pool.entitlement_remaining_units);
-            let value_basis_points = if pool.entitlement_capacity_units == 0 {
-                0
-            } else {
-                u16::try_from(consumed.saturating_mul(10_000) / pool.entitlement_capacity_units)
-                    .unwrap_or(10_000)
-            };
+            let value_basis_points = consumed
+                .saturating_mul(10_000)
+                .checked_div(pool.entitlement_capacity_units)
+                .map_or(0, |value| u16::try_from(value).unwrap_or(10_000));
             TypedAxisObservation {
                 kind: TypedObservationKind::Measured,
                 unit: "entitlement_consumed_fraction_bp".to_string(),
@@ -3292,11 +3325,10 @@ fn live_operational_observations(input: &SelectionInput) -> LiveOperationalObser
                 .saturating_add(review)
                 .saturating_add(outcome.rework_cost_microunits)
                 .saturating_add(outcome.environment_cost_microunits);
-            let value_basis_points = if total == 0 {
-                0
-            } else {
-                u16::try_from(review.saturating_mul(10_000) / total).unwrap_or(10_000)
-            };
+            let value_basis_points = review
+                .saturating_mul(10_000)
+                .checked_div(total)
+                .map_or(0, |value| u16::try_from(value).unwrap_or(10_000));
             TypedAxisObservation {
                 kind: TypedObservationKind::Measured,
                 unit: "review_cost_fraction_bp".to_string(),
@@ -3340,6 +3372,7 @@ fn apply_live_quota_selection_input(
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn constructed_selection_catalogs(
+    role: AgentRole,
     runtime: SupervisorRuntime,
     catalog: &RuntimeModelCatalog,
     advertised: &AdvertisedCatalogSet,
@@ -3347,6 +3380,9 @@ fn constructed_selection_catalogs(
     priors: &selection::PriorDataset,
     account_observation: Option<&AccountObserveResult>,
 ) -> Result<Vec<RuntimeCatalog>> {
+    if runtime == SupervisorRuntime::DeepSeek {
+        bail!("DeepSeek is a terminal-only secondary runtime and cannot supply supervisor or Manager authority");
+    }
     #[cfg(target_os = "linux")]
     if let Some(observation) = account_observation {
         return catalogs_from_account_observation(observation, runtime, task, priors);
@@ -3417,7 +3453,7 @@ fn constructed_selection_catalogs(
             )?);
         }
     }
-    append_deepseek_research_catalog(&mut catalogs, task, priors)?;
+    append_deepseek_research_catalog(&mut catalogs, role, task, priors)?;
     Ok(catalogs)
 }
 
@@ -3426,10 +3462,12 @@ fn constructed_selection_catalogs(
 /// expose it exclusively to the read-only Researcher selection profile.
 fn append_deepseek_research_catalog(
     catalogs: &mut Vec<RuntimeCatalog>,
+    role: AgentRole,
     task: &TaskProfile,
     priors: &selection::PriorDataset,
 ) -> Result<()> {
-    if task.authority_role != AuthorityRole::TerminalLeaf
+    if role != AgentRole::Researcher
+        || task.authority_role != AuthorityRole::TerminalLeaf
         || task.task_class != JUDGMENT_SELECTION_TASK_CLASS
         || catalogs.iter().any(|catalog| catalog.runtime == "deepseek")
     {
@@ -3453,6 +3491,55 @@ fn append_deepseek_research_catalog(
             "{};frozen-executable-sha256:{}",
             catalog.revision,
             crate::artifacts::state_auth::sha256_hex(&binding)
+        );
+        catalogs.push(catalog);
+    }
+    Ok(())
+}
+
+/// Only an explicitly requested, archived qualification Worker may expose this
+/// unqualified lane. Production and automatic Worker selection remain closed.
+fn append_deepseek_worker_catalog(
+    catalogs: &mut Vec<RuntimeCatalog>,
+    role: AgentRole,
+    debug_override: Option<&DebugOverride>,
+    task: &TaskProfile,
+    priors: &selection::PriorDataset,
+) -> Result<()> {
+    let Some(request) = debug_override.filter(|request| request.candidate.runtime == "deepseek")
+    else {
+        return Ok(());
+    };
+    if role != AgentRole::Worker
+        || task.authority_role != AuthorityRole::TerminalLeaf
+        || catalogs.iter().any(|catalog| catalog.runtime == "deepseek")
+        || !super::runtime_executables::deepseek_qualification_selection_allowed(
+            &request.candidate.model,
+            selector_effort_as_str(request.candidate.effort),
+        )
+    {
+        return Ok(());
+    }
+    let Some(program) =
+        super::runtime_executables::bound_catalog_program(SupervisorRuntime::DeepSeek)
+    else {
+        return Ok(());
+    };
+    super::runtime_executables::validate_executable(&program)?;
+    let mut catalog = runtime_catalog_from_priors(
+        "deepseek",
+        &RuntimeModelCatalog::OperatorDeclared,
+        task,
+        priors,
+    )?;
+    catalog
+        .models
+        .retain(|model| model.model == request.candidate.model);
+    if !catalog.models.is_empty() {
+        catalog.revision = format!(
+            "{};qualification-only;frozen-executable-sha256:{}",
+            catalog.revision,
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&program)?)
         );
         catalogs.push(catalog);
     }
@@ -9464,6 +9551,7 @@ pub(super) mod tests {
         let advertised = advertised_with_cursor(captured_cursor_observation()?);
         let priors = selection::built_in_prior_dataset()?;
         let catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
             SupervisorRuntime::Cursor,
             &RuntimeModelCatalog::OperatorDeclared,
             &advertised,
@@ -9489,6 +9577,7 @@ pub(super) mod tests {
         let advertised = advertised_with_grok(discover_grok_observation(CAPTURED_GROK_CATALOG)?);
         let priors = selector_priors_with_terminal_worker_economics()?;
         let catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
             SupervisorRuntime::Grok,
             &RuntimeModelCatalog::OperatorDeclared,
             &advertised,
@@ -9524,6 +9613,7 @@ pub(super) mod tests {
         let production_priors = selector_priors_with_terminal_worker_economics()?;
         let task = task_profile_for_role(AgentRole::Worker);
         let production_catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
             SupervisorRuntime::Grok,
             &RuntimeModelCatalog::OperatorDeclared,
             &advertised_with_grok(observation.clone()),
@@ -9588,6 +9678,7 @@ pub(super) mod tests {
             history: None,
         })?;
         input.catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
             SupervisorRuntime::Grok,
             &RuntimeModelCatalog::OperatorDeclared,
             &advertised,
@@ -13175,6 +13266,7 @@ pub(super) mod tests {
         let advertised = advertised_with_grok(discover_grok_observation(CAPTURED_GROK_CATALOG)?);
         let priors = selector_priors_with_terminal_worker_economics()?;
         let catalogs = constructed_selection_catalogs(
+            AgentRole::Worker,
             SupervisorRuntime::Grok,
             &RuntimeModelCatalog::OperatorDeclared,
             &advertised,

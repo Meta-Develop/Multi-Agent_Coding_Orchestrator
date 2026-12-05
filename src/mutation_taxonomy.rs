@@ -890,6 +890,7 @@ impl SupervisorCatalogCodexPreflightGrant {
         })
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn independently_verified_canonical_program(&self) -> Option<&Path> {
         match &self.expected_program {
             CatalogPreflightExpectedProgram::IndependentlyVerifiedCanonical { program, .. } => {
@@ -899,6 +900,7 @@ impl SupervisorCatalogCodexPreflightGrant {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn independently_verified_canonical_parent(&self) -> Option<&Path> {
         match &self.expected_program {
             CatalogPreflightExpectedProgram::IndependentlyVerifiedCanonical { parent, .. } => {
@@ -1242,8 +1244,15 @@ impl ReservedMechanicalExecutorExecution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AssignmentProcessExpectedProgram {
     TrustedSpelling,
-    SelectedMergeProgram { declared: PathBuf },
-    IndependentlyVerifiedCanonical { program: PathBuf, parent: PathBuf },
+    // Keep the shared sealing checks exhaustive; selected admission is Linux-only.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SelectedMergeProgram {
+        declared: PathBuf,
+    },
+    IndependentlyVerifiedCanonical {
+        program: PathBuf,
+        parent: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1383,7 +1392,7 @@ impl AssignmentProcessLaunchGrant {
         self.model.as_deref()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn nonce(&self) -> u64 {
         self.nonce
     }
@@ -1435,13 +1444,13 @@ impl AssignmentProcessLaunchGrant {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn without_mechanical_executor_for_test(mut self) -> Self {
         self.mechanical_executor = None;
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn tamper_mechanical_executor_for_test(
         mut self,
         duty: SealedMechanicalExecutorDuty,
@@ -1501,7 +1510,7 @@ impl AssignmentProcessLaunchGrant {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn seal_independently_verified_canonical_program_for_test(
         self,
         independently_verified_canonical_program: &Path,
@@ -1902,6 +1911,7 @@ pub(crate) fn admit_consult_gemini_process_intent(
 }
 
 /// Only a checked, selector-bound private admission can issue this provider-neutral intent.
+#[cfg(target_os = "linux")]
 pub(crate) fn admit_selected_merge_arbiter_process_intent(
     admission: &crate::external_agent::SelectedMergeArbiterAdmission,
 ) -> Result<AssignmentProcessLaunchGrant, AssignmentProcessLaunchGrantError> {

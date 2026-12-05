@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
 use crate::process_runner::trusted_linux_runtime_root;
+#[cfg(any(unix, test))]
+use crate::safe_state::unsigned_to_u32;
 #[cfg(unix)]
-use crate::safe_state::device_id_to_u64;
+use crate::safe_state::{device_id_to_u64, unsigned_to_u64};
 use crate::{
     llm::Redactor,
     pinned_exec::PinnedDirectExecutable,
@@ -10,22 +12,27 @@ use crate::{
         StdinMode, StrictOfflineWorkspaceProfile,
     },
     safe_state::{
-        remove_direct_child_tree, unsigned_to_u32, unsigned_to_u64, BoundedRegularReader,
-        FileIdentity, SafeRoot, TreeLinkPolicy,
+        remove_direct_child_tree, BoundedRegularReader, FileIdentity, SafeRoot, TreeLinkPolicy,
     },
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+#[cfg(unix)]
+use std::io::Read;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt,
-    fs::File,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     str::FromStr,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::unix::{
@@ -58,9 +65,13 @@ const REVIEW_SHORT_TEXT_LIMIT_BYTES: usize = 256;
 const REVIEW_LONG_TEXT_LIMIT_BYTES: usize = 32 * 1024;
 const REVIEW_SNAPSHOT_ENTRY_LIMIT: usize = 32 * 1024;
 const REVIEW_SNAPSHOT_FILE_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(unix)]
 const REVIEW_SNAPSHOT_TOTAL_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(unix)]
 const REVIEW_SYMLINK_LIMIT_BYTES: usize = 4 * 1024;
+#[cfg(target_os = "linux")]
 const REVIEW_PREWALK_MAX_DEPTH: usize = 128;
+#[cfg(target_os = "linux")]
 const REVIEW_PREWALK_TIMEOUT: Duration = Duration::from_secs(5);
 const REVIEW_SCHEMA_VERSION: u32 = 1;
 const REVIEW_SANDBOX_POLICY_VERSION: u32 = 2;
@@ -70,6 +81,7 @@ const FAKE_REVIEW_REQUEST_DOMAIN: &[u8] = b"MACO\0fake-review-request\0v1\0";
 const REVIEW_LENS_BACKEND_CONFIG_DOMAIN: &[u8] = b"MACO\0review-lens-backend-config\0v1\0";
 const REVIEW_LENS_EVIDENCE_CONTENT_DOMAIN: &[u8] = b"MACO\0review-lens-evidence-content\0v1\0";
 const REVIEW_LENS_REQUEST_DOMAIN: &[u8] = b"MACO\0review-lens-request\0v1\0";
+#[cfg(target_os = "linux")]
 const SANITIZED_REVIEW_VIEW_DOMAIN: &[u8] = b"MACO\0sanitized-review-view\0v1\0";
 const REVIEW_SHA256_IDENTITY_PREFIX: &str = "sha256:";
 const REVIEW_TRANSCRIPT_COMPLETE_MARKER: &str =
@@ -85,7 +97,7 @@ pub const DEFAULT_OUTPUT_REVIEW_LENS_ID: &str = "default-output-report-review";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReviewExecutionRuntime {
     Verified,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     NonpublishableSimulation,
 }
 
@@ -324,6 +336,7 @@ impl PublicationReviewResult {
     }
 
     #[cfg(test)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn issue_for_test(
         options: ReviewPrOptions,
         report: ReviewReport,
@@ -646,7 +659,7 @@ fn compact_review_transcript(transcript: &str) -> (String, Option<ReviewTranscri
                     completed.insert(review_transcript_item_key(params, id), index);
                 }
             }
-            "item/started" => {
+            "item/started"
                 if params["item"]["id"].as_str().is_some_and(|id| {
                     let key = review_transcript_item_key(params, id);
                     item_counts.get(&key) == Some(&(1, 1))
@@ -657,9 +670,9 @@ fn compact_review_transcript(transcript: &str) -> (String, Option<ReviewTranscri
                                     ["item"],
                             )
                         })
-                }) {
-                    removed[index] = Some("superseded_item_started");
-                }
+                }) =>
+            {
+                removed[index] = Some("superseded_item_started");
             }
             "item/commandExecution/outputDelta"
             | "item/agentMessage/delta"
@@ -2487,6 +2500,7 @@ fn external_review(options: ReviewPrOptions) -> Result<ReviewReport> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 fn external_review_simulation(options: ReviewPrOptions) -> Result<ReviewReport> {
     external_review_runtime(options, ReviewExecutionRuntime::NonpublishableSimulation)
 }
@@ -2510,7 +2524,7 @@ fn external_review_runtime(
     let before = repository.snapshot()?;
     let sanitized_view = match runtime {
         ReviewExecutionRuntime::Verified => Some(SanitizedReviewerView::create(&repository)?),
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         ReviewExecutionRuntime::NonpublishableSimulation => None,
     };
     materialized_program.verify(&repository)?;
@@ -2585,7 +2599,7 @@ fn external_review_runtime(
             .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
                 confinement.context("verified reviewer omitted sanitized confinement")?,
             )),
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         ReviewExecutionRuntime::NonpublishableSimulation => process_spec
             .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
     })
@@ -2626,7 +2640,7 @@ fn external_review_runtime(
     }
     let command_succeeded = match runtime {
         ReviewExecutionRuntime::Verified => output.safety_sensitive_succeeded(),
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         ReviewExecutionRuntime::NonpublishableSimulation => {
             output.status.is_some_and(|status| status.success())
                 && !output.timed_out
@@ -3277,6 +3291,7 @@ fn validate_sanitized_changed_paths(paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn validate_sanitized_view_paths(selection: &SanitizedViewSelection) -> Result<()> {
     let mut folded = BTreeMap::<Vec<u8>, PathBuf>::new();
     let mut materialized = BTreeSet::<PathBuf>::new();
@@ -3318,6 +3333,7 @@ fn validate_sanitized_view_paths(selection: &SanitizedViewSelection) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn sanitized_view_parent_directories(
     entries: &BTreeMap<PathBuf, SnapshotTreeEntry>,
 ) -> Result<Vec<PathBuf>> {
@@ -3403,6 +3419,7 @@ fn sanitized_view_content_matches(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sanitized_view_binding(
     selection: &SanitizedViewSelection,
     directories: &BTreeMap<PathBuf, BoundReviewDirectory>,
@@ -3456,6 +3473,7 @@ fn sanitized_view_binding(
     Ok(domain_sha256(SANITIZED_REVIEW_VIEW_DOMAIN, &bytes))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn validate_sanitized_view_entry_mode(entry: &SnapshotTreeEntry) -> Result<()> {
     let mode = match entry {
         SnapshotTreeEntry::Missing => return Ok(()),
@@ -3535,6 +3553,7 @@ fn collect_sanitized_view_directory(
 }
 
 impl BoundReviewerProgram {
+    #[cfg(target_os = "linux")]
     fn bind_absolute_canonical(path: &Path) -> Result<Self> {
         validate_reviewer_program_path(path)?;
         if !path.is_absolute() {
@@ -3732,6 +3751,7 @@ fn is_versioned_program_name(name: &str, prefix: &str) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn rewrite_reviewer_shebang(bytes: &[u8], interpreter: &Path) -> Result<Vec<u8>> {
     let newline = bytes
         .iter()
@@ -3753,6 +3773,7 @@ fn rewrite_reviewer_shebang(bytes: &[u8], interpreter: &Path) -> Result<Vec<u8>>
     Ok(rewritten)
 }
 
+#[cfg(target_os = "linux")]
 fn materialize_reviewer_file(path: &Path, bytes: &[u8]) -> Result<MaterializedReviewerFile> {
     #[cfg(unix)]
     {
@@ -3937,6 +3958,7 @@ fn read_worktree_reviewer_program(
     }
 }
 
+#[cfg(unix)]
 fn read_absolute_reviewer_program(path: &Path) -> Result<BoundReviewerProgramFile> {
     #[cfg(unix)]
     {
@@ -3981,7 +4003,10 @@ fn read_absolute_reviewer_program(path: &Path) -> Result<BoundReviewerProgramFil
             bytes: contents,
         })
     }
-    #[cfg(not(unix))]
+}
+
+#[cfg(not(unix))]
+fn read_absolute_reviewer_program(_path: &Path) -> Result<BoundReviewerProgramFile> {
     bail!("absolute no-follow reviewer programs are unsupported on this platform")
 }
 
@@ -4056,6 +4081,7 @@ impl ReviewRepositoryBinding {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     fn confinement_profile(&self) -> Result<StrictOfflineWorkspaceProfile> {
         self.verify()?;
         let mut profile = StrictOfflineWorkspaceProfile::read_only(self.worktree_root.path());

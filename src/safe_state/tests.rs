@@ -977,13 +977,13 @@ fn existing_managed_root_accepts_0755_but_strict_state_root_does_not_chmod_it() 
     SafeRoot::open_or_create_managed(&root).expect("managed root accepts 0755");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct RestoreUnixMode {
     path: PathBuf,
     mode: u32,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for RestoreUnixMode {
     fn drop(&mut self) {
         let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));

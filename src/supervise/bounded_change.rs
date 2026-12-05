@@ -67,6 +67,7 @@ pub(super) struct Contract {
     planning_assignment: Option<AssignmentBinding>,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -118,6 +119,7 @@ fn exact_paths(paths: &[String], target: &str) -> Result<()> {
 }
 
 // Deliberately narrow adapters. Neither prose nor a shell parser chooses a program.
+#[cfg(unix)]
 fn adapter(command: &str, target: &str) -> Result<Vec<String>> {
     ensure!(
         command.len() <= 4096 && command.is_ascii(),
@@ -175,6 +177,17 @@ type PolicyIdentity = (
     Option<crate::merge::held_out::CargoDependencies>,
 );
 
+#[cfg(not(unix))]
+fn policy(
+    _repo: &Path,
+    _path: &Path,
+    _command_sha256: &str,
+    _target: &str,
+) -> Result<PolicyIdentity> {
+    bail!("bounded code change policy identity is unsupported on this host; no check can be authorized")
+}
+
+#[cfg(unix)]
 fn policy(repo: &Path, path: &Path, command_sha256: &str, target: &str) -> Result<PolicyIdentity> {
     ensure!(cfg!(unix), "bounded code change policy identity is unsupported on this host; no check can be authorized");
     ensure!(
@@ -188,8 +201,6 @@ fn policy(repo: &Path, path: &Path, command_sha256: &str, target: &str) -> Resul
         path.is_absolute() && !path.starts_with(repo),
         "validation policy must be outside the repository"
     );
-    #[cfg(not(unix))]
-    bail!("bounded code change policy identity is unsupported on this host; no check can be authorized");
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

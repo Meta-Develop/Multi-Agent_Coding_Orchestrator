@@ -677,7 +677,7 @@ fn recover_remote_binding_secret_temp_link(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn is_remote_binding_secret_temp_name(name: &str) -> bool {
     let prefix = format!(".{REMOTE_BINDING_SECRET_FILE}-");
     let Some(stem) = name
@@ -1430,9 +1430,9 @@ fn read_publication_journal_record(path: &Path) -> Result<Vec<u8>> {
     #[cfg(windows)]
     let path_metadata = &path_snapshot.metadata;
     #[cfg(not(windows))]
-    let path_metadata = fs::symlink_metadata(path)
+    let path_metadata = &fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect journal record {}", path.display()))?;
-    validate_publication_journal_record_metadata(path, &path_metadata, None)?;
+    validate_publication_journal_record_metadata(path, path_metadata, None)?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -1457,7 +1457,7 @@ fn read_publication_journal_record(path: &Path) -> Result<Vec<u8>> {
     #[cfg(windows)]
     let identity_matches = path_snapshot.identity == file_identity;
     #[cfg(not(windows))]
-    let identity_matches = publication_same_filesystem_identity(&path_metadata, &file_metadata);
+    let identity_matches = publication_same_filesystem_identity(path_metadata, &file_metadata);
     if !identity_matches {
         bail!(
             "publication journal record {} changed while it was opened",
@@ -1489,13 +1489,13 @@ fn read_publication_journal_record(path: &Path) -> Result<Vec<u8>> {
     #[cfg(windows)]
     let after = &after_snapshot.metadata;
     #[cfg(not(windows))]
-    let after = fs::symlink_metadata(path)
+    let after = &fs::symlink_metadata(path)
         .with_context(|| format!("failed to recheck journal record {}", path.display()))?;
-    validate_publication_journal_record_metadata(path, &after, None)?;
+    validate_publication_journal_record_metadata(path, after, None)?;
     #[cfg(windows)]
     let identity_matches = file_identity == after_snapshot.identity;
     #[cfg(not(windows))]
-    let identity_matches = publication_same_filesystem_identity(&file_metadata, &after);
+    let identity_matches = publication_same_filesystem_identity(&file_metadata, after);
     if !identity_matches || after.len() != file_metadata.len() {
         bail!(
             "publication journal record {} changed after it was read",
@@ -1505,6 +1505,7 @@ fn read_publication_journal_record(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(not(windows))]
 fn publication_same_filesystem_identity(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {

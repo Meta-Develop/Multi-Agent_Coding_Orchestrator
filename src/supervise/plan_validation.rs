@@ -80,6 +80,7 @@ pub(super) fn validate_assignment_phase_contract(plan: &SupervisorPlan) -> Resul
         // no-op here: the Codex default is applied by the launch binder.
         if let Some(runtime) = assignment.runtime {
             super::vibe_worker::validate_assignment(assignment, runtime)?;
+            super::deepseek_qualification::validate_assignment(assignment, runtime)?;
         }
         if assignment.phase != AssignmentPhase::Planning {
             continue;

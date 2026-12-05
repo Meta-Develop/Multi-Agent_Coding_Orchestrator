@@ -814,7 +814,7 @@ impl ManagedWorktreeRegistryStore {
                             return Err(error);
                         }
                     };
-                Ok(CreateRecoveryAdmission::Admitted(Some(
+                Ok(CreateRecoveryAdmission::Admitted(Some(Box::new(
                     ManagedWorktreeCreateLease {
                         name: name.to_string(),
                         incarnation_generation: incarnation.generation,
@@ -822,7 +822,7 @@ impl ManagedWorktreeRegistryStore {
                         _lock: kernel_lock,
                         _process_lease: process_lease,
                     },
-                )))
+                ))))
             }
         }
     }
@@ -1211,7 +1211,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_managed_registry_after_precheck_hook(hook: impl FnOnce() + 'static) {
     MANAGED_REGISTRY_AFTER_PRECHECK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1233,7 +1233,7 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn set_create_checkout_gap_hook(hook: impl FnOnce() + 'static) {
     CREATE_CHECKOUT_GAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
@@ -1310,7 +1310,7 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 fn set_create_cleanliness_gap_hook(
     phase: CreateCleanlinessGapPhase,
     hook: impl FnOnce() + 'static,
@@ -2151,6 +2151,7 @@ fn recover_pending_operations_with_held_removal_lease(
     )
 }
 
+#[cfg(any(not(test), unix))]
 fn recover_pending_operations_without_creation_cleanliness(
     repo: &Repository,
     store: &ManagedWorktreeRegistryStore,
@@ -3357,7 +3358,9 @@ fn recover_remove_operation(
             }
             if let Some(target) = current_target.as_ref() {
                 match target_liveness(target) {
+                    #[cfg(target_os = "linux")]
                     WorktreeTargetLiveness::Clear => {}
+                    #[cfg(target_os = "linux")]
                     WorktreeTargetLiveness::Live(evidence) => bail!(
                         "pending removal '{}' refused target liveness state=live before quarantine: {}",
                         operation.name,
@@ -3965,8 +3968,10 @@ fn verify_staged_worktree_metadata(
         if original_metadata_gitdir {
             let target = read_git_metadata_path(&metadata_gitdir_file, false)?;
             let resolved = resolve_metadata_path(&expected.metadata_dir, &target);
-            let matches_staging = staging_path.is_some_and(|staging| resolved == staging.join(".git"));
-            let matches_final = fs::canonicalize(&resolved).ok().as_ref() == Some(&worktree_git_file);
+            let matches_staging =
+                staging_path.is_some_and(|staging| resolved == staging.join(".git"));
+            let matches_final =
+                fs::canonicalize(&resolved).ok().as_ref() == Some(&worktree_git_file);
             if !matches_staging && !matches_final {
                 bail!("metadata gitdir link content changed before relative rewrite");
             }

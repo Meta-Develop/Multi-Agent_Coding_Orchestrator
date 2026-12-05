@@ -1,5 +1,6 @@
 //! Parent-held Gemini bootstrap observations. No wire-restorable authority or priced cost.
 use super::*;
+#[cfg(any(target_os = "linux", test))]
 use crate::runtime_adapter::GeminiBootstrapDescriptor as Descriptor;
 mod usage;
 use usage::{InvocationUsage, UsageBinding};
@@ -39,6 +40,7 @@ struct ReadOnlyLaunchBinding {
 }
 
 impl ReadOnlyLaunchBinding {
+    #[cfg(target_os = "linux")]
     fn bind(command: &ExternalAgentCommand) -> Result<Self> {
         command
             .verified_live_token_grant()
@@ -222,6 +224,9 @@ fn read_only_native_paths(evidence: &HeldEvidence, cwd: &Path) -> Result<Vec<Pat
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
+// The portable receiver decodes the full payload before refusing native events.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct NativeToolEvent {
     action_id: u64,
     kind: String,
@@ -539,6 +544,7 @@ fn native_observation_timestamp() -> Result<String> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct Message {
     nonce: String,
     sequence: u64,
@@ -547,6 +553,7 @@ struct Message {
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 enum Body {
     Hello {
         #[serde(rename = "bootstrapSha256")]
@@ -578,6 +585,7 @@ enum Body {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct ClosureEntry {
     path: String,
     original_sha256: String,
@@ -586,6 +594,7 @@ struct ClosureEntry {
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct WireEvent {
     kind: String,
     call_id: u64,
@@ -613,6 +622,7 @@ struct WireEvent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(any(target_os = "linux", test))]
 struct WireUsage {
     prompt_token_count: Option<u64>,
     candidates_token_count: Option<u64>,
@@ -622,6 +632,7 @@ struct WireUsage {
     tool_use_prompt_token_count: Option<u64>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl WireUsage {
     fn counters(&self) -> [Option<u64>; 6] {
         [
@@ -658,6 +669,7 @@ impl WireUsage {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 struct Protocol {
     nonce: String,
     prompt_sha256: String,
@@ -669,6 +681,7 @@ struct Protocol {
     evidence: HeldEvidence,
     grant: Option<crate::supervise_budget::LiveTokenGrant>,
     release_authority: ReleaseAuthority,
+    #[cfg(target_os = "linux")]
     release_requires_revalidation: bool,
     read_only: bool,
     result_sha256: Option<String>,
@@ -676,8 +689,10 @@ struct Protocol {
     native_journal: Option<NativeToolJournal>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 enum ReleaseAuthority {
     Unavailable,
+    #[cfg(target_os = "linux")]
     ManagedOAuth,
     // This seam drives deterministic state tests only. No launch manifest,
     // environment variable or deserializer can construct it.
@@ -688,29 +703,34 @@ enum ReleaseAuthority {
 // Protocol failures have already applied the accounting policy in receive().
 // All other receiver failures break custody, including framing, peer/liveness,
 // release revalidation and ACK failures.
+#[cfg(any(target_os = "linux", test))]
 enum ReceiverError {
     Transport(String),
     Protocol(String),
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl From<String> for ReceiverError {
     fn from(error: String) -> Self {
         Self::Transport(error)
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl From<&str> for ReceiverError {
     fn from(error: &str) -> Self {
         Self::Transport(error.into())
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 enum FrameProgress {
     Buffered,
     Message,
     WouldBlock,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Protocol {
     fn new(
         nonce: String,
@@ -728,6 +748,7 @@ impl Protocol {
             evidence: HeldEvidence::default(),
             grant,
             release_authority: ReleaseAuthority::Unavailable,
+            #[cfg(target_os = "linux")]
             release_requires_revalidation: false,
             read_only: false,
             result_sha256: None,
@@ -1026,7 +1047,10 @@ impl Protocol {
                 // Mark conservatively BEFORE ACK. Lost ACK cannot refund a
                 // potentially released request, even if no usage arrived.
                 self.evidence.provider_released = true;
-                self.release_requires_revalidation = true;
+                #[cfg(target_os = "linux")]
+                {
+                    self.release_requires_revalidation = true;
+                }
             }
             "observation"
                 if old.released
@@ -1123,11 +1147,13 @@ impl Protocol {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     fn take_release_revalidation(&mut self) -> bool {
         std::mem::take(&mut self.release_requires_revalidation)
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn is_digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1135,6 +1161,7 @@ fn is_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn verify_closure(closure: &[ClosureEntry]) -> Result<()> {
     const ROOT: &str =
         "/nix/store/xxd1smzi0a54ldwpc3l8d4v7k2bgjcpl-gemini-cli-0.41.2/share/gemini-cli/";

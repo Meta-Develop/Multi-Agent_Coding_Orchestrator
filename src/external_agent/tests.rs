@@ -874,6 +874,24 @@ impl PreActionJournalSink for RecordingPreActionJournal {
     }
 }
 
+fn normalized_relative_test_path(path: &str) -> PathBuf {
+    Path::new(path).components().collect()
+}
+
+pub(super) fn absolute_test_path(unix_path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        Path::new(r"C:\")
+            .join(unix_path.trim_start_matches('/'))
+            .components()
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(unix_path)
+    }
+}
+
 fn test_review_context() -> ReviewContext {
     ReviewContext::new(
         "issue28-test",
@@ -887,6 +905,9 @@ fn test_review_context() -> ReviewContext {
 
 #[test]
 fn production_adapter_fails_closed_for_incomplete_file_and_command_manifests() {
+    let workspace = absolute_test_path("/workspace");
+    let readme = workspace.join("README.md");
+    let command = format!("sed -n 1p {}", readme.display());
     let context = test_review_context();
     let mut journal = RecordingPreActionJournal::default();
     let mut reviewer = DuplexApprovalReviewer {
@@ -895,7 +916,7 @@ fn production_adapter_fails_closed_for_incomplete_file_and_command_manifests() {
         journal: &mut journal,
         reviewer: PreActionReviewer::default(),
         observed_denials: Vec::new(),
-        workspace: Path::new("/workspace"),
+        workspace: &workspace,
     };
     let file_response = codex_app_server::ApprovalReviewer::review(
         &mut reviewer,
@@ -905,7 +926,7 @@ fn production_adapter_fails_closed_for_incomplete_file_and_command_manifests() {
             turn_id: "turn-1".to_string(),
             item_id: "file-1".to_string(),
             command: None,
-            cwd: Some("/workspace".to_string()),
+            cwd: Some(workspace.to_string_lossy().into_owned()),
             reason: Some("missing changes".to_string()),
             ceiling_expansion_requested: false,
             item: serde_json::json!({
@@ -929,21 +950,21 @@ fn production_adapter_fails_closed_for_incomplete_file_and_command_manifests() {
             thread_id: "thread-1".to_string(),
             turn_id: "turn-1".to_string(),
             item_id: "command-1".to_string(),
-            command: Some("sed -n 1p /workspace/README.md".to_string()),
-            cwd: Some("/workspace".to_string()),
+            command: Some(command.clone()),
+            cwd: Some(workspace.to_string_lossy().into_owned()),
             reason: None,
             ceiling_expansion_requested: false,
             item: serde_json::json!({
                 "id": "command-1",
                 "type": "commandExecution",
                 "status": "inProgress",
-                "command": "sed -n 1p /workspace/README.md",
-                "cwd": "/workspace",
+                "command": command,
+                "cwd": workspace,
                 "commandActions": [{
                     "type": "read",
                     "command": "sed",
                     "name": "README.md",
-                    "path": "/workspace/README.md"
+                    "path": readme
                 }]
             }),
             raw_params: serde_json::json!({}),
@@ -2155,6 +2176,7 @@ fn fake_stays_non_publishable_and_is_not_worktree_writable() {
     assert!(!report.publishable);
 }
 
+#[cfg(unix)]
 fn contained_fake_app_server(
     mode: &str,
     journal: &mut RecordingPreActionJournal,
@@ -2355,6 +2377,7 @@ else:
     ))
 }
 
+#[cfg(unix)]
 fn nonpublishable_trusted_compatibility_fake_app_server(
     mode: &str,
     journal: &mut RecordingPreActionJournal,
@@ -2372,6 +2395,7 @@ fn nonpublishable_trusted_compatibility_fake_app_server(
     .expect("trusted compatibility fake app-server process")
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_trusted_compatibility_fake_delivers_denial_before_decline() {
     let mut journal = RecordingPreActionJournal::default();
@@ -2422,6 +2446,7 @@ fn nonpublishable_trusted_compatibility_fake_delivers_denial_before_decline() {
     assert_eq!(metrics.reviewed_action_denials.numerator, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_trusted_compatibility_fake_journals_before_marker() {
     let mut journal = RecordingPreActionJournal::default();
@@ -2452,6 +2477,7 @@ fn nonpublishable_trusted_compatibility_fake_journals_before_marker() {
     assert_eq!(metrics.reviewed_action_denials.numerator, 0);
 }
 
+#[cfg(unix)]
 fn assert_failed_partial_app_server(
     interaction: &std::result::Result<codex_app_server::AppServerOutcome, String>,
 ) -> &codex_app_server::AppServerOutcome {
@@ -2470,6 +2496,7 @@ fn assert_failed_partial_app_server(
     partial
 }
 
+#[cfg(unix)]
 #[test]
 fn production_duplex_consumer_refuses_fallback_required_child_with_typed_denial() {
     let mut journal = RecordingPreActionJournal::default();
@@ -2512,6 +2539,7 @@ fn production_duplex_consumer_refuses_fallback_required_child_with_typed_denial(
     assert_eq!(metrics.reviewed_action_denials.denominator, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_trusted_compatibility_fake_journal_failure_cancels() {
     let mut journal = RecordingPreActionJournal {
@@ -2562,6 +2590,7 @@ fn nonpublishable_trusted_compatibility_fake_journal_failure_cancels() {
     assert_eq!(metrics.reviewed_action_denials.denominator, 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn nonpublishable_trusted_compatibility_protocol_loss_retains_evidence() {
     let mut journal = RecordingPreActionJournal::default();
@@ -2712,6 +2741,16 @@ fn verified_contained_fake_app_server_proves_duplex_ordering_and_confinement() {
     );
 }
 
+// Path-only controls: this fixture grants no custody or owner-private storage proof.
+fn create_control_path_fixture(workspace: &Path) -> Result<()> {
+    fs::create_dir_all(workspace.join(".git"))?;
+    for root in PERMANENT_CONTROL_ROOTS.iter().chain(POLICY_CONTROL_ROOTS) {
+        fs::create_dir_all(workspace.join(root))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
     fs::create_dir_all(workspace)?;
     let repository = git2::Repository::init(workspace)?;
@@ -2726,6 +2765,7 @@ fn create_mandatory_control_roots(workspace: &Path) -> Result<()> {
 
 fn create_linked_control_roots(root: &Path) -> Result<PathBuf> {
     let repository = git2::Repository::init(root.join("primary"))?;
+    #[cfg(unix)]
     for name in ["maco", "maco-state-migration-v1"] {
         crate::safe_state::SafeRoot::open_or_create(repository.commondir().join(name))?;
     }
@@ -2804,10 +2844,10 @@ fn create_linked_git_metadata_fixture(root: &Path) -> Result<(PathBuf, PathBuf, 
     Ok((primary, child, common, child_git_dir))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 type PrimaryGitSurfaceSnapshot = (git2::Oid, Vec<(Vec<u8>, git2::Oid, u32)>);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_primary_git_surface(repo: &Path) -> Result<PrimaryGitSurfaceSnapshot> {
     let repository = crate::git_repository::open(repo)?;
     let head = repository.head()?.target().context("primary HEAD")?;
@@ -2819,7 +2859,7 @@ fn snapshot_primary_git_surface(repo: &Path) -> Result<PrimaryGitSurfaceSnapshot
     Ok((head, entries))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_tracked_head_blobs(
     repo: &Path,
     head: git2::Oid,
@@ -2856,7 +2896,7 @@ fn snapshot_tracked_head_blobs(
     Ok(blobs)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_worktree_status(repo: &Path) -> Result<BTreeMap<PathBuf, u32>> {
     let repository = crate::git_repository::open(repo)?;
     let mut options = git2::StatusOptions::new();
@@ -6427,7 +6467,7 @@ fn environment_failure_category_spellings_are_stable() -> Result<()> {
 #[test]
 fn runtime_model_catalog_rejects_custom_executable_with_typed_failure() {
     let failure = load_codex_runtime_model_catalog(
-        Path::new("/tmp/untrusted-custom-codex"),
+        &absolute_test_path("/tmp/untrusted-custom-codex"),
         Path::new("."),
         Duration::from_secs(1),
     )
@@ -6438,9 +6478,12 @@ fn runtime_model_catalog_rejects_custom_executable_with_typed_failure() {
         EnvironmentFailureCategory::RuntimeModelCatalogUnavailable
     );
     assert!(failure.requirement.is_none());
+    #[cfg(target_os = "linux")]
     assert!(failure
         .summary
         .contains("cause=untrusted_custom_executable"));
+    #[cfg(not(target_os = "linux"))]
+    assert!(failure.summary.contains("cause=unsupported_platform"));
     assert!(!failure.remediation.is_empty());
 }
 
@@ -6692,15 +6735,18 @@ fn credential_redaction_covers_reports_json_logs_and_materialized_auth_values() 
     assert!(redacted.contains("[REDACTED]"));
     assert!(!format!("{redactor:?}").contains(environment_secret));
 
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().join("redacted-log");
-    let mut reservation =
-        SecureOutputRoot::open_or_create(&root)?.reserve(OsStr::new("events.jsonl"))?;
-    write_redacted_json_log(&mut reservation, output.as_bytes(), &redactor)?;
-    let persisted = String::from_utf8(reservation.read_bounded(OUTPUT_TEE_LIMIT_BYTES)?)?;
-    assert!(!persisted.contains(environment_secret));
-    assert!(!persisted.contains(auth_secret));
-    assert!(persisted.contains("[REDACTED]"));
+    #[cfg(unix)]
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("redacted-log");
+        let mut reservation =
+            SecureOutputRoot::open_or_create(&root)?.reserve(OsStr::new("events.jsonl"))?;
+        write_redacted_json_log(&mut reservation, output.as_bytes(), &redactor)?;
+        let persisted = String::from_utf8(reservation.read_bounded(OUTPUT_TEE_LIMIT_BYTES)?)?;
+        assert!(!persisted.contains(environment_secret));
+        assert!(!persisted.contains(auth_secret));
+        assert!(persisted.contains("[REDACTED]"));
+    }
 
     let oversized_values = (0..=MAX_CREDENTIAL_REDACTION_PATTERNS)
         .map(|index| format!("distinct-credential-pattern-{index:04}-31"))
@@ -9684,21 +9730,27 @@ fn record_completed_target_refuses_missing_and_conflicting_acp_identity() -> Res
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_FIXTURE_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/runtime_adapter/grok"
 );
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_TEST_NAME: &str =
     "external_agent::tests::writable_grok_acp_run_external_agent_accepts_bounded_write_and_parent_evidence";
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_ENV: &str =
     "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER";
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT_ENV: &str =
     "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT";
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT: &[u8] =
     b"writable Grok ACP production helper completed\n";
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_STRUCTURED_OUTPUT_SCHEMA: &str = r#"{"properties":{"accepted":{"type":"boolean"},"path":{"type":"string"}},"required":["accepted","path"],"type":"object"}"#;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn install_selected_writable_grok_acp_executable(
     bin: &Path,
     mode: &str,
@@ -9729,7 +9781,7 @@ fn install_selected_writable_grok_acp_executable(
     Ok(provider_dst)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn selected_writable_grok_acp_stdio_command(
     program: &Path,
     workspace: &Path,
@@ -10096,7 +10148,7 @@ fn writable_grok_acp_run_external_agent_helper(fixture_mode: &str) -> Result<()>
 fn nonpublishable_managed_child_grok_acp_stdio_cancelled_before_launch() {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("child-worktree");
-    create_mandatory_control_roots(&workspace).expect("controls");
+    fs::create_dir(&workspace).expect("workspace");
     fs::write(workspace.join("prompt.md"), "cancel\n").expect("prompt");
     let provider = write_fake_grok_acp_stdio_provider(temp.path(), "success").expect("provider");
     let command = managed_child_grok_acp_stdio_command(&provider, &workspace, None);
@@ -10740,10 +10792,10 @@ fn claude_bare_auth_accepts_only_the_api_key_source() {
 fn writable_grok_external_boundary_names_every_selection_and_confinement_refusal() -> Result<()> {
     let generic = ExternalAgentCommand::codex(
         "grok",
-        "/workspace",
-        "/run/prompt.md",
-        "/run/events.jsonl",
-        "/run/report.json",
+        absolute_test_path("/workspace"),
+        absolute_test_path("/run/prompt.md"),
+        absolute_test_path("/run/events.jsonl"),
+        absolute_test_path("/run/report.json"),
         Duration::from_secs(1),
     )
     .with_runtime_adapter(
@@ -10778,7 +10830,12 @@ fn writable_grok_external_boundary_names_every_selection_and_confinement_refusal
         .as_deref()
         .is_some_and(|error| error.contains(WRITABLE_GROK_SELECTION_EVIDENCE_MISSING)));
 
-    let selected = selected_writable_grok_command("grok", "/workspace", "/run/prompt.md", "/run")?;
+    let selected = selected_writable_grok_command(
+        "grok",
+        absolute_test_path("/workspace"),
+        absolute_test_path("/run/prompt.md"),
+        absolute_test_path("/run"),
+    )?;
     let missing_confinement = run_external_agent(&selected);
     assert!(!missing_confinement.stdout.target_launch_attempted);
     assert!(missing_confinement
@@ -10848,9 +10905,9 @@ fn lower_grok_writable_admission_requires_selection_and_unchanged_confinement() 
     for effort in ["low", "medium"] {
         let unselected = writable_grok_command_before_runtime_selection(
             "grok",
-            "/workspace",
-            "/run/prompt",
-            "/run",
+            absolute_test_path("/workspace"),
+            absolute_test_path("/run/prompt"),
+            absolute_test_path("/run"),
         )?
         .with_model_selection(Some("grok-4.6".into()), Some(effort.into()));
         assert!(unselected.current_grok_writable_contract().is_err());
@@ -10868,7 +10925,7 @@ fn lower_grok_writable_admission_requires_selection_and_unchanged_confinement() 
         ));
         assert_eq!(
             selected.selected_grok_writable_workspace()?,
-            Path::new("/workspace")
+            absolute_test_path("/workspace").as_path()
         );
         let drift = selected.with_model_selection(Some("grok-4.6".into()), Some("xhigh".into()));
         assert!(drift.current_grok_writable_contract().is_err());
@@ -13612,7 +13669,7 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
     let temp_root = fs::canonicalize(temp.path())?;
     for missing in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
         let workspace = temp.path().join(missing.trim_start_matches('.'));
-        create_mandatory_control_roots(&workspace)?;
+        create_control_path_fixture(&workspace)?;
         let control = workspace.join(missing);
         let metadata = fs::symlink_metadata(&control)?;
         assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
@@ -13629,7 +13686,7 @@ fn mandatory_controls_must_exist_while_policy_files_remain_optional() -> Result<
     }
 
     let workspace = temp.path().join("optional-policy-files");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     let controls = protected_worktree_controls_for(&workspace, &[])?;
     assert!(controls.iter().all(|control| {
         !POLICY_CONTROL_FILES
@@ -14272,10 +14329,10 @@ fn protected_worktree_controls_use_exact_descendant_exceptions() -> Result<()> {
 fn absent_exact_policy_exceptions_materialize_only_regular_files() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::create_dir_all(workspace.join(".agents/docs"))?;
     let exceptions = [
-        PathBuf::from(".agents/docs/new-policy.md"),
+        normalized_relative_test_path(".agents/docs/new-policy.md"),
         PathBuf::from(".gitignore"),
         PathBuf::from("AGENTS.md"),
     ];
@@ -14324,9 +14381,9 @@ fn absent_exact_policy_exceptions_materialize_only_regular_files() -> Result<()>
 fn absent_policy_exception_rejects_raced_existing_file() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::create_dir_all(workspace.join(".agents/docs"))?;
-    let relative = PathBuf::from(".agents/docs/raced-policy.md");
+    let relative = normalized_relative_test_path(".agents/docs/raced-policy.md");
     let target = validate_control_exception_target(&workspace, &relative)?;
     assert_eq!(target.kind, ControlExceptionKind::AbsentRegularFile);
     fs::write(workspace.join(&relative), "raced file\n")?;
@@ -14481,12 +14538,12 @@ fn replaced_materialized_policy_file_is_rejected_before_outer_exception() -> Res
 fn absent_policy_exception_rejects_missing_and_nondirectory_parents() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::write(workspace.join(".agents/not-a-directory"), "policy\n")?;
 
     for relative in [
-        PathBuf::from(".agents/missing/new-policy.md"),
-        PathBuf::from(".agents/not-a-directory/new-policy.md"),
+        normalized_relative_test_path(".agents/missing/new-policy.md"),
+        normalized_relative_test_path(".agents/not-a-directory/new-policy.md"),
     ] {
         let error = protected_worktree_controls_for(&workspace, std::slice::from_ref(&relative))
             .expect_err("unsafe parent chain must fail closed");
@@ -14531,7 +14588,7 @@ fn absent_policy_exception_rejects_symlinked_parent_and_workspace() -> Result<()
 fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::create_dir(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/policy.md"), "policy\n")?;
     fs::write(workspace.join(".gitignore"), "target\n")?;
@@ -14551,10 +14608,11 @@ fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> 
         vec![PathBuf::from(".maco-cache")],
         vec![PathBuf::from(".codex")],
         vec![PathBuf::from(".agents")],
+        #[cfg(unix)]
         vec![PathBuf::from(".agents/link")],
         vec![
-            PathBuf::from(".agents/docs"),
-            PathBuf::from(".agents/docs/policy.md"),
+            normalized_relative_test_path(".agents/docs"),
+            normalized_relative_test_path(".agents/docs/policy.md"),
         ],
     ] {
         assert!(
@@ -14569,7 +14627,7 @@ fn control_exceptions_reject_invalid_permanent_symlink_and_ambiguous_paths() -> 
 fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::create_dir_all(workspace.join(".agents/docs"))?;
     fs::write(workspace.join(".agents/docs/policy.md"), "policy\n")?;
     fs::write(workspace.join(".cursorignore"), "ignored\n")?;
@@ -14578,7 +14636,7 @@ fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> 
     let forward = protected_worktree_controls_for(
         &workspace,
         &[
-            PathBuf::from(".agents/docs/policy.md"),
+            normalized_relative_test_path(".agents/docs/policy.md"),
             PathBuf::from(".cursorignore"),
         ],
     )?;
@@ -14586,7 +14644,7 @@ fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> 
         &workspace,
         &[
             PathBuf::from(".cursorignore"),
-            PathBuf::from(".agents/docs/policy.md"),
+            normalized_relative_test_path(".agents/docs/policy.md"),
         ],
     )?;
 
@@ -14617,7 +14675,7 @@ fn policy_controls_include_non_git_ignores_and_construct_deterministically() -> 
 fn structured_failed_command_denials_are_typed_deduplicated_and_redacted() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let workspace = temp.path().join("workspace");
-    create_mandatory_control_roots(&workspace)?;
+    create_control_path_fixture(&workspace)?;
     fs::write(workspace.join("AGENTS.md"), "policy\n")?;
     fs::create_dir(workspace.join("incoming"))?;
     let command = ExternalAgentCommand::codex(
@@ -14700,7 +14758,7 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
     let workspace = create_linked_control_roots(temp.path())?;
     let incoming = temp.path().join("incoming");
     fs::create_dir(&incoming)?;
-    let exception = PathBuf::from(".agents/policy-portable.md");
+    let exception = normalized_relative_test_path(".agents/policy-portable.md");
     fs::write(workspace.join(&exception), "policy\n")?;
     fs::write(workspace.join(".gitattributes"), "* text=auto\n")?;
     fs::write(workspace.join(".cursorignore"), "ignored\n")?;
@@ -14714,7 +14772,17 @@ fn codex_inner_permissions_keep_exact_reads_writes_and_toml_escaping() -> Result
         Duration::from_secs(1),
     )
     .with_worktree_control_exception(&exception);
+    #[cfg(unix)]
     let controls = protected_worktree_controls(&command)?;
+    // This assertion exercises TOML projection, not platform custody qualification.
+    #[cfg(not(unix))]
+    let controls = {
+        let mut controls =
+            protected_worktree_controls_for(&workspace, &command.worktree_control_exceptions)?;
+        controls.writable_artifact_root =
+            Some(validate_artifact_parent_disjoint(&command, &controls)?);
+        controls
+    };
     let permissions = codex_filesystem_permissions(&command, &controls);
 
     assert!(permissions.contains("\":minimal\"=\"read\""));
@@ -18909,5 +18977,22 @@ fn rp714_gemini_bootstrap_preserves_typed_attribution_refusal() -> Result<()> {
         .as_deref()
         .unwrap()
         .contains("other bootstrap error"));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unsupported_private_storage_fails_closed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let output = temp.path().join("codex-home");
+    let error = SecureOutputRoot::open_or_create(&output).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("secure output capabilities are not implemented"));
+    assert!(!output.exists());
+    let private = temp.path().join("owner-private");
+    let error = crate::safe_state::SafeRoot::open_or_create(&private).unwrap_err();
+    assert!(error.to_string().contains("owner-private"));
+    assert!(!private.exists());
     Ok(())
 }

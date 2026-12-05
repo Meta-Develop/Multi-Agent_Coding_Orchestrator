@@ -82,7 +82,9 @@ pub(crate) fn journaled_worker_arguments(arguments: &mut Vec<std::ffi::OsString>
 
 /// The maximum equals the existing --time-limit 3600 of the Vibe argv template;
 /// Vibe accepts a default above 300 only when both keys are set.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const JOURNALED_BASH_DEFAULT_TIMEOUT_SECONDS: u32 = 1800;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const JOURNALED_BASH_MAX_TIMEOUT_SECONDS: u32 = 3600;
 
 /// Encode the held per-attempt shell path as TOML data, never shell source.

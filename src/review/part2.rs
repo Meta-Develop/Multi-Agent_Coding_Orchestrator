@@ -23,6 +23,9 @@ struct SnapshotPathOrigin {
     ignored: bool,
 }
 
+// Preserve the snapshot binding shape on hosts whose no-follow reader fails closed.
+// Its variants are constructed only by Unix readers (and platform-neutral tests).
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 enum SnapshotTreeEntry {
     Missing,

@@ -7,17 +7,16 @@
 
 use std::{
     env,
-    ffi::{CString, OsStr, OsString},
-    fmt,
-    fs::File,
-    io::{self, Read, Seek, SeekFrom, Write},
+    ffi::{OsStr, OsString},
+    fmt, io,
     path::{Path, PathBuf},
 };
 
 #[cfg(target_os = "linux")]
 use std::{
-    fs,
-    fs::OpenOptions,
+    ffi::CString,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{
@@ -28,27 +27,47 @@ use std::{
 };
 
 #[cfg(not(target_os = "linux"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The non-Linux prepare_exec_plan stub retains its fd parameter type."
+    )
+)]
 type RawFd = i32;
 
+#[cfg(target_os = "linux")]
 pub(crate) const PINNED_EXEC_REQUEST_VERSION: u8 = 1;
 pub(crate) const HIDDEN_PINNED_EXEC_ARGUMENT: &str = "--maco-internal-pinned-exec-v1";
+#[cfg(target_os = "linux")]
 pub(crate) const PINNED_EXEC_DESCRIPTOR_NAME: &str = "pinned-exec-request-v1";
 // v1 remains byte-identical for implicit-current-helper callers. v2 adds the
 // source-bound main helper to the same digest-protected request.
+#[cfg(target_os = "linux")]
 const SOURCE_BOUND_REQUEST_VERSION: u8 = 2;
 const SOURCE_BOUND_HELPER_ARGUMENT: &str = "--maco-internal-source-bound-pinned-exec-v1";
 // Unprivileged FD execution only. This mode cannot attest host-root provenance.
 pub(crate) const SEALED_NATIVE_HELPER_ARGUMENT: &str = "--maco-internal-sealed-native-exec-v1";
+#[cfg(target_os = "linux")]
 const REQUEST_MAGIC: &[u8] = b"MACO-PINNED-EXEC\0";
 const SHA256_BYTES: usize = 32;
+#[cfg(target_os = "linux")]
 const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
+#[cfg(target_os = "linux")]
 const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_EXECUTABLE_PATH_BYTES: usize = 4096;
+#[cfg(target_os = "linux")]
 const MAX_SHEBANG_BYTES: usize = 256;
+#[cfg(target_os = "linux")]
 const MAX_PINNED_ARGUMENTS: usize = 256;
+#[cfg(target_os = "linux")]
 const MAX_PINNED_ARGUMENT_BYTES: usize = 32 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_PINNED_ARGUMENT_TOTAL_BYTES: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 #[cfg(target_os = "linux")]
@@ -109,6 +128,13 @@ struct MainHelperPackageIdentity {
 // Decoded data is image continuity, never a parent capability. In particular,
 // canonical wire + a self-computed digest cannot construct SourceBoundMainHelper.
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The shared verified-request type retains its helper continuity data."
+    )
+)]
 struct MainHelperImageBinding {
     executable: ExecutableBinding,
     source_sha256: [u8; SHA256_BYTES],
@@ -816,16 +842,17 @@ impl fmt::Debug for EncodedPinnedExecDescriptor {
 }
 
 impl EncodedPinnedExecDescriptor {
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn digest_hex(&self) -> String {
         hex_encode(&self.digest)
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn into_parts(self) -> (Vec<u8>, String) {
         let digest = hex_encode(&self.digest);
         (self.bytes, digest)
@@ -833,6 +860,13 @@ impl EncodedPinnedExecDescriptor {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Opaque return type of the fail-closed descriptor decoder on non-Linux."
+    )
+)]
 pub(crate) struct VerifiedPinnedExecRequest {
     source: ExecutableBinding,
     script: Option<ScriptBinding>,
@@ -866,12 +900,26 @@ impl fmt::Debug for VerifiedPinnedExecRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "The shared prepared-plan type retains its descriptor policy."
+    )
+)]
 pub(crate) enum ExecDescriptorPolicy {
     CloseOnExec,
     RetainForScriptPath,
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Opaque return type of the fail-closed execution-plan API on non-Linux."
+    )
+)]
 pub(crate) struct PreparedPinnedExecPlan {
     executable: ExecutableBinding,
     argv: Vec<Vec<u8>>,
@@ -898,19 +946,22 @@ impl fmt::Debug for PreparedPinnedExecPlan {
 }
 
 impl PreparedPinnedExecPlan {
+    #[cfg(target_os = "linux")]
     pub(crate) fn executable(&self) -> &ExecutableBinding {
         &self.executable
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn argv(&self) -> &[Vec<u8>] {
         &self.argv
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn script(&self) -> Option<&ExecutableBinding> {
         self.script.as_ref()
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) const fn script_descriptor_policy(&self) -> ExecDescriptorPolicy {
         self.script_descriptor_policy
     }
@@ -1064,6 +1115,7 @@ impl PinnedDirectExecutable {
         validated_current_helper_path()
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn hidden_helper_argument(&self) -> &'static str {
         if self.main_helper.is_some() {
             SOURCE_BOUND_HELPER_ARGUMENT
@@ -1146,6 +1198,13 @@ impl PinnedDirectExecutable {
     }
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Retain the helper-validation API that refuses unsupported hosts."
+    )
+)]
 pub(crate) fn validate_helper_path(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1172,6 +1231,13 @@ pub(crate) fn validated_current_helper_path() -> io::Result<PathBuf> {
     }
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Retain the descriptor-validation API that refuses unsupported hosts."
+    )
+)]
 pub(crate) fn validate_descriptor_digest(descriptor: &[u8], digest: &OsStr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -1196,6 +1262,13 @@ pub(crate) fn validate_descriptor_digest(descriptor: &[u8], digest: &OsStr) -> i
     }
 }
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Retain the decoder API that refuses unsupported hosts."
+    )
+)]
 pub(crate) fn decode_verified_descriptor(
     descriptor: &[u8],
     digest: &OsStr,
@@ -1396,6 +1469,13 @@ impl VerifiedPinnedExecRequest {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Retain the execution-plan API that refuses unsupported hosts."
+        )
+    )]
     pub(crate) fn prepare_exec_plan(&self, script_fd: RawFd) -> io::Result<PreparedPinnedExecPlan> {
         #[cfg(target_os = "linux")]
         {
@@ -1862,6 +1942,13 @@ fn materialize_sealed_checked(
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "Retain the sealing API that refuses unsupported hosts."
+    )
+)]
 pub(crate) fn materialize_sealed(_binding: &ExecutableBinding) -> io::Result<()> {
     Err(unsupported())
 }
@@ -2784,6 +2871,7 @@ fn hash_reader_with_prefix_checked(
     Ok((hasher.finalize(), prefix, total))
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone)]
 struct Sha256 {
     state: [u32; 8],
@@ -2792,6 +2880,7 @@ struct Sha256 {
     total_bytes: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Sha256 {
     const INITIAL: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -2924,12 +3013,14 @@ impl Sha256 {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn sha256(bytes: &[u8]) -> io::Result<[u8; SHA256_BYTES]> {
     let mut state = Sha256::new();
     state.update(bytes)?;
     Ok(state.finalize())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len().saturating_mul(2));
@@ -2940,6 +3031,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     output
 }
 
+#[cfg(target_os = "linux")]
 fn decode_sha256_hex(bytes: &[u8]) -> io::Result<[u8; SHA256_BYTES]> {
     if bytes.len() != SHA256_HEX_BYTES {
         return Err(invalid_input("pinned executable digest was malformed"));
@@ -2951,6 +3043,7 @@ fn decode_sha256_hex(bytes: &[u8]) -> io::Result<[u8; SHA256_BYTES]> {
     Ok(output)
 }
 
+#[cfg(target_os = "linux")]
 fn decode_lower_hex(byte: u8) -> io::Result<u8> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
@@ -2959,6 +3052,7 @@ fn decode_lower_hex(byte: u8) -> io::Result<u8> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn constant_time_eq(left: &[u8; SHA256_BYTES], right: &[u8; SHA256_BYTES]) -> bool {
     left.iter()
         .zip(right)
@@ -2966,14 +3060,17 @@ fn constant_time_eq(left: &[u8; SHA256_BYTES], right: &[u8; SHA256_BYTES]) -> bo
         == 0
 }
 
+#[cfg(target_os = "linux")]
 fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+#[cfg(target_os = "linux")]
 fn file_too_large(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::FileTooLarge, message)
 }

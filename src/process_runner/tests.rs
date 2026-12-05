@@ -7784,6 +7784,7 @@ fn guardian_reaps_unit_and_blocks_mutation_after_runner_sigabrt() {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn strict_backend_available_for_tests() -> bool {
     static AVAILABILITY: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     match AVAILABILITY.get_or_init(|| {
@@ -7833,6 +7834,7 @@ fn strict_backend_available_for_tests() -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 fn strict_backend_available_for_tests() -> bool {
     false
 }

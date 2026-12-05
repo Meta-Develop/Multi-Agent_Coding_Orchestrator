@@ -2217,7 +2217,7 @@ fn trusted_canonical_unix_executable(candidate: &Path) -> Option<PathBuf> {
         .then_some(canonical)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn find_trusted_nix_store_executable_in_path(name: &str, path: &OsStr) -> Option<PathBuf> {
     env::split_paths(path)
         .filter(|directory| directory.is_absolute() && directory.starts_with("/nix/store"))
@@ -2232,7 +2232,7 @@ fn find_trusted_nix_store_executable_in_path(name: &str, path: &OsStr) -> Option
         })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn required_trusted_nix_store_executable(name: &str, path: &OsStr) -> io::Result<PathBuf> {
     find_trusted_nix_store_executable_in_path(name, path).ok_or_else(|| {
         io::Error::new(
@@ -3290,10 +3290,14 @@ impl PreparedChildIo {
 /// stdio handle can be retained after [`run_process_interactive`] returns.
 /// Read-only identities exposed while a strict Linux target remains blocked at its start gate.
 pub(crate) struct ContainedProcessStartGate<'a> {
+    // This cross-platform callback type retains its borrowed Linux gate identities.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     runtime_directory: &'a Path,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     cgroup_path: &'a Path,
 }
 
+#[cfg(target_os = "linux")]
 impl ContainedProcessStartGate<'_> {
     pub(crate) fn runtime_directory(&self) -> &Path {
         self.runtime_directory
@@ -3459,6 +3463,7 @@ impl ContainedProcessSession<'_> {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn check_private_channel_live(&mut self) -> Result<(), String> {
         self.ensure_interactive_live()?;
         self.output_drainers.drain_ready();

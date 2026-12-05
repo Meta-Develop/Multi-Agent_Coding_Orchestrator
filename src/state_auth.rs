@@ -5,6 +5,8 @@
 //! External control stores retain the completed repository-state context;
 //! payload execution and confinement have separate admission gates.
 
+#[cfg(unix)]
+use crate::safe_state::identity_for_path;
 #[cfg(not(target_os = "linux"))]
 use crate::safe_state::BoundedRegularReader;
 use crate::{
@@ -12,13 +14,14 @@ use crate::{
     follow_up_queue::{GENERATED_FOLLOW_UP_QUEUE_ROOT_LOCK, GENERATED_FOLLOW_UP_QUEUE_ROOT_NAME},
     megafile::{MEGAFILE_OPERATION_LOCK, MEGAFILE_ROOT_LOCK, MEGAFILE_STATE_NAMESPACE},
     safe_state::{
-        identity_for_path, AtomicStateWriter, ExistingExclusiveLock, FileIdentity, KernelStateLock,
-        SafeRoot,
+        AtomicStateWriter, ExistingExclusiveLock, FileIdentity, KernelStateLock, SafeRoot,
     },
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, sync::Arc};
+#[cfg(any(unix, test))]
+use std::fs;
+use std::{path::Path, sync::Arc};
 
 #[cfg(unix)]
 use std::os::unix::{
@@ -150,7 +153,7 @@ pub(crate) fn authentication_key_file_name() -> &'static str {
     AUTH_KEY_FILE
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn authentication_key_lock_name() -> &'static str {
     AUTH_KEY_LOCK
 }
@@ -680,7 +683,7 @@ impl BoundStateLock {
         bail!("state lock has no retained descriptor")
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn path(&self) -> &Path {
         if let Some(lock) = &self.lock {
             return lock.path();
@@ -1024,7 +1027,7 @@ impl RepositoryAuthWriter {
         &self.authenticator
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn lock_path(&self) -> &Path {
         self.lock.path()
     }

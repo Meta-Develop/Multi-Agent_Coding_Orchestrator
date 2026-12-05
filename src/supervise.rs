@@ -1,7 +1,7 @@
 use crate::external_agent::executor::ExecutorSelection;
 #[cfg(target_os = "linux")]
 use crate::external_agent::CODEX_WRITABLE_ROOT_PROTECTED_MOUNT_TARGETS;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::follow_up_queue::GeneratedFollowUpQueueEntrypoint;
 #[cfg(test)]
 use crate::review::{build_review_lens_request, ReviewLensRequestSources};
@@ -281,7 +281,7 @@ mod follow_up_cascade;
 use follow_up_cascade::*;
 mod follow_up_graph;
 mod follow_up_lease;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use follow_up_cascade::{
     clear_follow_up_cascade_test_isolation, clear_generated_follow_up_queue_observer,
     set_before_generated_follow_up_plan_load_hook, set_generated_follow_up_queue_observer,
@@ -293,7 +293,7 @@ pub(crate) use follow_up_cascade::{
     normalized_supervisor_plan_file_sha256, AuthenticatedGeneratedFollowUpTerminal,
     GeneratedFollowUpDispatchEvidence,
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use follow_up_lease::{
     clear_follow_up_lease_test_isolation, set_follow_up_lease_heartbeat_test_hook,
     FollowUpLeaseClaimTimingOverride,
@@ -352,7 +352,7 @@ pub(crate) mod cam_authority_child_env;
 
 mod assignment_execution;
 pub(crate) mod held_out;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use assignment_execution::configure_assignment_phase_command_for_test;
 use assignment_execution::*;
 
@@ -486,7 +486,7 @@ pub(crate) use reporting::append_worker_execution_journal_record;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use reporting::import_worker_execution_journals_at;
 pub(crate) use reporting::parse_worker_execution_journal;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use reporting::run_worker_execution_journal_command;
 pub(crate) use reporting::run_worker_execution_journal_command_with_clock;
 use reporting::*;
@@ -655,6 +655,8 @@ const LOCAL_RUNTIME_ROOTS: &[&[u8]] = &[
     b".agents/storage",
     b".agents/live",
 ];
+#[cfg(any(unix, test))]
+#[cfg(unix)]
 const MANDATORY_WORKTREE_DIRECTORY_CONTROLS: &[&str] =
     &[".maco", ".maco-cache", ".codex", ".agents"];
 const PERMANENT_WORKTREE_CONTROL_ROOTS: &[&str] = &[".git", ".maco", ".maco-cache", ".codex"];
@@ -1112,6 +1114,7 @@ impl SupervisorAdmissionConfig {
 }
 
 impl SupervisorAdmissionPolicyInput {
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn resolve(
         repo: &Path,
         entrypoint_bound: usize,
@@ -3730,6 +3733,7 @@ pub struct ChildOrchestratorPromptContext<'a> {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn run_supervisor_plan_file_with_runner(
     options: SupervisorRunOptions,
     external_runner: &mut (dyn FnMut(&ExternalAgentCommand) -> ExternalAgentRun + Send),
@@ -3756,6 +3760,7 @@ fn run_supervisor_plan_file_with_runner(
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn run_supervisor_plan_file_cascade_with_runner(
     options: SupervisorRunOptions,
     external_runner: &mut (dyn FnMut(&ExternalAgentCommand) -> ExternalAgentRun + Send),
@@ -3787,6 +3792,7 @@ pub(crate) struct AutopilotSourceDispatchBinding<'a> {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(crate) fn run_supervisor_plan_file_cascade_with_runner_and_gate_for_autopilot(
     options: SupervisorRunOptions,
     outer_command_run_id: &RunId,
@@ -3830,6 +3836,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_with_runner_and_gate_for_autopilo
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn run_supervisor_plan_file_cascade_with_cancellable_runner_and_gate(
     options: SupervisorRunOptions,
@@ -3903,6 +3910,7 @@ fn run_supervisor_plan_file_cascade_with_cancellable_runner_and_gate(
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn run_supervisor_plan_file_cascade_with_runner_and_gate(
     options: SupervisorRunOptions,
     outer_entrypoint: GeneratedFollowUpQueueEntrypoint,
@@ -4992,5 +5000,7 @@ include!("supervise/part2.rs");
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::write_injected_json;
 #[cfg(test)]
-pub(crate) use tests::{injected_verified_run, write_injected_json, write_injected_usage};
+pub(crate) use tests::{injected_verified_run, write_injected_usage};

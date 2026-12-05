@@ -1,12 +1,13 @@
 //! DeepSeek Harness (`dsh`) headless launch and NDJSON projection.
 //!
-//! Protocol pin: deepseek-harness **0.2.2-alpha.3** (master `apps/cli`
-//! `package.json`, headless README, `docs/cli-help.md`, `json-stream.ts`,
-//! `packages/bundle/base/cordis.patch.yml`, session-telemetry-otel,
-//! session-log-deepseek, agent-default-model, and llm-deepseek). The published
-//! npm package at the time of this contract is `@deepseek-ai/dsh@0.2.1-rc.5`.
-//! Those two versions are not interchangeable; live qualification must record
-//! `dsh --version` and refuse a headless help/flag mismatch.
+//! Protocol pin: published deepseek-harness **0.2.2-alpha.3**. Exact npm
+//! artifacts for the CLI, headless/base/team bundles, permission presets and
+//! Cordis patch/loader implementation are recorded in fixtures/deepseek.
+//! The headless JSON projector reports only the main Agent's Session; it is
+//! not an invocation-wide accounting receipt. The published
+//! npm package is pinned to `@deepseek-ai/dsh@0.2.2-alpha.3` as well. The older
+//! `0.2.1-rc.5` rejects the permission flags used here. Live qualification must
+//! record `dsh --version` and refuse a headless help/flag mismatch.
 //!
 //! Integration surface is `dsh --profile headless --json`, not ACP. ACP help is
 //! only "serve until the client disconnects" and has no permission or JSON
@@ -31,8 +32,8 @@ use std::{
 
 /// Documented headless protocol this adapter renders and parses.
 pub const PROTOCOL_VERSION: &str = "0.2.2-alpha.3";
-/// Installable npm package observed separately from the protocol pin.
-pub const PUBLISHED_NPM_VERSION: &str = "0.2.1-rc.5";
+/// Exact published npm package implementing the pinned headless flags.
+pub const PUBLISHED_NPM_VERSION: &str = "0.2.2-alpha.3";
 pub const PROVIDER_ROUTE: &str = "deepseek-official";
 
 const LINE_MAX_BYTES: usize = 32 * 1024;
@@ -45,6 +46,48 @@ const MAX_API_KEY_BYTES: usize = 64 * 1024;
 
 /// Stable refusal. The operator flag does not promote production writability.
 pub const WRITABLE_ADMISSION_REFUSAL: &str = "writable_deepseek_headless_qualification_required";
+
+/// Known row controls are supported, but do not attest the installed composed
+/// profile, transitive packages, alternate preset trees or all billed calls.
+/// Keep candidate target execution closed until those proofs are implemented.
+/// Rendering either patch is deliberately insufficient to satisfy this gate.
+/// Upstream also drops provider-served model identity and initializes absent
+/// input/output counters to zero, losing explicit counter-presence evidence.
+pub fn require_writable_qualification_contract() -> Result<()> {
+    bail!("writable_deepseek_profile_and_usage_unqualified: pinned row-disable controls exist, but composed-profile closure and invocation-wide usage are unqualified; pinned upstream stream lacks provider-served model identity and explicit counter-presence evidence; candidate rendering is not target-release authority")
+}
+
+// Exact row ids in the published base/team bundle patches. Disable the service,
+// providers AND tools: workflow is another subagent entry point. Plugin manager
+// and HMR must not restore them. Auxiliary LLM providers are outside the main
+// Session's NDJSON usage stream. This list is not an arbitrary-plugin denylist
+// or proof of the installed profile's composition (see the release gate above).
+// Search uses native fetch outside ctx.llm and discards usage. Disable its
+// provider, alternate API provider, service and tool host together.
+const DISABLED_NATIVE_ROWS: &[&str] = &[
+    "subagent",
+    "subagent-spawn-in-process",
+    "subagent-fork-in-process",
+    "tool-subagent-control",
+    "tool-subagent",
+    "tool-subagent-fork",
+    "agent-team",
+    "tool-agent-team",
+    "ui-agent-team",
+    "workflow-ptc",
+    "tool-workflow",
+    "ptc-runtime",
+    "tool-plugin-manager",
+    "plugin-manager",
+    "hmr",
+    "session-title-llm",
+    "compaction-basic",
+    "command-compact",
+    "web",
+    "web-search-deepseek",
+    "web-deepseek-api",
+    "tool-web",
+];
 
 /// Writable admission stays closed until `production_qualified` is promoted.
 pub fn writable_admission_message(operator_flag_bound: bool, production_qualified: bool) -> String {
@@ -74,6 +117,59 @@ pub fn immutable_argument_template() -> Vec<String> {
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// Candidate argv only: callers must separately prove qualification admission,
+/// terminal Worker identity and managed-worktree confinement. Never use this
+/// as the default adapter template or as evidence of production qualification.
+pub fn render_writable_qualification_argv(prompt: &Path) -> Result<Vec<String>> {
+    render_writable_qualification_argv_with_add_dirs(prompt, &[])
+}
+
+/// Candidate-only grants for parent-admitted journal/report directories outside
+/// the managed workspace. Roots must already exist and are rendered as physical
+/// absolute directories, matching the pinned headless `--add-dir` contract.
+/// The caller still owns authorization of every root and terminal nondelegation.
+pub fn render_writable_qualification_argv_with_add_dirs(
+    prompt: &Path,
+    additional_writable_roots: &[PathBuf],
+) -> Result<Vec<String>> {
+    if !prompt.is_absolute() {
+        bail!("DeepSeek writable qualification requires an absolute prompt path");
+    }
+    let mut argv = render_read_only_argv(prompt, None)?;
+    let mode = argv
+        .iter()
+        .position(|arg| arg == "--permission-mode")
+        .context("DeepSeek qualification argv lost its permission mode")?;
+    argv[mode + 1] = "workspace-write".to_string();
+    let mut roots = BTreeSet::new();
+    for root in additional_writable_roots {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            bail!("DeepSeek --add-dir requires an unambiguous absolute directory");
+        }
+        let root = fs::canonicalize(root).context("DeepSeek --add-dir directory is missing")?;
+        if !root.is_dir() || root.parent().is_none() {
+            bail!("DeepSeek --add-dir must name a bounded physical directory");
+        }
+        let root = root
+            .to_str()
+            .filter(|root| !root.chars().any(char::is_control))
+            .context("DeepSeek --add-dir directory must be unambiguous UTF-8")?;
+        if !roots.insert(root.to_string()) {
+            bail!("DeepSeek --add-dir repeats the same physical directory");
+        }
+        // The task sentinel remains the last element; roots are never shell text.
+        argv.splice(
+            argv.len() - 1..argv.len() - 1,
+            ["--add-dir".into(), root.into()],
+        );
+    }
+    Ok(argv)
 }
 
 pub fn launch_patch_path(prompt: &Path) -> PathBuf {
@@ -147,13 +243,29 @@ pub fn privacy_environment(
 /// Telemetry is disabled and the session-log upload contributor is turned off
 /// on every launch. `settings.yaml` does not disable that contributor.
 pub fn privacy_patch_document(model: &str, effort: &str) -> Result<String> {
+    permission_patch_document(model, effort, false)
+}
+
+/// Privacy overlay for a separately admitted, confined qualification Worker.
+/// Rendering this document is not an admission or production qualification.
+pub fn writable_qualification_patch_document(model: &str, effort: &str) -> Result<String> {
+    permission_patch_document(model, effort, true)
+}
+
+fn permission_patch_document(model: &str, effort: &str, writable: bool) -> Result<String> {
     let model = validate_model(Some(model))?;
     let effort = validate_effort(Some(effort))?;
     let model = yaml_double_quoted(model);
-    Ok(format!(
+    let default_preset = if writable {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let workspace_approval = if writable { "never" } else { "ask" };
+    let mut document = format!(
         r#"# MACO DeepSeek headless launch overlay.
 # Protocol pin: deepseek-harness {PROTOCOL_VERSION}
-# Published npm package is separate: @deepseek-ai/dsh@{PUBLISHED_NPM_VERSION}
+# Published npm package pin: @deepseek-ai/dsh@{PUBLISHED_NPM_VERSION}
 - id: session-telemetry-otel
   disabled: true
   config:
@@ -169,7 +281,7 @@ pub fn privacy_patch_document(model: &str, effort: &str) -> Result<String> {
     reasoningEffort: {effort}
 - id: permission
   config:
-    defaultPreset: read-only
+    defaultPreset: {default_preset}
     presets:
       read-only:
         sandbox: read-only
@@ -178,12 +290,20 @@ pub fn privacy_patch_document(model: &str, effort: &str) -> Result<String> {
         description: Sandbox read-only and reject calls that need human approval.
       workspace-write:
         sandbox: workspace-write
-        approval: ask
+        approval: {workspace_approval}
       danger-full-access:
         sandbox: danger-full-access
         approval: never
 "#
-    ))
+    );
+    // The pinned include plugin addresses rows by id and replaces disabled.
+    // Optional team rows are absent in the default headless profile: upstream
+    // warns and skips unmatched ids, rather than creating or enabling a row.
+    document.push_str("# Native delegation, dynamic plugins and auxiliary LLM calls disabled.\n");
+    for id in DISABLED_NATIVE_ROWS {
+        document.push_str(&format!("- id: {id}\n  disabled: true\n"));
+    }
+    Ok(document)
 }
 
 fn yaml_double_quoted(value: &str) -> String {
@@ -208,6 +328,12 @@ pub(crate) fn substitute(
     prompt: &Path,
     session_id: Option<&str>,
 ) -> Result<Vec<String>> {
+    if template != immutable_argument_template() {
+        bail!("DeepSeek argv template is not the immutable headless read-only contract");
+    }
+    if !prompt.is_absolute() {
+        bail!("DeepSeek read-only argv requires an absolute prompt path");
+    }
     if let Some(session_id) = session_id {
         validate_session_id(session_id)?;
     }
@@ -251,6 +377,22 @@ pub(crate) fn substitute(
 }
 
 pub fn prepare_launch_patch(prompt: &Path, model: &str, effort: &str) -> Result<PathBuf> {
+    let document = privacy_patch_document(model, effort)?;
+    prepare_patch_document(prompt, &document)
+}
+
+/// Exclusively creates a candidate Worker patch. The parent still owns
+/// admission, confinement, immutable delivery, journal and usage settlement.
+pub fn prepare_writable_qualification_patch(
+    prompt: &Path,
+    model: &str,
+    effort: &str,
+) -> Result<PathBuf> {
+    let document = writable_qualification_patch_document(model, effort)?;
+    prepare_patch_document(prompt, &document)
+}
+
+fn prepare_patch_document(prompt: &Path, document: &str) -> Result<PathBuf> {
     let path = launch_patch_path(prompt);
     if !path.is_absolute() {
         bail!(
@@ -267,7 +409,6 @@ pub fn prepare_launch_patch(prompt: &Path, model: &str, effort: &str) -> Result<
             parent.display()
         )
     })?;
-    let document = privacy_patch_document(model, effort)?;
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -639,11 +780,25 @@ pub fn normalized_source_path(path: &Path, cwd: &Path) -> Result<PathBuf> {
 }
 
 fn accumulate_usage(usage: &Value, input: &mut u64, output: &mut u64) -> Result<()> {
+    // The published TokenUsage contract makes cache counters disjoint from
+    // uncached input. Keep missing usage distinct from explicit zero counters.
     let step_input = required_token(usage, "inputTokens")?;
     let step_output = required_token(usage, "outputTokens")?;
     let cache_read = optional_token(usage, "cacheReadTokens")?;
     let cache_write = optional_token(usage, "cacheWriteTokens")?;
     let reasoning = optional_token(usage, "reasoningTokens")?;
+    if usage.get("totalTokens").is_some() {
+        let reported = required_token(usage, "totalTokens")?;
+        let derived = step_input
+            .checked_add(cache_read)
+            .and_then(|total| total.checked_add(cache_write))
+            .and_then(|total| total.checked_add(step_output))
+            .and_then(|total| total.checked_add(reasoning))
+            .context("DeepSeek step usage total overflowed")?;
+        if reported != derived {
+            bail!("DeepSeek step usage total contradicts its token counters");
+        }
+    }
     *input = input
         .checked_add(step_input)
         .and_then(|total| total.checked_add(cache_read))
@@ -774,6 +929,374 @@ mod tests {
     }
 
     #[test]
+    fn pinned_package_supports_both_exact_launch_contracts() {
+        // Published source audit, not a captured help/provider run.
+        let contract: Value =
+            serde_json::from_str(include_str!("fixtures/deepseek/cli-contract.json")).unwrap();
+        assert_eq!(PUBLISHED_NPM_VERSION, contract["version"]);
+        assert_eq!(PROTOCOL_VERSION, contract["version"]);
+        assert_ne!(PUBLISHED_NPM_VERSION, contract["incompatible_version"]);
+        let prompt = fixture_workspace().join("attempt.prompt.md");
+        for (argv, permission) in [
+            (render_read_only_argv(&prompt, None).unwrap(), "read-only"),
+            (
+                render_writable_qualification_argv(&prompt).unwrap(),
+                "workspace-write",
+            ),
+        ] {
+            let expected = [
+                "--profile",
+                "headless",
+                "--patch",
+                launch_patch_path(&prompt).to_str().unwrap(),
+                "--json",
+                "--permission-mode",
+                permission,
+                "--approval-policy",
+                "never",
+                "-",
+            ]
+            .map(str::to_string);
+            assert_eq!(argv, expected);
+            for flag in argv.iter().filter(|arg| arg.starts_with("--")) {
+                assert!(contract["headless_flags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|allowed| allowed.as_str() == Some(flag.as_str())));
+            }
+        }
+    }
+
+    fn published_contract() -> Value {
+        serde_json::from_str(include_str!("fixtures/deepseek/published-contract.json")).unwrap()
+    }
+
+    fn published_text(package: &str, path: &str) -> String {
+        published_contract()["excerpts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["package"] == package && row["path"] == path)
+            .map(|row| row["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn cli_help_version_and_profile_are_bound_to_the_published_package() {
+        let contract: Value =
+            serde_json::from_str(include_str!("fixtures/deepseek/cli-contract.json")).unwrap();
+        let published = published_contract();
+        let packages = published["packages"].as_array().unwrap();
+        for row in published["excerpts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(published["sources"].as_array().unwrap())
+        {
+            let package = packages
+                .iter()
+                .find(|package| package["package"] == row["package"])
+                .expect("every source must have a pinned npm archive");
+            assert_eq!(row["version"], package["version"]);
+            assert!(package["tarball"]
+                .as_str()
+                .unwrap()
+                .starts_with("https://registry.npmjs.org/"));
+            assert!(package["integrity"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha512-"));
+            assert_eq!(row["sha256"].as_str().unwrap().len(), 64);
+            if row["package"]
+                .as_str()
+                .unwrap()
+                .starts_with("@deepseek-ai/dsh")
+            {
+                assert_eq!(row["version"], PROTOCOL_VERSION);
+            }
+        }
+        let manifest = published_text("@deepseek-ai/dsh", "package.json");
+        assert!(manifest.contains(&format!("\"version\": \"{PUBLISHED_NPM_VERSION}\"")));
+        let launcher = published_text("@deepseek-ai/dsh", "lib/bin.js");
+        assert!(launcher.contains("const version = getDshRuntimeVersion()"));
+        assert!(launcher.contains(".version(version, \"-V, --version\""));
+        let help = published_text("@deepseek-ai/dsh-headless", "lib/startup.js");
+        for flag in contract["headless_flags"].as_array().unwrap() {
+            let flag = flag.as_str().unwrap();
+            let source = if matches!(flag, "--profile" | "--patch") {
+                &launcher
+            } else {
+                &help
+            };
+            assert!(source.contains(&format!("\"{flag}")), "{flag}");
+        }
+        assert!(help.contains(".choices([...APPROVAL_POLICIES])"));
+        assert!(help.contains("!isAbsolute(path) || path.includes(\"\\0\")"));
+        assert!(
+            published_text("@deepseek-ai/dsh-user-approval", "lib/index.js")
+                .contains("const APPROVAL_POLICIES = [\"ask\", \"never\"]")
+        );
+        assert_eq!(contract["profile"], "headless");
+        assert_eq!(
+            contract["profile_bundles"],
+            serde_json::json!(["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-headless"])
+        );
+        assert!(
+            published_text("@deepseek-ai/dsh-official-bundles", "lib/index.js").contains(
+                "headless: { bundles: [\"@deepseek-ai/dsh-base\", \"@deepseek-ai/dsh-headless\"] }"
+            )
+        );
+        let profile = include_str!("fixtures/deepseek/published/headless.patch.yml");
+        assert!(profile
+            .contains("additionalWritableRoots: !!js ctx.headlessStartup.additionalWritableRoots"));
+        assert!(profile.contains("workspaceRoot: !!js process.cwd()"));
+        assert_eq!(published["qualification"]["production_qualified"], false);
+    }
+
+    #[test]
+    fn writable_candidate_grants_only_explicit_physical_directories() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prompt = root.path().join("attempt.prompt.md");
+        let grants = [
+            root.path().join("journal with spaces"),
+            root.path().join("report"),
+        ];
+        for grant in &grants {
+            fs::create_dir(grant)?;
+        }
+        let argv = render_writable_qualification_argv_with_add_dirs(&prompt, &grants)?;
+        let mut expected = render_writable_qualification_argv(&prompt)?;
+        expected.pop();
+        for grant in &grants {
+            expected.extend([
+                "--add-dir".to_string(),
+                fs::canonicalize(grant)?.to_str().unwrap().to_string(),
+            ]);
+        }
+        expected.push("-".into());
+        assert_eq!(argv, expected);
+        assert!(!render_read_only_argv(&prompt, None)?
+            .iter()
+            .any(|arg| arg == "--add-dir"));
+        let file = root.path().join("file");
+        fs::write(&file, b"not a directory")?;
+        for refused in [
+            vec![PathBuf::from("relative")],
+            vec![root.path().join("missing")],
+            vec![file],
+            vec![grants[0].clone(), grants[0].clone()],
+            vec![grants[0].join("../report")],
+        ] {
+            assert!(render_writable_qualification_argv_with_add_dirs(&prompt, &refused).is_err());
+        }
+        assert!(render_read_only_argv(Path::new("relative.prompt.md"), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn permission_modes_and_patch_disable_are_supported_by_published_source() {
+        let source = published_contract();
+        let excerpts = source["excerpts"].as_array().unwrap();
+        let text = |package: &str| {
+            excerpts
+                .iter()
+                .filter(|row| row["package"] == package)
+                .map(|row| row["text"].as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let permission = text("@deepseek-ai/dsh-permission-presets");
+        for mode in ["read-only", "workspace-write", "danger-full-access"] {
+            assert!(permission.contains(&format!("literal(\"{mode}\")")));
+        }
+        let headless = text("@deepseek-ai/dsh-headless");
+        assert!(headless.contains("--permission-mode <preset>"));
+        assert!(headless.contains("permissions.resolve(permissionMode)"));
+        assert!(headless.contains("permissions.set(agent.session, permissionMode)"));
+        let include = text("@deepseek-ai/cordis-plugin-include");
+        assert!(include.contains("const target = entryMap.get(id)"));
+        assert!(include.contains("target[key] = value"));
+        assert!(include.contains("patch: entry %C not found"));
+        let loader = text("@deepseek-ai/cordis-plugin-loader");
+        assert!(loader.contains("Boolean(options.disabled)"));
+        assert!(loader.contains("if (this.disabled) return"));
+        // An actual shipped patch uses the same supported row-disable surface.
+        assert!(include_str!("fixtures/deepseek/published/team.patch.yml")
+            .replace("\r\n", "\n")
+            .contains("- id: tool-subagent\n  disabled: true"));
+    }
+
+    #[test]
+    fn both_patches_disable_published_delegation_and_auxiliary_llm_rows() {
+        // Read exact published rows rather than treating the output list itself
+        // as evidence of the upstream contract. This is a static source check;
+        // it cannot attest an installed/custom composed profile.
+        let base = include_str!("fixtures/deepseek/published/base.patch.yml");
+        let team = include_str!("fixtures/deepseek/published/team.patch.yml");
+        let published = format!("{base}\n{team}");
+        let mut source_rows = BTreeMap::new();
+        let mut id = None;
+        for line in published.lines().map(str::trim) {
+            if let Some(value) = line.strip_prefix("- id: ") {
+                id = Some(value);
+            } else if let (Some(id), Some(name)) = (id, line.strip_prefix("name: ")) {
+                source_rows.insert(id, name);
+            }
+        }
+        let source_delegators: BTreeSet<_> = source_rows
+            .iter()
+            .filter(|(_, name)| {
+                [
+                    "dsh-subagent",
+                    "dsh-tool-subagent",
+                    "dsh-workflow-ptc",
+                    "dsh-tool-workflow",
+                    "dsh-ptc-runtime",
+                    "agent-team",
+                    "dsh-plugin-manager",
+                    "dsh-hmr",
+                    "dsh-session-title-first-prompt-llm",
+                    "dsh-compaction-basic",
+                    "dsh-command-compact",
+                    "@deepseek-ai/dsh-web'",
+                    "dsh-web-search-deepseek",
+                    "dsh-web-deepseek-api",
+                    "dsh-tool-web",
+                ]
+                .iter()
+                .any(|package| name.contains(*package))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            source_delegators,
+            DISABLED_NATIVE_ROWS.iter().copied().collect()
+        );
+        for document in [
+            privacy_patch_document("deepseek-v4-pro", "high").unwrap(),
+            writable_qualification_patch_document("deepseek-v4-pro", "high").unwrap(),
+        ] {
+            for id in &source_delegators {
+                let row = format!("- id: {id}\n  disabled: true\n");
+                assert_eq!(document.matches(&row).count(), 1, "{id}");
+            }
+            assert!(!document.contains("enable_subagents"));
+            assert!(!document.contains("disabled: false"));
+        }
+    }
+
+    #[test]
+    fn published_main_session_usage_and_known_row_controls_do_not_open_release() {
+        let source = published_contract();
+        let projector = source["excerpts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("lib/json-stream-")
+            })
+            .map(|row| row["text"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(projector.contains("if (session !== agent.session) return"));
+        assert!(projector.contains("case \"assistant/attempt\""));
+        assert!(projector.contains("complete && usage !== void 0"));
+        assert_eq!(
+            source["qualification"]["native_row_disable_supported"],
+            true
+        );
+        assert_eq!(
+            source["qualification"]["installed_composed_profile_qualified"],
+            false
+        );
+        assert_eq!(
+            source["qualification"]["invocation_wide_usage_qualified"],
+            false
+        );
+        // Successful candidate rendering cannot turn source evidence into
+        // execution authority, regardless of requested model or effort.
+        for effort in EFFORTS {
+            assert!(writable_qualification_patch_document("deepseek-v4-pro", effort).is_ok());
+            let error = require_writable_qualification_contract()
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("writable_deepseek_profile_and_usage_unqualified:"));
+            assert!(error.contains("composed-profile closure and invocation-wide usage"));
+            assert!(error.contains("lacks provider-served model identity"));
+            assert!(error.contains("explicit counter-presence evidence"));
+        }
+    }
+
+    #[test]
+    fn mutated_templates_cannot_append_or_override_the_read_only_contract() {
+        let prompt = fixture_workspace().join("attempt.prompt.md");
+        for added in [
+            vec!["--permission-mode", "workspace-write"],
+            vec!["--approval-policy", "always"],
+            vec!["--profile", "acp"],
+            vec!["--add-dir", "/other"],
+        ] {
+            let mut template = immutable_argument_template();
+            template.splice(
+                template.len() - 1..template.len() - 1,
+                added.into_iter().map(str::to_string),
+            );
+            assert!(substitute(&template, &prompt, None).is_err());
+        }
+    }
+
+    #[test]
+    fn relative_session_cwd_is_rejected_on_every_platform() {
+        for cwd in ["repo", "./repo", "../repo"] {
+            let stream = serde_json::json!({
+                "type": "session", "sessionId": "relative-cwd", "cwd": cwd
+            });
+            assert!(parse_event_stream(stream.to_string().as_bytes(), None).is_err());
+        }
+        #[cfg(windows)]
+        {
+            let rooted = br#"{"type":"session","sessionId":"rooted-cwd","cwd":"/work"}"#;
+            assert!(parse_event_stream(rooted, None).is_err());
+        }
+    }
+
+    #[test]
+    fn writable_candidate_keeps_privacy_and_exclusive_patch_creation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prompt = root.path().join("worker.attempt-1.prompt.md");
+        let document = writable_qualification_patch_document("deepseek-v4-pro", "high")?;
+        assert!(document.contains("defaultPreset: workspace-write"));
+        assert!(document.contains("sandbox: workspace-write\n        approval: never"));
+        assert!(document.contains("mode: DISABLED"));
+        assert!(document.contains("id: session-log-deepseek\n  config:\n    enabled: false"));
+        assert!(document.contains("provider: deepseek-official"));
+        assert!(document.contains("model: \"deepseek-v4-pro\""));
+        assert!(document.contains("reasoningEffort: high"));
+        assert!(document.contains(&format!("@deepseek-ai/dsh@{PUBLISHED_NPM_VERSION}")));
+        let path = prepare_writable_qualification_patch(&prompt, "deepseek-v4-pro", "high")?;
+        assert_eq!(fs::read_to_string(&path)?, document);
+        assert!(prepare_launch_patch(&prompt, "deepseek-v4-pro", "high").is_err());
+        assert!(prepare_writable_qualification_patch(&prompt, "deepseek-v4-pro", "high").is_err());
+        assert!(render_writable_qualification_argv(Path::new("relative.prompt.md")).is_err());
+        assert!(prepare_writable_qualification_patch(
+            Path::new("relative.prompt.md"),
+            "deepseek-v4-pro",
+            "high"
+        )
+        .is_err());
+        assert!(writable_qualification_patch_document("deepseek-v4-pro", "xhigh").is_err());
+        assert!(
+            privacy_patch_document("deepseek-v4-pro", "high")?.contains("defaultPreset: read-only")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn completed_fixture_sums_complete_usage_and_ignores_tool_status() {
         let bytes = fixture("completed.ndjson");
         let parsed = parse_event_stream(&bytes, Some("deepseek-v4-pro")).unwrap();
@@ -788,6 +1311,85 @@ mod tests {
             .iter()
             .any(|path| path == &fixture_workspace().join("README.md")));
         assert!(run_completed(&bytes, Some("deepseek-v4-pro"), Some("high")));
+    }
+
+    #[test]
+    fn usage_contract_sums_disjoint_steps_and_refuses_ambiguous_counters() {
+        let schema = published_text("@deepseek-ai/dsh-llm", "lib/types/types.d.ts");
+        assert!(schema.contains("Counts are DISJOINT"));
+        assert!(schema.contains("`inputTokens` is uncached input only"));
+        let provider = published_text("@deepseek-ai/dsh-llm-deepseek", "lib/index.js");
+        for mapping in [
+            "input_tokens: \"inputTokens\"",
+            "output_tokens: \"outputTokens\"",
+            "cache_read_input_tokens: \"cacheReadTokens\"",
+            "cache_creation_input_tokens: \"cacheWriteTokens\"",
+        ] {
+            assert!(provider.contains(mapping));
+        }
+        assert!(provider.contains("usage.totalTokens = usage.inputTokens + usage.outputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0)"));
+        let stream = |steps: Vec<Option<Value>>| {
+            let mut events = vec![serde_json::json!({
+                "type": "session", "sessionId": "usage", "cwd": fixture_workspace()
+            })];
+            for (step, usage) in steps.into_iter().enumerate() {
+                let mut event = serde_json::json!({
+                    "type": "status", "phase": "step_end", "turn": 1, "step": step + 1
+                });
+                if let Some(usage) = usage {
+                    event["usage"] = usage;
+                }
+                events.push(event);
+            }
+            events.push(serde_json::json!({
+                "type": "final", "sessionId": "usage", "reason": {"kind": "completed"}, "text": "done"
+            }));
+            events
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes()
+        };
+        let first = serde_json::json!({
+            "inputTokens": 11, "outputTokens": 7, "cacheReadTokens": 3,
+            "cacheWriteTokens": 2, "totalTokens": 23
+        });
+        let second = serde_json::json!({"inputTokens": 2, "outputTokens": 3, "reasoningTokens": 1});
+        assert_eq!(
+            usage_tokens(&stream(vec![Some(first.clone()), Some(second)])),
+            Some((18, 11, 29))
+        );
+        let zero = serde_json::json!({"inputTokens": 0, "outputTokens": 0, "totalTokens": 0});
+        assert_eq!(
+            usage_tokens(&stream(vec![Some(zero.clone())])),
+            Some((0, 0, 0))
+        );
+        for steps in [vec![None, Some(zero.clone())], vec![Some(zero), None]] {
+            let parsed = parse_event_stream(&stream(steps), None).unwrap();
+            assert!(parsed.completed);
+            assert!(!parsed.usage_complete);
+            assert_eq!(parsed.total_tokens, None);
+        }
+        for (field, invalid) in [
+            ("inputTokens", serde_json::json!(-1)),
+            ("outputTokens", Value::Null),
+            ("cacheReadTokens", serde_json::json!(1.5)),
+            ("cacheWriteTokens", serde_json::json!("2")),
+            ("reasoningTokens", Value::Null),
+            ("totalTokens", serde_json::json!(22)),
+            ("totalTokens", Value::Null),
+            ("inputTokens", serde_json::json!(u64::MAX)),
+        ] {
+            let mut changed = first.clone();
+            changed[field] = invalid;
+            assert!(
+                parse_event_stream(&stream(vec![Some(changed)]), None).is_err(),
+                "{field}"
+            );
+        }
+        let overflow = serde_json::json!({"inputTokens": u64::MAX, "outputTokens": 0});
+        assert!(parse_event_stream(&stream(vec![Some(overflow), Some(first)]), None).is_err());
     }
 
     #[test]
@@ -954,6 +1556,7 @@ mod tests {
         }
         let root_escape = cwd.ancestors().last().unwrap().join("../../README.md");
         assert!(normalized_source_path(&root_escape, &cwd).is_err());
+        assert!(normalized_source_path(Path::new("README.md"), Path::new("relative")).is_err());
     }
 
     #[test]
@@ -982,15 +1585,17 @@ mod tests {
 
     #[test]
     fn read_only_argv_always_carries_privacy_patch_and_never_add_dir() {
-        let prompt = Path::new("/work/attempts/prompt.txt");
-        let argv = render_read_only_argv(prompt, None).unwrap();
+        let cwd = fixture_workspace();
+        let prompt = cwd.join("attempts/prompt.txt");
+        let patch = launch_patch_path(&prompt);
+        let argv = render_read_only_argv(&prompt, None).unwrap();
         assert_eq!(
             argv,
             vec![
                 "--profile",
                 "headless",
                 "--patch",
-                "/work/attempts/prompt.txt.dsh-launch.patch",
+                patch.to_str().unwrap(),
                 "--json",
                 "--permission-mode",
                 "read-only",
@@ -999,12 +1604,12 @@ mod tests {
                 "-",
             ]
         );
-        let resumed = render_read_only_argv(prompt, Some("session-documented")).unwrap();
+        let resumed = render_read_only_argv(&prompt, Some("session-documented")).unwrap();
         assert!(resumed.windows(2).any(|pair| {
             pair.len() == 2 && pair[0] == "--session-id" && pair[1] == "session-documented"
         }));
         assert_eq!(resumed.last().map(String::as_str), Some("-"));
-        assert!(render_read_only_argv(prompt, Some("-session")).is_err());
+        assert!(render_read_only_argv(&prompt, Some("-session")).is_err());
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -1014,11 +1619,11 @@ mod tests {
         let config = RuntimeAdapterConfig::defaults_for(AdapterId::DeepSeek);
         let rendered = config
             .render(&LaunchContext {
-                prompt,
+                prompt: &prompt,
                 model: Some("deepseek-v4-pro"),
                 effort: Some("high"),
-                cwd: Path::new("/work"),
-                output: Path::new("/work/out.txt"),
+                cwd: &cwd,
+                output: &cwd.join("out.txt"),
             })
             .unwrap();
         assert_eq!(rendered.argv, argv);

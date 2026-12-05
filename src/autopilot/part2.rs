@@ -724,6 +724,7 @@ fn set_after_autopilot_safety_hook(hook: impl FnMut() + 'static) {
 }
 
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 fn clear_autopilot_test_hooks() {
     AUTOPILOT_PROFILE_CALLSITE_HOOK.with(|slot| *slot.borrow_mut() = None);
     AFTER_AUTOPILOT_SAFETY_HOOK.with(|slot| *slot.borrow_mut() = None);

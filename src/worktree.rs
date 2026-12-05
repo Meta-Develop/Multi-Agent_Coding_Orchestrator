@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::safe_state::scavenge_private_random_directories;
 use crate::{
     artifacts::{
@@ -61,15 +61,24 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 
 const DEFAULT_BRANCH_PREFIX: &str = "maco";
+#[cfg(unix)]
 const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/maco-worktree-guard.sh");
+#[cfg(unix)]
 const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/maco-worktree-guard-v3.sh");
+#[cfg(unix)]
 const WORKTREE_GUARD_MODE: u32 = 0o755;
 const WORKTREE_GUARD_STATE_DIRECTORY: &str = ".maco-worktree-guard";
+#[cfg(unix)]
 const WORKTREE_GUARD_MARKER: &str = "maco-worktree-guard-v3";
+#[cfg(unix)]
 const WORKTREE_GUARD_PREVIOUS_SUFFIX: &str = ".maco-worktree-guard-previous";
+#[cfg(unix)]
 const WORKTREE_GUARD_STAGED_SUFFIX: &str = ".maco-worktree-guard-installing";
+#[cfg(unix)]
 const WORKTREE_GUARD_PRE_PUSH_TARGET: &str = "pre-push.human-authorship-previous";
+#[cfg(unix)]
 const HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5_MODE: u32 = 0o755;
+#[cfg(unix)]
 const HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5: &[u8] = br#"#!/usr/bin/env bash
 # human-authorship-guard dispatcher v5
 set -euo pipefail
@@ -120,6 +129,7 @@ private_guard="$(resolve_guard check-private-agent-paths)"
 github_actor_guard="$(resolve_guard check-approved-github-actor)"
 "$github_actor_guard"
 "#;
+#[cfg(unix)]
 const MAX_WORKTREE_GUARD_FILE_BYTES: u64 = 256 * 1024;
 const MANAGED_WORKTREE_REGISTRY_VERSION: u32 = 2;
 const MAX_WORKTREE_METADATA_BYTES: u64 = 64 * 1024;
@@ -752,7 +762,7 @@ fn worktree_report_path_from_wire(wire: &WorktreeReportPathWire) -> Result<PathB
     let path = {
         use std::os::windows::ffi::OsStringExt;
 
-        if wire.encoding != "windows-wide-hex-v1" || wire.data.len() % 4 != 0 {
+        if wire.encoding != "windows-wide-hex-v1" || !wire.data.len().is_multiple_of(4) {
             bail!("managed GC path snapshot has an invalid Windows encoding");
         }
         let mut units = Vec::with_capacity(wire.data.len() / 4);
@@ -953,7 +963,7 @@ struct ManagedWorktreeCreateLease {
 
 enum CreateRecoveryAdmission {
     Busy,
-    Admitted(Option<ManagedWorktreeCreateLease>),
+    Admitted(Option<Box<ManagedWorktreeCreateLease>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
