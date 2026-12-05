@@ -4,6 +4,9 @@ use super::{
     ExecutionStatus, ExecutorKind, ExecutorLifecycleEvent, ExecutorLimits, ExecutorOutcome,
     ExecutorRequest, ExecutorStatus, ExecutorUsage, RecoveryTarget,
 };
+use crate::peer_registry::{
+    PeerError, PeerReceipt, PeerRegistryStore, SshHostKeyMaterial, SshTrustMaterial,
+};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,9 +45,151 @@ pub struct SshConfigInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshConfig {
     input: SshConfigInput,
+    registry_trust: Option<Arc<PeerKnownHostsSnapshot>>,
+}
+
+/// Owns an ephemeral, single-peer known_hosts file. Keep this guard alive while
+/// using its path, or use SshConfig::from_peer_registry to retain it automatically.
+/// The reviewed generation is pinned; retained configs recheck the live store.
+pub struct PeerKnownHostsSnapshot {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    material: SshTrustMaterial,
+    store: PeerRegistryStore,
+}
+
+impl std::fmt::Debug for PeerKnownHostsSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PeerKnownHostsSnapshot")
+            .field("receipt", self.receipt())
+            .finish()
+    }
+}
+
+impl PartialEq for PeerKnownHostsSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.material == other.material
+    }
+}
+
+impl Eq for PeerKnownHostsSnapshot {}
+
+impl PeerKnownHostsSnapshot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn receipt(&self) -> &PeerReceipt {
+        self.material.receipt()
+    }
+
+    fn revalidate(&self) -> Result<()> {
+        let peer = &self.receipt().peer;
+        self.store.load()?.resolve_ssh_trust_material(
+            &peer.peer_id,
+            &peer.endpoint,
+            peer.key_generation,
+            SshHostKeyMaterial::KnownHostsLine(self.material.known_hosts_entry()),
+        )?;
+        Ok(())
+    }
+}
+
+/// Pin a public host key to an explicitly paired endpoint and reviewed key
+/// generation. No discovery or trust-on-first-use; the live SSH handshake must
+/// prove possession of the pinned key. No identity/private key is read here.
+pub fn resolve_known_hosts_from_peer_registry(
+    store: &PeerRegistryStore,
+    peer_id: &str,
+    endpoint: &str,
+    expected_generation: u64,
+    host_key: SshHostKeyMaterial<'_>,
+) -> Result<PeerKnownHostsSnapshot> {
+    let material = store.load()?.resolve_ssh_trust_material(
+        peer_id,
+        endpoint,
+        expected_generation,
+        host_key,
+    )?;
+    create_peer_known_hosts_snapshot(material, store.clone())
+}
+
+#[cfg(unix)]
+fn create_peer_known_hosts_snapshot(
+    material: SshTrustMaterial,
+    store: PeerRegistryStore,
+) -> Result<PeerKnownHostsSnapshot> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let create = || -> Result<PeerKnownHostsSnapshot> {
+        let directory = tempfile::Builder::new()
+            .prefix("maco-peer-trust-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let metadata = directory.path().metadata()?;
+        // SAFETY: geteuid has no prerequisites or side effects.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+            return Err(PeerError::UnsafeStorage.into());
+        }
+        // macOS commonly places its system temp directory behind a symlink.
+        let path = directory.path().canonicalize()?.join("known_hosts");
+        validate_trust_path_tokens("peer known_hosts", &path)?;
+        write_private_snapshot(&path, material.known_hosts_entry().as_bytes())?;
+        if fs::symlink_metadata(&path)?.mode() & 0o7777 != 0o600 {
+            return Err(PeerError::UnsafeStorage.into());
+        }
+        validate_trust_file("peer known_hosts", &path, true)?;
+        Ok(PeerKnownHostsSnapshot {
+            _directory: directory,
+            path,
+            material,
+            store,
+        })
+    };
+    // Do not attach OS errors, paths or caller-controlled text to diagnostics.
+    create().map_err(|_| PeerError::UnsafeStorage.into())
+}
+
+#[cfg(not(unix))]
+fn create_peer_known_hosts_snapshot(
+    _material: SshTrustMaterial,
+    _store: PeerRegistryStore,
+) -> Result<PeerKnownHostsSnapshot> {
+    Err(PeerError::UnsupportedPlatform.into())
 }
 
 impl SshConfig {
+    /// Replace input.known_hosts_file with a private registry-verified snapshot.
+    /// All authentication, limits and other checks from `new` still apply.
+    /// Clones retain the snapshot until the last config/executor is dropped.
+    /// Every connection rechecks the authoritative store for revocation/rotation.
+    pub fn from_peer_registry(
+        mut input: SshConfigInput,
+        store: &PeerRegistryStore,
+        expected_generation: u64,
+        host_key: SshHostKeyMaterial<'_>,
+    ) -> Result<Self> {
+        Self::validate_target_identity(&input.host_id, &input.host, &input.user, input.port)?;
+        let host = if input.host.contains(':') {
+            format!("[{}]", input.host)
+        } else {
+            input.host.clone()
+        };
+        let endpoint = format!("ssh://{host}:{}", input.port);
+        let snapshot = resolve_known_hosts_from_peer_registry(
+            store,
+            &input.host_id,
+            &endpoint,
+            expected_generation,
+            host_key,
+        )?;
+        input.known_hosts_file = snapshot.path().to_owned();
+        let mut config = Self::new(input)?;
+        config.registry_trust = Some(Arc::new(snapshot));
+        Ok(config)
+    }
+
     pub(crate) fn validate_target_identity(
         host_id: &str,
         host: &str,
@@ -70,7 +215,29 @@ impl SshConfig {
             .limits
             .validate()
             .context("invalid SSH executor limits")?;
-        Ok(Self { input })
+        Ok(Self {
+            input,
+            registry_trust: None,
+        })
+    }
+
+    fn verify_registry_known_hosts(&self, bytes: &[u8]) -> Result<()> {
+        if let Some(snapshot) = &self.registry_trust {
+            snapshot.revalidate()?;
+            if bytes != snapshot.material.known_hosts_entry().as_bytes() {
+                return Err(PeerError::FingerprintMismatch.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn revalidate(&self) -> Result<()> {
+        Self::new(self.input.clone())?;
+        if self.registry_trust.is_some() {
+            let bytes = read_trust_material("known_hosts_file", self.known_hosts_file(), true)?;
+            self.verify_registry_known_hosts(&bytes)?;
+        }
+        Ok(())
     }
 
     pub fn host_id(&self) -> &str {
@@ -258,7 +425,7 @@ impl SshExecutor {
     pub fn with_transport(config: SshConfig, transport: Arc<dyn SshTransport>) -> Result<Self> {
         // Re-check files at executor construction so a stale deserialized or
         // long-held config cannot silently opt into replaced trust material.
-        let config = SshConfig::new(config.input.clone())?;
+        config.revalidate()?;
         Ok(Self {
             host_id: config.host_id().to_string(),
             configured: Some(Arc::new(ConfiguredTransport { config, transport })),
@@ -339,6 +506,9 @@ impl BoundedExecutor for SshExecutor {
             return Ok(report);
         }
 
+        if configured.config.registry_trust.is_some() {
+            configured.config.revalidate()?;
+        }
         let workspace = build_workspace_manifest(request.working_directory.as_deref(), limits)
             .context("SshExecutor could not stage the workspace manifest")?;
         let executor_run_id = new_run_id().context("SshExecutor could not create a run nonce")?;
@@ -1292,10 +1462,14 @@ impl SshTransport for OpenSshTransport {
                 format!("SSH host-key configuration changed or became invalid: {error:#}"),
             ));
         }
-        if let Err(error) = SshConfig::new(config.input.clone()) {
+        if let Err(error) = config.revalidate() {
             return Err(TransportFailure::new(
                 TransportStage::Preflight,
-                TransportFailureKind::TransportRejected,
+                if error.downcast_ref::<PeerError>().is_some() {
+                    TransportFailureKind::HostKey
+                } else {
+                    TransportFailureKind::TransportRejected
+                },
                 format!("SSH endpoint configuration changed or became invalid: {error:#}"),
             ));
         }
@@ -1545,6 +1719,15 @@ impl TrustSnapshot {
                     TransportStage::Preflight,
                     TransportFailureKind::HostKey,
                     format!("could not pin SSH known-host material: {error:#}"),
+                )
+            })?;
+        config
+            .verify_registry_known_hosts(&known_hosts)
+            .map_err(|error| {
+                TransportFailure::new(
+                    TransportStage::Preflight,
+                    TransportFailureKind::HostKey,
+                    error.to_string(),
                 )
             })?;
         let directory = tempfile::Builder::new()
@@ -2535,4 +2718,387 @@ fn null_device() -> &'static str {
 #[cfg(not(any(unix, windows)))]
 fn null_device() -> &'static str {
     "/dev/null"
+}
+
+#[cfg(test)]
+mod peer_registry_tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::peer_registry::PeerRegistry;
+
+    const ENDPOINT: &str = "ssh://workstation.local:22";
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+    #[cfg(unix)]
+    const CHANGED_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM";
+
+    #[cfg(unix)]
+    fn registry_store() -> (tempfile::TempDir, PeerRegistryStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PeerRegistryStore::new(
+            directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("private")
+                .join("peers.json"),
+            "alice",
+        )
+        .unwrap();
+        let mut registry = PeerRegistry::new("alice").unwrap();
+        registry
+            .pair_with_public_key("workstation", "Workstation", ENDPOINT, KEY, 100)
+            .unwrap();
+        store
+            .update(|current| {
+                *current = registry;
+                Ok(())
+            })
+            .unwrap();
+        (directory, store)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolver_refuses_unpaired_changed_endpoint_and_stale_generation_before_snapshot() {
+        let (_directory, store) = registry_store();
+        let before = store.load().unwrap();
+        for (peer, endpoint, generation, key, expected) in [
+            ("unknown", ENDPOINT, 1, KEY, PeerError::Unpaired),
+            (
+                "workstation",
+                ENDPOINT,
+                1,
+                CHANGED_KEY,
+                PeerError::FingerprintMismatch,
+            ),
+            (
+                "workstation",
+                "ssh://other.local:22",
+                1,
+                KEY,
+                PeerError::EndpointMismatch,
+            ),
+            ("workstation", ENDPOINT, 2, KEY, PeerError::StaleGeneration),
+        ] {
+            let error = resolve_known_hosts_from_peer_registry(
+                &store,
+                peer,
+                endpoint,
+                generation,
+                SshHostKeyMaterial::PublicKey(key),
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<PeerError>(), Some(&expected));
+        }
+        assert_eq!(store.load().unwrap(), before);
+        store
+            .update(|registry| registry.unpair("workstation"))
+            .unwrap();
+        let error = resolve_known_hosts_from_peer_registry(
+            &store,
+            "workstation",
+            ENDPOINT,
+            1,
+            SshHostKeyMaterial::PublicKey(KEY),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<PeerError>(),
+            Some(&PeerError::Unpaired)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolver_errors_and_preflight_receipts_do_not_echo_private_input() {
+        let secret = "-----BEGIN OPENSSH PRIVATE KEY----- secret-token-value";
+        let (_directory, store) = registry_store();
+        let before = store.load().unwrap().to_json().unwrap();
+        for host_key in [
+            SshHostKeyMaterial::PublicKey(secret),
+            SshHostKeyMaterial::KnownHostsLine(secret),
+        ] {
+            let error = resolve_known_hosts_from_peer_registry(
+                &store,
+                "workstation",
+                ENDPOINT,
+                1,
+                host_key,
+            )
+            .unwrap_err();
+            let failure = TransportFailure::new(
+                TransportStage::Preflight,
+                TransportFailureKind::HostKey,
+                error.to_string(),
+            );
+            for output in [
+                format!("{error:#} {error:?} {failure:?}"),
+                serde_json::to_string(&failure).unwrap(),
+                String::from_utf8(store.load().unwrap().to_json().unwrap()).unwrap(),
+            ] {
+                assert!(!output.contains("PRIVATE KEY"));
+                assert!(!output.contains("secret-token-value"));
+            }
+        }
+        assert_eq!(store.load().unwrap().to_json().unwrap(), before);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolver_creates_one_private_ephemeral_entry_and_removes_it_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_directory, store) = registry_store();
+        let snapshot = resolve_known_hosts_from_peer_registry(
+            &store,
+            "workstation",
+            ENDPOINT,
+            1,
+            SshHostKeyMaterial::KnownHostsLine(&format!("workstation.local {KEY} secret-comment")),
+        )
+        .unwrap();
+        let path = snapshot.path().to_owned();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("workstation.local {KEY}\n")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(snapshot.receipt().peer.key_generation, 1);
+        assert!(!format!("{snapshot:?}").contains("secret-comment"));
+        drop(snapshot);
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    fn config_input(identity_file: PathBuf) -> SshConfigInput {
+        SshConfigInput {
+            host_id: "workstation".to_owned(),
+            host: "workstation.local".to_owned(),
+            user: "runner".to_owned(),
+            port: 22,
+            identity_file,
+            // The new constructor replaces this unused legacy input.
+            known_hosts_file: PathBuf::new(),
+            remote_root: "/srv/maco".to_owned(),
+            helper_path: "/usr/bin/maco-helper".to_owned(),
+            limits: ExecutorLimits {
+                max_workspace_entries: 10,
+                max_workspace_bytes: 4096,
+                max_file_bytes: 4096,
+                max_stdout_bytes: 4096,
+                max_stderr_bytes: 4096,
+                max_event_count: 32,
+                max_event_bytes: 4096,
+                max_request_bytes: 65536,
+                max_receipt_bytes: 65536,
+                connect_timeout_millis: 1000,
+                execution_timeout_millis: 5000,
+                cancellation_grace_millis: 100,
+                poll_interval_millis: 10,
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    struct OfflineTransport;
+
+    #[cfg(unix)]
+    impl SshTransport for OfflineTransport {
+        fn execute(
+            &self,
+            _config: &SshConfig,
+            _request: &RemoteExecutionRequest,
+            _cancellation: &CancellationToken,
+        ) -> std::result::Result<RemoteExecutionReply, TransportFailure> {
+            panic!("offline registry tests must never execute a transport")
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_and_executor_retain_snapshot_and_reject_changes_before_transport() {
+        let (_directory, store) = registry_store();
+        let temp = tempfile::tempdir().unwrap();
+        let identity_file = temp.path().canonicalize().unwrap().join("identity");
+        // Inert bytes only; this test never invokes OpenSSH or a remote host.
+        write_private_snapshot(&identity_file, b"offline-identity-secret-value").unwrap();
+        let input = config_input(identity_file);
+        let config = SshConfig::from_peer_registry(
+            input.clone(),
+            &store,
+            1,
+            SshHostKeyMaterial::PublicKey(KEY),
+        )
+        .unwrap();
+        let path = config.known_hosts_file().to_owned();
+        let retained = config.clone();
+        let trust = TrustSnapshot::new(&config).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            fs::read_to_string(&trust.known_hosts_file).unwrap(),
+            format!("workstation.local {KEY}\n")
+        );
+        assert_eq!(
+            fs::read(&trust.identity_file).unwrap(),
+            b"offline-identity-secret-value"
+        );
+        let args =
+            OpenSshTransport::command_arguments_with_trust(&config, config.identity_file(), &path);
+        assert!(args.contains(&OsString::from("StrictHostKeyChecking=yes")));
+        assert!(!format!("{config:?} {args:?}").contains("offline-identity-secret-value"));
+        let executor = SshExecutor::with_transport(config, Arc::new(OfflineTransport)).unwrap();
+        assert!(path.exists());
+        drop(executor);
+        assert!(path.exists());
+        fs::write(&path, format!("workstation.local {CHANGED_KEY}\n")).unwrap();
+        let failure = TrustSnapshot::new(&retained).err().unwrap();
+        assert_eq!(failure.kind, TransportFailureKind::HostKey);
+        assert!(failure.reason.contains("fingerprint mismatch"));
+        assert!(SshExecutor::with_transport(retained.clone(), Arc::new(OfflineTransport)).is_err());
+        drop(retained);
+        assert!(!path.exists());
+        let unpaired_store = PeerRegistryStore::new(
+            temp.path()
+                .canonicalize()
+                .unwrap()
+                .join("private-unpaired")
+                .join("unpaired.json"),
+            "alice",
+        )
+        .unwrap();
+        for (peer_store, key, expected) in [
+            (&unpaired_store, KEY, PeerError::Unpaired),
+            (&store, CHANGED_KEY, PeerError::FingerprintMismatch),
+        ] {
+            let error = SshConfig::from_peer_registry(
+                input.clone(),
+                peer_store,
+                1,
+                SshHostKeyMaterial::PublicKey(key),
+            )
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<PeerError>(), Some(&expected));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_retained_config_refuses_registry_change(
+        change: impl FnOnce(&PeerRegistryStore),
+        expected: PeerError,
+    ) {
+        let (directory, store) = registry_store();
+        let identity = directory.path().canonicalize().unwrap().join("identity");
+        write_private_snapshot(&identity, b"offline-identity").unwrap();
+        let config = SshConfig::from_peer_registry(
+            config_input(identity),
+            &store,
+            1,
+            SshHostKeyMaterial::PublicKey(KEY),
+        )
+        .unwrap();
+        // Retain an executor as well, proving revocation is checked at use time.
+        let executor =
+            SshExecutor::with_transport(config.clone(), Arc::new(OfflineTransport)).unwrap();
+        config.revalidate().unwrap();
+        change(&store);
+        let error = config.revalidate().unwrap_err();
+        assert_eq!(error.downcast_ref::<PeerError>(), Some(&expected));
+        assert!(SshExecutor::with_transport(config.clone(), Arc::new(OfflineTransport)).is_err());
+        let failure = TrustSnapshot::new(&config).err().unwrap();
+        assert_eq!(failure.stage, TransportStage::Preflight);
+        assert_eq!(failure.kind, TransportFailureKind::HostKey);
+        let request = ExecutorRequest {
+            assignment_id: "offline-revoked-trust".to_owned(),
+            argv: vec!["unused-offline-command".to_owned()],
+            working_directory: None,
+        };
+        let error = executor
+            .execute_bounded(&request, &CancellationToken::new(), config.limits())
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<PeerError>(), Some(&expected));
+
+        // The real transport must refuse before attempting even a local spawn.
+        let transport = OpenSshTransport {
+            ssh_binary: directory.path().join("nonexistent-ssh"),
+        };
+        let remote_request = RemoteExecutionRequest {
+            protocol: WIRE_PROTOCOL.to_owned(),
+            assignment_id: request.assignment_id,
+            executor_run_id: "offline-run".to_owned(),
+            host_id: config.host_id().to_owned(),
+            remote_root: "/srv/maco/offline-run".to_owned(),
+            argv: request.argv,
+            workspace: WorkspaceManifest {
+                entries: Vec::new(),
+            },
+            staged_input_digest: "unused-before-preflight".to_owned(),
+            limits: config.limits().clone(),
+        };
+        let failure = transport
+            .execute(&config, &remote_request, &CancellationToken::new())
+            .unwrap_err();
+        assert_eq!(failure.stage, TransportStage::Preflight);
+        assert_eq!(failure.kind, TransportFailureKind::HostKey);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retained_generation_one_config_refuses_unpaired_peer_before_transport() {
+        assert_retained_config_refuses_registry_change(
+            |store| {
+                store
+                    .update(|registry| registry.unpair("workstation"))
+                    .unwrap();
+            },
+            PeerError::Unpaired,
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retained_generation_one_config_refuses_rotated_peer_before_transport() {
+        assert_retained_config_refuses_registry_change(
+            |store| {
+                let receipt = store
+                    .update(|registry| {
+                        registry.rotate_with_public_key("workstation", CHANGED_KEY, 1, 101)
+                    })
+                    .unwrap();
+                assert_eq!(receipt.peer.key_generation, 2);
+            },
+            PeerError::StaleGeneration,
+        );
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn snapshot_refuses_platform_without_verified_owner_private_acl_support() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PeerRegistryStore::new(directory.path().join("peers.json"), "alice").unwrap();
+        let error = resolve_known_hosts_from_peer_registry(
+            &store,
+            "workstation",
+            ENDPOINT,
+            1,
+            SshHostKeyMaterial::PublicKey(KEY),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<PeerError>(),
+            Some(&PeerError::UnsupportedPlatform)
+        );
+    }
 }

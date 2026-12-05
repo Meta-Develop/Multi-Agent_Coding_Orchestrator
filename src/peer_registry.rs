@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 use thiserror::Error;
 
+mod ssh;
+pub use ssh::{SshHostKeyMaterial, SshPublicKey};
+
 #[cfg(unix)]
 use crate::safe_state::{AtomicStateWriter, BoundedRegularReader, KernelStateLock, SafeRoot};
 
@@ -30,8 +33,12 @@ pub enum PeerError {
     InvalidEndpoint,
     #[error("invalid fingerprint; supply an OpenSSH SHA256 fingerprint with 43 unpadded base64 characters")]
     InvalidFingerprint,
-    #[error("unsupported key algorithm; use ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256 or rsa-sha2-512")]
+    #[error("unsupported key algorithm; use ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa, rsa-sha2-256 or rsa-sha2-512")]
     InvalidAlgorithm,
+    #[error("invalid SSH public key; supply one supported OpenSSH public key with canonical base64 and complete wire fields")]
+    InvalidPublicKey,
+    #[error("invalid known_hosts entry; supply one literal host and one supported host key, without markers, hashes, patterns or host lists")]
+    InvalidKnownHostsLine,
     #[error("owner mismatch; select the registry belonging to the requested owner")]
     OwnerMismatch,
     #[error("peer is already paired; explicitly rotate its key or unpair it before pairing again")]
@@ -70,6 +77,9 @@ pub enum KeyAlgorithm {
     Ed25519,
     #[serde(rename = "ecdsa-sha2-nistp256")]
     EcdsaP256,
+    /// RSA public-key wire format; this does not enable SHA-1 signatures.
+    #[serde(rename = "ssh-rsa")]
+    Rsa,
     #[serde(rename = "rsa-sha2-256")]
     RsaSha256,
     #[serde(rename = "rsa-sha2-512")]
@@ -83,6 +93,7 @@ impl FromStr for KeyAlgorithm {
         match value {
             "ssh-ed25519" => Ok(Self::Ed25519),
             "ecdsa-sha2-nistp256" => Ok(Self::EcdsaP256),
+            "ssh-rsa" => Ok(Self::Rsa),
             "rsa-sha2-256" => Ok(Self::RsaSha256),
             "rsa-sha2-512" => Ok(Self::RsaSha512),
             _ => Err(PeerError::InvalidAlgorithm),
@@ -129,6 +140,25 @@ pub struct PeerReceipt {
     pub operation: PeerOperation,
     pub owner_id: String,
     pub peer: PeerRecord,
+}
+
+/// A checked local binding, not evidence of a completed SSH handshake. OpenSSH
+/// must still authenticate possession of this pinned key during connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTrustMaterial {
+    receipt: PeerReceipt,
+    known_hosts_entry: String,
+}
+
+impl SshTrustMaterial {
+    pub fn receipt(&self) -> &PeerReceipt {
+        &self.receipt
+    }
+
+    /// Exactly one canonical entry, with no input comments or extra hosts.
+    pub fn known_hosts_entry(&self) -> &str {
+        &self.known_hosts_entry
+    }
 }
 
 /// Private fields prevent bypassing validation through direct mutation.
@@ -199,6 +229,101 @@ impl PeerRegistry {
     /// Returns only explicitly paired records, ordered by peer ID.
     pub fn list(&self) -> Vec<PeerRecord> {
         self.peers.values().cloned().collect()
+    }
+
+    /// Derive trust metadata from a public key approved out of band. Parsing a
+    /// public key alone does not prove the remote party possesses its secret.
+    pub fn pair_with_public_key(
+        &mut self,
+        peer_id: &str,
+        display_name: &str,
+        endpoint: &str,
+        public_key: &str,
+        paired_at: u64,
+    ) -> PeerResult<PeerReceipt> {
+        let key = SshPublicKey::parse(public_key)?;
+        self.pair(
+            peer_id,
+            display_name,
+            endpoint,
+            key.algorithm(),
+            key.fingerprint(),
+            paired_at,
+        )
+    }
+
+    pub fn rotate_with_public_key(
+        &mut self,
+        peer_id: &str,
+        public_key: &str,
+        expected_generation: u64,
+        rotated_at: u64,
+    ) -> PeerResult<PeerReceipt> {
+        let key = SshPublicKey::parse(public_key)?;
+        self.rotate_key(
+            peer_id,
+            key.algorithm(),
+            key.fingerprint(),
+            expected_generation,
+            rotated_at,
+        )
+    }
+
+    /// Resolve only a currently paired binding at the reviewed generation.
+    /// Never discovers hosts, runs ssh-keygen, updates trust, or opens a socket.
+    pub fn resolve_ssh_trust_material(
+        &self,
+        peer_id: &str,
+        endpoint: &str,
+        expected_generation: u64,
+        material: SshHostKeyMaterial<'_>,
+    ) -> PeerResult<SshTrustMaterial> {
+        validate_id(peer_id)?;
+        validate_endpoint(endpoint)?;
+        let peer = self.peers.get(peer_id).ok_or(PeerError::Unpaired)?;
+        if peer.endpoint != endpoint {
+            return Err(PeerError::EndpointMismatch);
+        }
+        if peer.key_generation != expected_generation {
+            return Err(PeerError::StaleGeneration);
+        }
+        let key = match material {
+            SshHostKeyMaterial::PublicKey(line) => SshPublicKey::parse(line)?,
+            SshHostKeyMaterial::KnownHostsLine(line) => {
+                SshPublicKey::parse_known_hosts_line(endpoint, line)?
+            }
+        };
+        // PR-1 recorded RSA signature algorithm names. All three RSA variants
+        // describe the same ssh-rsa key blob; OpenSSH controls signature policy.
+        let algorithm = match (peer.key_algorithm, key.algorithm()) {
+            (KeyAlgorithm::RsaSha256 | KeyAlgorithm::RsaSha512, KeyAlgorithm::Rsa) => {
+                peer.key_algorithm
+            }
+            (_, algorithm) => algorithm,
+        };
+        let receipt =
+            self.verify_peer_connection(peer_id, endpoint, algorithm, key.fingerprint())?;
+        Ok(SshTrustMaterial {
+            receipt,
+            known_hosts_entry: format!("{} {}\n", ssh::host_token(endpoint)?, key.as_openssh()),
+        })
+    }
+
+    pub fn known_hosts_entry_for_peer(
+        &self,
+        peer_id: &str,
+        endpoint: &str,
+        expected_generation: u64,
+        public_key: &str,
+    ) -> PeerResult<String> {
+        Ok(self
+            .resolve_ssh_trust_material(
+                peer_id,
+                endpoint,
+                expected_generation,
+                SshHostKeyMaterial::PublicKey(public_key),
+            )?
+            .known_hosts_entry)
     }
 
     pub fn pair(
@@ -475,7 +600,7 @@ fn validate_connection(peer_id: &str, endpoint: &str, fingerprint: &str) -> Peer
 
 /// Each operation reloads under a stable kernel lock, preventing lost updates
 /// and stale snapshots from silently reintroducing an unpaired peer.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PeerRegistryStore {
     path: PathBuf,
     owner_id: String,
@@ -601,6 +726,121 @@ mod tests {
 
     const ENDPOINT: &str = "ssh://workstation.local:22";
     const ALGORITHM: KeyAlgorithm = KeyAlgorithm::Ed25519;
+    const PUBLIC_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+    const ROTATED_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID1AF8PoQ4lakrcKp00bfrycmCzPLsSWjMDNVfEq9GYM";
+
+    #[test]
+    fn public_key_pairing_resolution_and_rotation_bind_fingerprint_and_generation() {
+        let mut registry = PeerRegistry::new("alice").unwrap();
+        assert_eq!(
+            registry.known_hosts_entry_for_peer("workstation", ENDPOINT, 1, PUBLIC_KEY),
+            Err(PeerError::Unpaired)
+        );
+        let paired = registry
+            .pair_with_public_key("workstation", "Workstation", ENDPOINT, PUBLIC_KEY, 100)
+            .unwrap();
+        assert_eq!(
+            paired.peer.key_fingerprint,
+            "SHA256:bbXpuKG6zhzdmnxq256TlqzFBzRl2f6OOg722cYNbU8"
+        );
+        assert_eq!(
+            registry
+                .known_hosts_entry_for_peer("workstation", ENDPOINT, 1, PUBLIC_KEY)
+                .unwrap(),
+            format!("workstation.local {PUBLIC_KEY}\n")
+        );
+        let before = registry.clone();
+        assert_eq!(
+            registry.known_hosts_entry_for_peer("workstation", ENDPOINT, 1, ROTATED_KEY),
+            Err(PeerError::FingerprintMismatch)
+        );
+        assert_eq!(
+            registry.known_hosts_entry_for_peer(
+                "workstation",
+                "ssh://workstation.local:2222",
+                1,
+                PUBLIC_KEY
+            ),
+            Err(PeerError::EndpointMismatch)
+        );
+        assert_eq!(
+            registry.known_hosts_entry_for_peer("workstation", ENDPOINT, 2, PUBLIC_KEY),
+            Err(PeerError::StaleGeneration)
+        );
+        assert_eq!(registry, before);
+        let receipt = registry
+            .rotate_with_public_key("workstation", ROTATED_KEY, 1, 200)
+            .unwrap();
+        assert_eq!(receipt.peer.key_generation, 2);
+        assert_eq!(
+            receipt.peer.key_fingerprint,
+            "SHA256:F34nin7tcaYH6WR5LSWSfj6weFBPfBpuyUUoPFP9YjA"
+        );
+        assert_eq!(
+            registry.known_hosts_entry_for_peer("workstation", ENDPOINT, 2, PUBLIC_KEY),
+            Err(PeerError::FingerprintMismatch)
+        );
+        assert_eq!(
+            registry.rotate_with_public_key("workstation", PUBLIC_KEY, 1, 300),
+            Err(PeerError::StaleGeneration)
+        );
+        let material = registry
+            .resolve_ssh_trust_material(
+                "workstation",
+                ENDPOINT,
+                2,
+                SshHostKeyMaterial::KnownHostsLine(&format!(
+                    "workstation.local {ROTATED_KEY} comment"
+                )),
+            )
+            .unwrap();
+        assert_eq!(material.receipt().peer, receipt.peer);
+        assert_eq!(
+            material.known_hosts_entry(),
+            format!("workstation.local {ROTATED_KEY}\n")
+        );
+        registry.unpair("workstation").unwrap();
+        assert_eq!(
+            registry.known_hosts_entry_for_peer("workstation", ENDPOINT, 2, ROTATED_KEY),
+            Err(PeerError::Unpaired)
+        );
+    }
+
+    #[test]
+    fn public_key_comments_and_rejected_private_material_never_enter_registry_or_receipts() {
+        let secret = "-----BEGIN OPENSSH PRIVATE KEY----- secret-token-value";
+        let mut registry = PeerRegistry::new("alice").unwrap();
+        let receipt = registry
+            .pair_with_public_key(
+                "workstation",
+                "Workstation",
+                ENDPOINT,
+                &format!("{PUBLIC_KEY} {secret}"),
+                100,
+            )
+            .unwrap();
+        let before = registry.clone();
+        let pair_error = registry
+            .pair_with_public_key("other", "Other", ENDPOINT, secret, 100)
+            .unwrap_err();
+        let rotate_error = registry
+            .rotate_with_public_key("workstation", secret, 1, 200)
+            .unwrap_err();
+        assert_eq!(registry, before);
+        for output in [
+            String::from_utf8(registry.to_json().unwrap()).unwrap(),
+            serde_json::to_string(&receipt).unwrap(),
+            format!("{registry:?} {receipt:?} {pair_error:?} {rotate_error:?}"),
+            pair_error.to_string(),
+            rotate_error.to_string(),
+        ] {
+            assert!(!output.contains("PRIVATE KEY"));
+            assert!(!output.contains("secret-token-value"));
+            assert!(!output.contains(PUBLIC_KEY));
+        }
+    }
 
     fn fingerprint(last: char) -> String {
         format!("SHA256:{}{last}", "A".repeat(42))

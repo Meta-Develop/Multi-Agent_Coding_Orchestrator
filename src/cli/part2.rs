@@ -43,7 +43,7 @@ enum PeerSubcommand {
 
 #[derive(Debug, Args)]
 struct PeerKeyArgs {
-    /// ssh-ed25519, ecdsa-sha2-nistp256, rsa-sha2-256 or rsa-sha2-512.
+    /// ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa, rsa-sha2-256 or rsa-sha2-512.
     #[arg(long)]
     key_algorithm: String,
     /// OpenSSH SHA256 fingerprint; never supply a private key or token.
