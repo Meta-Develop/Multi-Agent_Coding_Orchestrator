@@ -848,7 +848,8 @@ fn private_key_material_is_replaced_with_refusal_marker() {
 
 #[test]
 fn local_absolute_paths_are_detected_and_redacted() {
-    let body = r"Paths: /mnt/example/workspace/project, /home/example/repo, C:\Users\Example\secret.txt";
+    let body =
+        r"Paths: /mnt/example/workspace/project, /home/example/repo, C:\Users\Example\secret.txt";
 
     let scan = privacy_scan(body, &InboxPrivacyPolicy::default());
 
