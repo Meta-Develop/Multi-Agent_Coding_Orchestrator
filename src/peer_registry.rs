@@ -620,7 +620,14 @@ impl PeerRegistryStore {
     }
 
     pub fn load(&self) -> PeerResult<PeerRegistry> {
-        self.access(false, |registry| Ok(registry.clone()))
+        self.load_until(None)
+    }
+
+    pub(crate) fn load_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> PeerResult<PeerRegistry> {
+        self.access_until(false, deadline, |registry| Ok(registry.clone()))
     }
 
     /// Check the current persisted binding while holding its registry lock.
@@ -631,7 +638,7 @@ impl PeerRegistryStore {
         key_algorithm: KeyAlgorithm,
         key_fingerprint: &str,
     ) -> PeerResult<PeerReceipt> {
-        self.access(false, |registry| {
+        self.access_until(false, None, |registry| {
             registry.verify_peer_connection(peer_id, endpoint, key_algorithm, key_fingerprint)
         })
     }
@@ -642,13 +649,14 @@ impl PeerRegistryStore {
         &self,
         operation: impl FnOnce(&mut PeerRegistry) -> PeerResult<T>,
     ) -> PeerResult<T> {
-        self.access(true, operation)
+        self.access_until(true, None, operation)
     }
 
     #[cfg(unix)]
-    fn access<T>(
+    fn access_until<T>(
         &self,
         write: bool,
+        deadline: Option<std::time::Instant>,
         operation: impl FnOnce(&mut PeerRegistry) -> PeerResult<T>,
     ) -> PeerResult<T> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -664,8 +672,20 @@ impl PeerRegistryStore {
             .map_err(|_| PeerError::UnsafeStorage)?;
         let mut lock_name = std::ffi::OsString::from(".peer-lock-");
         lock_name.push(name);
-        let lock = KernelStateLock::acquire_direct(&root, lock_name)
-            .map_err(|_| PeerError::UnsafeStorage)?;
+        let lock = match deadline {
+            Some(d) => {
+                let Some(remaining) = d.checked_duration_since(std::time::Instant::now()) else {
+                    return Err(PeerError::UnsafeStorage);
+                };
+                KernelStateLock::acquire_direct_with_timeout(
+                    &root,
+                    lock_name,
+                    remaining.min(std::time::Duration::from_secs(5)),
+                )
+            }
+            None => KernelStateLock::acquire_direct(&root, lock_name),
+        }
+        .map_err(|_| PeerError::UnsafeStorage)?;
         let mut registry = if root
             .direct_child_exists(name)
             .map_err(|_| PeerError::UnsafeStorage)?
@@ -708,14 +728,16 @@ impl PeerRegistryStore {
     }
 
     #[cfg(not(unix))]
-    fn access<T>(
+    fn access_until<T>(
         &self,
         _write: bool,
+        deadline: Option<std::time::Instant>,
         _operation: impl FnOnce(&mut PeerRegistry) -> PeerResult<T>,
     ) -> PeerResult<T> {
         // Keep the full API portable without claiming that std's readonly flag
         // validates Windows ownership, ACLs, junctions or reparse points.
         let _ = (&self.path, &self.owner_id);
+        let _ = deadline;
         Err(PeerError::UnsupportedPlatform)
     }
 }
