@@ -2562,10 +2562,10 @@ mod tests {
         // The actual public packet that was parked: substantive source, not a
         // test-target name or an empty diff. No dependency on a private receipt.
         let contents = include_str!("../../runtime_adapter/gemini.rs").replace("\r\n", "\n");
-        assert_eq!(contents.lines().count(), 394);
+        assert_eq!(contents.lines().count(), 399);
         assert_eq!(
             crate::artifacts::state_auth::sha256_hex(contents.as_bytes()),
-            "74441d996b88c90417971a9b540aa66f212a7ced9710ae89b155f3b90dcd930f"
+            "096d156e861183c0a7bcfc497ec20c254eaeb26fa7565f3902689d3da1b09ce0"
         );
         let path = "src/runtime_adapter/gemini.rs";
         let (temp, map) = repository_map_for_file(path, &contents, true);
