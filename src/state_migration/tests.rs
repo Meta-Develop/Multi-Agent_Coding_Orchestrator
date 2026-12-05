@@ -497,7 +497,7 @@ mod external_migration {
                     .context("completed context")?;
                 let target = RepositoryAuthenticator::open_migration_root(
                     repo.commondir(),
-                    context.shared_state_path(),
+                    &context.shared_state_path(),
                 )?;
                 assert_ne!(old_binding.repository_id, target.binding().repository_id);
                 assert_ne!(old_binding.key_identity, target.binding().key_identity);
@@ -871,7 +871,7 @@ mod external_migration {
                 RepositoryStateContext::open_existing(&repo, None)?.context("completed context")?;
             let target = RepositoryAuthenticator::open_migration_root(
                 repo.commondir(),
-                context.shared_state_path(),
+                &context.shared_state_path(),
             )?;
             let logical_bytes = (bytes.len() + runs[1].original.len()) as u64;
             assert_eq!(
@@ -965,7 +965,7 @@ mod external_migration {
                 RepositoryStateContext::open_existing(&repo, None)?.context("completed context")?;
             let target = RepositoryAuthenticator::open_migration_root(
                 repo.commondir(),
-                context.shared_state_path(),
+                &context.shared_state_path(),
             )?;
             let retired = fixture
                 .source
