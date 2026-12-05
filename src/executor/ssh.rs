@@ -85,13 +85,19 @@ impl PeerKnownHostsSnapshot {
     }
 
     fn revalidate(&self) -> Result<()> {
+        self.revalidate_until(None)
+    }
+
+    fn revalidate_until(&self, deadline: Option<std::time::Instant>) -> Result<()> {
         let peer = &self.receipt().peer;
-        self.store.load()?.resolve_ssh_trust_material(
-            &peer.peer_id,
-            &peer.endpoint,
-            peer.key_generation,
-            SshHostKeyMaterial::KnownHostsLine(self.material.known_hosts_entry()),
-        )?;
+        self.store
+            .load_until(deadline)?
+            .resolve_ssh_trust_material(
+                &peer.peer_id,
+                &peer.endpoint,
+                peer.key_generation,
+                SshHostKeyMaterial::KnownHostsLine(self.material.known_hosts_entry()),
+            )?;
         Ok(())
     }
 }
@@ -222,8 +228,19 @@ impl SshConfig {
     }
 
     fn verify_registry_known_hosts(&self, bytes: &[u8]) -> Result<()> {
+        self.verify_registry_known_hosts_until(bytes, None)
+    }
+
+    fn verify_registry_known_hosts_until(
+        &self,
+        bytes: &[u8],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<()> {
         if let Some(snapshot) = &self.registry_trust {
-            snapshot.revalidate()?;
+            match deadline {
+                Some(_) => snapshot.revalidate_until(deadline)?,
+                None => snapshot.revalidate()?,
+            }
             if bytes != snapshot.material.known_hosts_entry().as_bytes() {
                 return Err(PeerError::FingerprintMismatch.into());
             }
@@ -231,11 +248,22 @@ impl SshConfig {
         Ok(())
     }
 
-    fn revalidate(&self) -> Result<()> {
+    pub(crate) fn has_registry_trust(&self) -> bool {
+        self.registry_trust.is_some()
+    }
+
+    pub(crate) fn revalidate(&self) -> Result<()> {
+        self.revalidate_until(None)
+    }
+
+    pub(crate) fn revalidate_until(&self, deadline: Option<std::time::Instant>) -> Result<()> {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("SSH revalidation deadline expired");
+        }
         Self::new(self.input.clone())?;
         if self.registry_trust.is_some() {
             let bytes = read_trust_material("known_hosts_file", self.known_hosts_file(), true)?;
-            self.verify_registry_known_hosts(&bytes)?;
+            self.verify_registry_known_hosts_until(&bytes, deadline)?;
         }
         Ok(())
     }
