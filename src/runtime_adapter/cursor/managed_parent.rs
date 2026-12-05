@@ -5,6 +5,7 @@
 use super::cursor::managed_bridge::{
     bind_managed_bridge_sources, CursorManagedBridgeBinding, MANAGED_BRIDGE_SOURCE,
 };
+use super::cursor::usage::{aggregate_usage_floor, CursorAttemptUsage};
 use super::CursorManagedParentEvidence;
 use crate::pinned_exec::{PinnedDirectExecutable, SourceBoundMainHelper};
 use crate::process_runner::{
@@ -37,6 +38,7 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_FILE_BYTES: usize = 1024 * 1024;
 const IO_POLL: Duration = Duration::from_millis(100);
 const MANAGED_ENTRY_SOURCE: &str = include_str!("managed_entry.cjs");
+const MANAGED_LAUNCH_CONTRACT_SOURCE: &str = include_str!("launch_contract.cjs");
 
 const RESOLVE_NO_XDEV: u64 = 0x01;
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
@@ -81,6 +83,12 @@ impl CursorManagedInstall {
     pub(crate) fn eval_source(&self) -> Result<String> {
         let bridge = serde_json::to_string(MANAGED_BRIDGE_SOURCE)?;
         let entry = serde_json::to_string(MANAGED_ENTRY_SOURCE)?;
+        let contract = serde_json::to_string(MANAGED_LAUNCH_CONTRACT_SOURCE)?;
+        let bound_root = serde_json::to_string(
+            self.root()
+                .to_str()
+                .context("managed Cursor package root must be UTF-8")?,
+        )?;
         Ok(format!(
             r#""use strict";
 const Module = require("node:module");
@@ -91,6 +99,11 @@ function load(source, filename) {{
   loaded._compile(source, filename);
   return loaded.exports;
 }}
+const launch = load({contract}, "/maco/cursor-launch-contract.cjs").validateManagedCursorLaunch({{
+  argv: process.argv.slice(1),
+  root: process.env.MACO_CURSOR_PINNED_ROOT,
+  boundRoot: {bound_root},
+}});
 const bridgeSource = {bridge};
 const bridge = load(bridgeSource, "/maco/cursor-managed-bridge.cjs");
 const knownRefusalCodes = new Set(Array.from(
@@ -100,10 +113,10 @@ const entry = load({entry}, "/maco/cursor-managed-entry.cjs");
 const deadline = Number(process.env.MACO_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS);
 entry.runManagedCursor({{
   installPinnedCursorBridge: bridge.installPinnedCursorBridge,
-  root: process.env.MACO_CURSOR_PINNED_ROOT,
+  root: launch.root,
   socketPath: process.env.MACO_CURSOR_PARENT_SOCKET,
   deadlineUnixMillis: deadline,
-  argv: process.argv.slice(1),
+  argv: launch.argv,
 }}).then(async (installed) => {{
   if (process.env.MACO_CURSOR_PROVIDERLESS_QUALIFICATION === "1") {{
     const text = JSON.parse(process.env.MACO_CURSOR_PROVIDERLESS_TEXT_JSON);
@@ -210,18 +223,6 @@ struct PeerIdentity {
 struct OperationBudget {
     cancellation: ProcessCancellation,
     deadline: Instant,
-}
-
-#[derive(Debug, Default)]
-struct CursorAttemptUsage {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
-    terminal_observation: Option<[Option<u64>; 4]>,
-    usage_seen: bool,
-    conflict: bool,
-    completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -405,12 +406,15 @@ impl CursorManagedAssignmentAuthority {
 
     fn verify_workspace_identity(&self) -> Result<()> {
         let held = self.workspace_dir.metadata()?;
-        let named = fs::metadata(&self.workspace)?;
+        let named = fs::symlink_metadata(&self.workspace)?;
         if !held.is_dir()
+            || !named.is_dir()
+            || named.file_type().is_symlink()
             || held.dev() != self.workspace_dev
             || held.ino() != self.workspace_ino
             || named.dev() != self.workspace_dev
             || named.ino() != self.workspace_ino
+            || fs::canonicalize(&self.workspace)? != self.workspace
         {
             bail!("managed Cursor workspace pathname no longer names the held directory");
         }
@@ -430,6 +434,7 @@ impl CursorManagedAssignmentAuthority {
     }
 
     fn read(&self, arguments: &Value) -> Result<Value> {
+        self.verify_workspace_identity()?;
         let object = exact_object(arguments, &["path"])?;
         let relative =
             self.admitted_path(object.get("path").context("filesystem read omitted path")?)?;
@@ -464,6 +469,7 @@ impl CursorManagedAssignmentAuthority {
     }
 
     fn write(&self, arguments: &Value) -> Result<Value> {
+        self.verify_workspace_identity()?;
         let object = exact_object(arguments, &["path", "text"])?;
         let relative = self.admitted_path(
             object
@@ -1119,7 +1125,7 @@ struct Request {
 }
 
 fn serve_stream(
-    mut stream: UnixStream,
+    stream: UnixStream,
     peer: &PeerIdentity,
     budget: &OperationBudget,
     stop: &AtomicBool,
@@ -1131,6 +1137,18 @@ fn serve_stream(
         .expect("managed Cursor parent state")
         .evidence
         .peer_verified = true;
+    serve_request_frames(stream, budget, stop, state)
+}
+
+// Only serve_stream may enter this loop for a live child, after verifying the
+// admitted PID/start/cgroup peer. The separate loop permits providerless socket
+// fixtures to exercise the actual framing without certifying peer identity.
+fn serve_request_frames(
+    mut stream: UnixStream,
+    budget: &OperationBudget,
+    stop: &AtomicBool,
+    state: &Mutex<SharedState>,
+) -> Result<()> {
     let mut pending = Vec::new();
     let mut chunk = [0_u8; 8192];
     loop {
@@ -1200,6 +1218,33 @@ fn write_bounded(stream: &mut UnixStream, bytes: &[u8], budget: &OperationBudget
 }
 
 fn handle_request(
+    request: &Request,
+    state: &Mutex<SharedState>,
+    budget: &OperationBudget,
+) -> Value {
+    {
+        let state = state.lock().expect("managed Cursor parent state");
+        if state.refusal.is_some() {
+            return json!({"id": request.id, "ok": false,
+                "error": "managed Cursor parent previously refused this operation"});
+        }
+    }
+    let response = handle_request_inner(request, state, budget);
+    // Refusal is terminal for this operation, including malformed usage or
+    // fabricated identity envelopes. A peer must not erase a rejected event by
+    // retrying with a different payload and then publish ordinary evidence.
+    if response.get("ok") != Some(&Value::Bool(true))
+        || response.pointer("/result/ack") == Some(&Value::Bool(false))
+    {
+        let mut state = state.lock().expect("managed Cursor parent state");
+        state.refusal.get_or_insert_with(|| {
+            "managed Cursor parent refused a request; operation cannot resume".to_string()
+        });
+    }
+    response
+}
+
+fn handle_request_inner(
     request: &Request,
     state: &Mutex<SharedState>,
     budget: &OperationBudget,
@@ -1330,15 +1375,6 @@ fn admit_rpc_attempt(attempt_id: &str, state: &mut SharedState) -> Result<Value>
 }
 
 fn capture_raw_event(attempt_id: &str, payload: &Value, state: &mut SharedState) -> Result<Value> {
-    // The pinned AgentServerMessage/InteractionUpdate schemas have no served
-    // identity witness. Request ModelDetails, hook metadata and generated text
-    // cannot populate these fields. Refuse an incompatible bridge envelope.
-    if ["actualProviderModel", "actualEffort"]
-        .iter()
-        .any(|field| payload.get(field).is_some_and(|value| !value.is_null()))
-    {
-        bail!("managed Cursor pinned stream cannot attest served model or effort");
-    }
     let attempt = state
         .attempts
         .get_mut(attempt_id)
@@ -1346,8 +1382,8 @@ fn capture_raw_event(attempt_id: &str, payload: &Value, state: &mut SharedState)
     if attempt.completed {
         bail!("managed Cursor captured an event after attempt completion");
     }
+    attempt.observe(payload)?;
     state.evidence.captured_events += 1;
-    observe_cursor_usage(payload, attempt);
     refresh_usage_evidence(state);
     Ok(json!({"ack": true, "attemptId": attempt_id, "cancel": false}))
 }
@@ -1373,57 +1409,11 @@ fn complete_rpc_attempt(
     Ok(json!({"ack": true, "attemptId": attempt_id}))
 }
 
-fn observe_cursor_usage(payload: &Value, attempt: &mut CursorAttemptUsage) {
-    let Some(message) = payload.pointer("/raw/message") else {
-        return;
-    };
-    if message.get("case").and_then(Value::as_str) != Some("interactionUpdate") {
-        return;
-    }
-    let Some(nested) = message.pointer("/value/message") else {
-        return;
-    };
-    if nested.get("case").and_then(Value::as_str) != Some("turnEnded") {
-        return;
-    }
-    let value = nested.get("value").unwrap_or(&Value::Null);
-    let values = [
-        encoded_nonnegative_integer(value.get("inputTokens")),
-        encoded_nonnegative_integer(value.get("outputTokens")),
-        encoded_nonnegative_integer(value.get("cacheReadTokens")),
-        encoded_nonnegative_integer(value.get("cacheWriteTokens")),
-    ];
-    if attempt
-        .terminal_observation
-        .is_some_and(|prior| prior != values)
-    {
-        attempt.conflict = true;
-    }
-    attempt.terminal_observation.get_or_insert(values);
-    attempt.usage_seen |= values.iter().any(Option::is_some);
-    update_usage_lower_bound(&mut attempt.input_tokens, values[0]);
-    update_usage_lower_bound(&mut attempt.output_tokens, values[1]);
-    update_usage_lower_bound(&mut attempt.cache_read_tokens, values[2]);
-    update_usage_lower_bound(&mut attempt.cache_write_tokens, values[3]);
-}
-
-fn update_usage_lower_bound(slot: &mut Option<u64>, value: Option<u64>) {
-    if let Some(value) = value {
-        *slot = Some(slot.unwrap_or(0).max(value));
-    }
-}
-
 fn refresh_usage_evidence(state: &mut SharedState) {
     let mut covered = 0_u64;
     let mut incomplete = 0_u64;
     for attempt in state.attempts.values() {
-        let complete = attempt.completed
-            && attempt.usage_seen
-            && !attempt.conflict
-            && attempt.input_tokens.is_some()
-            && attempt.output_tokens.is_some()
-            && attempt.cache_read_tokens.is_some()
-            && attempt.cache_write_tokens.is_some();
+        let complete = attempt.counters_are_complete();
         if complete {
             covered += 1;
         } else {
@@ -1455,30 +1445,6 @@ fn refresh_usage_evidence(state: &mut SharedState) {
     state.evidence.cache_read_tokens = cache_read;
     state.evidence.cache_write_tokens = cache_write;
     state.evidence.usage_is_incomplete = Some(!all_complete);
-}
-
-fn aggregate_usage_floor(values: impl Iterator<Item = Option<u64>>) -> (Option<u64>, bool) {
-    let mut observed = false;
-    let mut total = 0_u64;
-    for value in values.flatten() {
-        observed = true;
-        let Some(next) = total.checked_add(value) else {
-            return (Some(total), true);
-        };
-        total = next;
-    }
-    (observed.then_some(total), false)
-}
-
-fn encoded_nonnegative_integer(value: Option<&Value>) -> Option<u64> {
-    match value? {
-        Value::Number(number) => number.as_u64(),
-        Value::Object(object) if object.len() == 1 => object
-            .get("$macoInt")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse().ok()),
-        _ => None,
-    }
 }
 
 #[derive(Deserialize)]
@@ -1697,6 +1663,151 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_frames_recapture_usage_and_refuse_malformed_or_truncated_output() -> Result<()> {
+        let requests = [
+            json!({"id": "admit", "method": "admitRpcAttempt", "payload": {
+                "attemptId": "cursor-rpc-1"}}),
+            json!({"id": "event", "method": "captureRawEvent", "payload": {
+                "attemptId": "cursor-rpc-1", "sequence": 1,
+                "actualProviderModel": null, "actualEffort": null, "usd": null,
+                "raw": {"message": {"case": "interactionUpdate", "value": {
+                    "message": {"case": "turnEnded", "value": {
+                        "inputTokens": {"$macoInt": "7"}, "outputTokens": 3,
+                        "cacheReadTokens": 2, "cacheWriteTokens": 0
+                    }}
+                }}}
+            }}),
+            json!({"id": "complete", "method": "completeRpcAttempt", "payload": {
+                "attemptId": "cursor-rpc-1", "outcome": "eof"}}),
+        ];
+        let mut complete = Vec::new();
+        for request in requests {
+            complete.extend(serde_json::to_vec(&request)?);
+            complete.push(b'\n');
+        }
+        for (bytes, expected_error) in [
+            (complete.as_slice(), None),
+            (b"{not-json}\n".as_slice(), Some("request is invalid")),
+            (&complete[..complete.len() - 1], Some("incomplete frame")),
+            (b"{\"id\":\"cut-off".as_slice(), Some("incomplete frame")),
+        ] {
+            let (mut writer, reader) = UnixStream::pair()?;
+            writer.write_all(bytes)?;
+            writer.shutdown(Shutdown::Write)?;
+            let state = Mutex::new(SharedState::default());
+            let result =
+                serve_request_frames(reader, &test_budget(), &AtomicBool::new(false), &state);
+            if let Some(message) = expected_error {
+                assert!(format!("{:#}", result.unwrap_err()).contains(message));
+            } else {
+                result?;
+                let held = state.lock().unwrap();
+                assert_eq!(held.evidence.input_tokens, Some(7));
+                assert_eq!(held.evidence.cache_write_tokens, Some(0));
+                assert_eq!(held.evidence.usage_is_incomplete, Some(false));
+                assert!(held.evidence.actual_provider_model.is_none());
+                assert!(held.evidence.usd.is_none());
+                assert!(!held.evidence.peer_verified);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_identity_or_malformed_usage_cannot_be_retried_into_acceptance() -> Result<()> {
+        for payload in [
+            json!({"attemptId": "cursor-rpc-1", "raw": {}}),
+            json!({"attemptId": "cursor-rpc-1", "actualProviderModel": "different-model",
+                "raw": {"message": {"case": "kvServerMessage"}}}),
+            json!({"attemptId": "cursor-rpc-1", "usd": "0",
+                "raw": {"message": {"case": "kvServerMessage"}}}),
+        ] {
+            let state = Mutex::new(SharedState::default());
+            admit_rpc_attempt("cursor-rpc-1", &mut state.lock().unwrap())?;
+            let rejected = handle_request(
+                &Request {
+                    id: "rejected".to_string(),
+                    method: "captureRawEvent".to_string(),
+                    payload,
+                },
+                &state,
+                &test_budget(),
+            );
+            assert_eq!(rejected["ok"], false);
+            assert!(state.lock().unwrap().refusal.is_some());
+            let retried = handle_request(
+                &Request {
+                    id: "retry".to_string(),
+                    method: "completeRpcAttempt".to_string(),
+                    payload: json!({"attemptId": "cursor-rpc-1", "outcome": "eof"}),
+                },
+                &state,
+                &test_budget(),
+            );
+            assert_eq!(retried["ok"], false);
+            let held = state.lock().unwrap();
+            assert_eq!(held.evidence.captured_events, 0);
+            assert_eq!(held.evidence.completed_attempts, 0);
+            assert!(held.evidence.actual_provider_model.is_none());
+            assert!(held.evidence.usd.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_methods_latch_refusal_without_opening_another_attempt() {
+        for method in [
+            "delegate",
+            "spawnAgent",
+            "createSubagent",
+            "authorizeAction",
+        ] {
+            let state = Mutex::new(SharedState::default());
+            let response = handle_request(
+                &Request {
+                    id: "forbidden-delegation".to_string(),
+                    method: method.to_string(),
+                    payload: json!({"attemptId": "cursor-rpc-1"}),
+                },
+                &state,
+                &test_budget(),
+            );
+            assert_eq!(response["ok"], false);
+            let held = state.lock().unwrap();
+            assert!(held.refusal.is_some());
+            assert_eq!(held.evidence.admitted_attempts, 0);
+        }
+    }
+
+    #[test]
+    fn assignment_reads_and_writes_refuse_a_moved_or_symlinked_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().join("workspace");
+        let moved = temp.path().join("moved");
+        fs::create_dir(&workspace)?;
+        fs::write(workspace.join("assigned.txt"), "original\n")?;
+        let authority =
+            CursorManagedAssignmentAuthority::new(&workspace, vec![PathBuf::from("assigned.txt")])?;
+        assert_eq!(
+            authority.read(&json!({"path": "assigned.txt"}))?["text"],
+            "original\n"
+        );
+        fs::rename(&workspace, &moved)?;
+        // Replacing the old pathname with an alias to the held directory must
+        // not make a moved workspace count as the original contained worktree.
+        std::os::unix::fs::symlink(&moved, &workspace)?;
+        assert!(authority.read(&json!({"path": "assigned.txt"})).is_err());
+        assert!(authority
+            .write(&json!({"path": "assigned.txt", "text": "denied"}))
+            .is_err());
+        assert_eq!(
+            fs::read_to_string(moved.join("assigned.txt"))?,
+            "original\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn install_binding_resolves_bin_symlink_to_share_cursor_agent_once() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let prefix = temp.path().join("package");
@@ -1708,6 +1819,11 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o555))?;
         let selected = prefix.join("bin/cursor-agent");
         std::os::unix::fs::symlink("../share/cursor-agent/cursor-agent", &selected)?;
+        // `agent` is admissible only as an alias to the same pinned CLI. A
+        // separate `agent` binary (or the GUI `cursor`) is not a CLI witness.
+        let alias = prefix.join("bin/agent");
+        std::os::unix::fs::symlink("../share/cursor-agent/cursor-agent", &alias)?;
+        assert_eq!(fs::canonicalize(&alias)?, fs::canonicalize(&selected)?);
 
         let canonical = fs::canonicalize(&selected)?;
         let canonical_root = fs::canonicalize(&root)?;
@@ -1725,6 +1841,10 @@ mod tests {
         assert!(
             format!("{error:#}").contains("Cursor entry digest mismatch"),
             "{error:#}"
+        );
+        assert!(
+            format!("{:#}", CursorManagedInstall::bind(&alias).unwrap_err())
+                .contains("Cursor entry digest mismatch")
         );
 
         let direct_prefix = temp.path().join("direct-package");
@@ -1751,6 +1871,8 @@ mod tests {
         )?;
 
         for relative in [
+            "bin/cursor",
+            "bin/agent",
             "share/not-cursor/cursor-agent",
             "lib/cursor-agent/cursor-agent",
             "share/cursor-agent/nested/cursor-agent",

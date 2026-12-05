@@ -86,13 +86,12 @@ impl RuntimeIdentityObservation {
                 }
             }
             SupervisorRuntime::GeminiCli => {
-                if let Some(evidence) = run
+                identity.model = run
                     .gemini_bridge_evidence()
-                    .filter(|evidence| evidence.usage_for_command(command).is_some())
-                {
-                    identity.model = evidence.actual_model().map(str::to_owned);
-                    // The private bridge observes modelVersion, but no served thinking effort.
-                }
+                    .and_then(|evidence| evidence.observed_model_for_command(command))
+                    .map(str::to_owned);
+                // Source-bound modelVersion survives missing counters, but
+                // establishes neither complete usage nor served thinking effort.
             }
             SupervisorRuntime::DeepSeek => {
                 let model_ok =
