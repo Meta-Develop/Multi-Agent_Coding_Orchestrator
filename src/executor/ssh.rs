@@ -505,7 +505,9 @@ impl BoundedExecutor for SshExecutor {
             return Ok(report);
         }
 
-        configured.config.revalidate()?;
+        if configured.config.registry_trust.is_some() {
+            configured.config.revalidate()?;
+        }
         let workspace = build_workspace_manifest(request.working_directory.as_deref(), limits)
             .context("SshExecutor could not stage the workspace manifest")?;
         let executor_run_id = new_run_id().context("SshExecutor could not create a run nonce")?;
