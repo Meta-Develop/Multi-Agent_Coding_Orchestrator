@@ -13854,6 +13854,8 @@ pub(super) fn staged_artifact_root_reservation_fixture(
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::tempdir()?;
+    // The fixture root also serves as the parent of the reserved output and event log.
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700))?;
     let workspace = temp.path().join("workspace");
     let runtime = temp.path().join("runtime");
     let state = temp.path().join("state");
