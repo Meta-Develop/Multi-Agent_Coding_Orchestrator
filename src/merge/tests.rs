@@ -2338,7 +2338,7 @@ fn private_runtime_test_root(temp: &tempfile::TempDir) -> PathBuf {
     root
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn rewrite_private_runtime_owner(path: &Path, owner: &PrivateRuntimeOwner) {
     let mut bytes = serde_json::to_vec(owner).expect("serialize private runtime owner");
     bytes.push(b'\n');

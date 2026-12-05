@@ -675,7 +675,7 @@ mod tests {
         };
         assert_eq!(
             projected.visible_read_only_files(),
-            &[binding.helper_path.clone()]
+            std::slice::from_ref(&binding.helper_path)
         );
         assert!(projected.visible_read_only_roots().is_empty());
         assert!(String::from_utf8(prompt.clone())?

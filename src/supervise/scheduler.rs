@@ -6537,8 +6537,7 @@ pub(crate) fn account_observations_for_selection(
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(super) fn account_observation_for_launch_runtime(
     runtime: SupervisorRuntime,
     run_id: Option<&str>,

@@ -4760,13 +4760,13 @@ impl ExternalAgentCommand {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn codex_run_account_binding_for_test(&self) -> Option<&CodexRunAccountBinding> {
         self.codex_run_account_binding.as_ref()
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn managed_worker_app_server_selected_for_test(&self) -> Result<bool, String> {
         classify_managed_worker_app_server(self, ExternalExecutionRuntime::Verified)
     }
@@ -5416,7 +5416,7 @@ impl ExternalAgentRun {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn qualify_codex_auditor_effort_for_test(&mut self, spec: &ExternalAgentCommand) {
         self.qualify_codex_auditor_effort(spec);
     }
@@ -11600,7 +11600,7 @@ where
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn run_read_only_terminal_app_server_process(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,
@@ -11618,7 +11618,7 @@ fn run_read_only_terminal_app_server_process(
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn run_managed_worker_app_server_process(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,

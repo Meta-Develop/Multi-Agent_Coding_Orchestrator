@@ -901,6 +901,8 @@ impl PreparedProcessTree {
         _cancellation: &ProcessCancellation,
         timings: &mut PhaseTimings,
     ) -> Result<AttachedProcessTree, ProcessRunError> {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = (child, label, command);
         #[cfg(not(target_os = "linux"))]
         let _ = &timings;
         match self.backend {
@@ -1074,6 +1076,8 @@ impl AttachedProcessTree {
         operation_deadline: Option<Instant>,
         cancellation: &ProcessCancellation,
     ) -> Result<ProcessTree, ProcessRunError> {
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = operation_deadline;
         if cancellation.is_cancelled() {
             let cleanup = self.cleanup(child, label, "containment start-gate cancellation");
             return Err(ProcessRunError::Cancelled {
@@ -1242,17 +1246,17 @@ fn cleanup_process_tree_backend(
     _child: &mut Child,
     _child_already_exited: bool,
     label: &str,
-    context: &str,
+    _context: &str,
 ) -> TreeCleanup {
     match backend {
         #[cfg(target_os = "linux")]
         ProcessTreeBackend::Systemd(unit) => {
-            let mut cleanup = unit.cleanup(_child, label, context);
+            let mut cleanup = unit.cleanup(_child, label, _context);
             cleanup.side_effects = side_effects;
             cleanup
         }
         #[cfg(target_os = "windows")]
-        ProcessTreeBackend::WindowsJob(job) => job.cleanup(label, context, side_effects),
+        ProcessTreeBackend::WindowsJob(job) => job.cleanup(label, _context, side_effects),
         #[cfg(unix)]
         ProcessTreeBackend::UnixProcessGroup => TreeCleanup {
             #[cfg(target_os = "linux")]
@@ -1271,7 +1275,7 @@ fn cleanup_process_tree_backend(
                 _child
                     .kill()
                     .err()
-                    .map(|error| format!("{label} {context} direct process kill failed: {error}"))
+                    .map(|error| format!("{label} {_context} direct process kill failed: {error}"))
             },
             process_tree: ProcessTreeEvidence::TrustedBestEffort(ContainmentBackend::DirectChild),
             side_effects,

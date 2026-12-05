@@ -2844,10 +2844,10 @@ fn create_linked_git_metadata_fixture(root: &Path) -> Result<(PathBuf, PathBuf, 
     Ok((primary, child, common, child_git_dir))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 type PrimaryGitSurfaceSnapshot = (git2::Oid, Vec<(Vec<u8>, git2::Oid, u32)>);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_primary_git_surface(repo: &Path) -> Result<PrimaryGitSurfaceSnapshot> {
     let repository = crate::git_repository::open(repo)?;
     let head = repository.head()?.target().context("primary HEAD")?;
@@ -2859,7 +2859,7 @@ fn snapshot_primary_git_surface(repo: &Path) -> Result<PrimaryGitSurfaceSnapshot
     Ok((head, entries))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_tracked_head_blobs(
     repo: &Path,
     head: git2::Oid,
@@ -2896,7 +2896,7 @@ fn snapshot_tracked_head_blobs(
     Ok(blobs)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn snapshot_worktree_status(repo: &Path) -> Result<BTreeMap<PathBuf, u32>> {
     let repository = crate::git_repository::open(repo)?;
     let mut options = git2::StatusOptions::new();
@@ -9730,27 +9730,27 @@ fn record_completed_target_refuses_missing_and_conflicting_acp_identity() -> Res
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_FIXTURE_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/runtime_adapter/grok"
 );
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_TEST_NAME: &str =
     "external_agent::tests::writable_grok_acp_run_external_agent_accepts_bounded_write_and_parent_evidence";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_ENV: &str =
     "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT_ENV: &str =
     "MACO_TEST_WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_PRODUCTION_HELPER_RECEIPT: &[u8] =
     b"writable Grok ACP production helper completed\n";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const WRITABLE_GROK_ACP_STRUCTURED_OUTPUT_SCHEMA: &str = r#"{"properties":{"accepted":{"type":"boolean"},"path":{"type":"string"}},"required":["accepted","path"],"type":"object"}"#;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn install_selected_writable_grok_acp_executable(
     bin: &Path,
     mode: &str,
@@ -9781,7 +9781,7 @@ fn install_selected_writable_grok_acp_executable(
     Ok(provider_dst)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn selected_writable_grok_acp_stdio_command(
     program: &Path,
     workspace: &Path,

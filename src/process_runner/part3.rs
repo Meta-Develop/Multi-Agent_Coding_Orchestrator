@@ -2217,7 +2217,7 @@ fn trusted_canonical_unix_executable(candidate: &Path) -> Option<PathBuf> {
         .then_some(canonical)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn find_trusted_nix_store_executable_in_path(name: &str, path: &OsStr) -> Option<PathBuf> {
     env::split_paths(path)
         .filter(|directory| directory.is_absolute() && directory.starts_with("/nix/store"))
@@ -2232,7 +2232,7 @@ fn find_trusted_nix_store_executable_in_path(name: &str, path: &OsStr) -> Option
         })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn required_trusted_nix_store_executable(name: &str, path: &OsStr) -> io::Result<PathBuf> {
     find_trusted_nix_store_executable_in_path(name, path).ok_or_else(|| {
         io::Error::new(

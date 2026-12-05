@@ -4092,7 +4092,7 @@
         assert_eq!(names, vec![OsString::from(WORKTREE_STATUS_RUNTIME_LOCK)]);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn prepare_remove_operation_for_test(
         repo: &Repository,
         store: &ManagedWorktreeRegistryStore,

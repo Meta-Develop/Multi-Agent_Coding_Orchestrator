@@ -8,7 +8,7 @@
 //! refresh capacity. Neither endpoint accepts credentials or quota ceilings.
 
 use super::*;
-use crate::safe_state::{AtomicStateWriter, BoundedRegularReader, KernelStateLock, SafeRoot};
+use crate::safe_state::{AtomicStateWriter, KernelStateLock, SafeRoot};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -18,6 +18,7 @@ use std::{
 
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WIRE_BYTES: usize = 4096;
+#[cfg(unix)]
 const LOCK_NAME: &str = ".peer-quota-authority.lock";
 const STATE_NAME: &str = "peer-quota-authority.json";
 const MAX_TIMEOUT: Duration = Duration::from_secs(5);
@@ -208,6 +209,7 @@ impl PeerQuotaStore {
 
     #[cfg(unix)]
     fn read_snapshot(root: &SafeRoot) -> Result<Vec<u8>, PeerQuotaError> {
+        use crate::safe_state::BoundedRegularReader;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         BoundedRegularReader::read_tree_no_follow_validated(
             root.path().join(STATE_NAME),

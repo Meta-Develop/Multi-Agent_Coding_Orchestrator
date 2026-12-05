@@ -1,7 +1,7 @@
 use crate::external_agent::executor::ExecutorSelection;
 #[cfg(target_os = "linux")]
 use crate::external_agent::CODEX_WRITABLE_ROOT_PROTECTED_MOUNT_TARGETS;
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 use crate::follow_up_queue::GeneratedFollowUpQueueEntrypoint;
 #[cfg(test)]
 use crate::review::{build_review_lens_request, ReviewLensRequestSources};
@@ -3792,7 +3792,7 @@ pub(crate) struct AutopilotSourceDispatchBinding<'a> {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn run_supervisor_plan_file_cascade_with_runner_and_gate_for_autopilot(
     options: SupervisorRunOptions,
     outer_command_run_id: &RunId,
@@ -3836,7 +3836,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_with_runner_and_gate_for_autopilo
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn run_supervisor_plan_file_cascade_with_cancellable_runner_and_gate(
     options: SupervisorRunOptions,

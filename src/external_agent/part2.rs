@@ -998,13 +998,13 @@ pub(crate) fn inject_admitted_claude_identity_for_test() -> InjectedAdmittedClau
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_injected_trusted_codex_executable_for_test(path: Option<PathBuf>) {
     let _ = replace_injected_trusted_codex_executable_for_test(path);
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn replace_injected_trusted_codex_executable_for_test(path: Option<PathBuf>) -> Option<PathBuf> {
     INJECTED_TRUSTED_CODEX_EXECUTABLE.with(|injected| injected.replace(path))
 }
@@ -1015,19 +1015,19 @@ fn set_injected_trusted_codex_pin_file_for_test(path: Option<PathBuf>) -> Option
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn set_injected_codex_auth_home_for_test(home: Option<PathBuf>) -> Option<PathBuf> {
     INJECTED_CODEX_AUTH_HOME.with(|injected| injected.replace(home))
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn codex_runtime_model_catalog_process_launch_attempts_for_test() -> usize {
     CODEX_RUNTIME_MODEL_CATALOG_PROCESS_LAUNCH_ATTEMPTS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn reset_codex_runtime_model_catalog_process_launch_attempts_for_test() {
     CODEX_RUNTIME_MODEL_CATALOG_PROCESS_LAUNCH_ATTEMPTS.with(|attempts| attempts.set(0));
 }
@@ -1317,7 +1317,7 @@ fn execute_prepared_codex_runtime_model_catalog(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn codex_runtime_model_catalog_process_root(resolved_program: &Path) -> Result<&Path> {
     resolved_program
         .parent()
@@ -1350,7 +1350,7 @@ enum CodexRuntimeModelCatalogFailureCause {
     #[cfg(target_os = "linux")]
     ExecutableResolutionFailed,
     #[error("trusted_executable_has_no_parent")]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     ExecutableHasNoParent,
     #[error("trusted_executable_identity_failed")]
     #[cfg(target_os = "linux")]
@@ -7473,7 +7473,7 @@ enum CodexAuthValidationFailureCause {
     #[cfg(unix)]
     HomeAncestorOwnerMismatch,
     #[error("auth_file_missing")]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     AuthFileMissing,
     #[error("auth_file_inspection_failed")]
     AuthFileInspectionFailed,

@@ -589,8 +589,13 @@ fn scavenge_private_runtime_orphans_with(
 fn scavenge_private_runtime_orphans_locked_with(
     runtime_root: &Path,
     current_boot_id: Option<&str>,
-    mut process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
+    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<PrivateRuntimeScavengeReport> {
+    #[cfg(target_os = "linux")]
+    let mut process_identity = process_identity;
+    #[cfg(not(target_os = "linux"))]
+    let _ = process_identity;
+
     let mut managed = Vec::new();
     for entry in fs::read_dir(runtime_root)
         .with_context(|| format!("failed to scan private runtime {}", runtime_root.display()))?

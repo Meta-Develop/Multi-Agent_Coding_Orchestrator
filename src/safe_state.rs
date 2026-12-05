@@ -39,7 +39,7 @@ use std::os::windows::{
 
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const MAX_TREE_DEPTH: usize = 128;
 #[cfg(unix)]
 const MAX_TREE_ENTRIES: usize = 1_000_000;
@@ -51,7 +51,7 @@ const TEMP_QUARANTINE_PREFIX: &str = ".maco-temp-quarantine-";
 const TEMP_QUARANTINE_V2_PREFIX: &str = ".maco-temp-quarantine-v2-";
 #[cfg(unix)]
 const TEMP_QUARANTINE_V2_DOMAIN: &[u8] = b"MACO\0temp-quarantine\0v2\0";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DELETION_QUARANTINE_PREFIX: &str = ".maco-delete-";
 #[cfg(unix)]
 const DELETION_QUARANTINE_V2_PREFIX: &str = ".maco-delete-v2-";

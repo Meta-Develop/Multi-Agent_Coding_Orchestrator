@@ -717,7 +717,7 @@ impl ClaudeParentBroker {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn record_unclassified_request(&mut self) {
         self.unclassified_requests = self.unclassified_requests.saturating_add(1);
     }

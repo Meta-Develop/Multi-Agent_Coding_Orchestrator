@@ -20,7 +20,7 @@ pub(crate) fn maybe_run_claude_helper_from_args() -> io::Result<bool> {
 
 #[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "linux", test))]
 use std::env;
 use std::{
     collections::BTreeMap,
@@ -1576,13 +1576,13 @@ impl StrictOfflineWorkspaceProfile {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) const fn isolated_host_view(&self) -> bool {
         self.config.isolated_host_view
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) const fn workspace_access(&self) -> WorkspaceAccess {
         self.config.workspace_access
     }
@@ -1606,7 +1606,7 @@ pub struct CursorProviderlessOfflineUdsProfile {
 
 impl CursorProviderlessOfflineUdsProfile {
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn read_write(workspace_root: impl Into<PathBuf>) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace_root, WorkspaceAccess::ReadWrite)
@@ -1616,7 +1616,7 @@ impl CursorProviderlessOfflineUdsProfile {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_hidden_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_hidden_root(root);
         self
@@ -2180,7 +2180,7 @@ pub struct GeminiOfflineBridgeProfile {
 
 impl GeminiOfflineBridgeProfile {
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn new(workspace: &Path, control: &Path, profile: &Path) -> Self {
         Self {
             config: WorkspaceSandboxConfig::new(workspace, WorkspaceAccess::ReadOnly)
@@ -2192,7 +2192,7 @@ impl GeminiOfflineBridgeProfile {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_hidden_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.config = self.config.with_hidden_root(root);
         self
@@ -2554,7 +2554,7 @@ impl ProcessSpec {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_consumed_mechanical_executor_proof(
         mut self,
         proof: ConsumedMechanicalExecutorProof,
@@ -2899,8 +2899,7 @@ struct SettledReadOnlyFilesystem {
     verified: Box<VerifiedReadOnlyFilesystem>,
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn filesystem_capture_ready(output: &ProcessOutput, cancelled: bool) -> bool {
     output.status.is_some()
         && !output.timed_out

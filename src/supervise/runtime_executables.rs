@@ -300,8 +300,7 @@ pub(crate) fn require_only_runtime_binding(runtime: SupervisorRuntime) -> Result
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", test))]
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(super) fn runtime_allowed(runtime: SupervisorRuntime) -> bool {
     captured_binding().is_none_or(|binding| binding.allowlist.executable_for(runtime).is_some())
 }
