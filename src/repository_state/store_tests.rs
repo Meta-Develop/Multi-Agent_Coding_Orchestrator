@@ -269,29 +269,49 @@ fn external_key_loss_and_unmigrated_payload_operations_fail_closed() -> Result<(
         return Ok(());
     };
     fixture.run(|| -> Result<()> {
-        WorkspaceBudgetLedger::open_or_create(fixture.path())?;
-        assert!(crate::worktree::WorktreeManager::new(fixture.path())
-            .list()
-            .is_err());
+        let path = fixture.path();
+        WorkspaceBudgetLedger::open_or_create(path)?;
+        let context = RepositoryStateContext::open_existing(&fixture.repo, None)?
+            .context("external control state")?;
+        let shared = context.shared_state_path();
+        assert!(shared
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .is_dir());
+        let registry_lock = shared.join("managed_worktrees.lock");
+        assert!(!registry_lock.try_exists()?);
+        let manager = crate::worktree::WorktreeManager::new(path);
+        assert!(manager.list()?.is_empty());
+        assert!(registry_lock.is_file());
+
+        let before = inventory(fixture.temp.path())?;
+        let error = crate::worktree::install_primary_worktree_guard(path)
+            .expect_err("external worktree guard installation must remain gated");
+        assert!(error
+            .to_string()
+            .contains("external repository-state runtime execution is unsupported"));
+        assert_eq!(inventory(fixture.temp.path())?, before);
         // A missing draft still fails; external live claims are admitted and
         // their separate projection contract is exercised below.
-        assert!(crate::live_claim::apply(fixture.path(), "draft.md", "owner").is_err());
+        let draft = fixture.temp.path().join("draft.md");
+        assert!(crate::live_claim::apply(path, &draft, "owner").is_err());
         assert_eq!(
-            crate::state_migration::migrate_repository_state(fixture.path(), true)?.status,
+            crate::state_migration::migrate_repository_state(path, true)?.status,
             crate::state_migration::StateMigrationStatus::NoLegacyState
         );
-        let authenticator = repository_authenticator_key_only(fixture.path())?;
+        let authenticator = repository_authenticator_key_only(path)?;
         let key = authenticator
             .state_root()
             .direct_child(crate::artifacts::state_auth::authentication_key_file_name())?;
-        fs::remove_file(key)?;
-        fs::remove_file(
-            authenticator
-                .state_root()
-                .direct_child("repository_auth_epoch_v1")?,
-        )?;
-        assert!(repository_auth_writer(fixture.path()).is_err());
-        assert!(!fixture.path().join(".maco").exists());
+        let epoch = authenticator
+            .state_root()
+            .direct_child("repository_auth_epoch_v1")?;
+        fs::remove_file(&key)?;
+        fs::remove_file(&epoch)?;
+        assert!(repository_auth_writer(path).is_err());
+        assert!(manager.list().is_err());
+        assert!(!key.try_exists()?);
+        assert!(!epoch.try_exists()?);
+        assert!(!path.join(".maco").exists());
         assert!(!fixture.repo.commondir().join("maco").exists());
         Ok(())
     })

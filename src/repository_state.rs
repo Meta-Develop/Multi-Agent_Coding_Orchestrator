@@ -273,6 +273,15 @@ impl RepositoryStateContext {
         Self::establish(repo, Some(selection), Some(migration))
     }
 
+    /// Open the already pinned migration capability for a registered worktree.
+    pub(crate) fn inspect_for_migration(
+        repo: &Repository,
+        selection: &RepositoryStateSelection,
+        migration: &MigrationBinding,
+    ) -> Result<Option<Self>> {
+        Self::inspect(repo, Some(selection), Some(migration))
+    }
+
     /// Validate the source pin without recovery or writes, returning only an
     /// existing destination authenticator whose epoch is pinned by the registry.
     pub(crate) fn validate_migration_selection(
@@ -1533,7 +1542,11 @@ pub(crate) fn verify_control_root(root: &SafeRoot) -> Result<()> {
 
 fn verify_private_root(root: &SafeRoot) -> Result<()> {
     root.verify()?;
-    validate_private_metadata(&fs::symlink_metadata(root.path())?, true)?;
+    #[cfg(target_os = "linux")]
+    let metadata = root.linux_pinned_root_metadata()?;
+    #[cfg(not(target_os = "linux"))]
+    let metadata = fs::symlink_metadata(root.path())?;
+    validate_private_metadata(&metadata, true)?;
     root.verify()
 }
 
