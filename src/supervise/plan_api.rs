@@ -159,6 +159,197 @@ fn validate_run_budget_pre_dispatch(
         verified_execution
             && loaded.plan_metadata.execution_target.is_none()
             && loaded.plan_metadata.evidence_only_reaudit.is_none(),
+    )?;
+    let repository = crate::git_repository::discover(&options.repo)?;
+    crate::repository_state::inspect_supervisor_plan_state(
+        &repository,
+        super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan),
+    )
+    .context("repository state preflight refuses this supervisor plan")
+}
+
+pub(crate) fn supervisor_plan_has_writable_roles(plan: &SupervisorPlan) -> bool {
+    super::plan_validation::plan_has_writable_worker_or_assignment(plan)
+}
+
+pub(crate) fn validate_goal_execution_target_opt_in(allow_primary_worktree: bool) -> Result<()> {
+    validate_execution_target_opt_in(None, allow_primary_worktree)
+}
+
+// Intercept the real parsed-plan catalog boundary after all public CLI and
+// composed-plan admission. This test seam never acquires a catalog or launches
+// a provider, and is absent from production builds.
+#[cfg(test)]
+thread_local! {
+    static TEST_PLAN_FILE_CATALOG_REFUSAL: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+    static TEST_PLAN_CATALOG_INPUTS: std::cell::RefCell<Option<Vec<SupervisorPlan>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_plan_file_catalog_refusal<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PLAN_FILE_CATALOG_REFUSAL.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_PLAN_FILE_CATALOG_REFUSAL.with(|slot| slot.replace(Some(0))));
+    let result = f();
+    let count = TEST_PLAN_FILE_CATALOG_REFUSAL.with(|slot| slot.get().unwrap_or(0));
+    (result, count)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_plan_catalog_inputs<T>(f: impl FnOnce() -> T) -> (T, Vec<SupervisorPlan>) {
+    struct Restore(Option<Vec<SupervisorPlan>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PLAN_CATALOG_INPUTS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(TEST_PLAN_CATALOG_INPUTS.with(|slot| slot.replace(Some(Vec::new()))));
+    let (result, _) = with_test_plan_file_catalog_refusal(f);
+    let inputs = TEST_PLAN_CATALOG_INPUTS.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (result, inputs)
+}
+
+#[cfg(test)]
+fn test_plan_file_catalog_boundary(plan: &SupervisorPlan) -> Result<()> {
+    TEST_PLAN_CATALOG_INPUTS.with(|slot| {
+        if let Some(inputs) = &mut *slot.borrow_mut() {
+            inputs.push(plan.clone());
+        }
+    });
+    let intercepted = TEST_PLAN_FILE_CATALOG_REFUSAL.with(|slot| {
+        let Some(count) = slot.get() else {
+            return false;
+        };
+        slot.set(Some(count + 1));
+        true
+    });
+    if intercepted {
+        bail!("test mocked provider catalog boundary reached");
+    }
+    Ok(())
+}
+
+/// Opaque effective input: admission and execution own the same normalized
+/// loaded plan. The source pathname in run options is provenance only.
+#[derive(Debug)]
+pub(crate) struct PreparedSupervisorPlan {
+    repo: PathBuf,
+    loaded: LoadedSupervisorPlan,
+    runtime: SupervisorRuntime,
+    cli_limits: RunBudgetLimits,
+    allow_primary_worktree: bool,
+}
+
+impl PreparedSupervisorPlan {
+    pub(crate) fn plan(&self) -> &SupervisorPlan {
+        &self.loaded.plan
+    }
+
+    pub(crate) fn runtime(&self) -> SupervisorRuntime {
+        self.runtime
+    }
+
+    fn verify_options(&self, options: &SupervisorRunOptions) -> Result<()> {
+        if discover_repo_root(&options.repo)? != self.repo
+            || options.runtime != self.runtime
+            || options.budget_overrides != self.cli_limits
+        {
+            bail!("prepared supervisor input differs from its admitted repository/runtime/budget");
+        }
+        Ok(())
+    }
+}
+
+/// Pre-registration effective-CLI preparation through the ordinary core parser and
+/// pre-dispatch validators. The transform operates on retained bytes before
+/// parsing; it cannot cause a later pathname reload or bypass core validation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_supervisor_plan_input(
+    contents: &[u8],
+    repo: &Path,
+    cli_limits: RunBudgetLimits,
+    runtime: Option<SupervisorRuntime>,
+    allow_primary_worktree: bool,
+    objective_profile: Option<&str>,
+    transform: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<PreparedSupervisorPlan> {
+    if contents.len() as u64 > MAX_SUPERVISOR_INPUT_BYTES {
+        bail!("supervisor plan exceeds its input byte limit");
+    }
+    let contents = std::str::from_utf8(contents).context("supervisor plan is not valid UTF-8")?;
+    let mut loaded =
+        parse_supervisor_plan_with_effective_transform(contents, Some(repo), transform)?;
+    apply_objective_profile_override(&mut loaded, objective_profile);
+    validate_execution_target_pre_dispatch(&loaded, allow_primary_worktree)?;
+    let runtime = runtime.unwrap_or_else(|| {
+        loaded
+            .plan
+            .assignments
+            .first()
+            .and_then(|a| a.runtime)
+            .unwrap_or(SupervisorRuntime::Codex)
+    });
+    if loaded.plan_metadata.bounded_code_change.is_some() && runtime == SupervisorRuntime::Fake {
+        bail!("bounded code change requires verified execution; fake runtime is unsupported");
+    }
+    super::plan_validation::validate_effective_run_budget_reservations(
+        &loaded.plan,
+        &loaded.plan_metadata.run_budget,
+        cli_limits,
+        runtime != SupervisorRuntime::Fake
+            && loaded.plan_metadata.execution_target.is_none()
+            && loaded.plan_metadata.evidence_only_reaudit.is_none(),
+    )?;
+    Ok(PreparedSupervisorPlan {
+        repo: discover_repo_root(repo)?,
+        loaded,
+        runtime,
+        cli_limits,
+        allow_primary_worktree,
+    })
+}
+
+pub(crate) fn run_prepared_supervisor_plan_cascade(
+    options: SupervisorRunOptions,
+    prepared: PreparedSupervisorPlan,
+    concurrency_policy: SupervisorConcurrencyPolicy,
+    resume: bool,
+) -> Result<SupervisorCascadeOutcome> {
+    prepared.verify_options(&options)?;
+    if resume {
+        validate_execution_target_pre_dispatch(&prepared.loaded, false)?;
+        return resume_generated_follow_up_cascade(
+            prepared.repo,
+            prepared.loaded,
+            options,
+            concurrency_policy,
+        );
+    }
+    let outer_run_id = options.run_id.clone();
+    let mut permit = |_plan: &SupervisorPlan| Ok(None);
+    let cancellation_observed = AtomicBool::new(false);
+    run_loaded_supervisor_plan_cascade_with_gate(
+        options,
+        prepared.loaded,
+        concurrency_policy,
+        GeneratedFollowUpQueueEntrypoint::SuperviseRun,
+        &outer_run_id,
+        None,
+        &cancellation_observed,
+        None,
+        prepared.allow_primary_worktree,
+        None,
+        None,
+        &mut permit,
+        &run_external_agent_cancellable_reviewed,
     )
 }
 
@@ -4438,10 +4629,19 @@ pub(super) fn parse_supervisor_plan_with_consultant_in_repo(
     contents: &str,
     repo: Option<&Path>,
 ) -> Result<LoadedSupervisorPlan> {
+    parse_supervisor_plan_with_effective_transform(contents, repo, |_| Ok(()))
+}
+
+fn parse_supervisor_plan_with_effective_transform(
+    contents: &str,
+    repo: Option<&Path>,
+    transform: impl FnOnce(&mut Value) -> Result<()>,
+) -> Result<LoadedSupervisorPlan> {
     if contents.len() as u64 > MAX_SUPERVISOR_INPUT_BYTES {
         bail!("supervisor plan exceeds its input byte limit");
     }
-    let value: Value = serde_json::from_str(contents).context("supervisor plan is not JSON")?;
+    let mut value: Value = serde_json::from_str(contents).context("supervisor plan is not JSON")?;
+    transform(&mut value)?;
     let consultant = consultant_from_plan_value(&value)?;
     let mut plan: SupervisorPlan =
         serde_json::from_value(value.clone()).context("supervisor plan fields are invalid")?;
@@ -4451,6 +4651,9 @@ pub(super) fn parse_supervisor_plan_with_consultant_in_repo(
             .with_context(|| format!("role_models.{} fallback is invalid", role.as_str()))?;
     }
     let mut plan_metadata = supervisor_plan_metadata_from_value(&value, plan.max_depth)?;
+    // Keep raw byte-sensitive checks (including duplicate pricing fields) on
+    // the retained original contents. The effective role-category transform
+    // must not erase those checks by a Value -> JSON roundtrip.
     plan_metadata.operator_pricing = operator_pricing::load(contents, &mut plan)?;
     plan.assignments = assignments_from_plan_value(&value)?;
     let (mut plan, plan_metadata) = validate_supervisor_plan_in_repo(plan, plan_metadata, repo)?;
@@ -6671,7 +6874,43 @@ fn run_supervisor_plan_file_cascade_with_gate(
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let mut loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+    let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+    run_loaded_supervisor_plan_cascade_with_gate(
+        options,
+        loaded,
+        concurrency_policy,
+        outer_entrypoint,
+        outer_command_run_id,
+        caller_cancellation,
+        cancellation_observed,
+        source_dispatch_started,
+        allow_primary_worktree,
+        objective_profile_override,
+        expected_source_head,
+        before_dispatch,
+        external_runner,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loaded_supervisor_plan_cascade_with_gate(
+    options: SupervisorRunOptions,
+    mut loaded: LoadedSupervisorPlan,
+    concurrency_policy: SupervisorConcurrencyPolicy,
+    outer_entrypoint: GeneratedFollowUpQueueEntrypoint,
+    outer_command_run_id: &RunId,
+    caller_cancellation: Option<&ProcessCancellation>,
+    cancellation_observed: &AtomicBool,
+    source_dispatch_started: Option<&AtomicBool>,
+    allow_primary_worktree: bool,
+    objective_profile_override: Option<&str>,
+    expected_source_head: Option<Oid>,
+    before_dispatch: &mut dyn FnMut(&SupervisorPlan) -> Result<Option<GateDenial>>,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorCascadeOutcome> {
+    let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
+    validate_max_concurrent_children(max_concurrent_children)?;
+    let repo = discover_repo_root(&options.repo)?;
     apply_objective_profile_override(&mut loaded, objective_profile_override);
     validate_execution_target_pre_dispatch(&loaded, allow_primary_worktree)?;
     validate_run_budget_pre_dispatch(
@@ -6693,6 +6932,8 @@ fn run_supervisor_plan_file_cascade_with_gate(
     }
     let source_loaded = loaded.clone();
     let template = options.clone();
+    #[cfg(test)]
+    test_plan_file_catalog_boundary(&loaded.plan)?;
     let runtime_model_catalog =
         admit_production_supervisor_catalog_preflight_grant(&options, &repo)
             .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant));
@@ -7627,8 +7868,11 @@ pub fn collect_supervisor_run(
     let repo = discover_repo_root(repo.as_ref())?;
     let run_dir = run_dir(&repo, &run_id);
     let final_report_path = supervisor_final_report_path(&run_dir);
-    let finalization_marker_present =
-        fs::symlink_metadata(run_dir.join(ARTIFACT_FINALIZATION_MARKER)).is_ok();
+    let finalization_marker_present = crate::artifacts::finalization_marker_present(
+        &repo,
+        RunArtifactFamily::Supervise,
+        &run_id,
+    )?;
     match read_finalized_supervisor_report(&repo, &run_id, &run_dir) {
         Ok(Some(report)) => {
             if supervisor_final_report_is_current_contract(&report) {

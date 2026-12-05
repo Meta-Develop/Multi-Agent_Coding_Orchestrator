@@ -319,6 +319,7 @@ pub(super) fn prepare_source_inputs(
     // Preserve the fixed version observation and aggregate quiescence across ALL
     // probes. A later reader must not erase earlier unverified process ownership.
     let mut evidence = EnvironmentPreflightProcessEvidence {
+        private_git_controls: None,
         started: report
             .stdout
             .run_metadata

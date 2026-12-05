@@ -1,5 +1,12 @@
 const ARTIFACT_CONTROL_DIRECTORY: &str = "artifacts-control-v1";
 
+fn external_artifact_selection(repository: &ArtifactRepository) -> Result<bool> {
+    Ok(
+        crate::repository_state::control_selection(&repository.common_dir)?
+            .is_some_and(|selection| selection.root().is_some()),
+    )
+}
+
 fn artifact_context(
     repository: &ArtifactRepository,
     write: bool,
@@ -24,6 +31,15 @@ fn control_family_root(
     let Some(context) = artifact_context(repository, write)? else {
         return Ok(None);
     };
+    control_family_root_at(&context, family, write)
+}
+
+fn control_family_root_at(
+    context: &crate::repository_state::RepositoryStateContext,
+    family: ArtifactRetentionFamily,
+    write: bool,
+) -> Result<Option<SafeRoot>> {
+    context.revalidate()?;
     let Some(worktree) = context.worktree_state_path() else {
         if write
             && matches!(
@@ -75,7 +91,19 @@ fn open_artifact_control(
     run_id: &str,
     write: bool,
 ) -> Result<Option<ArtifactControl>> {
-    let Some(root) = control_family_root(repository, family.into(), write)? else {
+    let Some(context) = artifact_context(repository, write)? else {
+        return Ok(None);
+    };
+    open_artifact_control_at(std::sync::Arc::new(context), family, run_id, write)
+}
+
+fn open_artifact_control_at(
+    context: std::sync::Arc<crate::repository_state::RepositoryStateContext>,
+    family: RunArtifactFamily,
+    run_id: &str,
+    write: bool,
+) -> Result<Option<ArtifactControl>> {
+    let Some(root) = control_family_root_at(&context, family.into(), write)? else {
         return Ok(None);
     };
     let Some(runs) = descend_artifact_control(root.clone(), &["runs"], write)? else {
@@ -84,8 +112,6 @@ fn open_artifact_control(
     let Some(run) = descend_artifact_control(runs.clone(), &[run_id], write)? else {
         return Ok(None);
     };
-    let context =
-        artifact_context(repository, write)?.context("artifact control context missing")?;
     Ok(Some(ArtifactControl {
         root,
         runs,
@@ -170,7 +196,13 @@ fn artifact_marker_exists(
 ) -> Result<bool> {
     match open_artifact_control(repository, family, run_id, false)? {
         Some(control) => control.run.direct_child_exists(FINALIZATION_MARKER),
-        None => payload.direct_child_exists(FINALIZATION_MARKER),
+        None => {
+            if external_artifact_selection(repository)? {
+                // A payload marker is never authority in the external domain.
+                return Ok(false);
+            }
+            payload.direct_child_exists(FINALIZATION_MARKER)
+        }
     }
 }
 
@@ -185,7 +217,38 @@ fn retention_run_lock_root(
             return Ok(run);
         }
     }
+    if external_artifact_selection(repository)? {
+        bail!("external artifact retention requires its private run lock; refusing payload lock fallback");
+    }
     Ok(payload.clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetentionFinalizationEvidence {
+    marker_present: bool,
+    payload_marker_present: bool,
+    payload_lock_present: bool,
+}
+
+impl RetentionFinalizationEvidence {
+    fn is_unverifiable(self) -> bool {
+        self.marker_present || self.payload_marker_present || self.payload_lock_present
+    }
+}
+
+fn retention_finalization_evidence(
+    repository: &ArtifactRepository,
+    family: RunArtifactFamily,
+    run_id: &str,
+    payload: &SafeRoot,
+) -> Result<RetentionFinalizationEvidence> {
+    let external = external_artifact_selection(repository)?;
+    // Payload control names are only presence signals for unfinalized retention.
+    Ok(RetentionFinalizationEvidence {
+        marker_present: artifact_marker_exists(repository, family, run_id, payload)?,
+        payload_marker_present: external && payload.direct_child_exists(FINALIZATION_MARKER)?,
+        payload_lock_present: external && payload.direct_child_exists(RUN_LOCK_FILE)?,
+    })
 }
 
 const RETENTION_INTENT: &str = ".artifact-retention-pending-v1.json";
@@ -199,6 +262,30 @@ struct ArtifactRetentionIntent {
     control_runs: FileIdentity,
     control_run: FileIdentity,
     quarantine: String,
+}
+
+fn read_retention_intent(family: &SafeRoot) -> Result<Option<ArtifactRetentionIntent>> {
+    if !family.direct_child_exists(RETENTION_INTENT)? {
+        return Ok(None);
+    }
+    let (bytes, _) = read_artifact_control_file(family, RETENTION_INTENT, MAX_FINALIZATION_BYTES)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn verify_marker_scan_retention_intent(
+    intent: &ArtifactRetentionIntent,
+    payload_root: Option<&SafeRoot>,
+    control_runs: Option<&SafeRoot>,
+) -> Result<()> {
+    if RunId::new(&intent.run_id)?.as_str() != intent.run_id
+        || retention_item_quarantine_name(&intent.run_id, &intent.payload)?
+            != OsStr::new(&intent.quarantine)
+        || payload_root.is_none_or(|root| intent.payload_root != *root.identity())
+        || control_runs.is_none_or(|root| intent.control_runs != *root.identity())
+    {
+        bail!("artifact retention intent placement changed during marker scan");
+    }
+    Ok(())
 }
 
 fn finish_retention_intent(
@@ -275,15 +362,7 @@ fn recover_external_artifact_retention(
 ) -> Result<()> {
     family_lock.verify(control_family)?;
     AtomicStateWriter::scavenge_direct_temps(control_family, RETENTION_INTENT)?;
-    if !control_family.direct_child_exists(RETENTION_INTENT)? {
-        return Ok(());
-    }
-    let bytes = BoundedRegularReader::read_direct(
-        control_family,
-        RETENTION_INTENT,
-        MAX_FINALIZATION_BYTES,
-    )?;
-    let Some(intent): Option<ArtifactRetentionIntent> = serde_json::from_slice(&bytes)? else {
+    let Some(intent) = read_retention_intent(control_family)? else {
         return Ok(());
     };
     let runs = descend_artifact_control(control_family.clone(), &["runs"], false)?

@@ -245,7 +245,15 @@ fn run_fixed_version_probe(
         agent_lifecycle,
         None,
     );
-    let process_result = run_process_cancellable(process_spec, cancellation);
+    let empty_controls = ProtectedWorktreeControls::default();
+    let controls = process_evidence
+        .private_git_controls
+        .as_ref()
+        .unwrap_or(&empty_controls);
+    // Projection-bearing probes use the same registration gate and usage
+    // accounting as the target, without consuming its provider launch custody.
+    let process_result = run_codex_batch_process(process_spec, cancellation, None, controls)
+        .map(|(output, _)| output);
     process_evidence
         .version_probe_receipts
         .push(helper_receipts::HelperProcessReceipt::capture(
@@ -2429,6 +2437,8 @@ struct ProtectedWorktreeControls {
     read_write_roots: Vec<ProtectedWorktreeControl>,
     read_write_files: Vec<ProtectedWorktreeControl>,
     managed_git: Option<ManagedWorktreeGitMetadata>,
+    #[cfg(target_os = "linux")]
+    managed_git_view: Option<ManagedChildGitView>,
     control_hidden_roots: Vec<PathBuf>,
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
@@ -2584,6 +2594,25 @@ impl ManagedChildGitStorageBinding {
         self.worktree.verify()?;
         if let Some(context) = &self.external {
             context.revalidate()?;
+            let crate::repository_state::RepositoryStateContext::External {
+                common_binding,
+                worktree_binding,
+                ..
+            } = context.as_ref()
+            else {
+                bail!("private Git source requires an external repository registration");
+            };
+            if common_binding.identity() != self.common.identity()
+                || common_binding.canonical_path_bytes()
+                    != crate::artifacts::state_auth::filesystem_path_bytes(self.common.path())
+                        .as_slice()
+                || worktree_binding.identity() != self.workspace.identity()
+                || worktree_binding.canonical_path_bytes()
+                    != crate::artifacts::state_auth::filesystem_path_bytes(self.workspace.path())
+                        .as_slice()
+            {
+                bail!("managed child private Git source belongs to another registered repository/worktree");
+            }
             if context.worktree_state_path() != Some(self.parent.path()) {
                 bail!("managed child private Git storage lost its external worktree binding");
             }
@@ -3145,6 +3174,23 @@ fn run_managed_child_git_command_allow_status(
 
     let mut environment = crate::merge::minimal_network_environment()?;
     environment.extend(managed_git_environment(&boundary.metadata)?);
+    #[cfg(target_os = "linux")]
+    let view = if boundary.metadata.storage_binding.external.is_some() {
+        let state = external_control_state_binding(&boundary.workspace)?
+            .context("materialization requires the registered physical state masks")?;
+        state.verify()?;
+        Some(ManagedChildGitView::new(
+            &boundary.metadata,
+            state.hidden_roots(),
+            None,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &view {
+        set_managed_git_child_environment(&mut environment, &boundary.metadata, view)?;
+    }
     environment.insert(
         "GIT_WORK_TREE".to_string(),
         boundary
@@ -3153,7 +3199,32 @@ fn run_managed_child_git_command_allow_status(
             .context("managed child materialization workspace is not UTF-8")?
             .to_string(),
     );
+    #[cfg(target_os = "linux")]
+    let profile = if let Some(view) = &view {
+        view.verify(&boundary.metadata)?;
+        complete_managed_child_materialization_git_profile(
+            boundary,
+            StrictOfflineWorkspaceProfile::read_only(&boundary.workspace)
+                .with_visible_read_only_root(boundary.shared_object_dir())
+                .with_writable_private_git_projection(view.projection()),
+        )?
+    } else {
+        managed_child_materialization_git_profile(boundary)?
+    };
+    #[cfg(not(target_os = "linux"))]
     let profile = managed_child_materialization_git_profile(boundary)?;
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &view {
+        return run_projected_materialization_git(
+            boundary,
+            view,
+            args,
+            environment,
+            stdin,
+            label,
+            profile,
+        );
+    }
     crate::merge::run_required_direct(
         label,
         crate::merge::resolve_trusted_executable("git")?,
@@ -3168,6 +3239,69 @@ fn run_managed_child_git_command_allow_status(
     )
 }
 
+#[cfg(target_os = "linux")]
+fn run_projected_materialization_git(
+    boundary: &ManagedChildGitBoundary,
+    view: &ManagedChildGitView,
+    args: Vec<OsString>,
+    environment: BTreeMap<String, String>,
+    stdin: StdinMode,
+    label: &str,
+    profile: StrictOfflineWorkspaceProfile,
+) -> Result<crate::merge::RequiredCommandOutput> {
+    let usage = view.begin_use();
+    if matches!(&stdin, StdinMode::Bytes(bytes) if bytes.len() > 64 * 1024 * 1024) {
+        bail!("materialization Git stdin exceeds its bounded limit");
+    }
+    let spec = ProcessSpec::direct(
+        label,
+        crate::merge::resolve_trusted_executable("git")?,
+        args,
+        &boundary.workspace,
+        1024 * 1024,
+    )
+    .with_environment(EnvironmentMode::ClearAndSet(environment))
+    .with_stdin(stdin)
+    .with_timeout(Some(Duration::from_secs(120)))
+    .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
+        profile,
+    ));
+    let submitted = spec.clone();
+    let capture = run_process_cancellable_with_start_gate_and_filesystem_evidence(
+        spec,
+        &ProcessCancellation::new(),
+        |_| {
+            view.verify(&boundary.metadata).map_err(|error| {
+                format!("private Git materialization authority changed before release: {error:#}")
+            })
+        },
+    )?;
+    let (output, _) = capture.into_parts_for_spec(&submitted);
+    usage.settle(output.process_tree.is_verified_empty());
+    view.verify(&boundary.metadata)?;
+    if !output.process_tree.is_verified_empty()
+        || output.side_effects
+            != SideEffectConfinementEvidence::Verified(
+                SideEffectConfinementProfileKind::StrictOfflineWorkspace,
+            )
+    {
+        bail!("materialization Git lacks exact verified confinement/quiescence");
+    }
+    if output.timed_out
+        || output.process_error.is_some()
+        || output.stdin_error.is_some()
+        || output.stdout.is_truncated()
+        || output.stderr.is_truncated()
+    {
+        bail!("materialization Git timed out or failed its bounded output/process protocol");
+    }
+    Ok(crate::merge::RequiredCommandOutput {
+        success: output.status.is_some_and(|status| status.success()),
+        stdout: output.stdout.as_bytes().to_vec(),
+        stderr: output.stderr.as_bytes().to_vec(),
+    })
+}
+
 fn managed_child_materialization_git_profile(
     boundary: &ManagedChildGitBoundary,
 ) -> Result<StrictOfflineWorkspaceProfile> {
@@ -3175,9 +3309,16 @@ fn managed_child_materialization_git_profile(
     if let Some(context) = &boundary.metadata.storage_binding.external {
         context.require_runtime()?;
     }
-    let mut profile = StrictOfflineWorkspaceProfile::read_only(&boundary.workspace)
+    let profile = StrictOfflineWorkspaceProfile::read_only(&boundary.workspace)
         .with_writable_artifact_root(boundary.private_git_dir())
         .with_visible_read_only_root(boundary.shared_object_dir());
+    complete_managed_child_materialization_git_profile(boundary, profile)
+}
+
+fn complete_managed_child_materialization_git_profile(
+    boundary: &ManagedChildGitBoundary,
+    mut profile: StrictOfflineWorkspaceProfile,
+) -> Result<StrictOfflineWorkspaceProfile> {
     if let Some(hook) = &boundary.metadata.active_commit_hook {
         profile = profile.with_visible_read_only_file(hook);
         // The dispatcher falls back to the primary checkout because ignored controls
@@ -3203,7 +3344,8 @@ fn managed_child_materialization_git_profile(
             profile = profile.with_visible_read_only_file(guard);
         }
     }
-    Ok(profile)
+    let repository = crate::git_repository::open(&boundary.workspace)?;
+    crate::repository_state::hide_control_state(profile, &repository)
 }
 
 /// Validates and imports one managed child's private commit closure.
@@ -3851,6 +3993,45 @@ impl ProtectedWorktreeControls {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn verify_private_git_release(controls: &ProtectedWorktreeControls) -> Result<(), String> {
+    if let Some(view) = &controls.managed_git_view {
+        let git = controls
+            .managed_git
+            .as_ref()
+            .ok_or_else(|| "private Git release lost its registered storage".to_string())?;
+        view.verify(git).map_err(|error| {
+            format!("registered private Git changed before child release: {error:#}")
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn private_git_error_is_quiescent(error: &ProcessRunError) -> bool {
+    if let Some(evidence) = error.pre_release_rollback_evidence() {
+        return evidence.process_tree.is_verified_empty()
+            && evidence.process_error.is_none()
+            && evidence.stdin_error.is_none();
+    }
+    match error {
+        ProcessRunError::Wait { evidence, .. }
+        | ProcessRunError::Cancelled {
+            evidence: Some(evidence),
+            ..
+        } => {
+            evidence.process_tree.is_verified_empty()
+                && evidence.process_error.is_none()
+                && evidence.stdin_error.is_none()
+        }
+        ProcessRunError::Spawn { .. }
+        | ProcessRunError::StdinTooLarge { .. }
+        | ProcessRunError::ContainmentUnavailable { .. }
+        | ProcessRunError::Cancelled { evidence: None, .. } => true,
+        _ => false,
+    }
+}
+
 fn protected_worktree_controls(spec: &ExternalAgentCommand) -> Result<ProtectedWorktreeControls> {
     protected_worktree_controls_with_worker_settings(
         spec,
@@ -3918,6 +4099,20 @@ fn protected_worktree_controls_with_worker_settings(
     controls.worker_memory_max_bytes =
         validate_worker_memory_max_bytes(spec, worker_memory_max_bytes)?;
     controls.worker_tasks_max = validate_worker_tasks_max(spec, worker_tasks_max)?;
+    #[cfg(target_os = "linux")]
+    if spec.workspace_access == WorkspaceAccess::ReadWrite {
+        if let Some(git) = controls
+            .managed_git
+            .as_ref()
+            .filter(|git| git.storage_binding.external.is_some())
+        {
+            controls.managed_git_view = Some(ManagedChildGitView::new(
+                git,
+                &controls.control_hidden_roots,
+                controls.writable_artifact_root.as_deref(),
+            )?);
+        }
+    }
     Ok(controls)
 }
 
@@ -5235,6 +5430,45 @@ fn managed_git_environment(git: &ManagedWorktreeGitMetadata) -> Result<BTreeMap<
         );
     }
     Ok(environment)
+}
+
+fn managed_git_environment_for_controls(
+    git: &ManagedWorktreeGitMetadata,
+    controls: &ProtectedWorktreeControls,
+) -> Result<BTreeMap<String, String>> {
+    #[allow(unused_mut)]
+    let mut environment = managed_git_environment(git)?;
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &controls.managed_git_view {
+        set_managed_git_child_environment(&mut environment, git, view)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = controls;
+    Ok(environment)
+}
+
+#[cfg(target_os = "linux")]
+fn set_managed_git_child_environment(
+    environment: &mut BTreeMap<String, String>,
+    git: &ManagedWorktreeGitMetadata,
+    view: &ManagedChildGitView,
+) -> Result<()> {
+    view.verify(git)?;
+    environment.insert(
+        "GIT_DIR".to_string(),
+        view.git_dir()
+            .to_str()
+            .context("private Git child view is not UTF-8")?
+            .to_string(),
+    );
+    environment.insert(
+        "GIT_OBJECT_DIRECTORY".to_string(),
+        view.object_dir()
+            .to_str()
+            .context("private object child view is not UTF-8")?
+            .to_string(),
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -6736,6 +6970,27 @@ struct ClaudeProfileBinding<'a> {
 }
 
 impl ExternalProviderProfile {
+    #[cfg(target_os = "linux")]
+    fn with_writable_private_git_projection(
+        self,
+        projection: crate::process_runner::WritablePrivateGitProjection,
+    ) -> Self {
+        match self {
+            Self::Codex(profile) => {
+                Self::Codex(profile.with_writable_private_git_projection(projection))
+            }
+            Self::Claude(profile) => {
+                Self::Claude(profile.with_writable_private_git_projection(projection))
+            }
+            Self::Grok(profile) => {
+                Self::Grok(profile.with_writable_private_git_projection(projection))
+            }
+            Self::Cursor(profile) => {
+                Self::Cursor(profile.with_writable_private_git_projection(projection))
+            }
+        }
+    }
+
     fn for_command(spec: &ExternalAgentCommand, claude: ClaudeProfileBinding<'_>) -> Result<Self> {
         Ok(
             match (
@@ -7050,11 +7305,25 @@ fn external_side_effect_profile_with_claude_relay(
             }
             if let Some(git) = &protected_controls.managed_git {
                 git.storage_binding.verify()?;
-                if let Some(context) = &git.storage_binding.external {
-                    // PR-B4 must provide an approved projection before opening
-                    // execution: a private child bind must never override the
-                    // inaccessible external authority/root ancestor mask.
-                    context.require_runtime()?;
+                #[cfg(target_os = "linux")]
+                let projected = if let Some(view) = &protected_controls.managed_git_view {
+                    view.verify(git)?;
+                    if spec.workspace_access != WorkspaceAccess::ReadWrite {
+                        bail!("a writable private Git view cannot authorize a read-only role");
+                    }
+                    profile = profile.with_writable_private_git_projection(view.projection());
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let projected = false;
+                if !projected {
+                    if let Some(context) = &git.storage_binding.external {
+                        // An external source is never exposed at its physical
+                        // name. Unsupported/read-only mapping paths stay closed.
+                        context.require_runtime()?;
+                    }
                 }
                 for root in &git.common_read_only_roots {
                     profile = profile.with_visible_read_only_root(root);
@@ -7063,7 +7332,7 @@ fn external_side_effect_profile_with_claude_relay(
                     profile = profile.with_visible_read_only_file(file);
                 }
                 profile = profile.with_visible_read_only_root(&git.worktree_git_dir);
-                if spec.workspace_access == WorkspaceAccess::ReadWrite {
+                if spec.workspace_access == WorkspaceAccess::ReadWrite && !projected {
                     profile = profile.with_visible_read_write_root(&git.private_git_dir);
                     for file in &git.fixed_private_read_only_files {
                         profile = profile.with_visible_read_only_file(file);
@@ -8634,10 +8903,17 @@ fn codex_filesystem_permissions(
             path_permissions.insert(path.to_string(), "read");
         }
         if spec.workspace_access == WorkspaceAccess::ReadWrite {
-            if let Some(path) = git.private_git_dir.to_str() {
+            #[cfg(target_os = "linux")]
+            let child_git_dir = controls
+                .managed_git_view
+                .as_ref()
+                .map_or(git.private_git_dir.as_path(), ManagedChildGitView::git_dir);
+            #[cfg(not(target_os = "linux"))]
+            let child_git_dir = git.private_git_dir.as_path();
+            if let Some(path) = child_git_dir.to_str() {
                 path_permissions.insert(path.to_string(), "write");
             }
-            for path in &git.fixed_private_read_only_files {
+            for path in [child_git_dir.join("HEAD"), child_git_dir.join("config")] {
                 if let Some(path) = path.to_str() {
                     path_permissions.insert(path.to_string(), "read");
                 }

@@ -725,7 +725,7 @@ pub(super) fn migrate(
                 auth.verify_tag(RECEIPT_DOMAIN, &receipt_payload(&receipt)?, &receipt.mac)?;
                 verify_checkpoint_references(&state, &receipt.checkpoint_references)?;
                 auth.verify_epoch()?;
-                crate::artifacts::validate_repository_authenticated_state(
+                crate::artifacts::verify_completed_migration_finalization_markers(
                     repo.workdir().context("migration requires a worktree")?,
                     &auth,
                 )?;
@@ -821,14 +821,22 @@ pub(super) fn migrate(
     };
     let target_authenticator =
         RepositoryStateContext::validate_migration_selection(repo, selection, &binding)?;
+    let artifact_control = |worktree: &Repository, write| {
+        if write {
+            RepositoryStateContext::establish_for_migration(worktree, selection, &binding).map(Some)
+        } else {
+            RepositoryStateContext::inspect_for_migration(worktree, selection, &binding)
+        }
+    };
+    // Existing-only validation must catch unsupported artifact conversions
+    // before establishing a new target registration or pinning its epoch.
+    crate::artifacts::verify_migration_finalization_markers(
+        repo.workdir().context("migration requires a worktree")?,
+        source_authenticator.as_ref(),
+        target_authenticator.as_ref(),
+        &artifact_control,
+    )?;
     if !apply {
-        // Existing-only validation catches a conflicting/partial target; a
-        // pending migration is resumable only by the apply capability below.
-        crate::artifacts::verify_migration_finalization_markers(
-            repo.workdir().context("migration requires a worktree")?,
-            source_authenticator.as_ref(),
-            target_authenticator.as_ref(),
-        )?;
         return Ok(report(false, StateMigrationStatus::Ready, plan.entries));
     }
     let context = Arc::new(RepositoryStateContext::establish_for_migration(
@@ -979,7 +987,15 @@ pub(super) fn migrate(
         repo.workdir().context("migration requires a worktree")?,
         source_authenticator.as_ref(),
         &auth,
-        || fault(ExternalFault::ArtifactFinalization),
+        &artifact_control,
+        |step| {
+            use crate::artifacts::ArtifactMigrationStep;
+            fault(match step {
+                ArtifactMigrationStep::ControlLockReady => ExternalFault::ArtifactControlLockReady,
+                ArtifactMigrationStep::ControlPublished => ExternalFault::ArtifactControlPublished,
+                ArtifactMigrationStep::Rebound => ExternalFault::ArtifactFinalization,
+            })
+        },
     )?;
     let mut receipt = ExternalReceipt {
         source: binding,
@@ -1090,6 +1106,8 @@ pub(super) enum ExternalFault {
     SteeringImported,
     RepairAttemptsImported,
     PendingRepairsImported,
+    ArtifactControlLockReady,
+    ArtifactControlPublished,
     ArtifactFinalization,
     Receipt,
     Retired,

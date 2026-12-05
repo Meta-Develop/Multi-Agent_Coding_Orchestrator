@@ -105,6 +105,11 @@ mod grok_steering;
 mod helper_receipts;
 pub(crate) use helper_receipts::HelperProcessReceipt;
 pub(crate) mod researcher_inputs;
+
+#[cfg(target_os = "linux")]
+mod private_git_view;
+#[cfg(target_os = "linux")]
+use private_git_view::ManagedChildGitView;
 mod runtime_visibility;
 
 use runtime_visibility::{validate_packaged_runtime_visibility, PackagedCodexRuntimeNotVisible};
@@ -9104,7 +9109,7 @@ fn run_external_agent_runtime_inner(
         external_environment.insert(MACO_TASK_ID_ENV.to_string(), metadata.task_id().to_string());
     }
     if let Some(git) = &target_controls.managed_git {
-        let git_environment = match managed_git_environment(git) {
+        let git_environment = match managed_git_environment_for_controls(git, &target_controls) {
             Ok(environment) => environment,
             Err(error) => {
                 report.duration_ms = duration_millis(started.elapsed());
@@ -9199,6 +9204,7 @@ fn run_external_agent_runtime_inner(
             bound_grok_credentials.as_ref(),
             agent_lifecycle.as_ref(),
             &credential_redactor,
+            &target_controls,
         );
         for failure in &mut preflight.failures {
             failure.summary = credential_redactor.redact_string(&failure.summary);
@@ -9267,6 +9273,7 @@ fn run_external_agent_runtime_inner(
             bound_grok_credentials.as_ref(),
             agent_lifecycle.as_ref(),
             Some(&credential_redactor),
+            &target_controls,
         );
         for failure in &mut preflight.failures {
             failure.summary = credential_redactor.redact_string(&failure.summary);
@@ -10020,6 +10027,21 @@ fn run_external_agent_runtime_inner(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &target_controls.managed_git_view {
+        if let Err(error) = target_controls
+            .managed_git
+            .as_ref()
+            .context("private Git child view lost its storage metadata")
+            .and_then(|git| view.verify(git))
+        {
+            record_external_error(
+                &mut report,
+                format!("private Git source changed before target release: {error:#}"),
+            );
+            return report;
+        }
+    }
     // Preflight evidence describes only the bounded probes. Once the main target is released it
     // must earn fresh process-tree and side-effect evidence of its own; otherwise a target wait
     // or cancellation failure could appear quiescent because an earlier probe was clean.
@@ -10053,6 +10075,10 @@ fn run_external_agent_runtime_inner(
         output_staging.preserve_unquiescent = true;
     }
     report.stdout.target_launch_attempted = true;
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &target_controls.managed_git_view {
+        view.before_launch();
+    }
     let completed_context = CompletedTargetContext {
         runtime,
         codex_version,
@@ -10097,6 +10123,7 @@ fn run_external_agent_runtime_inner(
                 prompt,
                 codex_auth.as_ref(),
                 codex_auth_refresh,
+                &target_controls,
             )
         } else if managed_worker_app_server {
             run_managed_worker_app_server_process_with_auth(
@@ -10106,6 +10133,7 @@ fn run_external_agent_runtime_inner(
                 prompt,
                 codex_auth.as_ref(),
                 codex_auth_refresh,
+                &target_controls,
             )
         } else {
             let Some(review_runtime) = review_runtime.as_mut() else {
@@ -10128,6 +10156,7 @@ fn run_external_agent_runtime_inner(
                 review_runtime,
                 codex_auth.as_ref(),
                 codex_auth_refresh,
+                &target_controls,
             );
             retained_gate_denials = attempt.gate_denials;
             retained_review_metrics = Some(attempt.metrics);
@@ -10156,7 +10185,10 @@ fn run_external_agent_runtime_inner(
                 .map(|session| session.authority.launch.custody())
                 .as_deref_mut(),
             cancellation,
-            || run_process_cancellable(process_spec, cancellation),
+            || {
+                run_codex_batch_process(process_spec, cancellation, None, &target_controls)
+                    .map(|(output, _)| output)
+            },
             |output| output,
         );
         #[cfg(not(target_os = "linux"))]
@@ -10303,6 +10335,7 @@ fn run_external_agent_runtime_inner(
             &target_spec,
             prompt,
             timeout,
+            &target_controls,
             #[cfg(target_os = "linux")]
             grok_launch_custody.as_deref_mut(),
         ) {
@@ -10459,6 +10492,7 @@ fn run_external_agent_runtime_inner(
                     assigned_paths,
                     deadline: cursor_operation_deadline,
                     parent: &mut parent,
+                    controls: &target_controls,
                 },
                 &turn,
                 limits,
@@ -10578,10 +10612,16 @@ fn run_external_agent_runtime_inner(
                     process_spec,
                     cancellation,
                     target_spec.worker_change_required,
+                    &target_controls,
                 )
             } else {
-                run_codex_batch_process(process_spec, cancellation, codex_auth.as_ref())
-                    .map(|(output, filesystem)| (output, filesystem, None))
+                run_codex_batch_process(
+                    process_spec,
+                    cancellation,
+                    codex_auth.as_ref(),
+                    &target_controls,
+                )
+                .map(|(output, filesystem)| (output, filesystem, None))
             }
         };
         #[cfg(target_os = "linux")]
@@ -10797,6 +10837,10 @@ fn run_external_agent_runtime_inner(
             ),
         _ => Ok(None),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(view) = &target_controls.managed_git_view {
+        view.record_quiescence(report.scratch_quiescence_verified());
+    }
     output_staging.record_target_quiescence(report.scratch_quiescence_verified());
     match output_staging.cleanup() {
         Ok(ExternalOutputCleanup::Quarantined(operation)) => {
@@ -11410,6 +11454,7 @@ struct CursorManagedStart<'a> {
     assigned_paths: Vec<PathBuf>,
     deadline: Instant,
     parent: &'a mut Option<crate::runtime_adapter::cursor_managed_parent::CursorManagedParent>,
+    controls: &'a ProtectedWorktreeControls,
 }
 
 #[cfg(target_os = "linux")]
@@ -11424,7 +11469,12 @@ fn run_cursor_managed_process(
     InteractiveProcessOutput<crate::runtime_adapter::grok_acp::GrokAcpExecutionEvidence>,
     ProcessRunError,
 > {
-    executor::launch_lifecycle::execute(
+    let view_use = start
+        .controls
+        .managed_git_view
+        .as_ref()
+        .map(ManagedChildGitView::begin_use);
+    let result = executor::launch_lifecycle::execute(
         custody,
         cancellation,
         || {
@@ -11432,6 +11482,7 @@ fn run_cursor_managed_process(
                 process,
                 cancellation,
                 |gate| {
+                    verify_private_git_release(start.controls)?;
                     *start.parent = Some(
                         crate::runtime_adapter::cursor_managed_parent::CursorManagedParent::start(
                             gate,
@@ -11459,7 +11510,17 @@ fn run_cursor_managed_process(
             )
         },
         |interactive| &interactive.process,
-    )
+    );
+    if let Some(usage) = view_use {
+        usage.settle(
+            result
+                .as_ref()
+                .map_or_else(private_git_error_is_quiescent, |interactive| {
+                    interactive.process.process_tree.is_verified_empty()
+                }),
+        );
+    }
+    result
 }
 
 // These adapters add only selected-auth revalidation to the existing paused start gate.
@@ -11468,32 +11529,56 @@ fn run_codex_batch_process(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
     auth: Option<&ValidatedCodexAuth>,
+    controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
     // Match the exact submission before runner stamping or consumed-proof changes.
     let submitted = spec.clone();
     #[cfg(target_os = "linux")]
-    if let Some(auth) = auth.filter(|auth| auth.managed_authority.is_some()) {
-        return executor::launch_lifecycle::execute(
-            Some(&mut auth.managed_authority.as_ref().unwrap().launch.custody()),
+    let view_use = controls
+        .managed_git_view
+        .as_ref()
+        .map(ManagedChildGitView::begin_use);
+    #[cfg(target_os = "linux")]
+    if auth.is_some_and(|auth| auth.managed_authority.is_some())
+        || controls.managed_git_view.is_some()
+    {
+        let result = executor::launch_lifecycle::execute(
+            auth.and_then(|auth| auth.managed_authority.as_ref())
+                .map(|authority| authority.launch.custody())
+                .as_deref_mut(),
             cancellation,
             || {
                 run_process_cancellable_with_start_gate_and_filesystem_evidence(
                     spec,
                     cancellation,
                     |_| {
-                        auth.verify_source_unchanged().map_err(|_| {
-                            "selected Codex auth source or CAM identity changed before release"
-                                .to_string()
-                        })
+                        verify_private_git_release(controls)?;
+                        auth.map(|auth| auth.verify_source_unchanged())
+                            .transpose()
+                            .map(|_| ())
+                            .map_err(|_| {
+                                "selected Codex auth source or CAM identity changed before release"
+                                    .to_string()
+                            })
                     },
                 )
                 .map(|capture| capture.into_parts_for_spec(&submitted))
             },
             |(output, _)| output,
         );
+        if let Some(usage) = view_use {
+            usage.settle(
+                result
+                    .as_ref()
+                    .map_or_else(private_git_error_is_quiescent, |(output, _)| {
+                        output.process_tree.is_verified_empty()
+                    }),
+            );
+        }
+        return result;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = auth;
+    let _ = (auth, controls);
     run_process_cancellable_with_filesystem_evidence(spec, cancellation)
         .map(|capture| capture.into_parts_for_spec(&submitted))
 }
@@ -11502,34 +11587,58 @@ fn run_codex_interactive_process<T, F>(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
     auth: Option<&ValidatedCodexAuth>,
+    controls: &ProtectedWorktreeControls,
     handler: F,
 ) -> Result<InteractiveProcessOutput<T>, ProcessRunError>
 where
     F: FnMut(&mut crate::process_runner::ContainedProcessSession<'_>) -> Result<T, String>,
 {
     #[cfg(target_os = "linux")]
-    if let Some(auth) = auth.filter(|auth| auth.managed_authority.is_some()) {
-        return executor::launch_lifecycle::execute(
-            Some(&mut auth.managed_authority.as_ref().unwrap().launch.custody()),
+    let view_use = controls
+        .managed_git_view
+        .as_ref()
+        .map(ManagedChildGitView::begin_use);
+    #[cfg(target_os = "linux")]
+    if auth.is_some_and(|auth| auth.managed_authority.is_some())
+        || controls.managed_git_view.is_some()
+    {
+        let result = executor::launch_lifecycle::execute(
+            auth.and_then(|auth| auth.managed_authority.as_ref())
+                .map(|authority| authority.launch.custody())
+                .as_deref_mut(),
             cancellation,
             || {
                 run_process_interactive_with_start_gate(
                     spec,
                     cancellation,
                     |_| {
-                        auth.verify_source_unchanged().map_err(|_| {
-                            "selected Codex auth source or CAM identity changed before release"
-                                .to_string()
-                        })
+                        verify_private_git_release(controls)?;
+                        auth.map(|auth| auth.verify_source_unchanged())
+                            .transpose()
+                            .map(|_| ())
+                            .map_err(|_| {
+                                "selected Codex auth source or CAM identity changed before release"
+                                    .to_string()
+                            })
                     },
                     handler,
                 )
             },
             |interactive| &interactive.process,
         );
+        if let Some(usage) = view_use {
+            usage.settle(
+                result
+                    .as_ref()
+                    .map_or_else(private_git_error_is_quiescent, |interactive| {
+                        interactive.process.process_tree.is_verified_empty()
+                    }),
+            );
+        }
+        return result;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = auth;
+    let _ = (auth, controls);
     run_process_interactive(spec, cancellation, handler)
 }
 
@@ -11547,6 +11656,7 @@ fn run_read_only_terminal_app_server_process(
         prompt,
         None,
         false,
+        &ProtectedWorktreeControls::default(),
     )
 }
 
@@ -11564,6 +11674,7 @@ fn run_managed_worker_app_server_process(
         prompt,
         None,
         false,
+        &ProtectedWorktreeControls::default(),
     )
 }
 
@@ -11583,6 +11694,7 @@ fn run_duplex_app_server_process(
         runtime,
         None,
         false,
+        &ProtectedWorktreeControls::default(),
     )
 }
 
@@ -11593,6 +11705,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
     prompt: String,
     auth: Option<&ValidatedCodexAuth>,
     refresh_account: bool,
+    controls: &ProtectedWorktreeControls,
 ) -> Result<InteractiveProcessOutput<codex_app_server::AppServerOutcome>, ProcessRunError> {
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
@@ -11609,7 +11722,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
         refresh_account,
     };
     let cancellation = cancellation.child_scope();
-    run_codex_interactive_process(process_spec, &cancellation, auth, |session| {
+    run_codex_interactive_process(process_spec, &cancellation, auth, controls, |session| {
         let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
         // Read-only terminal roles have no approval authority, even if a hosted reviewer exists.
         let mut approval_requested = false;
@@ -11703,6 +11816,7 @@ fn run_managed_worker_app_server_process_with_auth(
     prompt: String,
     auth: Option<&ValidatedCodexAuth>,
     refresh_account: bool,
+    controls: &ProtectedWorktreeControls,
 ) -> Result<InteractiveProcessOutput<codex_app_server::AppServerOutcome>, ProcessRunError> {
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
@@ -11715,7 +11829,7 @@ fn run_managed_worker_app_server_process_with_auth(
         refresh_account,
     };
     let cancellation = cancellation.child_scope();
-    run_codex_interactive_process(process_spec, &cancellation, auth, |session| {
+    run_codex_interactive_process(process_spec, &cancellation, auth, controls, |session| {
         let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
         run_managed_worker_app_server_turn(&mut transport, &turn, spec, &cancellation)
     })
@@ -11777,6 +11891,7 @@ fn validate_read_only_terminal_app_server_outcome(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_duplex_app_server_process_with_auth(
     process_spec: ProcessSpec,
     cancellation: &ProcessCancellation,
@@ -11785,6 +11900,7 @@ fn run_duplex_app_server_process_with_auth(
     runtime: &mut ExternalPreActionReviewRuntime<'_>,
     auth: Option<&ValidatedCodexAuth>,
     refresh_account: bool,
+    controls: &ProtectedWorktreeControls,
 ) -> DuplexProcessAttempt {
     let review_session_id = duplex_review_session_id(runtime.context, spec);
     let mut reviewer = DuplexApprovalReviewer {
@@ -11815,49 +11931,50 @@ fn run_duplex_app_server_process_with_auth(
         },
     };
     let cancellation = cancellation.child_scope();
-    let mut process = run_codex_interactive_process(process_spec, &cancellation, auth, |session| {
-        let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
-        let mut outcome = run_observed_app_server_turn(
-            &mut transport,
-            &turn,
-            spec,
-            &mut reviewer,
-            None,
-            &cancellation,
-        )?;
-        if outcome.protocol_error.is_some() {
-            return Ok(outcome);
-        }
-        let validation = (|| {
-            let fallback_denial =
-                duplex_fallback_denial(runtime.context, &review_session_id, &outcome).map_err(
-                    |error| format!("failed to construct duplex fallback refusal: {error:#}"),
-                )?;
-            reviewer
-                .journal
-                .append(&terminal_turn_journal_record(
-                    runtime.context.run_id(),
-                    &review_session_id,
-                    &outcome,
-                    fallback_denial.as_ref(),
-                ))
-                .map_err(|error| {
-                    format!("strict turn-terminal journal append failed: {error:#}")
-                })?;
-            if let Some(denial) = fallback_denial {
-                reviewer.observed_denials.push(denial);
-                return Err(
-                    "child refused because mandatory duplex pre-action fallback was required"
-                        .to_string(),
-                );
+    let mut process =
+        run_codex_interactive_process(process_spec, &cancellation, auth, controls, |session| {
+            let mut transport = codex_app_server::ContainedJsonLineTransport::new(session);
+            let mut outcome = run_observed_app_server_turn(
+                &mut transport,
+                &turn,
+                spec,
+                &mut reviewer,
+                None,
+                &cancellation,
+            )?;
+            if outcome.protocol_error.is_some() {
+                return Ok(outcome);
             }
-            Ok(())
-        })();
-        if let Err(error) = validation {
-            fail_app_server_outcome(&mut outcome, error);
-        }
-        Ok(outcome)
-    });
+            let validation = (|| {
+                let fallback_denial =
+                    duplex_fallback_denial(runtime.context, &review_session_id, &outcome).map_err(
+                        |error| format!("failed to construct duplex fallback refusal: {error:#}"),
+                    )?;
+                reviewer
+                    .journal
+                    .append(&terminal_turn_journal_record(
+                        runtime.context.run_id(),
+                        &review_session_id,
+                        &outcome,
+                        fallback_denial.as_ref(),
+                    ))
+                    .map_err(|error| {
+                        format!("strict turn-terminal journal append failed: {error:#}")
+                    })?;
+                if let Some(denial) = fallback_denial {
+                    reviewer.observed_denials.push(denial);
+                    return Err(
+                        "child refused because mandatory duplex pre-action fallback was required"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(error) = validation {
+                fail_app_server_outcome(&mut outcome, error);
+            }
+            Ok(outcome)
+        });
     if let Ok(result) = &mut process {
         let terminal_outcome = result.interaction.as_ref().ok();
         if let Err(error) = reviewer.journal.append(&terminal_process_journal_record(
@@ -11997,6 +12114,7 @@ fn run_grok_acp_external_process(
     spec: &ExternalAgentCommand,
     prompt: String,
     operation_timeout: Duration,
+    controls: &ProtectedWorktreeControls,
     #[cfg(target_os = "linux")] custody: Option<&mut ExternalLaunchCustody>,
 ) -> Result<InteractiveProcessOutput<GrokAcpInteractiveOutcome>, ProcessRunError> {
     if spec.workspace_access == WorkspaceAccess::ReadWrite {
@@ -12055,7 +12173,7 @@ fn run_grok_acp_external_process(
         })?;
 
     let run_interactive = || {
-        run_process_interactive(process_spec, cancellation, |session| {
+        run_codex_interactive_process(process_spec, cancellation, None, controls, |session| {
             if let Some(bridge) = steering_bridge.as_mut() {
                 bridge.bind_transport(session.lifecycle_process());
             }
@@ -13582,6 +13700,7 @@ struct EnvironmentPreflightReport {
 
 #[derive(Debug, Default)]
 struct EnvironmentPreflightProcessEvidence {
+    private_git_controls: Option<ProtectedWorktreeControls>,
     started: bool,
     unconfirmed_child: bool,
     process_tree: Option<ProcessTreeEvidence>,
@@ -13897,8 +14016,10 @@ fn run_grok_environment_preflight(
     credentials: Option<&BoundGrokCredentials<'_>>,
     lifecycle: Option<&AgentLaunchMetadata>,
     credential_redactor: &CredentialRedactor,
+    controls: &ProtectedWorktreeControls,
 ) -> EnvironmentPreflightReport {
     let mut report = EnvironmentPreflightReport::default();
+    report.process_evidence.private_git_controls = Some(controls.clone());
     if let Err(error) = validate_environment_requirements(&spec.environment_requirements) {
         report.failures.push(environment_failure(
             EnvironmentFailureCategory::ProbeFailed,
@@ -13959,7 +14080,7 @@ fn run_grok_environment_preflight(
         lifecycle,
         None,
     );
-    match run_process_cancellable(probe, cancellation) {
+    match run_grok_fixed_sandbox_probe(probe, cancellation, controls) {
         Ok(output) => {
             report.process_evidence.record_output(&output);
             report.timed_out = output.timed_out;
@@ -14012,6 +14133,14 @@ fn run_grok_environment_preflight(
     report
 }
 
+fn run_grok_fixed_sandbox_probe(
+    probe: ProcessSpec,
+    cancellation: &ProcessCancellation,
+    controls: &ProtectedWorktreeControls,
+) -> Result<ProcessOutput, ProcessRunError> {
+    run_codex_batch_process(probe, cancellation, None, controls).map(|(output, _)| output)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_environment_preflight(
     spec: &ExternalAgentCommand,
@@ -14024,8 +14153,10 @@ fn run_environment_preflight(
     grok_credentials: Option<&BoundGrokCredentials<'_>>,
     agent_lifecycle: Option<&AgentLaunchMetadata>,
     credential_redactor: Option<&CredentialRedactor>,
+    controls: &ProtectedWorktreeControls,
 ) -> EnvironmentPreflightReport {
     let mut report = EnvironmentPreflightReport::default();
+    report.process_evidence.private_git_controls = Some(controls.clone());
     if let Err(error) = validate_environment_requirements(&spec.environment_requirements) {
         report.failures.push(environment_failure(
             EnvironmentFailureCategory::ProbeFailed,
