@@ -107,7 +107,10 @@ impl<T: SshTransport> SupervisedSshExecutor<T> {
         self.trust.limits().cancellation_grace_millis
     }
     pub(crate) fn validate_trust(&self) -> ExecutorResult<()> {
-        revalidate_trust(&self.trust)
+        revalidate_trust(
+            &self.trust,
+            trust_deadline(self.trust.limits().execution_timeout_millis),
+        )
     }
 
     pub fn configure(
@@ -130,7 +133,10 @@ impl<T: SshTransport> SupervisedSshExecutor<T> {
                 "SSH selection does not match its trusted configuration",
             ));
         }
-        revalidate_trust(&trust)?;
+        revalidate_trust(
+            &trust,
+            trust_deadline(trust.limits().execution_timeout_millis),
+        )?;
         let transport = factory(&trust)?;
         Ok(Self {
             trust,
@@ -177,7 +183,21 @@ impl<T: SshTransport> SupervisedSshExecutor<T> {
     }
 }
 
-fn revalidate_trust(trust: &SshConfig) -> ExecutorResult<()> {
+fn trust_deadline(timeout_millis: u64) -> Option<std::time::Instant> {
+    std::time::Instant::now().checked_add(std::time::Duration::from_millis(timeout_millis))
+}
+
+fn revalidate_trust(trust: &SshConfig, deadline: Option<std::time::Instant>) -> ExecutorResult<()> {
+    if trust.has_registry_trust() {
+        return trust
+            .revalidate_until(deadline)
+            .map_err(|_| invalid("SSH trust configuration is unavailable or no longer valid"));
+    }
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(invalid(
+            "SSH trust configuration is unavailable or no longer valid",
+        ));
+    }
     SshConfig::new(SshConfigInput {
         host_id: trust.host_id().to_string(),
         host: trust.host().to_string(),
@@ -236,8 +256,18 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
         if matches!(self.state, State::CancelledBeforeLaunch) {
             return Ok(());
         }
-        revalidate_trust(&self.owner.trust)
-            .map_err(|error| TransportNotStarted::new(error.to_string()))?;
+        let launch_millis = self.request.launch_spec().deadline().get();
+        revalidate_trust(
+            &self.owner.trust,
+            trust_deadline(
+                self.owner
+                    .trust
+                    .limits()
+                    .execution_timeout_millis
+                    .min(launch_millis),
+            ),
+        )
+        .map_err(|error| TransportNotStarted::new(error.to_string()))?;
         if matches!(self.state, State::Collected(_) | State::StageUncertain(_)) {
             return Ok(());
         }
@@ -255,7 +285,10 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
         let State::Collected(result) = &self.state else {
             return Err(invalid("cleanup requires a collected attempt"));
         };
-        revalidate_trust(&self.owner.trust)?;
+        revalidate_trust(
+            &self.owner.trust,
+            trust_deadline(self.owner.trust.limits().execution_timeout_millis),
+        )?;
         self.owner
             .executor
             .cleanup(CleanupRequest::new(result.identity().clone()))

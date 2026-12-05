@@ -238,6 +238,8 @@ struct PinnedFile {
 
 impl PinnedFile {
     fn capture(path: PathBuf, role: Role, max: u64) -> Result<Self> {
+        #[cfg(test)]
+        tests::CAPTURE_ATTEMPTS.with(|count| count.set(count.get() + 1));
         let (stamp, bytes, digest) = read_source(&path, role, max)?;
         Ok(Self {
             path,
@@ -271,12 +273,19 @@ impl PinnedFile {
 /// Operator-owned file capabilities; snapshots contain exactly the validated
 /// bytes. No credential bytes are logged, serialized into plans, or stored on disk.
 pub struct OperatorTrust {
-    path: PathBuf,
-    document_stamp: Stamp,
-    digest: Digest,
+    source: TrustSource,
     pins: Vec<PinnedFile>,
     binary: PinnedFile,
     targets: Vec<(ExecutorSelection, SshConfig)>,
+}
+
+enum TrustSource {
+    Document {
+        path: PathBuf,
+        stamp: Stamp,
+        digest: Digest,
+    },
+    PeerRegistry,
 }
 
 impl OperatorTrust {
@@ -318,9 +327,65 @@ impl OperatorTrust {
         }
         let binary = PinnedFile::capture(document.ssh_binary, Role::Executable, 64 * 1024 * 1024)?;
         Ok(Arc::new(Self {
-            path: path.into(),
-            document_stamp,
-            digest,
+            source: TrustSource::Document {
+                path: path.into(),
+                stamp: document_stamp,
+                digest,
+            },
+            pins,
+            binary,
+            targets,
+        }))
+    }
+
+    /// Pin explicit peer-registry capabilities without accepting document trust.
+    /// Retained configurations recheck pairing and generation on every validation.
+    pub fn from_peer_registry(
+        ssh_binary: &Path,
+        targets: Vec<(ExecutorSelection, SshConfig)>,
+    ) -> Result<Arc<Self>> {
+        if targets.is_empty() || targets.len() > 32 {
+            bail!("peer-registry operator SSH trust requires 1 to 32 targets");
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for (selection, config) in &targets {
+            if !ids.insert(config.host_id()) {
+                bail!("duplicate operator host ID");
+            }
+            if !config.has_registry_trust() {
+                bail!("peer-registry operator SSH trust requires SshConfig::from_peer_registry");
+            }
+            let target = selection
+                .ssh_target()
+                .context("peer-registry operator SSH trust requires an explicit SSH selection")?;
+            if target.host_id.as_str() != config.host_id()
+                || target.endpoint.as_str() != config.host()
+                || target.user.as_str() != config.user()
+                || target.port.get() != config.port()
+                || target.root.as_str() != config.remote_root()
+                || target.helper.as_str() != config.helper_path()
+            {
+                bail!("SSH selection does not match its peer-registry configuration");
+            }
+            config.revalidate()?;
+        }
+        let mut pins = Vec::new();
+        for (_, config) in &targets {
+            pins.push(PinnedFile::capture(
+                config.identity_file().to_path_buf(),
+                Role::Private,
+                1024 * 1024,
+            )?);
+            pins.push(PinnedFile::capture(
+                config.known_hosts_file().to_path_buf(),
+                Role::KnownHosts,
+                1024 * 1024,
+            )?);
+        }
+        let binary =
+            PinnedFile::capture(ssh_binary.to_path_buf(), Role::Executable, 64 * 1024 * 1024)?;
+        Ok(Arc::new(Self {
+            source: TrustSource::PeerRegistry,
             pins,
             binary,
             targets,
@@ -331,10 +396,29 @@ impl OperatorTrust {
         self.validate_until(None)
     }
     pub(super) fn validate_until(&self, deadline: Option<Instant>) -> Result<()> {
-        let (stamp, digest) =
-            inspect_source(&self.path, Role::Private, 1024 * 1024, deadline, |_| Ok(()))?;
-        if stamp != self.document_stamp || digest != self.digest {
-            bail!("operator SSH trust changed; reload required");
+        match &self.source {
+            TrustSource::Document {
+                path,
+                stamp,
+                digest,
+            } => {
+                let (current_stamp, current_digest) =
+                    inspect_source(path, Role::Private, 1024 * 1024, deadline, |_| Ok(()))?;
+                if current_stamp != *stamp || current_digest != *digest {
+                    bail!("operator SSH trust changed; reload required");
+                }
+            }
+            TrustSource::PeerRegistry => {
+                check_deadline(deadline)?;
+                for (_, config) in &self.targets {
+                    check_deadline(deadline)?;
+                    if let Err(err) = config.revalidate_until(deadline) {
+                        check_deadline(deadline)?;
+                        return Err(err);
+                    }
+                    check_deadline(deadline)?;
+                }
+            }
         }
         self.binary.validate(deadline)?;
         for pin in &self.pins {
@@ -375,9 +459,214 @@ mod tests {
         time::Duration,
     };
 
+    std::thread_local! {
+        pub(super) static CAPTURE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn source(path: &Path, bytes: &[u8], mode: u32) {
         fs::write(path, bytes).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn peer_registry_rejects_mixed_targets_before_any_capture() {
+        use crate::peer_registry::{PeerRegistryStore, SshHostKeyMaterial};
+
+        if crate::containment_probe::skip_if_host_ownership_unavailable(
+            "external_agent::executor::lifecycle::trust::tests::peer_registry_rejects_mixed_targets_before_any_capture",
+        )
+        .unwrap()
+        {
+            return;
+        }
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let directory = temp.path().canonicalize().unwrap();
+        let store = PeerRegistryStore::new(directory.join("private/peers.json"), "alice").unwrap();
+        store
+            .update(|registry| {
+                registry.pair_with_public_key(
+                    "workstation",
+                    "Workstation",
+                    "ssh://workstation.local:22",
+                    KEY,
+                    100,
+                )
+            })
+            .unwrap();
+        let identity_file = directory.join("identity");
+        source(&identity_file, b"inert offline identity fixture", 0o600);
+        let ssh_binary = directory.join("absent-ssh");
+        assert!(!ssh_binary.exists());
+
+        for reverse in [false, true] {
+            let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
+                "host_id": "workstation", "endpoint": "workstation.local",
+                "user": "runner", "port": 22,
+                "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+            }))
+            .unwrap();
+            let input = |host_id: &str, known_hosts_file: PathBuf| SshConfigInput {
+                host_id: host_id.into(),
+                host: target.endpoint.as_str().into(),
+                user: target.user.as_str().into(),
+                port: target.port.get(),
+                identity_file: identity_file.clone(),
+                known_hosts_file,
+                remote_root: target.root.as_str().into(),
+                helper_path: target.helper.as_str().into(),
+                limits: ExecutorLimits {
+                    max_workspace_entries: 10,
+                    max_workspace_bytes: 4096,
+                    max_file_bytes: 4096,
+                    max_stdout_bytes: 4096,
+                    max_stderr_bytes: 4096,
+                    max_event_count: 32,
+                    max_event_bytes: 4096,
+                    max_request_bytes: 65536,
+                    max_receipt_bytes: 65536,
+                    connect_timeout_millis: 1000,
+                    execution_timeout_millis: 5000,
+                    cancellation_grace_millis: 100,
+                    poll_interval_millis: 10,
+                },
+            };
+            let valid = SshConfig::from_peer_registry(
+                input("workstation", PathBuf::new()),
+                &store,
+                1,
+                SshHostKeyMaterial::PublicKey(KEY),
+            )
+            .unwrap();
+            valid.revalidate().unwrap();
+            let invalid = SshConfig::new(input(
+                "unregistered",
+                valid.known_hosts_file().to_path_buf(),
+            ))
+            .unwrap();
+            let invalid_target: SshTargetConfig = serde_json::from_value(serde_json::json!({
+                "host_id": "unregistered", "endpoint": "workstation.local",
+                "user": "runner", "port": 22,
+                "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+            }))
+            .unwrap();
+            let mut targets = vec![
+                (ExecutorSelection::ssh(target), valid),
+                (ExecutorSelection::ssh(invalid_target), invalid),
+            ];
+            if reverse {
+                targets.reverse();
+            }
+            let captures_before = CAPTURE_ATTEMPTS.with(|count| count.get());
+            let error = OperatorTrust::from_peer_registry(&ssh_binary, targets)
+                .err()
+                .expect("mixed targets must be rejected");
+            assert_eq!(
+                error.to_string(),
+                "peer-registry operator SSH trust requires SshConfig::from_peer_registry"
+            );
+            assert_eq!(CAPTURE_ATTEMPTS.with(|count| count.get()), captures_before);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn peer_registry_revalidation_respects_deadline_while_lock_is_held() {
+        use crate::peer_registry::{PeerRegistryStore, SshHostKeyMaterial};
+        use crate::safe_state::{KernelStateLock, SafeRoot};
+
+        if crate::containment_probe::skip_if_host_ownership_unavailable(
+            "external_agent::executor::lifecycle::trust::tests::peer_registry_revalidation_respects_deadline_while_lock_is_held",
+        )
+        .unwrap()
+        {
+            return;
+        }
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea";
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let directory = temp.path().canonicalize().unwrap();
+        let private_dir = directory.join("private");
+        let store = PeerRegistryStore::new(private_dir.join("peers.json"), "alice").unwrap();
+        store
+            .update(|registry| {
+                registry.pair_with_public_key(
+                    "workstation",
+                    "Workstation",
+                    "ssh://workstation.local:22",
+                    KEY,
+                    100,
+                )
+            })
+            .unwrap();
+        let identity_file = directory.join("identity");
+        source(&identity_file, b"inert offline identity fixture", 0o600);
+        let ssh_binary = directory.join("ssh");
+        // Validation only: no executable or network connection is launched.
+        source(&ssh_binary, b"#!/bin/sh\nexit 99\n", 0o700);
+        let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
+            "host_id": "workstation", "endpoint": "workstation.local",
+            "user": "runner", "port": 22,
+            "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+        }))
+        .unwrap();
+        let config = SshConfig::from_peer_registry(
+            SshConfigInput {
+                host_id: target.host_id.as_str().into(),
+                host: target.endpoint.as_str().into(),
+                user: target.user.as_str().into(),
+                port: target.port.get(),
+                identity_file,
+                known_hosts_file: PathBuf::new(),
+                remote_root: target.root.as_str().into(),
+                helper_path: target.helper.as_str().into(),
+                limits: ExecutorLimits {
+                    max_workspace_entries: 10,
+                    max_workspace_bytes: 4096,
+                    max_file_bytes: 4096,
+                    max_stdout_bytes: 4096,
+                    max_stderr_bytes: 4096,
+                    max_event_count: 32,
+                    max_event_bytes: 4096,
+                    max_request_bytes: 65536,
+                    max_receipt_bytes: 65536,
+                    connect_timeout_millis: 1000,
+                    execution_timeout_millis: 5000,
+                    cancellation_grace_millis: 100,
+                    poll_interval_millis: 10,
+                },
+            },
+            &store,
+            1,
+            SshHostKeyMaterial::PublicKey(KEY),
+        )
+        .unwrap();
+        let trust = OperatorTrust::from_peer_registry(
+            &ssh_binary,
+            vec![(ExecutorSelection::ssh(target), config)],
+        )
+        .unwrap();
+        trust.validate().unwrap();
+
+        let root = SafeRoot::open_or_create(&private_dir).unwrap();
+        let held_lock = KernelStateLock::acquire_direct(&root, ".peer-lock-peers.json").unwrap();
+        let started = Instant::now();
+        let err = trust
+            .validate_until(Some(started + Duration::from_millis(150)))
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(err.to_string().contains("deadline expired"));
+
+        drop(held_lock);
+        assert!(trust.validate().is_ok());
     }
 
     #[test]
