@@ -1245,6 +1245,34 @@ fn bootstrap_startup_error(error: Option<String>, stderr: &CapturedBytes) -> Opt
 }
 
 #[cfg(target_os = "linux")]
+fn prepare_output_staging(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+) -> Result<ExternalOutputStaging> {
+    let mut staging =
+        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    staging.validate_artifact_root(spec, controls)?;
+    Ok(staging)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn prepare_output_staging_and_reservation(
+    spec: &ExternalAgentCommand,
+    controls: &ProtectedWorktreeControls,
+) -> Result<(ExternalOutputStaging, ReservedOutputFile)> {
+    let mut staging = prepare_output_staging(spec, controls)?;
+    match reserve_external_output(&spec.output_last_message) {
+        Ok(reservation) => Ok((staging, reservation)),
+        Err(error) => {
+            staging.rollback_unused().with_context(|| {
+                format!("failed to roll back output staging after final output reservation failed: {error:#}")
+            })?;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux(
     spec: &ExternalAgentCommand,
     cancellation: &ProcessCancellation,
@@ -1286,9 +1314,8 @@ fn run_linux_offline(
         .map_err(anyhow::Error::msg)?
         .cloned();
     let prompt = read_bounded_regular_file_nofollow(&spec.prompt, MAX_PROMPT_BYTES)?;
-    let _controls = protected_worktree_controls(spec)?;
-    let mut staging =
-        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    let controls = protected_worktree_controls(spec)?;
+    let mut staging = prepare_output_staging(spec, &controls)?;
     // Until quiescence is proven the staging owner must retain all control files.
     staging.preserve_unquiescent = true;
     let root = SecureOutputRoot::open_private(staging.root_path())?;
@@ -1618,9 +1645,8 @@ fn run_linux_online(
     } else {
         NativeToolJournal::bind(&controls, &spec.cwd)?
     };
-    let mut output_reservation = reserve_external_output(&spec.output_last_message)?;
-    let mut staging =
-        ExternalOutputStaging::create(&spec.cwd, spec.machine_global_retention.clone())?;
+    let (mut staging, mut output_reservation) =
+        prepare_output_staging_and_reservation(spec, &controls)?;
     // Until quiescence is proven the staging owner must retain all control files.
     staging.preserve_unquiescent = true;
     let root = SecureOutputRoot::open_private(staging.root_path())?;
@@ -2030,6 +2056,42 @@ mod tests {
     use crate::supervise_budget::{
         BudgetAdmission, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
     };
+
+    #[test]
+    fn gemini_staged_artifact_root_rejects_hidden_roots_and_rolls_back_reservations() -> Result<()>
+    {
+        for control_hidden in [false, true] {
+            let (_temp, command, runtime) =
+                crate::external_agent::tests::staged_artifact_root_reservation_fixture()?;
+            let mut command = command.with_runtime_adapter(
+                RuntimeId::GeminiCli,
+                RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
+            );
+            assert!(command.uses_gemini_bridge());
+            let mut controls = ProtectedWorktreeControls::default();
+            let mut staging = prepare_output_staging(&command, &controls)?;
+            assert_eq!(staging.root_path().parent(), Some(runtime.as_path()));
+            // The success case also remains a pristine, parent-owned allocation.
+            staging.rollback_unused()?;
+            if control_hidden {
+                controls.control_hidden_roots.push(runtime.clone());
+            } else {
+                command.hidden_roots.push(runtime.clone());
+            }
+            for _ in 0..3 {
+                let error = match prepare_output_staging(&command, &controls) {
+                    Ok(_) => bail!("Gemini accepted a hidden output staging root"),
+                    Err(error) => error,
+                };
+                assert_eq!(
+                    error.to_string(),
+                    "staged external-agent writable root overlaps a hidden control-state root"
+                );
+                assert_eq!(fs::read_dir(&runtime)?.count(), 0);
+            }
+        }
+        Ok(())
+    }
 
     type NativeJournalFixture = (
         tempfile::TempDir,
