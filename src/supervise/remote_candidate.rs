@@ -4,6 +4,7 @@ use crate::{
     external_agent::executor::lifecycle::repository,
     safe_state::{AtomicStateWriter, KernelStateLock, SafeRoot},
 };
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +78,7 @@ fn import_or_validate(
     }
     let temporary = tempfile::Builder::new()
         .prefix(".import-")
+        .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(root.path())?;
     let candidate = Repository::init(temporary.path())?;
     let base = repository::fetch_bundle(&candidate, bundle)?;
@@ -468,10 +470,13 @@ mod tests {
 
     #[test]
     fn atomic_candidate_publication_preserves_collisions_and_complete_receipt() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let root = SafeRoot::open_existing(temp.path())?;
         let stage = tempfile::Builder::new()
             .prefix(".import-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(root.path())?;
         fs::write(stage.path().join("candidate.json"), b"complete receipt")?;
         root.reserve_direct_child_directory("occupied")?;
@@ -480,6 +485,13 @@ mod tests {
         assert_eq!(fs::read(root.path().join("occupied/keep"))?, b"unrelated");
         publish_candidate(&root, stage.path(), "fresh")?;
         assert!(!stage.path().exists());
+        assert_eq!(
+            fs::metadata(root.path().join("fresh"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
         assert_eq!(
             fs::read(root.path().join("fresh/candidate.json"))?,
             b"complete receipt"
@@ -492,6 +504,8 @@ mod tests {
         for damage in ["missing", "worktree", "receipt", "source"] {
             let temp = tempfile::tempdir()?;
             let destination = temp.path().join("candidate");
+            fs::create_dir(&destination)?;
+            fs::set_permissions(&destination, fs::Permissions::from_mode(0o700))?;
             let repo = Repository::init(&destination)?;
             let tree = base(&repo)?;
             repository::materialize(&repo, &repo.find_tree(tree)?, &destination)?;

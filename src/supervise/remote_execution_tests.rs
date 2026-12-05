@@ -957,6 +957,11 @@ fn resumed_staged_attempt_cleans_up_when_admission_has_expired() {
     assert!(observed.launches.is_empty());
 }
 
+// Dispatch includes authenticated journal setup and preflight before stage/launch.
+// Leave headroom for busy CI; the injected stall alone must exceed the full budget.
+const DEADLINE_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const DEADLINE_TEST_STALL: Duration = Duration::from_secs(6);
+
 #[test]
 fn preflight_and_deadline_failure_after_stage_discard_without_launch() {
     for deadline in [false, true] {
@@ -964,8 +969,8 @@ fn preflight_and_deadline_failure_after_stage_discard_without_launch() {
         {
             let mut observed = fixture.transport.0.lock().unwrap();
             if deadline {
-                fixture.command.timeout = Duration::from_millis(50);
-                observed.stage_delay = Some(Duration::from_millis(75));
+                fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
+                observed.stage_delay = Some(DEADLINE_TEST_STALL);
             } else {
                 observed.preflight_failure_after_stage = true;
             }
@@ -988,7 +993,7 @@ fn preflight_and_deadline_failure_after_stage_discard_without_launch() {
 fn slow_final_admission_or_preflight_expires_deadline_before_launch() {
     for boundary in ["admission", "dispatch_preflight", "attempt_preflight"] {
         let mut fixture = Fixture::new();
-        fixture.command.timeout = Duration::from_millis(50);
+        fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
         // Provision private journal state before measuring the assignment.
         drop(fixture.journal());
         if boundary != "admission" {
@@ -998,7 +1003,7 @@ fn slow_final_admission_or_preflight_expires_deadline_before_launch() {
                 } else {
                     2
                 },
-                Duration::from_millis(75),
+                DEADLINE_TEST_STALL,
             ));
         }
         let slow_probe_ran = std::cell::Cell::new(false);
@@ -1007,7 +1012,7 @@ fn slow_final_admission_or_preflight_expires_deadline_before_launch() {
                 if boundary == "admission" && !fixture.transport.0.lock().unwrap().stages.is_empty()
                 {
                     slow_probe_ran.set(true);
-                    std::thread::sleep(Duration::from_millis(75));
+                    std::thread::sleep(DEADLINE_TEST_STALL);
                 }
                 Ok(())
             })
@@ -1060,14 +1065,14 @@ fn slow_final_admission_or_preflight_expires_deadline_before_launch() {
 #[test]
 fn deadline_during_submitted_recovery_keeps_custody_and_never_discards_stage() {
     let mut fixture = Fixture::new();
-    fixture.command.timeout = Duration::from_millis(50);
+    fixture.command.timeout = DEADLINE_TEST_TIMEOUT;
     drop(fixture.journal());
     fixture.transport.0.lock().unwrap().lost_launch = true;
     assert!(fixture.dispatch(&ProcessCancellation::new()).is_err());
     {
         let mut observed = fixture.transport.0.lock().unwrap();
         assert_eq!(observed.launches.len(), 1);
-        observed.next_preflight_delay = Some(Duration::from_millis(75));
+        observed.next_preflight_delay = Some(DEADLINE_TEST_STALL);
     }
     let run = fixture
         .dispatch_with_admission(&|| {

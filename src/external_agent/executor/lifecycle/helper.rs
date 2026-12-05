@@ -4,7 +4,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
             process::{CommandExt, ExitStatusExt},
         },
     },
@@ -258,7 +258,10 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         );
                     }
                     let path = files.join(logical);
-                    fs::create_dir_all(path.parent().context("manifest parent")?)?;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(path.parent().context("manifest parent")?)?;
                     if let Some(bytes) = entry.input_bytes() {
                         let mut file = OpenOptions::new()
                             .create_new(true)
@@ -935,6 +938,12 @@ fn runner(dir: &Path) -> Result<()> {
 mod bound_tests {
     use super::*;
 
+    fn private_tempdir() -> Result<tempfile::TempDir> {
+        Ok(tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?)
+    }
+
     fn stage_fixture(root: &Path, bundle: Vec<u8>) -> Result<StageTransportRequest> {
         let target = serde_json::from_value(serde_json::json!({
             "host_id":"offline-peer", "endpoint":"offline.invalid", "port":22,
@@ -986,8 +995,49 @@ mod bound_tests {
     }
 
     #[test]
+    fn loose_workspace_stage_is_private_and_idempotent() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut request = stage_fixture(&root, Vec::new())?;
+        request.stage = StageRequest::new(
+            request.stage.identity().clone(),
+            InputManifest::new(vec![
+                ManifestEntry::input_file(
+                    LogicalPath::new("input/prompt")?,
+                    ManifestPurpose::Prompt,
+                    b"edit".to_vec(),
+                )?,
+                ManifestEntry::input_file(
+                    LogicalPath::new("workspace/nested/a.txt")?,
+                    ManifestPurpose::WorkspaceInput,
+                    b"pinned\n".to_vec(),
+                )?,
+            ])?,
+            request.stage.launch_spec().clone(),
+            request.stage.collection.policy().clone(),
+        )?;
+        let Reply::Stage(receipt) = dispatch(&root, Request::Stage(request.clone()))? else {
+            bail!("expected stage receipt");
+        };
+        let files = root.join(request.stage.key().as_str()).join("files");
+        for directory in ["input", "workspace", "workspace/nested"] {
+            assert_eq!(fs::metadata(files.join(directory))?.mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read(files.join("workspace/nested/a.txt"))?, b"pinned\n");
+        let repo = git2::Repository::open(&files)?;
+        let tree = repo.head()?.peel_to_tree()?;
+        assert!(tree.get_path(Path::new("workspace/nested/a.txt")).is_ok());
+        assert!(tree.get_path(Path::new("input/prompt")).is_err());
+        let Reply::Stage(replayed) = dispatch(&root, Request::Stage(request))? else {
+            bail!("expected replayed stage receipt");
+        };
+        assert_eq!(receipt, replayed);
+        Ok(())
+    }
+
+    #[test]
     fn bundle_stage_discard_round_trip_is_private_and_idempotent() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let root = temp.path().canonicalize()?;
         let request = stage_fixture(&root, source_bundle()?)?;
         let key = request.stage.key().as_str().to_string();
@@ -1026,7 +1076,7 @@ mod bound_tests {
 
     #[test]
     fn partial_stage_failure_cleans_only_owned_directory_and_preserves_collisions() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let root = temp.path().canonicalize()?;
         let request = stage_fixture(&root, b"invalid bundle".to_vec())?;
         let dir = root.join(request.stage.key().as_str());
@@ -1041,7 +1091,7 @@ mod bound_tests {
 
     #[test]
     fn discard_refuses_lost_launch_intent_and_mismatched_assignment() -> Result<()> {
-        let temp = tempfile::tempdir()?;
+        let temp = private_tempdir()?;
         let root = temp.path().canonicalize()?;
         let request = stage_fixture(&root, source_bundle()?)?;
         dispatch(&root, Request::Stage(request.clone()))?;

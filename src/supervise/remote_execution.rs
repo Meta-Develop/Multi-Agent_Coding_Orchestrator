@@ -582,10 +582,11 @@ fn validate_migration_history(
                 if record.phase == "candidate_rejected" {
                     rejected = true;
                 }
-                if !matches!(
+                if !(matches!(
                     record.phase.as_str(),
                     "before_import" | "candidate_imported" | "candidate_rejected"
-                ) && !(imported || rejected)
+                ) || imported
+                    || rejected)
                 {
                     bail!("SSH history recapture precedes import");
                 }
@@ -986,10 +987,11 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     if record.phase == "candidate_rejected" {
                         rejected = true;
                     }
-                    if !matches!(
+                    if !(matches!(
                         record.phase.as_str(),
                         "before_import" | "candidate_imported" | "candidate_rejected"
-                    ) && !(imported || rejected)
+                    ) || imported
+                        || rejected)
                     {
                         bail!("SSH cleanup/recapture precedes import");
                     }
