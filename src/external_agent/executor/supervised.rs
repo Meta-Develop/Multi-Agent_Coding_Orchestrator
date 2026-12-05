@@ -294,6 +294,41 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
             .cleanup(CleanupRequest::new(result.identity().clone()))
     }
 
+    pub(crate) fn cleanup_cancelled_stage(&self) -> ExecutorResult<Effect<DiscardStageReceipt>> {
+        if !matches!(self.state, State::CancelledBeforeLaunch) {
+            return Err(invalid("stage cleanup requires prelaunch cancellation"));
+        }
+        revalidate_trust(
+            &self.owner.trust,
+            trust_deadline(self.owner.trust.limits().execution_timeout_millis),
+        )?;
+        match self
+            .owner
+            .executor
+            .transport()
+            .discard_stage(StageTransportRequest {
+                target: self.owner.executor.target().clone(),
+                stage: self.request.clone(),
+            }) {
+            TransportCall::Response(receipt) => {
+                if receipt.protocol_version != EXECUTOR_PROTOCOL_VERSION
+                    || receipt.stage_key != *self.request.key()
+                    || receipt.identity != *self.request.identity()
+                    || !receipt.workspace_removed
+                {
+                    return Err(invalid(
+                        "stage cleanup receipt differs from cancelled request",
+                    ));
+                }
+                Ok(Effect::Confirmed(receipt))
+            }
+            TransportCall::NotStarted(error) => Err(error.into()),
+            TransportCall::LostResponse { .. } => Err(invalid(
+                "cancelled stage cleanup uncertain; reconcile identical attempt",
+            )),
+        }
+    }
+
     pub fn binding(&self) -> &SupervisedAttemptId {
         &self.binding
     }
@@ -323,11 +358,36 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
     /// inherited cancellation is observed between bounded transport operations.
     /// Transport implementations must also bound their own connection/read time.
     pub fn advance(&mut self) -> ExecutorResult<SupervisedEvent> {
+        self.advance_with_deadline(None)
+    }
+
+    /// Coordinator deadline, checked again after the potentially blocking
+    /// preflight and before a new stage/launch effect. Submitted custody still
+    /// follows its existing status/cancellation/collection reconciliation.
+    pub(crate) fn advance_until(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> ExecutorResult<SupervisedEvent> {
+        self.advance_with_deadline(Some(deadline))
+    }
+
+    fn advance_with_deadline(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) -> ExecutorResult<SupervisedEvent> {
         self.observe_prelaunch_cancellation();
         if matches!(self.state, State::CancelledBeforeLaunch) {
             return Ok(SupervisedEvent::CancelledBeforeLaunch);
         }
-        self.preflight()?;
+        let preflight = self.preflight();
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            self.cancellation.cancel();
+        }
+        self.observe_prelaunch_cancellation();
+        if matches!(self.state, State::CancelledBeforeLaunch) {
+            return Ok(SupervisedEvent::CancelledBeforeLaunch);
+        }
+        preflight?;
         match &self.state {
             State::Prepared => {
                 // Do not blindly retry even if the lifecycle call returns an error.

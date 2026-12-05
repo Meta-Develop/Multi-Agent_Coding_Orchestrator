@@ -2709,6 +2709,17 @@ pub struct CollectedResult {
     pub(super) candidate_evidence_only: bool,
 }
 
+/// Cleanup of a staged assignment that has no launch intent. This receipt has
+/// no execution/native authority. The helper must retain an exact-key tombstone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscardStageReceipt {
+    pub protocol_version: u32,
+    pub stage_key: IdempotencyKey,
+    pub identity: AssignmentIdentity,
+    pub workspace_removed: bool,
+}
+
 impl fmt::Debug for CollectedResult {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter

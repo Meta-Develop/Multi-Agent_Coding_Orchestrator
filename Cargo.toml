@@ -62,6 +62,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5.9"
 [target.'cfg(target_os = "linux")'.dependencies]
 coding_agent_manager_lib = { path = "account-manager/core", package = "coding-agent-manager", version = "0.1.0", default-features = false }
+# Already used by git2; expose its fixed-buffer decoder for untrusted binary patches.
+libz-sys = { version = "1.1.33", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1,12 +1,29 @@
 //! On-demand, read-only peer capacity contract (#1106).
 //!
-//! No daemon, host mutation, process launch, or platform-specific probing is performed here.
-//! Adapters supply bounded observations; incomplete evidence always fails closed. Transport,
+//! No daemon or host mutation is performed. Local adapters supply bounded observations;
+//! incomplete evidence always fails closed. Transport,
 //! peer authentication, runtime/role selection, and resource reservation belong to the caller.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{runtime_adapter::RuntimeId, supervise::RoleCategory};
+
+mod local;
+mod remote;
+pub use local::{
+    probe_local_capacity, read_capacity_json, CapacityReport, CapacitySource,
+    HostResourceObservation, LocalCapacityEvidence, LocalHostProbe, RuntimeRoleEvidence,
+};
+#[cfg(target_os = "linux")]
+pub(crate) use remote::validate_authenticated_capacity_reply;
+pub use remote::{
+    probe_paired_ssh_capacity, LifecycleCapacityProbeConfig, PairedSshCapacityTarget,
+};
+
+/// Wire and observation bounds are independent of caller-selected admission limits.
+pub const MAX_CAPACITY_BYTES: usize = 64 * 1024;
+pub const MAX_CAPACITY_TTL_SECS: u64 = 300;
+pub const MAX_QUALIFICATION_PAIRS: usize = 32;
 
 /// Maximum tolerated positive clock skew; age limits also bound its magnitude.
 pub const CLOCK_SKEW_TOLERANCE_SECS: u64 = 5;
@@ -38,6 +55,7 @@ pub enum ActivityProbeStatus {
 
 /// Caller-supplied clock and advertisement lifetime; no wall-clock reads are hidden here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerCapacityQueryInput {
     pub now_unix_secs: u64,
     pub ttl_secs: u64,
@@ -46,12 +64,14 @@ pub struct PeerCapacityQueryInput {
 /// Raw probe evidence. `None` means missing, failed, or uncertain, never zero known usage.
 /// The timestamp must describe the observations, not the time a cached snapshot is queried.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PeerCapacitySnapshot {
     pub free_cpu_cores: Option<u32>,
     pub free_memory_bytes: Option<u64>,
     pub free_disk_bytes: Option<u64>,
+    #[serde(deserialize_with = "optional_bounded_vec")]
     pub qualified_runtimes: Option<Vec<RuntimeId>>,
+    #[serde(deserialize_with = "optional_bounded_vec")]
     pub qualified_role_categories: Option<Vec<RoleCategory>>,
     pub sampled_at_unix_secs: Option<u64>,
     pub activity_state: HostActivityState,
@@ -69,6 +89,8 @@ pub enum ZeroCapacityReason {
     IncompleteProbeEvidence,
     ProbeFailed,
     NoUsableCapacity,
+    StaleProbeEvidence,
+    UnprovenQualification,
 }
 
 /// A probe failure is deliberately data, not permission to retry invasively.
@@ -104,12 +126,64 @@ impl CapacityProbe for SnapshotCapacityProbe {
 /// Measured free resources and independently qualified runtime/role sets.
 /// These sets do not assert that every runtime supports every role.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PeerCapacity {
     pub free_cpu_cores: u32,
     pub free_memory_bytes: u64,
     pub free_disk_bytes: u64,
+    #[serde(deserialize_with = "bounded_vec")]
     pub qualified_runtimes: Vec<RuntimeId>,
+    #[serde(deserialize_with = "bounded_vec")]
     pub qualified_role_categories: Vec<RoleCategory>,
+}
+
+fn bounded_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Bounded<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("at most 32 qualification entries")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = seq.next_element()? {
+                if entries.len() == MAX_QUALIFICATION_PAIRS {
+                    return Err(serde::de::Error::custom("excessive qualification entries"));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_seq(Bounded(std::marker::PhantomData))
+}
+
+fn optional_bounded_vec<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Optional<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Optional<T> {
+        type Value = Option<Vec<T>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("null or at most 32 qualification entries")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            bounded_vec(d).map(Some)
+        }
+    }
+    deserializer.deserialize_option(Optional(std::marker::PhantomData))
 }
 
 impl PeerCapacity {
@@ -118,11 +192,15 @@ impl PeerCapacity {
             && self.free_memory_bytes > 0
             && self.free_disk_bytes > 0
             && !self.qualified_runtimes.is_empty()
+            && !self.qualified_runtimes.contains(&RuntimeId::Fake)
             && !self.qualified_role_categories.is_empty()
+            && self.qualified_runtimes.len() <= MAX_QUALIFICATION_PAIRS
+            && self.qualified_role_categories.len() <= MAX_QUALIFICATION_PAIRS
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AdvertisementWire")]
 struct AdvertisementData {
     #[serde(flatten)]
     capacity: PeerCapacity,
@@ -131,6 +209,44 @@ struct AdvertisementData {
     ttl_secs: u64,
     activity_state: HostActivityState,
     reason: Option<ZeroCapacityReason>,
+}
+
+// Explicit wire fields keep unknown/credential fields and duplicates out even
+// though the public serialization retains its existing flattened layout.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdvertisementWire {
+    free_cpu_cores: u32,
+    free_memory_bytes: u64,
+    free_disk_bytes: u64,
+    #[serde(deserialize_with = "bounded_vec")]
+    qualified_runtimes: Vec<RuntimeId>,
+    #[serde(deserialize_with = "bounded_vec")]
+    qualified_role_categories: Vec<RoleCategory>,
+    mars_version: String,
+    sampled_at_unix_secs: u64,
+    ttl_secs: u64,
+    activity_state: HostActivityState,
+    reason: Option<ZeroCapacityReason>,
+}
+
+impl From<AdvertisementWire> for AdvertisementData {
+    fn from(w: AdvertisementWire) -> Self {
+        Self {
+            capacity: PeerCapacity {
+                free_cpu_cores: w.free_cpu_cores,
+                free_memory_bytes: w.free_memory_bytes,
+                free_disk_bytes: w.free_disk_bytes,
+                qualified_runtimes: w.qualified_runtimes,
+                qualified_role_categories: w.qualified_role_categories,
+            },
+            mars_version: w.mars_version,
+            sampled_at_unix_secs: w.sampled_at_unix_secs,
+            ttl_secs: w.ttl_secs,
+            activity_state: w.activity_state,
+            reason: w.reason,
+        }
+    }
 }
 
 /// A normalized advertisement. Private fields preserve the busy = zero invariant;
@@ -162,6 +278,18 @@ impl From<AdvertisementData> for PeerCapacityAdvertisement {
         } else if data.reason.is_none() && !data.capacity.is_usable() {
             data.reason = Some(ZeroCapacityReason::NoUsableCapacity);
         }
+        if data.ttl_secs == 0
+            || data.ttl_secs > MAX_CAPACITY_TTL_SECS
+            || data.sampled_at_unix_secs == 0
+            || data.mars_version.is_empty()
+            || data.mars_version.len() > 64
+            || !data
+                .mars_version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-_".contains(&b))
+        {
+            data.reason = Some(ZeroCapacityReason::IncompleteProbeEvidence);
+        }
         if data.reason.is_some() {
             data.capacity = PeerCapacity::default();
         }
@@ -182,6 +310,24 @@ impl PeerCapacityAdvertisement {
 
     pub fn mars_version(&self) -> &str {
         &self.data.mars_version
+    }
+
+    pub fn maco_version(&self) -> &str {
+        self.mars_version()
+    }
+
+    /// Recheck without refreshing the original observation timestamp or lifetime.
+    /// Placement must also validate paired trust and exact runtime/role qualification.
+    pub fn checked_at(&self, now_unix_secs: u64, max_age_secs: u64) -> Self {
+        let mut checked = self.clone();
+        if !evaluate_for_dispatch(self, now_unix_secs, max_age_secs).is_admissible() {
+            checked.data.reason = checked
+                .data
+                .reason
+                .or(Some(ZeroCapacityReason::StaleProbeEvidence));
+            checked.data.capacity = PeerCapacity::default();
+        }
+        checked
     }
 
     pub fn sampled_at_unix_secs(&self) -> u64 {
@@ -266,7 +412,7 @@ pub fn query_capacity(
             PeerCapacity::default()
         }
     };
-    AdvertisementData {
+    let advertisement: PeerCapacityAdvertisement = AdvertisementData {
         capacity,
         mars_version: env!("CARGO_PKG_VERSION").to_owned(),
         sampled_at_unix_secs: snapshot.sampled_at_unix_secs.unwrap_or(input.now_unix_secs),
@@ -274,7 +420,11 @@ pub fn query_capacity(
         activity_state,
         reason,
     }
-    .into()
+    .into();
+    advertisement.checked_at(
+        input.now_unix_secs,
+        input.ttl_secs.min(MAX_CAPACITY_TTL_SECS),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,7 +437,7 @@ pub enum DispatchRefusalReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DispatchDecision {
     Admissible { capacity: PeerCapacity },
     Refused { reason: DispatchRefusalReason },
@@ -558,5 +708,24 @@ mod tests {
             wire["activity_state"] = serde_json::json!(state);
             assert_zero(&serde_json::from_value(wire).expect("normalize received advertisement"));
         }
+    }
+
+    #[test]
+    fn wire_bounds_unknown_fields_and_invalid_lifetimes_fail_closed() {
+        let healthy = serde_json::to_value(advertise(healthy_snapshot())).unwrap();
+        for ttl in [0, MAX_CAPACITY_TTL_SECS + 1, u64::MAX] {
+            let mut wire = healthy.clone();
+            wire["ttl_secs"] = serde_json::json!(ttl);
+            assert_zero(&serde_json::from_value(wire).unwrap());
+        }
+        for field in ["qualified_runtimes", "qualified_role_categories"] {
+            let mut wire = healthy.clone();
+            wire[field] =
+                serde_json::json!(vec![wire[field][0].clone(); MAX_QUALIFICATION_PAIRS + 1]);
+            assert!(serde_json::from_value::<PeerCapacityAdvertisement>(wire).is_err());
+        }
+        let mut wire = healthy;
+        wire["access_token"] = serde_json::json!("secret-sentinel");
+        assert!(serde_json::from_value::<PeerCapacityAdvertisement>(wire).is_err());
     }
 }

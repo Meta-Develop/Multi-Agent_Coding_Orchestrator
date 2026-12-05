@@ -1,14 +1,150 @@
 # Supervised SSH qualification
 
 Status: **not qualified**. The shipped Linux lifecycle client/helper and operator
-trust loader support a bounded **candidate-only** CLI route. Native provider
-admission, network/account capabilities, trusted usage recapture, worktree import,
-and scheduler recovery/accounting are not implemented for this route. It cannot
-publish or accept an assignment. A live two-host qualification remains an owner
+trust loader support a bounded **candidate-only** CLI route, explicit peer
+placement, private Git bundle transfer, isolated coordinator candidate import and
+terminal cleanup. Native provider admission, network/account capabilities,
+trusted native usage recapture and scheduler recovery/accounting remain
+unavailable. It cannot publish or accept an assignment. A live two-host qualification remains an owner
 gate; the deterministic tests contact no SSH host and make no provider calls.
 
 The atomic command SSH client uses a different protocol and is not a source of
 supervised lifecycle receipts. Only its fixed OpenSSH option construction is reused.
+
+## Explicit peer placement
+
+An operator-authored assignment (including a nested Worker) may declare:
+
+```json
+{
+  "runtime": "codex",
+  "role_category": "non_delegating_terminal_worker",
+  "placement": {
+    "peer_id": "reviewed-target",
+    "runtime": "codex",
+    "role_category": "non_delegating_terminal_worker"
+  }
+}
+```
+
+Omitting placement/executor preserves local-first execution. Placement and executor
+are mutually exclusive. The selected peer must have an exact trusted SSH target;
+missing, ambiguous, stale, zero-capacity or runtime/role-ineligible peers refuse
+without another peer or Local fallback. Placement requires explicit matching
+assignment runtime and role category and survives plan normalization.
+
+The corresponding target in the private `--ssh-trust` capability may contain
+`peer_admission`, authored from coordinator-verified observations:
+
+```json
+{
+  "host_key": "ssh-ed25519 REPLACE_WITH_REVIEWED_PUBLIC_KEY",
+  "key_generation": 1,
+  "advertised_at": 1800000000,
+  "expires_at": 1800000030,
+  "effective_capacity": 1,
+  "runtimes": ["codex"],
+  "role_categories": ["non_delegating_terminal_worker"],
+  "qualifications": [{
+    "runtime": "codex",
+    "role_category": "non_delegating_terminal_worker",
+    "qualified_at": 1800000000,
+    "expires_at": 1800003600
+  }]
+}
+```
+
+These timestamps are illustrative and will expire. Admission is a coordinator
+capability, never a peer self-report or plan field. The public key must match the
+single literal host entry in the pinned known-hosts file. Qualification authorizes
+only each exact runtime/role pair. Advertisement age is capped at 30 seconds;
+qualification age at one hour. Revalidation blocks a new launch after expiry;
+an already submitted attempt retains its original custody for reconciliation,
+cancellation, collection and cleanup. Fresh capacity is not a native-runtime or
+provider-admission qualification. Existing explicit SSH targets remain usable
+without peer admission; they retain the same candidate-only acceptance gate.
+
+Explicit peer placement also requires `peer_capacity_probe` on that same trusted
+target, for example:
+
+```json
+{
+  "peer_capacity_probe": {
+    "expected_host_name": "reviewed-host",
+    "remote_disk_path": "/srv/maco",
+    "remote_evidence_file": "/srv/maco-private/capacity-evidence.json"
+  }
+}
+```
+
+The lifecycle client queries the pinned helper immediately before every new
+launch, including after staging. The helper reads local capacity before opening
+any lifecycle lock or creating state. Its evidence file must satisfy the local
+capacity probe's ownership, freshness, activity and qualification checks; omission
+produces zero capacity. A missing probe, unavailable host, stale report, protected
+or busy activity, or mismatched runtime/role pair refuses launch. The frozen
+coordinator qualifications remain required. A refusal after staging discards only
+the exact proven-unlaunched workspace. Reconciliation of an already submitted
+launch preserves its original custody and does not require another probe.
+
+## Repository transfer and candidate import
+
+The existing `supervise run --ssh-trust` route now sends a self-contained v2 Git
+bundle with one deterministic, parentless assignment snapshot commit. It captures
+current tracked regular-file bytes and executable modes, including coordinator
+edits and tracked deletions. It exports no Git history, local configuration, hooks,
+object alternates, credentials or untracked state. Symlinks, gitlinks, reserved
+metadata/credential paths and ambiguous cross-platform paths refuse before launch.
+The bounds are 1 MiB per source file, 1,024 index entries, 16 MiB total source and
+8 MiB bundle; explicit SSH transport limits can tighten these further. A larger
+bundle therefore requires a matching reviewed `max_file_bytes` transport limit.
+
+The helper atomically reserves a fresh mode-0700 assignment directory keyed by
+the immutable stage identity. It initializes an independent ODB, fetches only the
+bundle's pinned assignment ref and materializes validated blob bytes without Git
+checkout hooks or filters. No clone hard links, shared worktrees, ambient remotes
+or network fetch are used. The candidate process can inspect the isolated Git
+metadata read-only; only its workspace/output roots are writable.
+
+Collection returns a bounded binary-capable patch and declared candidate outputs.
+The coordinator uses its **held immutable staging manifest**, rather than rereading
+mutable source or accepting a peer-reported base, to rebuild that patch. It checks
+both sides of every diff against declared collection paths, applies the complete
+patch to the pinned tree, and independently rejects path escapes, metadata edits,
+symlinks, gitlinks, special modes, conflicts and size/count excesses. Binary
+streams are first inflated into fixed-size buffers using the already locked zlib
+dependency; both declared expansion and delta source/result sizes are checked
+before libgit2 applies them. A compressed patch cannot authorize an unbounded
+allocation.
+
+A successful import is published atomically, without replacement, under
+`<json-log-parent>/ssh-candidates/<collection-key>/workspace/`. This is an isolated
+review repository; the supervisor's assignment worktree and index remain unchanged.
+Its private `candidate.json` binds the peer ID, collection/manifest/patch digests,
+pinned snapshot commit and derived candidate tree. Receipt fields contain no raw
+endpoint or IP address. For successful imports, every reentry verifies the receipt
+and worktree against the frozen inputs before cleanup, including after a recorded
+import or cleanup. Missing or drifted imported candidates refuse recovery and are
+never recreated. Rejected imports retain authenticated collection and rejection
+proof for cleanup reconciliation even when no candidate was published.
+Git objects, index, materialized
+files and receipt are flushed before publication. A crash before publication may
+leave a private staging directory; it is never reused as a candidate or mistaken
+for accepted output.
+
+The authenticated collection journal persists before import. Candidate-only
+`candidate_held` and `candidate_rejected` barriers remain distinct from
+`candidate_recaptured`; they grant cleanup only and cannot create native evidence.
+Terminal cleanup runs after durable import or a recorded import refusal. It uses
+inode-bound, no-follow deletion of this assignment's files and keeps bounded
+identity/cleanup tombstones for exact-key recovery. Partial staging failures clean
+only their reserved inode. Prelaunch cancellation can discard a staged workspace;
+the helper refuses discard whenever any launch intent exists, including a lost
+launch reply, and records a tombstone prohibiting subsequent launch. Lost cleanup
+replies remain uncertain and are reconciled with the identical attempt. Unknown
+launch/native cancellation custody always retains the workspace. A collection
+failure also retains remote files until a bounded collection can be persisted;
+it is never treated as successful cleanup.
 
 ## Operator trust
 
@@ -43,7 +179,7 @@ qualification. Example shape (replace all example values with reviewed values):
     "limits": {
       "max_workspace_entries": 1024,
       "max_workspace_bytes": 16777216,
-      "max_file_bytes": 1048576,
+      "max_file_bytes": 8388608,
       "max_stdout_bytes": 1048576,
       "max_stderr_bytes": 65536,
       "max_event_count": 1024,
@@ -174,9 +310,12 @@ The simulated remote helper runs in a separate delegated scope, modeling another
 host rather than escaping transport cleanup accidentally. Five permanent
 `review_` probes cover the independently reproduced trust/deadline defects;
 additional tests cover immutable snapshots and serialization/patch bounds.
-It covers completion, explicit cleanup, cancellation, lost launch/collection
-replies, trust tampering/replacement/permissions, strict host-key arguments,
-plan-only refusal, and candidate persistence before the native import gate.
+It covers completion, bundle/fetch, isolated candidate import with original-source
+preservation, exact-key reentry and cleanup, cancellation, lost launch/collection
+replies, trust tampering/replacement/permissions, strict host-key arguments and
+plan-only refusal. Unit tests also exercise binary patches, deletions, lying path
+lists, traversal/metadata/symlink refusals, private staging, collision preservation,
+safe prelaunch discard and admission expiry across launch reconciliation.
 
 ## Live operator gate (not yet qualified)
 
@@ -196,7 +335,8 @@ systemd-run --user --scope --quiet -p Delegate=yes "$MACO_BIN" supervise run "$S
 ```
 
 The fixture must already be installed and emit bounded candidate data without
-provider access. Completion currently ends at the native import refusal. For
+provider access. Completion imports a review candidate, removes the proven-terminal
+remote workspace, and still ends at the native acceptance refusal. For
 cancellation, use an operator-authored typed request bound to the live assignment:
 
 ```sh
@@ -220,5 +360,16 @@ or accept a candidate. Do not start a replacement run to bypass that refusal.
 Full qualification still requires independent native provider usage/events,
 containment, exact staged-source/session/start identity, one launch across reply
 loss, terminal cancellation custody, durable collection before idempotent import,
-trusted local recapture before cleanup, no surviving owned workload, and proof
-that unrelated workspaces were untouched. No live qualification is claimed.
+trusted native local recapture before acceptance, no surviving owned workload,
+and proof that unrelated workspaces were untouched. Candidate-only cleanup does
+not satisfy that acceptance gate. No live qualification is claimed.
+
+The remaining hard boundary is independent native provider/session/model/effort/
+usage and process-tree/containment evidence bound to the exact staged source and
+launch identity. Remote JSON/events, helper terminal receipts and a successfully
+imported patch do not supply that authority. This route runs in an offline private
+runtime home with no provider credentials/network capabilities; it deliberately
+returns a refusal instead of manufacturing `ExternalAgentRun` evidence or native
+flags. Scheduler/account settlement and general `supervise resume` of an uncertain
+assignment remain separate gates. Restart also requires identical coordinator
+inputs; source drift fails closed rather than recovering a base from peer claims.
