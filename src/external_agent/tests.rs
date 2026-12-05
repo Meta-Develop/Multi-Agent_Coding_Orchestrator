@@ -4099,9 +4099,21 @@ fn managed_child_materialization_profile_exposes_only_primary_authorship_guard()
     assert!(!child
         .join(".agents/scripts/check-human-authorship")
         .exists());
-    let expected = StrictOfflineWorkspaceProfile::read_only(&child)
+    let mut expected = StrictOfflineWorkspaceProfile::read_only(&child)
         .with_writable_artifact_root(boundary.private_git_dir())
         .with_visible_read_only_root(boundary.shared_object_dir());
+    // Exact guard visibility must retain the internal control and account-domain masks.
+    let mut hidden_roots = crate::repository_state::unbound_control_masks()?;
+    hidden_roots.extend([
+        common.join("maco"),
+        common.join("maco/state"),
+        common.join("maco-state-migration-v1"),
+    ]);
+    hidden_roots.sort();
+    hidden_roots.dedup();
+    for root in hidden_roots {
+        expected = expected.with_hidden_root(root);
+    }
     let hook_profile = expected
         .clone()
         .with_visible_read_only_file(common.join("hooks/commit-msg"));

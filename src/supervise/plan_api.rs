@@ -165,6 +165,7 @@ fn validate_run_budget_pre_dispatch(
         &repository,
         super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan),
     )
+    .context("repository state preflight refuses this supervisor plan")
 }
 
 pub(crate) fn supervisor_plan_has_writable_roles(plan: &SupervisorPlan) -> bool {
