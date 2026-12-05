@@ -18,9 +18,10 @@ mod local;
 mod ssh;
 
 pub use ssh::{
-    OpenSshTransport, RemoteExecutionReply, RemoteExecutionRequest, SshConfig, SshConfigInput,
-    SshExecutor, SshTransport, TransportFailure, TransportFailureKind, TransportStage,
-    WorkspaceEntry, WorkspaceEntryKind, WorkspaceManifest,
+    resolve_known_hosts_from_peer_registry, OpenSshTransport, PeerKnownHostsSnapshot,
+    RemoteExecutionReply, RemoteExecutionRequest, SshConfig, SshConfigInput, SshExecutor,
+    SshTransport, TransportFailure, TransportFailureKind, TransportStage, WorkspaceEntry,
+    WorkspaceEntryKind, WorkspaceManifest,
 };
 
 const MAX_OPAQUE_ID_BYTES: usize = 128;
