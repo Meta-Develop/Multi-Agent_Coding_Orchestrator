@@ -47,6 +47,7 @@ pub mod evaluation_fn;
 pub mod evidence_pool;
 pub mod explanation;
 pub mod failure_classifier;
+pub mod fanout_decision;
 pub mod feasibility;
 pub mod features;
 pub mod global_search;
