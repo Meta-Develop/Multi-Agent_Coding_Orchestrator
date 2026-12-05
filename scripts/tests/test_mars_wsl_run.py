@@ -1,0 +1,366 @@
+"""Deterministic offline launcher tests; no real WSL or MARS processes."""
+
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+SPEC = importlib.util.spec_from_file_location(
+    'mars_wsl_run', Path(__file__).resolve().parents[1] / 'mars-wsl-run.py')
+RUN = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(RUN)
+
+
+def version_output(binary='maco', version='0.3.0', revision='a' * 40, state='clean'):
+    return (f'{binary} {version}\npackage_version={version}\n'
+            f'source_revision={revision}\nsource_state={state}')
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        # Catch accidental subprocess calls even when other dependencies are injected.
+        self.process = patch.object(RUN.subprocess, 'run',
+                                    side_effect=AssertionError('Real subprocess refused'))
+        self.process_mock = self.process.start()
+        self.addCleanup(self.process.stop)
+        self.run = Mock(return_value=SimpleNamespace(returncode=0))
+        self.translate = Mock(return_value='/mnt/c/projects/example')
+        self.parity = Mock(return_value=(version_output('mars'), version_output('maco')))
+
+    def cli(self, repo='/srv/projects/example', mode='--execute', arguments=None,
+            extra=(), run=None, translator=None, parity_probe=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ['--distro', 'ExampleLinux', '--repo', repo, mode] + list(extra)
+        argv += ['--'] + (['doctor', '--repo', '.', '--json'] if arguments is None else arguments)
+        code = RUN.main(argv, run=self.run if run is None else run,
+                        translator=self.translate if translator is None else translator,
+                        parity_probe=self.parity if parity_probe is None else parity_probe,
+                        stdout=stdout, stderr=stderr)
+        return code, stdout.getvalue(), [json.loads(line) for line in stderr.getvalue().splitlines()]
+
+    def test_plan_never_calls_runner_translator_or_parity(self):
+        code, output, warnings = self.cli(repo=r'C:\projects\example', mode='--plan')
+        self.assertEqual(code, 0)
+        plan = json.loads(output)
+        self.assertEqual(plan['repo'], '/mnt/c/projects/example')
+        self.assertEqual(plan['translation'], 'unverified_standard_drive_mapping')
+        self.assertIn('unchecked', plan['version_parity'])
+        self.assertEqual(plan['argv'], ['wsl.exe', '--distribution', 'ExampleLinux',
+                                       '--cd', '/mnt/c/projects/example', '--exec',
+                                       'mars', 'doctor', '--repo', '.', '--json'])
+        self.assertEqual(warnings[0]['code'], 'drvfs_9p_repository')
+        self.run.assert_not_called()
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.process_mock.assert_not_called()
+
+    def test_plan_default_dependencies_never_invoke_subprocess(self):
+        output = io.StringIO()
+        self.assertEqual(RUN.main(['--plan', '--distro', 'ExampleLinux', '--repo',
+                                   '/srv/projects/example', '--', 'doctor'], stdout=output), 0)
+        self.process_mock.assert_not_called()
+
+    def test_windows_translation_and_structured_9p_warning(self):
+        code, _, warnings = self.cli(repo=r'C:\projects\example')
+        self.assertEqual(code, 0)
+        self.translate.assert_called_once_with(r'C:\projects\example', 'ExampleLinux', self.run)
+        warning = warnings[0]
+        self.assertEqual(warning['level'], 'warning')
+        self.assertEqual(warning['repo'], '/mnt/c/projects/example')
+        for phrase in ('9p', 'Git', 'Option A', "Option A'"):
+            self.assertIn(phrase, warning['message'])
+        self.assertEqual(self.run.call_args.args[0][4], '/mnt/c/projects/example')
+
+    def test_linux_repo_needs_no_translation_or_9p_warning(self):
+        code, _, warnings = self.cli()
+        self.assertEqual(code, 0)
+        self.translate.assert_not_called()
+        self.assertEqual(warnings, [])
+
+    def test_drive_mount_warning_boundary(self):
+        for repo, warned in (('/mnt/c', True), ('/mnt/Z/example', True),
+                             ('/mnt/wsl/example', False), ('/mnt/cache/example', False)):
+            with self.subTest(repo=repo):
+                code, _, warnings = self.cli(repo=repo, mode='--plan')
+                self.assertEqual(code, 0)
+                self.assertEqual(bool(warnings), warned)
+
+    def test_invalid_repositories_refused_before_any_probe(self):
+        for repo in ('relative', 'C:relative', r'\projects\example',
+                     r'\\server\share\example', '//server/share/example',
+                     r'\\?\C:\example', r'C:\projects\..\other', 'C:/projects/./other',
+                     '/srv/../other', '/srv/./example', '/srv/example\x00',
+                     '/srv/example\n', '/srv/ex\tample', '/srv/example\x7f',
+                     '/srv/example\x85', r'C:\example:stream', r'C:\example.\other'):
+            with self.subTest(repo=repo):
+                code, _, errors = self.cli(repo=repo)
+                self.assertEqual(code, 1)
+                self.assertEqual(errors[0]['level'], 'error')
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_invalid_distros_refused(self):
+        for distro in ('', '-root', '../Example', 'Example Linux', 'Example\nLinux',
+                       'Example;id', 'x' * 129):
+            with self.subTest(distro=distro):
+                output = io.StringIO()
+                self.assertEqual(RUN.main(['--execute', '--distro=' + distro, '--repo',
+                                           '/srv/example', '--', 'doctor'],
+                                          run=self.run, stderr=output), 1)
+        self.run.assert_not_called()
+
+    def test_bad_translator_output_refused(self):
+        for translated in ('relative', '/mnt/c/../other', '//server/share',
+                           '/mnt/c/example\n', r'C:\example'):
+            with self.subTest(translated=translated):
+                self.translate.return_value = translated
+                self.assertEqual(self.cli(repo=r'C:\example')[0], 1)
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_version_match_passes_before_launch(self):
+        events = []
+        self.parity.side_effect = lambda *args: (events.append('parity') or
+                                                (version_output('mars'), version_output('mars')))
+        self.run.side_effect = lambda *args: (events.append('launch') or SimpleNamespace(returncode=0))
+        self.assertEqual(self.cli()[0], 0)
+        self.assertEqual(events, ['parity', 'launch'])
+
+    def test_version_mismatch_fails_closed_including_revision(self):
+        for guest in (version_output(version='0.4.0'), version_output(version='0.3.0+def456')):
+            with self.subTest(guest=guest):
+                self.parity.return_value = (version_output(version='0.3.0+abc123'), guest)
+                code, _, errors = self.cli()
+                self.assertEqual(code, 1)
+                self.assertIn('versions differ', errors[0]['error'])
+        self.run.assert_not_called()
+
+    def test_structured_version_identity_and_matching_launch(self):
+        for native_binary, guest_binary in (('mars', 'mars'), ('maco', 'maco'),
+                                            ('mars', 'maco'), ('maco', 'mars')):
+            with self.subTest(native=native_binary, guest=guest_binary):
+                native = version_output(native_binary)
+                guest = version_output(guest_binary)
+                self.assertEqual(RUN.version_identity(native),
+                                 ('0.3.0', '0.3.0', 'a' * 40, 'clean'))
+                self.parity.return_value = (native, guest)
+                code, _, errors = self.cli()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, [])
+        self.assertEqual(self.run.call_count, 4)
+
+    def test_structured_package_and_revision_mismatches_fail_closed(self):
+        for guest in (version_output(version='0.4.0'),
+                      version_output(revision='b' * 40)):
+            with self.subTest(guest=guest):
+                self.parity.return_value = (version_output(), guest)
+                code, _, errors = self.cli()
+                self.assertEqual(code, 1)
+                self.assertIn('versions differ', errors[0]['error'])
+        self.run.assert_not_called()
+
+    def test_matching_one_line_versions_refused_before_launch(self):
+        self.parity.return_value = ('mars 0.3.0', 'mars 0.3.0')
+        for arguments in (['supervise', 'run'], ['doctor'], ['--version'], ['--help']):
+            for extra in ([], ['--allow-version-mismatch']):
+                with self.subTest(arguments=arguments, extra=extra):
+                    code, output, errors = self.cli(arguments=arguments, extra=extra)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(output, '')
+                    self.assertEqual(errors[0]['level'], 'error')
+                    self.assertIn('restricted to read-only diagnostics' if extra and
+                                  arguments == ['supervise', 'run'] else
+                                  'four-line structured build identity', errors[0]['error'])
+        self.run.assert_not_called()
+        self.process_mock.assert_not_called()
+
+    def test_matching_one_line_probes_never_launch_supervise(self):
+        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='mars 0.3.0\n'),
+                                   SimpleNamespace(returncode=0, stdout='mars 0.3.0\n')])
+        code, output, errors = self.cli(arguments=['supervise', 'run'], run=runner,
+                                        parity_probe=RUN.probe_parity)
+        self.assertEqual(code, 1)
+        self.assertEqual(output, '')
+        self.assertIn('four-line structured build identity', errors[0]['error'])
+        self.assertEqual([call.args[0] for call in runner.call_args_list],
+                         [['mars.exe', '--version'],
+                          ['wsl.exe', '--distribution', 'ExampleLinux', '--exec', 'mars', '--version']])
+        self.process_mock.assert_not_called()
+
+    def test_structured_dirty_or_missing_identity_never_bypassed(self):
+        for invalid in (version_output(state='dirty'), version_output(state='unknown'),
+                        version_output(revision='unknown'), version_output(revision=''),
+                        version_output(revision='A' * 40), 'mars 0.3.0',
+                        version_output().replace('source_revision=' + 'a' * 40 + '\n', '')):
+            for native, guest in ((invalid, version_output()), (version_output(), invalid),
+                                  (invalid, invalid)):
+                for extra in ([], ['--allow-version-mismatch']):
+                    with self.subTest(native=native, guest=guest, extra=extra):
+                        self.parity.return_value = (native, guest)
+                        code, _, errors = self.cli(extra=extra)
+                        self.assertEqual(code, 1)
+                        self.assertEqual(errors[0]['level'], 'error')
+        self.run.assert_not_called()
+
+    def test_malformed_structured_identity_never_bypassed(self):
+        valid = version_output()
+        invalid_outputs = [
+            valid + '\nextra', valid + '\n\n',
+            valid.replace('package_version=0.3.0', 'package_version=0.4.0'),
+            valid.replace('source_revision=' + 'a' * 40, 'source_revision=abc123'),
+            valid.replace('source_state=clean', 'source_state=unexpected'),
+            valid.replace('package_version=', 'unexpected='),
+            '\n'.join(valid.split('\n')[index] for index in (0, 2, 1, 3)),
+        ]
+        invalid_outputs += [valid.replace('package_version', control + 'package_version')
+                            for control in ('\x00', '\t', '\r', '\x1b', '\x7f', '\x85')]
+        for invalid in invalid_outputs:
+            with self.subTest(invalid=invalid):
+                self.parity.return_value = (valid, invalid)
+                self.assertEqual(self.cli(extra=['--allow-version-mismatch'])[0], 1)
+        self.run.assert_not_called()
+
+    def test_explicit_diagnostic_override_warns_and_launches(self):
+        self.parity.return_value = (version_output('mars'), version_output('mars', version='0.4.0'))
+        code, _, warnings = self.cli(extra=['--allow-version-mismatch'])
+        self.assertEqual(code, 0)
+        self.assertEqual(warnings[0]['code'], 'version_mismatch_allowed')
+        self.run.assert_called_once()
+
+    def test_structured_diagnostic_mismatch_override(self):
+        for guest in (version_output(version='0.4.0'), version_output(revision='b' * 40)):
+            with self.subTest(guest=guest):
+                self.parity.return_value = (version_output(), guest)
+                code, _, warnings = self.cli(arguments=['doctor'],
+                                             extra=['--allow-version-mismatch'])
+                self.assertEqual(code, 0)
+                self.assertEqual(warnings[0]['code'], 'version_mismatch_allowed')
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_override_refused_for_supervise_and_non_diagnostics_before_probes(self):
+        for mode in ('--execute', '--plan'):
+            for arguments in (['supervise', 'run'], ['supervise', 'run', '--help'],
+                              ['init'], ['doctor', 'supervise', 'run'],
+                              ['doctor', '--unexpected'], ['--help', 'supervise', 'run'],
+                              ['--version', 'supervise', 'run']):
+                with self.subTest(mode=mode, arguments=arguments):
+                    code, _, errors = self.cli(repo=r'C:\projects\example', mode=mode,
+                                               arguments=arguments,
+                                               extra=['--allow-version-mismatch'])
+                    self.assertEqual(code, 1)
+                    self.assertIn('restricted to read-only diagnostics', errors[0]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_standalone_help_and_version_allow_diagnostic_override(self):
+        self.parity.return_value = (version_output(), version_output(version='0.4.0'))
+        for arguments in (['--help'], ['--version']):
+            with self.subTest(arguments=arguments):
+                code, _, warnings = self.cli(arguments=arguments,
+                                             extra=['--allow-version-mismatch'])
+                self.assertEqual(code, 0)
+                self.assertEqual(warnings[0]['code'], 'version_mismatch_allowed')
+                self.assertEqual(self.run.call_args.args[0][-1:], arguments)
+
+    def test_unknown_or_failed_parity_never_bypassed(self):
+        for invalid in ('', 'unavailable', 'mars 0.3.0\nextra', 'mars 0.3.0\x00'):
+            with self.subTest(invalid=invalid):
+                self.parity.return_value = (version_output('mars'), invalid)
+                self.assertEqual(self.cli(extra=['--allow-version-mismatch'])[0], 1)
+        self.parity.side_effect = subprocess.TimeoutExpired('version', 10)
+        self.assertEqual(self.cli(extra=['--allow-version-mismatch'])[0], 1)
+        self.run.assert_not_called()
+
+    def test_supervise_forwarding_uses_fixed_script_and_positional_values(self):
+        arguments = ['supervise', 'run', '--from-goal', "goals/a 'quoted';$(id).md",
+                     '--repo', '.', '--json', '--label', '']
+        code, _, _ = self.cli(repo="/srv/project's repo;$(id)", arguments=arguments)
+        self.assertEqual(code, 0)
+        command = self.run.call_args.args[0]
+        self.assertEqual(command[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
+        self.assertEqual(command[9:12], ['mars-wsl-run', "/srv/project's repo;$(id)", 'mars'])
+        self.assertEqual(command[12:], arguments)
+        self.assertNotIn('$(id)', RUN.SCOPE_SCRIPT)
+        self.assertIn('Delegate=yes', RUN.SCOPE_SCRIPT)
+        self.assertIn('DBUS_SESSION_BUS_ADDRESS', RUN.SCOPE_SCRIPT)
+        self.assertIn('ordinary non-root', RUN.SCOPE_SCRIPT)
+
+    def test_bad_forwarded_repo_or_controls_refused_before_translation(self):
+        for arguments in ([], ['doctor', '--repo', '/elsewhere'],
+                          ['doctor', '--repo=/elsewhere'], ['doctor', '--repo'],
+                          ['doctor', '--label', 'bad\nvalue']):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(self.cli(repo=r'C:\example', arguments=arguments)[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_executable_overrides_and_invalid_platform_paths(self):
+        extra = ['--windows-mars', r'C:\Program Files\MARS\mars.exe',
+                 '--wsl-mars', '/opt/mars/bin/mars']
+        self.assertEqual(self.cli(extra=extra)[0], 0)
+        self.parity.assert_called_once_with('ExampleLinux', r'C:\Program Files\MARS\mars.exe',
+                                           '/opt/mars/bin/mars', self.run)
+        self.assertEqual(self.run.call_args.args[0][6], '/opt/mars/bin/mars')
+        for flag, value in (('--windows-mars', 'relative.exe'), ('--wsl-mars', '-bad'),
+                            ('--wsl-mars', r'C:\mars.exe'), ('--windows-mars', '/opt/mars')):
+            with self.subTest(flag=flag, value=value):
+                self.assertEqual(self.cli(extra=[flag + '=' + value])[0], 1)
+
+    def test_child_exit_status_preserved(self):
+        self.run.return_value.returncode = 23
+        self.assertEqual(self.cli()[0], 23)
+
+    def test_default_probe_sequence_and_actual_distro_translation(self):
+        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
+                                   SimpleNamespace(returncode=0,
+                                                   stdout=version_output('mars').replace('\n', '\r\n') + '\r\n'),
+                                   SimpleNamespace(returncode=0, stdout=version_output('maco') + '\n'),
+                                   SimpleNamespace(returncode=0)])
+        self.assertEqual(self.cli(repo=r'C:\projects\example', run=runner,
+                                  translator=RUN.translate_windows, parity_probe=RUN.probe_parity)[0], 0)
+        calls = runner.call_args_list
+        self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+                                           '--exec', '/usr/bin/wslpath', '-a', '-u',
+                                           r'C:\projects\example'])
+        self.assertEqual(calls[1].args[0], ['mars.exe', '--version'])
+        self.assertEqual(calls[2].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+                                           '--exec', 'mars', '--version'])
+        self.assertEqual(calls[3].args[0][4], '/mnt/q/custom repo')
+
+    def test_probe_does_not_hide_extra_version_line_endings(self):
+        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=version_output() + '\n\n'),
+                                   SimpleNamespace(returncode=0, stdout=version_output() + '\n')])
+        self.assertEqual(self.cli(run=runner, parity_probe=RUN.probe_parity)[0], 1)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_windows_all_subprocesses_hidden_with_null_stdin(self):
+        self.process_mock.side_effect = [SimpleNamespace(returncode=0, stdout='/mnt/c/example\n'),
+                                         SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
+                                         SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
+                                         SimpleNamespace(returncode=0)]
+        with patch.object(RUN, 'os', SimpleNamespace(name='nt')), \
+                patch.object(RUN.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True):
+            self.assertEqual(self.cli(repo=r'C:\example', run=RUN.command,
+                                      translator=RUN.translate_windows, parity_probe=RUN.probe_parity)[0], 0)
+        self.assertEqual(self.process_mock.call_count, 4)
+        for call in self.process_mock.call_args_list:
+            self.assertEqual(call.kwargs['stdin'], subprocess.DEVNULL)
+            self.assertEqual(call.kwargs['creationflags'], 0x08000000)
+            self.assertFalse(call.kwargs.get('shell', False))
+
+    def test_probe_failure_refuses_launch(self):
+        runner = Mock(return_value=SimpleNamespace(returncode=1, stdout='mars 0.3.0\n'))
+        self.assertEqual(self.cli(run=runner, parity_probe=RUN.probe_parity)[0], 1)
+        self.assertEqual(runner.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
