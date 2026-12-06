@@ -7,8 +7,12 @@ struct RelativeFixture {
 
 impl RelativeFixture {
     fn new() -> Result<Self> {
+        Self::new_named("repository spaces 作業")
+    }
+
+    fn new_named(repo_dir_name: &str) -> Result<Self> {
         let temp = TempDir::new()?;
-        let repo_path = temp.path().join("repository spaces 作業");
+        let repo_path = temp.path().join(repo_dir_name);
         WorktreeManager::init_repository(&repo_path, "main")?;
         let repo = crate::git_repository::open(&repo_path)?;
         commit_readme(&repo)?;
@@ -248,10 +252,11 @@ fn configured_off_volume_root_recovers_relative_links_and_removes_worktree() -> 
 fn configured_supervisor_worktree_root_finalizes_after_bounded_status() -> Result<()> {
     skip_without_containment!(ok);
     let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");
-    let mut fixture = RelativeFixture::new()?;
+    let mut fixture = RelativeFixture::new_named("repository-作業")?;
     let fast = TempDir::new_in("/dev/shm")?;
     let root = SafeRoot::open_existing(fast.path())?;
-    assert!(!existing_paths_share_device(fixture.repo.commondir(), root.path()));
+    let common_objects = fixture.repo.commondir().join("objects");
+    assert!(!existing_paths_share_device(&common_objects, root.path()));
     fixture.manager = fixture.manager.with_supervisor_root(Some(root.clone()));
     let cleanliness = fixture.manager.acquire_repository_cleanliness()?;
     let created = fixture.manager.create_with_repository_cleanliness(
@@ -277,6 +282,31 @@ fn configured_supervisor_worktree_root_finalizes_after_bounded_status() -> Resul
     ];
     expected.sort();
     assert_eq!(remaining, expected);
+
+    let inspected = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = inspected.clone();
+    let clean = bounded_worktree_is_clean_in_runtime(
+        &created.path,
+        MAX_WORKTREE_STATUS_ENTRIES,
+        MAX_WORKTREE_STATUS_OUTPUT_BYTES,
+        WORKTREE_STATUS_TIMEOUT,
+        &SafeRoot::open_existing(&status_root)?,
+        |runtime| {
+            let objects = runtime.path().join("git/objects");
+            WORKTREE_STATUS_TEST_HOOK.with(|hook| {
+                hook.replace(Some(Box::new(move |phase| {
+                    if phase == "after_bounded_git_validation" && !observed.replace(true) {
+                        assert!(fs::symlink_metadata(&objects).expect("private objects").is_dir());
+                        assert!(objects.join("info/alternates").is_file());
+                    }
+                })));
+            });
+            Ok(())
+        },
+    );
+    WORKTREE_STATUS_TEST_HOOK.with(std::cell::RefCell::take);
+    assert!(clean?);
+    assert!(inspected.get(), "bounded Git did not observe the object projection");
     Ok(())
 }
 

@@ -502,7 +502,11 @@ where
         worktree_status_test_checkpoint("after_head_staging");
         ensure_worktree_status_deadline(deadline, "after bounded-status HEAD staging")?;
         timings.enter("object_link", worktree_status_now());
-        if external_context.is_none() {
+        #[cfg(target_os = "linux")]
+        let same_filesystem = existing_paths_share_device(git_root.path(), common_objects.path());
+        #[cfg(not(target_os = "linux"))]
+        let same_filesystem = false;
+        if external_context.is_none() && same_filesystem {
             create_validated_object_link(&git_root, common_objects.path())?;
         } else {
             create_bounded_status_object_alternate(&git_root, common_objects.path())?;

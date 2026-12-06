@@ -166,42 +166,24 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
         .args(["supervise", "run", "--repo"])
         .arg(&repo)
         .arg(&plan)
-        .args([
-            "--run-id",
-            "external-placement",
-            "--runtime",
-            "fake",
-            "--json",
-        ])
+        .args(["--run-id", "external-placement", "--runtime", "fake"])
         .arg("--machine-global-config")
         .arg(config_path)
         .args(["--machine-global-runtime-root-id", "runtime"])
         .env_remove("MACO_SUPERVISE_WORKTREE_ROOT")
         .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        "stdout={stdout} stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let child = fast.path().join("placed-child");
-    assert!(child.join("README.md").is_file());
-    assert!(!repo.join(".maco/worktrees").exists());
-    assert_eq!(
-        Repository::open(&repo)?.worktrees()?.get(0)?,
-        Some("placed-child")
+    assert!(
+        stdout.contains("Merged worktree reap: considered=1 removed=1"),
+        "{stdout}"
     );
-    run_success_json(&[
-        "worktree",
-        "remove",
-        "placed-child",
-        "--repo",
-        path_str(&repo)?,
-        "--force",
-        "--delete-branch",
-        "--json",
-    ])?;
-    assert!(!child.exists());
+    assert!(!fast.path().join("placed-child").exists());
+    assert!(!repo.join(".maco/worktrees").exists());
     assert!(Repository::open(&repo)?.worktrees()?.is_empty());
     Ok(())
 }
