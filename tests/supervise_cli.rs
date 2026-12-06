@@ -35,6 +35,36 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[cfg(target_os = "linux")]
+fn off_volume_tempdir(reference: &Path) -> Result<Option<TempDir>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let reference_device = fs::metadata(reference)?.dev();
+    let candidates = [
+        Some(PathBuf::from("/var/tmp")),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/tmp")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(candidate) = candidate.canonicalize() else {
+            continue;
+        };
+        if candidate.starts_with("/dev") {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.dev() == reference_device {
+            continue;
+        }
+        if let Ok(temp) = TempDir::new_in(&candidate) {
+            return Ok(Some(temp));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Result<()> {
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
@@ -43,7 +73,13 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
     let repo = create_committed_repo(temp.path())?;
     let plan = temp.path().join("placement-plan.json");
     write_simple_plan(&plan, "placed-child")?;
-    let fast = TempDir::new_in("/dev/shm")?;
+    let Some(fast) = off_volume_tempdir(&repo)? else {
+        eprintln!(
+            "skipping configured_worktree_root_plan_preflights_default_and_explicit_config: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
     assert_ne!(fs::metadata(&repo)?.dev(), fs::metadata(fast.path())?.dev());
     let xdg = temp.path().join("config");
     fs::create_dir_all(xdg.join("maco"))?;
@@ -154,7 +190,13 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
 
     let temp = TempDir::new()?;
     let repo = create_committed_repo(temp.path())?;
-    let fast = TempDir::new_in("/dev/shm")?;
+    let Some(fast) = off_volume_tempdir(&repo)? else {
+        eprintln!(
+            "skipping configured_off_volume_worktree_root_supervise_run_and_remove: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
     assert_ne!(fs::metadata(&repo)?.dev(), fs::metadata(fast.path())?.dev());
     let plan = temp.path().join("placement-plan.json");
     write_simple_plan(&plan, "placed-child")?;

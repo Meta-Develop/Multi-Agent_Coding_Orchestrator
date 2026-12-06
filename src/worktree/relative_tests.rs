@@ -210,12 +210,45 @@ fn relative_recovery_completes_all_post_rename_crash_windows() -> Result<()> {
     Ok(())
 }
 
+fn off_volume_tempdir(reference: &Path) -> Result<Option<TempDir>> {
+    let reference_device = fs::metadata(reference)?.dev();
+    let candidates = [
+        Some(PathBuf::from("/var/tmp")),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/tmp")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(candidate) = candidate.canonicalize() else {
+            continue;
+        };
+        if candidate.starts_with("/dev") {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.dev() == reference_device {
+            continue;
+        }
+        if let Ok(temp) = TempDir::new_in(&candidate) {
+            return Ok(Some(temp));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn configured_off_volume_root_recovers_relative_links_and_removes_worktree() -> Result<()> {
     let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");
     let mut fixture = RelativeFixture::new()?;
-    let fast = TempDir::new_in("/dev/shm")?;
+    let Some(fast) = off_volume_tempdir(fixture.repo.commondir())? else {
+        eprintln!(
+            "skipping configured_off_volume_root_recovers_relative_links_and_removes_worktree: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
     let root = SafeRoot::open_existing(fast.path())?;
     let common = SafeRoot::open_existing(fixture.repo.commondir())?;
     assert_ne!(common.identity().device, root.identity().device);
@@ -253,9 +286,15 @@ fn configured_supervisor_worktree_root_finalizes_after_bounded_status() -> Resul
     skip_without_containment!(ok);
     let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");
     let mut fixture = RelativeFixture::new_named("repository-作業")?;
-    let fast = TempDir::new_in("/dev/shm")?;
-    let root = SafeRoot::open_existing(fast.path())?;
     let common_objects = fixture.repo.commondir().join("objects");
+    let Some(fast) = off_volume_tempdir(&common_objects)? else {
+        eprintln!(
+            "skipping configured_supervisor_worktree_root_finalizes_after_bounded_status: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
+    let root = SafeRoot::open_existing(fast.path())?;
     assert!(!existing_paths_share_device(&common_objects, root.path()));
     fixture.manager = fixture.manager.with_supervisor_root(Some(root.clone()));
     let cleanliness = fixture.manager.acquire_repository_cleanliness()?;
