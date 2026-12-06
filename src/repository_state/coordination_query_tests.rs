@@ -33,6 +33,7 @@ impl Fixture {
                 version: 1,
                 state_root: base.join("machine-state"),
                 repository_state_root: Some(root),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })
             .expect("config JSON"),

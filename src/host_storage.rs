@@ -1634,6 +1634,7 @@ mod tests {
                     version: 1,
                     state_root: base.join("machine-state"),
                     repository_state_root: Some(external.clone()),
+                    supervisor_worktree_root: None,
                     roots: Vec::new(),
                 })
                 .unwrap(),
@@ -1739,6 +1740,7 @@ mod tests {
                         version: 1,
                         state_root: base.join("machine-state"),
                         repository_state_root: Some(external),
+                        supervisor_worktree_root: None,
                         roots: Vec::new(),
                     })
                     .unwrap(),

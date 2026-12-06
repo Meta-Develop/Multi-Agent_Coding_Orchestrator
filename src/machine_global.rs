@@ -51,6 +51,9 @@ pub struct MachineGlobalConfig {
     /// Opt-in repository control state; independent of machine-global claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_state_root: Option<PathBuf>,
+    /// Existing directory for supervised child worktrees, separate from control state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_worktree_root: Option<PathBuf>,
     pub roots: Vec<DeclaredGlobalRootConfig>,
 }
 
@@ -61,6 +64,7 @@ pub struct RepositoryStateSelection {
     config_path: PathBuf,
     content_binding: (String, FileIdentity),
     root: Option<PathBuf>,
+    supervisor_worktree_root: Option<PathBuf>,
     #[cfg(test)]
     registry_override: Option<PathBuf>,
 }
@@ -98,6 +102,7 @@ impl RepositoryStateSelection {
             config_path: path.to_path_buf(),
             content_binding,
             root: config.repository_state_root,
+            supervisor_worktree_root: config.supervisor_worktree_root,
             #[cfg(test)]
             registry_override: None,
         };
@@ -111,6 +116,15 @@ impl RepositoryStateSelection {
 
     pub(crate) fn config_path(&self) -> &Path {
         &self.config_path
+    }
+
+    /// Opens the configured placement without creating or canonicalizing away an alias.
+    pub(crate) fn open_supervisor_worktree_root(&self) -> Result<Option<SafeRoot>> {
+        let Some(path) = &self.supervisor_worktree_root else {
+            return Ok(None);
+        };
+        self.revalidate()?;
+        open_configured_supervisor_worktree_root(path).map(Some)
     }
 
     /// A CLI path selects the registered root, never registers an arbitrary path.
@@ -153,6 +167,15 @@ impl RepositoryStateSelection {
         self.registry_override = Some(path);
         self
     }
+}
+
+pub(crate) fn open_configured_supervisor_worktree_root(path: &Path) -> Result<SafeRoot> {
+    let canonical = require_exact_canonical_directory(path)
+        .context("configured supervisor_worktree_root must be an existing canonical directory")?;
+    let root = SafeRoot::open_existing(canonical)
+        .context("configured supervisor_worktree_root must be a safe directory")?;
+    root.verify()?;
+    Ok(root)
 }
 
 /// Resolve from the OS account database, never from caller-controlled config or
@@ -308,6 +331,9 @@ pub(crate) fn repository_state_selection_for_config(
         let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
         if config.repository_state_root.is_some() {
             bail!("external repository-state binding requires Linux mount and owner validation");
+        }
+        if config.supervisor_worktree_root.is_some() {
+            bail!("configured supervisor_worktree_root requires Linux safe-root verification");
         }
         Ok(None)
     }
@@ -2194,6 +2220,7 @@ mod tests {
             version: CONFIG_VERSION,
             state_root: state_root.to_path_buf(),
             repository_state_root: None,
+            supervisor_worktree_root: None,
             roots: vec![DeclaredGlobalRootConfig {
                 id: "external".to_string(),
                 path: external_root.to_path_buf(),
@@ -2206,6 +2233,64 @@ mod tests {
             serde_json::to_vec_pretty(&config).expect("config json"),
         )
         .expect("write config");
+    }
+
+    #[test]
+    fn configured_supervisor_root_is_optional_and_opened_existing_only() -> Result<()> {
+        let fixture = Fixture::new(&[], 60);
+        let config_path = &fixture.config_path;
+        let selection = RepositoryStateSelection::load(config_path)?;
+        assert!(selection.open_supervisor_worktree_root()?.is_none());
+
+        let mut config: MachineGlobalConfig = serde_json::from_slice(&fs::read(config_path)?)?;
+        let root = fixture.directory("fast");
+        for path in [
+            PathBuf::from("relative"),
+            fixture.external_root.join("missing"),
+            fixture.external_root.join("fast/../fast"),
+            fixture.external_root.join("fast/."),
+            config_path.clone(),
+        ] {
+            config.supervisor_worktree_root = Some(path.clone());
+            fs::write(config_path, serde_json::to_vec(&config)?)?;
+            let selection = RepositoryStateSelection::load(config_path)?;
+            assert!(
+                selection.open_supervisor_worktree_root().is_err(),
+                "accepted invalid path {path:?}"
+            );
+        }
+        assert!(!fixture.external_root.join("missing").exists());
+
+        let alias = fixture.external_root.join("alias");
+        symlink(&root, &alias)?;
+        fs::create_dir(root.join("nested"))?;
+        for path in [alias.clone(), alias.join("nested")] {
+            config.supervisor_worktree_root = Some(path);
+            fs::write(config_path, serde_json::to_vec(&config)?)?;
+            assert!(RepositoryStateSelection::load(config_path)?
+                .open_supervisor_worktree_root()
+                .is_err());
+        }
+
+        config.supervisor_worktree_root = Some(root.clone());
+        fs::write(config_path, serde_json::to_vec(&config)?)?;
+        let selection = RepositoryStateSelection::load(config_path)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777))?;
+        assert!(selection.open_supervisor_worktree_root().is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            selection.open_supervisor_worktree_root()?.unwrap().path(),
+            root
+        );
+        assert!(RepositoryStateSelection::load(&config_path.with_extension("missing")).is_err());
+        let config_alias = config_path.with_extension("alias");
+        symlink(config_path, &config_alias)?;
+        assert!(RepositoryStateSelection::load(&config_alias).is_err());
+
+        config.supervisor_worktree_root = None;
+        fs::write(config_path, serde_json::to_vec(&config)?)?;
+        assert!(selection.open_supervisor_worktree_root().is_err());
+        Ok(())
     }
 
     fn allowed_claim(outcome: GateOutcome<MachineGlobalClaim>) -> MachineGlobalClaim {

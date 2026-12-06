@@ -31,6 +31,7 @@ impl Fixture {
                 version: 1,
                 state_root: base.join("machine-state"),
                 repository_state_root: Some(control),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })
             .expect("configuration JSON"),
@@ -223,6 +224,7 @@ fn managed_worktree_queries_read_migrated_registry_without_recovery() -> Result<
             version: 1,
             state_root: base.join("legacy-machine-state"),
             repository_state_root: None,
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;

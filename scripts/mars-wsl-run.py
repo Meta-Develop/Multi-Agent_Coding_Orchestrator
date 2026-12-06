@@ -198,9 +198,13 @@ def check_arguments(arguments, repo):
                         and operand not in ('.', '..'),
                         'Forwarded --machine-global-runtime-root-id is invalid')
         index += 1
-    require(('--machine-global-config' in authority) ==
-            ('--machine-global-runtime-root-id' in authority),
-            'Forward --machine-global-config and --machine-global-runtime-root-id together')
+    if arguments[:2] == ['supervise', 'plan']:
+        require('--machine-global-runtime-root-id' not in authority,
+                'supervise plan accepts --machine-global-config without a runtime root ID')
+    else:
+        require(('--machine-global-config' in authority) ==
+                ('--machine-global-runtime-root-id' in authority),
+                'Forward --machine-global-config and --machine-global-runtime-root-id together')
 
 
 def diagnostic_command(arguments):

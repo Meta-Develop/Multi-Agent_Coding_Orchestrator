@@ -7469,6 +7469,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     // The CLI pins explicit configuration before dispatch; subsequent APIs and
     // subprocesses recover that authority instead of inventing another domain.
     let selection = crate::repository_state::control_selection(repository.commondir())?;
+    let supervisor_worktree_root = supervisor_worktree_root(&repository, selection.as_ref())?;
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
     crate::repository_state::inspect_supervisor_plan_state(&repository, writable)
         .context("repository state preflight refuses this supervisor plan")?;
@@ -7544,6 +7545,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         worktree_creation,
         runtime_model_catalog,
     )?;
+    let manager = manager.with_supervisor_root(supervisor_worktree_root);
     let _routing_policy_guard = crate::selection::routing_policy::bind_routing_policy(
         plan_metadata.resolved_routing_policy.clone(),
     )?;

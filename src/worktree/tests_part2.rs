@@ -1664,10 +1664,11 @@
             tmpdir: Some(tmpdir.clone()),
             prefer_shared_tmp: true,
         };
-        let first_root = open_bounded_status_runtime_root(&first, &config).expect("first root");
-        let second_root = open_bounded_status_runtime_root(&second, &config).expect("second root");
-        let reopened =
-            open_bounded_status_runtime_root(&first.join("."), &config).expect("same worktree root");
+        let first_root = open_bounded_status_runtime_root(&first, &config, None).expect("first root");
+        let second_root =
+            open_bounded_status_runtime_root(&second, &config, None).expect("second root");
+        let reopened = open_bounded_status_runtime_root(&first.join("."), &config, None)
+            .expect("same worktree root");
         assert_eq!(first_root.path(), reopened.path());
         assert_eq!(first_root.identity(), reopened.identity());
         assert_ne!(first_root.path(), second_root.path());
@@ -1783,8 +1784,10 @@
             tmpdir: None,
             prefer_shared_tmp: true,
         };
-        let first_root = open_bounded_status_runtime_root(&first, &config).expect("first override");
-        let second_root = open_bounded_status_runtime_root(&second, &config).expect("second override");
+        let first_root =
+            open_bounded_status_runtime_root(&first, &config, None).expect("first override");
+        let second_root =
+            open_bounded_status_runtime_root(&second, &config, None).expect("second override");
         assert_eq!(first_root.path(), configured);
         assert_eq!(first_root.identity(), second_root.identity());
         let lock = KernelStateLock::acquire_direct(&first_root, WORKTREE_STATUS_RUNTIME_LOCK)

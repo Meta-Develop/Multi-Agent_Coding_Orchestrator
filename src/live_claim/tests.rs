@@ -234,6 +234,7 @@ fn external_live_mutators_use_authority_and_synchronized_projection() -> Result<
             version: 1,
             state_root: base.join("machine-state"),
             repository_state_root: Some(base.join("control")),
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;

@@ -971,7 +971,7 @@ fn bounded_status_runtime_root_uses_an_explicit_override() {
         tmpdir: Some(temp.path().join("ignored-tmpdir")),
         prefer_shared_tmp: true,
     };
-    let root = open_bounded_status_runtime_root(&repo_path, &config).expect("open override");
+    let root = open_bounded_status_runtime_root(&repo_path, &config, None).expect("open override");
     assert_eq!(root.path(), override_root.as_path());
 }
 
@@ -987,7 +987,8 @@ fn bounded_status_runtime_root_honors_tmpdir_when_shared_tmp_is_enabled() {
         tmpdir: Some(tmpdir.clone()),
         prefer_shared_tmp: true,
     };
-    let root = open_bounded_status_runtime_root(&repo_path, &config).expect("open tmpdir root");
+    let root =
+        open_bounded_status_runtime_root(&repo_path, &config, None).expect("open tmpdir root");
     assert_eq!(
         root.path(),
         tmpdir
@@ -1008,7 +1009,7 @@ fn bounded_status_runtime_root_fails_closed_when_the_explicit_root_is_empty() {
         tmpdir: None,
         prefer_shared_tmp: true,
     };
-    let error = open_bounded_status_runtime_root(&repo_path, &config)
+    let error = open_bounded_status_runtime_root(&repo_path, &config, None)
         .expect_err("empty explicit root must fail closed");
     let message = format!("{error:#}");
     assert!(
@@ -1033,7 +1034,7 @@ fn bounded_status_runtime_root_fails_closed_when_the_explicit_root_is_a_file() {
         tmpdir: None,
         prefer_shared_tmp: true,
     };
-    let error = open_bounded_status_runtime_root(&repo_path, &config)
+    let error = open_bounded_status_runtime_root(&repo_path, &config, None)
         .expect_err("file explicit root must fail closed");
     let message = format!("{error:#}");
     assert!(
@@ -1063,7 +1064,7 @@ fn bounded_status_runtime_root_fails_closed_when_the_explicit_root_crosses_files
         tmpdir: None,
         prefer_shared_tmp: true,
     };
-    let error = open_bounded_status_runtime_root(&repo_path, &config)
+    let error = open_bounded_status_runtime_root(&repo_path, &config, None)
         .expect_err("cross-filesystem explicit root must fail closed");
     let _ = fs::remove_dir_all(&foreign_root);
     let message = format!("{error:#}");
@@ -1094,7 +1095,7 @@ fn bounded_status_runtime_root_skips_an_unusable_tmpdir_and_uses_a_worktree_loca
         tmpdir: Some(foreign_parent.clone()),
         prefer_shared_tmp: true,
     };
-    let root = open_bounded_status_runtime_root(&repo_path, &config)
+    let root = open_bounded_status_runtime_root(&repo_path, &config, None)
         .expect("unusable TMPDIR must fall back to a same-filesystem root");
     assert_eq!(
         existing_path_device(root.path()),
@@ -1114,7 +1115,7 @@ fn bounded_status_runtime_root_skips_an_unusable_tmpdir_and_uses_a_worktree_loca
 fn bounded_status_runtime_root_test_default_stays_isolated_from_shared_tmp() {
     let temp = TempDir::new().expect("tempdir");
     let repo_path = init_bounded_status_runtime_root_repo(&temp);
-    let root = bounded_status_runtime_root(&repo_path).expect("test default root");
+    let root = bounded_status_runtime_root(&repo_path, None).expect("test default root");
     assert!(
         !root
             .path()
@@ -2203,6 +2204,7 @@ fn bounded_status_tolerates_nested_repository_directories_at_depth_and_as_siblin
         MAX_WORKTREE_STATUS_ENTRIES,
         MAX_WORKTREE_STATUS_OUTPUT_BYTES,
         WORKTREE_STATUS_TIMEOUT,
+        None,
     )
     .expect("bounded status with nested repository directories");
     let visible = parse_nul_paths(&records.visible, MAX_WORKTREE_STATUS_ENTRIES)
@@ -2262,6 +2264,7 @@ fn bounded_status_tolerates_nested_repository_gitfiles() {
         MAX_WORKTREE_STATUS_ENTRIES,
         MAX_WORKTREE_STATUS_OUTPUT_BYTES,
         WORKTREE_STATUS_TIMEOUT,
+        None,
     )
     .expect("bounded status with nested repository gitfile");
     let visible = parse_nul_paths(&records.visible, MAX_WORKTREE_STATUS_ENTRIES)
@@ -2321,6 +2324,7 @@ fn bounded_status_accepts_real_gitlink_and_root_gitmodules_as_opaque_paths() {
         MAX_WORKTREE_STATUS_ENTRIES,
         MAX_WORKTREE_STATUS_OUTPUT_BYTES,
         WORKTREE_STATUS_TIMEOUT,
+        None,
     )
     .expect("bounded status with gitlink and root gitmodules");
     let visible = parse_nul_paths(&records.visible, MAX_WORKTREE_STATUS_ENTRIES)
@@ -7601,6 +7605,7 @@ fn confined_linked_commits_keep_guard_protocol_readable_in_both_state_modes() ->
             version: 1,
             state_root: base.join("machine-state"),
             repository_state_root: None,
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         };
         fs::write(&config, serde_json::to_vec(&machine)?)?;
@@ -7737,6 +7742,7 @@ mod external_status_visibility {
                     version: 1,
                     state_root: base.join("machine-state"),
                     repository_state_root: Some(base.join("control")),
+                    supervisor_worktree_root: None,
                     roots: Vec::new(),
                 })
                 .expect("configuration JSON"),
@@ -7920,7 +7926,8 @@ mod external_status_visibility {
             };
             assert!(open_bounded_status_runtime_root(
                 fixture.repository.workdir().expect("worktree"),
-                &config
+                &config,
+                None,
             )
             .is_err());
             assert!(!fixture.temp.path().join("forbidden-fallback").exists());

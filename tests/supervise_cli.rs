@@ -35,6 +35,206 @@ use tempfile::TempDir;
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[cfg(target_os = "linux")]
+fn off_volume_tempdir(reference: &Path) -> Result<Option<TempDir>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let reference_device = fs::metadata(reference)?.dev();
+    let candidates = [
+        Some(PathBuf::from("/var/tmp")),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Some(PathBuf::from("/tmp")),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let Ok(candidate) = candidate.canonicalize() else {
+            continue;
+        };
+        if candidate.starts_with("/dev") {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&candidate) else {
+            continue;
+        };
+        if !metadata.is_dir() || metadata.dev() == reference_device {
+            continue;
+        }
+        if let Ok(temp) = TempDir::new_in(&candidate) {
+            return Ok(Some(temp));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Result<()> {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let temp = TempDir::new()?;
+    let repo = create_committed_repo(temp.path())?;
+    let plan = temp.path().join("placement-plan.json");
+    write_simple_plan(&plan, "placed-child")?;
+    let Some(fast) = off_volume_tempdir(&repo)? else {
+        eprintln!(
+            "skipping configured_worktree_root_plan_preflights_default_and_explicit_config: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
+    assert_ne!(fs::metadata(&repo)?.dev(), fs::metadata(fast.path())?.dev());
+    let xdg = temp.path().join("config");
+    fs::create_dir_all(xdg.join("maco"))?;
+    let config_path = xdg.join("maco/machine-global.json");
+    let base_config: Value =
+        serde_json::from_slice(&fs::read(write_test_machine_global_config(&repo)?)?)?;
+    let plan_command = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["supervise", "plan", "--json", "--repo"])
+            .arg(&repo)
+            .arg(&plan)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env_remove("MACO_MACHINE_GLOBAL_CONFIG")
+            .env_remove("MACO_SUPERVISE_WORKTREE_ROOT");
+        command
+    };
+    let legacy = plan_command().output()?;
+    assert!(legacy.status.success(), "{:?}", legacy);
+    let mut config = base_config;
+    config["supervisor_worktree_root"] = serde_json::json!(fast.path());
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    for explicit in [false, true] {
+        let mut command = plan_command();
+        if explicit {
+            command.arg("--machine-global-config").arg(&config_path);
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(output.stdout, legacy.stdout);
+    }
+    assert_eq!(fs::read_dir(fast.path())?.count(), 0);
+    assert!(!repo.join(".maco/worktrees").exists());
+    let output = plan_command()
+        .env("MACO_SUPERVISE_WORKTREE_ROOT", fast.path())
+        .output()?;
+    assert_eq!(output.stdout, legacy.stdout);
+    assert!(output.status.success(), "{:?}", output);
+    let output = plan_command()
+        .env("MACO_SUPERVISE_WORKTREE_ROOT", "")
+        .output()?;
+    assert!(!output.status.success(), "{:?}", output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid MACO_SUPERVISE_WORKTREE_ROOT")
+    );
+    let output = plan_command()
+        .arg("--worktree-root")
+        .arg(fast.path())
+        .env("MACO_SUPERVISE_WORKTREE_ROOT", "")
+        .output()?;
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(output.stdout, legacy.stdout);
+
+    let missing = temp.path().join("missing");
+    let alias = temp.path().join("worktree-alias");
+    symlink(fast.path(), &alias)?;
+    let writable = temp.path().join("world-writable");
+    fs::create_dir(&writable)?;
+    fs::set_permissions(&writable, fs::Permissions::from_mode(0o777))?;
+    for root in [
+        missing.clone(),
+        alias,
+        writable,
+        fast.path().join("."),
+        repo.clone(),
+    ] {
+        config["supervisor_worktree_root"] = serde_json::json!(root);
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        let output = plan_command().output()?;
+        assert!(!output.status.success(), "{:?}", output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("supervisor_worktree_root"));
+        let output = Command::new(BIN)
+            .args(["supervise", "run", "--repo"])
+            .arg(&repo)
+            .arg(&plan)
+            .args(["--run-id", "bad-placement", "--runtime", "fake"])
+            .arg("--machine-global-config")
+            .arg(&config_path)
+            .args(["--machine-global-runtime-root-id", "runtime"])
+            .env_remove("MACO_SUPERVISE_WORKTREE_ROOT")
+            .output()?;
+        assert!(!output.status.success(), "{:?}", output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("supervisor_worktree_root"));
+    }
+    assert!(!missing.exists());
+    assert!(!repo.join(".maco/o2/runs/bad-placement").exists());
+    let config_alias = temp.path().join("config-alias.json");
+    symlink(&config_path, &config_alias)?;
+    for invalid_config in [config_alias, temp.path().join("absent-config.json")] {
+        let output = plan_command()
+            .arg("--machine-global-config")
+            .arg(invalid_config)
+            .output()?;
+        assert!(!output.status.success(), "{:?}", output);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("machine-global config path"));
+    }
+    fs::write(&config_path, b"{")?;
+    let output = plan_command().output()?;
+    assert!(!output.status.success(), "{:?}", output);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> {
+    support::require_containment!("configured_off_volume_worktree_root_supervise_run_and_remove");
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new()?;
+    let repo = create_committed_repo(temp.path())?;
+    let Some(fast) = off_volume_tempdir(&repo)? else {
+        eprintln!(
+            "skipping configured_off_volume_worktree_root_supervise_run_and_remove: \
+             no non-/dev off-volume temp root available"
+        );
+        return Ok(());
+    };
+    assert_ne!(fs::metadata(&repo)?.dev(), fs::metadata(fast.path())?.dev());
+    let plan = temp.path().join("placement-plan.json");
+    write_simple_plan(&plan, "placed-child")?;
+    let config_path = write_test_machine_global_config(&repo)?;
+    let mut config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
+    config["supervisor_worktree_root"] = serde_json::json!(fast.path());
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let output = Command::new(BIN)
+        .args(["supervise", "run", "--repo"])
+        .arg(&repo)
+        .arg(&plan)
+        .args(["--run-id", "external-placement", "--runtime", "fake"])
+        .arg("--machine-global-config")
+        .arg(config_path)
+        .args(["--machine-global-runtime-root-id", "runtime"])
+        .env_remove("MACO_SUPERVISE_WORKTREE_ROOT")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("Merged worktree reap: considered=1 removed=1"),
+        "{stdout}"
+    );
+    assert!(
+        fast.path().join(".cargo/config.toml").is_file(),
+        "expected lane build configuration in the configured root: {stdout}"
+    );
+    assert!(!fast.path().join("placed-child").exists());
+    assert!(!repo.join(".maco/worktrees").exists());
+    assert!(Repository::open(&repo)?.worktrees()?.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn explicit_mixed_runtime_binding_errors_never_reserve_or_launch() -> Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};

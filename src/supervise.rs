@@ -75,7 +75,7 @@ use crate::{
         REVIEW_LENS_REQUEST_LIMIT_BYTES,
     },
     runtime_adapter::RuntimeId,
-    safe_state::BoundedRegularReader,
+    safe_state::{BoundedRegularReader, SafeRoot},
     secure_output::SecureOutputRoot,
     semantic_coord::{SemanticIntent, SemanticIntentRequest, SemanticIntentStore},
     supervise_budget::{
@@ -760,6 +760,63 @@ pub struct SupervisorRunOptions {
     /// config/root pair and so simulation-only tests can exercise preparation
     /// without claiming that they performed a host cleanup.
     pub machine_global_retention: Option<crate::machine_global::MachineGlobalRetentionBinding>,
+}
+
+// Keep the CLI's placement decision through the cascade. The scheduler copies
+// the held root into its WorktreeManager before starting assignment threads.
+#[derive(Clone)]
+struct SupervisorWorktreeRoot {
+    common_dir: PathBuf,
+    root: Option<SafeRoot>,
+}
+
+thread_local! {
+    static SUPERVISOR_WORKTREE_ROOT: RefCell<Option<SupervisorWorktreeRoot>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct SupervisorWorktreeRootGuard {
+    previous: Option<SupervisorWorktreeRoot>,
+    thread_affine: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for SupervisorWorktreeRootGuard {
+    fn drop(&mut self) {
+        SUPERVISOR_WORKTREE_ROOT.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+pub(crate) fn bind_supervisor_worktree_root(
+    repository: &Repository,
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    explicit: Option<&Path>,
+) -> Result<SupervisorWorktreeRootGuard> {
+    let binding = SupervisorWorktreeRoot {
+        common_dir: repository.commondir().to_path_buf(),
+        root: WorktreeManager::resolve_supervisor_root(repository, selection, explicit)?,
+    };
+    Ok(SupervisorWorktreeRootGuard {
+        previous: SUPERVISOR_WORKTREE_ROOT.with(|slot| slot.replace(Some(binding))),
+        thread_affine: std::marker::PhantomData,
+    })
+}
+
+fn supervisor_worktree_root(
+    repository: &Repository,
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+) -> Result<Option<SafeRoot>> {
+    match SUPERVISOR_WORKTREE_ROOT.with(|slot| slot.borrow().clone()) {
+        Some(binding) => {
+            if binding.common_dir != repository.commondir() {
+                bail!("supervisor worktree placement belongs to a different repository");
+            }
+            if let Some(root) = &binding.root {
+                root.verify()?;
+            }
+            Ok(binding.root)
+        }
+        None => WorktreeManager::resolve_supervisor_root(repository, selection, None),
+    }
 }
 
 /// Captures the exact Verified-runtime whole-primary integrity digest used by

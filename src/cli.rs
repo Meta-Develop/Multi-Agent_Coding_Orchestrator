@@ -805,6 +805,7 @@ mod repository_state_admission_tests {
                 version: 1,
                 state_root: durable.path().to_path_buf(),
                 repository_state_root: Some(control.path().to_path_buf()),
+                supervisor_worktree_root: None,
                 roots: vec![DeclaredGlobalRootConfig {
                     id: "runtime".to_string(),
                     path: runtime.path().to_path_buf(),
@@ -1157,6 +1158,7 @@ mod repository_state_admission_tests {
                 version: 1,
                 state_root: config.with_file_name("global"),
                 repository_state_root: Some(state.clone()),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })?,
         )?;
@@ -2168,6 +2170,8 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 from_goal,
                 repo,
                 objective_profile,
+                machine_global_config,
+                worktree_root,
                 json,
             } = args;
             let (checked_plan, mut plan) = match (task_file, from_goal) {
@@ -2196,6 +2200,24 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 Ok(root) => root,
                 Err(error) => return emit_supervisor_plan_error(error, json),
             };
+            let check_worktree_root = || -> Result<()> {
+                let selection = match machine_global_config.as_deref() {
+                    Some(path) => {
+                        crate::machine_global::repository_state_selection_for_config(path)?
+                    }
+                    None => crate::machine_global::default_repository_state_selection()?,
+                };
+                let repository = crate::git_repository::open(&discovered)?;
+                WorktreeManager::resolve_supervisor_root(
+                    &repository,
+                    selection.as_ref(),
+                    worktree_root.as_deref(),
+                )?;
+                Ok(())
+            };
+            if let Err(error) = check_worktree_root() {
+                return emit_supervisor_plan_error(error, json);
+            }
             if let Err(error) = supervise::refuse_writable_plan_static_repository_conditions(
                 &checked_plan,
                 &discovered,
@@ -2248,6 +2270,11 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
             )?;
             require_repository_state_selection(selection.as_ref(), state_dir)?;
             let repository = crate::git_repository::open(&discovered_repo)?;
+            let _worktree_root = supervise::bind_supervisor_worktree_root(
+                &repository,
+                selection.as_ref(),
+                args.worktree_root.as_deref(),
+            )?;
             let validated_run_id = args.run_id.as_deref().map(RunId::new).transpose()?;
             let quota_config = args.quota_config.clone();
             let prior_data = args.prior_data.clone();
@@ -2861,6 +2888,12 @@ struct PlanSuperviseArgs {
     /// Named objective profile requested in the emitted supervisor plan.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
+    /// Reviewed machine-global config for worktree placement preflight, without a runtime root ID.
+    #[arg(long, env = "MACO_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
+    machine_global_config: Option<PathBuf>,
+    /// Existing canonical directory for managed child worktrees.
+    #[arg(long, value_name = "DIR")]
+    worktree_root: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -3157,6 +3190,9 @@ fn validate_supervise_only_runtime(
 
 #[derive(Debug, Args)]
 struct RunSuperviseArgs {
+    /// Existing canonical directory for managed child worktrees.
+    #[arg(long, value_name = "DIR")]
+    worktree_root: Option<PathBuf>,
     /// Explicit owner-private shared allowance authority/routes JSON (Unix).
     /// Dispatch units are allowance units, never tokens; omission keeps local admission.
     #[arg(long, value_name = "FILE")]
@@ -7241,6 +7277,7 @@ mod cli_integration_tests {
             version: 1,
             state_root: PathBuf::from("/state"),
             repository_state_root: None,
+            supervisor_worktree_root: None,
             roots: roots
                 .iter()
                 .map(

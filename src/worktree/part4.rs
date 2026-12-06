@@ -3,6 +3,7 @@ fn bounded_worktree_records(
     max_entries: usize,
     max_output_bytes: usize,
     timeout: Duration,
+    staging_root: Option<&Path>,
 ) -> Result<BoundedWorktreeRecords> {
     bounded_worktree_records_mode(
         path,
@@ -12,6 +13,7 @@ fn bounded_worktree_records(
         false,
         BoundedGitIsolation::Verified,
         false,
+        staging_root,
     )
 }
 
@@ -29,6 +31,7 @@ fn bounded_worktree_records_trusted(
         false,
         BoundedGitIsolation::Trusted,
         false,
+        None,
     )
 }
 
@@ -49,6 +52,7 @@ fn bounded_worktree_records_trusted_allowing_unreadable(
         false,
         BoundedGitIsolation::Trusted,
         true,
+        None,
     )
 }
 
@@ -97,9 +101,11 @@ fn bounded_worktree_records_with_ignored_isolation(
         true,
         isolation,
         false,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bounded_worktree_records_mode(
     path: &Path,
     max_entries: usize,
@@ -108,6 +114,7 @@ fn bounded_worktree_records_mode(
     collect_ignored: bool,
     isolation: BoundedGitIsolation,
     allow_unreadable_directories: bool,
+    staging_root: Option<&Path>,
 ) -> Result<BoundedWorktreeRecords> {
     let (_process_lock, deadline, process_queue_wait) =
         enter_bounded_status_process_scope(path, timeout)?;
@@ -120,7 +127,7 @@ fn bounded_worktree_records_mode(
     );
     let result = (|| {
         ensure_worktree_status_deadline(deadline, "before bounded-status runtime-root setup")?;
-        let state_root = bounded_status_runtime_root(path)?;
+        let state_root = bounded_status_runtime_root(path, staging_root)?;
         ensure_worktree_status_deadline(deadline, "after bounded-status runtime-root setup")?;
         let mut records = bounded_worktree_status_in_runtime_until_timed(
             path,
@@ -495,7 +502,11 @@ where
         worktree_status_test_checkpoint("after_head_staging");
         ensure_worktree_status_deadline(deadline, "after bounded-status HEAD staging")?;
         timings.enter("object_link", worktree_status_now());
-        if external_context.is_none() {
+        #[cfg(target_os = "linux")]
+        let same_filesystem = existing_paths_share_device(git_root.path(), common_objects.path());
+        #[cfg(not(target_os = "linux"))]
+        let same_filesystem = false;
+        if external_context.is_none() && same_filesystem {
             create_validated_object_link(&git_root, common_objects.path())?;
         } else {
             create_bounded_status_object_alternate(&git_root, common_objects.path())?;
@@ -1829,7 +1840,7 @@ impl BoundedStatusRuntimeRootConfig {
         }
     }
 
-    fn candidate_paths(&self, worktree: &Path) -> Result<Vec<PathBuf>> {
+    fn candidate_paths(&self, worktree: &Path, staging_root: Option<&Path>) -> Result<Vec<PathBuf>> {
         if let Some(path) = &self.explicit_root {
             return Ok(vec![require_configured_bounded_status_runtime_root(
                 path,
@@ -1861,7 +1872,7 @@ impl BoundedStatusRuntimeRootConfig {
         }
         push_unique_path(
             &mut candidates,
-            worktree_local_bounded_status_runtime_root(worktree)?,
+            worktree_local_bounded_status_runtime_root(worktree, staging_root)?,
         );
         Ok(candidates)
     }
@@ -1919,15 +1930,45 @@ fn existing_paths_share_device(left: &Path, right: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn worktree_local_bounded_status_runtime_root(worktree: &Path) -> Result<PathBuf> {
+fn worktree_local_bounded_status_runtime_root(
+    worktree: &Path,
+    staging_root: Option<&Path>,
+) -> Result<PathBuf> {
     let repository = crate::git_repository::open(worktree).with_context(|| {
         format!(
             "failed to open bounded-status repository {} while placing a same-filesystem runtime root",
             worktree.display()
         )
     })?;
-    let anchor = bounded_status_runtime_anchor(worktree, repository.commondir())?;
-    let binding = stable_checksum(worktree.as_os_str().as_bytes());
+    let common = repository.commondir();
+    // Use the published location to keep the stage empty after the checkout
+    // moves and to reuse the local status cache across publication.
+    let published_path;
+    let location = if let Some(staging_root) = staging_root {
+        if worktree.parent() != Some(staging_root) {
+            bail!("bounded-status worktree is not inside its staging root");
+        }
+        published_path = staging_root
+            .parent()
+            .context("bounded-status staging root has no parent")?
+            .join(worktree.file_name().context("staged worktree has no name")?);
+        published_path.as_path()
+    } else {
+        worktree
+    };
+    // A linked worktree can live on a separate mount from its Git metadata.
+    // Keep the status runtime beside that worktree so its private worktree
+    // alias still resolves within the same filesystem.
+    let anchor = if existing_paths_share_device(worktree, common) {
+        bounded_status_runtime_anchor(location, common)?
+    } else {
+        location
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| ancestor.to_str().is_some() && existing_paths_share_device(worktree, ancestor))
+            .context("off-volume worktree has no UTF-8 same-filesystem ancestor for its private status alias")?
+    };
+    let binding = stable_checksum(location.as_os_str().as_bytes());
     let directory_name = if cfg!(test) {
         format!(".maco-test-worktree-status-{binding}")
     } else {
@@ -2016,6 +2057,7 @@ fn open_usable_bounded_status_runtime_root(worktree: &Path, path: &Path) -> Resu
 fn open_bounded_status_runtime_root(
     worktree: &Path,
     config: &BoundedStatusRuntimeRootConfig,
+    staging_root: Option<&Path>,
 ) -> Result<SafeRoot> {
     if let Some(context) = bounded_status_external_context(worktree)? {
         if config.explicit_root.is_some() {
@@ -2023,7 +2065,7 @@ fn open_bounded_status_runtime_root(
         }
         return external_bounded_status_runtime_root(&context);
     }
-    let candidates = config.candidate_paths(worktree)?;
+    let candidates = config.candidate_paths(worktree, staging_root)?;
     let explicit = config.explicit_root.is_some();
     let mut last_error: Option<anyhow::Error> = None;
     for path in &candidates {
@@ -2052,12 +2094,16 @@ fn open_bounded_status_runtime_root(
 }
 
 #[cfg(target_os = "linux")]
-fn bounded_status_runtime_root(worktree: &Path) -> Result<SafeRoot> {
-    open_bounded_status_runtime_root(worktree, &BoundedStatusRuntimeRootConfig::from_env())
+fn bounded_status_runtime_root(worktree: &Path, staging_root: Option<&Path>) -> Result<SafeRoot> {
+    open_bounded_status_runtime_root(
+        worktree,
+        &BoundedStatusRuntimeRootConfig::from_env(),
+        staging_root,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bounded_status_runtime_root(_worktree: &Path) -> Result<SafeRoot> {
+fn bounded_status_runtime_root(_worktree: &Path, _staging_root: Option<&Path>) -> Result<SafeRoot> {
     bail!("bounded worktree status requires the verified Linux containment boundary")
 }
 

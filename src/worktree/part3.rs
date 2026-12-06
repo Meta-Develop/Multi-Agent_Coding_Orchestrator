@@ -1456,7 +1456,7 @@ impl<'a> CreateRegistryContext<'a> {
         require_scan_branch_target(&scan)?;
         self.verify_registry(store)?;
         let Some(lease) = self.lease_identity() else {
-            verify_worktree_clean_at(&scan.path, &scan.branch, scan.oid, cleanliness)?;
+            verify_worktree_clean_at(&scan.path, &scan.branch, scan.oid, cleanliness, None)?;
             return Ok(branch_guard);
         };
         self.with_locked_registry(|lock, registry| {
@@ -1489,7 +1489,7 @@ impl<'a> CreateRegistryContext<'a> {
         drop(stale_registry);
         drop(lock);
         fire_create_cleanliness_gap_hook(scan.phase);
-        verify_worktree_clean_at(&scan.path, &scan.branch, scan.oid, cleanliness)?;
+        verify_worktree_clean_at(&scan.path, &scan.branch, scan.oid, cleanliness, None)?;
         drop(branch_guard);
         let lock = store.lock()?;
         let registry = store.load(&lock)?;
@@ -2611,6 +2611,7 @@ fn recover_create_operation_in(
             &operation.branch,
             expected_branch_oid,
             cleanliness,
+            Some(staging_root.path()),
         )?;
         let staged = staging_root.bind_existing_managed_direct_child_directory(&operation.name)?;
         let staged_metadata = capture_staged_worktree_metadata(
@@ -3086,6 +3087,7 @@ fn verify_worktree_clean_at(
     branch: &str,
     expected: Oid,
     cleanliness: CreationCleanliness<'_>,
+    staging_root: Option<&Path>,
 ) -> Result<()> {
     let worktree_repo = crate::git_repository::open(path)
         .with_context(|| format!("failed to open created worktree {}", path.display()))?;
@@ -3112,7 +3114,7 @@ fn verify_worktree_clean_at(
     };
     verify_head()?;
     cleanliness
-        .require_clean_related_worktree(path)
+        .require_clean_related_worktree(path, staging_root)
         .context("created worktree is not clean at its persisted branch OID")?;
 
     let mut index = worktree_repo
@@ -5578,11 +5580,11 @@ impl RepositoryCleanlinessCapability {
         let binding = RepositoryBindingGuard::bind(&repository.repository_workdir)
             .context("failed to rebind managed repository cleanliness capability")?;
         self.verify_primary_association(repository, &binding)?;
-        require_bound_repository_clean(&binding, "primary repository")?;
+        require_bound_repository_clean(&binding, "primary repository", None)?;
         self.verify_primary_association(repository, &binding)
     }
 
-    fn require_clean_related_worktree(&self, path: &Path) -> Result<()> {
+    fn require_clean_related_worktree(&self, path: &Path, staging_root: Option<&Path>) -> Result<()> {
         let primary = RepositoryBindingGuard::bind(&self.repository.repository_workdir)
             .context("failed to rebind managed repository cleanliness capability")?;
         self.verify_primary_association(&self.repository, &primary)?;
@@ -5595,7 +5597,7 @@ impl RepositoryCleanlinessCapability {
                 "created managed worktree does not belong to the repository cleanliness capability"
             );
         }
-        require_bound_repository_clean(&worktree, "created managed worktree")?;
+        require_bound_repository_clean(&worktree, "created managed worktree", staging_root)?;
         primary.verify()?;
         self.verify_primary_association(&self.repository, &primary)
     }
@@ -5629,9 +5631,11 @@ impl CreationCleanliness<'_> {
         }
     }
 
-    fn require_clean_related_worktree(&self, path: &Path) -> Result<()> {
+    fn require_clean_related_worktree(&self, path: &Path, staging_root: Option<&Path>) -> Result<()> {
         match self {
-            Self::Bound(cleanliness) => cleanliness.require_clean_related_worktree(path),
+            Self::Bound(cleanliness) => {
+                cleanliness.require_clean_related_worktree(path, staging_root)
+            }
             Self::NonpublishableSimulation => Ok(()),
             #[cfg(test)]
             Self::TestOnly => Ok(()),
@@ -5639,12 +5643,17 @@ impl CreationCleanliness<'_> {
     }
 }
 
-fn require_bound_repository_clean(binding: &RepositoryBindingGuard, label: &str) -> Result<()> {
-    let dirty = bounded_repository_status_paths_bound(
+fn require_bound_repository_clean(
+    binding: &RepositoryBindingGuard,
+    label: &str,
+    staging_root: Option<&Path>,
+) -> Result<()> {
+    let (dirty, _, _) = bounded_repository_status_paths_bound_for_checkout(
         binding,
         MAX_WORKTREE_STATUS_ENTRIES,
         MAX_WORKTREE_STATUS_OUTPUT_BYTES,
         WORKTREE_GC_STATUS_TIMEOUT,
+        staging_root,
     )?;
     if !dirty.is_empty() {
         bail!("{label} is dirty; managed worktree creation requires clean repository state");
@@ -5660,7 +5669,7 @@ fn bounded_worktree_is_clean(
     timeout: Duration,
 ) -> Result<bool> {
     Ok(
-        bounded_worktree_records(path, max_entries, max_output_bytes, timeout)?
+        bounded_worktree_records(path, max_entries, max_output_bytes, timeout, None)?
             .status
             .is_empty(),
     )
@@ -5773,9 +5782,30 @@ pub(crate) fn bounded_repository_status_paths_bound_with_process_wait(
     max_output_bytes: usize,
     timeout: Duration,
 ) -> Result<(BoundedStatusPathRecords, Duration, Duration)> {
+    bounded_repository_status_paths_bound_for_checkout(
+        binding,
+        max_entries,
+        max_output_bytes,
+        timeout,
+        None,
+    )
+}
+
+fn bounded_repository_status_paths_bound_for_checkout(
+    binding: &RepositoryBindingGuard,
+    max_entries: usize,
+    max_output_bytes: usize,
+    timeout: Duration,
+    staging_root: Option<&Path>,
+) -> Result<(BoundedStatusPathRecords, Duration, Duration)> {
     binding.verify()?;
-    let records =
-        bounded_worktree_records(binding.worktree(), max_entries, max_output_bytes, timeout)?;
+    let records = bounded_worktree_records(
+        binding.worktree(),
+        max_entries,
+        max_output_bytes,
+        timeout,
+        staging_root,
+    )?;
     binding.verify()?;
     Ok((
         parse_porcelain_v1_z(&records.status, max_entries)?,

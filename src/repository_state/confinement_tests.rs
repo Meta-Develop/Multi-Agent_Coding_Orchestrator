@@ -28,6 +28,7 @@ impl Fixture {
                 version: 1,
                 state_root: base.join("machine-state"),
                 repository_state_root: Some(control.path().to_path_buf()),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })?,
         )?;
@@ -74,6 +75,7 @@ fn absent_account_registry_does_not_hide_a_repository_under_home() -> Result<()>
                     version: 1,
                     state_root: fixture.base.join("machine-state"),
                     repository_state_root: None,
+                    supervisor_worktree_root: None,
                     roots: Vec::new(),
                 })?,
             )?;
@@ -326,6 +328,7 @@ fn masks_cover_sibling_namespaces_and_other_registered_roots() -> Result<()> {
                 version: 1,
                 state_root: fixture.base.join("other-machine-state"),
                 repository_state_root: Some(other_root.path().to_path_buf()),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })?,
         )?;
