@@ -36,6 +36,7 @@ impl Fixture {
                 version: 1,
                 state_root: base.join("machine-state"),
                 repository_state_root: external.then_some(control),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })
             .expect("configuration JSON"),
@@ -948,6 +949,7 @@ fn registered_authority_survives_default_config_override_and_refuses_unbinding()
             version: 1,
             state_root: fixture.temp.path().join("machine-state"),
             repository_state_root: Some(alternate_root.clone()),
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;
@@ -1228,6 +1230,7 @@ fn supervisor_status_recovers_pinned_authority_over_an_unrelated_legacy_default(
                 version: 1,
                 state_root: fixture.temp.path().join("unused-machine-state"),
                 repository_state_root: None,
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })?,
         )?;

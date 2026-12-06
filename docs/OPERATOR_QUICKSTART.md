@@ -223,6 +223,37 @@ directory nor the disposable Cargo disk below can hold persistent control state.
 Windows payload artifacts have their own project retention policy and must not
 be mistaken for the Linux control state that tracks them.
 
+### Supervised child worktree placement
+
+Pass `--worktree-root /srv/fast/worktrees/project` to `supervise plan` and
+`supervise run`, or set `MACO_SUPERVISE_WORKTREE_ROOT` in their environment.
+The flag takes precedence over the environment. Use an absolute path to
+an existing, dedicated directory for one repository's supervised child
+worktrees. It must be disjoint from the primary checkout and its Git common
+directory, and can be on a different filesystem. The path must be canonical
+and symlink-free, with current-user ownership and no group or other write
+permission.
+
+For a new machine-global state domain, the optional
+`"supervisor_worktree_root": "/srv/fast/worktrees/project"` field in the
+version-1 `machine-global.json` sets the placement default. The environment
+setting takes precedence and works with an established machine-global config
+whose exact bytes are pinned to durable state. For `supervise plan`, pass
+`--machine-global-config <file>` on its own to preflight a specific config.
+For `supervise run`, pair it with `--machine-global-runtime-root-id <id>`.
+The same flags apply after the `mars-wsl-run.py` separator. With no explicit
+config, plan uses `MACO_MACHINE_GLOBAL_CONFIG` or the standard XDG config when
+present. The plan carries no host path. With no placement setting, new
+children go under `.maco/worktrees/<sanitized-repo-name>`. Existing managed
+worktrees remain recoverable and removable through their recorded bindings.
+
+The configured directory holds child checkouts. The runtime root ID selects
+runtime output staging, and the worktree root ID on GC and lifecycle commands
+selects the separately declared retention authority. Use the Linux path in
+WSL2 and qualify both filesystems under the existing storage and containment
+checks. Native Windows supervision requires verified Windows SafeRoot and ACL
+support.
+
 ### External repository-state contract and retention
 
 The version-1 machine-global config accepts optional `repository_state_root`
@@ -276,8 +307,9 @@ $external = @('--distro', 'ExampleLinux', '--repo', 'C:\projects\example', '--st
 python scripts/mars-wsl-run.py @external --plan -- supervise run --repo . --run-id external-example-1 --from-goal /mnt/c/projects/goals/example.md --machine-global-config /srv/mars-state/config/machine-global.json --machine-global-runtime-root-id runtime --json
 ```
 
-The wrapper's selector occurs once **before its `--` separator**. Explicit
-machine-global config/runtime-root flags occur together after the separator.
+The wrapper's selector occurs once **before its `--` separator**. For
+`supervise run`, forward both machine-global flags after the separator. For
+`supervise plan`, forward `--machine-global-config` on its own.
 The plan creates nothing and proves neither mount presence nor authority.
 Execution rechecks version parity and Linux admission. The external-state
 private Git/writable-worker projection is still incomplete: external binding

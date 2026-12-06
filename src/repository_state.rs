@@ -1946,6 +1946,7 @@ mod tests {
                 version: 1,
                 state_root: temp.path().join("global"),
                 repository_state_root: Some(temp.path().join("external")),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })
             .expect("config JSON"),
@@ -2000,6 +2001,7 @@ mod tests {
                     version: VERSION,
                     state_root: self.temp.path().join("machine-state"),
                     repository_state_root: root.map(Path::to_path_buf),
+                    supervisor_worktree_root: None,
                     roots: Vec::new(),
                 };
                 fs::write(

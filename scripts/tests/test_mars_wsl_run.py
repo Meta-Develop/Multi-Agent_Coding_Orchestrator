@@ -191,6 +191,21 @@ class LauncherTests(unittest.TestCase):
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
+    def test_supervise_plan_forwards_config_without_runtime_root_id(self):
+        config = '/home/operator/.config/maco/machine-global.json'
+        arguments = ['supervise', 'plan', '--repo', '.', '--from-goal', '/srv/goal.md',
+                     '--machine-global-config', config]
+        code, output, _ = self.cli(mode='--plan', arguments=arguments)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)['argv'][6:], ['mars'] + arguments)
+
+        code, _, errors = self.cli(arguments=arguments + ['--machine-global-runtime-root-id=runtime'])
+        self.assertEqual(code, 1)
+        self.assertIn('supervise plan', errors[-1]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
     def test_literal_operands_do_not_become_state_or_authority_options(self):
         arguments = ['supervise', 'run', '--', '--state-dir=/literal',
                      '--machine-global-config=literal']

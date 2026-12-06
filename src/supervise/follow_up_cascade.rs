@@ -1900,6 +1900,7 @@ mod external_plan_storage_tests {
                 version: 1,
                 state_root: base.join("machine-state"),
                 repository_state_root: Some(control.path().to_path_buf()),
+                supervisor_worktree_root: None,
                 roots: Vec::new(),
             })?,
         )?;

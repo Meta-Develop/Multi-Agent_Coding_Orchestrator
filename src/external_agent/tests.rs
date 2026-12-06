@@ -4968,6 +4968,7 @@ fn managed_private_git_external_parent_is_identity_bound_and_never_falls_back() 
             version: 1,
             state_root: temp.path().join("machine-state"),
             repository_state_root: Some(root.path().to_path_buf()),
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;
@@ -5614,6 +5615,7 @@ fn contained_external_git_view_commits_and_imports_without_exposing_authority() 
             version: 1,
             state_root: base.join("machine-state"),
             repository_state_root: Some(control.path().to_path_buf()),
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;

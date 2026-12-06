@@ -49,6 +49,7 @@ impl Fixture {
             version: 1,
             state_root: base.join("machine-state"),
             repository_state_root: None,
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         };
         fs::write(&config_path, serde_json::to_vec(&config)?)?;

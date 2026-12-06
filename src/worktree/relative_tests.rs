@@ -206,6 +206,122 @@ fn relative_recovery_completes_all_post_rename_crash_windows() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_off_volume_root_recovers_relative_links_and_removes_worktree() -> Result<()> {
+    let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");
+    let mut fixture = RelativeFixture::new()?;
+    let fast = TempDir::new_in("/dev/shm")?;
+    let root = SafeRoot::open_existing(fast.path())?;
+    let common = SafeRoot::open_existing(fixture.repo.commondir())?;
+    assert_ne!(common.identity().device, root.identity().device);
+    fixture.manager = fixture.manager.with_supervisor_root(Some(root.clone()));
+    let _interrupt = PublicationInterruptGuard::at(RelativeLinkPublicationPoint::AfterFinalRename);
+    let error = fixture
+        .manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "portable".to_string(),
+            branch: Some("portable/worker".to_string()),
+            base: None,
+            worktree_root: None,
+        })
+        .expect_err("publication interruption");
+    assert!(format!("{error:#}").contains("interrupted relative link publication"));
+    assert_eq!(fixture.operation()?.root, root.path());
+    fixture.recover()?;
+    let binding = fixture.assert_published()?;
+    assert_eq!(binding.path.parent(), Some(root.path()));
+    assert!(!fixture.root.exists());
+
+    let status_root = worktree_local_bounded_status_runtime_root(&binding.path, None)?;
+    assert_eq!(status_root.parent(), Some(root.path()));
+    let reopened = WorktreeManager::new(fixture.repo.workdir().context("fixture workdir")?);
+    assert_eq!(reopened.list_managed_verified()?[0].path, binding.path);
+    reopened.remove("portable", true, true)?;
+    assert!(!binding.path.exists());
+    assert!(!binding.metadata_dir.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn configured_supervisor_worktree_root_finalizes_after_bounded_status() -> Result<()> {
+    skip_without_containment!(ok);
+    let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");
+    let mut fixture = RelativeFixture::new()?;
+    let fast = TempDir::new_in("/dev/shm")?;
+    let root = SafeRoot::open_existing(fast.path())?;
+    assert!(!existing_paths_share_device(fixture.repo.commondir(), root.path()));
+    fixture.manager = fixture.manager.with_supervisor_root(Some(root.clone()));
+    let cleanliness = fixture.manager.acquire_repository_cleanliness()?;
+    let created = fixture.manager.create_with_repository_cleanliness(
+        WorktreeCreateOptions {
+            agent_id: "portable".to_string(),
+            branch: Some("portable/worker".to_string()),
+            base: None,
+            worktree_root: None,
+        },
+        &cleanliness,
+    )?;
+    assert_eq!(created.path.parent(), Some(root.path()));
+    assert_eq!(fixture.assert_published()?.path, created.path);
+    let status_root = worktree_local_bounded_status_runtime_root(&created.path, None)?;
+    assert_eq!(status_root.parent(), Some(root.path()));
+    assert!(status_root.join(WORKTREE_STATUS_RUNTIME_LOCK).is_file());
+    let mut remaining = root.direct_child_names_bounded(8)?;
+    remaining.retain(|name| !crate::lane_build::is_lane_build_config_directory(name));
+    remaining.sort();
+    let mut expected = vec![
+        created.path.file_name().context("created name")?.to_os_string(),
+        status_root.file_name().context("status root name")?.to_os_string(),
+    ];
+    expected.sort();
+    assert_eq!(remaining, expected);
+    Ok(())
+}
+
+#[test]
+fn configured_supervisor_worktree_root_refuses_primary_checkout_overlap() -> Result<()> {
+    let fixture = RelativeFixture::new()?;
+    let workdir = fixture.repo.workdir().context("fixture workdir")?.canonicalize()?;
+    let inside = workdir.join("child-worktrees");
+    fs::create_dir(&inside)?;
+    for root in [inside.as_path(), workdir.as_path(), workdir.parent().context("fixture parent")?] {
+        let error = WorktreeManager::resolve_supervisor_root(&fixture.repo, None, Some(root))
+            .expect_err("configured worktree roots must be outside the primary checkout");
+        assert!(format!("{error:#}").contains("overlaps the repository or its Git metadata"));
+    }
+    assert_eq!(fs::read_dir(&inside)?.count(), 0);
+    assert!(!fixture.repo.commondir().join("worktrees").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_supervisor_root_refuses_before_worktree_creation() -> Result<()> {
+    let mut fixture = RelativeFixture::new()?;
+    let root_path = fixture._temp.path().join("configured-root");
+    fs::create_dir(&root_path)?;
+    let root = SafeRoot::open_existing(&root_path)?;
+    fixture.manager = fixture.manager.with_supervisor_root(Some(root));
+    fs::rename(&root_path, root_path.with_extension("retired"))?;
+    fs::create_dir(&root_path)?;
+
+    let error = fixture
+        .manager
+        .create_for_test(WorktreeCreateOptions {
+            agent_id: "portable".to_string(),
+            branch: None,
+            base: None,
+            worktree_root: None,
+        })
+        .expect_err("substituted root");
+    assert!(format!("{error:#}").contains("safe root path was replaced"));
+    assert!(!fixture.repo.commondir().join("worktrees").exists());
+    assert_eq!(fs::read_dir(root_path)?.count(), 0);
+    Ok(())
+}
+
 #[test]
 fn relative_metadata_binding_remains_verifiable_after_worktree_removal() -> Result<()> {
     let _git = crate::git_repository::set_git_version_for_test("git version 2.48.0");

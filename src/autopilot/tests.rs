@@ -3696,6 +3696,7 @@ fn autopilot_redacts_external_control_roots_and_fails_closed_on_invalid_selectio
             version: 1,
             state_root: base.join("machine-state"),
             repository_state_root: Some(control.path().to_path_buf()),
+            supervisor_worktree_root: None,
             roots: Vec::new(),
         })?,
     )?;

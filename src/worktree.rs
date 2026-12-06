@@ -856,6 +856,7 @@ pub(crate) fn worktree_report_path_text(path: &Path) -> String {
 pub struct WorktreeManager {
     repo_path: PathBuf,
     relative_paths: bool,
+    configured_supervisor_root: Option<SafeRoot>,
 }
 
 /// Opaque evidence that a specific primary repository was bound and observed
@@ -2435,7 +2436,53 @@ impl WorktreeManager {
         Self {
             repo_path: repo_path.into(),
             relative_paths: false,
+            configured_supervisor_root: None,
         }
+    }
+
+    pub(crate) fn with_supervisor_root(mut self, root: Option<SafeRoot>) -> Self {
+        self.configured_supervisor_root = root;
+        self
+    }
+
+    pub(crate) fn resolve_supervisor_root(
+        repo: &Repository,
+        selection: Option<&crate::machine_global::RepositoryStateSelection>,
+        explicit: Option<&Path>,
+    ) -> Result<Option<SafeRoot>> {
+        let env_path = std::env::var_os("MACO_SUPERVISE_WORKTREE_ROOT");
+        let root = match (explicit, env_path.as_deref()) {
+            (Some(path), _) => Some(
+                crate::machine_global::open_configured_supervisor_worktree_root(path)
+                    .context("invalid --worktree-root")?,
+            ),
+            (None, Some(path)) => Some(
+                crate::machine_global::open_configured_supervisor_worktree_root(Path::new(path))
+                    .context("invalid MACO_SUPERVISE_WORKTREE_ROOT")?,
+            ),
+            (None, None) => match selection {
+                Some(selection) => selection.open_supervisor_worktree_root()?,
+                None => None,
+            },
+        };
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let workdir = repo
+            .workdir()
+            .context("supervised worktrees require a non-bare repository")?
+            .canonicalize()?;
+        let common = repo.commondir().canonicalize()?;
+        if workdir.starts_with(root.path())
+            || root.path().starts_with(&workdir)
+            || root.path().starts_with(&common)
+            || common.starts_with(root.path())
+        {
+            bail!(
+                "configured supervisor_worktree_root overlaps the repository or its Git metadata"
+            );
+        }
+        Ok(Some(root))
     }
 
     /// Publishes portable relative links. Requires Git 2.48.0 or later.
@@ -2672,21 +2719,31 @@ impl WorktreeManager {
         #[cfg(test)]
         let _create_gap_hook_guard = CreateCheckoutGapHookGuard;
         let repo = self.open_repository()?;
+        let configured_root = self.configured_supervisor_root.as_ref();
+        if let Some(root) = configured_root {
+            if options.worktree_root.is_some() {
+                bail!("per-worktree override conflicts with the bound supervisor root");
+            }
+            root.verify()?;
+        }
+        let use_default_root = configured_root.is_none() && options.worktree_root.is_none();
+        let requested_root = configured_root
+            .map(|root| root.path().to_path_buf())
+            .or(options.worktree_root)
+            .unwrap_or_else(|| default_worktree_root(&repo));
+        let requested_root = if requested_root.is_absolute() {
+            requested_root
+        } else {
+            repo.workdir()
+                .context("worktree creation requires a non-bare repository")?
+                .join(requested_root)
+        };
         let use_relative_paths = self.relative_paths
             || crate::git_repository::repository_has_relative_worktrees_enabled(&repo)?;
         if use_relative_paths {
             // Preflight before opening any writable registry or reserving paths.
             let repository = managed_repository_binding(&repo)?;
             let name = normalize_agent_id(&options.agent_id)?;
-            let requested_root = options
-                .worktree_root
-                .clone()
-                .unwrap_or_else(|| default_worktree_root(&repo));
-            let requested_root = if requested_root.is_absolute() {
-                requested_root
-            } else {
-                repository.repository_workdir.join(requested_root)
-            };
             let final_path = requested_root.join(&name);
             let expected_metadata_dir = repository.common_dir.join("worktrees").join(&name);
             relative_links::compute_relative_git_path(&final_path, &expected_metadata_dir)?;
@@ -2763,7 +2820,7 @@ impl WorktreeManager {
         if use_relative_paths {
             crate::git_repository::ensure_relative_worktrees_extension_enabled(&repo)?;
         }
-        let default_exclude = if options.worktree_root.is_none() {
+        let default_exclude = if use_default_root {
             Some(ensure_default_worktree_exclude(
                 &repo,
                 &registry_store,
@@ -2772,20 +2829,16 @@ impl WorktreeManager {
         } else {
             None
         };
-        let requested_root = options
-            .worktree_root
-            .unwrap_or_else(|| default_worktree_root(&repo));
-        let requested_root = if requested_root.is_absolute() {
-            requested_root
-        } else {
-            repo.workdir()
-                .context("worktree creation requires a non-bare repository")?
-                .join(requested_root)
-        };
         if let Some(exclude) = &default_exclude {
             exclude.verify()?;
         }
-        let root = SafeRoot::open_or_create_managed(&requested_root)?;
+        let root = match configured_root {
+            Some(root) => {
+                root.verify()?;
+                root.clone()
+            }
+            None => SafeRoot::open_or_create_managed(&requested_root)?,
+        };
         crate::lane_build::ensure_lane_build_configuration(root.path())?;
         let worktree_path = root.direct_child(&name)?;
 
@@ -3080,7 +3133,13 @@ impl WorktreeManager {
             reserved.verify(&root)?;
             staging_reserved.verify(&root)?;
             let staged = staging_root.bind_existing_managed_direct_child_directory(&name)?;
-            verify_worktree_clean_at(&staging_path, &branch_name, branch_oid, cleanliness)?;
+            verify_worktree_clean_at(
+                &staging_path,
+                &branch_name,
+                branch_oid,
+                cleanliness,
+                Some(staging_root.path()),
+            )?;
             let staged_metadata = capture_staged_worktree_metadata(
                 &registry_store.repository,
                 &name,
