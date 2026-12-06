@@ -3766,9 +3766,6 @@ impl WorktreeManager {
             .transpose()?;
         let restrict_to_requested_root = options.worktree_root.is_some();
         let worktree_root = resolve_worktree_root(&repo, options.worktree_root.clone())?;
-        if !options.dry_run {
-            crate::lane_build::ensure_lane_build_configuration(&worktree_root)?;
-        }
         let allowed_untracked_paths =
             normalize_gc_allowed_untracked_paths(&options.allowed_untracked_paths)?;
         let active_claims = active_claim_agent_ids(&repo)?;

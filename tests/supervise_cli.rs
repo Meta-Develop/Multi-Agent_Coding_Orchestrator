@@ -224,6 +224,10 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
         stdout.contains("Merged worktree reap: considered=1 removed=1"),
         "{stdout}"
     );
+    assert!(
+        fast.path().join(".cargo/config.toml").is_file(),
+        "expected lane build configuration in the configured root: {stdout}"
+    );
     assert!(!fast.path().join("placed-child").exists());
     assert!(!repo.join(".maco/worktrees").exists());
     assert!(Repository::open(&repo)?.worktrees()?.is_empty());
