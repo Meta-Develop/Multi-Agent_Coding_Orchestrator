@@ -234,12 +234,16 @@ mod tests {
         assert!(is_lock_contention(
             &FileExt::try_lock_exclusive(&exclusive).unwrap_err()
         ));
-        drop(first);
+        // A forked child can retain either open file description until exec,
+        // even with close-on-exec. Explicit unlock releases the shared lock
+        // without waiting for inherited descriptors to close.
+        FileExt::unlock(&first).unwrap();
         assert!(is_lock_contention(
             &FileExt::try_lock_exclusive(&exclusive).unwrap_err()
         ));
-        drop(second);
+        FileExt::unlock(&second).unwrap();
         FileExt::try_lock_exclusive(&exclusive).unwrap();
+        FileExt::unlock(&exclusive).unwrap();
     }
 
     #[cfg(unix)]
