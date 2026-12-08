@@ -99,12 +99,17 @@ pub struct CoordinatorPeerQualification {
 impl CoordinatorPeerQualification {
     pub fn is_valid_at(&self, now: u64, max_qualification_age: u64) -> bool {
         self.verified
-            && max_qualification_age > 0
-            && self.qualified_at <= now
-            && now - self.qualified_at <= max_qualification_age
-            && self.expires_at > self.qualified_at
-            && self.expires_at > now
+            && qualification_is_current(
+                self.qualified_at,
+                self.expires_at,
+                now,
+                max_qualification_age,
+            )
     }
+}
+
+fn qualification_is_current(qualified_at: u64, expires_at: u64, now: u64, max_age: u64) -> bool {
+    max_age > 0 && qualified_at <= now && now - qualified_at <= max_age && expires_at > now
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +210,7 @@ pub enum PlacementSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementRefusal {
     NoEligiblePeer,
+    QualificationExpired,
     FallbackRefused,
     InvalidReceiptIdentity,
     InvalidAssignmentIdentity,
@@ -251,7 +257,9 @@ pub struct OperatorPeerQualification {
 }
 
 impl OperatorPeerAdmission {
-    /// Freshness is coordinator policy, not a peer-controlled age tolerance.
+    pub(crate) const MAX_ADVERTISEMENT_AGE: u64 = 30;
+
+    /// Select against the operator-supplied snapshot when a live probe is not installed.
     pub fn select(
         &self,
         peer_id: &str,
@@ -259,47 +267,68 @@ impl OperatorPeerAdmission {
         role: RoleCategory,
         now: u64,
     ) -> Result<SelectedPeer, PlacementRefusal> {
+        let selected = self.select_qualified_pair(peer_id, runtime, role, now)?;
+        if !self.runtimes.iter().any(|candidate| candidate == runtime)
+            || !self.role_categories.contains(&role)
+            || self.effective_capacity == 0
+            || self.advertised_at > now
+            || now - self.advertised_at > Self::MAX_ADVERTISEMENT_AGE
+            || self.expires_at <= now
+        {
+            return Err(PlacementRefusal::NoEligiblePeer);
+        }
+        Ok(selected)
+    }
+
+    /// Select against coordinator qualification independently of capacity. Live
+    /// callers must also require a fresh authenticated report for this exact pair.
+    pub(crate) fn select_qualified_pair(
+        &self,
+        peer_id: &str,
+        runtime: &str,
+        role: RoleCategory,
+        now: u64,
+    ) -> Result<SelectedPeer, PlacementRefusal> {
+        let selected = self.select_configured_pair(peer_id, runtime, role)?;
+        if !self.qualifications.iter().any(|qualification| {
+            qualification.runtime == runtime
+                && qualification.role_category == role
+                && qualification_is_current(
+                    qualification.qualified_at,
+                    qualification.expires_at,
+                    now,
+                    3600,
+                )
+        }) {
+            return Err(PlacementRefusal::QualificationExpired);
+        }
+        Ok(selected)
+    }
+
+    /// Bind the identity and exact pair independently of launch admission time.
+    pub(crate) fn select_configured_pair(
+        &self,
+        peer_id: &str,
+        runtime: &str,
+        role: RoleCategory,
+    ) -> Result<SelectedPeer, PlacementRefusal> {
+        if !valid_opaque_id(peer_id) {
+            return Err(PlacementRefusal::InvalidReceiptIdentity);
+        }
+        if runtime.trim().is_empty()
+            || !self.qualifications.iter().any(|qualification| {
+                qualification.runtime == runtime && qualification.role_category == role
+            })
+        {
+            return Err(PlacementRefusal::NoEligiblePeer);
+        }
         let public = crate::peer_registry::SshPublicKey::parse(&self.host_key)
             .map_err(|_| PlacementRefusal::NoEligiblePeer)?;
         let key = PeerKeyIdentity::new(public.fingerprint().into(), self.key_generation)?;
-        let candidates = [PeerPlacementCandidate {
+        Ok(SelectedPeer {
             peer_id: peer_id.into(),
-            paired: true,
-            verified_fingerprint: Some(key.clone()),
-            advertisement: Some(PeerCapacityAdvertisement {
-                authenticated: true,
-                key,
-                advertised_at: self.advertised_at,
-                expires_at: self.expires_at,
-                effective_capacity: self.effective_capacity,
-                runtimes: self.runtimes.clone(),
-                role_categories: self.role_categories.clone(),
-            }),
-        }];
-        let qualifications = self
-            .qualifications
-            .iter()
-            .map(|q| CoordinatorPeerQualification {
-                peer_id: peer_id.into(),
-                runtime: q.runtime.clone(),
-                role_category: q.role_category,
-                verified: true,
-                qualified_at: q.qualified_at,
-                expires_at: q.expires_at,
-            })
-            .collect::<Vec<_>>();
-        select_named_peer(
-            peer_id,
-            runtime,
-            role,
-            &candidates,
-            &qualifications,
-            PlacementClock {
-                now,
-                max_advertisement_age: 30,
-                max_qualification_age: 3600,
-            },
-        )
+            key,
+        })
     }
 }
 

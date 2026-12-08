@@ -141,6 +141,39 @@ fn production_dispatch_reserves_claims_and_exhausts_same_account_after_run_resta
 
 #[cfg(unix)]
 #[test]
+fn invoked_missing_usage_charges_budget_and_keeps_shared_account_claim() {
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("dispatch must be admitted");
+    };
+    let tokens = held.reservation.tokens;
+    held.mark_invoked_for_runtime(SupervisorRuntime::Codex)
+        .unwrap();
+    held.settle_invoked_without_usage().unwrap();
+    assert_eq!(held.state, DispatchBudgetReservationState::Settled);
+    drop(held);
+    let report = ledger.report().unwrap();
+    assert_eq!(report.active_reservations, 0);
+    assert_eq!(report.consumed.tokens, tokens);
+    assert!(!report.usage_complete);
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn preparation_failure_refunds_only_never_claimed_shared_reservation() {
     let (directory, _store, route) = fixture(10);
     let _guard = bind_shared_account_routes(vec![route]).unwrap();

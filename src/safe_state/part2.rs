@@ -725,6 +725,7 @@ fn scavenge_private_random_directories_linux(
             &residue.payload_identity,
             TreeLinkPolicy::UnlinkLinks,
             Some(deadline),
+            MAX_TREE_DEPTH,
         )?;
         removed = removed.saturating_add(1);
     }
@@ -1588,12 +1589,76 @@ fn remove_quarantined_direct_child_tree_linux(
     Ok(true)
 }
 
+/// Idempotently removes a child and resumes its interrupted deletion under
+/// an owner-private root. The caller must hold the namespace coordination lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_direct_child_tree_with_max_depth(
+    root: &SafeRoot,
+    child_name: impl AsRef<OsStr>,
+    policy: TreeLinkPolicy,
+    max_depth: usize,
+) -> Result<()> {
+    let child_name = child_name.as_ref();
+    validate_single_component(child_name)?;
+    if !matches!(root.policy, RootPolicy::OwnerPrivate) {
+        bail!("idempotent tree deletion requires an owner-private root");
+    }
+    root.verify()?;
+    let parent_fd = root.directory.as_raw_fd();
+    if let Some(stat) = fstatat_optional_no_follow(parent_fd, &c_string(child_name)?)? {
+        remove_direct_child_tree_unix_with_max_depth(
+            root,
+            child_name,
+            Some(&identity_from_stat(&stat)),
+            policy,
+            max_depth,
+        )?;
+    }
+    if let Some(expected) = missing_deletion_identity(root, child_name)? {
+        let quarantine = deletion_quarantine_name(child_name, &expected);
+        if let Some(stat) = fstatat_optional_no_follow(parent_fd, &c_string(&quarantine)?)? {
+            if identity_from_stat(&stat) == expected {
+                inspect_private_quarantine_directory_read_only(
+                    root,
+                    &quarantine,
+                    &stat,
+                    &expected,
+                )?;
+            } else {
+                open_container(root, &quarantine, Some(child_name), &expected)?;
+            }
+        }
+        remove_direct_child_tree_unix_with_max_depth(
+            root,
+            child_name,
+            Some(&expected),
+            policy,
+            max_depth,
+        )?;
+    }
+    if root.direct_child_exists(child_name)? {
+        bail!("source name reappeared during directory deletion");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn remove_direct_child_tree_unix(
     root: &SafeRoot,
     child_name: &OsStr,
     expected: Option<&FileIdentity>,
     policy: TreeLinkPolicy,
+) -> Result<()> {
+    remove_direct_child_tree_unix_with_max_depth(root, child_name, expected, policy, MAX_TREE_DEPTH)
+}
+
+#[cfg(target_os = "linux")]
+fn remove_direct_child_tree_unix_with_max_depth(
+    root: &SafeRoot,
+    child_name: &OsStr,
+    expected: Option<&FileIdentity>,
+    policy: TreeLinkPolicy,
+    max_depth: usize,
 ) -> Result<()> {
     let expected = match expected {
         Some(expected) => expected.clone(),
@@ -1628,7 +1693,14 @@ fn remove_direct_child_tree_unix(
     if source_exists {
         quarantine_direct_child_directory_linux(root, child_name, &quarantine_name, &expected)?;
     }
-    remove_tree_at_name_linux(root, &quarantine_name, &expected, policy)
+    remove_tree_at_name_linux_with_deadline(
+        root,
+        &quarantine_name,
+        &expected,
+        policy,
+        None,
+        max_depth,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1638,7 +1710,7 @@ fn remove_tree_at_name_linux(
     expected: &FileIdentity,
     policy: TreeLinkPolicy,
 ) -> Result<()> {
-    remove_tree_at_name_linux_with_deadline(root, name, expected, policy, None)
+    remove_tree_at_name_linux_with_deadline(root, name, expected, policy, None, MAX_TREE_DEPTH)
 }
 
 #[cfg(target_os = "linux")]
@@ -1648,6 +1720,7 @@ fn remove_tree_at_name_linux_with_deadline(
     expected: &FileIdentity,
     policy: TreeLinkPolicy,
     deadline: Option<Instant>,
+    max_depth: usize,
 ) -> Result<()> {
     let expected_mount_id = linux_mount_identity_for_fd(root.directory.as_raw_fd())?.mount_id;
     remove_tree_at_name_linux_with_deadline_on_mount(
@@ -1657,6 +1730,7 @@ fn remove_tree_at_name_linux_with_deadline(
         policy,
         deadline,
         expected_mount_id,
+        max_depth,
     )
 }
 
@@ -1705,14 +1779,12 @@ fn audit_tree_at_name_linux_on_mount(
             root.path().join(name).display()
         );
     }
-    let mut audit_budget = DeletionTreeBudget::new();
     audit_directory_unix(
-        child.as_raw_fd(),
+        &child,
         child_stat.st_dev,
         expected_mount_id,
         policy,
-        0,
-        &mut audit_budget,
+        MAX_TREE_DEPTH,
         deadline,
     )
 }
@@ -1725,6 +1797,7 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
     policy: TreeLinkPolicy,
     deadline: Option<Instant>,
     expected_mount_id: u64,
+    max_depth: usize,
 ) -> Result<()> {
     ensure_before_deadline(deadline, "before opening quarantined tree")?;
     let stat = fstatat_no_follow(root.directory.as_raw_fd(), &c_string(name)?)?;
@@ -1744,10 +1817,35 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
                 policy,
                 deadline,
                 expected_mount_id,
+                max_depth,
             )?;
         }
         return remove_empty_container(root, name, slot);
     }
+    remove_bound_tree_at_name_linux(
+        root,
+        name,
+        expected,
+        policy,
+        deadline,
+        expected_mount_id,
+        max_depth,
+        SafeRoot::verify,
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn remove_bound_tree_at_name_linux(
+    root: &SafeRoot,
+    name: &OsStr,
+    expected: &FileIdentity,
+    policy: TreeLinkPolicy,
+    deadline: Option<Instant>,
+    expected_mount_id: u64,
+    max_depth: usize,
+    verify: fn(&SafeRoot) -> Result<()>,
+) -> Result<()> {
     let directory = root.directory.as_ref();
     verify_linux_mount_for_fd(
         directory.as_raw_fd(),
@@ -1784,24 +1882,20 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
             root.path().join(name).display()
         );
     }
-    let mut audit_budget = DeletionTreeBudget::new();
     audit_directory_unix(
-        child.as_raw_fd(),
+        &child,
         child_stat.st_dev,
         expected_mount_id,
         policy,
-        0,
-        &mut audit_budget,
+        max_depth,
         deadline,
     )?;
-    let mut removal_budget = DeletionTreeBudget::new();
     remove_directory_contents_unix(
-        child.as_raw_fd(),
+        &child,
         child_stat.st_dev,
         expected_mount_id,
         policy,
-        0,
-        &mut removal_budget,
+        max_depth,
         deadline,
     )?;
     drop(child);
@@ -1829,8 +1923,7 @@ fn remove_tree_at_name_linux_with_deadline_on_mount(
         });
     }
     sync_directory(root)?;
-    root.verify()?;
-    Ok(())
+    verify(root)
 }
 
 #[cfg(unix)]
@@ -2314,10 +2407,10 @@ struct DeletionTreeBudget {
 
 #[cfg(target_os = "linux")]
 impl DeletionTreeBudget {
-    fn new() -> Self {
+    fn new(max_depth: usize) -> Self {
         Self {
             entries: TreeBudget::new(),
-            remaining_isolation_wrappers: MAX_ISOLATION_WRAPPERS,
+            remaining_isolation_wrappers: max_depth.saturating_add(1),
         }
     }
 
@@ -2409,22 +2502,99 @@ fn verified_entry_isolation(
 }
 
 #[cfg(target_os = "linux")]
+struct DeletionFrame {
+    directory: File,
+    depth: usize,
+    names: std::vec::IntoIter<OsString>,
+    isolation_wrapper_seen: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl DeletionFrame {
+    fn open(
+        directory: File,
+        depth: usize,
+        max_depth: usize,
+        expected_mount_id: u64,
+        budget: &mut DeletionTreeBudget,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        ensure_before_deadline(deadline, "during recursive deletion")?;
+        verify_linux_mount_for_fd(
+            directory.as_raw_fd(),
+            expected_mount_id,
+            "quarantine directory",
+        )?;
+        if depth > max_depth {
+            bail!("recursive deletion exceeded its maximum depth of {max_depth}");
+        }
+        let names = directory_entries_until(directory.as_raw_fd(), &mut budget.entries, deadline)?;
+        Ok(Self {
+            directory,
+            depth,
+            names: names.into_iter(),
+            isolation_wrapper_seen: false,
+        })
+    }
+
+    fn prioritize_recovery_slots(
+        &mut self,
+        expected_mount_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let fd = self.directory.as_raw_fd();
+        let mut recovery = Vec::new();
+        let mut ordinary = Vec::new();
+        for name in self.names.by_ref() {
+            ensure_before_deadline(deadline, "before child recovery classification")?;
+            if name
+                .as_bytes()
+                .starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes())
+            {
+                let stat = fstatat_no_follow(fd, &c_string(&name)?)?;
+                if verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
+                    .is_some()
+                {
+                    recovery.push(name);
+                    continue;
+                }
+            }
+            ordinary.push(name);
+        }
+        // Finish verified slots before an ordinary sibling can create another.
+        recovery.extend(ordinary);
+        self.names = recovery.into_iter();
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn audit_directory_unix(
-    fd: RawFd,
+    directory: &File,
     device: libc::dev_t,
     expected_mount_id: u64,
     policy: TreeLinkPolicy,
-    depth: usize,
-    budget: &mut DeletionTreeBudget,
+    max_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    ensure_before_deadline(deadline, "during recursive deletion audit")?;
-    verify_linux_mount_for_fd(fd, expected_mount_id, "audited quarantine directory")?;
-    if depth > MAX_TREE_DEPTH {
-        bail!("recursive deletion exceeded its maximum depth of {MAX_TREE_DEPTH}");
-    }
-    let mut isolation_wrapper_seen = false;
-    for name in directory_entries_until(fd, &mut budget.entries, deadline)? {
+    let mut budget = DeletionTreeBudget::new(max_depth);
+    let mut stack = vec![(
+        DeletionFrame::open(
+            directory.try_clone()?,
+            0,
+            max_depth,
+            expected_mount_id,
+            &mut budget,
+            deadline,
+        )?,
+        false,
+    )];
+    while let Some((frame, is_wrapper)) = stack.last_mut() {
+        let Some(name) = frame.names.next() else {
+            stack.pop();
+            continue;
+        };
+        let fd = frame.directory.as_raw_fd();
         ensure_before_deadline(deadline, "during recursive deletion audit")?;
         let cname = c_string(&name)?;
         let stat = fstatat_no_follow(fd, &cname)?;
@@ -2441,24 +2611,14 @@ fn audit_directory_unix(
             expected_mount_id,
             "quarantine tree entry during deletion audit",
         )?;
-        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
-        {
-            budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
-            // The wrapper is protocol structure; its payload consumes the
-            // ordinary logical directory depth when visited below it.
-            audit_directory_unix(
-                slot.directory.as_raw_fd(),
-                device,
-                expected_mount_id,
-                policy,
-                depth,
-                budget,
-                deadline,
-            )?;
-            continue;
-        }
         let kind = stat.st_mode & libc::S_IFMT;
-        if kind == libc::S_IFDIR {
+        let child = if let Some(slot) =
+            verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
+        {
+            budget.consume_isolation_wrapper(&mut frame.isolation_wrapper_seen)?;
+            // The payload consumes depth when visited inside the wrapper.
+            Some((slot.directory, frame.depth, true))
+        } else if kind == libc::S_IFDIR {
             let child = openat_directory(fd, &cname)?;
             let opened = fstat(child.as_raw_fd())?;
             if identity_from_stat(&opened) != identity_from_stat(&stat) {
@@ -2467,142 +2627,208 @@ fn audit_directory_unix(
                     name.to_string_lossy()
                 );
             }
-            verify_linux_mount_for_fd(
-                child.as_raw_fd(),
+            Some((child, frame.depth + 1, false))
+        } else {
+            if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles {
+                match kind {
+                    libc::S_IFLNK => bail!(
+                        "refusing symbolic link in artifact tree: {}",
+                        name.to_string_lossy()
+                    ),
+                    libc::S_IFREG if stat.st_nlink != 1 => bail!(
+                        "refusing hard-linked file in artifact tree: {}",
+                        name.to_string_lossy()
+                    ),
+                    libc::S_IFREG => {}
+                    _ => bail!(
+                        "refusing special file in artifact tree: {}",
+                        name.to_string_lossy()
+                    ),
+                }
+            }
+            None
+        };
+        if let Some((directory, depth, child_is_wrapper)) = child {
+            // Once its only payload is opened, a verified wrapper has no work
+            // left. Release the descriptor before traversing the payload.
+            if *is_wrapper && frame.names.len() == 0 {
+                stack.pop();
+            }
+            let child = DeletionFrame::open(
+                directory,
+                depth,
+                max_depth,
                 expected_mount_id,
-                "opened quarantine child during deletion audit",
-            )?;
-            audit_directory_unix(
-                child.as_raw_fd(),
-                device,
-                expected_mount_id,
-                policy,
-                depth.saturating_add(1),
-                budget,
+                &mut budget,
                 deadline,
             )?;
-        } else if kind == libc::S_IFLNK {
-            if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles {
-                bail!(
-                    "refusing symbolic link in artifact tree: {}",
-                    name.to_string_lossy()
-                );
-            }
-        } else if kind == libc::S_IFREG {
-            if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles && stat.st_nlink != 1 {
-                bail!(
-                    "refusing hard-linked file in artifact tree: {}",
-                    name.to_string_lossy()
-                );
-            }
-        } else if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles {
-            bail!(
-                "refusing special file in artifact tree: {}",
-                name.to_string_lossy()
-            );
+            stack.push((child, child_is_wrapper));
         }
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
+struct DeletionBinding {
+    name: std::ffi::CString,
+    identity: FileIdentity,
+}
+
+#[cfg(target_os = "linux")]
+struct IsolatedDeletionEntry {
+    payload: Option<DeletionBinding>,
+    slot: Option<DeletionBinding>,
+}
+
+#[cfg(target_os = "linux")]
+struct RemovalFrame {
+    directory: DeletionFrame,
+    isolated: Option<IsolatedDeletionEntry>,
+}
+
+#[cfg(target_os = "linux")]
 fn remove_directory_contents_unix(
-    fd: RawFd,
+    directory: &File,
     device: libc::dev_t,
     expected_mount_id: u64,
     policy: TreeLinkPolicy,
-    depth: usize,
-    budget: &mut DeletionTreeBudget,
+    max_depth: usize,
     deadline: Option<Instant>,
 ) -> Result<()> {
-    ensure_before_deadline(deadline, "during recursive deletion")?;
-    verify_linux_mount_for_fd(fd, expected_mount_id, "quarantine removal directory")?;
-    if depth > MAX_TREE_DEPTH {
-        bail!("recursive deletion exceeded its maximum depth of {MAX_TREE_DEPTH}");
-    }
-    let mut recovery_entries = Vec::new();
-    let mut ordinary_entries = Vec::new();
-    for name in directory_entries_until(fd, &mut budget.entries, deadline)? {
-        ensure_before_deadline(deadline, "before child recovery classification")?;
-        let is_recovery = if name
-            .as_bytes()
-            .starts_with(ENTRY_QUARANTINE_PREFIX.as_bytes())
-        {
-            let stat = fstatat_no_follow(fd, &c_string(&name)?)?;
-            verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?.is_some()
-        } else {
-            false
-        };
-        if is_recovery {
-            recovery_entries.push(name);
-        } else {
-            ordinary_entries.push(name);
-        }
-    }
-    // Finish verified recovery slots before an ordinary sibling can create a
-    // second slot, even when that sibling sorts before the protocol prefix.
-    let mut isolation_wrapper_seen = false;
-    for name in recovery_entries.into_iter().chain(ordinary_entries) {
-        ensure_before_deadline(deadline, "before child quarantine")?;
-        let source_name = c_string(&name)?;
-        let stat = fstatat_no_follow(fd, &source_name)?;
-        if stat.st_dev != device {
-            bail!(
-                "filesystem entry changed across devices during deletion: {}",
-                name.to_string_lossy()
-            );
-        }
-        verify_linux_mount_at(
-            fd,
-            &source_name,
-            &stat,
-            expected_mount_id,
-            "quarantine tree entry before child rename",
-        )?;
-        let expected = identity_from_stat(&stat);
-        // A fallback isolation slot survives an interrupted unlink. Reuse its
-        // verified payload binding rather than nesting another slot around it.
-        if let Some(slot) = verified_entry_isolation(fd, &name, &stat, expected_mount_id, deadline)?
-        {
-            budget.consume_isolation_wrapper(&mut isolation_wrapper_seen)?;
-            if slot.has_payload {
-                remove_isolated_child_unix(
-                    slot.directory.as_raw_fd(),
-                    (OsStr::new(PAYLOAD_ENTRY_NAME), &slot.payload_identity),
+    let mut budget = DeletionTreeBudget::new(max_depth);
+    let mut root = DeletionFrame::open(
+        directory.try_clone()?,
+        0,
+        max_depth,
+        expected_mount_id,
+        &mut budget,
+        deadline,
+    )?;
+    root.prioritize_recovery_slots(expected_mount_id, deadline)?;
+    let mut stack = vec![RemovalFrame {
+        directory: root,
+        isolated: None,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let fd = frame.directory.directory.as_raw_fd();
+        let Some(name) = frame.directory.names.next() else {
+            let frame = stack.pop().context("missing current deletion frame")?;
+            drop(frame.directory);
+            if let Some(isolated) = frame.isolated {
+                let parent = stack.last().context("missing parent deletion frame")?;
+                let parent_fd = parent.directory.directory.as_raw_fd();
+                let slot = isolated
+                    .slot
+                    .as_ref()
+                    .map(|slot| reopen_deletion_slot(parent_fd, slot, expected_mount_id))
+                    .transpose()?;
+                let payload_fd = slot.as_ref().map_or(parent_fd, AsRawFd::as_raw_fd);
+                let payload = isolated
+                    .payload
+                    .as_ref()
+                    .context("missing isolated directory binding")?;
+                unlink_isolated_child_unix(
+                    payload_fd,
+                    payload,
+                    libc::S_IFDIR,
                     expected_mount_id,
-                    policy,
-                    depth,
-                    budget,
                     deadline,
                 )?;
-            }
-            drop(slot);
-            let rebound = fstatat_no_follow(fd, &source_name)?;
-            if identity_from_stat(&rebound) != expected
-                || rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
-                || rebound.st_mode & 0o777 != 0o700
-                || rebound.st_uid != unsafe { libc::geteuid() }
-            {
-                bail!("entry isolation container changed before cleanup");
-            }
-            verify_linux_mount_at(
-                fd,
-                &source_name,
-                &rebound,
-                expected_mount_id,
-                "resumed entry isolation cleanup",
-            )?;
-            if unsafe { libc::unlinkat(fd, source_name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to remove resumed entry isolation container");
+                drop(slot);
+                isolated.remove_empty_slot(parent_fd, expected_mount_id, deadline)?;
             }
             continue;
+        };
+        let (isolated, slot) = isolate_deletion_entry(
+            &mut frame.directory,
+            &name,
+            device,
+            expected_mount_id,
+            &mut budget,
+            deadline,
+        )?;
+        let isolated_fd = slot.as_ref().map_or(fd, AsRawFd::as_raw_fd);
+        let child = if let Some(payload) = &isolated.payload {
+            open_or_unlink_isolated_child(
+                isolated_fd,
+                payload,
+                expected_mount_id,
+                policy,
+                deadline,
+            )?
+        } else {
+            None
+        };
+        // Reopen and verify the slot on return from a directory. This keeps
+        // only one held directory per logical depth even on fallback filesystems.
+        drop(slot);
+        if let Some(child) = child {
+            let mut child = DeletionFrame::open(
+                child,
+                frame.directory.depth + 1,
+                max_depth,
+                expected_mount_id,
+                &mut budget,
+                deadline,
+            )?;
+            child.prioritize_recovery_slots(expected_mount_id, deadline)?;
+            stack.push(RemovalFrame {
+                directory: child,
+                isolated: Some(isolated),
+            });
+        } else {
+            isolated.remove_empty_slot(fd, expected_mount_id, deadline)?;
         }
-        let quarantine_name = entry_quarantine_name(&name, &expected);
-        let quarantine_c = c_string(&quarantine_name)?;
-        let parent_fd = fd;
-        let slot = match rename_noreplace_fd(fd, &source_name, &quarantine_c) {
-            Ok(()) => None,
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_deletion_entry(
+    frame: &mut DeletionFrame,
+    name: &OsStr,
+    device: libc::dev_t,
+    expected_mount_id: u64,
+    budget: &mut DeletionTreeBudget,
+    deadline: Option<Instant>,
+) -> Result<(IsolatedDeletionEntry, Option<File>)> {
+    ensure_before_deadline(deadline, "before child quarantine")?;
+    let fd = frame.directory.as_raw_fd();
+    let source_name = c_string(name)?;
+    let stat = fstatat_no_follow(fd, &source_name)?;
+    if stat.st_dev != device {
+        bail!(
+            "filesystem entry changed across devices during deletion: {}",
+            name.to_string_lossy()
+        );
+    }
+    verify_linux_mount_at(
+        fd,
+        &source_name,
+        &stat,
+        expected_mount_id,
+        "quarantine tree entry before child rename",
+    )?;
+    let expected = identity_from_stat(&stat);
+    // Reuse a slot surviving an interrupted unlink.
+    if let Some(slot) = verified_entry_isolation(fd, name, &stat, expected_mount_id, deadline)? {
+        budget.consume_isolation_wrapper(&mut frame.isolation_wrapper_seen)?;
+        let entry = IsolatedDeletionEntry {
+            payload: slot.has_payload.then_some(DeletionBinding {
+                name: c"payload".to_owned(),
+                identity: slot.payload_identity,
+            }),
+            slot: Some(DeletionBinding {
+                name: source_name,
+                identity: expected,
+            }),
+        };
+        return Ok((entry, Some(slot.directory)));
+    }
+    let quarantine_c = c_string(&entry_quarantine_name(name, &expected))?;
+    let (slot, slot_binding, isolated_name) =
+        match rename_noreplace_fd(fd, &source_name, &quarantine_c) {
+            Ok(()) => (None, None, quarantine_c),
             Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
                 let slot = private_slot(fd, &quarantine_c, true)?;
                 let before = fstatat_no_follow(fd, &source_name)?;
@@ -2634,176 +2860,176 @@ fn remove_directory_contents_unix(
                 if fstatat_optional_no_follow(fd, &source_name)?.is_some() {
                     bail!("isolated entry source reappeared");
                 }
-                Some(slot)
+                let binding = DeletionBinding {
+                    name: quarantine_c,
+                    identity: identity_from_stat(&fstat(slot.as_raw_fd())?),
+                };
+                (Some(slot), Some(binding), c"payload".to_owned())
             }
             Err(error) => {
                 return Err(error).context("failed to quarantine child entry before deletion")
             }
         };
-        let slot_identity = slot
-            .as_ref()
-            .map(|file| fstat(file.as_raw_fd()).map(|stat| identity_from_stat(&stat)))
-            .transpose()?;
-        let fd = slot.as_ref().map_or(fd, AsRawFd::as_raw_fd);
-        let isolated_name = if slot.is_some() {
-            OsStr::new(PAYLOAD_ENTRY_NAME)
-        } else {
-            quarantine_name.as_os_str()
-        };
-        let isolated_c = c_string(isolated_name)?;
-        let quarantine_c = isolated_c;
-        let rebound = fstatat_no_follow(fd, &quarantine_c)?;
-        if identity_from_stat(&rebound) != expected
-            || rebound.st_mode & libc::S_IFMT != stat.st_mode & libc::S_IFMT
-        {
-            bail!(
-                "child entry identity changed during quarantine: {}",
-                name.to_string_lossy()
-            );
-        }
-        verify_linux_mount_at(
-            fd,
-            &quarantine_c,
-            &rebound,
-            expected_mount_id,
-            "quarantined child after rename",
-        )?;
-        if fstatat_optional_no_follow(parent_fd, &source_name)?.is_some() {
-            bail!("child source name reappeared during quarantine");
-        }
-        remove_isolated_child_unix(
-            fd,
-            (isolated_name, &expected),
-            expected_mount_id,
-            policy,
-            depth,
-            budget,
-            deadline,
-        )?;
-        if let Some(identity) = slot_identity {
-            let container_c = c_string(&quarantine_name)?;
-            let rebound = fstatat_no_follow(parent_fd, &container_c)?;
-            if identity_from_stat(&rebound) != identity {
-                bail!("entry isolation container changed before cleanup");
-            }
-            verify_linux_mount_at(
-                parent_fd,
-                &container_c,
-                &rebound,
-                expected_mount_id,
-                "entry isolation cleanup",
-            )?;
-            drop(slot);
-            if unsafe { libc::unlinkat(parent_fd, container_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("failed to remove entry isolation container");
-            }
-        }
+    let isolated_fd = slot.as_ref().map_or(fd, AsRawFd::as_raw_fd);
+    let rebound = fstatat_no_follow(isolated_fd, &isolated_name)?;
+    if identity_from_stat(&rebound) != expected
+        || rebound.st_mode & libc::S_IFMT != stat.st_mode & libc::S_IFMT
+    {
+        bail!(
+            "child entry identity changed during quarantine: {}",
+            name.to_string_lossy()
+        );
+    }
+    verify_linux_mount_at(
+        isolated_fd,
+        &isolated_name,
+        &rebound,
+        expected_mount_id,
+        "quarantined child after rename",
+    )?;
+    if fstatat_optional_no_follow(fd, &source_name)?.is_some() {
+        bail!("child source name reappeared during quarantine");
+    }
+    Ok((
+        IsolatedDeletionEntry {
+            payload: Some(DeletionBinding {
+                name: isolated_name,
+                identity: expected,
+            }),
+            slot: slot_binding,
+        },
+        slot,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_deletion_slot(stat: &libc::stat, slot: &DeletionBinding) -> Result<()> {
+    if identity_from_stat(stat) != slot.identity
+        || stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+        || stat.st_mode & 0o777 != 0o700
+        || stat.st_uid != unsafe { libc::geteuid() }
+    {
+        bail!("entry isolation container changed before cleanup");
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn remove_isolated_child_unix(
+fn reopen_deletion_slot(fd: RawFd, slot: &DeletionBinding, expected_mount_id: u64) -> Result<File> {
+    let directory = openat_directory(fd, &slot.name)?;
+    verify_deletion_slot(&fstat(directory.as_raw_fd())?, slot)?;
+    verify_linux_mount_for_fd(
+        directory.as_raw_fd(),
+        expected_mount_id,
+        "reopened entry isolation",
+    )?;
+    Ok(directory)
+}
+
+#[cfg(target_os = "linux")]
+impl IsolatedDeletionEntry {
+    fn remove_empty_slot(
+        self,
+        fd: RawFd,
+        expected_mount_id: u64,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if let Some(slot) = self.slot {
+            ensure_before_deadline(deadline, "before entry isolation cleanup")?;
+            let rebound = fstatat_no_follow(fd, &slot.name)?;
+            verify_deletion_slot(&rebound, &slot)?;
+            verify_linux_mount_at(
+                fd,
+                &slot.name,
+                &rebound,
+                expected_mount_id,
+                "entry isolation cleanup",
+            )?;
+            if unsafe { libc::unlinkat(fd, slot.name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("failed to remove entry isolation container");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_or_unlink_isolated_child(
     fd: RawFd,
-    binding: (&OsStr, &FileIdentity),
+    binding: &DeletionBinding,
     expected_mount_id: u64,
     policy: TreeLinkPolicy,
-    depth: usize,
-    budget: &mut DeletionTreeBudget,
     deadline: Option<Instant>,
-) -> Result<()> {
-    let (name, expected) = binding;
-    let cname = c_string(name)?;
-    let quarantined = fstatat_no_follow(fd, &cname)?;
-    if identity_from_stat(&quarantined) != *expected {
+) -> Result<Option<File>> {
+    let quarantined = fstatat_no_follow(fd, &binding.name)?;
+    if identity_from_stat(&quarantined) != binding.identity {
         bail!("quarantined child identity changed before deletion");
     }
     verify_linux_mount_at(
         fd,
-        &cname,
+        &binding.name,
         &quarantined,
         expected_mount_id,
         "quarantined child before deletion",
     )?;
     let kind = quarantined.st_mode & libc::S_IFMT;
     if kind == libc::S_IFDIR {
-        let child = openat_directory(fd, &cname)?;
-        let opened = fstat(child.as_raw_fd())?;
-        if identity_from_stat(&opened) != *expected {
+        let child = openat_directory(fd, &binding.name)?;
+        if identity_from_stat(&fstat(child.as_raw_fd())?) != binding.identity {
             bail!(
-                "directory entry changed during deletion: {}",
-                name.to_string_lossy()
+                "directory entry changed during deletion: {:?}",
+                binding.name
             );
         }
-        verify_linux_mount_for_fd(
-            child.as_raw_fd(),
-            expected_mount_id,
-            "opened quarantine child during deletion",
-        )?;
-        remove_directory_contents_unix(
-            child.as_raw_fd(),
-            quarantined.st_dev,
-            expected_mount_id,
-            policy,
-            depth.saturating_add(1),
-            budget,
-            deadline,
-        )?;
-        drop(child);
+        // DeletionFrame::open verifies the opened directory's mount before scanning it.
+        return Ok(Some(child));
+    }
+    if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
+        && (kind != libc::S_IFREG || quarantined.st_nlink != 1)
+    {
+        bail!(
+            "artifact entry changed to an unsafe type: {:?}",
+            binding.name
+        );
+    }
+    unlink_isolated_child_unix(fd, binding, kind, expected_mount_id, deadline)?;
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn unlink_isolated_child_unix(
+    fd: RawFd,
+    binding: &DeletionBinding,
+    kind: libc::mode_t,
+    expected_mount_id: u64,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    let directory = kind == libc::S_IFDIR;
+    if directory {
         ensure_before_deadline(deadline, "before child directory unlink")?;
-        let rebound = fstatat_no_follow(fd, &cname)?;
-        if rebound.st_mode & libc::S_IFMT != libc::S_IFDIR
-            || identity_from_stat(&rebound) != *expected
-        {
-            bail!(
-                "child directory binding changed immediately before removal: {}",
-                name.to_string_lossy()
-            );
-        }
-        verify_linux_mount_at(
-            fd,
-            &cname,
-            &rebound,
-            expected_mount_id,
-            "quarantine child directory before removal",
-        )?;
-        if unsafe { libc::unlinkat(fd, cname.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!(
-                    "failed to remove child directory {}",
-                    name.to_string_lossy()
-                )
-            });
-        }
-    } else {
-        if policy == TreeLinkPolicy::RejectLinksAndSpecialFiles
-            && (kind == libc::S_IFLNK || kind != libc::S_IFREG || quarantined.st_nlink != 1)
-        {
-            bail!(
-                "artifact entry changed to an unsafe type: {}",
-                name.to_string_lossy()
-            );
-        }
-        let rebound = fstatat_no_follow(fd, &cname)?;
-        if identity_from_stat(&rebound) != *expected || rebound.st_mode & libc::S_IFMT != kind {
-            bail!(
-                "child entry binding changed immediately before unlink: {}",
-                name.to_string_lossy()
-            );
-        }
-        verify_linux_mount_at(
-            fd,
-            &cname,
-            &rebound,
-            expected_mount_id,
-            "quarantine child entry before unlink",
-        )?;
+    }
+    let rebound = fstatat_no_follow(fd, &binding.name)?;
+    if identity_from_stat(&rebound) != binding.identity || rebound.st_mode & libc::S_IFMT != kind {
+        bail!(
+            "child entry binding changed immediately before unlink: {:?}",
+            binding.name
+        );
+    }
+    verify_linux_mount_at(
+        fd,
+        &binding.name,
+        &rebound,
+        expected_mount_id,
+        "quarantine child before removal",
+    )?;
+    if !directory {
         ensure_before_deadline(deadline, "before child unlink")?;
-        if unsafe { libc::unlinkat(fd, cname.as_ptr(), 0) } != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to unlink child {}", name.to_string_lossy()));
-        }
+    }
+    let flags = if directory { libc::AT_REMOVEDIR } else { 0 };
+    if unsafe { libc::unlinkat(fd, binding.name.as_ptr(), flags) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to unlink child {:?}", binding.name));
     }
     Ok(())
 }

@@ -796,6 +796,10 @@ impl RepositoryAuthenticator {
         self.common_root.path()
     }
 
+    pub(crate) fn common_root(&self) -> &SafeRoot {
+        &self.common_root
+    }
+
     pub(crate) fn verify_repository_binding(&self, expected: &RepositoryAuthBinding) -> Result<()> {
         validate_repository_binding(expected)?;
         self.verify()?;

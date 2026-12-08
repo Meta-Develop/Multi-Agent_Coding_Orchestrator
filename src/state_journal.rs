@@ -512,6 +512,55 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         Self::open_for_recovery(authenticator, &identity, true, true)
     }
 
+    /// Prove absence of the instance directory without opening any records or
+    /// initializing state. A missing record cannot establish instance absence.
+    pub(crate) fn instance_is_absent(
+        authenticator: &RepositoryAuthenticator,
+        instance_id: &str,
+    ) -> Result<bool> {
+        validate_spec::<S>()?;
+        validate_instance_id::<S>(instance_id)?;
+        let state_root = authenticator.state_root();
+        if !state_root.direct_child_exists(S::ROOT_NAME)? {
+            let registry_lock = BoundStateLock::try_acquire_optional_existing_exclusive(
+                state_root,
+                S::ROOT_LOCK_NAME,
+            )?;
+            authenticator.verify_epoch()?;
+            state_root.verify()?;
+            if state_root.direct_child_exists(S::ROOT_NAME)? {
+                bail!("checkpoint journal root appeared during instance inspection");
+            }
+            match registry_lock {
+                Some(lock) => lock.verify(state_root)?,
+                None if state_root.direct_child_exists(S::ROOT_LOCK_NAME)? => {
+                    bail!("checkpoint journal registry lock appeared during instance inspection");
+                }
+                None => {}
+            }
+            return Ok(true);
+        }
+
+        let journal_root = open_existing_journal_root::<S>(authenticator)?;
+        let root_lock = BoundStateLock::try_acquire_optional_existing_exclusive(
+            &journal_root,
+            S::ROOT_LOCK_NAME,
+        )?;
+        let absent = !journal_root.direct_child_exists(instance_id)?;
+        authenticator.verify_epoch()?;
+        state_root.verify()?;
+        journal_root.verify()?;
+        match root_lock {
+            Some(lock) => lock.verify(&journal_root)?,
+            // A publisher may have created the lock after the nonblocking probe.
+            None if journal_root.direct_child_exists(S::ROOT_LOCK_NAME)? => {
+                bail!("checkpoint journal root lock appeared during instance inspection");
+            }
+            None => {}
+        }
+        Ok(absent)
+    }
+
     /// Authenticate a recoverable published instance under its existing lock,
     /// without removing residue or publishing a repaired head.
     pub(crate) fn inspect_published_instance(

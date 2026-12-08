@@ -57,9 +57,10 @@ The corresponding target in the private `--ssh-trust` capability may contain
 These timestamps are illustrative and will expire. Admission is a coordinator
 capability, never a peer self-report or plan field. The public key must match the
 single literal host entry in the pinned known-hosts file. Qualification authorizes
-only each exact runtime/role pair. Advertisement age is capped at 30 seconds;
-qualification age at one hour. Revalidation blocks a new launch after expiry;
-an already submitted attempt retains its original custody for reconciliation,
+only each exact runtime/role pair and has a one-hour maximum age. For a live
+target, capacity comes from the authenticated probe and has a 30-second maximum
+age. The startup advertisement is used for snapshot selection. An already
+submitted attempt retains its original custody for reconciliation,
 cancellation, collection and cleanup. Fresh capacity is not a native-runtime or
 provider-admission qualification. Existing explicit SSH targets remain usable
 without peer admission; they retain the same candidate-only acceptance gate.
@@ -77,8 +78,8 @@ target, for example:
 }
 ```
 
-The lifecycle client queries the pinned helper immediately before every new
-launch, including after staging. The helper reads local capacity before opening
+The lifecycle client queries the pinned helper before staging and again immediately
+before every new launch. The helper reads local capacity before opening
 any lifecycle lock or creating state. Its evidence file must satisfy the local
 capacity probe's ownership, freshness, activity and qualification checks; omission
 produces zero capacity. A missing probe, unavailable host, stale report, protected
@@ -117,10 +118,15 @@ dependency; both declared expansion and delta source/result sizes are checked
 before libgit2 applies them. A compressed patch cannot authorize an unbounded
 allocation.
 
-A successful import is published atomically, without replacement, under
-`<json-log-parent>/ssh-candidates/<collection-key>/workspace/`. This is an isolated
-review repository; the supervisor's assignment worktree and index remain unchanged.
-Its private `candidate.json` binds the peer ID, collection/manifest/patch digests,
+A successful import publishes the review candidate atomically, without replacement.
+The persisted workspace lives at
+`<git-common-dir>/maco/ssh-candidates/<collection-key>/workspace/` in the repository's
+private `0700` `maco` store, outside disposable capture scratch and sealed run-artifact
+manifests. For legacy layouts, the durable SSH execution journal lives at
+`<git-common-dir>/maco/state/supervised-ssh-v1`. After repository state has been
+migrated, the journal lives in the repository's state namespace under the selected
+external `repository_state_root`.
+The candidate's private `candidate.json` binds the peer ID, collection/manifest/patch digests,
 pinned snapshot commit and derived candidate tree. Receipt fields contain no raw
 endpoint or IP address. For successful imports, every reentry verifies the receipt
 and worktree against the frozen inputs before cleanup, including after a recorded
@@ -145,6 +151,11 @@ replies remain uncertain and are reconciled with the identical attempt. Unknown
 launch/native cancellation custody always retains the workspace. A collection
 failure also retains remote files until a bounded collection can be persisted;
 it is never treated as successful cleanup.
+
+A failed attempt with confirmed terminal removal remains a launched attempt.
+The supervisor releases its local scratch and reconciles the run budget with
+missing provider usage. A claimed shared account allowance stays held for the
+trusted account observer to reconcile.
 
 ## Operator trust
 
@@ -285,13 +296,14 @@ only that session's workspace after terminal collection and explicit coordinator
 authorization; receipts/tombstones remain for exact-key reconciliation.
 
 The coordinator journals authenticated intent before effects and commits bounded
-collection chunks and their final digest before import. Remote results are
-candidate evidence, never an `ExternalAgentRun`. The current CLI coordinator
-stages bounded tracked files and prompt/schema inputs, translates declared paths,
-and persists the collected candidate, then refuses import/native recapture.
-It retains the remote workspace and leaves the local worktree unchanged. Hidden
-runtime/credential-like tracked paths are refused. No serialized usage/native
-flags can bypass existing claim, containment, accounting or acceptance gates.
+collection chunks and their final digest before import. The CLI stages bounded
+tracked files, the prompt, output schema and sibling report schemas. It maps the
+result to a declared output and keeps native worker journals and messaging
+capabilities on the coordinator. The coordinator verifies the patch against the
+frozen bundle, imports it into an isolated review worktree and cleans up a
+proven-terminal remote workspace. Native recapture and acceptance require
+independent trusted evidence. Hidden runtime and credential-like tracked paths
+are refused.
 
 ## Deterministic checks
 

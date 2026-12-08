@@ -182,6 +182,7 @@ fn inspect_prepared_slot(root: &SafeRoot, proof: &ContainerPreparation) -> Resul
         identity: identity_from_stat(&fstat(directory.as_raw_fd())?),
         directory: Arc::new(directory),
         policy: RootPolicy::OwnerPrivate,
+        parent: Some(Arc::new(root.clone())),
     };
     let names = slot.direct_child_names_bounded(1)?;
     if names.iter().any(|name| name != QUARANTINE_SENTINEL) {
@@ -984,6 +985,7 @@ fn complete_container_preparation(
         identity,
         directory: Arc::new(directory),
         policy: RootPolicy::OwnerPrivate,
+        parent: Some(Arc::new(root.clone())),
     };
     slot.verify()?;
     let existed =
@@ -1113,6 +1115,7 @@ fn open_container_with_entries(
         identity,
         directory: Arc::new(directory),
         policy: RootPolicy::OwnerPrivate,
+        parent: Some(Arc::new(root.clone())),
     };
     let has_sentinel = slot.direct_child_exists(QUARANTINE_SENTINEL)?;
     let (sentinel, cleanup_authorized) = if has_sentinel {
@@ -1406,6 +1409,7 @@ pub(crate) fn prepared_directory_quarantine(
         identity: identity_from_stat(&stat),
         directory: Arc::new(directory),
         policy: RootPolicy::OwnerPrivate,
+        parent: Some(Arc::new(root.clone())),
     };
     if !candidate.direct_child_exists(QUARANTINE_SENTINEL)? {
         return Ok(false);

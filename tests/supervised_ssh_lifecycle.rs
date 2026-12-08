@@ -34,6 +34,20 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+fn copy_candidate_directory(source: &Path, target: &Path) {
+    fs::create_dir(target).unwrap();
+    fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let destination = target.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_candidate_directory(&entry.path(), &destination);
+        } else {
+            fs::copy(entry.path(), destination).unwrap();
+        }
+    }
+}
+
 impl Fixture {
     fn new(program: &str, loss: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -73,7 +87,21 @@ helper=$1; shift
 request=$(mktemp '{dir}/request.XXXXXX')
 reply=$(mktemp '{dir}/reply.XXXXXX')
 cat > "$request"
+if [ -e '{dir}/hold-cleanup' ] && grep -aq '"operation":"cleanup"' "$request"; then
+  exit 255
+fi
 systemd-run --user --scope --quiet -p Delegate=yes "$helper" "$@" < "$request" > "$reply"
+if [ -e '{dir}/hold-import-record' ] && grep -aq '"operation":"collect"' "$request"; then
+  for record in '{dir}/coordinator/.git/maco/state/supervised-ssh-v1'/*/[0-9]*.json; do
+    last=$record
+  done
+  sequence=${{last##*/}}
+  sequence=${{sequence%.json}}
+  # This small collection writes started, one chunk, committed, then before_import.
+  blocked=$(printf '%s/%020d.json' "${{last%/*}}" "$((10#$sequence + 5))")
+  touch -- "$blocked"
+  printf '%s' "$blocked" > '{dir}/blocked-import-record'
+fi
 if grep -aq '"operation":"{loss}"' "$request" && [ ! -e '{dir}/lost' ]; then
   touch '{dir}/lost'
   exit 255
@@ -216,6 +244,17 @@ cat "$reply"
                     .any(|w| w == operation.as_bytes())
             })
             .count()
+    }
+
+    fn install_candidate_workload(&self) {
+        let bin = self.temp.path().join("remote/bin");
+        fs::create_dir(&bin).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        write(
+            &bin.join("i717l-offline"),
+            fs::read(&self.program).unwrap(),
+            0o700,
+        );
     }
 }
 
@@ -422,15 +461,32 @@ fn trust_tamper_permissions_replacement_and_target_mismatch_refuse() {
     ) {
         return;
     }
+    use std::os::unix::fs::MetadataExt;
+
     let f = Fixture::new(COMPLETE, "none");
+    let changed_at = || {
+        let metadata = fs::metadata(&f.trust_path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    let initial_change = changed_at();
     fs::set_permissions(&f.trust_path, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(OperatorTrust::load(&f.trust_path).is_err());
-    fs::set_permissions(&f.trust_path, fs::Permissions::from_mode(0o600)).unwrap();
+    // Both chmods can land in the original filesystem timestamp tick.
+    let start = Instant::now();
+    loop {
+        fs::set_permissions(&f.trust_path, fs::Permissions::from_mode(0o600)).unwrap();
+        if changed_at() != initial_change {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(f.trust.validate().is_err());
     let f = Fixture::new(COMPLETE, "none");
     let data = fs::read(&f.trust_path).unwrap();
-    fs::remove_file(&f.trust_path).unwrap();
-    write(&f.trust_path, data, 0o600);
+    let replacement = f.temp.path().join("replacement-trust.json");
+    write(&replacement, data, 0o600);
+    fs::rename(replacement, &f.trust_path).unwrap();
     assert!(f.trust.validate().is_err());
     let f = Fixture::new(COMPLETE, "none");
     write(
@@ -473,6 +529,392 @@ fn cli_configured_dispatch_persists_candidate_and_keeps_native_gate() {
 }
 
 #[test]
+fn cli_requires_canonical_candidate_before_cleanup() {
+    if skip_without_host_ownership("cli_requires_canonical_candidate_before_cleanup") {
+        return;
+    }
+    cli_candidate_recovery(CandidateRecovery::BeforeCleanup);
+}
+
+#[test]
+fn cli_refuses_new_environment_requirement_on_candidate_resume() {
+    if skip_without_host_ownership("cli_refuses_new_environment_requirement_on_candidate_resume") {
+        return;
+    }
+    cli_candidate_recovery(CandidateRecovery::EnvironmentBeforeImportRecord);
+}
+
+#[test]
+fn cli_revalidates_canonical_candidate_before_import_is_durable() {
+    if skip_without_host_ownership("cli_revalidates_canonical_candidate_before_import_is_durable") {
+        return;
+    }
+    cli_candidate_recovery(CandidateRecovery::CanonicalBeforeImportRecord);
+}
+
+#[test]
+fn cli_refuses_damaged_canonical_candidate_despite_valid_scratch_copy() {
+    if skip_without_host_ownership(
+        "cli_refuses_damaged_canonical_candidate_despite_valid_scratch_copy",
+    ) {
+        return;
+    }
+    cli_candidate_recovery(CandidateRecovery::CoexistingBeforeImportRecord);
+}
+
+#[derive(Clone, Copy)]
+enum CandidateRecovery {
+    BeforeCleanup,
+    EnvironmentBeforeImportRecord,
+    CanonicalBeforeImportRecord,
+    CoexistingBeforeImportRecord,
+}
+
+fn cli_candidate_recovery(recovery: CandidateRecovery) {
+    use multi_agent_runtime_system::{
+        external_agent::{EnvironmentNetworkAccess, EnvironmentRequirement, ExternalAgentCommand},
+        process_runner::WorkspaceAccess,
+        runtime_adapter::WritableLaunchTarget,
+        supervise::{remote_cli::operator_ssh_hosts, remote_execution::SshDispatchIdentity},
+    };
+    let interrupt_import = !matches!(recovery, CandidateRecovery::BeforeCleanup);
+    let f = Fixture::new(
+        r#"
+test "$#" -eq 5
+test "$1" = exec
+test "$2" = --json
+test "$3" = --output-last-message
+test "$5" = -
+printf 'new\n' > a.txt
+printf '#!/bin/sh\nexit 0\n' > executable.sh
+chmod 700 executable.sh
+printf '{"candidate":true}' > "$4"
+"#,
+        "none",
+    );
+    f.install_candidate_workload();
+    let repo_path = f.temp.path().join("coordinator");
+    let repo = init_candidate_repo(&repo_path);
+    let prompt = f.temp.path().join("prompt");
+    write(&prompt, "edit a.txt", 0o600);
+    let capture = f.temp.path().join("capture");
+    let scratch_root = capture.join("ssh-candidates");
+    fs::create_dir_all(&scratch_root).unwrap();
+    fs::set_permissions(&scratch_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let seed_command = ExternalAgentCommand::codex(
+        "i717l-offline",
+        &repo_path,
+        prompt,
+        capture.join("events"),
+        f.temp.path().join("result"),
+        Duration::from_secs(30),
+    );
+    let primary_command = seed_command
+        .clone()
+        .with_writable_launch_target(WritableLaunchTarget::PrimaryWorktree);
+    let read_only_command = seed_command
+        .clone()
+        .with_workspace_access(WorkspaceAccess::ReadOnly);
+    let environment_command =
+        seed_command
+            .clone()
+            .with_environment_requirement(EnvironmentRequirement::network(
+                EnvironmentNetworkAccess::Disabled,
+            ));
+    let hosts = operator_ssh_hosts(&f.trust_path).unwrap();
+    let dispatch = |run_id: &str, command: &ExternalAgentCommand| {
+        let error = hosts[0]
+            .dispatch(
+                &repo_path,
+                SshDispatchIdentity {
+                    run_id: run_id.into(),
+                    assignment_id: "candidate".into(),
+                    worker_id: None,
+                    attempt: 1.try_into().unwrap(),
+                },
+                &[PathBuf::from("a.txt"), PathBuf::from("executable.sh")],
+                command,
+                &ProcessCancellation::new(),
+            )
+            .unwrap_err();
+        format!("{error:#}")
+    };
+    for (run_id, command) in [
+        ("new-primary", &primary_command),
+        ("new-environment", &environment_command),
+        ("new-read-only", &read_only_command),
+    ] {
+        let error = dispatch(run_id, command);
+        assert!(
+            error.contains("requires a Codex candidate command"),
+            "{error}"
+        );
+    }
+    assert_eq!(f.count_requests("\"operation\":\"stage\""), 0);
+    assert!(!f.temp.path().join("options").exists());
+
+    let run_id = "candidate-recovery";
+    let hold = f.temp.path().join(if interrupt_import {
+        "hold-import-record"
+    } else {
+        "hold-cleanup"
+    });
+    write(&hold, "", 0o600);
+    let error = dispatch(run_id, &seed_command);
+    if interrupt_import {
+        let blocked = fs::read_to_string(f.temp.path().join("blocked-import-record")).unwrap();
+        assert!(error.contains(&blocked), "{error}");
+        fs::remove_file(blocked).unwrap();
+    } else {
+        assert!(error.contains("terminal cleanup uncertain"), "{error}");
+    }
+    assert!(ssh_journal_has_phase(repo.path(), "collection_committed"));
+    assert!(ssh_journal_has_phase(repo.path(), "before_import"));
+    assert_eq!(
+        ssh_journal_has_phase(repo.path(), "candidate_imported"),
+        !interrupt_import
+    );
+    assert!(!ssh_journal_has_phase(repo.path(), "cleanup_receipt"));
+    let remote = fs::read_dir(f.temp.path().join("remote"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("files").is_dir())
+        .unwrap();
+    let imported = fs::read_dir(repo.path().join("maco/ssh-candidates"))
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| entry.file_type().unwrap().is_dir())
+        .unwrap();
+    fs::remove_file(hold).unwrap();
+    let previous_cleanup_requests = if interrupt_import { 0 } else { 1 };
+    let previous_collect_requests = f.count_requests("\"operation\":\"collect\"");
+    let resume = || dispatch(run_id, &seed_command);
+    let assert_remote_held = || {
+        assert_eq!(
+            ssh_journal_has_phase(repo.path(), "candidate_imported"),
+            !interrupt_import
+        );
+        assert!(!ssh_journal_has_phase(repo.path(), "candidate_rejected"));
+        assert!(!ssh_journal_has_phase(repo.path(), "cleanup_receipt"));
+        assert_eq!(
+            f.count_requests("\"operation\":\"cleanup\""),
+            previous_cleanup_requests
+        );
+        assert!(remote.join("files").is_dir());
+    };
+    let candidate = imported.path();
+    let scratch_candidate = scratch_root.join(imported.file_name());
+    if matches!(recovery, CandidateRecovery::CanonicalBeforeImportRecord) {
+        fs::remove_dir(&scratch_root).unwrap();
+        std::os::unix::fs::symlink(capture.join("missing"), &scratch_root).unwrap();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = resume();
+        assert!(error.contains("expected 0700, observed 0755"), "{error}");
+        assert_remote_held();
+        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
+    } else {
+        copy_candidate_directory(&candidate, &scratch_candidate);
+        if matches!(recovery, CandidateRecovery::EnvironmentBeforeImportRecord) {
+            let error = dispatch(run_id, &environment_command);
+            assert!(
+                error.contains("requires a Codex candidate command"),
+                "{error}"
+            );
+            assert_remote_held();
+        }
+        if matches!(recovery, CandidateRecovery::BeforeCleanup) {
+            let held = capture.join("held-candidate");
+            fs::rename(&candidate, &held).unwrap();
+            let error = resume();
+            assert!(
+                error.contains("persisted candidate revalidation refused"),
+                "{error}"
+            );
+            assert!(!candidate.exists());
+            assert_remote_held();
+
+            fs::create_dir(&candidate).unwrap();
+            fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
+            write(&candidate.join("candidate.json"), b"{}", 0o600);
+            let error = resume();
+            assert!(
+                error.contains("persisted candidate revalidation refused"),
+                "{error}"
+            );
+            assert_remote_held();
+            fs::remove_file(candidate.join("candidate.json")).unwrap();
+            fs::remove_dir(&candidate).unwrap();
+            fs::rename(held, &candidate).unwrap();
+        }
+        if matches!(recovery, CandidateRecovery::CoexistingBeforeImportRecord) {
+            let receipt = fs::read(candidate.join("candidate.json")).unwrap();
+            let config = candidate.join(".git/config");
+            let original_config = fs::read(&config).unwrap();
+            fs::write(candidate.join("workspace/a.txt"), b"tampered\n").unwrap();
+            git2::Config::open(&config)
+                .unwrap()
+                .set_str("core.worktree", scratch_candidate.to_str().unwrap())
+                .unwrap();
+            let error = resume();
+            assert!(
+                error.contains("SSH candidate Git paths differ from the candidate directory"),
+                "{error}"
+            );
+            assert_eq!(fs::read(candidate.join("candidate.json")).unwrap(), receipt);
+            assert_remote_held();
+            fs::write(config, original_config).unwrap();
+            fs::write(candidate.join("workspace/a.txt"), b"new\n").unwrap();
+        }
+    }
+    let receipt_path = candidate.join("candidate.json");
+    let receipt = fs::read(&receipt_path).unwrap();
+    let file = candidate.join("workspace/a.txt");
+    let candidate_repo = git2::Repository::open(&candidate).unwrap();
+    let mut index = candidate_repo.index().unwrap();
+    let tracked_path = Path::new("workspace/a.txt");
+    let mut entry = index.get_path(tracked_path, 0).unwrap();
+    entry.flags |= (git2::IndexEntryFlag::VALID | git2::IndexEntryFlag::EXTENDED).bits();
+    entry.flags_extended |= git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+    index.add(&entry).unwrap();
+    index.write().unwrap();
+    index.read(true).unwrap();
+    let entry = index.get_path(tracked_path, 0).unwrap();
+    assert!(git2::IndexEntryFlag::from_bits_retain(entry.flags).is_valid());
+    assert!(
+        git2::IndexEntryExtendedFlag::from_bits_retain(entry.flags_extended).is_skip_worktree()
+    );
+
+    fs::write(&file, "bad\n").unwrap();
+    let error = resume();
+    assert!(
+        error.contains("persisted candidate revalidation refused")
+            && error.contains("candidate worktree drifted"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"bad\n");
+    assert_remote_held();
+
+    write(&file, "new\n", 0o610);
+    let error = resume();
+    assert!(
+        error.contains("persisted candidate revalidation refused")
+            && error.contains("candidate executable mode drifted"),
+        "{error}"
+    );
+    assert_remote_held();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let executable = candidate.join("workspace/executable.sh");
+    let executable_entry = index
+        .get_path(Path::new("workspace/executable.sh"), 0)
+        .unwrap();
+    assert_eq!(executable_entry.mode, 0o100755);
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o610)).unwrap();
+    let error = resume();
+    assert!(
+        error.contains("persisted candidate revalidation refused")
+            && error.contains("candidate executable mode drifted"),
+        "{error}"
+    );
+    assert_remote_held();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    if matches!(recovery, CandidateRecovery::CanonicalBeforeImportRecord) {
+        // The interrupted import can be rebuilt from the committed collection.
+        // Leave the dangling scratch root in place throughout the retry.
+        fs::rename(&candidate, capture.join("held-candidate")).unwrap();
+    }
+    let error = resume();
+    assert!(
+        error.contains("remote workspace removed; native acceptance refused"),
+        "{error}"
+    );
+    for phase in ["candidate_imported", "candidate_held", "cleanup_receipt"] {
+        assert!(ssh_journal_has_phase(repo.path(), phase), "missing {phase}");
+    }
+    assert!(!ssh_journal_has_phase(repo.path(), "candidate_recaptured"));
+    assert_eq!(f.count_requests("\"operation\":\"stage\""), 1);
+    assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
+    assert_eq!(
+        f.count_requests("\"operation\":\"collect\""),
+        previous_collect_requests
+    );
+    assert_eq!(
+        f.count_requests("\"operation\":\"cleanup\""),
+        previous_cleanup_requests + 1
+    );
+    assert!(remote.join("cleanup.json").is_file());
+    assert!(!remote.join("files").exists());
+    assert_eq!(fs::read(&file).unwrap(), b"new\n");
+    assert_eq!(fs::read(receipt_path).unwrap(), receipt);
+    if matches!(recovery, CandidateRecovery::CanonicalBeforeImportRecord) {
+        assert_eq!(
+            fs::read_link(&scratch_root).unwrap(),
+            capture.join("missing")
+        );
+    } else {
+        assert_eq!(
+            fs::read(scratch_candidate.join("workspace/a.txt")).unwrap(),
+            b"new\n"
+        );
+        assert_eq!(
+            fs::read(scratch_candidate.join("candidate.json")).unwrap(),
+            receipt
+        );
+    }
+    assert_eq!(fs::read(repo_path.join("a.txt")).unwrap(), b"old\n");
+}
+
+#[test]
+fn dispatch_rejects_tampered_trust_document_before_repository_state() {
+    use multi_agent_runtime_system::{
+        external_agent::ExternalAgentCommand,
+        supervise::{remote_cli::operator_ssh_hosts, remote_execution::SshDispatchIdentity},
+    };
+    let f = Fixture::new("exit 99", "none");
+    let hosts = operator_ssh_hosts(&f.trust_path).unwrap();
+    let missing_repo = f.temp.path().join("missing-repository");
+    let non_repo = f.temp.path().join("non-repository");
+    fs::create_dir(&non_repo).unwrap();
+    let repo_path = f.temp.path().join("coordinator");
+    let repo = init_candidate_repo(&repo_path);
+    fs::write(&f.trust_path, b"{}").unwrap();
+
+    for path in [&missing_repo, &non_repo, &repo_path] {
+        let command = ExternalAgentCommand::codex(
+            "i717l-offline",
+            path,
+            f.temp.path().join("prompt"),
+            f.temp.path().join("events"),
+            f.temp.path().join("result"),
+            Duration::from_secs(30),
+        );
+        let error = hosts[0]
+            .dispatch(
+                path,
+                SshDispatchIdentity {
+                    run_id: "tampered-trust".into(),
+                    assignment_id: "candidate".into(),
+                    worker_id: None,
+                    attempt: 1.try_into().unwrap(),
+                },
+                &[PathBuf::from("a.txt")],
+                &command,
+                &ProcessCancellation::new(),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("operator SSH trust changed; reload required"),
+            "{error:#}"
+        );
+    }
+    assert!(!missing_repo.exists());
+    assert_eq!(fs::read_dir(non_repo).unwrap().count(), 0);
+    assert!(!repo.commondir().join("maco").exists());
+    assert!(!f.temp.path().join("options").exists());
+}
+
+#[test]
 fn review_absent_delegation_is_actionable_and_retryable() {
     if skip_without_host_ownership("review_absent_delegation_is_actionable_and_retryable") {
         return;
@@ -499,33 +941,8 @@ fn review_absent_delegation_is_actionable_and_retryable() {
     cli_dispatch_case(true);
 }
 
-fn cli_dispatch_case(deny_delegation: bool) {
-    use multi_agent_runtime_system::{
-        external_agent::ExternalAgentCommand,
-        supervise::{remote_cli::operator_ssh_hosts, remote_execution::SshDispatchIdentity},
-    };
-    let f = Fixture::new(
-        r#"
-result=
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = --output-last-message ]; then shift; result=$1; fi
-  shift
-done
-printf 'new\n' > a.txt
-printf '{"candidate":true}' > "$result"
-"#,
-        "none",
-    );
-    let bin = f.temp.path().join("remote/bin");
-    fs::create_dir(&bin).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    write(
-        &bin.join("i717l-offline"),
-        fs::read(&f.program).unwrap(),
-        0o700,
-    );
-    let repo_path = f.temp.path().join("coordinator");
-    let repo = git2::Repository::init(&repo_path).unwrap();
+fn init_candidate_repo(repo_path: &Path) -> git2::Repository {
+    let repo = git2::Repository::init(repo_path).unwrap();
     let mut local = git2::Config::open(&repo.commondir().join("config")).unwrap();
     local.set_str("user.name", "test").unwrap();
     local.set_str("user.email", "test@invalid").unwrap();
@@ -544,16 +961,57 @@ printf '{"candidate":true}' > "$result"
         &[],
     )
     .unwrap();
+    repo
+}
+
+fn cli_dispatch_case(deny_delegation: bool) {
+    use multi_agent_runtime_system::{
+        external_agent::ExternalAgentCommand,
+        runtime_adapter::{RuntimeAdapterConfig, RuntimeId},
+        supervise::{remote_cli::operator_ssh_hosts, remote_execution::SshDispatchIdentity},
+    };
+    let f = Fixture::new(
+        r#"
+result=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --output-last-message ]; then shift; result=$1; fi
+  shift
+done
+test -r ../input/schemas/worker-report.schema.json
+printf 'new\n' > a.txt
+printf '{"candidate":true}' > "$result"
+"#,
+        "none",
+    );
+    f.install_candidate_workload();
+    let repo_path = f.temp.path().join("coordinator");
+    let repo = init_candidate_repo(&repo_path);
     let prompt = f.temp.path().join("prompt");
     write(&prompt, "edit a.txt", 0o600);
-    let command = ExternalAgentCommand::codex(
+    let capture = f.temp.path().join("capture");
+    fs::create_dir(&capture).unwrap();
+    fs::set_permissions(&capture, fs::Permissions::from_mode(0o700)).unwrap();
+    let schema = f.temp.path().join("worker-report.schema.json");
+    let output_schema = f.temp.path().join("worker-report.codex-output.schema.json");
+    write(&schema, "{}", 0o600);
+    write(&output_schema, "{}", 0o600);
+    let journal_path = f.temp.path().join("worker-journal.jsonl");
+    write(&journal_path, "coordinator journal fixture\n", 0o600);
+    let mut command = ExternalAgentCommand::codex(
         "i717l-offline",
         &repo_path,
         prompt,
-        f.temp.path().join("events"),
+        capture.join("events"),
         f.temp.path().join("result"),
         Duration::from_secs(30),
-    );
+    )
+    .with_read_only_input_file(schema)
+    .with_worker_journal_artifact("candidate", f.temp.path(), &journal_path);
+    command.output_schema = Some(output_schema);
+    command.runtime_adapter = Some(RuntimeAdapterConfig {
+        binary: Some(command.program.clone()),
+        ..RuntimeAdapterConfig::defaults(RuntimeId::Codex)
+    });
     let hosts = operator_ssh_hosts(&f.trust_path).unwrap();
     if deny_delegation {
         // Change only this disposable subprocess scope, never the shared lane.
@@ -656,8 +1114,13 @@ printf '{"candidate":true}' > "$result"
     );
     assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
     assert_eq!(f.count_requests("\"operation\":\"cleanup\""), 1);
+    fs::remove_dir_all(&capture).unwrap();
     assert_eq!(fs::read(repo_path.join("a.txt")).unwrap(), b"old\n");
-    let candidates = f.temp.path().join("ssh-candidates");
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        b"coordinator journal fixture\n"
+    );
+    let candidates = repo.path().join("maco/ssh-candidates");
     let imports = fs::read_dir(&candidates)
         .unwrap()
         .filter_map(Result::ok)
@@ -672,11 +1135,17 @@ printf '{"candidate":true}' > "$result"
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(imported.join("candidate.json")).unwrap()).unwrap();
     assert_eq!(receipt["peer_id"], "offline");
-    assert!(!receipt.to_string().contains("offline.invalid"));
     assert_eq!(
-        fs::metadata(&imported).unwrap().permissions().mode() & 0o777,
-        0o700
+        receipt["collection_key"],
+        imports[0].file_name().to_str().unwrap()
     );
+    assert!(!receipt.to_string().contains("offline.invalid"));
+    for private in [&repo.path().join("maco"), &candidates, &imported] {
+        assert_eq!(
+            fs::metadata(private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
     for session in fs::read_dir(f.temp.path().join("remote"))
         .unwrap()
         .filter_map(Result::ok)
@@ -687,25 +1156,57 @@ printf '{"candidate":true}' > "$result"
     }
     // The identical attempt resumes its persisted candidate without relaunch or
     // another cleanup. No native runtime flags are manufactured on reentry.
-    let retry = hosts[0]
-        .dispatch(
-            &repo_path,
-            SshDispatchIdentity {
-                run_id: "candidate-run".into(),
-                assignment_id: "candidate".into(),
-                worker_id: None,
-                attempt: 1.try_into().unwrap(),
-            },
-            &[PathBuf::from("a.txt")],
-            &command,
-            &ProcessCancellation::new(),
-        )
-        .unwrap_err();
-    assert!(format!("{retry:#}").contains("native acceptance refused"));
+    let retry = || {
+        hosts[0]
+            .dispatch(
+                &repo_path,
+                SshDispatchIdentity {
+                    run_id: "candidate-run".into(),
+                    assignment_id: "candidate".into(),
+                    worker_id: None,
+                    attempt: 1.try_into().unwrap(),
+                },
+                &[PathBuf::from("a.txt")],
+                &command,
+                &ProcessCancellation::new(),
+            )
+            .unwrap_err()
+    };
+    assert!(format!("{:#}", retry()).contains("native acceptance refused"));
+
+    // A durable current-format import requires the candidate in canonical storage.
+    let scratch = capture.join("ssh-candidates");
+    fs::create_dir_all(&scratch).unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o700)).unwrap();
+    let scratch_candidate = scratch.join(imports[0].file_name());
+    fs::rename(&imported, &scratch_candidate).unwrap();
+    let error = format!("{:#}", retry());
+    assert!(
+        error.contains("persisted candidate revalidation refused"),
+        "{error}"
+    );
+    assert!(scratch_candidate.is_dir());
+    assert!(!imported.exists());
+    fs::rename(scratch_candidate, &imported).unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = format!("{:#}", retry());
+    assert!(error.contains("native acceptance refused"), "{error}");
+    assert!(
+        error.contains("remote candidate bytes cannot create native runtime evidence"),
+        "{error}"
+    );
+    assert!(imported.is_dir());
     assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
     assert_eq!(f.count_requests("\"operation\":\"cleanup\""), 1);
-    let journal = repo.path().join("maco/state/supervised-ssh-v1");
-    let mut committed = false;
+    assert!(
+        ssh_journal_has_phase(repo.path(), "collection_committed"),
+        "candidate must be durable before native acceptance refusal"
+    );
+    assert!(!ssh_journal_has_phase(repo.path(), "candidate_recaptured"));
+}
+
+fn ssh_journal_has_phase(git_dir: &Path, phase: &str) -> bool {
+    let journal = git_dir.join("maco/state/supervised-ssh-v1");
     for dir in fs::read_dir(journal)
         .unwrap()
         .filter_map(Result::ok)
@@ -717,13 +1218,12 @@ printf '{"candidate":true}' > "$result"
             }
             let value: serde_json::Value =
                 serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
-            committed |= value["phase"] == "collection_committed";
+            if value["phase"] == phase {
+                return true;
+            }
         }
     }
-    assert!(
-        committed,
-        "candidate must be durable before native acceptance refusal"
-    );
+    false
 }
 
 #[test]

@@ -614,6 +614,46 @@ fn execute_nested_worker_dispatch(
                 context.external_runner,
             )
         })) {
+            Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
+                quiescence_verified = true;
+                outcome.usage_incomplete = true;
+                let settlement = reservation.settle_invoked_without_usage();
+                let persistence =
+                    persist_live_budget_binding(context.artifacts, &reservation, true);
+                drop(incoming_root);
+                drop(capture_root);
+                let cleanup = with_supervisor_artifacts(context.artifacts, |writer, _| {
+                    discard_invocation_scratches(writer, &incoming, &capture)
+                });
+                if let Err(failure) = settlement.and(persistence).and(cleanup) {
+                    return Err(error.context(format!("nested SSH completion: {failure:#}")));
+                }
+                let primary_unchanged = primary_worktree_snapshot(
+                    context.repo,
+                    context.execution_runtime,
+                )
+                .is_ok_and(|primary_after| {
+                    primary_after.inspection_problem().is_none()
+                        && primary_integrity_changes(&primary_before, &primary_after).is_empty()
+                });
+                safety_verified = primary_unchanged
+                    && admission
+                        .revalidate(&authority, worker_id, &command)
+                        .is_ok()
+                    && primary_worktree_snapshot(
+                        &preflight.worktree.path,
+                        context.execution_runtime,
+                    )
+                    .is_ok_and(|worker_after| {
+                        worker_after.inspection_problem().is_none()
+                            && primary_integrity_changes_outside_scope(
+                                &primary_integrity_changes(&worker_before, &worker_after),
+                                &subject.assigned_paths,
+                            )
+                            .is_empty()
+                    });
+                return Err(error);
+            }
             Ok(Err(error)) if !remote_execution::launch_may_have_started(&error) => {
                 invoked = false;
                 reservation.state = DispatchBudgetReservationState::Reserved(runtime);
@@ -1004,6 +1044,8 @@ mod tests {
     // Real authenticated parent resources, deterministic injected runner. These
     // exercise lifecycle plumbing, not provider availability or Linux confinement.
     fn execution_fixture(case: &str) -> Result<()> {
+        let ssh_cleaned = matches!(case, "ssh-cleaned" | "ssh-cleanup-failure");
+        let fail_scratch_cleanup = case == "ssh-cleanup-failure";
         let temp = tempfile::tempdir()?;
         let repo = temp.path().join("repo");
         WorktreeManager::init_repository(&repo, "main")?;
@@ -1184,7 +1226,8 @@ mod tests {
                 | "live-partial"
                 | "live-mismatch"
                 | "live-checkpoint-failure"
-        ) {
+        ) || ssh_cleaned
+        {
             RunBudgetLimits {
                 hard_tokens: Some(220_000),
                 ..Default::default()
@@ -1194,14 +1237,24 @@ mod tests {
         };
         let ledger = RunBudgetLedger::new(limits)?;
         let mut metadata = AssignmentMetadata::new();
-        if case == "ssh-untrusted" {
-            metadata.executors.insert(
-                ("parent".into(), Some("worker".into())),
+        if case == "ssh-untrusted" || ssh_cleaned {
+            let selection: ExecutorSelection =
                 serde_json::from_value(json!({"kind":"ssh", "target":{
-                    "host_id":"untrusted", "endpoint":"test.invalid", "user":"runner", "port":2222,
+                    "host_id":"test-peer", "endpoint":"test.invalid", "user":"runner", "port":2222,
                     "helper":"/opt/maco/helper", "root":"/srv/maco/workspaces"
-                }}))?,
-            );
+                }}))?;
+            #[cfg(target_os = "linux")]
+            if ssh_cleaned {
+                metadata
+                    .ssh_hosts
+                    .push(remote_execution::cleaned_failure_host(
+                        selection.clone(),
+                        fail_scratch_cleanup,
+                    ));
+            }
+            metadata
+                .executors
+                .insert((parent.id.clone(), Some(subject.id.clone())), selection);
         }
         if case.starts_with("live-") {
             let validation_writer = Arc::new(Mutex::new(ArtifactRunWriter::reserve(
@@ -1607,6 +1660,39 @@ mod tests {
                 assert_eq!(ledger.report()?.consumed.tokens, 0);
                 assert!(ledger.report()?.usage_complete);
             }
+            if ssh_cleaned {
+                let error = result.as_ref().err().unwrap();
+                assert!(remote_execution::terminal_cleanup_confirmed(error));
+                if fail_scratch_cleanup {
+                    assert!(format!("{error:#}").contains("nested SSH completion"));
+                } else {
+                    assert!(!outcome.external_containment_failed);
+                }
+                assert!(outcome.assignment_failed);
+                assert!(outcome.usage_incomplete);
+                assert!(!outcome.nested_quiescence_unknown);
+                let budget = ledger.report()?;
+                assert!(!budget.usage_complete);
+                assert_eq!(budget.dispatch_bindings.len(), 1);
+                let binding = &budget.dispatch_bindings[0];
+                assert_eq!(binding.invocation.assignment_id, subject.id);
+                assert_eq!(
+                    binding.invocation.parent_id.as_deref(),
+                    Some(parent.id.as_str())
+                );
+                assert_eq!(
+                    binding.state,
+                    crate::supervise_budget::BudgetDispatchState::Settled
+                );
+                assert_eq!(binding.charged_tokens, Some(binding.estimate_tokens));
+                assert_eq!(binding.usage_complete, Some(false));
+                assert_eq!(budget.consumed.tokens, binding.estimate_tokens);
+                assert_eq!(budget.charges.len(), 1);
+                let receipt: Value = serde_json::from_slice(&fs::read(
+                    run_dir.join("budget/dispatch-1.settled.json"),
+                )?)?;
+                assert_eq!(receipt["binding"], serde_json::to_value(binding)?);
+            }
             if matches!(case, "foreign-permit" | "wrong-permit-attempt") {
                 assert!(result
                     .as_ref()
@@ -1718,14 +1804,22 @@ mod tests {
             );
         }
         let layout = NestedArtifactLayout::new("parent", "worker", 1, 1)?;
+        let incoming = run_dir.join(layout.incoming);
         assert_eq!(
-            run_dir.join(layout.incoming).exists(),
-            matches!(case, "quiescence" | "panic")
+            incoming.exists(),
+            matches!(case, "quiescence" | "panic") || fail_scratch_cleanup
         );
         assert_eq!(
             run_dir.join(layout.capture).exists(),
             matches!(case, "quiescence" | "panic")
         );
+        #[cfg(target_os = "linux")]
+        if ssh_cleaned {
+            remote_execution::assert_retained_candidate(&repo)?;
+            if fail_scratch_cleanup {
+                assert!(incoming.with_extension("original").is_dir());
+            }
+        }
         if !matches!(case, "revoked" | "revoked-after") {
             assert_eq!(sync_store.snapshot()?, claims_before);
         }
@@ -1783,6 +1877,15 @@ mod tests {
             .into_inner()
             .map_err(|_| anyhow!("test artifacts poisoned"))?;
         drop(checkpoint);
+        #[cfg(target_os = "linux")]
+        if ssh_cleaned {
+            if fail_scratch_cleanup {
+                assert!(writer.resume_binding().is_err());
+            } else {
+                remote_execution::finalize_candidate_test_run(&repo, &run_id, writer)?;
+            }
+            return Ok(());
+        }
         if matches!(
             case,
             "live-budget"
@@ -1887,6 +1990,18 @@ mod tests {
     )]
     fn nested_ssh_without_trust_refuses_without_local_runner() -> Result<()> {
         execution_fixture("ssh-untrusted")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_ssh_terminal_failure_settles_invoked_budget() -> Result<()> {
+        execution_fixture("ssh-cleaned")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_ssh_terminal_failure_retains_custody_when_scratch_cleanup_fails() -> Result<()> {
+        execution_fixture("ssh-cleanup-failure")
     }
 
     #[test]

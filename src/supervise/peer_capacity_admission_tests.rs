@@ -72,7 +72,7 @@ impl HostDispatch for DispatchSeam {
         _: &ExternalAgentCommand,
         _: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
-        _: &std::cell::Cell<bool>,
+        _: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun> {
         if !self.already_launched.load(Ordering::SeqCst) {
             admit_new_launch()?;
@@ -192,6 +192,44 @@ fn fresh_authenticated_exact_pair_allows_new_peer_launch() {
 }
 
 #[test]
+fn peer_capacity_refresh_replaces_expired_startup_snapshot_before_dispatch() {
+    let (mut host, seam) = fixture();
+    let request = host.peer_assignment.take().unwrap();
+    let at = now();
+    let admission = host.peer_admission.as_mut().unwrap();
+    admission.advertised_at = at - 85;
+    admission.expires_at = at - 55;
+    admission.runtimes.clear();
+    admission.role_categories.clear();
+    let refusal = host
+        .clone()
+        .bind_peer_assignment(request.clone())
+        .err()
+        .context("binding without a live probe must refuse the expired snapshot")
+        .unwrap()
+        .to_string();
+    assert!(refusal.contains("peer placement refused"), "{refusal}");
+    assert!(refusal.contains("NoEligiblePeer"), "{refusal}");
+    assert!(refusal.contains("no fallback"), "{refusal}");
+    assert_eq!(seam.launches.load(Ordering::SeqCst), 0);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let host = host
+        .with_peer_capacity_probe(move |_, _| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Ok(report(now(), HostActivityState::Idle))
+        })
+        .bind_peer_assignment(request)
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(dispatch(&host).to_string().contains("fixture stopped"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(seam.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(host.peer_admission.unwrap().advertised_at, at - 85);
+}
+
+#[test]
 fn stale_snapshot_zero_and_wrong_exact_pair_refuse_launch() {
     let at = now();
     let mut wrong_pair = report(at, HostActivityState::Idle);
@@ -247,9 +285,7 @@ fn fresh_capacity_cannot_replace_expired_coordinator_qualification() {
     let mut host =
         host.with_peer_capacity_probe(|_, _| panic!("invalid coordinator facts must refuse first"));
     host.peer_admission.as_mut().unwrap().qualifications[0].expires_at = now() - 1;
-    assert!(dispatch(&host)
-        .to_string()
-        .contains("peer placement refused"));
+    assert!(dispatch(&host).to_string().contains("QualificationExpired"));
     assert_eq!(seam.launches.load(Ordering::SeqCst), 0);
 }
 
@@ -292,8 +328,8 @@ fn production_operator_hosts_install_real_probe_and_recheck_sealed_trust_before_
                 cancellation_grace_millis: 100, poll_interval_millis: 10,
             },
             "peer_admission":{
-                "host_key":key,"key_generation":1,"advertised_at":at,"expires_at":at+30,
-                "effective_capacity":2,"runtimes":["codex"],"role_categories":[ROLE],
+                "host_key":key,"key_generation":1,"advertised_at":at-85,"expires_at":at-55,
+                "effective_capacity":0,"runtimes":[],"role_categories":[],
                 "qualifications":[{"runtime":"codex","role_category":ROLE,
                     "qualified_at":at,"expires_at":at+3600}],
             },

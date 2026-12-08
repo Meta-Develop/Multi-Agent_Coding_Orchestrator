@@ -279,6 +279,19 @@ impl DispatchBudgetReservation<'_> {
         Ok(())
     }
 
+    fn settle_invoked_without_usage(&mut self) -> Result<()> {
+        let DispatchBudgetReservationState::Invoked(runtime) = self.state else {
+            bail!("budget reservation has no invoked dispatch to reconcile");
+        };
+        self.ledger.reconcile_for_runtime_if_configured(
+            self.reservation.id,
+            UsageMeasurement::Missing,
+            Some(runtime_name(runtime)),
+        )?;
+        self.state = DispatchBudgetReservationState::Settled;
+        Ok(())
+    }
+
     fn settle_bound_runtime(
         &mut self,
         run: &ExternalAgentRun,

@@ -4636,6 +4636,22 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             }));
             match result {
                 Ok(Ok(run)) => Ok(run),
+                Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
+                    // Confirmed removal releases remote resources. The invocation
+                    // still needs a Missing settlement and its durable quota hold.
+                    drop(messaging_server);
+                    outcome.usage_incomplete = true;
+                    let settlement = budget_reservation.settle_invoked_without_usage();
+                    if let Some(state) = release_state {
+                        state.store(1, Ordering::Release);
+                    }
+                    Err(match settlement {
+                        Ok(()) => error,
+                        Err(settlement) => error.context(format!(
+                            "SSH terminal attempt usage settlement failed: {settlement:#}"
+                        )),
+                    })
+                }
                 Ok(Err(error)) if !remote_execution::launch_may_have_started(&error) => {
                     // No remote provider can write these local resources. Close
                     // the bearer endpoint and use ordinary not-started cleanup.
@@ -4651,16 +4667,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     outcome.external_containment_failed = true;
                     outcome.usage_incomplete = true;
                     cancellation.cancel();
-                    let settlement = budget_reservation
-                        .ledger
-                        .reconcile_for_runtime_if_configured(
-                            budget_reservation.reservation.id,
-                            UsageMeasurement::Missing,
-                            Some(runtime_name(launch_runtime)),
-                        );
-                    if settlement.is_ok() {
-                        budget_reservation.state = DispatchBudgetReservationState::Settled;
-                    }
+                    let settlement = budget_reservation.settle_invoked_without_usage();
                     let detail = match failure {
                         Ok(Err(error)) => format!("{error:#}"),
                         Err(_) => "SSH coordinator panicked".into(),
@@ -4885,13 +4892,27 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         let external_run = match external_run_result {
             Ok(run) => run,
             Err(error) => {
-                budget_reservation.settle_not_started()?;
+                if !remote_execution::terminal_cleanup_confirmed(&error) {
+                    budget_reservation.settle_not_started()?;
+                }
                 drop(incoming_output_root);
                 drop(capture_output_root);
-                with_supervisor_artifacts(artifacts, |writer, _| {
+                let cleanup = with_supervisor_artifacts(artifacts, |writer, _| {
                     discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
-                })?;
-                return Err(error).context("failed to produce deterministic child output");
+                });
+                let error = match cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => {
+                        error.context(format!("child scratch cleanup failed: {cleanup:#}"))
+                    }
+                };
+                let error = match budget_binding_persistence {
+                    Ok(()) => error,
+                    Err(persistence) => error.context(format!(
+                        "child budget settlement persistence failed: {persistence:#}"
+                    )),
+                };
+                return Err(error).context("failed to produce child output");
             }
         };
         let environment_blocked = external_run.environment_blocked();
@@ -10452,12 +10473,19 @@ mod decomposition_tests {
     static GROK_BINARY_ENVIRONMENT_LOCK: Mutex<()> = Mutex::new(());
 
     #[cfg(target_os = "linux")]
-    fn verify_prepared_researcher_messaging_prompt(
+    fn verify_prepared_terminal_dispatch(
         with_source_inputs: bool,
         dispatch_case: Option<&str>,
     ) -> Result<()> {
-        let runtime = if dispatch_case.is_some_and(|case| !matches!(case, "codex" | "ssh-refusal"))
-        {
+        let ssh_dispatch = dispatch_case.is_some_and(|case| case.starts_with("ssh-"));
+        let ssh_cleaned = matches!(dispatch_case, Some("ssh-cleaned" | "ssh-cleanup-failure"));
+        let fail_scratch_cleanup = dispatch_case == Some("ssh-cleanup-failure");
+        let role = if ssh_cleaned {
+            AgentRole::Worker
+        } else {
+            AgentRole::Researcher
+        };
+        let runtime = if dispatch_case.is_some_and(|case| case != "codex") && !ssh_dispatch {
             SupervisorRuntime::GeminiCli
         } else {
             SupervisorRuntime::Codex
@@ -10478,18 +10506,19 @@ mod decomposition_tests {
         commit_fixture_repository(&repo);
         drop(crate::artifacts::repository_auth_writer(&repo)?);
         let mut plan_value = serde_json::json!({
-            "task": "Read the assigned source and report cited findings without changes.",
+            "task": if ssh_cleaned { "Update the assigned file and report the change." } else { "Read the assigned source and report cited findings without changes." },
             "max_depth": 2, "max_child_assignments": 1, "max_child_retries": 0,
             "max_gate_corrections": 0, "child_timeout_seconds": 10,
             "semantic_coordination": "off",
             "role_models": {
-                "researcher": {"model": "gpt-6.1-sol", "reasoning_effort": "xhigh"}
+                (role.as_str()): {"model": "gpt-6.1-sol", "reasoning_effort": "xhigh"}
             },
             "assignments": [{
-                "id": "researcher-prompt-order", "phase": "execution", "runtime": "codex",
-                "role": "researcher", "role_category": "read_only_researcher",
+                "id": if ssh_cleaned { "worker-ssh-cleaned" } else { "researcher-prompt-order" },
+                "phase": "execution", "runtime": "codex",
+                "role": role, "role_category": role.authority_category(),
                 "assigned_paths": ["README.md"], "worker_assignments": [],
-                "task": "Inspect README.md. No writes or delegation."
+                "task": if ssh_cleaned { "Update README.md. No delegation." } else { "Inspect README.md. No writes or delegation." }
             }]
         });
         if dispatch_case.is_some() {
@@ -10514,7 +10543,11 @@ mod decomposition_tests {
         let options = SupervisorRunOptions {
             repo: repo.clone(),
             plan_file: temp.path().join("plan.json"),
-            run_id: RunId::new("researcher-prompt-order-run")?,
+            run_id: RunId::new(if ssh_cleaned {
+                dispatch_case.unwrap()
+            } else {
+                "researcher-prompt-order-run"
+            })?,
             parent_node: None,
             codex_bin: PathBuf::from("unused-codex"),
             runtime,
@@ -10559,14 +10592,23 @@ mod decomposition_tests {
             ..Default::default()
         })?;
         let mut assignment_metadata = loaded.assignment_metadata.clone();
-        if dispatch_case == Some("ssh-refusal") {
-            assignment_metadata.executors.insert(
-                (assignment.id.clone(), None),
+        if ssh_dispatch {
+            let selection: ExecutorSelection =
                 serde_json::from_value(json!({"kind":"ssh", "target":{
-                    "host_id":"untrusted", "endpoint":"test.invalid", "user":"runner", "port":2222,
+                    "host_id":"test-peer", "endpoint":"test.invalid", "user":"runner", "port":2222,
                     "helper":"/opt/maco/helper", "root":"/srv/maco/workspaces"
-                }}))?,
-            );
+                }}))?;
+            if ssh_cleaned {
+                assignment_metadata
+                    .ssh_hosts
+                    .push(remote_execution::cleaned_failure_host(
+                        selection.clone(),
+                        fail_scratch_cleanup,
+                    ));
+            }
+            assignment_metadata
+                .executors
+                .insert((assignment.id.clone(), None), selection);
         }
         if dispatch_case.is_some() {
             let authority_writer = Arc::new(Mutex::new(ArtifactRunWriter::reserve(
@@ -10686,13 +10728,29 @@ mod decomposition_tests {
         };
         let preflight = match prepare_assignment_execution(&context, &mut outcome)? {
             AssignmentExecutionDisposition::Continue(preflight) => preflight,
-            AssignmentExecutionDisposition::Complete => bail!("researcher preflight refused"),
+            AssignmentExecutionDisposition::Complete => {
+                bail!("terminal assignment preflight refused")
+            }
         };
         let schema_path = dirs.schemas.join("orchestrator-review-report.schema.json");
         let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
         let auditor_schema_path = dirs.schemas.join("auditor-report.schema.json");
-        fs::create_dir_all(&dirs.schemas)?;
-        fs::write(&auditor_schema_path, "{\"type\":\"object\"}\n")?;
+        with_supervisor_artifacts(&artifacts, |writer, _| {
+            let schema = json!({"type": "object"});
+            writer.write_json(
+                dirs.relative(&auditor_schema_path)?,
+                &schema,
+                ArtifactFileDisposition::PrivateEvidence,
+            )?;
+            if ssh_cleaned {
+                writer.write_json(
+                    dirs.relative(&worker_schema_path)?,
+                    &schema,
+                    ArtifactFileDisposition::PrivateEvidence,
+                )?;
+            }
+            Ok(())
+        })?;
         let mut prepared = match prepare_child_attempt(
             &context,
             &mut outcome,
@@ -10708,9 +10766,23 @@ mod decomposition_tests {
             None,
         )? {
             AssignmentExecutionDisposition::Continue(prepared) => prepared,
-            AssignmentExecutionDisposition::Complete => bail!("researcher preparation refused"),
+            AssignmentExecutionDisposition::Complete => {
+                bail!("terminal assignment preparation refused")
+            }
         };
-        assert_eq!(prepared.command.workspace_access, WorkspaceAccess::ReadOnly);
+        if ssh_cleaned {
+            assert_eq!(
+                prepared.command.workspace_access,
+                WorkspaceAccess::ReadWrite
+            );
+            assert_eq!(
+                prepared.command.writable_launch_target,
+                crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree
+            );
+            assert!(prepared.command.uses_live_app_server_budget());
+        } else {
+            assert_eq!(prepared.command.workspace_access, WorkspaceAccess::ReadOnly);
+        }
         assert_eq!(
             prepared.command.researcher_source_inputs.len(),
             usize::from(with_source_inputs)
@@ -10756,6 +10828,7 @@ mod decomposition_tests {
                 prepared.incoming_scratch.path().to_path_buf(),
                 prepared.capture_scratch.path().to_path_buf(),
             ];
+            let reserved_tokens = prepared.budget_reservation.reservation.tokens;
             let dispatched = dispatch_and_capture_child_attempt(
                 &context,
                 &mut outcome,
@@ -10764,16 +10837,48 @@ mod decomposition_tests {
                 1,
                 prepared,
             );
-            if case == "ssh-refusal" {
-                assert!(dispatched.is_err());
+            if ssh_dispatch {
+                let error = dispatched
+                    .err()
+                    .context("SSH fixture unexpectedly completed")?;
+                let launched = ssh_cleaned;
+                assert_eq!(remote_execution::launch_may_have_started(&error), launched);
+                assert_eq!(
+                    remote_execution::terminal_cleanup_confirmed(&error),
+                    launched
+                );
                 assert_eq!(runner_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
                 assert!(!outcome.external_containment_failed);
-                assert!(!outcome.usage_incomplete);
+                assert_eq!(outcome.usage_incomplete, launched);
                 let report = budget_ledger.report()?;
                 assert_eq!(report.active_reservations, 0);
-                assert_eq!(report.consumed.tokens, 0);
-                assert!(report.usage_complete);
-                assert!(scratches.iter().all(|path| !path.exists()));
+                assert_eq!(
+                    report.consumed.tokens,
+                    if launched { reserved_tokens } else { 0 }
+                );
+                assert_eq!(report.usage_complete, !launched);
+                if launched {
+                    assert_eq!(report.dispatch_bindings.len(), 1);
+                    let binding = &report.dispatch_bindings[0];
+                    assert_eq!(binding.invocation.assignment_id, assignment.id);
+                    assert_eq!(
+                        binding.state,
+                        crate::supervise_budget::BudgetDispatchState::Settled
+                    );
+                    assert_eq!(binding.charged_tokens, Some(reserved_tokens));
+                    assert_eq!(binding.usage_complete, Some(false));
+                    assert!(format!("{error:#}")
+                        .contains("remote candidate bytes cannot create native runtime evidence"));
+                }
+                assert_eq!(scratches[0].exists(), fail_scratch_cleanup);
+                assert!(!scratches[1].exists());
+                if launched {
+                    remote_execution::assert_retained_candidate(&repo)?;
+                }
+                if fail_scratch_cleanup {
+                    assert!(format!("{error:#}").contains("child scratch cleanup failed"));
+                    assert!(scratches[0].with_extension("original").is_dir());
+                }
                 let endpoint = SSH_DISPATCH_ENDPOINT
                     .with(|slot| slot.borrow_mut().take())
                     .context("SSH fixture did not bind messaging")?;
@@ -10785,6 +10890,19 @@ mod decomposition_tests {
                     .is_err(),
                     "refused SSH dispatch leaked its loopback listener"
                 );
+                drop(preflight);
+                artifacts
+                    .into_inner()
+                    .map_err(|_| anyhow!("test artifacts poisoned"))?;
+                if fail_scratch_cleanup {
+                    assert!(artifact_writer.resume_binding().is_err());
+                } else if launched {
+                    remote_execution::finalize_candidate_test_run(
+                        &repo,
+                        &options.run_id,
+                        artifact_writer,
+                    )?;
+                }
                 return Ok(());
             }
             if matches!(case, "stopped" | "released") {
@@ -10830,19 +10948,31 @@ mod decomposition_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn prepared_researcher_source_inputs_preserve_messaging_appendix() -> Result<()> {
-        verify_prepared_researcher_messaging_prompt(true, None)
+        verify_prepared_terminal_dispatch(true, None)
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn ssh_prelaunch_refusal_closes_messaging_scratches_and_budget() -> Result<()> {
-        verify_prepared_researcher_messaging_prompt(false, Some("ssh-refusal"))
+        verify_prepared_terminal_dispatch(false, Some("ssh-refusal"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ssh_terminal_failure_closes_scratches_and_settles_invoked_budget() -> Result<()> {
+        verify_prepared_terminal_dispatch(false, Some("ssh-cleaned"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ssh_terminal_failure_retains_custody_when_scratch_cleanup_fails() -> Result<()> {
+        verify_prepared_terminal_dispatch(false, Some("ssh-cleanup-failure"))
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn prepared_researcher_without_source_inputs_preserves_messaging_appendix() -> Result<()> {
-        verify_prepared_researcher_messaging_prompt(false, None)
+        verify_prepared_terminal_dispatch(false, None)
     }
 
     #[cfg(target_os = "linux")]
@@ -10850,7 +10980,7 @@ mod decomposition_tests {
     fn ordinary_read_only_dispatch_final_grant_survives_parent_timeout_and_refuses_stop_release_mutation(
     ) -> Result<()> {
         for case in ["codex", "gemini", "stopped", "released"] {
-            verify_prepared_researcher_messaging_prompt(false, Some(case))?;
+            verify_prepared_terminal_dispatch(false, Some(case))?;
         }
         Ok(())
     }

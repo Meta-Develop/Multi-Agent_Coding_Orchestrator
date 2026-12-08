@@ -39,6 +39,12 @@ use std::os::windows::{
 
 pub const DEFAULT_MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// An observed entry violates a state file or directory content bound.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct StateContentViolation(pub String);
+
 #[cfg(target_os = "linux")]
 const MAX_TREE_DEPTH: usize = 128;
 #[cfg(unix)]
@@ -75,6 +81,8 @@ pub struct SafeRoot {
     identity: FileIdentity,
     directory: Arc<File>,
     policy: RootPolicy,
+    #[cfg(unix)]
+    parent: Option<Arc<SafeRoot>>,
 }
 
 #[derive(Debug)]
@@ -203,11 +211,11 @@ impl DirectChildBinding {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-type DirectChildBeforeQuarantineUnlinkHook = Option<Box<dyn FnOnce()>>;
+type DirectoryTestHook = Option<Box<dyn FnOnce()>>;
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
-    static DIRECT_CHILD_BEFORE_QUARANTINE_UNLINK_HOOK: std::cell::RefCell<DirectChildBeforeQuarantineUnlinkHook> =
+    static DIRECT_CHILD_BEFORE_QUARANTINE_UNLINK_HOOK: std::cell::RefCell<DirectoryTestHook> =
         std::cell::RefCell::new(None);
 }
 
@@ -229,6 +237,37 @@ fn run_direct_child_before_quarantine_unlink_hook() {
 #[cfg(all(not(test), target_os = "linux"))]
 fn run_direct_child_before_quarantine_unlink_hook() {}
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static FAIL_DIRECTORY_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_FAILED_RENAME_ROLLBACK: std::cell::RefCell<DirectoryTestHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fail_next_directory_sync(path: &Path) {
+    FAIL_DIRECTORY_SYNC.with(|slot| slot.replace(Some(path.to_path_buf())));
+}
+
+/// One-shot injected directory sync failure for the directory at `path`.
+#[cfg(all(test, target_os = "linux"))]
+fn check_injected_directory_sync_failure(path: &Path) -> Result<()> {
+    let injected = FAIL_DIRECTORY_SYNC.with(|slot| {
+        let mut armed = slot.borrow_mut();
+        if armed.as_deref() == Some(path) {
+            armed.take();
+            true
+        } else {
+            false
+        }
+    });
+    if injected {
+        return Err(std::io::Error::from_raw_os_error(libc::EIO))
+            .context("injected directory sync failure");
+    }
+    Ok(())
+}
+
 impl ReservedDirectory {
     pub fn path(&self) -> &Path {
         &self.path
@@ -236,6 +275,24 @@ impl ReservedDirectory {
 
     pub fn identity(&self) -> &FileIdentity {
         &self.identity
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_owner_private_pinned(&self, root: &SafeRoot) -> Result<SafeRoot> {
+        self.bind_owner_private_pinned_at(root, &self.name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bind_owner_private_pinned_at(&self, root: &SafeRoot, name: &OsStr) -> Result<SafeRoot> {
+        let child = SafeRoot {
+            path: root.path.join(name),
+            identity: self.identity.clone(),
+            directory: Arc::new(self.directory.try_clone()?),
+            policy: RootPolicy::OwnerPrivate,
+            parent: Some(Arc::new(root.clone())),
+        };
+        child.verify_descriptor_pinned()?;
+        Ok(child)
     }
 
     pub fn verify(&self, root: &SafeRoot) -> Result<()> {
@@ -285,19 +342,29 @@ enum RootPolicy {
 impl SafeRoot {
     /// Creates or opens an owner-private directory without traversing links.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_or_create_with_policy(path.as_ref(), RootPolicy::OwnerPrivate)
+        Self::open_or_create_with_policy(path.as_ref(), RootPolicy::OwnerPrivate, false)
+    }
+
+    /// Creates or opens an owner-private directory, requiring the containing
+    /// directory of every walked component to be flushed successfully.
+    pub(crate) fn open_or_create_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_or_create_with_policy(path.as_ref(), RootPolicy::OwnerPrivate, true)
     }
 
     /// Creates or opens a current-user-owned managed directory. Existing 0700
     /// and 0755-style roots are accepted, but group/world-writable roots are
     /// refused and existing permissions are never changed.
     pub fn open_or_create_managed(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_or_create_with_policy(path.as_ref(), RootPolicy::Managed)
+        Self::open_or_create_with_policy(path.as_ref(), RootPolicy::Managed, false)
     }
 
-    fn open_or_create_with_policy(path: &Path, policy: RootPolicy) -> Result<Self> {
+    fn open_or_create_with_policy(
+        path: &Path,
+        policy: RootPolicy,
+        strict_parent_flush: bool,
+    ) -> Result<Self> {
         let path = absolute_normalized(path)?;
-        let directory = secure_create_directory(&path, policy)?;
+        let directory = secure_create_directory(&path, policy, strict_parent_flush)?;
         let metadata = directory
             .metadata()
             .with_context(|| format!("failed to inspect safe root handle {}", path.display()))?;
@@ -312,6 +379,8 @@ impl SafeRoot {
             identity,
             directory: Arc::new(directory),
             policy,
+            #[cfg(unix)]
+            parent: None,
         })
     }
 
@@ -319,11 +388,16 @@ impl SafeRoot {
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         let path = absolute_normalized(path.as_ref())?;
         let directory = open_existing_directory(&path)?;
+        Self::from_opened_directory(path, directory, RootPolicy::Managed)
+    }
+
+    /// Validates an already opened existing directory under the requested root policy.
+    fn from_opened_directory(path: PathBuf, directory: File, policy: RootPolicy) -> Result<Self> {
         let metadata = directory
             .metadata()
             .with_context(|| format!("failed to inspect safe root handle {}", path.display()))?;
         ensure_directory_metadata(&path, &metadata)?;
-        ensure_root_policy(&path, &metadata, RootPolicy::Managed)?;
+        ensure_root_policy(&path, &metadata, policy)?;
         #[cfg(windows)]
         let identity = identity_from_open_handle(&directory, &path)?;
         #[cfg(not(windows))]
@@ -332,8 +406,68 @@ impl SafeRoot {
             path,
             identity,
             directory: Arc::new(directory),
-            policy: RootPolicy::Managed,
+            policy,
+            #[cfg(unix)]
+            parent: None,
         })
+    }
+
+    /// Opens an existing directory without creating anything, flushing the
+    /// containing directory of every walked component. A failed parent
+    /// open or flush is returned to the caller.
+    /// A missing component fails with a downcastable `NotFound` io error.
+    #[cfg(unix)]
+    pub(crate) fn open_existing_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
+        let path = absolute_normalized(path.as_ref())?;
+        let directory = open_unix_directory_with(&path, DirectoryWalk::FlushParents)?;
+        Self::from_opened_directory(path, directory, RootPolicy::Managed)
+    }
+
+    /// Opens an existing directory; non-unix platforms have no parent flush.
+    #[cfg(not(unix))]
+    pub(crate) fn open_existing_and_flush_parents(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_existing(path)
+    }
+
+    /// Opens an owner-private directory through root- or current-user-owned ancestors.
+    /// Ancestors with group or world write permission must have the sticky bit set.
+    #[cfg(unix)]
+    pub(crate) fn open_existing_owner_private_with_safe_ancestors(
+        path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        // Normalization would otherwise skip the component before `..`.
+        if path.components().any(|part| part == Component::ParentDir) {
+            bail!(
+                "safe root path contains a parent component: {}",
+                path.display()
+            );
+        }
+        let path = absolute_normalized(path)?;
+        let directory = open_unix_directory_with(&path, DirectoryWalk::SafeAncestors)?;
+        Self::from_opened_directory(path, directory, RootPolicy::OwnerPrivate)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn open_existing_owner_private_with_safe_ancestors(
+        path: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::open_existing(path)
+    }
+
+    /// Checks an existing scratch base and its ancestors before creating a child.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_safe_scratch_base(path: &Path) -> Result<()> {
+        let directory = open_unix_directory_with(path, DirectoryWalk::SafeAncestors)?;
+        check_safe_ancestor(&directory, path)
+    }
+
+    /// Requires the pinned directory to satisfy the owner-private policy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_owner_private(mut self) -> Result<Self> {
+        self.policy = RootPolicy::OwnerPrivate;
+        self.verify()?;
+        Ok(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -380,24 +514,7 @@ impl SafeRoot {
         self.verify()?;
         #[cfg(target_os = "linux")]
         {
-            let held = linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id;
-            let rebound = open_existing_directory(&self.path).with_context(|| {
-                format!(
-                    "safe root path is no longer reachable for mount verification: {}",
-                    self.path.display()
-                )
-            })?;
-            let rebound_mount = linux_mount_identity_for_fd(rebound.as_raw_fd())?.mount_id;
-            if held != rebound_mount {
-                bail!(
-                    "safe root mount binding changed at {} (descriptor {}, pathname {})",
-                    self.path.display(),
-                    held,
-                    rebound_mount
-                );
-            }
-            self.verify()?;
-            Ok(held)
+            Ok(linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id)
         }
         #[cfg(not(target_os = "linux"))]
         bail!(
@@ -469,7 +586,7 @@ impl SafeRoot {
                 observed
             );
         }
-        let path_handle = open_existing_directory(&self.path).with_context(|| {
+        let path_handle = self.reopen_directory_binding().with_context(|| {
             format!(
                 "safe root path is no longer reachable: {}",
                 self.path.display()
@@ -495,7 +612,71 @@ impl SafeRoot {
                 path_identity
             );
         }
+        #[cfg(target_os = "linux")]
+        {
+            let held_mount = linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id;
+            verify_linux_mount_for_fd(path_handle.as_raw_fd(), held_mount, "safe root path")?;
+            if let Some(parent) = &self.parent {
+                self.verify_child_mount(parent, &path_handle)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Validates the held directory and its parent-relative binding. The
+    /// caller checks the top-level pathname at its transaction boundaries.
+    #[cfg(unix)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn verify_descriptor_pinned(&self) -> Result<()> {
+        let held = fstat(self.directory.as_raw_fd())?;
+        if held.st_nlink == 0 || identity_from_stat(&held) != self.identity {
+            bail!(
+                "safe root descriptor is unlinked or changed at {}",
+                self.path.display()
+            );
+        }
+        let metadata = self.directory.metadata()?;
+        ensure_directory_metadata(&self.path, &metadata)?;
+        ensure_root_policy(&self.path, &metadata, self.policy)?;
+        if let Some(parent) = &self.parent {
+            parent.verify_descriptor_pinned()?;
+            let name = self.path.file_name().context("missing safe child name")?;
+            let rebound = openat_directory(parent.directory.as_raw_fd(), &c_string(name)?)?;
+            let stat = fstat(rebound.as_raw_fd())?;
+            if stat.st_nlink == 0 || identity_from_stat(&stat) != self.identity {
+                bail!("safe root child binding changed at {}", self.path.display());
+            }
+            #[cfg(target_os = "linux")]
+            self.verify_child_mount(parent, &rebound)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    #[allow(dead_code)]
+    pub(crate) fn verify_descriptor_pinned(&self) -> Result<()> {
+        self.verify()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_child_mount(&self, parent: &SafeRoot, rebound: &File) -> Result<()> {
+        let parent_mount = linux_mount_identity_for_fd(parent.directory.as_raw_fd())?.mount_id;
+        verify_linux_mount_for_fd(
+            self.directory.as_raw_fd(),
+            parent_mount,
+            "safe child directory",
+        )?;
+        verify_linux_mount_for_fd(rebound.as_raw_fd(), parent_mount, "rebound child directory")
+    }
+
+    fn reopen_directory_binding(&self) -> Result<File> {
+        #[cfg(unix)]
+        if let Some(parent) = &self.parent {
+            parent.verify()?;
+            let name = self.path.file_name().context("missing safe child name")?;
+            return openat_directory(parent.directory.as_raw_fd(), &c_string(name)?);
+        }
+        open_existing_directory(&self.path)
     }
 
     pub fn direct_child(&self, name: impl AsRef<OsStr>) -> Result<PathBuf> {
@@ -505,9 +686,21 @@ impl SafeRoot {
     }
 
     pub fn ensure_direct_child_absent(&self, name: impl AsRef<OsStr>) -> Result<()> {
-        let name = name.as_ref();
+        self.ensure_direct_child_absent_with(name.as_ref(), Self::verify)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ensure_direct_child_absent_pinned(&self, name: impl AsRef<OsStr>) -> Result<()> {
+        self.ensure_direct_child_absent_with(name.as_ref(), Self::verify_descriptor_pinned)
+    }
+
+    fn ensure_direct_child_absent_with(
+        &self,
+        name: &OsStr,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<()> {
         validate_single_component(name)?;
-        self.verify()?;
+        verify(self)?;
         #[cfg(unix)]
         {
             let name_c = c_string(name)?;
@@ -521,10 +714,10 @@ impl SafeRoot {
                 )
             } == 0
             {
-                bail!(
+                bail!(StateContentViolation(format!(
                     "managed direct child must not already exist: {}",
                     self.path.join(name).display()
-                );
+                )));
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -542,9 +735,37 @@ impl SafeRoot {
     }
 
     pub fn direct_child_exists(&self, name: impl AsRef<OsStr>) -> Result<bool> {
-        let name = name.as_ref();
+        self.direct_child_exists_with(name.as_ref(), Self::verify)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn direct_child_exists_pinned(&self, name: impl AsRef<OsStr>) -> Result<bool> {
+        self.direct_child_exists_with(name.as_ref(), Self::verify_descriptor_pinned)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn direct_child_kind_pinned(
+        &self,
+        name: &OsStr,
+    ) -> Result<Option<BoundedTreeEntryKind>> {
         validate_single_component(name)?;
-        self.verify()?;
+        self.verify_descriptor_pinned()?;
+        let stat = fstatat_optional_no_follow(self.directory.as_raw_fd(), &c_string(name)?)?;
+        Ok(stat.map(|stat| match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => BoundedTreeEntryKind::Directory,
+            libc::S_IFREG => BoundedTreeEntryKind::RegularFile,
+            libc::S_IFLNK => BoundedTreeEntryKind::Symlink,
+            _ => BoundedTreeEntryKind::Special,
+        }))
+    }
+
+    fn direct_child_exists_with(
+        &self,
+        name: &OsStr,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<bool> {
+        validate_single_component(name)?;
+        verify(self)?;
         #[cfg(unix)]
         {
             let name_c = c_string(name)?;
@@ -628,42 +849,145 @@ impl SafeRoot {
 
     #[cfg(unix)]
     pub(crate) fn set_directory_permissions_fenced(&self, mode: u32) -> Result<()> {
-        self.verify()?;
-        #[cfg(unix)]
-        {
-            let before = fstat(self.directory.as_raw_fd())?;
-            validate_owned_direct_child_stat(&before, &self.identity, DirectChildType::Directory)?;
-            self.directory
-                .set_permissions(fs::Permissions::from_mode(mode))
-                .with_context(|| {
-                    format!(
-                        "failed to set permissions on bound directory {}",
-                        self.path.display()
-                    )
-                })?;
-            self.verify()?;
-            let after = fstat(self.directory.as_raw_fd())?;
-            validate_owned_direct_child_stat(&after, &self.identity, DirectChildType::Directory)?;
-            if unsigned_to_u32(after.st_mode & 0o777) != mode & 0o777 {
-                bail!("bound directory permissions did not reach the requested mode");
-            }
-            Ok(())
+        self.set_directory_permissions_with(mode, Self::verify)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_directory_permissions_pinned(&self, mode: u32) -> Result<()> {
+        self.set_directory_permissions_with(mode, Self::verify_descriptor_pinned)
+    }
+
+    #[cfg(unix)]
+    fn set_directory_permissions_with(
+        &self,
+        mode: u32,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<()> {
+        verify(self)?;
+        let before = fstat(self.directory.as_raw_fd())?;
+        validate_owned_direct_child_stat(&before, &self.identity, DirectChildType::Directory)?;
+        self.directory
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .with_context(|| {
+                format!(
+                    "failed to set permissions on bound directory {}",
+                    self.path.display()
+                )
+            })?;
+        verify(self)?;
+        let after = fstat(self.directory.as_raw_fd())?;
+        validate_owned_direct_child_stat(&after, &self.identity, DirectChildType::Directory)?;
+        if unsigned_to_u32(after.st_mode & 0o777) != mode & 0o777 {
+            bail!("bound directory permissions did not reach the requested mode");
         }
-        #[cfg(not(unix))]
-        {
-            let _ = mode;
-            bail!(
-                "descriptor-relative directory permission changes are unsupported on this platform"
-            )
-        }
+        Ok(())
     }
 
     pub(crate) fn sync_directory_fenced(&self) -> Result<()> {
+        self.sync_directory_with(Self::verify)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn sync_directory_and_parent_fenced(&self) -> Result<()> {
+        if let Some(parent) = self.parent.as_ref() {
+            parent.sync_directory_fenced()?;
+            return self.sync_directory_fenced();
+        }
+        // Directly opened root: no-follow open the parent path, rebind the
+        // child by name, require the same identity and mount, and sync only
+        // the direct parent descriptor.
         self.verify()?;
-        self.directory
-            .sync_all()
-            .with_context(|| format!("failed to flush state directory {}", self.path.display()))?;
-        self.verify()
+        let parent_path = self.path.parent().with_context(|| {
+            format!(
+                "directly opened root has no parent: {}",
+                self.path.display()
+            )
+        })?;
+        let name = self.path.file_name().with_context(|| {
+            format!(
+                "directly opened root has no final name: {}",
+                self.path.display()
+            )
+        })?;
+        let parent = open_existing_directory(parent_path)?;
+        let rebound =
+            openat_directory(parent.as_raw_fd(), &c_string(name)?).with_context(|| {
+                format!(
+                    "failed to rebind directly opened root: {}",
+                    self.path.display()
+                )
+            })?;
+        if identity_from_stat(&fstat(rebound.as_raw_fd())?) != self.identity {
+            bail!(
+                "directly opened root changed while syncing parent: {}",
+                self.path.display()
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let held_mount = linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id;
+            verify_linux_mount_for_fd(
+                parent.as_raw_fd(),
+                held_mount,
+                "directly opened root parent",
+            )?;
+            verify_linux_mount_for_fd(
+                rebound.as_raw_fd(),
+                held_mount,
+                "directly opened root rebound",
+            )?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        check_injected_directory_sync_failure(parent_path)?;
+        parent.sync_all().with_context(|| {
+            format!("failed to sync parent directory {}", parent_path.display())
+        })?;
+        self.sync_directory_fenced()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sync_directory_pinned(&self) -> Result<()> {
+        self.sync_directory_with(Self::verify_descriptor_pinned)
+    }
+
+    fn sync_directory_with(&self, verify: fn(&Self) -> Result<()>) -> Result<()> {
+        verify(self)?;
+        #[cfg(all(test, target_os = "linux"))]
+        check_injected_directory_sync_failure(self.path())?;
+        sync_directory(self)?;
+        verify(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sync_direct_child_regular_file_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+        mode_override: Option<u32>,
+    ) -> Result<()> {
+        let name = name.as_ref();
+        validate_single_component(name)?;
+        self.verify_descriptor_pinned()?;
+        let file = open_regular_file_at(self, name, false)?;
+        let stat = fstat(file.as_raw_fd())?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || stat.st_nlink != 1
+            || stat.st_uid != unsafe { libc::geteuid() }
+            || device_id_to_u64(stat.st_dev) != self.identity.device
+        {
+            bail!(
+                "direct child is not an owned single-link regular file on the root filesystem: {}",
+                self.path.join(name).display()
+            );
+        }
+        if let Some(mode) = mode_override {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            let stat = fstat(file.as_raw_fd())?;
+            if unsigned_to_u32(stat.st_mode & 0o777) != mode & 0o777 {
+                bail!("bound regular file permissions did not reach the requested mode");
+            }
+        }
+        file.sync_all()?;
+        self.verify_descriptor_pinned()
     }
 
     pub fn reserve_direct_child_directory(
@@ -738,6 +1062,112 @@ impl SafeRoot {
         bail!("identity-bound directory removal is unsupported on this platform")
     }
 
+    /// Removes a private staging tree through its original parent capability.
+    /// An absent staging name can indicate either a completed publication or
+    /// a previous cleanup that stopped after renaming to quarantine.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_reserved_direct_child_tree_pinned(
+        &self,
+        reserved: &ReservedDirectory,
+        max_depth: usize,
+    ) -> Result<()> {
+        let quarantine = deletion_quarantine_name(&reserved.name, &reserved.identity);
+        match reserved.bind_owner_private_pinned(self) {
+            Ok(child) => {
+                self.rename_direct_child_directory_noreplace(&child, &reserved.name, &quarantine)?;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                self.verify_descriptor_pinned()?;
+                if fstatat_optional_no_follow(self.directory.as_raw_fd(), &c_string(&quarantine)?)?
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                if !matches!(self.policy, RootPolicy::OwnerPrivate) {
+                    bail!("bound directory cleanup requires an owner-private parent");
+                }
+                reserved.bind_owner_private_pinned_at(self, &quarantine)?;
+                // A prior rename may have reached quarantine without a successful parent sync.
+                self.sync_directory_pinned()?;
+            }
+            Err(error) => return Err(error),
+        }
+        self.remove_bound_deletion_quarantine(&quarantine, &reserved.identity, max_depth)
+    }
+
+    /// Sweeps a random staging namespace while its caller holds the namespace lock.
+    /// Resumes matching v2 quarantines in place before removing live staging trees.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sweep_private_random_staging_directories(
+        &self,
+        lock: &KernelStateLock,
+        seed: impl AsRef<OsStr>,
+        max_depth: usize,
+    ) -> Result<()> {
+        let seed = seed.as_ref();
+        validate_single_component(seed)?;
+        if !matches!(self.policy, RootPolicy::OwnerPrivate) {
+            bail!("staging sweep requires an owner-private parent");
+        }
+        lock.verify_direct_binding(self)?;
+        let names = self.direct_child_names_bounded(MAX_TREE_ENTRIES)?;
+        for name in &names {
+            let Ok(Some(binding)) = deletion_quarantine_binding(name) else {
+                continue;
+            };
+            if !is_canonical_random_temp_name(seed, &binding.source) {
+                continue;
+            }
+            lock.verify_direct_binding(self)?;
+            let quarantined = self
+                .open_direct_child_directory(name)?
+                .require_owner_private()?;
+            if quarantined.identity() != &binding.identity {
+                bail!("staging deletion quarantine does not match its directory identity");
+            }
+            self.sync_directory_pinned()?;
+            self.remove_bound_deletion_quarantine(name, &binding.identity, max_depth)?;
+        }
+        for name in &names {
+            if is_canonical_random_temp_name(seed, name) {
+                lock.verify_direct_binding(self)?;
+                // A former staging name can now belong to a non-directory entry.
+                if self.direct_child_kind_pinned(name)? != Some(BoundedTreeEntryKind::Directory) {
+                    continue;
+                }
+                let reserved = self.bind_existing_direct_child_directory(name)?;
+                self.remove_reserved_direct_child_tree_pinned(&reserved, max_depth)?;
+            }
+        }
+        lock.verify_direct_binding(self)
+    }
+
+    /// Removes an identity-bound quarantine after its rename has been synced.
+    #[cfg(target_os = "linux")]
+    fn remove_bound_deletion_quarantine(
+        &self,
+        name: &OsStr,
+        identity: &FileIdentity,
+        max_depth: usize,
+    ) -> Result<()> {
+        self.verify_descriptor_pinned()?;
+        let mount_id = linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id;
+        remove_bound_tree_at_name_linux(
+            self,
+            name,
+            identity,
+            TreeLinkPolicy::UnlinkLinks,
+            None,
+            mount_id,
+            max_depth,
+            Self::verify_descriptor_pinned,
+        )
+    }
+
     pub fn reserve_random_direct_child_directory(
         &self,
         prefix: impl AsRef<OsStr>,
@@ -810,6 +1240,277 @@ impl SafeRoot {
         bail!("identity-bound directory binding is unsupported on this platform")
     }
 
+    /// Opens a managed directory relative to this root and retains its parent binding.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn open_direct_child_directory(&self, name: impl AsRef<OsStr>) -> Result<SafeRoot> {
+        self.open_direct_child_directory_with(name.as_ref(), Self::verify)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_direct_child_directory_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<SafeRoot> {
+        self.open_direct_child_directory_with(name.as_ref(), Self::verify_descriptor_pinned)
+    }
+
+    /// Creates a fresh directory relative to the held parent descriptor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_direct_child_directory_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<SafeRoot> {
+        let name = name.as_ref();
+        validate_single_component(name)?;
+        self.verify_descriptor_pinned()?;
+        let name_c = c_string(name)?;
+        if unsafe { libc::mkdirat(self.directory.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("create {}", self.path.join(name).display()));
+        }
+        let child = self.open_direct_child_directory_pinned(name)?;
+        self.verify_descriptor_pinned()?;
+        Ok(child)
+    }
+
+    /// Writes bytes through a newly created private file descriptor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_private_direct_child_file_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let name = name.as_ref();
+        validate_single_component(name)?;
+        self.verify_descriptor_pinned()?;
+        let mut file = open_new_private_file_at(self, name)?;
+        let stat = fstat(file.as_raw_fd())?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || stat.st_nlink != 1
+            || stat.st_uid != unsafe { libc::geteuid() }
+            || device_id_to_u64(stat.st_dev) != self.identity.device
+            || stat.st_mode & 0o7077 != 0
+        {
+            bail!(
+                "created direct child is not a private owned single-link regular file: {}",
+                self.path.join(name).display()
+            );
+        }
+        let root_mount = linux_mount_identity_for_fd(self.directory.as_raw_fd())?.mount_id;
+        verify_linux_mount_for_fd(file.as_raw_fd(), root_mount, "created private file")?;
+        file.write_all(bytes)?;
+        self.verify_descriptor_pinned()?;
+        Ok(())
+    }
+
+    fn open_direct_child_directory_with(
+        &self,
+        name: &OsStr,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<SafeRoot> {
+        validate_single_component(name)?;
+        verify(self)?;
+        #[cfg(unix)]
+        {
+            let name = Path::new(name)
+                .file_name()
+                .context("missing safe child name")?;
+            let name_c = c_string(name)?;
+            let directory = openat_directory(self.directory.as_raw_fd(), &name_c)?;
+            self.bind_direct_child_directory(name, directory, RootPolicy::Managed, verify)
+        }
+        #[cfg(not(unix))]
+        bail!("handle-relative directory opens are unsupported on this platform")
+    }
+
+    #[cfg(unix)]
+    fn bind_direct_child_directory(
+        &self,
+        name: &OsStr,
+        directory: File,
+        policy: RootPolicy,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<SafeRoot> {
+        let reserved = self.validate_child_directory(name, directory, false)?;
+        let child = Self {
+            path: reserved.path,
+            identity: reserved.identity,
+            directory: Arc::new(reserved.directory),
+            policy,
+            parent: Some(Arc::new(self.clone())),
+        };
+        verify(&child)?;
+        Ok(child)
+    }
+
+    pub(crate) fn open_or_create_direct_child_directory_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<SafeRoot> {
+        let name = name.as_ref();
+        validate_single_component(name)?;
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let name = Path::new(name)
+                .file_name()
+                .context("missing safe child name")?;
+            let name_c = c_string(name)?;
+            if unsafe { libc::mkdirat(self.directory.as_raw_fd(), name_c.as_ptr(), 0o700) } != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error)
+                        .with_context(|| format!("create {}", self.path.join(name).display()));
+                }
+            }
+            let child = self
+                .open_direct_child_directory_if_present_pinned(name)?
+                .with_context(|| {
+                    format!("directory disappeared: {}", self.path.join(name).display())
+                })?;
+            child.sync_directory_and_parent_fenced()?;
+            Ok(child)
+        }
+        #[cfg(not(unix))]
+        bail!("handle-relative directory creation is unsupported on this platform")
+    }
+
+    pub(crate) fn open_direct_child_directory_if_present_pinned(
+        &self,
+        name: impl AsRef<OsStr>,
+    ) -> Result<Option<SafeRoot>> {
+        let name = name.as_ref();
+        validate_single_component(name)?;
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let name = Path::new(name)
+                .file_name()
+                .context("missing safe child name")?;
+            let directory = match openat_directory(self.directory.as_raw_fd(), &c_string(name)?) {
+                Ok(directory) => directory,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    self.verify()?;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("open {}", self.path.join(name).display()))
+                }
+            };
+            self.bind_direct_child_directory(
+                name,
+                directory,
+                RootPolicy::OwnerPrivate,
+                Self::verify,
+            )
+            .map(Some)
+        }
+        #[cfg(not(unix))]
+        bail!("handle-relative directory opens are unsupported on this platform")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rename_direct_child_directory_noreplace(
+        &self,
+        child: &SafeRoot,
+        source_name: impl AsRef<OsStr>,
+        target_name: impl AsRef<OsStr>,
+    ) -> Result<()> {
+        let source_name = source_name.as_ref();
+        let target_name = target_name.as_ref();
+        validate_single_component(source_name)?;
+        validate_single_component(target_name)?;
+        if !matches!(self.policy, RootPolicy::OwnerPrivate) {
+            bail!("bound directory rename requires an owner-private parent");
+        }
+        self.verify_descriptor_pinned()?;
+        child.verify_descriptor_pinned()?;
+        let source_name = Path::new(source_name)
+            .file_name()
+            .context("missing source directory name")?;
+        let target_name = Path::new(target_name)
+            .file_name()
+            .context("missing target directory name")?;
+        if self
+            .open_direct_child_directory_pinned(source_name)?
+            .identity()
+            != child.identity()
+        {
+            bail!("bound directory rename source identity changed");
+        }
+        let source_c = c_string(source_name)?;
+        let target_c = c_string(target_name)?;
+        // Both names are single components relative to the held directory.
+        let fd = self.directory.as_raw_fd();
+        if unsafe {
+            libc::renameat2(
+                fd,
+                source_c.as_ptr(),
+                fd,
+                target_c.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error())
+                .context("failed to rename bound directory without replacement");
+        }
+        if self
+            .open_direct_child_directory_pinned(target_name)?
+            .identity()
+            != child.identity()
+        {
+            bail!("bound directory rename target identity changed");
+        }
+        if let Err(sync_error) = self.sync_directory_pinned() {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_FAILED_RENAME_ROLLBACK.with(|slot| slot.borrow_mut().take())
+            {
+                hook();
+            }
+            // The failed sync and test hook may have allowed the target binding
+            // to change. Only move the original child back to its staging name.
+            let rollback_binding = (|| -> Result<()> {
+                self.verify_descriptor_pinned()?;
+                let target = self.open_direct_child_directory_pinned(target_name)?;
+                if target.identity() != child.identity() {
+                    bail!("bound directory rollback target identity changed");
+                }
+                Ok(())
+            })();
+            if let Err(error) = rollback_binding {
+                tracing::warn!(
+                    error = %error,
+                    "refusing to roll back changed bound directory after directory sync failed"
+                );
+                return Err(sync_error);
+            }
+            // Restore the staging name so its owner can remove or retry it.
+            if unsafe {
+                libc::renameat2(
+                    fd,
+                    target_c.as_ptr(),
+                    fd,
+                    source_c.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } != 0
+            {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "failed to roll back bound directory rename after directory sync failed"
+                );
+            }
+            return Err(sync_error);
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn validate_child_directory(
         &self,
@@ -853,21 +1554,44 @@ impl SafeRoot {
     }
 
     pub(crate) fn direct_child_names_bounded(&self, max_entries: usize) -> Result<Vec<OsString>> {
-        self.verify()?;
+        self.direct_child_names_bounded_with(max_entries, Self::verify)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn direct_child_names_bounded_pinned(
+        &self,
+        max_entries: usize,
+    ) -> Result<Vec<OsString>> {
+        self.direct_child_names_bounded_with(max_entries, Self::verify_descriptor_pinned)
+    }
+
+    fn direct_child_names_bounded_with(
+        &self,
+        max_entries: usize,
+        verify: fn(&Self) -> Result<()>,
+    ) -> Result<Vec<OsString>> {
+        verify(self)?;
         if max_entries == 0 {
             bail!("direct child inventory requires a positive entry bound");
         }
         #[cfg(unix)]
         {
+            let limit = max_entries.saturating_add(1);
             let mut budget = TreeBudget {
-                remaining_entries: max_entries.saturating_add(1),
+                remaining_entries: limit,
             };
-            let entries = directory_entries(self.directory.as_raw_fd(), &mut budget)
-                .context("safe root direct child inventory exceeded its bound")?;
+            let entries = directory_entries_prefix_until(
+                self.directory.as_raw_fd(),
+                &mut budget,
+                None,
+                limit,
+            )?;
             if entries.len() > max_entries {
-                bail!("safe root exceeds its bounded direct child count");
+                bail!(StateContentViolation(
+                    "safe root exceeds its bounded direct child count".into()
+                ));
             }
-            self.verify()?;
+            verify(self)?;
             Ok(entries)
         }
         #[cfg(not(unix))]
@@ -1691,15 +2415,70 @@ impl BoundedRegularReader {
         file_name: impl AsRef<OsStr>,
         max_bytes: u64,
     ) -> Result<Vec<u8>> {
-        let file_name = file_name.as_ref();
+        Self::read_direct_validated(root, file_name, max_bytes, |_| Ok(()))
+    }
+
+    /// Validates metadata on the descriptor opened relative to the held root.
+    pub(crate) fn read_direct_validated<F>(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        max_bytes: u64,
+        validate: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnMut(&fs::Metadata) -> Result<()>,
+    {
+        Self::read_direct_validated_with(
+            root,
+            file_name.as_ref(),
+            max_bytes,
+            validate,
+            SafeRoot::verify,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_direct_validated_pinned<F>(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        max_bytes: u64,
+        validate: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnMut(&fs::Metadata) -> Result<()>,
+    {
+        Self::read_direct_validated_with(
+            root,
+            file_name.as_ref(),
+            max_bytes,
+            validate,
+            SafeRoot::verify_descriptor_pinned,
+        )
+    }
+
+    fn read_direct_validated_with<F>(
+        root: &SafeRoot,
+        file_name: &OsStr,
+        max_bytes: u64,
+        mut validate: F,
+        verify: fn(&SafeRoot) -> Result<()>,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnMut(&fs::Metadata) -> Result<()>,
+    {
         validate_single_component(file_name)?;
-        root.verify()?;
+        verify(root)?;
         let path = root.direct_child(file_name)?;
         let mut file = open_regular_file_at(root, file_name, false)?;
-        let contents = read_bounded_file_with_reopen(&mut file, &path, max_bytes, || {
-            open_regular_file_at(root, file_name, false)
-        })?;
-        root.verify()?;
+        let contents = read_bounded_file_with_validator_and_hook(
+            &mut file,
+            &path,
+            max_bytes,
+            &mut validate,
+            || {},
+            || open_regular_file_at(root, file_name, false),
+        )?;
+        verify(root)?;
         Ok(contents)
     }
 
@@ -2015,6 +2794,21 @@ impl AtomicStateWriter {
         Self::write_direct_fenced(root, file_name, contents, || root.verify())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn write_direct_pinned(
+        root: &SafeRoot,
+        file_name: impl AsRef<OsStr>,
+        contents: &[u8],
+    ) -> Result<()> {
+        Self::write_direct_with(
+            root,
+            file_name.as_ref(),
+            contents,
+            SafeRoot::verify_descriptor_pinned,
+            || root.verify_descriptor_pinned(),
+        )
+    }
+
     /// Stages a complete private file, then consults `fence` immediately
     /// before and after the atomic destination replacement. Callers protecting
     /// a state file with a pathname-bound kernel lock use this to prevent a
@@ -2023,14 +2817,23 @@ impl AtomicStateWriter {
         root: &SafeRoot,
         file_name: impl AsRef<OsStr>,
         contents: &[u8],
-        mut fence: F,
+        fence: F,
     ) -> Result<()>
     where
         F: FnMut() -> Result<()>,
     {
-        let file_name = file_name.as_ref();
+        Self::write_direct_with(root, file_name.as_ref(), contents, SafeRoot::verify, fence)
+    }
+
+    fn write_direct_with(
+        root: &SafeRoot,
+        file_name: &OsStr,
+        contents: &[u8],
+        verify: fn(&SafeRoot) -> Result<()>,
+        mut fence: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         validate_single_component(file_name)?;
-        root.verify()?;
+        verify(root)?;
         validate_direct_state_target(root, file_name)?;
 
         let temp_name = random_temp_name(file_name);
@@ -3298,7 +4101,74 @@ fn open_directory_component_at(
 }
 
 #[cfg(unix)]
-fn secure_create_directory(path: &Path, policy: RootPolicy) -> Result<File> {
+fn flush_directory_creation_parent(
+    parent: &File,
+    parent_owned: bool,
+    child_path: &Path,
+    strict_parent_flush: bool,
+) -> Result<()> {
+    let opened = open_directory_component_at(parent, c".", DirectoryOpenIntent::Operate);
+    #[cfg(all(test, target_os = "linux"))]
+    let (opened, parent_owned) = if TEST_UNOWNED_UNREADABLE_CREATION_PARENT
+        .with(|path| path.borrow().as_deref() == Some(child_path))
+    {
+        (Err(std::io::Error::from_raw_os_error(libc::EACCES)), false)
+    } else {
+        (opened, parent_owned)
+    };
+    let parent = match opened {
+        // A searchable foreign directory can permit creation without permitting a read open.
+        Err(error)
+            if !strict_parent_flush
+                && !parent_owned
+                && error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            return Ok(());
+        }
+        result => result,
+    }
+    .with_context(|| {
+        format!(
+            "failed to open parent directory for {}",
+            child_path.display()
+        )
+    })?;
+    #[cfg(test)]
+    if FAIL_CREATION_PARENT_FLUSH.with(|path| path.borrow().as_deref() == Some(child_path)) {
+        bail!(
+            "injected parent directory flush failure for {}",
+            child_path.display()
+        );
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if let Some(containing) = child_path.parent() {
+        check_injected_directory_sync_failure(containing)?;
+    }
+    parent.sync_all().with_context(|| {
+        format!(
+            "failed to flush parent directory for {}",
+            child_path.display()
+        )
+    })
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static FAIL_CREATION_PARENT_FLUSH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(crate) static TEST_UNOWNED_UNREADABLE_CREATION_PARENT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn secure_create_directory(
+    path: &Path,
+    policy: RootPolicy,
+    strict_parent_flush: bool,
+) -> Result<File> {
     let segments = path
         .components()
         .filter_map(|component| match component {
@@ -3316,11 +4186,24 @@ fn secure_create_directory(path: &Path, policy: RootPolicy) -> Result<File> {
         let intent = directory_component_intent(is_final);
         match open_directory_component_at(&current, &name, intent) {
             Ok(opened) => {
+                let parent = fstat(current.as_raw_fd())?;
+                let parent_owned = parent.st_uid == unsafe { libc::geteuid() };
+                if strict_parent_flush
+                    || is_final
+                    || (parent_owned && parent.st_mode & 0o300 == 0o300)
+                {
+                    flush_directory_creation_parent(
+                        &current,
+                        parent_owned,
+                        &walked,
+                        strict_parent_flush,
+                    )?;
+                }
                 current = opened;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let result = unsafe { libc::mkdirat(current.as_raw_fd(), name.as_ptr(), 0o700) };
-                let mut created = result == 0;
+                let created = result == 0;
                 if result != 0 {
                     let mkdir_error = std::io::Error::last_os_error();
                     if mkdir_error.kind() != std::io::ErrorKind::AlreadyExists {
@@ -3331,8 +4214,14 @@ fn secure_create_directory(path: &Path, policy: RootPolicy) -> Result<File> {
                             )
                         });
                     }
-                    created = false;
                 }
+                let parent_owned = fstat(current.as_raw_fd())?.st_uid == unsafe { libc::geteuid() };
+                flush_directory_creation_parent(
+                    &current,
+                    parent_owned,
+                    &walked,
+                    strict_parent_flush,
+                )?;
                 current =
                     open_directory_component_at(&current, &name, intent).with_context(|| {
                         format!(
@@ -3373,11 +4262,62 @@ fn secure_create_directory(path: &Path, policy: RootPolicy) -> Result<File> {
     } else {
         ensure_unix_mode_policy(path, observed_mode, policy)?;
     }
+    current
+        .sync_all()
+        .with_context(|| format!("failed to flush safe directory {}", path.display()))?;
     Ok(current)
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn secure_create_directory_retries_existing_parent_flush() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    for (component, leaf) in [("private", "private"), ("nested", "nested/private")] {
+        let component = base.join(component);
+        let path = base.join(leaf);
+        FAIL_CREATION_PARENT_FLUSH.with(|slot| slot.replace(Some(component.clone())));
+        let first = SafeRoot::open_or_create(&path);
+        let exists_after_failure = component.is_dir();
+        let retry = SafeRoot::open_or_create(&path);
+        FAIL_CREATION_PARENT_FLUSH.with(|slot| slot.replace(None));
+
+        assert!(exists_after_failure);
+        for attempt in [first, retry] {
+            assert!(attempt
+                .unwrap_err()
+                .to_string()
+                .contains("injected parent directory flush failure"));
+        }
+        SafeRoot::open_or_create(&path)?.verify()?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn secure_create_directory_accepts_unowned_parent_without_read_access() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().canonicalize()?.join("private");
+    // Inject the UID and denied read-open of an unowned searchable parent
+    // so the test works with either ordinary or privileged credentials.
+    TEST_UNOWNED_UNREADABLE_CREATION_PARENT.with(|slot| slot.replace(Some(path.clone())));
+    let created = SafeRoot::open_or_create(&path);
+    let retry = SafeRoot::open_or_create(&path);
+    TEST_UNOWNED_UNREADABLE_CREATION_PARENT.with(|slot| slot.replace(None));
+
+    let created = created?;
+    let retry = retry?;
+    assert_eq!(created.identity(), retry.identity());
+    retry.verify()
+}
+
 #[cfg(windows)]
-fn secure_create_directory(path: &Path, _policy: RootPolicy) -> Result<File> {
+fn secure_create_directory(
+    path: &Path,
+    _policy: RootPolicy,
+    _strict_parent_flush: bool,
+) -> Result<File> {
     // std cannot establish or verify a private Windows ACL. Refuse rather
     // than claiming the Unix mode invariant on a platform where it is false.
     let _ = path;
@@ -3385,7 +4325,11 @@ fn secure_create_directory(path: &Path, _policy: RootPolicy) -> Result<File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn secure_create_directory(path: &Path, _policy: RootPolicy) -> Result<File> {
+fn secure_create_directory(
+    path: &Path,
+    _policy: RootPolicy,
+    _strict_parent_flush: bool,
+) -> Result<File> {
     let _ = path;
     bail!("owner-private safe-state directories are unsupported on this platform")
 }
@@ -3405,6 +4349,39 @@ fn open_existing_directory(path: &Path) -> Result<File> {
 
 #[cfg(unix)]
 fn open_unix_directory(path: &Path) -> Result<File> {
+    open_unix_directory_with(path, DirectoryWalk::Plain)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryWalk {
+    Plain,
+    FlushParents,
+    SafeAncestors,
+}
+
+#[cfg(unix)]
+fn check_safe_ancestor(directory: &File, path: &Path) -> Result<()> {
+    let ancestor = fstat(directory.as_raw_fd())
+        .with_context(|| format!("failed to inspect directory ancestor {}", path.display()))?;
+    if ancestor.st_uid != 0 && ancestor.st_uid != unsafe { libc::geteuid() } {
+        bail!(
+            "directory ancestor is not owned by root or the current user: {}",
+            path.display()
+        );
+    }
+    if ancestor.st_mode & 0o022 != 0 && ancestor.st_mode & 0o1000 == 0 {
+        bail!(
+            "directory ancestor is group/world-writable without the sticky bit: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Walks directory components without following links, with optional checks on their parents.
+#[cfg(unix)]
+fn open_unix_directory_with(path: &Path, walk: DirectoryWalk) -> Result<File> {
     let path = absolute_normalized(path)?;
     let mut current = open_filesystem_root()?;
     let mut walked = PathBuf::from(std::path::MAIN_SEPARATOR_STR);
@@ -3416,15 +4393,26 @@ fn open_unix_directory(path: &Path) -> Result<File> {
         })
         .collect::<Vec<_>>();
     for (index, segment) in segments.iter().enumerate() {
+        if walk == DirectoryWalk::SafeAncestors {
+            check_safe_ancestor(&current, &walked)?;
+        }
         walked.push(segment);
         let name = c_string(segment)?;
-        let intent = directory_component_intent(index + 1 == segments.len());
-        current = open_directory_component_at(&current, &name, intent).with_context(|| {
+        let intent = directory_component_intent(
+            walk == DirectoryWalk::SafeAncestors || index + 1 == segments.len(),
+        );
+        let opened = open_directory_component_at(&current, &name, intent).with_context(|| {
             format!(
                 "failed to open directory component without following links: {}",
                 walked.display()
             )
         })?;
+        if walk == DirectoryWalk::FlushParents {
+            let parent = fstat(current.as_raw_fd())?;
+            let parent_owned = parent.st_uid == unsafe { libc::geteuid() };
+            flush_directory_creation_parent(&current, parent_owned, &walked, true)?;
+        }
+        current = opened;
     }
     Ok(current)
 }
@@ -3553,15 +4541,18 @@ fn ensure_not_link_or_reparse(path: &Path, metadata: &fs::Metadata) -> Result<()
 fn ensure_regular_single_link_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure_not_link_or_reparse(path, metadata)?;
     if !metadata.file_type().is_file() {
-        bail!("state input is not a regular file: {}", path.display());
+        bail!(StateContentViolation(format!(
+            "state input is not a regular file: {}",
+            path.display()
+        )));
     }
     #[cfg(unix)]
     if metadata.nlink() != 1 {
-        bail!(
+        bail!(StateContentViolation(format!(
             "state input must have exactly one hard link (observed {}): {}",
             metadata.nlink(),
             path.display()
-        );
+        )));
     }
     Ok(())
 }
@@ -3667,6 +4658,13 @@ fn open_regular_file_at(root: &SafeRoot, file_name: &OsStr, writable: bool) -> R
     }
     let file = unsafe { File::from_raw_fd(fd) };
     identity_from_file(&file, &root.path().join(file_name))?;
+    #[cfg(target_os = "linux")]
+    {
+        // Fence the descriptor before reads, permission changes or sync, including
+        // the rebound descriptor used to verify the generation after a read.
+        let root_mount = linux_mount_identity_for_fd(root.directory.as_raw_fd())?.mount_id;
+        verify_linux_mount_for_fd(file.as_raw_fd(), root_mount, "pinned regular file")?;
+    }
     Ok(file)
 }
 
@@ -3753,12 +4751,12 @@ fn read_bounded_file_with_validator_and_hook(
     validate(&before)
         .with_context(|| format!("opened file metadata policy rejected {}", path.display()))?;
     if before.len() > max_bytes {
-        bail!(
+        bail!(StateContentViolation(format!(
             "file exceeds bounded read limit of {} bytes (observed {}): {}",
             max_bytes,
             before.len(),
             path.display()
-        );
+        )));
     }
     let capacity = usize::try_from(before.len().min(max_bytes))
         .context("bounded read size does not fit in memory address space")?;
@@ -3980,9 +4978,41 @@ struct LinuxMountIdentity {
     mount_id: u64,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static TEST_DIRECTORY_MOUNT_ID: std::cell::RefCell<Option<(FileIdentity, u64)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn with_test_directory_mount_id(
+    directory: &SafeRoot,
+    mount_id: u64,
+    test: impl FnOnce(),
+) {
+    struct Restore(Option<(FileIdentity, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DIRECTORY_MOUNT_ID.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(
+        TEST_DIRECTORY_MOUNT_ID
+            .with(|slot| slot.replace(Some((directory.identity().clone(), mount_id)))),
+    );
+    test();
+}
+
 #[cfg(target_os = "linux")]
 fn linux_mount_identity_for_fd(fd: RawFd) -> Result<LinuxMountIdentity> {
     let expected = fstat(fd)?;
+    #[cfg(test)]
+    if let Some(mount_id) = TEST_DIRECTORY_MOUNT_ID.with(|slot| {
+        slot.borrow().as_ref().and_then(|(identity, mount_id)| {
+            (*identity == identity_from_stat(&expected)).then_some(*mount_id)
+        })
+    }) {
+        return Ok(LinuxMountIdentity { mount_id });
+    }
     match linux_mount_identity(
         fd,
         c"",
@@ -4154,6 +5184,7 @@ fn verify_linux_mount_at(
 #[cfg(target_os = "linux")]
 fn verify_linux_mount_for_fd(fd: RawFd, expected_mount_id: u64, subject: &str) -> Result<()> {
     let observed = linux_mount_identity_for_fd(fd)?.mount_id;
+    let observed = apply_linux_mount_test_observation(subject, observed);
     require_linux_mount_id(expected_mount_id, observed, subject)
 }
 
@@ -4509,3 +5540,237 @@ include!("safe_state/quarantine.rs");
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[test]
+fn owner_private_open_checks_every_ancestor() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
+    let ancestor = base.join("ancestor");
+    let parent = ancestor.join("parent");
+    let target = parent.join("target");
+    fs::create_dir_all(&target)?;
+    for path in [&ancestor, &parent, &target] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+
+    for mode in [0o700, 0o1777] {
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(mode))?;
+        let root = SafeRoot::open_existing_owner_private_with_safe_ancestors(&target)?;
+        assert_eq!(root.path(), target.as_path());
+        assert!(matches!(root.policy, RootPolicy::OwnerPrivate));
+    }
+
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    SafeRoot::open_existing_owner_private_with_safe_ancestors(&target)
+        .expect_err("the target must be owner-private");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
+
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o775))?;
+    let error = SafeRoot::open_existing_owner_private_with_safe_ancestors(&target)
+        .expect_err("a writable non-sticky ancestor must be rejected");
+    assert!(error.to_string().contains("group/world-writable"));
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o700))?;
+
+    let link = base.join("ancestor-link");
+    symlink(&ancestor, &link)?;
+    let linked_target = link.join("parent/target");
+    let error = SafeRoot::open_existing_owner_private_with_safe_ancestors(linked_target)
+        .expect_err("a symlink ancestor must be rejected");
+    assert!(error.to_string().contains("without following links"));
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn parentless_safe_root_verify_rejects_rebound_mount_mismatch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?;
+    assert!(root.parent.is_none());
+
+    inject_next_linux_mount_mismatch("safe root path");
+    let error = root
+        .verify()
+        .expect_err("pathname mount differs from held fd");
+    assert!(error
+        .to_string()
+        .contains("mount crossing for safe root path:"));
+    root.verify()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_staging_cleanup_retries_after_post_rename_sync_failure() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?;
+    let reserved = root.reserve_direct_child_directory("staging")?;
+    fs::write(reserved.path().join("payload"), b"staged")?;
+    let quarantine = root.path().join(deletion_quarantine_name(
+        &reserved.name,
+        reserved.identity(),
+    ));
+
+    fail_next_directory_sync(root.path());
+    let staging = reserved.path().to_path_buf();
+    BEFORE_FAILED_RENAME_ROLLBACK.with(|slot| {
+        slot.replace(Some(Box::new(move || {
+            fs::write(staging, b"block the no-replace rollback").expect("rollback blocker");
+        })));
+    });
+    let failed = root.remove_reserved_direct_child_tree_pinned(&reserved, MAX_TREE_DEPTH);
+    BEFORE_FAILED_RENAME_ROLLBACK.with(|slot| slot.replace(None));
+    assert!(failed
+        .expect_err("post-rename parent sync must fail")
+        .to_string()
+        .contains("injected directory sync failure"));
+    assert_eq!(fs::read_to_string(quarantine.join("payload"))?, "staged");
+    fs::remove_file(reserved.path())?;
+
+    // A replacement at the derived name cannot satisfy the reservation proof.
+    let saved = root.path().join("saved");
+    fs::rename(&quarantine, &saved)?;
+    fs::create_dir(&quarantine)?;
+    fs::set_permissions(&quarantine, fs::Permissions::from_mode(0o700))?;
+    fs::write(quarantine.join("payload"), b"foreign")?;
+    root.remove_reserved_direct_child_tree_pinned(&reserved, MAX_TREE_DEPTH)
+        .expect_err("substitute quarantine must be preserved");
+    assert_eq!(fs::read_to_string(quarantine.join("payload"))?, "foreign");
+    fs::rename(&quarantine, root.path().join("foreign"))?;
+    fs::rename(&saved, &quarantine)?;
+
+    fail_next_directory_sync(root.path());
+    let retry_error = root
+        .remove_reserved_direct_child_tree_pinned(&reserved, MAX_TREE_DEPTH)
+        .expect_err("retry must sync the parent before removing the quarantine");
+    assert!(retry_error
+        .to_string()
+        .contains("injected directory sync failure"));
+    assert_eq!(fs::read_to_string(quarantine.join("payload"))?, "staged");
+    assert!(!reserved.path().try_exists()?);
+
+    root.remove_reserved_direct_child_tree_pinned(&reserved, MAX_TREE_DEPTH)?;
+    assert!(!quarantine.try_exists()?);
+    assert!(!reserved.path().try_exists()?);
+    assert_eq!(
+        fs::read_to_string(root.path().join("foreign/payload"))?,
+        "foreign"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_child_creation_rejects_symlinks() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?;
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside)?;
+    let outside_file = outside.join("payload");
+    fs::write(&outside_file, b"unchanged")?;
+    symlink(&outside, root.path().join("directory-link"))?;
+    symlink(&outside_file, root.path().join("file-link"))?;
+
+    for name in ["directory-link", "file-link"] {
+        root.create_direct_child_directory_pinned(name)
+            .expect_err("directory creation must refuse an existing symlink");
+        root.create_private_direct_child_file_pinned(name, b"payload")
+            .expect_err("file creation must refuse an existing symlink");
+        assert!(fs::symlink_metadata(root.path().join(name))?
+            .file_type()
+            .is_symlink());
+    }
+    assert_eq!(fs::read(outside_file)?, b"unchanged");
+    assert_eq!(fs::read_dir(outside)?.count(), 1);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_child_creation_rejects_substituted_parent() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?;
+    let parent = root.create_direct_child_directory_pinned("parent")?;
+    let displaced = root.path().join("displaced");
+    fs::rename(parent.path(), &displaced)?;
+    let replacement = root.create_direct_child_directory_pinned("parent")?;
+
+    parent
+        .create_direct_child_directory_pinned("directory")
+        .expect_err("directory creation must refuse a substituted parent binding");
+    parent
+        .create_private_direct_child_file_pinned("file", b"payload")
+        .expect_err("file creation must refuse a substituted parent binding");
+    assert_eq!(fs::read_dir(displaced)?.count(), 0);
+    assert_eq!(fs::read_dir(replacement.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_child_creation_uses_private_descriptors_and_checks_mount() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?;
+    let directory = root.create_direct_child_directory_pinned("directory")?;
+    assert_eq!(directory.directory.metadata()?.mode() & 0o777, 0o700);
+    directory.create_private_direct_child_file_pinned("payload", b"descriptor payload")?;
+    assert_eq!(
+        fs::metadata(directory.path().join("payload"))?.mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read(directory.path().join("payload"))?,
+        b"descriptor payload"
+    );
+
+    inject_next_linux_mount_mismatch("created private file");
+    let error = directory
+        .create_private_direct_child_file_pinned("mount-mismatch", b"payload")
+        .expect_err("file descriptor must stay on the pinned parent's mount");
+    assert!(error
+        .to_string()
+        .contains("mount crossing for created private file:"));
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn pinned_rename_rollback_preserves_substituted_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(temp.path().canonicalize()?.join("root"))?
+        .require_owner_private()?;
+    let child = root.create_direct_child_directory_pinned("source")?;
+    child.create_private_direct_child_file_pinned("payload", b"original")?;
+    let target = root.path().join("target");
+    let saved = root.path().join("saved");
+    let hook_target = target.clone();
+    let hook_saved = saved.clone();
+    BEFORE_FAILED_RENAME_ROLLBACK.with(|slot| {
+        slot.replace(Some(Box::new(move || {
+            fs::rename(&hook_target, &hook_saved).expect("preserve original target");
+            fs::create_dir(&hook_target).expect("replace target");
+            fs::set_permissions(&hook_target, fs::Permissions::from_mode(0o700))
+                .expect("private replacement");
+            fs::write(hook_target.join("payload"), b"replacement").expect("replacement payload");
+        })));
+    });
+    fail_next_directory_sync(root.path());
+    let result = root.rename_direct_child_directory_noreplace(&child, "source", "target");
+    BEFORE_FAILED_RENAME_ROLLBACK.with(|slot| slot.replace(None));
+    assert!(result
+        .expect_err("return the original sync failure")
+        .to_string()
+        .contains("injected directory sync failure"));
+    assert!(!root.path().join("source").try_exists()?);
+    assert_eq!(fs::read(target.join("payload"))?, b"replacement");
+    assert_eq!(fs::read(saved.join("payload"))?, b"original");
+    assert_eq!(
+        identity_from_metadata(&fs::metadata(saved)?),
+        *child.identity()
+    );
+    Ok(())
+}

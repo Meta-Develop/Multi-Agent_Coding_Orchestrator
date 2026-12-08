@@ -166,6 +166,14 @@ fn create_peer_known_hosts_snapshot(
 }
 
 impl SshConfig {
+    #[cfg(test)]
+    pub(crate) fn from_test_input(input: SshConfigInput) -> Self {
+        Self {
+            input,
+            registry_trust: None,
+        }
+    }
+
     /// Replace input.known_hosts_file with a private registry-verified snapshot.
     /// All authentication, limits and other checks from `new` still apply.
     /// Clones retain the snapshot until the last config/executor is dropped.
