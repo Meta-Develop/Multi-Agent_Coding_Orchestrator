@@ -1551,6 +1551,13 @@ pub(super) fn review_lens_verdict_from_auditor(
     let structure =
         review_lens_auditor_structure(expected_auditor_id, report, licensed_breakage_review);
     let structurally_valid = structure.failed_requirements.is_empty();
+    let process_procedural_failure = process_procedural_failure
+        || parent_process_record.status == ReviewStatus::Failed
+        || parent_process_record.timed_out
+        || parent_process_record.error.is_some()
+        || parent_process_record
+            .exit_code
+            .is_some_and(|code| code != 0);
     let verdict = if process_procedural_failure || !structurally_valid {
         ReviewLensVerdictStatus::ProceduralFailure
     } else if report.accepted && !report.rejected && report.status == ReviewStatus::Succeeded {
@@ -1858,10 +1865,27 @@ pub(super) fn parent_auditor_required(
     report: &OrchestratorReviewReport,
 ) -> bool {
     matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
+        // A read-only planning decision can authorize an entire execution subtree.
+        // Bind that decision to parent review even when it has no diff or Workers.
+        || (assignment.role == AgentRole::ChildOrchestrator
+            && assignment.phase == AssignmentPhase::Planning)
         || (!assignment.worker_assignments.is_empty() && !report.worker_reports.is_empty())
         || (assignment.worker_assignments.is_empty() && !report.files_changed.is_empty())
         || report.licensed_breakage_review.is_some()
         || report_has_field_guide_suggestions(report)
+}
+
+pub(super) fn should_dispatch_parent_review(
+    assignment: &OrchestratorAssignment,
+    report: &OrchestratorReviewReport,
+    candidate: Option<&SupervisorCandidateInspection>,
+    containment_verified: bool,
+    child_gate_terminal: bool,
+) -> bool {
+    containment_verified
+        && candidate.is_some()
+        && !child_gate_terminal
+        && parent_auditor_required(assignment, report)
 }
 
 pub(super) fn report_has_field_guide_suggestions(report: &OrchestratorReviewReport) -> bool {
@@ -2075,7 +2099,10 @@ fn required_auditor_review_subject_ids(
     assignment: &OrchestratorAssignment,
     report: &OrchestratorReviewReport,
 ) -> BTreeSet<String> {
-    if matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher) {
+    if matches!(assignment.role, AgentRole::Worker | AgentRole::Researcher)
+        || (assignment.role == AgentRole::ChildOrchestrator
+            && assignment.phase == AssignmentPhase::Planning)
+    {
         BTreeSet::from([assignment.id.clone()])
     } else if assignment.worker_assignments.is_empty() {
         if report.files_changed.is_empty()

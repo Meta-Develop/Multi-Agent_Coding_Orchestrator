@@ -313,6 +313,16 @@ fn measured_available_disk_mib(_path: &Path) -> Option<usize> {
 pub struct ProcessCancellation {
     requested: Arc<AtomicBool>,
     inherited: Vec<Arc<AtomicBool>>,
+    stop_checks: Vec<ProcessStopCheck>,
+}
+
+#[derive(Clone)]
+struct ProcessStopCheck(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ProcessStopCheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProcessStopCheck")
+    }
 }
 
 impl ProcessCancellation {
@@ -330,7 +340,17 @@ impl ProcessCancellation {
         Self {
             requested: Arc::new(AtomicBool::new(false)),
             inherited,
+            stop_checks: self.stop_checks.clone(),
         }
+    }
+
+    pub(crate) fn child_scope_with_stop_check(
+        &self,
+        stopped: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let mut child = self.child_scope();
+        child.stop_checks.push(ProcessStopCheck(Arc::new(stopped)));
+        child
     }
 
     pub fn cancel(&self) {
@@ -344,6 +364,7 @@ impl ProcessCancellation {
         self.inherited
             .iter()
             .any(|flag| flag.load(Ordering::Acquire))
+            || self.stop_checks.iter().any(|check| (check.0)())
     }
 
     pub fn combined(sources: &[ProcessCancellation]) -> Self {
@@ -355,13 +376,16 @@ impl ProcessCancellation {
 /// `cancel()` on the result affects only this handle; sources are not mutated.
 pub fn compose_process_cancellations(sources: &[ProcessCancellation]) -> ProcessCancellation {
     let mut inherited = Vec::new();
+    let mut stop_checks = Vec::new();
     for source in sources {
         inherited.push(Arc::clone(&source.requested));
         inherited.extend(source.inherited.iter().cloned());
+        stop_checks.extend(source.stop_checks.iter().cloned());
     }
     ProcessCancellation {
         requested: Arc::new(AtomicBool::new(false)),
         inherited,
+        stop_checks,
     }
 }
 #[cfg(target_os = "linux")]

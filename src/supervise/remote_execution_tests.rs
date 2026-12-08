@@ -1606,6 +1606,98 @@ fn tampered_checkpoint_never_replays_or_cleans_up() {
 }
 
 #[test]
+fn cost_only_budget_stop_cancels_active_ssh_dispatch() -> Result<()> {
+    struct RunningSshDispatch {
+        ledger: RunBudgetLedger,
+        sibling: crate::supervise_budget::BudgetReservationId,
+    }
+
+    impl HostDispatch for RunningSshDispatch {
+        fn validate_trust(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn dispatch(
+            &self,
+            _: &Path,
+            _: SshDispatchIdentity,
+            _: &[PathBuf],
+            _: &ExternalAgentCommand,
+            cancellation: &ProcessCancellation,
+            _: &dyn Fn() -> Result<()>,
+            _: &std::cell::Cell<bool>,
+        ) -> Result<ExternalAgentRun> {
+            let transport_scope = cancellation.child_scope();
+            assert!(!transport_scope.is_cancelled());
+            self.ledger.reconcile(
+                self.sibling,
+                UsageMeasurement::Reliable {
+                    tokens: 20,
+                    cost_usd: Some(1.0),
+                },
+            )?;
+            assert!(self.ledger.dispatch_stopped());
+            assert!(transport_scope.is_cancelled());
+            bail!("fixture SSH dispatch observed the budget stop")
+        }
+    }
+
+    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+        hard_cost_usd: Some(1.0),
+        ..Default::default()
+    })?;
+    let reserve = || -> Result<_> {
+        match ledger.reserve(BudgetReservationRequest {
+            role: AgentRole::Worker,
+            tokens: 20,
+            cost_usd: Some(0.25),
+        })? {
+            BudgetAdmission::Admitted { reservation, .. } => Ok(reservation.id),
+            BudgetAdmission::Refused { refusal, .. } => bail!("fixture reservation: {refusal:?}"),
+        }
+    };
+    let sibling = reserve()?;
+    let remote = reserve()?;
+    assert!(ledger.live_token_grant(remote)?.is_none());
+    let root = Path::new(".");
+    let mut command = ExternalAgentCommand::codex(
+        "unused-offline",
+        root,
+        "prompt",
+        "events",
+        "result",
+        Duration::from_secs(60),
+    );
+    command.live_budget_stop = ledger.live_cost_stop_handle(remote);
+    let host = SupervisedSshHost {
+        selection: ExecutorSelection::ssh(target()),
+        dispatch: Arc::new(RunningSshDispatch { ledger, sibling }),
+        peer_admission: None,
+        peer_assignment: None,
+        peer_capacity_probe: None,
+    };
+    let cancellation = ProcessCancellation::new();
+    let result = host.dispatch(
+        root,
+        SshDispatchIdentity {
+            run_id: "budget-run".into(),
+            assignment_id: "remote-worker".into(),
+            worker_id: None,
+            attempt: NonZeroU32::new(1).unwrap(),
+        },
+        &[],
+        &command,
+        &cancellation,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "fixture SSH dispatch observed the budget stop"
+    );
+    assert!(!cancellation.is_cancelled());
+    Ok(())
+}
+
+#[test]
 fn cancellation_survives_lost_control_reply_and_restart() {
     let fixture = Fixture::new();
     let cancellation = ProcessCancellation::new();

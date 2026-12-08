@@ -1,5 +1,90 @@
 use super::*;
 
+#[test]
+fn gemini_clean_partitioned_budget_stop_settles_without_stopping_funded_sibling() -> Result<()> {
+    use crate::budget_ledger::{self, RollingBudgetQuota, WorkspaceBudgetLedger};
+    use crate::runtime_adapter::{RuntimeAdapterConfig, RuntimeId};
+
+    for terminal in ["eof", "aborted"] {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        git2::Repository::init(&repo)?;
+        let quota = RollingBudgetQuota {
+            max_tokens: Some(120),
+            max_cost_usd: None,
+            window_seconds: budget_ledger::DEFAULT_ROLLING_WINDOW_SECONDS,
+        };
+        let now = budget_ledger::unix_now()?;
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1)?;
+        let _rolling = budget_ledger::bind_rolling_budget(&repo, quota, "gemini-budget-stop")?;
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            soft_tokens: Some(130),
+            hard_tokens: Some(140),
+            ..Default::default()
+        })?;
+        let reserve = |tokens| {
+            ledger
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens,
+                    cost_usd: None,
+                })
+                .map(|admission| admission.reservation().unwrap().clone())
+        };
+        let first = reserve(20)?;
+        let sibling = reserve(40)?;
+        let grant = ledger.live_token_grant(first.id)?.unwrap();
+        assert_eq!(grant.tokens(), 60);
+        let sibling_stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        sibling_stop.record_observed(47);
+        let mut command = ExternalAgentCommand::codex(
+            "gemini",
+            &repo,
+            "prompt",
+            "log",
+            "result",
+            Duration::from_secs(1),
+        )
+        .with_runtime_adapter(
+            RuntimeId::GeminiCli,
+            RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
+        )
+        .with_model_selection(Some("gemini-2.5-pro".into()), None);
+        command.bind_live_token_grant(Some(grant.clone()));
+        let run = crate::external_agent::gemini_bridge::test_partitioned_budget_stop_run(
+            &command, grant, terminal,
+        )?;
+        assert!(!run.publishable);
+        assert!(external_safety_verified(&run, SupervisorRuntime::GeminiCli));
+        assert!(!ledger.dispatch_stopped() && !sibling_stop.stopped());
+
+        let mut reservation = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation: first,
+            pricing: None,
+            pricing_model: None,
+            state: DispatchBudgetReservationState::Invoked(SupervisorRuntime::GeminiCli),
+        };
+        let settlement = reservation.settle_bound_runtime(&run, &command)?;
+        let complete = terminal == "eof";
+        assert_eq!(
+            settlement.reliability,
+            if complete {
+                DispatchUsageReliability::Reliable
+            } else {
+                DispatchUsageReliability::Estimated
+            }
+        );
+        assert_eq!(
+            settlement.reliable_usage().map(|usage| usage.total_tokens),
+            complete.then_some(40)
+        );
+        assert_eq!(ledger.dispatch_stopped(), !complete);
+        assert_eq!(sibling_stop.stopped(), !complete);
+    }
+    Ok(())
+}
+
 fn settle_usage(
     run: &ExternalAgentRun,
     command: &ExternalAgentCommand,

@@ -1964,7 +1964,614 @@ macro_rules! with_valid_schedule_context {
     }};
 }
 
-fn test_report_construction(
+#[cfg(target_os = "linux")]
+fn run_verified_serial_review_fixture(
+    plan: &SupervisorPlan,
+    options: &SupervisorRunOptions,
+    temp: &tempfile::TempDir,
+    external_runner: &CancellableExternalRunner<'_>,
+) -> Result<SupervisorFinalReport> {
+    use super::selection_policy_tests::depth_three_schedule;
+
+    let mut metadata = SupervisorPlanMetadata {
+        assignment_schedule: depth_three_schedule(plan),
+        ..Default::default()
+    };
+    let _routing = bind_assessed_injected_plan(plan, &options.repo, &mut metadata)?;
+    let catalog = test_runtime_model_catalog(plan, options.runtime)?;
+    let _cam = install_positive_injected_cam_fixture(temp, &catalog)?;
+    let execution_runtime = SupervisorExecutionRuntime::Verified;
+    let worktree_creation = SupervisorWorktreeCreation::VerifiedTestOnly;
+    // Start below the outer run's live catalog client probe. The fixture supplies
+    // account and model evidence and injects the assignment and auditor runner.
+    let PreparedSupervisorRun {
+        plan,
+        requested_plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+        max_concurrent_children,
+        admission_policy_input,
+        runtime_model_catalog,
+        selection_decisions,
+        selection_preflight_failure,
+        automatic_selection_state,
+        preclaim_decisions,
+        preclaim_evidence,
+        budget_ledger,
+        runtime,
+        repo,
+        assignment_schedule,
+        mut artifact_writer,
+        mut checkpoint_writer,
+        run_dir,
+        dirs,
+        manager,
+        _process_registration,
+        ..
+    } = prepare_supervisor_run(
+        LoadedSupervisorPlan {
+            plan: plan.clone(),
+            consultant: SupervisorConsultantPlan::default(),
+            assignment_metadata: AssignmentMetadata::new(),
+            plan_metadata: metadata,
+        },
+        options,
+        1,
+        execution_runtime,
+        worktree_creation,
+        Ok(catalog),
+    )?;
+    assert!(
+        preclaim_decisions
+            .iter()
+            .all(PreclaimDecision::allows_path_claim),
+        "fixture assignments must pass pre-claim admission: {preclaim_decisions:#?}",
+    );
+    assert!(
+        selection_preflight_failure.is_none(),
+        "fixture selection failed: {selection_preflight_failure:?}",
+    );
+    let runtime_model_catalog =
+        runtime_model_catalog.map_err(|failure| anyhow!("fixture catalog failed: {failure:?}"))?;
+    let _prepared_routing = crate::selection::routing_policy::bind_routing_policy(
+        plan_metadata.resolved_routing_policy.clone(),
+    )?;
+    seal_successful_preflight_decisions(&selection_decisions, None)?;
+
+    let mut field_guide_store = None;
+    let mut field_guide = None;
+    let mut sync_store = None;
+    let mut semantic_store = None;
+    let mut journal = None;
+    let mut primary_baseline = None;
+    initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
+        plan: &requested_plan,
+        consultant: &consultant,
+        assignment_metadata: &assignment_metadata,
+        plan_metadata: &plan_metadata,
+        options,
+        repo: &repo,
+        execution_runtime,
+        execution_target: None,
+        artifact_writer: &mut artifact_writer,
+        field_guide_store_slot: &mut field_guide_store,
+        field_guide_prompt_slot: &mut field_guide,
+        sync_store_slot: &mut sync_store,
+        semantic_store_slot: &mut semantic_store,
+        orchestration_journal: &mut journal,
+        primary_run_baseline: &mut primary_baseline,
+    })?;
+    let mut autonomy_kpis = AutonomyKpiCollector::default();
+    let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
+        writer: &mut artifact_writer,
+        journal: &mut journal,
+        autonomy_kpis: &mut autonomy_kpis,
+        checkpoint: Some(&mut checkpoint_writer),
+    });
+    let prepared_semantic_assignments = plan
+        .assignments
+        .iter()
+        .map(|_| PreparedSemanticAssignment::default())
+        .collect::<Vec<_>>();
+    let context = AssignmentSchedulerContext {
+        plan: &plan,
+        requested_plan: &requested_plan,
+        budget_config: &plan_metadata.run_budget,
+        consultant: &consultant,
+        assignment_metadata: &assignment_metadata,
+        evidence_only_reaudit: None,
+        options,
+        repo: &repo,
+        run_dir: &run_dir,
+        dirs: &dirs,
+        execution_runtime,
+        execution_target: None,
+        worktree_creation,
+        manager: &manager,
+        existing_ids: &BTreeSet::new(),
+        sync_store: sync_store.as_ref().context("fixture sync store")?,
+        semantic_store: semantic_store.as_ref().context("fixture semantic store")?,
+        prepared_semantic_assignments: &prepared_semantic_assignments,
+        assignment_schedule: &assignment_schedule,
+        field_guide: field_guide.as_ref().context("fixture field guide")?,
+        artifacts: &shared_artifacts,
+        budget_ledger: &budget_ledger,
+        runtime_model_catalog: &runtime_model_catalog,
+        external_runner,
+        release_per_assignment: release_assignment_resources_after_completion(
+            &plan,
+            &assignment_schedule,
+            max_concurrent_children,
+        ),
+    };
+    let mut progress = SchedulerProgress::new_with_selection_state(
+        plan.assignments.len(),
+        max_concurrent_children,
+        automatic_selection_state,
+        runtime,
+    )?;
+    progress
+        .budget_degradation
+        .policy
+        .initial_selector_decisions = selection_decisions.clone();
+    progress.budget_degradation.policy.this_run_run_dir = Some(run_dir.clone());
+    progress.install_preclaim_decisions(preclaim_decisions)?;
+    progress.prepared_preclaim_evidence = Some(preclaim_evidence);
+    run_serial_assignment_schedule(
+        &context,
+        &mut progress,
+        &ProcessCancellation::new(),
+        &Mutex::new(Vec::new()),
+    )?;
+
+    let mut construction = test_report_construction(&plan, options.run_id.clone());
+    construction.runtime = runtime;
+    construction.execution_runtime = execution_runtime;
+    construction.runtime_model_catalog = Some(&runtime_model_catalog);
+    construction.max_concurrent_children = max_concurrent_children;
+    construction.admission_policy_input = admission_policy_input;
+    construction.achieved_concurrency = progress.concurrency.finish();
+    construction.collected.selection_decisions = selection_decisions;
+    let fatal_errors = collect_indexed_assignment_outcomes(
+        progress.indexed_outcomes,
+        context.release_per_assignment,
+        &mut construction.collected,
+    );
+    assert!(fatal_errors.is_empty(), "{fatal_errors:?}");
+    let collected = &construction.collected;
+    construction.external_containment_failed = collected.external_containment_failed;
+    construction.budget_prevented_dispatch = progress.budget_prevented_dispatch;
+    construction.breaker_tripped = progress.breaker_prevented_admission;
+    construction.success = !collected.assignment_execution_failed
+        && !collected.external_containment_failed
+        && collected.concurrent_release_errors.is_empty()
+        && collected.concurrent_semantic_release_errors.is_empty()
+        && !construction.budget_prevented_dispatch
+        && !construction.breaker_tripped
+        && !collected.orchestrator_reports.iter().any(report_failed);
+    Ok(build_supervisor_final_report(construction))
+}
+
+fn depth_three_planning_review_plan() -> SupervisorPlan {
+    let mut planning = test_assignment("planning", "src/example.rs");
+    planning.phase = AssignmentPhase::Planning;
+    let mut worker = test_assignment("execution", "src/example.rs");
+    worker.role = AgentRole::Worker;
+    worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+    let mut plan = test_plan(vec![planning, worker]);
+    plan.max_depth = 3;
+    plan
+}
+
+#[test]
+fn depth_three_planning_plan_rejects_diff_only_review() -> Result<()> {
+    use super::selection_policy_tests::depth_three_schedule;
+
+    let plan = depth_three_planning_review_plan();
+    let metadata = SupervisorPlanMetadata {
+        assignment_schedule: depth_three_schedule(&plan),
+        ..Default::default()
+    };
+    for lens in &plan.review_lenses {
+        let mut single_lens_plan = plan.clone();
+        single_lens_plan.review_lenses = vec![lens.clone()];
+        let validation = validate_supervisor_plan(single_lens_plan, metadata.clone());
+        if lens.information_scope == ReviewInformationScope::DiffOnly {
+            let error = validation.expect_err("diff-only planning plan must be refused");
+            assert_eq!(
+                error.to_string(),
+                "planning assignment 'planning' requires at least one review lens receiving the planning output report or transcript"
+            );
+        } else {
+            validation?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn depth_three_planning_researcher_requires_a_report_accepting_lens() -> Result<()> {
+    use super::selection_policy_tests::{depth_three_schedule, publication_proof_for_plan};
+
+    let mut researcher = test_assignment("planning-researcher", "src/example.rs");
+    researcher.role = AgentRole::Researcher;
+    researcher.role_category = Some(RoleCategory::ReadOnlyResearcher);
+    researcher.phase = AssignmentPhase::Planning;
+    let mut plan = test_plan(vec![researcher]);
+    plan.max_depth = 3;
+    let metadata = SupervisorPlanMetadata {
+        assignment_schedule: depth_three_schedule(&plan),
+        ..Default::default()
+    };
+    validate_assignment_phase_contract(&plan)?;
+    validate_supervisor_plan(plan.clone(), metadata.clone())?;
+
+    plan.review_lenses
+        .retain(|lens| lens.information_scope == ReviewInformationScope::DiffOnly);
+    let error = validate_supervisor_plan(plan.clone(), metadata)
+        .expect_err("diff-only planning Researcher plan must be refused");
+    assert_eq!(
+        error.to_string(),
+        "planning assignment 'planning-researcher' requires at least one review lens receiving the planning output report or transcript"
+    );
+
+    let (plan, mut reports, _) = publication_proof_for_plan(plan)?;
+    let mut report = reports.remove(0);
+    let aggregate = report.review_lens_aggregate.take().unwrap();
+    assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+    assert!(!planning_assignment_has_report_accepting_lens(
+        &plan.assignments[0],
+        &aggregate
+    ));
+    apply_parent_review_aggregate(&plan.assignments[0], &mut report, aggregate);
+    assert_eq!(report.status, ReviewStatus::Failed);
+    assert!(!report.accepted);
+    assert!(report.rejected);
+    Ok(())
+}
+
+#[test]
+fn depth_three_planning_quorum_requires_a_report_accepting_lens() -> Result<()> {
+    use super::selection_policy_tests::{depth_three_schedule, publication_proof_for_plan};
+
+    let mut plan = depth_three_planning_review_plan();
+    plan.review_lenses
+        .retain(|lens| lens.information_scope != ReviewInformationScope::FullChildTranscript);
+    plan.review_lenses.reverse();
+    plan.review_aggregation_policy =
+        ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 };
+    let (plan, mut reports, inspections) = publication_proof_for_plan(plan)?;
+    let schedule = depth_three_schedule(&plan);
+    let planning = &plan.assignments[0];
+    let initial_aggregate = reports[0].review_lens_aggregate.take().unwrap();
+
+    for accepting_scope in [
+        ReviewInformationScope::DiffOnly,
+        ReviewInformationScope::OutputReportOnly,
+    ] {
+        let verdicts = plan
+            .review_lenses
+            .iter()
+            .zip(&initial_aggregate.lens_verdicts)
+            .map(|(lens, original)| {
+                let status = if lens.information_scope == accepting_scope {
+                    ReviewLensVerdictStatus::Accept
+                } else {
+                    ReviewLensVerdictStatus::Reject
+                };
+                ReviewLensVerdict::for_lens(
+                    lens,
+                    original.request_binding.clone().unwrap(),
+                    status,
+                    original.coverage.clone(),
+                    vec![(
+                        original.lens.expected_evidence_kind,
+                        serde_json::to_string(&status)?,
+                    )],
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let aggregate = crate::review::aggregate_review_lenses(
+            &plan.review_lenses,
+            plan.review_aggregation_policy,
+            initial_aggregate.required_coverage.clone(),
+            verdicts,
+        )?;
+        assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+        assert_eq!(aggregate.validated_accepts, 1);
+        assert_eq!(aggregate.rejected_lenses, 1);
+        let accepted = accepting_scope == ReviewInformationScope::OutputReportOnly;
+
+        // Retain the original success flags to exercise the publication gate independently.
+        reports[0].review_lens_aggregate = Some(aggregate.clone());
+        assert_eq!(
+            terminal_publishable(
+                true,
+                SupervisorRuntime::Codex,
+                SupervisorExecutionRuntime::Verified,
+                &plan,
+                &reports,
+                &inspections,
+            ),
+            accepted,
+            "{accepting_scope:?}"
+        );
+
+        let mut child = reports[0].clone();
+        apply_parent_review_aggregate(planning, &mut child, aggregate);
+        assert_eq!(child.accepted, accepted);
+        assert_eq!(child.rejected, !accepted);
+        let expected_admission = if accepted {
+            assert_eq!(child.status, ReviewStatus::Succeeded);
+            AssignmentAdmissionState::Ready
+        } else {
+            assert_eq!(child.status, ReviewStatus::Failed);
+            assert!(child.findings.iter().any(|finding| {
+                finding.severity == FindingSeverity::Error
+                    && finding.message
+                        == "planning assignment requires an accepting lens that inspects the planning report or transcript"
+            }));
+            AssignmentAdmissionState::Suppressed {
+                parent_assignment_id: planning.id.clone(),
+            }
+        };
+        let outcomes = [
+            Some(AssignmentExecutionOutcome {
+                report: Some(child),
+                ..Default::default()
+            }),
+            None,
+        ];
+        assert_eq!(
+            assignment_admission_state(1, &schedule, &outcomes)?,
+            expected_admission
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn depth_three_serial_planning_review_dispatch_gates_publication() -> Result<()> {
+    use crate::review::ReviewLensRequest;
+    use crate::supervise::tests::{injected_verified_run, write_injected_json};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AuditorOutput {
+        Accept,
+        Reject,
+        Missing,
+        IncompleteCoverage,
+        UnverifiedContainment,
+    }
+
+    let mut planning = test_assignment("serial-planning", "README.md");
+    planning.phase = AssignmentPhase::Planning;
+    planning.notes = Some(requested_preclaim_directive(
+        r#"{"operator_override":{"disposition":"claim","rationale":"The fixture owns this isolated repository and its declared planning path."}}"#,
+    ));
+    let mut plan = test_plan(vec![planning]);
+    for (id, path) in [
+        ("serial-worker-a", "tests/scheduler_preclaim.rs"),
+        ("serial-worker-b", "tests/scheduler_preclaim_b.rs"),
+    ] {
+        let mut worker = test_assignment(id, path);
+        worker.role = AgentRole::Worker;
+        worker.role_category = Some(RoleCategory::NonDelegatingTerminalWorker);
+        worker.task = Some(format!("Update {path} and run its existing test."));
+        plan.assignments.push(worker);
+    }
+    plan.task = "Plan and verify updates to the two scheduler fixture tests.".into();
+    plan.max_depth = 3;
+    plan.max_child_assignments = plan.assignments.len();
+    for lens in &mut plan.review_lenses {
+        lens.backend = ReviewLensBackendConfig::Model {
+            backend_id: "codex".into(),
+            model: "gpt-6.1-sol".into(),
+            model_provider: None,
+            reasoning_effort: Some("xhigh".into()),
+        };
+    }
+
+    for (case_index, planning_output) in [
+        AuditorOutput::Accept,
+        AuditorOutput::Reject,
+        AuditorOutput::Missing,
+        AuditorOutput::IncompleteCoverage,
+        AuditorOutput::UnverifiedContainment,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let accepted = planning_output == AuditorOutput::Accept;
+        let (temp, repo) = test_repository();
+        let run_id = format!("depth-three-serial-review-{case_index}");
+        let mut options = test_options(&repo, &run_id);
+        options.runtime = SupervisorRuntime::Codex;
+        let launches = Mutex::new(Vec::new());
+        let external_runner =
+            |command: &ExternalAgentCommand,
+             _: &ProcessCancellation,
+             _: Option<ExternalPreActionReviewRuntime<'_>>| {
+                let identity = command.agent_lifecycle.as_ref().expect("dispatch identity");
+                let id = &identity.task_id;
+                let validation =
+                    json!([{"name": "fixture validation", "status": "succeeded", "command": []}]);
+                if let Some(assignment) = plan
+                    .assignments
+                    .iter()
+                    .find(|assignment| assignment.id == *id)
+                {
+                    let mut response = json!({
+                        "id": id,
+                        "role": assignment.role,
+                        "assigned_paths": assignment.assigned_paths,
+                        "validation_results": validation,
+                        "accepted": true,
+                        "rejected": false,
+                        "status": "succeeded",
+                        "remaining_risk": "Fixture result.",
+                        "next_safe_action": "Review the result.",
+                    });
+                    if assignment.phase == AssignmentPhase::Planning {
+                        assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+                    } else {
+                        assert_eq!(command.workspace_access, WorkspaceAccess::ReadWrite);
+                        let path = &assignment.assigned_paths[0];
+                        let file = command.cwd.join(path);
+                        let baseline = fs::read_to_string(&file).expect("read fixture source");
+                        fs::write(file, format!("{baseline}\n// reviewed change\n"))
+                            .expect("edit the fixture worktree");
+                        response["files_changed"] = json!([path]);
+                        response["no_further_delegation"] = json!(true);
+                    }
+                    launches.lock().unwrap().push((id.clone(), None));
+                    write_injected_json(&command.output_last_message, &response);
+                    return injected_verified_run(command);
+                }
+
+                let assignment = plan
+                    .assignments
+                    .iter()
+                    .find(|assignment| identity.parent.as_ref() == Some(&assignment.id))
+                    .expect("auditor must have an assignment parent");
+                let lens_index = (0..plan.review_lenses.len())
+                    .find(|index| review_lens_auditor_id(assignment, *index) == *id)
+                    .expect("auditor id must match a configured lens");
+                assert_eq!(identity.role, "auditor");
+                assert_eq!(command.workspace_access, WorkspaceAccess::ReadOnly);
+                let prompt =
+                    fs::read_to_string(&command.prompt).expect("read production auditor prompt");
+                let request_json = prompt
+                    .split_once("\nREVIEW_LENS_REQUEST_JSON:\n")
+                    .expect("review request in the auditor prompt")
+                    .1;
+                let request: ReviewLensRequest = serde_json::from_str(request_json.trim())
+                    .expect("parse the production review request");
+                assert_eq!(request.lens_id, plan.review_lenses[lens_index].id);
+                assert_eq!(request.request_binding.len(), 64);
+                assert!(request
+                    .request_binding
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()));
+                launches
+                    .lock()
+                    .unwrap()
+                    .push((id.clone(), Some(request.request_binding)));
+
+                let output = if assignment.phase == AssignmentPhase::Planning && lens_index == 0 {
+                    planning_output
+                } else {
+                    AuditorOutput::Accept
+                };
+                if output != AuditorOutput::Missing {
+                    let rejected = output == AuditorOutput::Reject;
+                    let subject = if output == AuditorOutput::IncompleteCoverage {
+                        "unrelated-subject"
+                    } else {
+                        &assignment.id
+                    };
+                    let mut response = json!({
+                        "id": id,
+                        "role": "auditor",
+                        "reviewed_worker_ids": [subject],
+                        "reviewed_paths": assignment.assigned_paths,
+                        "no_further_delegation": true,
+                        "read_only": true,
+                        "validation_results": validation,
+                        "accepted": !rejected,
+                        "rejected": rejected,
+                        "status": if rejected { "rejected" } else { "succeeded" },
+                        "remaining_risk": "Fixture review.",
+                        "next_safe_action": "Return the verdict to the parent.",
+                    });
+                    if rejected {
+                        response["rejection_kind"] = json!("evidence_quality");
+                    }
+                    write_injected_json(&command.output_last_message, &response);
+                }
+                let mut run = injected_verified_run(command);
+                if output == AuditorOutput::UnverifiedContainment {
+                    run.process_tree = None;
+                }
+                run
+            };
+
+        let report = run_verified_serial_review_fixture(&plan, &options, &temp, &external_runner)?;
+        let completed = if accepted { plan.assignments.len() } else { 1 };
+        let expected_launches = plan.assignments[..completed]
+            .iter()
+            .flat_map(|assignment| {
+                std::iter::once(assignment.id.clone()).chain(
+                    (0..plan.review_lenses.len())
+                        .map(move |index| review_lens_auditor_id(assignment, index)),
+                )
+            })
+            .collect::<Vec<_>>();
+        let launches = launches.into_inner().unwrap();
+        assert_eq!(
+            launches.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            expected_launches.iter().collect::<Vec<_>>(),
+            "{planning_output:?}: {:?}",
+            report.findings,
+        );
+        let execution = report
+            .role_economics_profile
+            .as_ref()
+            .and_then(|profile| profile.execution.as_ref())
+            .expect("scheduler execution metadata");
+        assert_eq!(execution.concurrency.configured_max_concurrent_children, 1);
+        assert_eq!(execution.concurrency.achieved_max_concurrent_children, 1);
+        assert_eq!(execution.completed_assignment_count, completed);
+        assert_eq!(report.orchestrator_reports.len(), completed);
+        for (assignment, child) in plan.assignments.iter().zip(&report.orchestrator_reports) {
+            assert_eq!(child.id, assignment.id);
+            let planning = assignment.phase == AssignmentPhase::Planning;
+            if planning {
+                assert!(child.files_changed.is_empty() && child.worker_reports.is_empty());
+            } else {
+                assert_eq!(child.files_changed, assignment.assigned_paths);
+            }
+            let aggregate = child
+                .review_lens_aggregate
+                .as_ref()
+                .expect("parent review stack");
+            assert_eq!(
+                aggregate.authority(),
+                ReviewLensAggregateAuthority::ParentComputed
+            );
+            assert_eq!(aggregate.lens_verdicts.len(), plan.review_lenses.len());
+            assert_eq!(
+                aggregate.decision,
+                if !planning || accepted {
+                    ReviewAggregationDecision::Accept
+                } else if planning_output == AuditorOutput::Reject {
+                    ReviewAggregationDecision::Reject
+                } else {
+                    ReviewAggregationDecision::ProceduralFailure
+                },
+                "{planning_output:?}: {child:#?}",
+            );
+            for (index, verdict) in aggregate.lens_verdicts.iter().enumerate() {
+                let auditor_id = review_lens_auditor_id(assignment, index);
+                let (_, binding) = launches.iter().find(|(id, _)| *id == auditor_id).unwrap();
+                assert_eq!(verdict.request_binding.as_ref(), binding.as_ref());
+            }
+        }
+        assert_eq!(
+            report.accepted, accepted,
+            "{planning_output:?}: {report:#?}"
+        );
+        assert_eq!(
+            report.publishable, accepted,
+            "{planning_output:?}: {report:#?}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn test_report_construction(
     plan: &SupervisorPlan,
     run_id: RunId,
 ) -> SupervisorFinalReportConstruction<'_> {
@@ -1985,7 +2592,7 @@ fn test_report_construction(
         report_plan_file: PathBuf::from("plan.json"),
         report_run_dir: PathBuf::from(".maco/o2/runs/test"),
         runtime: SupervisorRuntime::Fake,
-        publishable: false,
+        execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
         success: true,
         run_budget_report: None,
         budget_degradations: Vec::new(),
@@ -2113,6 +2720,403 @@ fn concurrent_scheduler_preserves_schedule_error_context_before_spawning() {
         );
         assert!(progress.indexed_outcomes[0].is_none());
     });
+}
+
+fn scheduler_retirement_budget(plan: &SupervisorPlan) -> Result<RunBudgetLedger> {
+    let budget = SupervisorBudgetConfig {
+        limits: RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        },
+        role_token_reservations: BTreeMap::from([
+            (AgentRole::ChildOrchestrator, 1),
+            (AgentRole::Worker, 20),
+        ]),
+        ..Default::default()
+    };
+    let ledger = RunBudgetLedger::new(budget.limits)?;
+    configure_coordinator_dispatch_budget(&ledger, &budget, plan.assignments.iter(), 0, 2)?;
+    assert!(ledger.has_planned_dispatches()?);
+    Ok(ledger)
+}
+
+#[test]
+fn scheduler_retires_suppressed_descendant_dispatch_owners() -> Result<()> {
+    let plan = test_plan(vec![
+        test_assignment("failed-parent", "README.md"),
+        mechanical_assignment("suppressed-child"),
+        mechanical_assignment("suppressed-grandchild"),
+    ]);
+    let ledger = scheduler_retirement_budget(&plan)?;
+    ledger.protect_concurrent_dispatch_owners(
+        plan.assignments[1..]
+            .iter()
+            .map(|assignment| assignment.id.clone()),
+    )?;
+    let mut schedule = root_schedule(&plan);
+    for index in 1..schedule.len() {
+        schedule[index].parent_assignment_id = Some(schedule[index - 1].assignment_id.clone());
+        schedule[index].depth = schedule[index - 1].depth + 1;
+    }
+    let mut outcomes = [
+        Some(AssignmentExecutionOutcome {
+            assignment_failed: true,
+            ..Default::default()
+        }),
+        None,
+        None,
+    ];
+    let mut pending = BTreeSet::from([1, 2]);
+
+    suppress_failed_descendants_and_retire_dispatch_owners(
+        &mut pending,
+        &mut outcomes,
+        &plan,
+        &schedule,
+        &ledger,
+        |_, _| Ok(()),
+    )?;
+
+    assert!(pending.is_empty());
+    assert!(outcomes[1..].iter().all(|outcome| outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.assignment_failed)));
+    assert!(!ledger.has_planned_dispatches()?);
+    Ok(())
+}
+
+#[test]
+fn scheduler_retires_removed_descendant_owners_when_suppression_recording_fails() -> Result<()> {
+    let plan = test_plan(vec![
+        test_assignment("failed-parent", "README.md"),
+        mechanical_assignment("first-child"),
+        mechanical_assignment("second-child"),
+    ]);
+    let ledger = scheduler_retirement_budget(&plan)?;
+    let mut schedule = root_schedule(&plan);
+    for entry in &mut schedule[1..] {
+        entry.parent_assignment_id = Some(plan.assignments[0].id.clone());
+        entry.depth += 1;
+    }
+    ledger.protect_concurrent_dispatch_owners(
+        plan.assignments[1..]
+            .iter()
+            .map(|assignment| assignment.id.clone()),
+    )?;
+    let mut pending = BTreeSet::from([1, 2]);
+    let mut outcomes = [
+        Some(AssignmentExecutionOutcome::fatal("parent failed")),
+        None,
+        None,
+    ];
+
+    let error = suppress_failed_descendants_and_retire_dispatch_owners(
+        &mut pending,
+        &mut outcomes,
+        &plan,
+        &schedule,
+        &ledger,
+        |assignment, _| {
+            if assignment.id == "second-child" {
+                bail!("injected suppression checkpoint error");
+            }
+            Ok(())
+        },
+    )
+    .expect_err("suppression recording must propagate its error");
+
+    assert_eq!(error.to_string(), "injected suppression checkpoint error");
+    assert!(pending.is_empty());
+    assert!(outcomes[1].is_some());
+    assert!(outcomes[2].is_none());
+    assert!(!ledger.has_planned_dispatches()?);
+    Ok(())
+}
+
+#[test]
+fn scheduler_retires_all_drained_owners_after_schedule_or_checkpoint_error() -> Result<()> {
+    let admission_error = "injected admission error";
+    let checkpoint_error = "injected terminal checkpoint error";
+    for (schedule_error, fail_drain_checkpoint, expected_checkpoints) in [
+        (Some(admission_error), false, &[0, 1][..]),
+        (None, true, &[0][..]),
+        (Some(admission_error), true, &[0][..]),
+        (Some(checkpoint_error), false, &[][..]),
+    ] {
+        let plan = test_plan(
+            ["drain-first", "drain-second"]
+                .into_iter()
+                .map(|id| {
+                    let mut assignment = mechanical_assignment(id);
+                    let paths = vec![PathBuf::from(format!("{id}.txt"))];
+                    assignment.assigned_paths = paths.clone();
+                    assignment.worker_assignments[0].assigned_paths = paths;
+                    assignment
+                })
+                .collect(),
+        );
+        let ledger = scheduler_retirement_budget(&plan)?;
+        ledger.protect_concurrent_dispatch_owners(
+            plan.assignments
+                .iter()
+                .map(|assignment| assignment.id.clone()),
+        )?;
+        // The in-memory claim coordinator keeps these drain tests portable on Windows.
+        let claims = crate::sync::SyncCoordinator::new();
+        let original_claims = plan
+            .assignments
+            .iter()
+            .map(|assignment| claims.claim_paths(&assignment.id, &assignment.assigned_paths))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        thread::scope(|scope| -> Result<()> {
+            let (finished, completions) = mpsc::channel();
+            let active = original_claims
+                .iter()
+                .enumerate()
+                .map(|(index, claim)| {
+                    let finished = finished.clone();
+                    let handle = scope.spawn(move || {
+                        finished.send(index).unwrap();
+                        AssignmentExecutionOutcome {
+                            claim_tokens: vec![claim.token],
+                            claimed_paths: claim.paths.clone(),
+                            external_containment_failed: index == 1,
+                            ..Default::default()
+                        }
+                    });
+                    (index, handle)
+                })
+                .collect();
+            let mut progress = SchedulerProgress::new(plan.assignments.len(), 2);
+            let mut checkpoints = Vec::new();
+            let checkpoint_failed_before_drain = schedule_error == Some(checkpoint_error);
+            let mut terminal_checkpoint_failed = checkpoint_failed_before_drain;
+            let error = drain_concurrent_assignments(
+                &ledger,
+                &plan,
+                active,
+                schedule_error.map_or(Ok(()), |error| Err(anyhow::anyhow!(error))),
+                |index, outcome| {
+                    finish_concurrent_assignment(
+                        &mut progress.indexed_outcomes[index],
+                        outcome,
+                        &mut terminal_checkpoint_failed,
+                        |outcome| {
+                            checkpoints.push(index);
+                            assert_eq!(outcome.claim_tokens, vec![original_claims[index].token]);
+                            assert!(claims.snapshot()?.contains(&original_claims[index]));
+                            if fail_drain_checkpoint {
+                                bail!(checkpoint_error);
+                            }
+                            Ok(())
+                        },
+                        |outcome| {
+                            outcome.quarantine_execution_authority();
+                            for token in std::mem::take(&mut outcome.claim_tokens) {
+                                outcome.released_claims.push(claims.release(token).unwrap());
+                            }
+                        },
+                    )
+                    .map(|_| ())
+                },
+            )
+            .expect_err("draining must return the first error");
+            assert_eq!(
+                error.to_string(),
+                schedule_error.unwrap_or(checkpoint_error)
+            );
+            assert_eq!(
+                terminal_checkpoint_failed,
+                checkpoint_failed_before_drain || fail_drain_checkpoint
+            );
+            assert_eq!(checkpoints, expected_checkpoints);
+            assert_eq!(
+                completions.try_iter().collect::<BTreeSet<_>>(),
+                BTreeSet::from([0, 1])
+            );
+            assert!(!ledger.has_planned_dispatches()?);
+
+            let first = progress.indexed_outcomes[0]
+                .as_ref()
+                .expect("first drained outcome must be recorded");
+            let second = progress.indexed_outcomes[1]
+                .as_ref()
+                .expect("second drained outcome must be recorded");
+            assert_eq!(first.claimed_paths, original_claims[0].paths);
+            assert_eq!(second.claimed_paths, original_claims[1].paths);
+            assert!(second.external_containment_failed);
+            assert!(second.released_claims.is_empty());
+            if terminal_checkpoint_failed {
+                assert!(first.released_claims.is_empty());
+                assert_eq!(first.claim_tokens, vec![original_claims[0].token]);
+                assert_eq!(second.claim_tokens, vec![original_claims[1].token]);
+                assert_eq!(claims.snapshot()?, original_claims);
+            } else {
+                assert_eq!(first.released_claims, original_claims[..1]);
+                assert_eq!(
+                    second.quarantined_authority.claim_tokens,
+                    vec![original_claims[1].token]
+                );
+                assert_eq!(claims.snapshot()?, original_claims[1..]);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn scheduler_retirement_capped_grant(
+    ledger: &RunBudgetLedger,
+    active: &OrchestratorAssignment,
+) -> Result<(
+    crate::supervise_budget::BudgetReservation,
+    crate::supervise_budget::LiveTokenGrant,
+)> {
+    let BudgetAdmission::Admitted { reservation, .. } = ledger
+        .reserve_dispatch_waiting_for_live_grants(
+            BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 20,
+                cost_usd: None,
+            },
+            Some((&active.worker_assignments[0].id, Some(&active.id))),
+            Duration::ZERO,
+            || false,
+        )?
+    else {
+        panic!("expected a lone Worker reservation");
+    };
+    let grant = ledger
+        .live_token_grant_with_limit(reservation.id, Some(25))?
+        .expect("capped Worker grant");
+    assert_eq!(grant.tokens(), 25);
+    assert!(!ledger.dispatch_stopped());
+    Ok((reservation, grant))
+}
+
+#[test]
+fn scheduler_retires_unspawned_pending_and_active_owners_on_unwind() -> Result<()> {
+    for release_before_unwind in [true, false] {
+        // Retire the active owner last so clearing its batch signals that all owners are retired.
+        let plan = test_plan(vec![
+            mechanical_assignment("unwind-selected-unspawned"),
+            mechanical_assignment("unwind-pending"),
+            mechanical_assignment("unwind-active"),
+        ]);
+        let active = &plan.assignments[2];
+        let worker = active.worker_assignments[0].id.as_str();
+        let ledger = scheduler_retirement_budget(&plan)?;
+        ledger.protect_concurrent_dispatch_owners(
+            plan.assignments
+                .iter()
+                .map(|assignment| assignment.id.clone()),
+        )?;
+        ledger.set_concurrent_worker_batch(&active.id, [(worker, 20)].into_iter())?;
+        let (reservation, _grant) = scheduler_retirement_capped_grant(&ledger, active)?;
+        let cancellation = ProcessCancellation::new();
+        let (worker_released, observed_release) = mpsc::channel();
+        let ledger = &ledger;
+        let plan = &plan;
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _post_join_cleanup = ConcurrentOwnerCleanupGuard::new(ledger, plan, &cancellation);
+            thread::scope(|scope| {
+                let _owner_cleanup = ConcurrentOwnerCleanupGuard::new(ledger, plan, &cancellation);
+                let child_cancellation = cancellation.child_scope();
+                let handle = scope.spawn(move || {
+                    let result = (|| -> Result<()> {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !child_cancellation.is_cancelled()
+                            || ledger.has_concurrent_worker_batches()?
+                        {
+                            if std::time::Instant::now() >= deadline {
+                                bail!("Worker did not observe cancellation and owner retirement");
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        ledger.release(reservation.id)?;
+                        assert!(!ledger.has_planned_dispatches()?);
+                        ledger.protect_concurrent_dispatch_owners(std::iter::once(
+                            active.id.clone(),
+                        ))?;
+                        ledger
+                            .set_concurrent_worker_batch(&active.id, [(worker, 20)].into_iter())?;
+                        assert!(!ledger.has_planned_dispatches()?);
+                        assert!(!ledger.has_concurrent_worker_batches()?);
+                        Ok(())
+                    })();
+                    worker_released.send(result).unwrap();
+                });
+                if release_before_unwind {
+                    retire_pending_dispatch_owners(ledger, plan, 0..plan.assignments.len())
+                        .unwrap();
+                    cancellation.cancel();
+                    handle.join().unwrap();
+                }
+                panic!("injected scheduler unwind after removing a selected assignment");
+            });
+        }));
+
+        assert!(unwind.is_err());
+        observed_release.try_recv()??;
+        assert!(!ledger.has_planned_dispatches()?);
+        assert!(!ledger.has_concurrent_worker_batches()?);
+        assert_eq!(ledger.report()?.active_reservations, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn scheduler_retires_pending_and_active_owners_on_admission_abort() -> Result<()> {
+    let plan = test_plan(vec![
+        mechanical_assignment("admission-active"),
+        mechanical_assignment("admission-pending"),
+    ]);
+    let active = &plan.assignments[0];
+    let ledger = scheduler_retirement_budget(&plan)?;
+    ledger.protect_concurrent_dispatch_owners(
+        plan.assignments
+            .iter()
+            .map(|assignment| assignment.id.clone()),
+    )?;
+    let (reservation, grant) = scheduler_retirement_capped_grant(&ledger, active)?;
+
+    let cancellation = ProcessCancellation::new();
+    thread::scope(|scope| -> Result<()> {
+        let assignment_cancellation = cancellation.child_scope();
+        let (admission_commit, admission_receiver) = AdmissionCommitSignal::new();
+        let (drain, wait_for_drain) = mpsc::channel();
+        let handle = scope.spawn(move || {
+            drop(admission_commit);
+            wait_for_drain
+                .recv_timeout(Duration::from_secs(5))
+                .expect("scheduler starts draining");
+            assert!(assignment_cancellation.is_cancelled());
+            grant.exhaust();
+            AssignmentExecutionOutcome::default()
+        });
+        assert_eq!(
+            admission_receiver.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        cancellation.cancel();
+        retire_pending_dispatch_owners(&ledger, &plan, [1])?;
+        drain.send(())?;
+        let (outcome, retirement) = join_and_retire_dispatch_owner(&ledger, &active.id, handle);
+        retirement?;
+        assert!(outcome.fatal_error.is_none());
+        Ok(())
+    })?;
+
+    assert!(ledger.dispatch_stopped());
+    ledger.reconcile(
+        reservation.id,
+        UsageMeasurement::Reliable {
+            tokens: 25,
+            cost_usd: None,
+        },
+    )?;
+    assert!(!ledger.has_planned_dispatches()?);
+    Ok(())
 }
 
 #[test]

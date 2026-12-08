@@ -1816,7 +1816,8 @@ fn nonaccepted_run_releases_claim_and_followup_reacquires_same_path() {
 }
 
 #[test]
-fn serial_assignment_terminal_checkpoint_precedes_claim_release() {
+#[cfg(target_os = "linux")]
+fn serial_assignment_terminal_checkpoint_defers_claim_release_to_finalization() {
     let (temp, repo_path) = injected_repository();
     let assignments = vec![
         injected_named_terminal_worker_assignment("serial-terminal-a", "README.md"),
@@ -1828,6 +1829,17 @@ fn serial_assignment_terminal_checkpoint_precedes_claim_release() {
     let options = injected_options(&repo_path, temp.path(), run_id.as_str());
     let runner = move |command: &ExternalAgentCommand| {
         let id = injected_command_assignment_id(command);
+        if let Some(assignment) = assignments
+            .iter()
+            .find(|assignment| review_lens_auditor_id(assignment, 0) == id)
+        {
+            let child = direct_worker_report_envelope(injected_direct_worker_report(assignment));
+            write_injected_json(
+                &command.output_last_message,
+                &injected_auditor_report(assignment, &child),
+            );
+            return injected_verified_run(command);
+        }
         let assignment = assignments
             .iter()
             .find(|assignment| assignment.id == id)
@@ -1837,8 +1849,7 @@ fn serial_assignment_terminal_checkpoint_precedes_claim_release() {
     };
     install_checkpoint_failure(run_id.as_str(), "after:assignment_completed");
 
-    let _report = {
-        #[cfg(target_os = "linux")]
+    let report = {
         let _selected_fixture = selected_concurrent_injected_fixture(&plan, &options, &temp)
             .expect("hold explicit selected concurrent fixture");
         run_supervisor_plan_with_concurrent_runner(
@@ -1855,15 +1866,25 @@ fn serial_assignment_terminal_checkpoint_precedes_claim_release() {
         open_supervisor_checkpoint(&repo_path, &run_id).expect("open serial terminal checkpoint");
     assert_eq!(snapshot.completed_assignments.len(), 1);
     let completed = &snapshot.completed_assignments[0];
-    let store = SyncStore::open(&repo_path).expect("open serial terminal claims");
-    let active = store.snapshot().expect("snapshot serial terminal claims");
-    let retained = active
-        .iter()
-        .find(|claim| &claim.agent_id == completed)
-        .expect("journaled serial assignment claim must remain active before release");
-    store
-        .release(retained.token)
-        .expect("release retained serial terminal claim");
+    assert!(!report.success);
+    assert_eq!(report.orchestrator_reports.len(), 1);
+    assert_eq!(&report.orchestrator_reports[0].id, completed);
+    assert_eq!(report.released_claims.len(), 1);
+    assert_eq!(&report.released_claims[0].agent_id, completed);
+    assert_eq!(report.released_semantic_intents.len(), 1);
+    assert_eq!(&report.released_semantic_intents[0].agent_id, completed);
+    assert!(report.release_errors.is_empty());
+    assert!(report.semantic_release_errors.is_empty());
+    assert!(SyncStore::open(&repo_path)
+        .expect("open serial terminal claims")
+        .snapshot()
+        .expect("snapshot serial terminal claims")
+        .is_empty());
+    assert!(SemanticIntentStore::open(&repo_path)
+        .expect("open serial terminal intents")
+        .snapshot()
+        .expect("snapshot serial terminal intents")
+        .is_empty());
 }
 
 #[test]
@@ -2179,6 +2200,7 @@ fn admission_commit_recv_failure_cancels_and_drains_active_assignments() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn serial_scheduler_error_after_completion_collects_outcomes_and_releases_claims() {
     let (temp, repo_path) = injected_repository();
     let assignments = vec![
@@ -2247,7 +2269,8 @@ fn serial_scheduler_error_after_completion_collects_outcomes_and_releases_claims
 }
 
 #[test]
-fn concurrent_assignment_terminal_checkpoint_precedes_claim_release() {
+#[cfg(target_os = "linux")]
+fn concurrent_assignment_terminal_checkpoint_failure_releases_claims_at_finalization() {
     let (temp, repo_path) = injected_repository();
     let assignments = vec![
         injected_named_assignment("concurrent-terminal-a", "README.md"),
@@ -2270,7 +2293,7 @@ fn concurrent_assignment_terminal_checkpoint_precedes_claim_release() {
     };
     install_checkpoint_failure(run_id.as_str(), "after:assignment_completed");
 
-    let _report = {
+    let report = {
         #[cfg(target_os = "linux")]
         let _selected_fixture = selected_concurrent_injected_fixture(&plan, &options, &temp)
             .expect("hold explicit selected concurrent fixture");
@@ -2289,15 +2312,16 @@ fn concurrent_assignment_terminal_checkpoint_precedes_claim_release() {
     assert_eq!(snapshot.completed_assignments.len(), 1);
     let completed = &snapshot.completed_assignments[0];
     let store = SyncStore::open(&repo_path).expect("open concurrent terminal claims");
-    let active = store
+    assert!(!report.success);
+    assert!(report
+        .released_claims
+        .iter()
+        .any(|claim| &claim.agent_id == completed));
+    assert!(report.release_errors.is_empty());
+    assert!(store
         .snapshot()
-        .expect("snapshot concurrent terminal claims");
-    assert!(active.iter().any(|claim| &claim.agent_id == completed));
-    for claim in active {
-        store
-            .release(claim.token)
-            .expect("release retained concurrent terminal claim");
-    }
+        .expect("snapshot concurrent terminal claims")
+        .is_empty());
 }
 
 #[test]

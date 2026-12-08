@@ -88,12 +88,16 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
     #[cfg(test)]
     let mut admission_checks = 0;
     match ledger
-        .reserve_waiting_for_live_grants(
+        .reserve_dispatch_waiting_for_live_grants(
             BudgetReservationRequest {
                 role,
                 tokens,
                 cost_usd,
             },
+            command
+                .agent_lifecycle
+                .as_ref()
+                .map(|identity| (identity.task_id.as_str(), identity.parent.as_deref())),
             command.timeout,
             || {
                 #[cfg(test)]

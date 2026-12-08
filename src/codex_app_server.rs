@@ -4,6 +4,7 @@ use crate::{
     gate_denial::GateDenial,
     process_runner::{ContainedProcessSession, InteractiveProcessRead},
 };
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -1277,6 +1278,19 @@ pub(crate) struct BudgetInterruption {
     pub(crate) terminal_acknowledgement: Option<TurnTerminalStatus>,
 }
 
+impl BudgetInterruption {
+    pub(crate) fn acknowledged(
+        &self,
+        commands: &CommandExecutionEvidence,
+        status: TurnTerminalStatus,
+    ) -> bool {
+        self.terminal_acknowledgement == Some(status)
+            && commands.turn_status == status
+            && self.thread_id == commands.thread_id
+            && self.turn_id == commands.turn_id
+    }
+}
+
 // Parse original notification bytes so duplicate usage/correlation keys cannot
 // be hidden by serde_json::Value's last-key-wins representation.
 #[derive(serde::Deserialize)]
@@ -1551,6 +1565,80 @@ impl RequestId {
     }
 }
 
+fn parse_json_value_no_duplicate_keys(bytes: &[u8]) -> Result<Value, String> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let value = UniqueJsonValue
+        .deserialize(&mut deserializer)
+        .map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
+struct UniqueJsonValue;
+
+impl<'de> DeserializeSeed<'de> for UniqueJsonValue {
+    type Value = Value;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueJsonValue {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element_seed(UniqueJsonValue)? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut object: A) -> Result<Value, A::Error> {
+        let mut values = Map::new();
+        while let Some(key) = object.next_key::<String>()? {
+            match values.entry(key) {
+                serde_json::map::Entry::Vacant(entry) => {
+                    entry.insert(object.next_value_seed(UniqueJsonValue)?);
+                }
+                serde_json::map::Entry::Occupied(_) => {
+                    return Err(de::Error::custom("duplicate JSON object key"));
+                }
+            }
+        }
+        Ok(Value::Object(values))
+    }
+}
+
 struct ProtocolState {
     limits: AppServerLimits,
     deadline: Instant,
@@ -1666,11 +1754,12 @@ impl ProtocolState {
                     message: "app-server output exceeded its aggregate bound".to_string(),
                 });
             }
-            let message: Value =
-                serde_json::from_slice(&line).map_err(|error| AppServerError::Malformed {
+            let message = parse_json_value_no_duplicate_keys(&line).map_err(|error| {
+                AppServerError::Malformed {
                     phase,
                     message: format!("invalid JSON: {error}"),
-                })?;
+                }
+            })?;
             if matches!(phase, "turn/start" | "turn")
                 && is_retry_notice(&message)
                 && !valid_retry_notice(&line)
@@ -1851,18 +1940,19 @@ impl ProtocolState {
         transport: &mut T,
         thread_id: &str,
         turn_id: &str,
-    ) {
+    ) -> bool {
         let Ok(id) = self.allocate_request_id() else {
-            return;
+            return false;
         };
-        let _ = self.send(
+        self.send(
             transport,
             &json!({
                 "id": id.to_value(),
                 "method": "turn/interrupt",
                 "params": {"threadId": thread_id, "turnId": turn_id}
             }),
-        );
+        )
+        .is_ok()
     }
 }
 
@@ -1885,7 +1975,9 @@ pub(crate) type WorkerRequestCallback<'a> = dyn FnMut(&Value) -> Result<Value, S
 
 pub(crate) struct AppServerObservation<'a> {
     pub partial: &'a mut Option<AppServerOutcome>,
-    pub budget_exhausted: &'a mut dyn FnMut(),
+    pub budget_observed: &'a mut dyn FnMut(u64),
+    pub budget_locally_exhausted: &'a dyn Fn() -> bool,
+    pub budget_exhausted: &'a mut dyn FnMut(u64),
 }
 
 #[cfg(test)]
@@ -1910,7 +2002,9 @@ where
         cancelled,
         AppServerObservation {
             partial: &mut None,
-            budget_exhausted: &mut || {},
+            budget_observed: &mut |_| {},
+            budget_locally_exhausted: &|| false,
+            budget_exhausted: &mut |_| {},
         },
     )
 }
@@ -1923,7 +2017,7 @@ pub(crate) fn run_app_server_turn_observed<T, C>(
     reviewer: &mut dyn ApprovalReviewer,
     cancelled: C,
     partial: &mut Option<AppServerOutcome>,
-    budget_exhausted: &mut dyn FnMut(),
+    budget_exhausted: &mut dyn FnMut(u64),
 ) -> Result<AppServerOutcome, AppServerError>
 where
     T: JsonLineTransport,
@@ -1938,6 +2032,8 @@ where
         cancelled,
         AppServerObservation {
             partial,
+            budget_observed: &mut |_| {},
+            budget_locally_exhausted: &|| false,
             budget_exhausted,
         },
     )
@@ -2603,6 +2699,7 @@ where
 
     let mut budget_failure = None;
     let mut budget_interruption: Option<BudgetInterruption> = None;
+    let mut budget_interrupt_sent = false;
     let result = (|| loop {
         let message = match lifecycle
             .pending_turn_started
@@ -2749,6 +2846,7 @@ where
                     });
                 }
                 validate_turn_correlation(params, thread_id, turn_id, "turn/started")?;
+                require_exact_text(&message, &["params", "turn", "id"], turn_id, "turn/started")?;
                 require_exact_text(
                     &message,
                     &["params", "turn", "status"],
@@ -3403,6 +3501,12 @@ where
             }
             "turn/completed" => {
                 validate_turn_correlation(params, thread_id, turn_id, "turn/completed")?;
+                require_exact_text(
+                    &message,
+                    &["params", "turn", "id"],
+                    turn_id,
+                    "turn/completed",
+                )?;
                 if !pending_correction_responses.is_empty() {
                     return Err(AppServerError::Unexpected {
                         phase: "turn/completed",
@@ -3480,7 +3584,7 @@ where
                             .all(|item_id| adequate_review_targets.contains(item_id.as_str()))
                     };
                 if let Some(interruption) = &mut budget_interruption {
-                    interruption.terminal_acknowledgement = Some(status);
+                    interruption.terminal_acknowledgement = budget_interrupt_sent.then_some(status);
                 }
                 if let Some(error) = budget_failure.clone() {
                     return Err(error);
@@ -3597,11 +3701,31 @@ where
                 cache_write_tokens = current_cache_write;
                 token_usage = Some(current);
                 if let Some(interruption) = &mut budget_interruption {
+                    if observed > interruption.observed_floor {
+                        if state
+                            .limits
+                            .token_grant
+                            .is_some_and(|grant| observed >= grant)
+                        {
+                            (observation.budget_exhausted)(observed);
+                        } else {
+                            (observation.budget_observed)(observed);
+                        }
+                    }
                     interruption.observed_floor = observed;
-                }
-                if budget_failure.is_none() {
-                    if let Some(grant) = state.limits.token_grant.filter(|grant| observed >= *grant)
+                } else if budget_failure.is_none() {
+                    let exhausted_grant = if let Some(grant) =
+                        state.limits.token_grant.filter(|grant| observed >= *grant)
                     {
+                        Some(grant)
+                    } else {
+                        (observation.budget_observed)(observed);
+                        // Recording a floor can exhaust only this reservation (for example,
+                        // when the rolling journal must preserve sibling settlement slots).
+                        // Enter the drain before ordinary cancellation sees that local stop.
+                        (observation.budget_locally_exhausted)().then_some(observed)
+                    };
+                    if let Some(grant) = exhausted_grant {
                         budget_failure =
                             Some(AppServerError::TokenBudgetExceeded { grant, observed });
                         budget_interruption = Some(BudgetInterruption {
@@ -3611,8 +3735,10 @@ where
                             turn_id: turn_id.to_string(),
                             terminal_acknowledgement: None,
                         });
-                        (observation.budget_exhausted)();
-                        state.interrupt(transport, thread_id, turn_id);
+                        if Some(grant) == state.limits.token_grant {
+                            (observation.budget_exhausted)(observed);
+                        }
+                        budget_interrupt_sent = state.interrupt(transport, thread_id, turn_id);
                         // Bounded best-effort drain, not a provider spending guarantee.
                         state.deadline =
                             state.deadline.min(Instant::now() + Duration::from_secs(1));
@@ -3701,6 +3827,10 @@ where
                 ));
             }
         }
+        let turn_status = budget_interruption
+            .as_ref()
+            .and_then(|interruption| interruption.terminal_acknowledgement)
+            .unwrap_or(TurnTerminalStatus::Failed);
         *observation.partial = Some(AppServerOutcome {
             thread_id: thread_id.to_string(),
             turn_id: turn_id.to_string(),
@@ -3716,7 +3846,7 @@ where
             command_execution_evidence: CommandExecutionEvidence {
                 thread_id: thread_id.to_string(),
                 turn_id: turn_id.to_string(),
-                turn_status: TurnTerminalStatus::Failed,
+                turn_status,
                 observations: command_observations,
             },
             refused_ceiling_expansions,
@@ -3928,21 +4058,30 @@ fn validate_turn_correlation(
             message: "thread id did not match the active thread".to_string(),
         });
     }
-    let correlated_turn = params
-        .get("turnId")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            params
-                .get("turn")
-                .and_then(Value::as_object)
-                .and_then(|turn| turn.get("id"))
-                .and_then(Value::as_str)
-        })
-        .ok_or_else(|| AppServerError::Malformed {
+    let turn_ids = [
+        params.get("turnId"),
+        params
+            .get("turn")
+            .and_then(Value::as_object)
+            .and_then(|turn| turn.get("id")),
+    ];
+    if turn_ids.iter().all(Option::is_none) {
+        return Err(AppServerError::Malformed {
             phase,
             message: "turn id is missing".to_string(),
-        })?;
-    if correlated_turn != turn_id {
+        });
+    }
+    if turn_ids.iter().flatten().any(|id| !id.is_string()) {
+        return Err(AppServerError::Malformed {
+            phase,
+            message: "turn id is not text".to_string(),
+        });
+    }
+    if turn_ids
+        .into_iter()
+        .flatten()
+        .any(|id| id.as_str() != Some(turn_id))
+    {
         return Err(AppServerError::Unexpected {
             phase,
             message: "turn id did not match the active turn".to_string(),
@@ -4506,7 +4645,7 @@ mod tests {
             },
             || false,
             &mut partial,
-            &mut || panic!("no budget exhaustion"),
+            &mut |_| panic!("no budget exhaustion"),
         )
         .unwrap_err();
         assert!(matches!(
@@ -4679,7 +4818,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval"),
                 || false,
                 &mut partial,
-                &mut || panic!("no budget exhaustion"),
+                &mut |_| panic!("no budget exhaustion"),
             )
             .unwrap_err();
             assert!(matches!(error, AppServerError::ProtocolLoss { .. }));
@@ -5186,7 +5325,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval expected"),
                 || false,
                 &mut partial,
-                &mut || panic!("no budget exhaustion"),
+                &mut |_| panic!("no budget exhaustion"),
             );
             assert_eq!(result.is_ok(), allowed, "{observed:?}/{model}: {result:?}");
             assert_eq!(
@@ -5608,7 +5747,7 @@ mod tests {
             &mut |_: ApprovalRequest| panic!("no approval authority"),
             || false,
             &mut partial,
-            &mut || panic!("no usage inferred"),
+            &mut |_| panic!("no usage inferred"),
         )
         .unwrap_err();
         assert!(matches!(
@@ -5668,7 +5807,7 @@ mod tests {
             &mut |_: ApprovalRequest| panic!("no approval authority"),
             || false,
             &mut partial,
-            &mut || panic!("no budget exhaustion"),
+            &mut |_| panic!("no budget exhaustion"),
         )
         .unwrap_err();
         assert!(matches!(
@@ -6396,17 +6535,21 @@ mod tests {
     #[test]
     fn live_budget_interrupts_and_drains_latest_snapshot_without_new_calls() {
         let mut messages = command_observation_messages();
-        let terminal = messages.pop().unwrap();
+        let mut terminal = messages.pop().unwrap();
+        terminal["params"]["turn"]["status"] = json!("interrupted");
         messages.extend([
+            token_usage_notice(90_000, 10_000),
             token_usage_notice(210_000, 10_000),
             json!({"id": 77, "method": "item/commandExecution/requestApproval", "params": {}}),
+            token_usage_notice(230_000, 12_000),
             token_usage_notice(230_000, 12_000),
             terminal,
         ]);
         let mut transport = FakeTransport::from_values(messages);
         let mut partial = None;
-        let mut stopped = false;
-        let error = run_app_server_turn_observed(
+        let mut usage_observations = Vec::new();
+        let mut exhaustion_observations = Vec::new();
+        let error = run_app_server_turn_with_worker_requests_observed(
             &mut transport,
             &test_turn(),
             AppServerLimits {
@@ -6414,9 +6557,14 @@ mod tests {
                 ..AppServerLimits::default()
             },
             &mut |_: ApprovalRequest| panic!("must not approve after breach"),
+            None,
             || false,
-            &mut partial,
-            &mut || stopped = true,
+            AppServerObservation {
+                partial: &mut partial,
+                budget_observed: &mut |observed| usage_observations.push(observed),
+                budget_locally_exhausted: &|| false,
+                budget_exhausted: &mut |observed| exhaustion_observations.push(observed),
+            },
         )
         .unwrap_err();
         assert_eq!(
@@ -6426,7 +6574,8 @@ mod tests {
                 observed: 220_000
             }
         );
-        assert!(stopped);
+        assert_eq!(usage_observations, [100_000]);
+        assert_eq!(exhaustion_observations, [220_000, 242_000]);
         let partial = partial.unwrap();
         assert_eq!(partial.token_usage.unwrap().input_tokens, 230_000);
         assert_eq!(partial.status, TurnTerminalStatus::Failed);
@@ -6437,8 +6586,12 @@ mod tests {
                 observed_floor: 242_000,
                 thread_id: "thread-1".into(),
                 turn_id: "turn-1".into(),
-                terminal_acknowledgement: Some(TurnTerminalStatus::Completed),
+                terminal_acknowledgement: Some(TurnTerminalStatus::Interrupted),
             })
+        );
+        assert_eq!(
+            partial.command_execution_evidence.turn_status,
+            TurnTerminalStatus::Interrupted
         );
         assert!(!partial.command_execution_evidence.observations.is_empty());
         assert!(partial.final_message.is_none());
@@ -6448,6 +6601,404 @@ mod tests {
             .position(|v| v["method"] == "turn/interrupt")
             .unwrap();
         assert_eq!(interrupt + 1, transport.sent.len());
+    }
+
+    #[test]
+    fn turn_completed_requires_matching_nested_identity_during_budget_drain() {
+        for nested in [Some(json!("other")), None, Some(json!(1))] {
+            let mut terminal = turn_completed_message();
+            terminal["params"]["turnId"] = json!("turn-1");
+            match &nested {
+                Some(id) => terminal["params"]["turn"]["id"] = id.clone(),
+                None => {
+                    terminal["params"]["turn"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("id");
+                }
+            }
+            let mut messages = base_messages();
+            messages.extend([
+                token_usage_notice(210_000, 10_000),
+                token_usage_notice(230_000, 12_000),
+                terminal,
+            ]);
+            let mut transport = FakeTransport::from_values(messages);
+            let mut partial = None;
+            let error = run_app_server_turn_observed(
+                &mut transport,
+                &test_turn(),
+                AppServerLimits {
+                    token_grant: Some(220_000),
+                    ..AppServerLimits::default()
+                },
+                &mut |_: ApprovalRequest| panic!("no approval authority"),
+                || false,
+                &mut partial,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                AppServerError::TokenBudgetExceeded {
+                    grant: 220_000,
+                    observed: 220_000,
+                }
+            );
+            assert!(sent_interrupt(&transport));
+            let partial = partial.unwrap();
+            let interruption = partial.budget_interruption.unwrap();
+            assert_eq!(interruption.observed_floor, 242_000);
+            assert_eq!(interruption.terminal_acknowledgement, None);
+            assert_eq!(
+                partial.command_execution_evidence.turn_status,
+                TurnTerminalStatus::Failed
+            );
+            assert!(!interruption.acknowledged(
+                &partial.command_execution_evidence,
+                TurnTerminalStatus::Completed,
+            ));
+        }
+    }
+
+    #[test]
+    fn turn_completed_rejects_duplicate_keys_and_cannot_acknowledge_budget_drain() {
+        for params in [
+            r#""turn":{"id":"other","id":"turn-1","status":"completed"}"#,
+            r#""turn":{"id":"other"},"turn":{"id":"turn-1","status":"completed"}"#,
+            r#""turnId":"other","turnId":"turn-1","turn":{"id":"turn-1","status":"completed"}"#,
+        ] {
+            let line = format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"thread-1",{params}}}}}"#
+            );
+            let mut transport = FakeTransport::from_values(base_messages());
+            transport
+                .incoming
+                .insert(0, ReaderEvent::Line(line.as_bytes().to_vec()));
+            let error = run_app_server_turn(
+                &mut transport,
+                &test_turn(),
+                AppServerLimits::default(),
+                &mut |_: ApprovalRequest| panic!("no approval authority"),
+                || false,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                AppServerError::Malformed { phase: "turn", message }
+                    if message.contains("duplicate JSON object key")
+            ));
+
+            let mut messages = base_messages();
+            messages.extend([
+                token_usage_notice(210_000, 10_000),
+                token_usage_notice(230_000, 12_000),
+            ]);
+            let mut transport = FakeTransport::from_values(messages);
+            transport
+                .incoming
+                .insert(0, ReaderEvent::Line(line.into_bytes()));
+            let mut partial = None;
+            let error = run_app_server_turn_observed(
+                &mut transport,
+                &test_turn(),
+                AppServerLimits {
+                    token_grant: Some(220_000),
+                    ..AppServerLimits::default()
+                },
+                &mut |_: ApprovalRequest| panic!("no approval authority"),
+                || false,
+                &mut partial,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                AppServerError::TokenBudgetExceeded {
+                    grant: 220_000,
+                    observed: 220_000,
+                }
+            );
+            assert!(sent_interrupt(&transport));
+            let partial = partial.unwrap();
+            let interruption = partial.budget_interruption.unwrap();
+            assert_eq!(interruption.observed_floor, 242_000);
+            assert_eq!(interruption.terminal_acknowledgement, None);
+            assert!(!interruption.acknowledged(
+                &partial.command_execution_evidence,
+                TurnTerminalStatus::Completed,
+            ));
+        }
+    }
+
+    #[test]
+    fn json_parser_rejects_duplicate_decoded_keys_inside_arrays() {
+        let error =
+            parse_json_value_no_duplicate_keys(br#"{"items":[{"id":1,"\u0069d":2}]}"#).unwrap_err();
+        assert!(error.contains("duplicate JSON object key"));
+    }
+
+    #[test]
+    fn turn_correlation_validates_outer_id_even_when_nested_id_matches() {
+        for (outer, malformed) in [
+            (json!("other"), false),
+            (json!(1), true),
+            (Value::Null, true),
+        ] {
+            let params = json!({"threadId": "thread-1", "turnId": outer, "turn": {"id": "turn-1"}});
+            let error = validate_turn_correlation(
+                params.as_object().unwrap(),
+                "thread-1",
+                "turn-1",
+                "test",
+            )
+            .unwrap_err();
+            assert_eq!(matches!(error, AppServerError::Malformed { .. }), malformed);
+            assert_eq!(
+                matches!(error, AppServerError::Unexpected { .. }),
+                !malformed
+            );
+        }
+    }
+
+    fn assert_queued_completion_drains_local_stop(
+        grant: &crate::supervise_budget::LiveTokenGrant,
+        record_observed: &mut dyn FnMut(u64),
+    ) {
+        assert!(grant.tokens() > 40);
+        let mut messages = command_observation_messages();
+        // The matching completion is already queued when the usage callback stops the grant.
+        messages.insert(messages.len() - 1, token_usage_notice(30, 10));
+        let mut transport = FakeTransport::from_values(messages);
+        let mut partial = None;
+        let error = run_app_server_turn_with_worker_requests_observed(
+            &mut transport,
+            &test_turn(),
+            AppServerLimits {
+                token_grant: Some(grant.tokens()),
+                ..AppServerLimits::default()
+            },
+            &mut |_: ApprovalRequest| panic!("no approval"),
+            None,
+            || grant.stopped(),
+            AppServerObservation {
+                partial: &mut partial,
+                budget_observed: record_observed,
+                budget_locally_exhausted: &|| grant.locally_exhausted(),
+                budget_exhausted: &mut |_| panic!("local stop must not re-exhaust the grant"),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            AppServerError::TokenBudgetExceeded {
+                grant: 40,
+                observed: 40,
+            }
+        );
+        assert!(grant.locally_exhausted());
+        assert!(
+            transport.incoming.is_empty(),
+            "queued completion must be read"
+        );
+        assert_eq!(
+            transport
+                .sent
+                .iter()
+                .filter(|message| message["method"] == "turn/interrupt")
+                .count(),
+            1
+        );
+        let partial = partial.unwrap();
+        assert_eq!(partial.token_usage.unwrap().input_tokens, 30);
+        let interruption = partial.budget_interruption.unwrap();
+        assert_eq!(interruption.grant, 40);
+        assert_eq!(interruption.observed_floor, 40);
+        assert!(interruption.acknowledged(
+            &partial.command_execution_evidence,
+            TurnTerminalStatus::Completed,
+        ));
+    }
+
+    #[test]
+    fn locally_exhausted_below_grant_drains_queued_completion_before_cancellation() {
+        use crate::supervise_budget::{BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits};
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(140),
+            ..Default::default()
+        })
+        .unwrap();
+        let reserve = |tokens| {
+            ledger
+                .reserve(BudgetReservationRequest {
+                    role: crate::supervise::AgentRole::Worker,
+                    tokens,
+                    cost_usd: None,
+                })
+                .unwrap()
+                .reservation()
+                .unwrap()
+                .id
+        };
+        let first = reserve(20);
+        let sibling = reserve(40);
+        let grant = ledger.live_token_grant(first).unwrap().unwrap();
+        let sibling_stop = ledger.live_cost_stop_handle(sibling).unwrap();
+        assert_eq!(grant.tokens(), 60);
+        assert_queued_completion_drains_local_stop(&grant, &mut |observed| {
+            grant.record_observed(observed);
+            // Portable seam for a journal-capacity stop raised by the observation callback.
+            grant.exhaust_with_observed(observed);
+        });
+        assert!(
+            !sibling_stop.stopped(),
+            "local stop must not force-stop the sibling"
+        );
+        assert!(!ledger.dispatch_stopped());
+    }
+
+    #[test]
+    fn drain_after_below_grant_stop_routes_grant_crossing_to_exhaustion() {
+        let mut messages = base_messages();
+        messages.extend([
+            token_usage_notice(40, 0),
+            token_usage_notice(59, 0),
+            token_usage_notice(61, 0),
+            token_usage_notice(62, 0),
+            token_usage_notice(62, 0),
+            turn_completed_message(),
+        ]);
+        let mut transport = FakeTransport::from_values(messages);
+        let mut partial = None;
+        let stopped = std::cell::Cell::new(false);
+        let mut ordinary = Vec::new();
+        let mut exhausted = Vec::new();
+        let error = run_app_server_turn_with_worker_requests_observed(
+            &mut transport,
+            &test_turn(),
+            AppServerLimits {
+                token_grant: Some(60),
+                ..AppServerLimits::default()
+            },
+            &mut |_: ApprovalRequest| panic!("no approval"),
+            None,
+            || stopped.get(),
+            AppServerObservation {
+                partial: &mut partial,
+                budget_observed: &mut |observed| {
+                    ordinary.push(observed);
+                    if observed == 40 {
+                        stopped.set(true);
+                    }
+                },
+                budget_locally_exhausted: &|| stopped.get(),
+                budget_exhausted: &mut |observed| exhausted.push(observed),
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error,
+            AppServerError::TokenBudgetExceeded {
+                grant: 40,
+                observed: 40,
+            }
+        );
+        assert_eq!(ordinary, [40, 59]);
+        // The ledger throttles increasing drain ticks. A duplicate is dropped here.
+        assert_eq!(exhausted, [61, 62]);
+        assert_eq!(
+            partial.unwrap().budget_interruption.unwrap().observed_floor,
+            62
+        );
+        assert_eq!(
+            transport
+                .sent
+                .iter()
+                .filter(|message| message["method"] == "turn/interrupt")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_journal_capacity_below_grant_drains_queued_completion_and_settles() {
+        use crate::{
+            budget_ledger::{self, RollingBudgetQuota, WorkspaceBudgetLedger},
+            supervise_budget::{
+                BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits, UsageMeasurement,
+            },
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        git2::Repository::init(&repo).unwrap();
+        let quota = RollingBudgetQuota {
+            max_tokens: Some(120),
+            max_cost_usd: None,
+            window_seconds: budget_ledger::DEFAULT_ROLLING_WINDOW_SECONDS,
+        };
+        let now = budget_ledger::unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard = budget_ledger::bind_rolling_budget(&repo, quota, "queued-local-stop").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                soft_tokens: Some(130),
+                hard_tokens: Some(140),
+                ..Default::default()
+            })
+            .unwrap();
+            let reserve = |tokens| {
+                ledger
+                    .reserve(BudgetReservationRequest {
+                        role: crate::supervise::AgentRole::Worker,
+                        tokens,
+                        cost_usd: None,
+                    })
+                    .unwrap()
+                    .reservation()
+                    .unwrap()
+                    .id
+            };
+            let first = reserve(20);
+            let sibling = reserve(40);
+            let grant = ledger.live_token_grant(first).unwrap().unwrap();
+            let sibling_stop = ledger.live_cost_stop_handle(sibling).unwrap();
+            assert_eq!(grant.tokens(), 60);
+            sibling_stop.record_observed(47);
+            assert_queued_completion_drains_local_stop(&grant, &mut |observed| {
+                grant.record_observed(observed);
+            });
+            assert!(
+                !sibling_stop.stopped(),
+                "journal stop must preserve the funded sibling"
+            );
+            assert!(!ledger.dispatch_stopped());
+            for (id, tokens) in [(first, 40), (sibling, 47)] {
+                ledger
+                    .reconcile(
+                        id,
+                        UsageMeasurement::Reliable {
+                            tokens,
+                            cost_usd: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            reopened.event_count(),
+            4095,
+            "both terminals settled without recovery records"
+        );
+        assert_eq!(
+            reopened
+                .usage_in_window(quota.window_seconds, budget_ledger::unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            87
+        );
     }
 
     #[test]
@@ -6526,7 +7077,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval"),
                 || false,
                 &mut partial,
-                &mut || {}
+                &mut |_| {}
             )
             .is_err());
             let partial = partial.unwrap();
@@ -6547,7 +7098,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval"),
                 || reads.load(Ordering::SeqCst) >= prefix.len(),
                 &mut partial,
-                &mut || {}
+                &mut |_| {}
             ),
             Err(AppServerError::Cancelled { .. })
         ));
@@ -6579,7 +7130,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval"),
                 || false,
                 &mut partial,
-                &mut || {},
+                &mut |_| {},
             )
             .is_err());
             let partial = partial.unwrap();
@@ -6626,7 +7177,7 @@ mod tests {
                 &mut |_: ApprovalRequest| panic!("no approval"),
                 || false,
                 &mut partial,
-                &mut || {}
+                &mut |_| {}
             ),
             Err(AppServerError::Timeout { .. })
         ));
@@ -7114,11 +7665,13 @@ mod tests {
             ] {
                 let messages = command_observation_messages();
                 let mut transport = FakeTransport::from_values(messages.clone());
-                let raw = messages[index].to_string().replacen(
+                let original = messages[index].to_string();
+                let raw = original.replacen(
                     &format!("\"{key}\":"),
                     &format!("\"{key}\":{value},\"{key}\":"),
                     1,
                 );
+                assert_ne!(raw, original, "missing {key} at {index}");
                 transport.incoming[messages.len() - 1 - index] =
                     ReaderEvent::Line(raw.into_bytes());
                 let outcome = run_app_server_turn(
@@ -7128,27 +7681,11 @@ mod tests {
                     &mut |_: ApprovalRequest| Ok(ApprovalReview::accept()),
                     || false,
                 );
-                let completed_identity = index == 5
-                    && matches!(
-                        key,
-                        "id" | "type" | "status" | "threadId" | "turnId" | "method"
-                    );
-                if completed_identity {
-                    assert!(
-                        matches!(
-                            outcome,
-                            Err(AppServerError::Malformed { phase: "turn", .. })
-                        ),
-                        "duplicate {key} at {index}"
-                    );
-                    continue;
-                }
-                let outcome =
-                    outcome.expect("ambiguous observation does not break legacy protocol behavior");
                 assert!(
                     matches!(
-                        outcome.command_execution_evidence.observations[0],
-                        CommandExecutionObservation::Incomplete { .. }
+                        outcome,
+                        Err(AppServerError::Malformed { phase: "turn", message })
+                            if message.contains("duplicate JSON object key")
                     ),
                     "duplicate {key} at {index}"
                 );
@@ -8817,7 +9354,9 @@ mod tests {
                 || false,
                 AppServerObservation {
                     partial: &mut partial,
-                    budget_exhausted: &mut || stopped = true,
+                    budget_observed: &mut |_| {},
+                    budget_locally_exhausted: &|| false,
+                    budget_exhausted: &mut |_| stopped = true,
                 },
             )
             .unwrap_err();

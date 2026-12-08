@@ -2,6 +2,7 @@ use super::messaging_bridge::worker_requests::frozen::{
     FrozenWorkerInbox, WorkerInboxEndpoint, WorkerInboxShutdown, WorkerInboxTurn,
 };
 use super::*;
+use crate::selection::FailureClass;
 #[path = "nested_worker.rs"]
 mod nested_worker;
 // Staged supervisor-only entry point; scheduling/IPC cutover is separate.
@@ -1415,18 +1416,34 @@ fn dispatch_isolated_parent_workers_inner(
     }
     let group_cancellation = context.cancellation.child_scope();
     let width = policy.worker_dispatch_limit.max(1);
-    let mut results = std::thread::scope(|scope| {
-        let mut pending = grants
-            .into_iter()
-            .zip(subjects.iter())
-            .enumerate()
-            .peekable();
+    let owner = parent_preflight.assignment.id.as_str();
+    let mut results = std::thread::scope(|scope| -> Result<_> {
+        let mut pending = grants.into_iter().zip(subjects.iter()).enumerate();
         let mut results = Vec::new();
         // Join each bounded batch before admitting another. In particular, width
         // one preserves authored order through settlement, not merely launch.
-        while pending.peek().is_some() {
+        loop {
+            let batch = pending.by_ref().take(width).collect::<Vec<_>>();
+            if batch.is_empty() {
+                break;
+            }
+            let registered = batch.len() > 1;
+            if registered {
+                context.budget_ledger.set_concurrent_worker_batch(
+                    owner,
+                    batch.iter().map(|(_, (_, (_, subject)))| {
+                        (
+                            subject.id.as_str(),
+                            context
+                                .budget_config
+                                .reservation_tokens(subject.role)
+                                .unwrap_or(0),
+                        )
+                    }),
+                )?;
+            }
             let mut handles = Vec::new();
-            for (ordinal, (grant, (index, subject))) in pending.by_ref().take(width) {
+            for (ordinal, (grant, (index, subject))) in batch {
                 if context.budget_ledger.dispatch_stopped() {
                     let mut child = AssignmentExecutionOutcome {
                         gate_tracker: Some(GateCorrectionTracker::new(plan.max_gate_corrections)),
@@ -1470,9 +1487,10 @@ fn dispatch_isolated_parent_workers_inner(
                 let authorizations = routing_policy::captured_selected_authorizations();
                 let frozen = frozen.clone();
                 let cancellation = group_cancellation.clone();
+                let worker_cancellation = cancellation.clone();
                 let plan = &plan;
                 let schedule = &schedule;
-                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let execute = move || {
                     #[cfg(all(test, target_os = "linux"))]
                     let _cam_observe_guard =
                         super::scheduler::install_captured_cam_observe_test_harness(
@@ -1522,7 +1540,7 @@ fn dispatch_isolated_parent_workers_inner(
                             budget_policy: policy.clone(),
                             admission_commit: None,
                             runtime_model_catalog: context.runtime_model_catalog,
-                            cancellation: cancellation.clone(),
+                            cancellation: worker_cancellation,
                             external_runner: context.external_runner,
                         };
                         execute_isolated_worker_capture(
@@ -1536,11 +1554,23 @@ fn dispatch_isolated_parent_workers_inner(
                             &release_state,
                         )
                     })();
-                    if result.is_err() {
-                        cancellation.cancel();
-                    }
                     (result, child_outcome)
-                }));
+                };
+                let handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let result =
+                        run_isolated_worker_in_batch(context.budget_ledger, &cancellation, execute);
+                    #[cfg(all(test, target_os = "linux"))]
+                    observe_budget_admission_for_test(
+                        context.options.run_id.as_str(),
+                        "isolated_worker_finished",
+                        &subject.id,
+                    );
+                    result
+                });
+                if handle.is_err() {
+                    group_cancellation.cancel();
+                }
+                handles.push(handle);
             }
             for handle in handles {
                 match handle {
@@ -1559,14 +1589,21 @@ fn dispatch_isolated_parent_workers_inner(
                         }
                     },
                     Err(error) => {
-                        group_cancellation.cancel();
                         results.push((Err(error.into()), AssignmentExecutionOutcome::default()));
                     }
                 }
             }
+            if registered {
+                context
+                    .budget_ledger
+                    .set_concurrent_worker_batch(owner, std::iter::empty())?;
+            }
+            if results.iter().any(|(result, _)| result.is_err()) {
+                break;
+            }
         }
-        results
-    });
+        Ok(results)
+    })?;
     if context.budget_ledger.dispatch_stopped() {
         // A thread in the last batch may have been waiting for a live grant
         // when its sibling exhausted. Cancellation of that wait is not a
@@ -1596,9 +1633,23 @@ fn dispatch_isolated_parent_workers_inner(
             }
         }
     }
+    finish_isolated_worker_batch(
+        context.budget_ledger,
+        &context.cancellation,
+        outcome,
+        results,
+    )
+}
+
+fn finish_isolated_worker_batch<T>(
+    ledger: &RunBudgetLedger,
+    cancellation: &ProcessCancellation,
+    outcome: &mut AssignmentExecutionOutcome,
+    results: Vec<(Result<T>, AssignmentExecutionOutcome)>,
+) -> Result<Vec<T>> {
     let mut completed = Vec::new();
     let mut errors = Vec::new();
-    for (result, child) in results.drain(..) {
+    for (result, child) in results {
         merge_isolated_worker_outcome(outcome, child);
         match result {
             Ok(worker) => completed.push(worker),
@@ -1606,11 +1657,225 @@ fn dispatch_isolated_parent_workers_inner(
         }
     }
     if !errors.is_empty() {
-        context.cancellation.cancel();
         outcome.assignment_failed = true;
-        return Err(worker_completion::incomplete_set(errors));
+        let clean_partitioned_budget_stop = !ledger.dispatch_stopped()
+            && errors.iter().all(worker_completion::is_clean_budget_stop);
+        if clean_partitioned_budget_stop {
+            outcome.budget_dispatch_stopped = true;
+        } else {
+            cancellation.cancel();
+        }
+        return Err(worker_completion::incomplete_set(
+            errors,
+            clean_partitioned_budget_stop,
+        ));
     }
     Ok(completed)
+}
+
+fn stopped_isolated_worker_batch_report(
+    assignment: &OrchestratorAssignment,
+    ledger: &RunBudgetLedger,
+    cancellation: &ProcessCancellation,
+    outcome: &AssignmentExecutionOutcome,
+    error: anyhow::Error,
+) -> Result<OrchestratorReviewReport> {
+    if !worker_completion::is_clean_partitioned_batch_stop(&error) {
+        return Err(error);
+    }
+    if ledger.dispatch_stopped() || outcome.requires_scheduler_abort() {
+        cancellation.cancel();
+        return Err(error);
+    }
+    Ok(OrchestratorReviewReport {
+        id: assignment.id.clone(),
+        role: assignment.role,
+        assigned_paths: assignment.assigned_paths.clone(),
+        semantic_symbols: assignment.semantic_symbols.clone(),
+        semantic_modules: assignment.semantic_modules.clone(),
+        claim_token: None,
+        semantic_intent_token: None,
+        commands_run: outcome.command_records.clone(),
+        environment_failures: Vec::new(),
+        files_changed: Vec::new(),
+        validation_results: Vec::new(),
+        findings: vec![Finding {
+            severity: FindingSeverity::Error,
+            message: format!("isolated Worker batch stopped at its partitioned budget: {error:#}"),
+            paths: assignment.assigned_paths.clone(),
+        }],
+        field_guide_entries: Vec::new(),
+        worker_reports: Vec::new(),
+        audit_reports: Vec::new(),
+        review_lens_aggregate: None,
+        decomposition_completions: Vec::new(),
+        licensed_breakage_review: None,
+        generated_follow_up_tasks: Vec::new(),
+        gate_denials: outcome.gate_denials.clone(),
+        gate_correction_outcomes: outcome.gate_correction_outcomes.clone(),
+        accepted: false,
+        rejected: false,
+        status: ReviewStatus::Failed,
+        remaining_risk: "the isolated Worker set is incomplete".into(),
+        next_safe_action: "review the retained Worker evidence and assignment budget".into(),
+    })
+}
+
+fn run_isolated_worker_in_batch<T>(
+    ledger: &RunBudgetLedger,
+    cancellation: &ProcessCancellation,
+    execute: impl FnOnce() -> (Result<T>, AssignmentExecutionOutcome),
+) -> (Result<T>, AssignmentExecutionOutcome) {
+    struct CancelOnPanic<'a>(&'a ProcessCancellation);
+
+    impl Drop for CancelOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.cancel();
+            }
+        }
+    }
+
+    let _cancel_on_panic = CancelOnPanic(cancellation);
+    let (result, outcome) = execute();
+    if ledger.dispatch_stopped()
+        || result
+            .as_ref()
+            .is_err_and(|error| !worker_completion::is_clean_budget_stop(error))
+    {
+        cancellation.cancel();
+    }
+    (result, outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_worker_settlement_at_hard_ceiling_cancels_running_sibling() -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        })?;
+        let request = crate::supervise_budget::BudgetReservationRequest {
+            role: AgentRole::Worker,
+            tokens: 40,
+            cost_usd: None,
+        };
+        let BudgetAdmission::Admitted { reservation, .. } = ledger.reserve(request.clone())? else {
+            bail!("fixture Worker reservation refused");
+        };
+        assert!(matches!(
+            ledger.reserve(request)?,
+            BudgetAdmission::Admitted { .. }
+        ));
+        let cancellation = ProcessCancellation::new();
+        let group = cancellation.child_scope();
+        let sibling = group.child_scope();
+        std::thread::scope(|scope| -> Result<()> {
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+            let sibling = scope.spawn(move || {
+                assert!(!sibling.is_cancelled());
+                ready_tx.send(()).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !sibling.is_cancelled() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "sibling was not cancelled"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let ledger = &ledger;
+            let group = &group;
+            let worker = scope.spawn(move || {
+                ready_rx.recv().unwrap();
+                run_isolated_worker_in_batch(ledger, group, || {
+                    let result = ledger.reconcile(
+                        reservation.id,
+                        UsageMeasurement::Reliable {
+                            tokens: 100,
+                            cost_usd: Some(0.0),
+                        },
+                    );
+                    (
+                        result.map_err(Into::into),
+                        AssignmentExecutionOutcome::default(),
+                    )
+                })
+            });
+            // Observe cancellation before joining the Worker that latched the stop.
+            sibling.join().unwrap();
+            let settlement = worker.join().unwrap().0?;
+            assert_eq!(settlement.report.consumed.tokens, 100);
+            assert_eq!(settlement.report.active_reservations, 1);
+            assert!(group.is_cancelled());
+            assert!(!cancellation.is_cancelled());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn child_settlement_cancels_batch_before_persisting_capture() -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        })?;
+        let BudgetAdmission::Admitted { reservation, .. } =
+            ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 40,
+                cost_usd: None,
+            })?
+        else {
+            bail!("fixture Worker reservation refused");
+        };
+        let mut held = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation,
+            pricing: None,
+            pricing_model: None,
+            state: DispatchBudgetReservationState::Reserved(SupervisorRuntime::Fake),
+        };
+        held.mark_invoked_for_runtime(SupervisorRuntime::Fake)?;
+        let temp = tempfile::tempdir()?;
+        let command = ExternalAgentCommand::codex(
+            "unused",
+            temp.path(),
+            temp.path().join("prompt"),
+            temp.path().join("usage.jsonl"),
+            temp.path().join("report"),
+            Duration::from_secs(1),
+        );
+        fs::write(
+            &command.json_log,
+            br#"{"type":"turn.completed","usage":{"input_tokens":60,"output_tokens":40}}"#,
+        )?;
+        let run = deterministic_fake_run(&command, Vec::new());
+        let cancellation = ProcessCancellation::new();
+        let group = cancellation.child_scope();
+        let sibling = group.child_scope();
+        run_isolated_worker_in_batch(&ledger, &group, || {
+            let result = (|| -> Result<()> {
+                assert!(!ledger.dispatch_stopped());
+                assert!(!sibling.is_cancelled());
+                let settlement =
+                    settle_returned_child_budget(&mut held, Some(&run), &command, &group)
+                        .context("missing child settlement")??;
+                assert_eq!(settlement.reliable_usage().unwrap().total_tokens, 100);
+                assert!(ledger.dispatch_stopped());
+                // This is the boundary before capture persistence, inside the
+                // Worker callback where the batch wrapper cannot cancel yet.
+                assert!(group.is_cancelled());
+                assert!(sibling.is_cancelled());
+                assert!(!cancellation.is_cancelled());
+                Ok(())
+            })();
+            (result, AssignmentExecutionOutcome::default())
+        })
+        .0
+    }
 }
 
 fn merge_isolated_worker_outcome(
@@ -1829,6 +2094,9 @@ fn execute_isolated_worker_capture(
             )?;
             continue;
         }
+        if !primary_integrity_changes(&capture.primary_before, &primary_after).is_empty() {
+            bail!("isolated Worker changed the protected primary");
+        }
         worker_completion::require_completed(child, &capture)?;
         break (capture, journals, candidate_after);
     };
@@ -1841,14 +2109,6 @@ fn execute_isolated_worker_capture(
         &capture.attempt_artifacts.raw_report_relative,
     )?;
     let changes = primary_integrity_changes(&candidate_before, &candidate_after);
-    if !primary_integrity_changes(
-        &capture.primary_before,
-        &primary_worktree_snapshot(child.repo, child.execution_runtime)?,
-    )
-    .is_empty()
-    {
-        bail!("isolated Worker changed the protected primary");
-    }
     let lease = preflight
         .worktree_write_lease
         .take()
@@ -4553,10 +4813,12 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
     };
     // Settle returned provider observations exactly once before any fallible
     // completion, journal, or reporting work. Keep the result until capture handling.
-    let usage_settlement = external_run_result
-        .as_ref()
-        .ok()
-        .map(|run| budget_reservation.settle_bound_runtime(run, &command));
+    let usage_settlement = settle_returned_child_budget(
+        &mut budget_reservation,
+        external_run_result.as_ref().ok(),
+        &command,
+        &context.cancellation,
+    );
     let budget_binding_persistence =
         persist_live_budget_binding(artifacts, &budget_reservation, true);
     if usage_settlement
@@ -4811,6 +5073,21 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
 #[cfg(test)]
 thread_local! {
     static SSH_DISPATCH_ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+// The assignment scope is shared by isolated Workers, including when a
+// provider call has its own cancellation handle composed with a remote lease.
+fn settle_returned_child_budget(
+    budget_reservation: &mut DispatchBudgetReservation<'_>,
+    run: Option<&ExternalAgentRun>,
+    command: &ExternalAgentCommand,
+    cancellation: &ProcessCancellation,
+) -> Option<Result<DispatchUsageSettlement>> {
+    let usage_settlement = run.map(|run| budget_reservation.settle_bound_runtime(run, command));
+    if budget_reservation.ledger.dispatch_stopped() {
+        cancellation.cancel();
+    }
+    usage_settlement
 }
 
 // Copy only descriptor-held observations into private artifacts. Do not read the
@@ -5263,6 +5540,10 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }
+    prepared.command.live_budget_stop = prepared
+        .budget_reservation
+        .ledger
+        .live_cost_stop_handle(prepared.budget_reservation.reservation.id);
     if let Err(error) = super::runtime_executables::validate_launch(&prepared.command) {
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
@@ -7659,6 +7940,8 @@ struct ParentAuditorCollection {
     sandbox_denied: bool,
     environment_blocked: bool,
     verdict: ReviewLensVerdict,
+    auditor_report: AuditorReport,
+    command_record: CommandRunRecord,
 }
 
 struct ParentAuditorDispatchFrame<'a> {
@@ -7700,6 +7983,9 @@ fn bind_final_dispatch_live_budget(
             .bind_claude_managed_reservation(reservation.reservation.id.get(), grant)
             .map_err(anyhow::Error::msg)?;
     }
+    command.live_budget_stop = reservation
+        .ledger
+        .live_cost_stop_handle(reservation.reservation.id);
     Ok(())
 }
 
@@ -8075,33 +8361,59 @@ fn dispatch_and_collect_parent_auditor(
         .context("failed to construct auditor primary-integrity gate denial")?;
         tracker.escalate(denial, artifacts, &assignment.id, journal_parent_id)?;
     }
-    let verdict = review_lens_verdict_from_auditor(
+    let verdict = record_parent_auditor_verdict(
         &lens,
         &expected_request,
         &auditor_id,
         &auditor_report,
         &auditor_command_record,
-        child_report.licensed_breakage_review.as_ref(),
-        !auditor_containment_verified
+        !external_process_completed(&auditor_run, launch_runtime)
+            || !auditor_containment_verified
             || auditor_primary_integrity_failed
             || auditor_sandbox_denied
             || auditor_environment_blocked,
+        child_report,
     )?;
-    record_review_lens_structural_findings(&lens, &auditor_id, &auditor_report, child_report);
-    child_report.audit_reports.push(auditor_report);
-    enforce_orchestrator_environment_failure_outcome(child_report);
     Ok(ParentAuditorCollection {
         containment_verified: auditor_containment_verified,
         primary_integrity_failed: auditor_primary_integrity_failed,
         sandbox_denied: auditor_sandbox_denied,
         environment_blocked: auditor_environment_blocked,
         verdict,
+        auditor_report,
+        command_record: auditor_command_record,
     })
+}
+
+pub(super) fn record_parent_auditor_verdict(
+    lens: &ReviewLensConfig,
+    request: &ReviewLensRequest,
+    auditor_id: &str,
+    auditor_report: &AuditorReport,
+    command_record: &CommandRunRecord,
+    procedural_failure: bool,
+    child_report: &mut OrchestratorReviewReport,
+) -> Result<ReviewLensVerdict> {
+    let verdict = review_lens_verdict_from_auditor(
+        lens,
+        request,
+        auditor_id,
+        auditor_report,
+        command_record,
+        child_report.licensed_breakage_review.as_ref(),
+        procedural_failure,
+    )?;
+    record_review_lens_structural_findings(lens, auditor_id, auditor_report, child_report);
+    child_report.audit_reports.push(auditor_report.clone());
+    enforce_orchestrator_environment_failure_outcome(child_report);
+    Ok(verdict)
 }
 
 #[allow(clippy::large_enum_variant)]
 enum ParentAuditorGateDisposition {
-    Retry,
+    Retry {
+        failure_class: FailureClass,
+    },
     Complete {
         report: OrchestratorReviewReport,
         candidate: Option<SupervisorCandidateInspection>,
@@ -8155,10 +8467,13 @@ fn parent_auditor_repair_eligible(
         && !auditor_environment_blocked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn persist_parent_terminal_assignment_outcome(
-    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    context: &AssignmentExecutionContext<'_, '_>,
     attempt: &mut AttemptOutcomeEvidence,
     report: &OrchestratorReviewReport,
+    parent_auditor_reports: &[AuditorReport],
+    parent_auditor_commands: &[CommandRunRecord],
     child_gate_terminal: bool,
     auditor_environment_blocked: bool,
     auditor_sandbox_denied: bool,
@@ -8166,28 +8481,44 @@ fn persist_parent_terminal_assignment_outcome(
 ) -> Result<()> {
     if report.accepted && !report.rejected {
         *attempt = record_parent_terminal_assignment_result(
-            artifacts,
+            context.artifacts,
             attempt,
             crate::selection::OutcomeResult::Accepted,
             None,
         )?;
         return Ok(());
     }
-    if report.rejected
-        && !report.accepted
-        && parent_terminal_reject_is_attributable(
+    if report.rejected && !report.accepted {
+        let failure_class = if parent_terminal_reject_is_attributable(
             report,
             child_gate_terminal,
             auditor_environment_blocked,
             auditor_sandbox_denied,
             auditor_primary_integrity_failed,
-        )
-    {
+        ) {
+            parent_terminal_rejection_class(
+                report,
+                context.assignment.phase,
+                parent_auditor_reports,
+                parent_auditor_commands,
+            )
+        } else if parent_terminal_reject_is_evidence_only(
+            report,
+            child_gate_terminal,
+            auditor_environment_blocked,
+            auditor_sandbox_denied,
+            auditor_primary_integrity_failed,
+        ) {
+            // Persist the parent decision so history cannot infer an unclassified rejection.
+            FailureClass::Unknown
+        } else {
+            return Ok(());
+        };
         *attempt = record_parent_terminal_assignment_result(
-            artifacts,
+            context.artifacts,
             attempt,
             crate::selection::OutcomeResult::Rejected,
-            Some(parent_terminal_rejection_class(report)),
+            Some(failure_class),
         )?;
     }
     Ok(())
@@ -8200,58 +8531,192 @@ fn parent_terminal_reject_is_attributable(
     auditor_sandbox_denied: bool,
     auditor_primary_integrity_failed: bool,
 ) -> bool {
-    if auditor_environment_blocked
-        || auditor_sandbox_denied
-        || auditor_primary_integrity_failed
-        || !report.environment_failures.is_empty()
-        || report
-            .gate_denials
-            .iter()
-            .any(gate_denial_is_non_quality_failure)
-    {
-        return false;
-    }
-    if child_gate_terminal
+    parent_terminal_reject_passes_gates(
+        report,
+        child_gate_terminal,
+        auditor_environment_blocked,
+        auditor_sandbox_denied,
+        auditor_primary_integrity_failed,
+    ) && !parent_terminal_gate_is_evidence_quality(report)
+}
+
+fn parent_terminal_reject_is_evidence_only(
+    report: &OrchestratorReviewReport,
+    child_gate_terminal: bool,
+    auditor_environment_blocked: bool,
+    auditor_sandbox_denied: bool,
+    auditor_primary_integrity_failed: bool,
+) -> bool {
+    !child_gate_terminal
+        && parent_terminal_gate_is_evidence_quality(report)
+        && parent_terminal_reject_passes_gates(
+            report,
+            child_gate_terminal,
+            auditor_environment_blocked,
+            auditor_sandbox_denied,
+            auditor_primary_integrity_failed,
+        )
+}
+
+fn parent_terminal_reject_passes_gates(
+    report: &OrchestratorReviewReport,
+    child_gate_terminal: bool,
+    auditor_environment_blocked: bool,
+    auditor_sandbox_denied: bool,
+    auditor_primary_integrity_failed: bool,
+) -> bool {
+    !auditor_environment_blocked
+        && !auditor_sandbox_denied
+        && !auditor_primary_integrity_failed
+        && report.environment_failures.is_empty()
         && !report
             .gate_denials
             .iter()
-            .any(gate_denial_is_model_quality_failure)
-    {
-        return false;
-    }
-    true
+            .any(gate_denial_is_operational_failure)
+        && (!child_gate_terminal
+            || report
+                .gate_denials
+                .iter()
+                .any(gate_denial_is_model_quality_failure))
+}
+
+fn parent_terminal_gate_is_evidence_quality(report: &OrchestratorReviewReport) -> bool {
+    // The tracker appends denials in observation order and keeps superseded
+    // cycles in the report even after escalating them to start a new cycle.
+    report.gate_denials.last().is_some_and(|denial| {
+        matches!(
+            denial.reason,
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            }
+        ) && !report
+            .gate_correction_outcomes
+            .iter()
+            .rfind(|outcome| {
+                outcome.denial_id == denial.denial_id.as_str()
+                    && outcome.correction_correlation_id
+                        == denial.correction_correlation_id.as_str()
+            })
+            .is_some_and(|outcome| {
+                outcome.terminal_class == GateCorrectionTerminalClass::SelfCorrected
+            })
+    })
+}
+
+fn command_has_timeout_or_grok_tail(command: &CommandRunRecord) -> bool {
+    command.timed_out
+        || command
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Grok native inference failure tail ("))
 }
 
 fn parent_terminal_rejection_class(
     report: &OrchestratorReviewReport,
-) -> crate::selection::FailureClass {
-    // A procedural denial or unfinished review does not establish a
-    // model-quality failure, even when the resulting empty report fails review.
+    phase: AssignmentPhase,
+    parent_auditor_reports: &[AuditorReport],
+    parent_auditor_commands: &[CommandRunRecord],
+) -> FailureClass {
     if report
-        .gate_denials
+        .worker_reports
         .iter()
-        .any(gate_denial_is_non_quality_failure)
-        || report
-            .review_lens_aggregate
-            .as_ref()
-            .is_some_and(|aggregate| {
-                aggregate.decision == ReviewAggregationDecision::ProceduralFailure
-            })
-        || report.commands_run.iter().any(|command| {
-            command.timed_out
-                || command
-                    .error
-                    .as_deref()
-                    .is_some_and(|error| error.contains("Grok native inference failure tail ("))
+        .flat_map(|worker| &worker.commands_run)
+        .any(command_has_timeout_or_grok_tail)
+    {
+        return FailureClass::Unknown;
+    }
+
+    let mut failed_commands = report
+        .commands_run
+        .iter()
+        .filter(|command| command_has_timeout_or_grok_tail(command))
+        .peekable();
+    let has_failed_commands = failed_commands.peek().is_some();
+    if has_failed_commands {
+        // Consume each host-observed match once so an identical child record still counts.
+        let mut unmatched_auditor_commands = parent_auditor_commands.iter().collect::<Vec<_>>();
+        for command in failed_commands {
+            let Some(index) = unmatched_auditor_commands
+                .iter()
+                .position(|auditor| *auditor == command)
+            else {
+                return FailureClass::Unknown;
+            };
+            unmatched_auditor_commands.swap_remove(index);
+        }
+    }
+
+    let aggregate = report.review_lens_aggregate.as_ref();
+    let mut planning_rejections = aggregate
+        .filter(|_| phase == AssignmentPhase::Planning)
+        .into_iter()
+        .flat_map(|aggregate| aggregate.lens_verdicts.iter().enumerate())
+        .filter(|(_, verdict)| {
+            verdict.reported
+                && verdict.validation_errors.is_empty()
+                && verdict.effective_verdict == ReviewLensVerdictStatus::Reject
+        })
+        .peekable();
+    let has_valid_planning_report_rejection = planning_rejections
+        .clone()
+        .any(|(_, verdict)| review_lens_has_valid_report_judgment(verdict));
+    if planning_rejections.peek().is_some()
+        && planning_rejections.all(|(index, _)| {
+            let mut auditors = parent_auditor_reports
+                .iter()
+                .filter(|auditor| parent_auditor_lens_index(&report.id, &auditor.id) == Some(index))
+                .peekable();
+            auditors.peek().is_some()
+                && auditors.all(|auditor| {
+                    auditor.rejection_kind == Some(AuditorRejectionKind::EvidenceQuality)
+                })
         })
     {
-        crate::selection::FailureClass::Unknown
+        return FailureClass::Unknown;
+    }
+    if parent_terminal_gate_is_evidence_quality(report)
+        || report
+            .gate_denials
+            .iter()
+            .any(gate_denial_is_operational_failure)
+        || aggregate.is_some_and(|aggregate| {
+            (aggregate.decision == ReviewAggregationDecision::ProceduralFailure
+                && !has_valid_planning_report_rejection)
+                || (phase == AssignmentPhase::Planning
+                    && aggregate.decision == ReviewAggregationDecision::Accept
+                    && !aggregate
+                        .lens_verdicts
+                        .iter()
+                        .any(review_lens_has_valid_report_judgment))
+        })
+    {
+        return FailureClass::Unknown;
+    }
+
+    if !has_failed_commands {
+        return FailureClass::ModelQuality;
+    }
+
+    let valid_rejection = if phase == AssignmentPhase::Planning {
+        has_valid_planning_report_rejection
     } else {
-        crate::selection::FailureClass::ModelQuality
+        aggregate.is_some_and(|aggregate| {
+            aggregate.decision == ReviewAggregationDecision::Reject
+                && aggregate.lens_verdicts.iter().any(|verdict| {
+                    verdict.reported
+                        && verdict.validation_errors.is_empty()
+                        && verdict.effective_verdict == ReviewLensVerdictStatus::Reject
+                })
+        })
+    };
+    if valid_rejection {
+        FailureClass::ModelQuality
+    } else {
+        FailureClass::Unknown
     }
 }
 
-fn gate_denial_is_non_quality_failure(denial: &GateDenial) -> bool {
+fn gate_denial_is_operational_failure(denial: &GateDenial) -> bool {
     match &denial.reason {
         GateDenialReason::ContainmentFailure
         | GateDenialReason::PrimaryIntegrityFailure
@@ -8261,13 +8726,8 @@ fn gate_denial_is_non_quality_failure(denial: &GateDenial) -> bool {
         | GateDenialReason::ClaimConflict
         | GateDenialReason::ApprovalReview { .. }
         | GateDenialReason::ResumeCheckpoint { .. }
-        | GateDenialReason::DestructiveTarget { .. }
-        | GateDenialReason::AuditorRepair {
-            rejection: AuditorRejectionKind::EvidenceQuality,
-        } => true,
-        GateDenialReason::AuditorRepair {
-            rejection: AuditorRejectionKind::ImplementationDefect,
-        }
+        | GateDenialReason::DestructiveTarget { .. } => true,
+        GateDenialReason::AuditorRepair { .. }
         | GateDenialReason::ValidationRepair { .. }
         | GateDenialReason::MergeRemediation { .. } => false,
     }
@@ -8298,9 +8758,9 @@ fn evidence_quality_correction_allowed(
 fn parent_auditor_rejection_kind(
     assignment: &OrchestratorAssignment,
     child_report: &OrchestratorReviewReport,
+    parent_auditor_reports: &[AuditorReport],
 ) -> Option<AuditorRejectionKind> {
-    let rejecting = child_report
-        .audit_reports
+    let rejecting = parent_auditor_gate_reports(child_report, parent_auditor_reports)
         .iter()
         .filter(|report| {
             report.rejection_kind.is_some()
@@ -8320,29 +8780,116 @@ fn parent_auditor_rejection_kind(
     }
 }
 
+fn parent_auditor_gate_reports<'a>(
+    child_report: &'a OrchestratorReviewReport,
+    parent_auditor_reports: &'a [AuditorReport],
+) -> &'a [AuditorReport] {
+    if child_report.review_lens_aggregate.is_some() {
+        // Child-supplied audit reports can reuse the IDs of parent review lenses.
+        parent_auditor_reports
+    } else {
+        &child_report.audit_reports
+    }
+}
+
 fn parent_auditor_report_rejected(
     assignment: &OrchestratorAssignment,
     child_report: &OrchestratorReviewReport,
     report: &AuditorReport,
 ) -> bool {
-    if !is_parent_auditor_id(assignment, &report.id) {
-        return false;
-    }
     // The parent-computed verdict owns admission, including rejecting
     // reports whose status/flags alone would look inconsistent.
     if let Some(aggregate) = child_report.review_lens_aggregate.as_ref() {
-        report
-            .id
-            .strip_prefix(&format!("{}-review-auditor-lens-", assignment.id))
-            .and_then(|index| index.parse::<usize>().ok())
+        parent_auditor_lens_index(&assignment.id, &report.id)
             .and_then(|index| aggregate.lens_verdicts.get(index))
             .is_some_and(|verdict| verdict.effective_verdict == ReviewLensVerdictStatus::Reject)
     } else {
         // Legacy single-auditor reports have no stacked verdict.
-        !report.accepted
+        is_parent_auditor_id(assignment, &report.id)
+            && !report.accepted
             && (report.rejected || report.status == ReviewStatus::Rejected)
             && matches!(report.status, ReviewStatus::Rejected | ReviewStatus::Failed)
     }
+}
+
+fn parent_auditor_lens_index(assignment_id: &str, auditor_id: &str) -> Option<usize> {
+    auditor_id
+        .strip_prefix(&format!("{assignment_id}-review-auditor-lens-"))
+        .filter(|index| index.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|index| index.parse().ok())
+}
+
+struct ParentAuditorGateFailure {
+    rejection_kind: Option<AuditorRejectionKind>,
+    reason: GateDenialReason,
+    source: GateCheckSource,
+}
+
+fn parent_auditor_gate_failure(
+    assignment: &OrchestratorAssignment,
+    child_report: &OrchestratorReviewReport,
+    parent_auditor_reports: &[AuditorReport],
+    parent_review_pending: bool,
+    child_gate_terminal: bool,
+    ledger: &RunBudgetLedger,
+) -> Result<Option<ParentAuditorGateFailure>> {
+    if child_gate_terminal {
+        return Ok(None);
+    }
+    let parent_auditor_failed = child_report
+        .review_lens_aggregate
+        .as_ref()
+        .map(|aggregate| {
+            aggregate.decision != ReviewAggregationDecision::Accept
+                || !planning_assignment_has_report_accepting_lens(assignment, aggregate)
+        })
+        .unwrap_or_else(|| {
+            let mut parent_reports = child_report
+                .audit_reports
+                .iter()
+                .filter(|report| is_parent_auditor_id(assignment, &report.id))
+                .peekable();
+            (parent_review_pending
+                && parent_reports.peek().is_none()
+                && parent_auditor_required(assignment, child_report))
+                || parent_reports.any(report_failed)
+        });
+    if !parent_auditor_failed {
+        return Ok(None);
+    }
+
+    let rejection_kind =
+        parent_auditor_rejection_kind(assignment, child_report, parent_auditor_reports);
+    if rejection_kind.is_none() {
+        let budget = ledger.report()?;
+        if !budget.new_dispatch_allowed {
+            let denial = if budget
+                .reasons
+                .contains(&BudgetReason::HardTokenCeilingReached)
+            {
+                BudgetAdmissionDenial::HardTokenCeiling
+            } else if budget
+                .reasons
+                .contains(&BudgetReason::HardCostCeilingReached)
+            {
+                BudgetAdmissionDenial::HardCostCeiling
+            } else {
+                BudgetAdmissionDenial::NewDispatchStopped
+            };
+            return Ok(Some(ParentAuditorGateFailure {
+                rejection_kind,
+                reason: GateDenialReason::BudgetAdmission { denial },
+                source: GateCheckSource::BudgetAdmission,
+            }));
+        }
+    }
+    Ok(Some(ParentAuditorGateFailure {
+        rejection_kind,
+        reason: GateDenialReason::AuditorRepair {
+            rejection: rejection_kind.unwrap_or(AuditorRejectionKind::EvidenceQuality),
+        },
+        source: GateCheckSource::Auditor,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8360,6 +8907,8 @@ fn decide_parent_auditor_gate(
     auditor_environment_blocked: bool,
     pre_auditor_candidate: Option<SupervisorCandidateInspection>,
     mut child_report: OrchestratorReviewReport,
+    parent_auditor_reports: &[AuditorReport],
+    parent_auditor_commands: &[CommandRunRecord],
     retry_feedback: &mut Option<ChildAttemptCorrection>,
 ) -> Result<ParentAuditorGateDisposition> {
     let AssignmentExecutionContext { artifacts, .. } = context;
@@ -8380,118 +8929,69 @@ fn decide_parent_auditor_gate(
     }
     // A skipped terminal review is not a failure of the Auditor, but it is
     // also not acceptance of the child or authority for follow-up work.
-    let parent_auditor_failed = !child_gate_terminal
-        && child_report
-            .review_lens_aggregate
-            .as_ref()
-            .map(|aggregate| aggregate.decision != ReviewAggregationDecision::Accept)
-            .unwrap_or_else(|| {
-                let mut parent_reports = child_report
-                    .audit_reports
-                    .iter()
-                    .filter(|report| is_parent_auditor_id(assignment, &report.id))
-                    .peekable();
-                (parent_review_pending
-                    && parent_reports.peek().is_none()
-                    && parent_auditor_required(assignment, &child_report))
-                    || parent_reports.any(report_failed)
-            });
-    let auditor_rejection_kind = parent_auditor_rejection_kind(assignment, &child_report);
-    let procedural_failure = parent_auditor_failed && auditor_rejection_kind.is_none();
-    let procedural_budget = if procedural_failure {
-        Some(context.budget_ledger.report()?).filter(|budget| !budget.new_dispatch_allowed)
-    } else {
-        None
-    };
+    let failure = parent_auditor_gate_failure(
+        assignment,
+        &child_report,
+        parent_auditor_reports,
+        parent_review_pending,
+        child_gate_terminal,
+        context.budget_ledger,
+    )?;
+    let parent_auditor_failed = failure.is_some();
     // Missing review evidence can only request a bounded re-audit of the
     // preserved candidate. It cannot authorize changing the child's files.
-    let evidence_only_rejection = parent_auditor_failed
-        && (auditor_rejection_kind == Some(AuditorRejectionKind::EvidenceQuality)
-            || (procedural_failure && procedural_budget.is_none()));
-    let (corrections_used, correction_budget) = outcome
-        .gate_tracker
-        .as_ref()
-        .map(|tracker| (tracker.used, tracker.budget))
-        .unwrap_or((0, 0));
-    let evidence_correction = evidence_quality_correction_allowed(
-        auditor_rejection_kind,
-        procedural_failure,
-        context.evidence_only_reaudit.is_some(),
-        corrections_used,
-        correction_budget,
-    );
-    if parent_auditor_repair_eligible(
-        parent_auditor_failed,
-        assignment_containment_verified,
-        auditor_primary_integrity_failed,
-        auditor_sandbox_denied,
-        auditor_environment_blocked,
-    ) && child_report.gate_denials.is_empty()
-    {
-        let correction_correlation_id = outcome
+    let evidence_only_rejection = failure.as_ref().is_some_and(|failure| {
+        matches!(
+            failure.reason,
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            }
+        )
+    });
+    if let Some(failure) = failure.filter(|_| {
+        parent_auditor_repair_eligible(
+            parent_auditor_failed,
+            assignment_containment_verified,
+            auditor_primary_integrity_failed,
+            auditor_sandbox_denied,
+            auditor_environment_blocked,
+        ) && child_report.gate_denials.is_empty()
+    }) {
+        let tracker = outcome
             .gate_tracker
-            .as_ref()
-            .context("gate correction tracker was not initialized")?
-            .correlation_id_for_observation(&assignment.id);
-        let (reason, source) = if let Some(budget) = procedural_budget.as_ref() {
-            let denial = if budget
-                .reasons
-                .contains(&BudgetReason::HardTokenCeilingReached)
-            {
-                BudgetAdmissionDenial::HardTokenCeiling
-            } else if budget
-                .reasons
-                .contains(&BudgetReason::HardCostCeilingReached)
-            {
-                BudgetAdmissionDenial::HardCostCeiling
-            } else {
-                BudgetAdmissionDenial::NewDispatchStopped
-            };
-            (
-                GateDenialReason::BudgetAdmission { denial },
-                GateCheckSource::BudgetAdmission,
-            )
-        } else {
-            (
-                GateDenialReason::AuditorRepair {
-                    rejection: auditor_rejection_kind
-                        .unwrap_or(AuditorRejectionKind::EvidenceQuality),
-                },
-                GateCheckSource::Auditor,
-            )
-        };
+            .as_mut()
+            .context("gate correction tracker was not initialized")?;
+        let procedural_failure = failure.rejection_kind.is_none();
+        let evidence_correction = evidence_quality_correction_allowed(
+            failure.rejection_kind,
+            procedural_failure,
+            context.evidence_only_reaudit.is_some(),
+            tracker.used,
+            tracker.budget,
+        );
         let paths = if procedural_failure {
             &[][..]
         } else {
             &assignment.assigned_paths
         };
         let denial = GateDenial::new(
-            correction_correlation_id,
-            reason,
-            VerifiedGateContext::new(&assignment.id, source, paths)?,
+            tracker.correlation_id_for_observation(&assignment.id),
+            failure.reason,
+            VerifiedGateContext::new(&assignment.id, failure.source, paths)?,
         )
         .context("failed to construct parent-auditor gate denial")?;
         if (evidence_only_rejection && !evidence_correction) || procedural_failure {
-            outcome
-                .gate_tracker
-                .as_mut()
-                .context("gate correction tracker was not initialized")?
-                .escalate(denial, artifacts, &assignment.id, journal_parent_id)?;
+            tracker.escalate(denial, artifacts, &assignment.id, journal_parent_id)?;
         } else {
-            let authorized_denial = outcome
-                .gate_tracker
-                .as_mut()
-                .context("gate correction tracker was not initialized")?
-                .authorize(
-                    denial,
-                    artifacts,
-                    &assignment.id,
-                    journal_parent_id,
-                    &mut outcome.health_signals,
-                )?;
+            let authorized_denial = tracker.authorize(
+                denial,
+                artifacts,
+                &assignment.id,
+                journal_parent_id,
+                &mut outcome.health_signals,
+            )?;
             if let Some(authorized_denial) = authorized_denial {
-                let findings = child_report
-                    .audit_reports
+                let findings = parent_auditor_gate_reports(&child_report, parent_auditor_reports)
                     .iter()
                     .filter(|report| {
                         parent_auditor_report_rejected(assignment, &child_report, report)
@@ -8499,7 +8999,17 @@ fn decide_parent_auditor_gate(
                     .flat_map(|report| report.findings.iter().cloned())
                     .collect();
                 *retry_feedback = Some(ChildAttemptCorrection::Gate(authorized_denial, findings));
-                return Ok(ParentAuditorGateDisposition::Retry);
+                let failure_class = if evidence_only_rejection || procedural_failure {
+                    FailureClass::Unknown
+                } else {
+                    parent_terminal_rejection_class(
+                        &child_report,
+                        assignment.phase,
+                        parent_auditor_reports,
+                        parent_auditor_commands,
+                    )
+                };
+                return Ok(ParentAuditorGateDisposition::Retry { failure_class });
             }
         }
     } else if !child_gate_terminal
@@ -8632,6 +9142,105 @@ fn aggregate_active_parent_review_lenses(
     )
 }
 
+pub(super) enum ParentReviewLensDispatch {
+    Completed(ReviewLensVerdict),
+    ShortCircuited(ReviewLensVerdict),
+    AssignmentComplete,
+}
+
+fn procedural_review_lens_failure(
+    lens: &ReviewLensConfig,
+    request: &ReviewLensRequest,
+) -> Result<ReviewLensVerdict> {
+    ReviewLensVerdict::for_lens(
+        lens,
+        request.request_binding.clone(),
+        ReviewLensVerdictStatus::ProceduralFailure,
+        ReviewLensCoverage::default(),
+        Vec::new(),
+    )
+}
+
+pub(super) fn dispatch_parent_review_lenses(
+    plan: &SupervisorPlan,
+    sources: crate::review::BoundedReviewLensRequestSources<'_>,
+    required_coverage: ReviewCoverageRequirement,
+    mut dispatch: impl FnMut(
+        usize,
+        &ReviewLensConfig,
+        &ReviewLensRequest,
+        &ReviewCoverageRequirement,
+    ) -> Result<ParentReviewLensDispatch>,
+) -> Result<Option<ReviewLensAggregate>> {
+    let mut expected_requests = Vec::with_capacity(plan.review_lenses.len());
+    let mut verdicts = Vec::with_capacity(plan.review_lenses.len());
+    let mut short_circuited = false;
+    for (index, lens) in plan.review_lenses.iter().enumerate() {
+        let request = crate::review::build_bounded_review_lens_request(lens, sources)?;
+        let verdict = if short_circuited {
+            procedural_review_lens_failure(lens, &request)?
+        } else {
+            match dispatch(index, lens, &request, &required_coverage)? {
+                ParentReviewLensDispatch::Completed(verdict) => verdict,
+                ParentReviewLensDispatch::ShortCircuited(verdict) => {
+                    short_circuited = true;
+                    verdict
+                }
+                ParentReviewLensDispatch::AssignmentComplete => return Ok(None),
+            }
+        };
+        expected_requests.push(request);
+        verdicts.push(verdict);
+    }
+    aggregate_active_parent_review_lenses(plan, &expected_requests, required_coverage, verdicts)
+        .map(Some)
+}
+
+pub(super) fn apply_parent_review_aggregate(
+    assignment: &OrchestratorAssignment,
+    child_report: &mut OrchestratorReviewReport,
+    aggregate: ReviewLensAggregate,
+) {
+    if aggregate.decision != ReviewAggregationDecision::Accept
+        || !planning_assignment_has_report_accepting_lens(assignment, &aggregate)
+    {
+        child_report.status = ReviewStatus::Failed;
+        child_report.accepted = false;
+        child_report.rejected = true;
+        child_report.findings.push(Finding {
+            severity: FindingSeverity::Error,
+            message: if aggregate.decision == ReviewAggregationDecision::Accept {
+                "planning assignment requires an accepting lens that inspects the planning report or transcript"
+                    .to_string()
+            } else {
+                format!(
+                    "stacked review-lens gate did not accept: {:?}",
+                    aggregate.decision
+                )
+            },
+            paths: assignment.assigned_paths.clone(),
+        });
+    }
+    child_report.review_lens_aggregate = Some(aggregate);
+}
+
+fn child_report_before_parent_review(
+    child_report: &OrchestratorReviewReport,
+    parent_review_required: bool,
+) -> std::borrow::Cow<'_, OrchestratorReviewReport> {
+    if !parent_review_required {
+        return std::borrow::Cow::Borrowed(child_report);
+    }
+
+    let mut preliminary = child_report.clone();
+    if !report_failed(child_report) {
+        preliminary.status = ReviewStatus::Pending;
+    }
+    preliminary.accepted = false;
+    preliminary.rejected = false;
+    std::borrow::Cow::Owned(preliminary)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_assignment_report(
     context: &AssignmentExecutionContext<'_, '_>,
@@ -8696,7 +9305,10 @@ fn publish_assignment_report(
         child_report
             .review_lens_aggregate
             .as_ref()
-            .map(|aggregate| aggregate.decision != ReviewAggregationDecision::Accept)
+            .map(|aggregate| {
+                aggregate.decision != ReviewAggregationDecision::Accept
+                    || !planning_assignment_has_report_accepting_lens(assignment, aggregate)
+            })
             .unwrap_or_else(|| child_report.audit_reports.iter().any(report_failed)),
         child_report
             .worker_reports
@@ -8996,7 +9608,37 @@ fn execute_supervisor_assignment_inner(
                             account_observe,
                             Some(attempt_settlement),
                         )?;
-                        return Err(error);
+                        let mut report = stopped_isolated_worker_batch_report(
+                            assignment,
+                            context.budget_ledger,
+                            &context.cancellation,
+                            outcome,
+                            error,
+                        )?;
+                        if let Some(tracker) = outcome.gate_tracker.as_mut() {
+                            tracker.escalate_active(
+                                artifacts,
+                                &assignment.id,
+                                journal_parent_id,
+                            )?;
+                            report.gate_denials.extend_from_slice(&tracker.denials);
+                            report
+                                .gate_correction_outcomes
+                                .extend_from_slice(&tracker.outcomes);
+                        }
+                        outcome.report =
+                            Some(with_supervisor_artifacts(artifacts, |writer, journal| {
+                                persist_final_assignment_report(
+                                    writer,
+                                    journal,
+                                    assignment,
+                                    journal_parent_id,
+                                    &final_report_relative,
+                                    &final_report_path,
+                                    &report,
+                                )
+                            })?);
+                        return Ok(());
                     }
                 };
                 let attempted_launch_model_provenance = collected.model_provenance.clone();
@@ -9219,9 +9861,18 @@ fn execute_supervisor_assignment_inner(
                     child_gate_terminal = true;
                 }
             }
+            let parent_review_required = should_dispatch_parent_review(
+                assignment,
+                &child_report,
+                pre_auditor_candidate.as_ref(),
+                child_containment_verified,
+                child_gate_terminal,
+            );
             if assignment.role == AgentRole::ChildOrchestrator {
+                let preliminary =
+                    child_report_before_parent_review(&child_report, parent_review_required);
                 with_supervisor_artifacts(artifacts, |writer, _| {
-                    write_child_report(writer, &final_report_relative, &child_report)
+                    write_child_report(writer, &final_report_relative, &preliminary)
                 })?;
             }
 
@@ -9229,10 +9880,8 @@ fn execute_supervisor_assignment_inner(
             let mut auditor_primary_integrity_failed = false;
             let mut auditor_sandbox_denied = false;
             let mut auditor_environment_blocked = false;
-            let parent_review_required = child_containment_verified
-                && pre_auditor_candidate.is_some()
-                && !child_gate_terminal
-                && parent_auditor_required(assignment, &child_report);
+            let mut parent_auditor_reports = Vec::new();
+            let mut parent_auditor_commands = Vec::new();
             let review_cycle_slot =
                 review_cycle_slot_for_completed_dispatched_cycles(completed_parent_review_cycles);
             let mut review_cost_binding = ParentWorkerAttemptReviewCostBinding::bind(
@@ -9314,172 +9963,86 @@ fn execute_supervisor_assignment_inner(
                 let auditor_launch_runtime = active_budget_policy
                     .selected_runtime_for(AgentRole::Auditor)
                     .unwrap_or(options.runtime);
-                let mut expected_requests = Vec::with_capacity(active_plan.review_lenses.len());
-                let mut verdicts = Vec::with_capacity(active_plan.review_lenses.len());
                 review_cost_binding
                     .begin_stacked_parent_review_lenses(active_plan.review_lenses.len());
-                let mut assignment_complete_after_review = false;
-                let mut review_stack_error: Option<anyhow::Error> = None;
-                'review_lenses: for (lens_index, lens) in
-                    active_plan.review_lenses.iter().enumerate()
-                {
-                    let expected_request =
-                        match crate::review::build_bounded_review_lens_request(lens, sources) {
-                            Ok(expected_request) => expected_request,
-                            Err(error) => {
-                                review_stack_error = Some(error);
-                                break 'review_lenses;
+                let aggregate = dispatch_parent_review_lenses(
+                    &active_plan,
+                    sources,
+                    required_coverage,
+                    |lens_index, lens, expected_request, required_coverage| {
+                        if let Err(error) = validate_review_lens_runtime_selection(
+                            lens,
+                            auditor_launch_runtime,
+                            runtime_model_catalog,
+                        ) {
+                            review_cost_binding.record_parent_auditor_lens_undispatched();
+                            child_report.findings.push(Finding {
+                                severity: FindingSeverity::Error,
+                                message: format!(
+                                    "review lens '{}' could not be dispatched with its configured runtime selection: {error:#}",
+                                    lens.id
+                                ),
+                                paths: assignment.assigned_paths.clone(),
+                            });
+                            return Ok(ParentReviewLensDispatch::Completed(
+                                procedural_review_lens_failure(lens, expected_request)?,
+                            ));
+                        }
+                        let prepared_auditor = match prepare_parent_auditor(
+                            context,
+                            outcome,
+                            &preflight,
+                            journal_parent_id,
+                            &mut child_report,
+                            &mut auditor_attempt,
+                            ParentAuditorLensExecution {
+                                budget_policy: &active_budget_policy,
+                                lens,
+                                lens_index,
+                                expected_request,
+                                required_coverage,
+                            },
+                        )? {
+                            ParentAuditorPreparation::Ready(prepared) => prepared,
+                            ParentAuditorPreparation::AssignmentComplete => {
+                                return Ok(ParentReviewLensDispatch::AssignmentComplete);
+                            }
+                            ParentAuditorPreparation::GateComplete { verdict } => {
+                                review_cost_binding.mark_parent_review_stack_short_circuited();
+                                return Ok(ParentReviewLensDispatch::ShortCircuited(verdict));
                             }
                         };
-                    let runtime_validation = validate_review_lens_runtime_selection(
-                        lens,
-                        auditor_launch_runtime,
-                        runtime_model_catalog,
-                    );
-                    if let Err(error) = runtime_validation {
-                        review_cost_binding.record_parent_auditor_lens_undispatched();
-                        child_report.findings.push(Finding {
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "review lens '{}' could not be dispatched with its configured runtime selection: {error:#}",
-                            lens.id
-                        ),
-                        paths: assignment.assigned_paths.clone(),
-                    });
-                        match ReviewLensVerdict::for_lens(
-                            lens,
-                            expected_request.request_binding.clone(),
-                            ReviewLensVerdictStatus::ProceduralFailure,
-                            ReviewLensCoverage::default(),
-                            Vec::new(),
-                        ) {
-                            Ok(verdict) => verdicts.push(verdict),
-                            Err(error) => {
-                                review_stack_error = Some(error);
-                                break 'review_lenses;
-                            }
-                        }
-                        expected_requests.push(expected_request);
-                        continue;
-                    }
-                    let prepared_auditor = match prepare_parent_auditor(
-                        context,
-                        outcome,
-                        &preflight,
-                        journal_parent_id,
-                        &mut child_report,
-                        &mut auditor_attempt,
-                        ParentAuditorLensExecution {
-                            budget_policy: &active_budget_policy,
-                            lens,
-                            lens_index,
-                            expected_request: &expected_request,
-                            required_coverage: &required_coverage,
-                        },
-                    ) {
-                        Ok(ParentAuditorPreparation::Ready(prepared)) => prepared,
-                        Ok(ParentAuditorPreparation::AssignmentComplete) => {
-                            assignment_complete_after_review = true;
-                            break 'review_lenses;
-                        }
-                        Ok(ParentAuditorPreparation::GateComplete { verdict }) => {
-                            review_cost_binding.mark_parent_review_stack_short_circuited();
-                            expected_requests.push(expected_request);
-                            verdicts.push(verdict);
-                            for remaining_lens in
-                                active_plan.review_lenses.iter().skip(lens_index + 1)
-                            {
-                                match crate::review::build_bounded_review_lens_request(
-                                    remaining_lens,
-                                    sources,
-                                ) {
-                                    Ok(remaining_request) => {
-                                        match ReviewLensVerdict::for_lens(
-                                            remaining_lens,
-                                            remaining_request.request_binding.clone(),
-                                            ReviewLensVerdictStatus::ProceduralFailure,
-                                            ReviewLensCoverage::default(),
-                                            Vec::new(),
-                                        ) {
-                                            Ok(remaining_verdict) => {
-                                                verdicts.push(remaining_verdict);
-                                                expected_requests.push(remaining_request);
-                                            }
-                                            Err(error) => {
-                                                review_stack_error = Some(error);
-                                                break 'review_lenses;
-                                            }
-                                        }
-                                    }
-                                    Err(error) => {
-                                        review_stack_error = Some(error);
-                                        break 'review_lenses;
-                                    }
-                                }
-                            }
-                            break 'review_lenses;
-                        }
-                        Err(error) => {
-                            review_stack_error = Some(error);
-                            break 'review_lenses;
-                        }
-                    };
-                    let mut auditor_dispatch_frame = ParentAuditorDispatchFrame {
-                        journal_parent_id,
-                        auditor_attempt,
-                        review_cost_binding: &mut review_cost_binding,
-                    };
-                    match dispatch_and_collect_parent_auditor(
-                        context,
-                        outcome,
-                        &preflight,
-                        &mut child_report,
-                        prepared_auditor,
-                        &mut auditor_dispatch_frame,
-                    ) {
-                        Ok(auditor_collection) => {
-                            assignment_containment_verified &=
-                                auditor_collection.containment_verified;
-                            auditor_primary_integrity_failed |=
-                                auditor_collection.primary_integrity_failed;
-                            auditor_sandbox_denied |= auditor_collection.sandbox_denied;
-                            auditor_environment_blocked |= auditor_collection.environment_blocked;
-                            expected_requests.push(expected_request);
-                            verdicts.push(auditor_collection.verdict);
-                        }
-                        Err(error) => {
-                            review_stack_error = Some(error);
-                            break 'review_lenses;
-                        }
-                    }
-                }
-                if assignment_complete_after_review || review_stack_error.is_some() {
-                    return persist_review_cycle_attribution_or_chain_primary(
-                        artifacts,
-                        &review_cost_binding,
-                        &mut terminal_attempt_outcome,
-                        &mut completed_parent_review_cycles,
-                        if assignment_complete_after_review {
-                            None
-                        } else {
-                            review_stack_error
-                        },
-                    );
-                }
-                let aggregate = match aggregate_active_parent_review_lenses(
-                    &active_plan,
-                    &expected_requests,
-                    required_coverage,
-                    verdicts,
-                ) {
-                    Ok(aggregate) => aggregate,
-                    Err(error) => {
+                        let mut auditor_dispatch_frame = ParentAuditorDispatchFrame {
+                            journal_parent_id,
+                            auditor_attempt,
+                            review_cost_binding: &mut review_cost_binding,
+                        };
+                        let collection = dispatch_and_collect_parent_auditor(
+                            context,
+                            outcome,
+                            &preflight,
+                            &mut child_report,
+                            prepared_auditor,
+                            &mut auditor_dispatch_frame,
+                        )?;
+                        assignment_containment_verified &= collection.containment_verified;
+                        auditor_primary_integrity_failed |= collection.primary_integrity_failed;
+                        auditor_sandbox_denied |= collection.sandbox_denied;
+                        auditor_environment_blocked |= collection.environment_blocked;
+                        parent_auditor_reports.push(collection.auditor_report);
+                        parent_auditor_commands.push(collection.command_record);
+                        Ok(ParentReviewLensDispatch::Completed(collection.verdict))
+                    },
+                );
+                let aggregate = match aggregate {
+                    Ok(Some(aggregate)) => aggregate,
+                    incomplete => {
                         return persist_review_cycle_attribution_or_chain_primary(
                             artifacts,
                             &review_cost_binding,
                             &mut terminal_attempt_outcome,
                             &mut completed_parent_review_cycles,
-                            Some(error),
+                            incomplete.err(),
                         );
                     }
                 };
@@ -9501,20 +10064,7 @@ fn execute_supervisor_assignment_inner(
                         Some(error),
                     );
                 }
-                if aggregate.decision != ReviewAggregationDecision::Accept {
-                    child_report.status = ReviewStatus::Failed;
-                    child_report.accepted = false;
-                    child_report.rejected = true;
-                    child_report.findings.push(Finding {
-                        severity: FindingSeverity::Error,
-                        message: format!(
-                            "stacked review-lens gate did not accept: {:?}",
-                            aggregate.decision
-                        ),
-                        paths: assignment.assigned_paths.clone(),
-                    });
-                }
-                child_report.review_lens_aggregate = Some(aggregate);
+                apply_parent_review_aggregate(assignment, &mut child_report, aggregate);
                 finalize_parent_review_cycle_attribution_for_worker_attempt(
                     artifacts,
                     &review_cost_binding,
@@ -9536,10 +10086,16 @@ fn execute_supervisor_assignment_inner(
                 auditor_environment_blocked,
                 pre_auditor_candidate,
                 child_report,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
                 &mut retry_feedback,
             )? {
-                ParentAuditorGateDisposition::Retry => {
-                    record_parent_auditor_retry(artifacts, &terminal_attempt_outcome)?;
+                ParentAuditorGateDisposition::Retry { failure_class } => {
+                    record_parent_auditor_retry(
+                        artifacts,
+                        &terminal_attempt_outcome,
+                        Some(failure_class),
+                    )?;
                     warning_streak = None;
                     continue 'gate_controller;
                 }
@@ -9555,9 +10111,11 @@ fn execute_supervisor_assignment_inner(
                         )?;
                     }
                     persist_parent_terminal_assignment_outcome(
-                        artifacts,
+                        context,
                         &mut terminal_attempt_outcome,
                         &report,
+                        &parent_auditor_reports,
+                        &parent_auditor_commands,
                         child_gate_terminal,
                         auditor_environment_blocked,
                         auditor_sandbox_denied,
@@ -10999,6 +11557,25 @@ mod decomposition_tests {
         exercise_captured_child_boundary("lens-evidence");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn depth_three_planning_quorum_enters_evidence_only_reaudit() {
+        exercise_captured_child_boundary("lens-planning-evidence");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn depth_three_planning_quorum_persists_exhausted_parent_rejection() {
+        exercise_captured_child_boundary("lens-planning-evidence-exhausted");
+        exercise_captured_child_boundary("lens-planning-implementation-exhausted");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn depth_three_planning_retry_history_attributes_terminal_implementation_defect() {
+        exercise_captured_child_boundary("lens-planning-evidence-then-implementation");
+    }
+
     #[test]
     fn capacity_controller_retries_once_then_finishes_with_environment_failure() {
         exercise_captured_child_boundary("capacity-retry");
@@ -11007,6 +11584,19 @@ mod decomposition_tests {
     }
 
     fn exercise_captured_child_boundary(case: &str) {
+        use AuditorRejectionKind::{EvidenceQuality, ImplementationDefect};
+
+        let planning_cycles: &[(AuditorRejectionKind, bool)] = match case {
+            "lens-planning-evidence" => &[(EvidenceQuality, true)],
+            "lens-planning-evidence-exhausted" => &[(EvidenceQuality, false)],
+            "lens-planning-implementation-exhausted" => &[(ImplementationDefect, false)],
+            "lens-planning-evidence-then-implementation" => {
+                &[(EvidenceQuality, true), (ImplementationDefect, false)]
+            }
+            _ => &[],
+        };
+        let is_planning = !planning_cycles.is_empty();
+        let planning_retry = planning_cycles.iter().any(|&(_, retry)| retry);
         let temp = tempfile::tempdir().expect("temporary phase fixture");
         let repo = temp.path().join("repo");
         Repository::init(&repo).expect("initialize phase fixture repository");
@@ -11015,8 +11605,17 @@ mod decomposition_tests {
 
         let mut assignment = OrchestratorAssignment {
             assignment_shape: None,
-            id: "phase-child".to_string(),
-            phase: AssignmentPhase::Execution,
+            id: if is_planning {
+                "planning"
+            } else {
+                "phase-child"
+            }
+            .to_string(),
+            phase: if is_planning {
+                AssignmentPhase::Planning
+            } else {
+                AssignmentPhase::Execution
+            },
             runtime: None,
             role: AgentRole::ChildOrchestrator,
             role_category: None,
@@ -11047,9 +11646,11 @@ mod decomposition_tests {
                 // escalates; the budgeted correction is covered by
                 // evidence_correction_allowed_only_for_budgeted_ordinary_evidence_rejections
                 // and reaudit_source_evidence_rejection_gets_one_worker_turn_then_accepts.
-                case.starts_with("lens-")
-                    && !case.starts_with("lens-implementation")
-                    && !case.starts_with("lens-evidence"),
+                planning_retry
+                    || (!is_planning
+                        && case.starts_with("lens-")
+                        && !case.starts_with("lens-implementation")
+                        && !case.starts_with("lens-evidence")),
             ),
             child_timeout_seconds: 10,
             semantic_coordination: SemanticCoordinationMode::Off,
@@ -11057,7 +11658,11 @@ mod decomposition_tests {
             model_pricing: BTreeMap::new(),
             review_lenses: default_supervisor_review_lenses(),
             review_lens_correlation: Default::default(),
-            review_aggregation_policy: ReviewAggregationPolicy::AllMustAccept,
+            review_aggregation_policy: if is_planning {
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 }
+            } else {
+                ReviewAggregationPolicy::AllMustAccept
+            },
             assignments: vec![assignment.clone()],
         };
         let budget_config = SupervisorBudgetConfig::default();
@@ -11175,6 +11780,20 @@ mod decomposition_tests {
         };
         assert_eq!(preflight.claim.agent_id, assignment.id);
         assert_eq!(outcome.claim_tokens, vec![preflight.claim.token]);
+        if is_planning {
+            for (index, &(rejection, retry)) in planning_cycles.iter().enumerate() {
+                exercise_planning_parent_rejection_persistence(
+                    &context,
+                    &mut outcome,
+                    &preflight,
+                    index + 1,
+                    rejection,
+                    retry,
+                )
+                .expect("persist Planning parent rejection");
+            }
+            return;
+        }
 
         let schema_path = dirs.schemas.join("orchestrator-review-report.schema.json");
         let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
@@ -11478,11 +12097,13 @@ mod decomposition_tests {
         assert!(auditor_collection.containment_verified);
         assert_eq!(child_report.audit_reports.len(), 1);
 
+        let mut parent_auditor_reports = vec![auditor_collection.auditor_report];
         if case.starts_with("lens-") {
             // Replay two admitted accepts and a third lens that either rejects
             // explicitly or fails before a usable report is admitted.
             let template = child_report.audit_reports[0].clone();
             child_report.audit_reports.clear();
+            parent_auditor_reports.clear();
             let mut requests = Vec::new();
             let mut verdicts = Vec::new();
             for (index, lens) in plan.review_lenses.iter().enumerate() {
@@ -11566,7 +12187,8 @@ mod decomposition_tests {
                 }
                 requests.push(request);
                 if index < 2 || case != "lens-absent" {
-                    child_report.audit_reports.push(report);
+                    child_report.audit_reports.push(report.clone());
+                    parent_auditor_reports.push(report);
                 }
             }
             let aggregate = aggregate_active_parent_review_lenses(
@@ -11591,6 +12213,7 @@ mod decomposition_tests {
             if case == "lens-legacy-absent" {
                 child_report.review_lens_aggregate = None;
                 child_report.audit_reports.clear();
+                parent_auditor_reports.clear();
                 child_report.files_changed = assignment.assigned_paths.clone();
             }
             child_report.accepted = false;
@@ -11652,6 +12275,8 @@ mod decomposition_tests {
             auditor_collection.environment_blocked,
             None,
             child_report,
+            &parent_auditor_reports,
+            std::slice::from_ref(&auditor_collection.command_record),
             &mut retry_feedback,
         )
         .expect("direct auditor gate invocation")
@@ -11661,7 +12286,7 @@ mod decomposition_tests {
                 candidate,
                 containment_verified,
             } => (report, candidate, containment_verified),
-            ParentAuditorGateDisposition::Retry => {
+            ParentAuditorGateDisposition::Retry { .. } => {
                 panic!("auditor gate unexpectedly retried")
             }
         };
@@ -11709,7 +12334,12 @@ mod decomposition_tests {
             ) {
                 assert!(denial.context.paths.is_empty());
                 assert_eq!(
-                    parent_terminal_rejection_class(&child_report),
+                    parent_terminal_rejection_class(
+                        &child_report,
+                        assignment.phase,
+                        &parent_auditor_reports,
+                        std::slice::from_ref(&auditor_collection.command_record),
+                    ),
                     crate::selection::FailureClass::Unknown
                 );
                 assert!(!parent_terminal_reject_is_attributable(
@@ -12387,7 +13017,7 @@ mod decomposition_tests {
             auditor_attempt,
             review_cost_binding: &mut review_cost_binding,
         };
-        dispatch_and_collect_parent_auditor(
+        let auditor_collection = dispatch_and_collect_parent_auditor(
             &grok_context,
             &mut outcome,
             &preflight,
@@ -12410,12 +13040,14 @@ mod decomposition_tests {
             false,
             None,
             child_report_for_gate,
+            std::slice::from_ref(&auditor_collection.auditor_report),
+            std::slice::from_ref(&auditor_collection.command_record),
             &mut retry_feedback,
         )
         .expect("parent auditor gate")
         {
             ParentAuditorGateDisposition::Complete { .. } => {}
-            ParentAuditorGateDisposition::Retry => panic!("unexpected parent auditor retry"),
+            ParentAuditorGateDisposition::Retry { .. } => panic!("unexpected parent auditor retry"),
         }
         let mut completed_parent_review_cycles = Some(0);
         finalize_parent_review_cycle_attribution_for_worker_attempt(
@@ -14983,13 +15615,811 @@ done
     }
 
     #[test]
+    fn depth_three_planning_pre_review_report_withholds_acceptance() -> Result<()> {
+        let report: OrchestratorReviewReport =
+            serde_json::from_str(&super::super::tests::sample_child_report_json("planning"))?;
+        let preliminary = child_report_before_parent_review(&report, true);
+        let persisted = serde_json::to_value(preliminary.as_ref())?;
+        assert_eq!(persisted["accepted"], false);
+        assert_eq!(persisted["rejected"], false);
+        assert_eq!(persisted["status"], "pending");
+        assert!(report.accepted);
+        assert_eq!(report.status, ReviewStatus::Succeeded);
+        assert_eq!(
+            child_report_before_parent_review(&report, false).as_ref(),
+            &report
+        );
+
+        let failed = rejected_assignment_report();
+        let preliminary = child_report_before_parent_review(&failed, true);
+        assert!(!preliminary.accepted);
+        assert!(!preliminary.rejected);
+        assert_eq!(preliminary.status, ReviewStatus::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_report_lens_failure_class_requires_valid_rejection() -> Result<()> {
+        use crate::selection::FailureClass;
+
+        let assignment = phase_fixture_assignment("planning", AssignmentPhase::Planning);
+        let child: OrchestratorReviewReport = serde_json::from_str(
+            &super::super::tests::sample_child_report_json(&assignment.id),
+        )?;
+        let output_report = serde_json::to_string(&child)?;
+        let sources = ReviewLensRequestSources {
+            child_transcript: "",
+            diff: "",
+            output_report: &output_report,
+        };
+        let mut lenses = default_supervisor_review_lenses();
+        lenses.retain(|lens| lens.information_scope != ReviewInformationScope::FullChildTranscript);
+        let requests = lenses
+            .iter()
+            .map(|lens| build_review_lens_request(lens, sources))
+            .collect::<Result<Vec<_>>>()?;
+        let required = supervisor_review_coverage_requirement(&assignment, &child);
+        let coverage = ReviewLensCoverage {
+            worker_ids: required.worker_ids.clone(),
+            paths: required.paths.clone(),
+        };
+
+        for (report_status, report_coverage, expected_class) in [
+            (
+                Some(ReviewLensVerdictStatus::Accept),
+                ReviewLensCoverage::default(),
+                FailureClass::Unknown,
+            ),
+            (
+                Some(ReviewLensVerdictStatus::ProceduralFailure),
+                coverage.clone(),
+                FailureClass::Unknown,
+            ),
+            (None, coverage.clone(), FailureClass::Unknown),
+            (
+                Some(ReviewLensVerdictStatus::Reject),
+                coverage.clone(),
+                FailureClass::ModelQuality,
+            ),
+        ] {
+            let mut verdicts = Vec::new();
+            for (lens, request) in lenses.iter().zip(&requests) {
+                let (status, lens_coverage) = match lens.information_scope {
+                    ReviewInformationScope::DiffOnly => {
+                        (Some(ReviewLensVerdictStatus::Accept), &coverage)
+                    }
+                    _ => (report_status, &report_coverage),
+                };
+                if let Some(status) = status {
+                    verdicts.push(ReviewLensVerdict::for_lens(
+                        lens,
+                        request.request_binding.clone(),
+                        status,
+                        lens_coverage.clone(),
+                        vec![(
+                            crate::review::ReviewLensDescriptor::from(lens).expected_evidence_kind,
+                            serde_json::to_string(&status)?,
+                        )],
+                    )?);
+                }
+            }
+            let aggregate = aggregate_review_lenses_against_requests(
+                &lenses,
+                &requests,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                required.clone(),
+                verdicts,
+            )?;
+            assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+            assert_eq!(aggregate.validated_accepts, 1);
+            if report_status == Some(ReviewLensVerdictStatus::Accept) {
+                let verdict = aggregate
+                    .lens_verdicts
+                    .iter()
+                    .find(|verdict| {
+                        verdict.lens.information_scope == ReviewInformationScope::OutputReportOnly
+                    })
+                    .unwrap();
+                assert_eq!(
+                    verdict.effective_verdict,
+                    ReviewLensVerdictStatus::ProceduralFailure
+                );
+                assert!(verdict
+                    .validation_errors
+                    .iter()
+                    .any(|error| error.contains("omitted required path coverage")));
+            }
+
+            let mut report = child.clone();
+            apply_parent_review_aggregate(&assignment, &mut report, aggregate.clone());
+            assert_eq!(report.status, ReviewStatus::Failed);
+            assert!(!report.accepted);
+            assert!(report.rejected);
+            assert_eq!(report.review_lens_aggregate.as_ref(), Some(&aggregate));
+            assert_eq!(
+                aggregate.authority(),
+                ReviewLensAggregateAuthority::ParentComputed
+            );
+            assert_eq!(
+                parent_terminal_rejection_class(&report, assignment.phase, &[], &[]),
+                expected_class
+            );
+        }
+        Ok(())
+    }
+
+    fn planning_parent_auditor_review(
+        output_exit_code: i32,
+        include_timed_out_auditor: bool,
+        policy: ReviewAggregationPolicy,
+        rejection_kind: AuditorRejectionKind,
+    ) -> Result<(
+        OrchestratorReviewReport,
+        Vec<AuditorReport>,
+        Vec<CommandRunRecord>,
+    )> {
+        let assignment = phase_fixture_assignment("planning", AssignmentPhase::Planning);
+        let mut child: OrchestratorReviewReport = serde_json::from_str(
+            &super::super::tests::sample_child_report_json(&assignment.id),
+        )?;
+        let output_report = serde_json::to_string(&child)?;
+        let sources = ReviewLensRequestSources {
+            child_transcript: "planning transcript",
+            diff: "",
+            output_report: &output_report,
+        };
+        let required = supervisor_review_coverage_requirement(&assignment, &child);
+        let mut lenses = default_supervisor_review_lenses();
+        if !include_timed_out_auditor {
+            lenses.retain(|lens| {
+                lens.information_scope != ReviewInformationScope::FullChildTranscript
+            });
+        }
+        let mut requests = Vec::new();
+        let mut verdicts = Vec::new();
+        let mut parent_auditor_reports = Vec::new();
+        let mut parent_auditor_commands = Vec::new();
+        let runtime = SupervisorRuntime::Fake;
+        for (index, lens) in lenses.iter().enumerate() {
+            let request = build_review_lens_request(lens, sources)?;
+            let auditor_id = review_lens_auditor_id(&assignment, index);
+            let command = ExternalAgentCommand::codex(
+                "unused",
+                ".",
+                "prompt.md",
+                "events.jsonl",
+                "report.json",
+                Duration::from_secs(1),
+            );
+            let mut run =
+                deterministic_fake_auditor_run(&command, &auditor_id, &assignment, &child)?;
+            match lens.information_scope {
+                ReviewInformationScope::DiffOnly => {}
+                ReviewInformationScope::OutputReportOnly => {
+                    let mut auditor: AuditorReport =
+                        serde_json::from_slice(run.output_last_message().unwrap())?;
+                    auditor.status = ReviewStatus::Rejected;
+                    auditor.accepted = false;
+                    auditor.rejected = true;
+                    auditor.rejection_kind = Some(rejection_kind);
+                    auditor.findings.push(Finding {
+                        severity: FindingSeverity::Error,
+                        message: "planning report omitted acceptance criteria".into(),
+                        paths: Vec::new(),
+                    });
+                    run.output_last_message = Some(serde_json::to_vec(&auditor)?);
+                    run.exit_code = Some(output_exit_code);
+                }
+                ReviewInformationScope::FullChildTranscript => {
+                    run.output_last_message = None;
+                    run.exit_code = None;
+                    run.timed_out = true;
+                }
+            }
+            let auditor = collect_parent_auditor_report(
+                &auditor_id,
+                &command.output_last_message,
+                &run,
+                &command,
+                runtime,
+            );
+            let record = command_record_from_external_for_runtime(&run, &command, runtime);
+            assert_eq!(auditor.commands_run.last(), Some(&record));
+            child.commands_run.push(record.clone());
+            // Exercise the recorded process failure without an explicit failure flag.
+            verdicts.push(record_parent_auditor_verdict(
+                lens,
+                &request,
+                &auditor_id,
+                &auditor,
+                &record,
+                false,
+                &mut child,
+            )?);
+            parent_auditor_reports.push(auditor);
+            parent_auditor_commands.push(record);
+            requests.push(request);
+        }
+        let aggregate = aggregate_review_lenses_against_requests(
+            &lenses, &requests, policy, required, verdicts,
+        )?;
+        apply_parent_review_aggregate(&assignment, &mut child, aggregate);
+        Ok((child, parent_auditor_reports, parent_auditor_commands))
+    }
+
+    fn insert_conflicting_child_audit(
+        report: &mut OrchestratorReviewReport,
+        parent_auditor_reports: &[AuditorReport],
+    ) -> Result<()> {
+        let mut child_audit = parent_auditor_reports
+            .iter()
+            .find(|auditor| auditor.rejection_kind == Some(AuditorRejectionKind::EvidenceQuality))
+            .context("missing parent report from the rejecting lens")?
+            .clone();
+        child_audit.rejection_kind = Some(AuditorRejectionKind::ImplementationDefect);
+        report.audit_reports.insert(0, child_audit);
+        Ok(())
+    }
+
+    fn exercise_planning_parent_rejection_persistence(
+        context: &AssignmentExecutionContext<'_, '_>,
+        outcome: &mut AssignmentExecutionOutcome,
+        preflight: &AssignmentExecutionPreflight<'_>,
+        attempt_number: usize,
+        rejection: AuditorRejectionKind,
+        expect_retry: bool,
+    ) -> Result<()> {
+        use crate::selection::OutcomeResult;
+
+        let assignment = &preflight.assignment;
+        let run_id = &context.options.run_id;
+        let mut attempt = record_child_attempt_outcome(
+            context.artifacts,
+            run_id,
+            &assignment.id,
+            attempt_number,
+            assignment.role,
+            &[],
+            &[],
+            "fake",
+            None,
+            None,
+            false,
+            false,
+            context.execution_runtime,
+            None,
+            &BTreeMap::new(),
+            None,
+        )?;
+        let (mut child_report, parent_auditor_reports, commands) = planning_parent_auditor_review(
+            0,
+            false,
+            context.plan.review_aggregation_policy,
+            rejection,
+        )?;
+        if rejection == AuditorRejectionKind::EvidenceQuality {
+            insert_conflicting_child_audit(&mut child_report, &parent_auditor_reports)?;
+        }
+        let candidate = inspect_assignment_candidate(context, preflight)?;
+        child_report
+            .files_changed
+            .clone_from(&candidate.changed_paths);
+        let expected_denial = GateDenialReason::AuditorRepair { rejection };
+        let expected_class = match rejection {
+            AuditorRejectionKind::EvidenceQuality => FailureClass::Unknown,
+            AuditorRejectionKind::ImplementationDefect => FailureClass::ModelQuality,
+        };
+        let mut retry_feedback = None;
+        match decide_parent_auditor_gate(
+            context,
+            outcome,
+            preflight,
+            run_id.as_str(),
+            &context.dirs.reports.join("planning.json"),
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            Some(candidate),
+            child_report,
+            &parent_auditor_reports,
+            &commands,
+            &mut retry_feedback,
+        )? {
+            ParentAuditorGateDisposition::Retry { failure_class } => {
+                assert!(expect_retry);
+                assert_eq!(failure_class, expected_class);
+                let Some(ChildAttemptCorrection::Gate(denial, _)) = retry_feedback else {
+                    panic!("Planning review must request a typed correction");
+                };
+                assert_eq!(denial.reason, expected_denial);
+                assert_eq!(
+                    denial.next_safe_operation,
+                    crate::gate_denial::NextSafeOperation::EvidenceOnlyReaudit
+                );
+                record_parent_auditor_retry(context.artifacts, &attempt, Some(failure_class))?;
+            }
+            ParentAuditorGateDisposition::Complete { report, .. } => {
+                assert!(!expect_retry);
+                assert!(report.rejected && !report.accepted);
+                assert!(report
+                    .gate_denials
+                    .iter()
+                    .any(|denial| denial.reason == expected_denial));
+                if attempt_number > 1 {
+                    assert_eq!(report.gate_denials.len(), 2);
+                    assert_eq!(
+                        report.gate_denials[0].reason,
+                        GateDenialReason::AuditorRepair {
+                            rejection: AuditorRejectionKind::EvidenceQuality,
+                        }
+                    );
+                    assert_eq!(report.gate_denials[1].reason, expected_denial);
+                    assert_eq!(report.gate_correction_outcomes.len(), 2);
+                    assert_eq!(
+                        report.gate_correction_outcomes[0].terminal_class,
+                        GateCorrectionTerminalClass::Escalated
+                    );
+                    assert_eq!(
+                        report.gate_correction_outcomes[1].terminal_class,
+                        GateCorrectionTerminalClass::Exhausted
+                    );
+                }
+                persist_parent_terminal_assignment_outcome(
+                    context,
+                    &mut attempt,
+                    &report,
+                    &parent_auditor_reports,
+                    &commands,
+                    false,
+                    false,
+                    false,
+                    false,
+                )?;
+            }
+        }
+        let stored: AttemptOutcomeEvidence =
+            serde_json::from_slice(&fs::read(context.run_dir.join(format!(
+                "selection-attempts/planning.attempt-{attempt_number}.json"
+            )))?)?;
+        assert_eq!(stored.parent_result, Some(OutcomeResult::Rejected));
+        assert_eq!(stored.failure_class, Some(expected_class));
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_quorum_routes_report_rejection_by_kind() -> Result<()> {
+        use crate::selection::FailureClass;
+
+        let assignment = phase_fixture_assignment("planning", AssignmentPhase::Planning);
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        for (kind, expected_class) in [
+            (AuditorRejectionKind::EvidenceQuality, FailureClass::Unknown),
+            (
+                AuditorRejectionKind::ImplementationDefect,
+                FailureClass::ModelQuality,
+            ),
+        ] {
+            let (report, mut parent_auditor_reports, commands) = planning_parent_auditor_review(
+                0,
+                false,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                kind,
+            )?;
+            let aggregate = report.review_lens_aggregate.as_ref().unwrap();
+            assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+            assert_eq!(aggregate.validated_accepts, 1);
+            assert!(aggregate.lens_verdicts.iter().any(|verdict| {
+                verdict.lens.information_scope == ReviewInformationScope::DiffOnly
+                    && verdict.effective_verdict == ReviewLensVerdictStatus::Accept
+            }));
+            assert!(aggregate.lens_verdicts.iter().any(|verdict| {
+                verdict.lens.information_scope == ReviewInformationScope::OutputReportOnly
+                    && verdict.effective_verdict == ReviewLensVerdictStatus::Reject
+            }));
+            assert!(report.rejected);
+
+            let failure = parent_auditor_gate_failure(
+                &assignment,
+                &report,
+                &parent_auditor_reports,
+                true,
+                false,
+                &ledger,
+            )?
+            .context("the Planning report lens did not accept")?;
+            assert_eq!(failure.rejection_kind, Some(kind));
+            assert_eq!(
+                failure.reason,
+                GateDenialReason::AuditorRepair { rejection: kind }
+            );
+            assert_eq!(failure.source, GateCheckSource::Auditor);
+            assert_eq!(
+                evidence_quality_correction_allowed(failure.rejection_kind, false, false, 0, 1),
+                kind == AuditorRejectionKind::EvidenceQuality,
+            );
+
+            assert!(report.gate_denials.is_empty());
+            assert_eq!(
+                parent_terminal_rejection_class(
+                    &report,
+                    assignment.phase,
+                    &parent_auditor_reports,
+                    &commands,
+                ),
+                expected_class
+            );
+            // Legacy classifier inputs can retain a valid lens verdict with no typed reason.
+            for auditor in &mut parent_auditor_reports {
+                auditor.rejection_kind = None;
+            }
+            assert_eq!(
+                parent_terminal_rejection_class(
+                    &report,
+                    assignment.phase,
+                    &parent_auditor_reports,
+                    &commands,
+                ),
+                FailureClass::ModelQuality
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_auditor_timeout_preserves_valid_report_rejection() -> Result<()> {
+        let (report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                0,
+                true,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                AuditorRejectionKind::ImplementationDefect,
+            )?;
+        let aggregate = report.review_lens_aggregate.as_ref().unwrap();
+        assert!(report.rejected);
+        assert_eq!(
+            aggregate.authority(),
+            ReviewLensAggregateAuthority::ParentComputed
+        );
+        assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+        assert_eq!(aggregate.validated_accepts, 1);
+        assert_eq!(aggregate.procedural_failures, 1);
+        assert!(aggregate.lens_verdicts.iter().any(|verdict| {
+            verdict.lens.information_scope == ReviewInformationScope::OutputReportOnly
+                && verdict.effective_verdict == ReviewLensVerdictStatus::Reject
+                && review_lens_has_valid_report_judgment(verdict)
+        }));
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            crate::selection::FailureClass::ModelQuality
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_failed_auditor_process_cannot_establish_rejection() -> Result<()> {
+        let (report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                1,
+                false,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                AuditorRejectionKind::ImplementationDefect,
+            )?;
+        let auditor = &report.audit_reports[0];
+        assert_eq!(auditor.status, ReviewStatus::Rejected);
+        let process_record = auditor.commands_run.last().unwrap();
+        assert_eq!(process_record.exit_code, Some(1));
+        assert_eq!(process_record.status, ReviewStatus::Failed);
+        assert_eq!(
+            auditor.findings[0].message,
+            "planning report omitted acceptance criteria"
+        );
+        assert!(report.rejected);
+        let aggregate = report.review_lens_aggregate.as_ref().unwrap();
+        assert_eq!(aggregate.decision, ReviewAggregationDecision::Accept);
+        assert_eq!(aggregate.validated_accepts, 1);
+        assert_eq!(aggregate.rejected_lenses, 0);
+        let verdict = aggregate
+            .lens_verdicts
+            .iter()
+            .find(|verdict| {
+                verdict.lens.information_scope == ReviewInformationScope::OutputReportOnly
+            })
+            .unwrap();
+        assert_eq!(
+            verdict.effective_verdict,
+            ReviewLensVerdictStatus::ProceduralFailure
+        );
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            crate::selection::FailureClass::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_all_must_accept_timeout_preserves_valid_report_rejection() -> Result<()>
+    {
+        let (report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                0,
+                true,
+                ReviewAggregationPolicy::AllMustAccept,
+                AuditorRejectionKind::ImplementationDefect,
+            )?;
+        let aggregate = report.review_lens_aggregate.as_ref().unwrap();
+        assert!(report.rejected);
+        assert_eq!(
+            aggregate.decision,
+            ReviewAggregationDecision::ProceduralFailure
+        );
+        assert!(aggregate.lens_verdicts.iter().any(|verdict| {
+            verdict.lens.information_scope == ReviewInformationScope::OutputReportOnly
+                && verdict.effective_verdict == ReviewLensVerdictStatus::Reject
+                && review_lens_has_valid_report_judgment(verdict)
+        }));
+        assert!(aggregate.lens_verdicts.iter().any(|verdict| {
+            verdict.lens.information_scope == ReviewInformationScope::FullChildTranscript
+                && verdict.effective_verdict == ReviewLensVerdictStatus::ProceduralFailure
+        }));
+        let timeout = parent_auditor_commands
+            .iter()
+            .find(|command| command.timed_out)
+            .unwrap();
+        assert!(report.commands_run.contains(timeout));
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            crate::selection::FailureClass::ModelQuality
+        );
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Execution,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            crate::selection::FailureClass::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_planning_parent_terminal_reject_classifies_mixed_lens_rejections() -> Result<()>
+    {
+        let assignment = phase_fixture_assignment("planning", AssignmentPhase::Planning);
+        let (mut report, mut auditors, commands) = planning_parent_auditor_review(
+            0,
+            false,
+            ReviewAggregationPolicy::AllMustAccept,
+            AuditorRejectionKind::EvidenceQuality,
+        )?;
+        let aggregate = report.review_lens_aggregate.as_mut().unwrap();
+        assert_eq!(aggregate.decision, ReviewAggregationDecision::Reject);
+        let (index, diff_verdict) = aggregate
+            .lens_verdicts
+            .iter_mut()
+            .enumerate()
+            .find(|(_, verdict)| verdict.lens.information_scope == ReviewInformationScope::DiffOnly)
+            .context("missing diff-only lens")?;
+        diff_verdict.reported_verdict = ReviewLensVerdictStatus::Reject;
+        diff_verdict.effective_verdict = ReviewLensVerdictStatus::Reject;
+        assert!(diff_verdict.reported && diff_verdict.validation_errors.is_empty());
+        aggregate.validated_accepts = 0;
+        aggregate.rejected_lenses = 2;
+        let diff_auditor = &mut auditors[index];
+        diff_auditor.status = ReviewStatus::Rejected;
+        diff_auditor.accepted = false;
+        diff_auditor.rejected = true;
+        diff_auditor.rejection_kind = Some(AuditorRejectionKind::ImplementationDefect);
+
+        assert_eq!(
+            parent_auditor_rejection_kind(&assignment, &report, &auditors),
+            Some(AuditorRejectionKind::ImplementationDefect)
+        );
+        assert!(report.gate_denials.is_empty());
+        assert_eq!(
+            parent_terminal_rejection_class(&report, assignment.phase, &auditors, &commands),
+            FailureClass::ModelQuality
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parent_terminal_reject_uses_parent_evidence_quality_despite_child_audit() -> Result<()> {
+        let assignment = phase_fixture_assignment("planning", AssignmentPhase::Planning);
+        let (mut report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                0,
+                false,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                AuditorRejectionKind::EvidenceQuality,
+            )?;
+        insert_conflicting_child_audit(&mut report, &parent_auditor_reports)?;
+
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default())?;
+        let failure = parent_auditor_gate_failure(
+            &assignment,
+            &report,
+            &parent_auditor_reports,
+            true,
+            false,
+            &ledger,
+        )?
+        .context("the Planning report lens did not accept")?;
+        assert_eq!(
+            failure.rejection_kind,
+            Some(AuditorRejectionKind::EvidenceQuality)
+        );
+        assert_eq!(
+            failure.reason,
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            }
+        );
+
+        // Exercise terminal classification directly, before a typed denial can supply the class.
+        assert!(report.gate_denials.is_empty());
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                assignment.phase,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            FailureClass::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parent_terminal_rejection_preserves_child_timeout_with_valid_auditor_rejection() -> Result<()>
+    {
+        let (report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                0,
+                true,
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+                AuditorRejectionKind::ImplementationDefect,
+            )?;
+        let auditor_timeout = parent_auditor_commands
+            .iter()
+            .find(|command| command.timed_out)
+            .unwrap()
+            .clone();
+        let mut child_timeout = auditor_timeout.clone();
+        child_timeout.cwd = PathBuf::from("worker");
+        // Even an identical worker record must count separately.
+        for command in [child_timeout, auditor_timeout] {
+            let mut report = report.clone();
+            report.commands_run.insert(0, command);
+            assert_eq!(
+                parent_terminal_rejection_class(
+                    &report,
+                    AssignmentPhase::Planning,
+                    &parent_auditor_reports,
+                    &parent_auditor_commands,
+                ),
+                crate::selection::FailureClass::Unknown
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_terminal_rejection_preserves_nested_worker_timeout_or_grok_tail() -> Result<()> {
+        let (mut report, parent_auditor_reports, parent_auditor_commands) =
+            planning_parent_auditor_review(
+                0,
+                false,
+                ReviewAggregationPolicy::AllMustAccept,
+                AuditorRejectionKind::ImplementationDefect,
+            )?;
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &parent_auditor_commands,
+            ),
+            crate::selection::FailureClass::ModelQuality
+        );
+        report.worker_reports.push(serde_json::from_value(json!({
+            "id": "nested-worker", "role": "worker", "accepted": false,
+            "rejected": true, "status": "failed",
+        }))?);
+        for (timed_out, error) in [
+            (true, None),
+            (
+                false,
+                Some("Grok native inference failure tail (detail redacted)"),
+            ),
+        ] {
+            let command = serde_json::from_value(json!({
+                "command": ["grok", "--prompt-file", "worker.prompt.md"],
+                "cwd": "worker", "exit_code": 1, "status": "failed",
+                "timeout_seconds": 60, "duration_ms": 1000, "timed_out": timed_out,
+                "error": error,
+            }))?;
+            report.worker_reports[0].commands_run = vec![command];
+            assert_eq!(
+                parent_terminal_rejection_class(
+                    &report,
+                    AssignmentPhase::Planning,
+                    &parent_auditor_reports,
+                    &parent_auditor_commands,
+                ),
+                crate::selection::FailureClass::Unknown
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parent_terminal_rejection_ignores_child_supplied_auditor_timeout_record() -> Result<()> {
+        let (mut report, parent_auditor_reports, _) = planning_parent_auditor_review(
+            0,
+            false,
+            ReviewAggregationPolicy::AllMustAccept,
+            AuditorRejectionKind::ImplementationDefect,
+        )?;
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &[],
+            ),
+            crate::selection::FailureClass::ModelQuality
+        );
+        let child_timeout: CommandRunRecord = serde_json::from_value(json!({
+            "command": ["grok", "--prompt-file", "child.prompt.md"],
+            "cwd": "child", "status": "failed", "timeout_seconds": 60,
+            "duration_ms": 60_000, "timed_out": true,
+        }))?;
+        let mut child_supplied_audit = report.audit_reports[0].clone();
+        child_supplied_audit.id = "child-auditor".into();
+        child_supplied_audit
+            .commands_run
+            .push(child_timeout.clone());
+        report.audit_reports.insert(0, child_supplied_audit);
+        report.commands_run.insert(0, child_timeout);
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &parent_auditor_reports,
+                &[],
+            ),
+            crate::selection::FailureClass::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
     fn parent_terminal_reject_classifies_acceptance_failure_as_model_quality() {
         let report = rejected_assignment_report();
         assert!(parent_terminal_reject_is_attributable(
             &report, false, false, false, false
         ));
         assert_eq!(
-            parent_terminal_rejection_class(&report),
+            parent_terminal_rejection_class(&report, AssignmentPhase::Execution, &[], &[]),
             crate::selection::FailureClass::ModelQuality
         );
     }
@@ -15016,7 +16446,7 @@ done
             &report, false, false, false, false
         ));
         assert_eq!(
-            parent_terminal_rejection_class(&report),
+            parent_terminal_rejection_class(&report, AssignmentPhase::Execution, &[], &[]),
             crate::selection::FailureClass::Unknown
         );
         assert!(!report.accepted);
@@ -15034,7 +16464,7 @@ done
         })).unwrap();
         report.commands_run.push(command);
         assert_eq!(
-            parent_terminal_rejection_class(&report),
+            parent_terminal_rejection_class(&report, AssignmentPhase::Execution, &[], &[]),
             crate::selection::FailureClass::Unknown
         );
         assert!(!report.accepted);
@@ -15056,6 +16486,158 @@ done
         assert!(!parent_terminal_reject_is_attributable(
             &report, false, false, false, true
         ));
+    }
+
+    #[test]
+    fn parent_terminal_reject_evidence_only_stamp_requires_clear_operational_gates() -> Result<()> {
+        let (mut report, _, _) = planning_parent_auditor_review(
+            0,
+            false,
+            ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+            AuditorRejectionKind::EvidenceQuality,
+        )?;
+        report.gate_denials.push(GateDenial::new(
+            "planning-evidence",
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            VerifiedGateContext::new(&report.id, GateCheckSource::Auditor, &report.assigned_paths)?,
+        )?);
+        assert!(!parent_terminal_reject_is_attributable(
+            &report, false, false, false, false
+        ));
+        assert!(parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, true, false, false, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, true, false, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, true, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, true
+        ));
+
+        report.gate_denials.push(GateDenial::new(
+            "planning-budget",
+            GateDenialReason::BudgetAdmission {
+                denial: BudgetAdmissionDenial::HardTokenCeiling,
+            },
+            VerifiedGateContext::new(
+                &report.id,
+                GateCheckSource::BudgetAdmission,
+                std::iter::empty::<&Path>(),
+            )?,
+        )?);
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        report.gate_denials.pop();
+
+        report
+            .environment_failures
+            .push(EnvironmentFailure::sandbox_unavailable(
+                "fixture environment failure".to_string(),
+            ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn parent_terminal_reject_uses_latest_uncorrected_gate_denial() -> Result<()> {
+        let (mut report, auditors, commands) = planning_parent_auditor_review(
+            0,
+            false,
+            ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 1 },
+            AuditorRejectionKind::ImplementationDefect,
+        )?;
+        let context =
+            VerifiedGateContext::new(&report.id, GateCheckSource::Auditor, &report.assigned_paths)?;
+        let evidence = GateDenial::new(
+            "planning-evidence",
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::EvidenceQuality,
+            },
+            context.clone(),
+        )?;
+        let implementation = GateDenial::new(
+            "planning-implementation",
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::ImplementationDefect,
+            },
+            context,
+        )?;
+        report.gate_denials = vec![evidence.clone(), implementation];
+        report
+            .gate_correction_outcomes
+            .push(GateCorrectionOutcomeRecord {
+                denial_id: evidence.denial_id.as_str().to_string(),
+                correction_correlation_id: evidence.correction_correlation_id.as_str().to_string(),
+                route: evidence.route,
+                terminal_class: GateCorrectionTerminalClass::Escalated,
+                correction_attempts: 1,
+            });
+
+        assert!(parent_terminal_reject_is_attributable(
+            &report, false, false, false, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &auditors,
+                &commands
+            ),
+            FailureClass::ModelQuality,
+        );
+
+        report.gate_denials.swap(0, 1);
+        assert!(!parent_terminal_reject_is_attributable(
+            &report, false, false, false, false
+        ));
+        assert!(parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &auditors,
+                &commands
+            ),
+            FailureClass::Unknown,
+        );
+
+        report
+            .gate_correction_outcomes
+            .last_mut()
+            .unwrap()
+            .terminal_class = GateCorrectionTerminalClass::SelfCorrected;
+        assert!(parent_terminal_reject_is_attributable(
+            &report, false, false, false, false
+        ));
+        assert!(!parent_terminal_reject_is_evidence_only(
+            &report, false, false, false, false
+        ));
+        assert_eq!(
+            parent_terminal_rejection_class(
+                &report,
+                AssignmentPhase::Planning,
+                &auditors,
+                &commands
+            ),
+            FailureClass::ModelQuality,
+        );
+        Ok(())
     }
 
     #[test]
