@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmdirSync, readFileSync, mkdirSync, writeFileSync, unlinkSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -351,8 +351,8 @@ if (process.argv[2] === "--offline-scenario") {
   });
 
   async function privateChannelCase(reply, operation) {
-    const root = mkdtempSync(join(tmpdir(), "maco-gemini-private-channel-"));
-    assert.match(root, /^\/tmp\/maco-gemini-private-channel-[A-Za-z0-9]+$/);
+    const root = process.platform === "win32" ? null : mkdtempSync(join(tmpdir(), "maco-gemini-private-channel-"));
+    const address = root ? join(root, "parent.sock") : `\\\\.\\pipe\\maco-gemini-private-channel-${randomUUID()}`;
     const connections = new Set(); const messages = []; let cancelled = 0;
     const server = net.createServer((socket) => {
       connections.add(socket); socket.on("error", () => {});
@@ -367,13 +367,13 @@ if (process.argv[2] === "--offline-scenario") {
     });
     let client;
     try {
-      await new Promise((resolve, reject) => { server.once("error", reject); server.listen(join(root, "parent.sock"), resolve); });
-      client = await connectManagedParent(join(root, "parent.sock"), "a".repeat(64), { timeoutMs: 500, onCancel: () => cancelled++ });
+      await new Promise((resolve, reject) => { server.once("error", reject); server.listen(address, resolve); });
+      client = await connectManagedParent(address, "a".repeat(64), { timeoutMs: 500, onCancel: () => cancelled++ });
       await operation(client, messages, () => cancelled);
     } finally {
       client?.close(); for (const socket of connections) socket.destroy();
       await new Promise((resolve) => server.close(resolve));
-      rmdirSync(root); // Empty owned leaf only; unexpected contents fail cleanup.
+      if (root) rmdirSync(root); // Empty owned leaf only; unexpected contents fail cleanup.
     }
   }
   const acknowledge = (socket, message) => socket.write(JSON.stringify({ nonce: message.nonce, sequence: message.sequence, ok: true }) + "\n");
@@ -383,6 +383,22 @@ if (process.argv[2] === "--offline-scenario") {
       assert.equal(await client.record({ kind: "release", attemptId: 1 }), true);
       assert.deepEqual(messages.map((m) => m.sequence), [1, 2]);
       assert.deepEqual(messages.map((m) => m.message.event.kind), ["admission", "release"]);
+    });
+  });
+  test("managed private channel accepts a budget stop only on a released terminal", async () => {
+    const stop = (socket, m) => socket.write(JSON.stringify({ nonce: m.nonce, sequence: m.sequence, ok: true, stop: true }) + "\n");
+    await privateChannelCase(stop, async (client, messages, cancelled) => {
+      assert.equal(await client.record({ kind: "terminal", released: true }), true);
+      assert.equal(client.budgetStopped(), true);
+      assert.equal(cancelled(), 1);
+      await assert.rejects(client.record({ kind: "release" }), /parent_channel_lost/);
+      assert.equal(messages.length, 1);
+    });
+    await privateChannelCase(stop, async (client, messages, cancelled) => {
+      await assert.rejects(client.record({ kind: "observation", released: true }), /parent_channel_lost/);
+      assert.equal(client.budgetStopped(), false);
+      assert.equal(cancelled(), 1);
+      assert.equal(messages.length, 1);
     });
   });
   for (const failure of ["lost", "wrong-nonce", "replay", "duplicate", "malformed", "oversized"]) {

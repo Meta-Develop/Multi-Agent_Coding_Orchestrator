@@ -13,6 +13,7 @@ pub(crate) struct HeldEvidence {
     usage_binding: Option<UsageBinding>,
     pub(crate) provider_released: bool,
     pub(crate) no_release_quiescent: bool,
+    pub(crate) clean_local_budget_stop: bool,
     pub(crate) managed_worker_completed: bool,
     pub(crate) managed_read_only_completed: bool,
     pub(crate) tool_mutation_observed: bool,
@@ -677,9 +678,11 @@ struct Protocol {
     hello: bool,
     stopped: bool,
     terminal: bool,
+    draining_local_budget_stop: bool,
     attempts: BTreeMap<u64, WireEvent>,
     evidence: HeldEvidence,
     grant: Option<crate::supervise_budget::LiveTokenGrant>,
+    budget_stop: Option<crate::supervise_budget::LiveBudgetStopHandle>,
     release_authority: ReleaseAuthority,
     #[cfg(target_os = "linux")]
     release_requires_revalidation: bool,
@@ -744,9 +747,11 @@ impl Protocol {
             hello: false,
             stopped: false,
             terminal: false,
+            draining_local_budget_stop: false,
             attempts: BTreeMap::new(),
             evidence: HeldEvidence::default(),
             grant,
+            budget_stop: None,
             release_authority: ReleaseAuthority::Unavailable,
             #[cfg(target_os = "linux")]
             release_requires_revalidation: false,
@@ -764,7 +769,21 @@ impl Protocol {
             // complete usage or a response model for this invocation.
             self.evidence.invocation_usage = None;
             self.evidence.observed_response_model = None;
+            self.evidence.clean_local_budget_stop = false;
         }
+    }
+
+    fn is_budget_stopped(&self) -> bool {
+        self.grant.as_ref().is_some_and(|grant| {
+            if self.draining_local_budget_stop {
+                !grant.locally_exhausted()
+            } else {
+                grant.stopped()
+            }
+        }) || self
+            .budget_stop
+            .as_ref()
+            .is_some_and(LiveBudgetStopHandle::stopped)
     }
 
     fn receiver_result<T>(
@@ -778,6 +797,19 @@ impl Protocol {
             }
             ReceiverError::Protocol(error) => error,
         })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn acknowledgement(&self) -> String {
+        let stop = if self.evidence.clean_local_budget_stop {
+            ",\"stop\":true"
+        } else {
+            ""
+        };
+        format!(
+            "{{\"nonce\":\"{}\",\"sequence\":{},\"ok\":true{stop}}}\n",
+            self.nonce, self.sequence
+        )
     }
 
     // Shared by both socket receivers and offline readers on every platform.
@@ -804,6 +836,9 @@ impl Protocol {
                 Ok(FrameProgress::Message)
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if self.is_budget_stopped() {
+                    return Err("Gemini live budget stopped".into());
+                }
                 Ok(FrameProgress::WouldBlock)
             }
             Err(_) => Err("Gemini private receive failed".into()),
@@ -826,13 +861,19 @@ impl Protocol {
             || self.terminal
             || bytes.len() > 16384
             || self.sequence >= 16384
-            || self.grant.as_ref().is_some_and(|grant| grant.stopped())
+            || self.is_budget_stopped()
         {
             bail!("Gemini private bridge is stopped or exceeded its bound");
         }
         let message: Message = serde_json::from_slice(bytes)?;
         if message.nonce != self.nonce || message.sequence != self.sequence + 1 {
             bail!("Gemini private bridge nonce/sequence mismatch");
+        }
+        if self.draining_local_budget_stop
+            && !matches!(&message.message, Body::Event { event }
+                if matches!(event.kind.as_str(), "observation" | "terminal") && event.released)
+        {
+            bail!("Gemini local budget stop only allows the released attempt to drain");
         }
         self.sequence = message.sequence;
         match message.message {
@@ -1126,6 +1167,9 @@ impl Protocol {
                 known = true;
             }
         }
+        let released_observation =
+            matches!(event.kind.as_str(), "observation" | "terminal") && old.released;
+        let released_terminal = released_observation && event.kind == "terminal";
         let mut retained = event;
         if retained.kind == "release" {
             retained.released = true;
@@ -1134,15 +1178,28 @@ impl Protocol {
         self.evidence.tokens = known.then_some(total);
         self.evidence.invocation_usage = usage::complete_invocation(&self.attempts);
         self.evidence.observed_response_model = usage::observed_response_model(&self.attempts);
-        if self
-            .grant
-            .as_ref()
-            .is_some_and(|grant| total as u64 >= grant.tokens())
-        {
+        if known && total > 0 {
             if let Some(grant) = &self.grant {
-                grant.exhaust();
+                let observed = total as u64;
+                if observed >= grant.tokens() {
+                    grant.exhaust_with_observed(observed);
+                    bail!("Gemini observed token grant exceeded; in-flight overshoot is retained");
+                }
+                grant.record_observed(observed);
+                if released_observation && grant.locally_exhausted() {
+                    // A local stop closes admission while the released request drains.
+                    self.draining_local_budget_stop = true;
+                }
+            } else if let Some(stop) = &self.budget_stop {
+                stop.record_observed(total as u64);
             }
-            bail!("Gemini observed token grant exceeded; in-flight overshoot is retained");
+            if self.is_budget_stopped() {
+                bail!("Gemini live budget stopped");
+            }
+        }
+        if self.draining_local_budget_stop && released_terminal {
+            self.evidence.clean_local_budget_stop = true;
+            self.terminal = true;
         }
         Ok(())
     }
@@ -1548,10 +1605,14 @@ fn run_linux_offline(
     }
     let child_cancel = cancellation.child_scope();
     let mut protocol = Protocol::new(nonce.clone(), prompt_hash, grant);
+    protocol.budget_stop = spec.live_budget_stop.clone();
     report.stdout.target_launch_attempted = true;
     let output = run_process_interactive(process, &child_cancel, |session| {
         let result = (|| -> std::result::Result<(), ReceiverError> {
             let mut stream = loop {
+                if protocol.is_budget_stopped() {
+                    return Err("Gemini live budget stopped".into());
+                }
                 session.check_private_channel_live()?;
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -1567,18 +1628,21 @@ fn run_linux_offline(
                 .map_err(|_| "Gemini private socket setup failed")?;
             let mut buffer = Vec::new();
             while !protocol.terminal {
+                if protocol.is_budget_stopped() {
+                    return Err("Gemini live budget stopped".into());
+                }
                 session.check_private_channel_live()?;
                 session.verify_private_peer(&stream)?;
                 match protocol.receive_frame(&mut stream, &mut buffer)? {
                     FrameProgress::Buffered => {}
                     FrameProgress::Message => {
                         // Conservative release state is committed before this write.
-                        let reply = format!(
-                            "{{\"nonce\":\"{}\",\"sequence\":{},\"ok\":true}}\n",
-                            nonce, protocol.sequence
-                        );
+                        let reply = protocol.acknowledgement();
                         let mut sent = 0;
                         while sent < reply.len() {
+                            if protocol.is_budget_stopped() {
+                                return Err("Gemini live budget stopped".into());
+                            }
                             session.check_private_channel_live()?;
                             match stream.write(&reply.as_bytes()[sent..]) {
                                 Ok(0) => return Err("Gemini ACK lost".into()),
@@ -1902,6 +1966,7 @@ fn run_linux_online(
     authority.verify_binding_unchanged()?;
     let child_cancel = cancellation.child_scope();
     let mut protocol = Protocol::new(nonce.clone(), prompt_hash, grant);
+    protocol.budget_stop = spec.live_budget_stop.clone();
     protocol.release_authority = ReleaseAuthority::ManagedOAuth;
     protocol.evidence.usage_binding = Some(UsageBinding::bind(spec));
     protocol.read_only = read_only;
@@ -1920,6 +1985,9 @@ fn run_linux_online(
             run_process_interactive(process, &child_cancel, |session| {
                 let result = (|| -> std::result::Result<(), ReceiverError> {
                     let mut stream = loop {
+                        if protocol.is_budget_stopped() {
+                            return Err("Gemini live budget stopped".into());
+                        }
                         session.check_private_channel_live()?;
                         match listener.accept() {
                             Ok((stream, _)) => break stream,
@@ -1936,6 +2004,9 @@ fn run_linux_online(
                         .map_err(|_| "Gemini private socket setup failed")?;
                     let mut buffer = Vec::new();
                     while !protocol.terminal {
+                        if protocol.is_budget_stopped() {
+                            return Err("Gemini live budget stopped".into());
+                        }
                         session.check_private_channel_live()?;
                         session.verify_private_peer(&stream)?;
                         match protocol.receive_frame(&mut stream, &mut buffer)? {
@@ -1947,12 +2018,12 @@ fn run_linux_online(
                                     })?;
                                 }
                                 // Conservative release state is committed before this write.
-                                let reply = format!(
-                                    "{{\"nonce\":\"{}\",\"sequence\":{},\"ok\":true}}\n",
-                                    nonce, protocol.sequence
-                                );
+                                let reply = protocol.acknowledgement();
                                 let mut sent = 0;
                                 while sent < reply.len() {
+                                    if protocol.is_budget_stopped() {
+                                        return Err("Gemini live budget stopped".into());
+                                    }
                                     session.check_private_channel_live()?;
                                     match stream.write(&reply.as_bytes()[sent..]) {
                                         Ok(0) => return Err("Gemini ACK lost".into()),
@@ -2049,6 +2120,7 @@ fn run_linux_online(
         }
     }
     report.publishable = report.exit_code == Some(0)
+        && !protocol.evidence.clean_local_budget_stop
         && !report.timed_out
         && report.error.is_none()
         && report.output_last_message.is_some()
@@ -2165,11 +2237,105 @@ pub(crate) fn test_worker_usage_consumer(
 }
 
 #[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use crate::supervise_budget::{
-        BudgetAdmission, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
+pub(crate) fn test_partitioned_budget_stop_run(
+    command: &ExternalAgentCommand,
+    grant: LiveTokenGrant,
+    terminal: &str,
+) -> Result<ExternalAgentRun> {
+    use protocol_tests::{event_value, protocol};
+
+    let cancellation = ProcessCancellation::default();
+    let scoped = command.live_cost_cancellation_scope(&cancellation).unwrap();
+    let mut protocol = protocol();
+    protocol.grant = Some(grant.clone());
+    protocol.evidence.usage_binding = Some(UsageBinding::bind(command));
+    let frame = |sequence, event| -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "nonce": "a".repeat(64), "sequence": sequence,
+            "message": {"type": "event", "event": event}
+        }))?;
+        bytes.push(b'\n');
+        Ok(bytes)
     };
+    let mut buffer = Vec::new();
+    for (index, kind) in ["admission", "release", "observation", "terminal"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut event = event_value(
+            kind,
+            1,
+            matches!(kind, "observation" | "terminal").then_some(40),
+        );
+        if kind == "terminal" {
+            event["terminal"] = terminal.into();
+        }
+        let mut reader = std::io::Cursor::new(frame(index + 1, event)?);
+        loop {
+            let progress = protocol.receive_frame(&mut reader, &mut buffer);
+            if matches!(
+                protocol
+                    .receiver_result(progress)
+                    .map_err(anyhow::Error::msg)?,
+                FrameProgress::Message
+            ) {
+                break;
+            }
+        }
+        assert_eq!(
+            protocol.acknowledgement().contains("\"stop\":true"),
+            kind == "terminal"
+        );
+        if kind == "observation" {
+            assert!(grant.locally_exhausted());
+            assert!(!protocol.is_budget_stopped() && !scoped.is_cancelled());
+            assert!(protocol.evidence.invocation_usage.is_none());
+        }
+    }
+    assert!(protocol.terminal);
+    assert_eq!(protocol.evidence.tokens, Some(40));
+    assert_eq!(
+        protocol.evidence.invocation_usage.is_some(),
+        terminal == "eof"
+    );
+    let mut run = failed_external_run(command, Instant::now(), Vec::new(), false, "fixture".into());
+    run.error = None;
+    run.exit_code = Some(0);
+    run.process_tree = Some(ProcessTreeEvidence::VerifiedEmpty(
+        ContainmentBackend::SystemdUserService,
+    ));
+    run.side_effects = Some(SideEffectConfinementEvidence::Verified(
+        SideEffectConfinementProfileKind::GeminiOnlineBridge,
+    ));
+    run.stdout.run_metadata.gemini_bridge = Some(protocol.evidence.clone());
+    assert!(protocol
+        .receive(&frame(5, event_value("admission", 2, None))?[..])
+        .is_err());
+    assert_eq!(protocol.attempts.len(), 1);
+    Ok(run)
+}
+
+#[cfg(test)]
+pub(crate) fn test_clean_partitioned_budget_stop_run(
+    command: &ExternalAgentCommand,
+    grant: LiveTokenGrant,
+) -> Result<ExternalAgentRun> {
+    use protocol_tests::{event, start_partitioned_budget_drain};
+
+    let mut protocol = start_partitioned_budget_drain(grant)?;
+    protocol.event(event("terminal", 1, Some(40)))?;
+    assert!(protocol.evidence.invocation_usage.is_some());
+    let mut run = failed_external_run(command, Instant::now(), Vec::new(), false, "fixture".into());
+    run.error = None;
+    run.exit_code = Some(0);
+    run.stdout.run_metadata.gemini_bridge = Some(protocol.evidence);
+    Ok(run)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::protocol_tests::{event, event_value, protocol};
+    use super::*;
 
     #[test]
     fn gemini_staged_artifact_root_rejects_hidden_roots_and_rolls_back_reservations() -> Result<()>
@@ -3130,33 +3296,6 @@ mod tests {
         Ok(())
     }
 
-    fn event(kind: &str, attempt: u64, total: Option<u64>) -> WireEvent {
-        serde_json::from_value(event_value(kind, attempt, total)).unwrap()
-    }
-
-    fn event_value(kind: &str, attempt: u64, total: Option<u64>) -> serde_json::Value {
-        serde_json::json!({
-            "kind": kind, "callId": 1, "attemptId": attempt, "mode": "stream", "requestClass": "generation",
-            "released": matches!(kind, "observation" | "terminal"),
-            "terminal": (kind == "terminal").then_some("eof"), "terminalAck": (kind == "terminal").then_some("pending"),
-            "frames": u64::from(total.is_some()), "wireBytes": if total.is_some() { 512 } else { 0 },
-            "usage": total.map(|total| serde_json::json!({"promptTokenCount": total - 10, "candidatesTokenCount": 8,
-                "thoughtsTokenCount": 2, "cachedContentTokenCount": 4, "toolUsePromptTokenCount": 0, "totalTokenCount": total})),
-            "usageSnapshotComplete": total.is_some(),
-            "observedModelVersion": total.map(|_| "gemini-2.5-pro"), "usageLowerBound": total, "usageCoverage": "observed_lower_bound_only",
-            "identityAuthority": "unverified_response_field", "actualEffort": null, "cost": null, "qualified": false,
-            "quiescence": "unproven", "envelopeSha256": (kind == "observation").then(|| "a".repeat(64))
-        })
-    }
-
-    fn protocol() -> Protocol {
-        let mut protocol = Protocol::new("a".repeat(64), "b".repeat(64), None);
-        protocol.hello = true;
-        protocol.evidence.ready = true;
-        protocol.release_authority = ReleaseAuthority::DeterministicTransport;
-        protocol
-    }
-
     #[test]
     fn gemini_bridge_snapshot_lower_bounds_and_distinct_attempts_never_overlap() {
         let mut p = protocol();
@@ -3278,34 +3417,6 @@ mod tests {
     }
 
     #[test]
-    fn gemini_bridge_breach_retains_observed_overshoot_and_stops_shared_grant() {
-        let ledger = RunBudgetLedger::new(RunBudgetLimits {
-            hard_tokens: Some(120),
-            ..RunBudgetLimits::default()
-        })
-        .unwrap();
-        let BudgetAdmission::Admitted { reservation, .. } = ledger
-            .reserve(BudgetReservationRequest {
-                role: AgentRole::Worker,
-                tokens: 10,
-                cost_usd: None,
-            })
-            .unwrap()
-        else {
-            panic!("reservation");
-        };
-        let grant = ledger.live_token_grant(reservation.id).unwrap().unwrap();
-        let mut p = protocol();
-        p.grant = Some(grant.clone());
-        p.event(event("admission", 1, None)).unwrap();
-        p.event(event("release", 1, None)).unwrap();
-        assert!(p.event(event("observation", 1, Some(150))).is_err());
-        assert_eq!(p.evidence.tokens, Some(150));
-        assert!(grant.stopped());
-        assert!(ledger.dispatch_stopped());
-    }
-
-    #[test]
     fn gemini_bootstrap_startup_category_rejects_raw_or_truncated_output() {
         for category in [
             "pre_handshake",
@@ -3423,5 +3534,357 @@ mod tests {
         let restored: ExternalAgentRun = serde_json::from_slice(&serde_json::to_vec(&run)?)?;
         assert!(restored.gemini_bridge_evidence().is_none());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::supervise_budget::{
+        BudgetReservationId, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
+        UsageMeasurement,
+    };
+
+    pub(super) fn event(kind: &str, attempt: u64, total: Option<u64>) -> WireEvent {
+        serde_json::from_value(event_value(kind, attempt, total)).unwrap()
+    }
+
+    pub(super) fn event_value(kind: &str, attempt: u64, total: Option<u64>) -> serde_json::Value {
+        serde_json::json!({
+            "kind": kind, "callId": 1, "attemptId": attempt, "mode": "stream", "requestClass": "generation",
+            "released": matches!(kind, "observation" | "terminal"),
+            "terminal": (kind == "terminal").then_some("eof"), "terminalAck": (kind == "terminal").then_some("pending"),
+            "frames": u64::from(total.is_some()), "wireBytes": if total.is_some() { 512 } else { 0 },
+            "usage": total.map(|total| serde_json::json!({"promptTokenCount": total - 10, "candidatesTokenCount": 8,
+                "thoughtsTokenCount": 2, "cachedContentTokenCount": 4, "toolUsePromptTokenCount": 0, "totalTokenCount": total})),
+            "usageSnapshotComplete": total.is_some(),
+            "observedModelVersion": total.map(|_| "gemini-2.5-pro"), "usageLowerBound": total, "usageCoverage": "observed_lower_bound_only",
+            "identityAuthority": "unverified_response_field", "actualEffort": null, "cost": null, "qualified": false,
+            "quiescence": "unproven", "envelopeSha256": (kind == "observation").then(|| "a".repeat(64))
+        })
+    }
+
+    pub(super) fn protocol() -> Protocol {
+        let mut protocol = Protocol::new("a".repeat(64), "b".repeat(64), None);
+        protocol.hello = true;
+        protocol.evidence.ready = true;
+        protocol.release_authority = ReleaseAuthority::DeterministicTransport;
+        protocol
+    }
+
+    fn reserve_worker(ledger: &RunBudgetLedger) -> BudgetReservationId {
+        ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 10,
+                cost_usd: None,
+            })
+            .unwrap()
+            .reservation()
+            .unwrap()
+            .id
+    }
+
+    pub(super) fn start_partitioned_budget_drain(grant: LiveTokenGrant) -> Result<Protocol> {
+        assert_eq!(grant.tokens(), 60);
+        let mut protocol = protocol();
+        protocol.grant = Some(grant.clone());
+        protocol.event(event("admission", 1, None))?;
+        protocol.event(event("release", 1, None))?;
+        // Simulate the journal capacity stop on platforms without the rolling ledger.
+        grant.exhaust();
+        protocol.event(event("observation", 1, Some(40)))?;
+        assert_eq!(protocol.evidence.tokens, Some(40));
+        assert!(grant.locally_exhausted() && protocol.draining_local_budget_stop);
+        assert!(!protocol.is_budget_stopped());
+        Ok(protocol)
+    }
+
+    #[test]
+    fn gemini_bridge_rejects_grant_limit_observation_during_local_budget_drain() -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(120),
+            ..Default::default()
+        })?;
+        let worker = reserve_worker(&ledger);
+        let sibling = reserve_worker(&ledger);
+        let grant = ledger.live_token_grant(worker)?.unwrap();
+        let mut protocol = start_partitioned_budget_drain(grant)?;
+        let frame = serde_json::to_vec(&serde_json::json!({
+            "nonce": "a".repeat(64), "sequence": 1,
+            "message": {"type": "event", "event": event_value("observation", 1, Some(60))}
+        }))?;
+
+        let error = protocol.receive(&frame).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Gemini observed token grant exceeded; in-flight overshoot is retained"
+        );
+        assert!(protocol.stopped);
+        assert!(!protocol.evidence.clean_local_budget_stop);
+        assert_eq!(protocol.evidence.tokens, Some(60));
+        assert!(!ledger.live_cost_stop_handle(sibling).unwrap().stopped());
+        let settlement = ledger.reconcile(
+            worker,
+            UsageMeasurement::Reliable {
+                tokens: 40,
+                cost_usd: None,
+            },
+        )?;
+        assert_eq!(settlement.charged.tokens, 60);
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_bridge_breach_retains_observed_overshoot_and_stops_shared_grant() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(120),
+            ..RunBudgetLimits::default()
+        })
+        .unwrap();
+        let worker = reserve_worker(&ledger);
+        let grant = ledger.live_token_grant(worker).unwrap().unwrap();
+        let mut p = protocol();
+        p.grant = Some(grant.clone());
+        p.event(event("admission", 1, None)).unwrap();
+        p.event(event("release", 1, None)).unwrap();
+        let error = p.event(event("observation", 1, Some(150))).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Gemini observed token grant exceeded"));
+        assert_eq!(p.evidence.tokens, Some(150));
+        assert!(grant.stopped());
+        assert!(ledger.dispatch_stopped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_bridge_persists_exhaustion_floor_before_returning_stop() -> Result<()> {
+        use crate::budget_ledger::{self, RollingBudgetQuota, WorkspaceBudgetLedger};
+
+        let temp = tempfile::TempDir::new()?;
+        let repo = temp.path().join("repo");
+        git2::Repository::init(&repo)?;
+        let quota = RollingBudgetQuota {
+            max_tokens: Some(200),
+            max_cost_usd: None,
+            window_seconds: budget_ledger::DEFAULT_ROLLING_WINDOW_SECONDS,
+        };
+        let _guard = budget_ledger::bind_rolling_budget(&repo, quota, "gemini-exhaustion")?;
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                hard_tokens: Some(100),
+                ..RunBudgetLimits::default()
+            })?;
+            let reservation = ledger.reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 60,
+                cost_usd: None,
+            })?;
+            let grant = ledger
+                .live_token_grant_with_limit(reservation.reservation().unwrap().id, Some(60))?
+                .unwrap();
+            assert_eq!(grant.tokens(), 60);
+            let mut p = protocol();
+            p.grant = Some(grant);
+            p.event(event("admission", 1, None))?;
+            p.event(event("release", 1, None))?;
+
+            let error = p
+                .retain_event(event("observation", 1, Some(100)))
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("Gemini observed token grant exceeded"));
+            assert_eq!(p.evidence.tokens, Some(100));
+            assert!(p.is_budget_stopped());
+        }
+
+        // Reopen without in-memory settlement to verify the stop left a durable floor.
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo)?;
+        assert_eq!(reopened.event_count(), 3); // Reservation, floor and recovery reconciliation.
+        let recovered =
+            reopened.usage_in_window(quota.window_seconds, budget_ledger::unix_now()?)?;
+        assert_eq!(recovered.tokens, 100);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gemini_bridge_journal_capacity_below_grant_returns_local_exhaustion() -> Result<()> {
+        use crate::budget_ledger::{self, RollingBudgetQuota, WorkspaceBudgetLedger};
+
+        let temp = tempfile::TempDir::new()?;
+        let repo = temp.path().join("repo");
+        git2::Repository::init(&repo)?;
+        let quota = RollingBudgetQuota {
+            max_tokens: Some(120),
+            max_cost_usd: None,
+            window_seconds: budget_ledger::DEFAULT_ROLLING_WINDOW_SECONDS,
+        };
+        let now = budget_ledger::unix_now()?;
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1)?;
+        let _guard = budget_ledger::bind_rolling_budget(&repo, quota, "gemini-local-stop")?;
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            soft_tokens: Some(130),
+            hard_tokens: Some(140),
+            ..RunBudgetLimits::default()
+        })?;
+        let first = ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 20,
+                cost_usd: None,
+            })?
+            .reservation()
+            .unwrap()
+            .id;
+        let sibling = ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 40,
+                cost_usd: None,
+            })?
+            .reservation()
+            .unwrap()
+            .id;
+        let grant = ledger.live_token_grant(first)?.unwrap();
+        let sibling_stop = ledger.live_cost_stop_handle(sibling).unwrap();
+        assert_eq!(grant.tokens(), 60);
+        sibling_stop.record_observed(47);
+        let mut p = protocol();
+        p.grant = Some(grant.clone());
+        p.event(event("admission", 1, None))?;
+        p.event(event("release", 1, None))?;
+        p.event(event("observation", 1, Some(40)))?;
+        assert_eq!(p.evidence.tokens, Some(40));
+        assert!(grant.locally_exhausted());
+        assert!(!sibling_stop.stopped());
+        assert!(!ledger.dispatch_stopped());
+        p.event(event("terminal", 1, Some(40)))?;
+        assert!(p.evidence.invocation_usage.is_some());
+        for (id, tokens) in [(first, 40), (sibling, 47)] {
+            ledger.reconcile(
+                id,
+                UsageMeasurement::Reliable {
+                    tokens,
+                    cost_usd: None,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_clean_partitioned_budget_stop_accepts_only_the_released_terminal() -> Result<()> {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(120),
+            ..RunBudgetLimits::default()
+        })?;
+        let first = reserve_worker(&ledger);
+        let sibling = reserve_worker(&ledger);
+        let grant = ledger.live_token_grant(first)?.unwrap();
+        let mut protocol = protocol();
+        protocol.grant = Some(grant.clone());
+        protocol.event(event("admission", 1, None))?;
+        protocol.event(event("release", 1, None))?;
+        protocol.event(event("observation", 1, Some(20)))?;
+        grant.exhaust();
+        assert!(grant.locally_exhausted());
+        // The journal-capacity transition into this state is exercised on Unix.
+        protocol.draining_local_budget_stop = true;
+
+        let frame = |kind, id, total| {
+            serde_json::to_vec(&serde_json::json!({
+                "nonce": "a".repeat(64), "sequence": 1,
+                "message": {"type": "event", "event": event_value(kind, id, total)}
+            }))
+        };
+        assert!(!protocol.is_budget_stopped());
+        assert!(protocol
+            .receive_inner(&frame("release", 2, None)?, &mut false)
+            .is_err());
+        protocol.receive(&frame("terminal", 1, Some(20))?)?;
+        assert!(protocol.terminal && !protocol.stopped);
+        assert!(protocol.evidence.invocation_usage.is_some());
+        assert_eq!(protocol.evidence.tokens, Some(20));
+        assert!(protocol.acknowledgement().contains("\"stop\":true"));
+        assert!(!ledger.dispatch_stopped());
+        assert!(!ledger.live_cost_stop_handle(sibling).unwrap().stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_bridge_below_grant_observation_stops_at_run_ceiling_before_ack() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(120),
+            ..RunBudgetLimits::default()
+        })
+        .unwrap();
+        let gemini = reserve_worker(&ledger);
+        let sibling = reserve_worker(&ledger);
+        let grant = ledger.live_token_grant(gemini).unwrap().unwrap();
+        assert!(grant.tokens() > 30);
+        ledger
+            .reconcile(
+                sibling,
+                UsageMeasurement::Reliable {
+                    tokens: 90,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        let mut p = protocol();
+        p.grant = Some(grant);
+        p.event(event("admission", 1, None)).unwrap();
+        p.event(event("release", 1, None)).unwrap();
+        assert!(!p.is_budget_stopped());
+
+        let error = p
+            .retain_event(event("observation", 1, Some(30)))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Gemini live budget stopped");
+        assert_eq!(p.evidence.tokens, Some(30));
+        assert!(p.is_budget_stopped());
+        assert!(ledger.dispatch_stopped());
+    }
+
+    #[test]
+    fn gemini_bridge_silent_reader_observes_run_budget_stop() {
+        struct SilentReader;
+        impl std::io::Read for SilentReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..RunBudgetLimits::default()
+        })
+        .unwrap();
+        let gemini = reserve_worker(&ledger);
+        let sibling = reserve_worker(&ledger);
+        let mut p = protocol();
+        p.budget_stop = ledger.live_cost_stop_handle(gemini);
+        let mut buffer = Vec::new();
+        assert!(matches!(
+            p.receive_frame(&mut SilentReader, &mut buffer),
+            Ok(FrameProgress::WouldBlock)
+        ));
+
+        ledger
+            .reconcile(
+                sibling,
+                UsageMeasurement::Reliable {
+                    tokens: 100,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            p.receive_frame(&mut SilentReader, &mut buffer),
+            Err(ReceiverError::Transport(message)) if message == "Gemini live budget stopped"
+        ));
     }
 }

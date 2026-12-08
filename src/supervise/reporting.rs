@@ -1872,6 +1872,31 @@ pub(super) fn worker_technical_failure(
         })
 }
 
+pub(super) fn planning_assignment_has_report_accepting_lens(
+    assignment: &OrchestratorAssignment,
+    aggregate: &ReviewLensAggregate,
+) -> bool {
+    if assignment.phase != AssignmentPhase::Planning {
+        return true;
+    }
+    aggregate.lens_verdicts.iter().any(|verdict| {
+        verdict.effective_verdict == ReviewLensVerdictStatus::Accept
+            && review_lens_has_valid_report_judgment(verdict)
+    })
+}
+
+pub(super) fn review_lens_has_valid_report_judgment(
+    verdict: &crate::review::AggregatedReviewLensVerdict,
+) -> bool {
+    verdict.reported
+        && verdict.validation_errors.is_empty()
+        && verdict.effective_verdict != ReviewLensVerdictStatus::ProceduralFailure
+        && matches!(
+            verdict.lens.information_scope,
+            ReviewInformationScope::OutputReportOnly | ReviewInformationScope::FullChildTranscript
+        )
+}
+
 /// A Worker's raw acceptance bit is not parent review authority. Only the
 /// reconciled, host-computed review of this candidate can supply acceptance.
 /// Keep the embedded/raw report unchanged, including explicit rejections.
@@ -2517,9 +2542,10 @@ pub(super) fn external_process_completed(
         && !run.timed_out
         && run.error.is_none()
         && (runtime != SupervisorRuntime::Codex
-            || run.authenticated_codex_evidence().is_none_or(|evidence| {
-                evidence.identity_matches_request() && run.authenticated_codex_usage().is_some()
-            }))
+            || (run.budget_interruption().is_none()
+                && run.authenticated_codex_evidence().is_none_or(|evidence| {
+                    evidence.identity_matches_request() && run.authenticated_codex_usage().is_some()
+                })))
         && (runtime != SupervisorRuntime::ClaudeCode
             || (run.authenticated_claude_usage_complete()
                 && run.authenticated_claude_model().is_some()

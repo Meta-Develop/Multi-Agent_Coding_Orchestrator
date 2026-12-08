@@ -267,6 +267,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         || case.starts_with("managed-cycle-process-isolated-");
     let managed_process = case.starts_with("managed-cycle-process-");
     let interrupted_worker = case.starts_with("managed-cycle-isolated-interrupted-");
+    let clean_budget_stop = case == super::isolated_worker_evidence_tests::CLEAN_BUDGET_STOP_CASE;
+    let observed_alive_after_worker_stop = AtomicBool::new(false);
+    let third_worker_prepared = Arc::new(AtomicBool::new(false));
     let capacity_worker = case.starts_with("managed-cycle-isolated-capacity-");
     let capacity_serial = case == "continuation-capacity-retry";
     let grok_continuation = case == "continuation-grok-happy";
@@ -285,6 +288,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     if isolated || managed_process {
         fs::write(repo.join("src/other.rs"), "pub fn other() {}\n")?;
     }
+    if clean_budget_stop {
+        fs::write(repo.join("src/third.rs"), "pub fn third() {}\n")?;
+    }
     let git = crate::git_repository::open(&repo)?;
     // Every nested writable-child fixture must have a local materialization author.
     let mut local = git2::Config::open(&git.commondir().join("config"))?;
@@ -294,6 +300,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     index.add_path(Path::new("src/lib.rs"))?;
     if isolated || managed_process {
         index.add_path(Path::new("src/other.rs"))?;
+    }
+    if clean_budget_stop {
+        index.add_path(Path::new("src/third.rs"))?;
     }
     index.write()?;
     let tree = git.find_tree(index.write_tree()?)?;
@@ -318,6 +327,13 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         }
         parent.worker_assignments.push(second);
     }
+    if clean_budget_stop {
+        let mut third = parent.worker_assignments[0].clone();
+        third.id = "worker-three".into();
+        third.report_path = Some("worker-three.json".into());
+        third.assigned_paths = vec!["src/third.rs".into()];
+        parent.worker_assignments.push(third);
+    }
     if managed_process {
         parent.task =
             Some("Implement first() returning 40 and other::second() returning first() + 2".into());
@@ -339,6 +355,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
     if isolated || managed_process {
         worker_two.assigned_paths = vec!["src/other.rs".into()];
     }
+    let mut worker_three = worker.clone();
+    worker_three.id = "worker-three".into();
+    worker_three.assigned_paths = vec!["src/third.rs".into()];
     let mut plan: SupervisorPlan = serde_json::from_value(json!({
         "version":SUPERVISOR_SCHEMA_VERSION, "task":"nested driver fixture",
         "max_depth":2, "max_child_assignments": if case.starts_with("managed-cycle-") { 2 } else { 1 }, "max_child_retries":0,
@@ -350,6 +369,9 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             "auditor":{"model":"gpt-6.1-sol", "reasoning_effort":"high"}
         }
     }))?;
+    if clean_budget_stop {
+        plan.max_child_assignments = 3;
+    }
     if scheduler.is_some() {
         plan.semantic_coordination = SemanticCoordinationMode::Block;
     }
@@ -508,9 +530,25 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         },
     )?;
     let ledger = RunBudgetLedger::new(RunBudgetLimits {
-        hard_tokens: (interrupted_worker || managed_process).then_some(65_000),
+        hard_tokens: (interrupted_worker || clean_budget_stop || managed_process).then_some(65_000),
         ..Default::default()
     })?;
+    let (worker_finished_tx, worker_finished_rx) = std::sync::mpsc::sync_channel(1);
+    let worker_finished_rx = Mutex::new(worker_finished_rx);
+    let _worker_finished_hook = clean_budget_stop.then(|| {
+        let third_worker_prepared = Arc::clone(&third_worker_prepared);
+        install_budget_admission_test_hook(
+            run_id.as_str(),
+            Arc::new(move |stage, owner| {
+                if stage == "isolated_worker_finished" && owner == "worker" {
+                    worker_finished_tx.send(()).unwrap();
+                }
+                if stage == "preparing" && owner == "worker-three" {
+                    third_worker_prepared.store(true, Ordering::Release);
+                }
+            }),
+        )
+    });
     let metadata = AssignmentMetadata::new();
     let consultant = SupervisorConsultantPlan::default();
     // Bind the existing checkpoint writer for completion-failure cases before
@@ -570,6 +608,16 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         ]),
         ..Default::default()
     };
+    if clean_budget_stop {
+        super::super::scheduler::configure_coordinator_dispatch_budget(
+            &ledger,
+            &budget_config,
+            plan.assignments.iter(),
+            plan.review_lenses.len(),
+            2,
+        )?;
+        assert!(ledger.has_planned_dispatches()?);
+    }
     let guide = SupervisorFieldGuidePrompt::empty()?;
     let catalog =
         RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs(["gpt-6.1-sol"])?);
@@ -690,10 +738,10 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             &parent
         } else {
             let identity = command.agent_lifecycle.as_ref().unwrap();
-            let subject = if identity.task_id == "worker-two" {
-                &worker_two
-            } else {
-                &worker
+            let subject = match identity.task_id.as_str() {
+                "worker-two" => &worker_two,
+                "worker-three" => &worker_three,
+                _ => &worker,
             };
             assert!(
                 !parent_running.load(Ordering::SeqCst),
@@ -1031,31 +1079,26 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                         )
                         .unwrap();
                     }
-                    if case != "managed-cycle-foreign-yield" {
-                        super::managed_parent_controller_tests::submit_worker_request(
-                            launch,
-                            run_id.as_str(),
-                            "r1",
-                            "worker",
-                            true,
-                        )
-                        .unwrap();
-                        super::managed_parent_controller_tests::submit_worker_request(
-                            launch,
-                            run_id.as_str(),
-                            "r2",
-                            "worker-two",
-                            true,
-                        )
-                        .unwrap();
-                    }
                     let requests = if case == "managed-cycle-foreign-yield" {
                         json!([{"request_id":"unacked-foreign","worker_id":"worker"}])
                     } else {
-                        json!([
-                            {"request_id":"r1","worker_id":"worker"},
-                            {"request_id":"r2","worker_id":"worker-two"}
-                        ])
+                        json!(parent
+                            .worker_assignments
+                            .iter()
+                            .enumerate()
+                            .map(|(ordinal, worker)| {
+                                let request = format!("r{}", ordinal + 1);
+                                super::managed_parent_controller_tests::submit_worker_request(
+                                    launch,
+                                    run_id.as_str(),
+                                    &request,
+                                    &worker.id,
+                                    true,
+                                )
+                                .unwrap();
+                                json!({"request_id":request,"worker_id":worker.id})
+                            })
+                            .collect::<Vec<_>>())
                     };
                     run.output_last_message = Some(
                         serde_json::to_vec(&json!({
@@ -1260,6 +1303,27 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                 &mut run,
             );
         }
+        if clean_budget_stop && subject.id != "parent" {
+            run.retain_live_budget_invocation_for_test(command);
+            if subject.id == "worker" {
+                super::isolated_worker_evidence_tests::complete_returned_worker_at_grant(
+                    command, &mut run,
+                );
+                assert!(
+                    !ledger.dispatch_stopped(),
+                    "Worker must exhaust a partitioned grant"
+                );
+            } else if subject.id == "worker-two" {
+                worker_finished_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the first Worker must settle and finish its budget stop");
+                assert!(!runner_cancellation.is_cancelled());
+                assert!(!ledger.dispatch_stopped());
+                observed_alive_after_worker_stop.store(true, Ordering::Release);
+            }
+        }
         if case == super::isolated_worker_evidence_tests::JOURNAL_FAILURE_CASE
             && subject.id == "worker"
         {
@@ -1461,6 +1525,13 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             );
             assert_ne!(live[0].1, live[1].1);
             assert!(live.iter().all(|entry| entry.1 != worktree.path));
+        }
+        if clean_budget_stop {
+            assert!(observed_alive_after_worker_stop.load(Ordering::Acquire));
+            assert!(
+                !third_worker_prepared.load(Ordering::Acquire),
+                "the next batch must never begin Worker preparation"
+            );
         }
         if case == "managed-cycle-worker-preflight-failure" || capacity_worker {
             drop(context);

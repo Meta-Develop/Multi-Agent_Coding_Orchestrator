@@ -12,7 +12,7 @@ use crate::{
     llm::ProviderError,
     optimizer::quota_pools::{ConsumptionLedger, LedgerEntry, PoolKey, QuotaConfig, ResetWindow},
     state_journal::{AuthenticatedStateJournal, JournalRecord, JournalSpec},
-    supervise::{ChargePricing, PricingContractProvenance},
+    supervise::{ChargePricing, ChargePricingBasis, PricingContractProvenance},
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,11 @@ enum BudgetLedgerEvent {
         pool: Option<PoolKey>,
         unix_seconds: u64,
     },
+    ReservationFloor {
+        reservation_id: String,
+        tokens: usize,
+        unix_seconds: u64,
+    },
     ReservationReconciled {
         version: u32,
         reservation_id: String,
@@ -255,6 +260,7 @@ impl BudgetLedgerEvent {
     fn phase(&self) -> &'static str {
         match self {
             Self::Reservation { .. } => "reservation",
+            Self::ReservationFloor { .. } => "reservation_floor",
             Self::ReservationReconciled { .. } => "reservation_reconciled",
             Self::Consume { .. } => "consume",
             Self::PoolConsume { .. } => "pool_consume",
@@ -265,6 +271,7 @@ impl BudgetLedgerEvent {
     fn subject(&self) -> Option<&str> {
         match self {
             Self::Reservation { reservation_id, .. }
+            | Self::ReservationFloor { reservation_id, .. }
             | Self::ReservationReconciled { reservation_id, .. }
                 if journal_subject_ok(reservation_id) =>
             {
@@ -282,6 +289,7 @@ impl BudgetLedgerEvent {
     fn unix_seconds(&self) -> u64 {
         match self {
             Self::Reservation { unix_seconds, .. }
+            | Self::ReservationFloor { unix_seconds, .. }
             | Self::ReservationReconciled { unix_seconds, .. }
             | Self::Consume { unix_seconds, .. }
             | Self::PoolConsume { unix_seconds, .. }
@@ -361,9 +369,18 @@ pub enum DurableReservationRecordOutcome {
     AlreadyRecorded,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BudgetJournalCapacityError {
+    #[error("workspace rolling budget journal has insufficient record capacity for durable reservation reconciliation")]
+    Records,
+    #[error("workspace rolling budget journal has insufficient byte capacity for durable reservation reconciliation")]
+    Bytes,
+}
+
 pub struct WorkspaceBudgetLedger {
     journal: BudgetJournal,
     events: Vec<BudgetLedgerEvent>,
+    append_needs_recovery: bool,
 }
 
 impl std::fmt::Debug for WorkspaceBudgetLedger {
@@ -375,6 +392,27 @@ impl std::fmt::Debug for WorkspaceBudgetLedger {
 }
 
 impl WorkspaceBudgetLedger {
+    #[cfg(all(test, unix))]
+    pub(crate) fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn seed_history(repo: &Path, count: usize, unix_seconds: u64) -> Result<()> {
+        let mut journal = Self::open_or_create(repo)?.journal;
+        let event = BudgetLedgerEvent::Consume {
+            version: LEDGER_FORMAT_VERSION,
+            run_id: "history".into(),
+            tokens: 1,
+            cost_usd: None,
+            unix_seconds,
+        };
+        for _ in 0..count {
+            journal.append(event.phase(), event.subject(), &event)?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn settled_pricing(&self) -> Vec<&ChargePricing> {
         self.events
@@ -395,13 +433,17 @@ impl WorkspaceBudgetLedger {
         let journal = BudgetJournal::open_or_initialize(authenticator, INSTANCE_ID)
             .context("workspace rolling budget journal is corrupt or unavailable")?;
         let events = replay_events(journal.records())?;
-        let mut ledger = Self { journal, events };
+        let mut ledger = Self {
+            journal,
+            events,
+            append_needs_recovery: false,
+        };
         ledger.recover_unsettled_reservations()?;
         Ok(ledger)
     }
 
     /// Persist aggregate admission before dispatch can start. The append also
-    /// reserves bounded journal capacity for its eventual terminal event.
+    /// reserves bounded journal capacity for a stop floor and a terminal event.
     pub fn record_reservation(
         &mut self,
         reservation: DurableBudgetReservation,
@@ -414,6 +456,7 @@ impl WorkspaceBudgetLedger {
         reservation: DurableBudgetReservation,
         pricing: Option<ChargePricing>,
     ) -> Result<DurableReservationRecordOutcome> {
+        self.resync_after_failed_publish()?;
         validate_durable_reservation(&reservation)?;
         if let Some(existing) = self.reservation(&reservation.reservation_id) {
             if existing == reservation
@@ -432,7 +475,7 @@ impl WorkspaceBudgetLedger {
             .len()
             .checked_add(1)
             .context("workspace budget pending reservation count overflowed")?;
-        self.ensure_append_capacity(pending_after)?;
+        self.ensure_non_stop_append_capacity(pending_after)?;
         self.publish(BudgetLedgerEvent::Reservation {
             version: LEDGER_FORMAT_VERSION,
             pricing,
@@ -444,6 +487,64 @@ impl WorkspaceBudgetLedger {
             unix_seconds: reservation.unix_seconds,
         })?;
         Ok(DurableReservationRecordOutcome::Recorded)
+    }
+
+    /// Persist a higher observed token floor while retaining stop and terminal slots.
+    pub(crate) fn record_reservation_floor(
+        &mut self,
+        reservation_id: String,
+        tokens: usize,
+        unix_seconds: u64,
+    ) -> Result<()> {
+        self.record_reservation_floor_inner(reservation_id, tokens, unix_seconds, None)
+    }
+
+    /// Use a stop-floor slot while retaining space for the rest of the flush and settlement.
+    pub(crate) fn record_stop_reservation_floor(
+        &mut self,
+        reservation_id: String,
+        tokens: usize,
+        unix_seconds: u64,
+        remaining_other_stop_floors: usize,
+    ) -> Result<()> {
+        self.record_reservation_floor_inner(
+            reservation_id,
+            tokens,
+            unix_seconds,
+            Some(remaining_other_stop_floors),
+        )
+    }
+
+    fn record_reservation_floor_inner(
+        &mut self,
+        reservation_id: String,
+        tokens: usize,
+        unix_seconds: u64,
+        remaining_other_stop_floors: Option<usize>,
+    ) -> Result<()> {
+        self.resync_after_failed_publish()?;
+        let pending = self.unsettled_reservations();
+        let reservation = pending.get(&reservation_id).with_context(|| {
+            format!("workspace budget floor references non-pending reservation '{reservation_id}'")
+        })?;
+        if tokens <= reservation.tokens {
+            return Ok(());
+        }
+        if let Some(remaining) = remaining_other_stop_floors {
+            self.ensure_append_capacity(
+                pending
+                    .len()
+                    .checked_add(remaining)
+                    .context("workspace budget stop-floor reservation count overflowed")?,
+            )?;
+        } else {
+            self.ensure_non_stop_append_capacity(pending.len())?;
+        }
+        self.publish(BudgetLedgerEvent::ReservationFloor {
+            reservation_id,
+            tokens,
+            unix_seconds: unix_seconds.max(reservation.unix_seconds),
+        })
     }
 
     /// Atomically replace one durable reservation with conservative aggregate
@@ -469,6 +570,7 @@ impl WorkspaceBudgetLedger {
         recovered_after_process_death: bool,
         pricing: Option<ChargePricing>,
     ) -> Result<DurableReservationRecordOutcome> {
+        self.resync_after_failed_publish()?;
         validate_durable_reconciliation(&reconciliation)?;
         let reservation = self
             .reservation(&reconciliation.reservation_id)
@@ -511,6 +613,16 @@ impl WorkspaceBudgetLedger {
                 reservation.reservation_id
             );
         }
+        if let Some(floor) = self
+            .reservation_floor(&reconciliation.reservation_id)
+            .filter(|floor| reconciliation.tokens < *floor)
+        {
+            bail!(
+                "workspace budget reconciliation '{}' settles {} tokens below its persisted floor of {floor}",
+                reconciliation.reservation_id,
+                reconciliation.tokens
+            );
+        }
         let pending_after = self
             .unsettled_reservations()
             .len()
@@ -541,8 +653,17 @@ impl WorkspaceBudgetLedger {
         }
         let recovered_at = unix_now()
             .context("failed to timestamp conservative workspace budget crash recovery")?;
-        for reservation in pending {
-            let pricing = self.reservation_pricing(&reservation.reservation_id);
+        for mut reservation in pending {
+            let initial = self
+                .reservation(&reservation.reservation_id)
+                .context("workspace budget recovery lost the initial reservation")?;
+            let mut pricing = self.reservation_pricing(&reservation.reservation_id);
+            if reservation.tokens > initial.tokens {
+                reservation.cost_usd = None;
+                if let Some(pricing) = &mut pricing {
+                    pricing.basis = ChargePricingBasis::Unpriced;
+                }
+            }
             self.reconcile_reservation_inner(
                 DurableBudgetReconciliation {
                     reservation_id: reservation.reservation_id,
@@ -592,6 +713,28 @@ impl WorkspaceBudgetLedger {
         })
     }
 
+    /// Highest persisted floor for a reservation; `None` when none was recorded.
+    fn reservation_floor(&self, reservation_id: &str) -> Option<usize> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                BudgetLedgerEvent::ReservationFloor {
+                    reservation_id: event_id,
+                    tokens,
+                    ..
+                } if event_id == reservation_id => Some(*tokens),
+                _ => None,
+            })
+            .max()
+    }
+
+    pub(crate) fn pending_reservation_floor(&self, reservation_id: &str) -> Option<usize> {
+        if self.reservation_is_terminal(reservation_id) {
+            return None;
+        }
+        self.reservation_floor(reservation_id)
+    }
+
     fn reservation_terminal(&self, reservation_id: &str) -> Option<&BudgetLedgerEvent> {
         self.events.iter().find(|event| match event {
             BudgetLedgerEvent::ReservationReconciled {
@@ -602,7 +745,7 @@ impl WorkspaceBudgetLedger {
         })
     }
 
-    fn reservation_is_terminal(&self, reservation_id: &str) -> bool {
+    pub(crate) fn reservation_is_terminal(&self, reservation_id: &str) -> bool {
         self.reservation_terminal(reservation_id).is_some()
     }
 
@@ -631,6 +774,15 @@ impl WorkspaceBudgetLedger {
                         },
                     );
                 }
+                BudgetLedgerEvent::ReservationFloor {
+                    reservation_id,
+                    tokens,
+                    ..
+                } => {
+                    if let Some(reservation) = pending.get_mut(reservation_id) {
+                        reservation.tokens = reservation.tokens.max(*tokens);
+                    }
+                }
                 BudgetLedgerEvent::ReservationReconciled { reservation_id, .. } => {
                     pending.remove(reservation_id);
                 }
@@ -642,20 +794,26 @@ impl WorkspaceBudgetLedger {
         pending
     }
 
-    fn ensure_append_capacity(&self, pending_after: usize) -> Result<()> {
+    fn ensure_non_stop_append_capacity(&self, pending: usize) -> Result<()> {
+        self.ensure_append_capacity(
+            pending
+                .checked_mul(2)
+                .context("workspace budget stop-floor and terminal reservation count overflowed")?,
+        )
+    }
+
+    fn ensure_append_capacity(&self, reserved_future_records: usize) -> Result<()> {
         let records_after = self
             .journal
             .records()
             .len()
             .checked_add(1)
             .context("workspace budget journal record count overflowed")?;
-        let records_with_terminals = records_after
-            .checked_add(pending_after)
+        let records_with_reserve = records_after
+            .checked_add(reserved_future_records)
             .context("workspace budget journal terminal reservation count overflowed")?;
-        if records_with_terminals > BudgetLedgerJournalSpec::MAX_RECORDS {
-            bail!(
-                "workspace rolling budget journal has insufficient record capacity for durable reservation reconciliation"
-            );
+        if records_with_reserve > BudgetLedgerJournalSpec::MAX_RECORDS {
+            return Err(BudgetJournalCapacityError::Records.into());
         }
         let used_bytes = self
             .journal
@@ -674,7 +832,7 @@ impl WorkspaceBudgetLedger {
                     .context("workspace budget journal byte count overflowed")
             })?;
         let bounded_future_records = u64::try_from(
-            pending_after
+            reserved_future_records
                 .checked_add(1)
                 .context("workspace budget journal capacity count overflowed")?,
         )
@@ -686,9 +844,7 @@ impl WorkspaceBudgetLedger {
             .checked_add(reserved_bytes)
             .is_none_or(|total| total > BudgetLedgerJournalSpec::MAX_TOTAL_BYTES)
         {
-            bail!(
-                "workspace rolling budget journal has insufficient byte capacity for durable reservation reconciliation"
-            );
+            return Err(BudgetJournalCapacityError::Bytes.into());
         }
         Ok(())
     }
@@ -700,6 +856,7 @@ impl WorkspaceBudgetLedger {
         cost_usd: Option<f64>,
         now_unix_seconds: u64,
     ) -> Result<()> {
+        self.resync_after_failed_publish()?;
         if tokens == 0 && cost_usd.is_none() {
             return Ok(());
         }
@@ -713,7 +870,7 @@ impl WorkspaceBudgetLedger {
             cost_usd,
             unix_seconds: now_unix_seconds,
         };
-        self.ensure_append_capacity(self.unsettled_reservations().len())?;
+        self.ensure_non_stop_append_capacity(self.unsettled_reservations().len())?;
         self.publish(event)
     }
 
@@ -733,6 +890,7 @@ impl WorkspaceBudgetLedger {
         completion: CompletedPoolConsumption,
         pricing: Option<ChargePricing>,
     ) -> Result<PoolConsumptionRecordOutcome> {
+        self.resync_after_failed_publish()?;
         validate_completed_pool_consumption(&completion)?;
         for event in &self.events {
             let BudgetLedgerEvent::PoolConsume {
@@ -763,7 +921,7 @@ impl WorkspaceBudgetLedger {
                 completion.completion_id
             );
         }
-        self.ensure_append_capacity(self.unsettled_reservations().len())?;
+        self.ensure_non_stop_append_capacity(self.unsettled_reservations().len())?;
         self.publish(BudgetLedgerEvent::PoolConsume {
             version: LEDGER_FORMAT_VERSION,
             pricing,
@@ -784,6 +942,7 @@ impl WorkspaceBudgetLedger {
         window_seconds: u64,
         now_unix_seconds: u64,
     ) -> Result<()> {
+        self.resync_after_failed_publish()?;
         if window_seconds == 0 {
             bail!("rate-limit latch window must be greater than zero seconds");
         }
@@ -801,7 +960,7 @@ impl WorkspaceBudgetLedger {
             unix_seconds: now_unix_seconds,
             until_unix_seconds,
         };
-        self.ensure_append_capacity(self.unsettled_reservations().len())?;
+        self.ensure_non_stop_append_capacity(self.unsettled_reservations().len())?;
         self.publish(event)
     }
 
@@ -821,20 +980,14 @@ impl WorkspaceBudgetLedger {
         now_unix_seconds: u64,
         excluded_reservation_ids: &BTreeSet<String>,
     ) -> Result<RollingBudgetUsage> {
+        if self.append_needs_recovery {
+            bail!("workspace rolling budget journal must recover its partially published record");
+        }
         if window_seconds == 0 {
             bail!("rolling budget window must be greater than zero seconds");
         }
         let start = now_unix_seconds.saturating_sub(window_seconds);
-        let terminal_reservations = self
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                BudgetLedgerEvent::ReservationReconciled { reservation_id, .. } => {
-                    Some(reservation_id.as_str())
-                }
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
+        let pending = self.unsettled_reservations();
         let mut tokens = 0_usize;
         let mut cost_usd = 0.0_f64;
         let mut cost_complete = true;
@@ -844,24 +997,24 @@ impl WorkspaceBudgetLedger {
                 continue;
             }
             match event {
-                BudgetLedgerEvent::Reservation {
-                    reservation_id,
-                    tokens: reserved,
-                    cost_usd: estimated,
-                    ..
-                } if !terminal_reservations.contains(reservation_id.as_str())
-                    && !excluded_reservation_ids.contains(reservation_id) =>
-                {
+                BudgetLedgerEvent::Reservation { reservation_id, .. } => {
+                    if excluded_reservation_ids.contains(reservation_id) {
+                        continue;
+                    }
+                    let Some(reservation) = pending.get(reservation_id) else {
+                        continue;
+                    };
+                    // Age the pending commitment from admission, with its latest token floor.
                     tokens = tokens
-                        .checked_add(*reserved)
+                        .checked_add(reservation.tokens)
                         .context("rolling reserved token consumption overflowed")?;
-                    match estimated {
-                        Some(cost) => cost_usd = checked_cost_add(cost_usd, *cost)?,
-                        None if *reserved > 0 => cost_complete = false,
+                    match reservation.cost_usd {
+                        Some(cost) => cost_usd = checked_cost_add(cost_usd, cost)?,
+                        None if reservation.tokens > 0 => cost_complete = false,
                         None => {}
                     }
                 }
-                BudgetLedgerEvent::Reservation { .. } => {}
+                BudgetLedgerEvent::ReservationFloor { .. } => {}
                 BudgetLedgerEvent::ReservationReconciled {
                     tokens: consumed,
                     cost_usd: observed,
@@ -935,6 +1088,9 @@ impl WorkspaceBudgetLedger {
         pool: &PoolKey,
         now_unix_seconds: u64,
     ) -> Result<PoolConsumptionUsage> {
+        if self.append_needs_recovery {
+            bail!("workspace rolling budget journal must recover its partially published record");
+        }
         let window_start = pool_window_start(pool.window, now_unix_seconds)?;
         let mut tokens = 0_u64;
         let mut requests = 0_u64;
@@ -1063,10 +1219,37 @@ impl WorkspaceBudgetLedger {
     }
 
     fn publish(&mut self, event: BudgetLedgerEvent) -> Result<()> {
-        self.journal
-            .append(event.phase(), event.subject(), &event)
-            .context("failed to persist a rolling budget journal record")?;
+        let previous_len = self.events.len();
+        if let Err(error) = self.journal.append(event.phase(), event.subject(), &event) {
+            self.append_needs_recovery = true;
+            let error = error.context("failed to persist a rolling budget journal record");
+            return match self.resync_after_failed_publish() {
+                Ok(())
+                    if self.events.len() > previous_len && self.events.last() == Some(&event) =>
+                {
+                    Ok(())
+                }
+                Ok(()) => Err(error),
+                Err(recovery) => Err(error.context(format!("{recovery:#}"))),
+            };
+        }
         self.events.push(event);
+        Ok(())
+    }
+
+    pub(crate) fn has_unrecovered_append(&self) -> bool {
+        self.append_needs_recovery
+    }
+
+    pub(crate) fn resync_after_failed_publish(&mut self) -> Result<()> {
+        if self.append_needs_recovery {
+            // A numbered record can already exist even though the append failed.
+            self.journal
+                .recover_failed_append()
+                .context("failed to recover a partially published rolling budget journal")?;
+            self.events = replay_events(self.journal.records())?;
+            self.append_needs_recovery = false;
+        }
         Ok(())
     }
 }
@@ -1077,6 +1260,7 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
     let mut reservations = BTreeMap::new();
     let mut reservation_contracts = BTreeMap::new();
     let mut reservation_terminals = BTreeSet::new();
+    let mut reservation_floors = BTreeMap::<String, usize>::new();
     for record in records {
         let event = serde_json::from_value::<BudgetLedgerEvent>(record.payload.clone())
             .context("workspace rolling budget journal contains an unknown or corrupt event")?;
@@ -1123,6 +1307,31 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                     );
                 }
             }
+            BudgetLedgerEvent::ReservationFloor {
+                reservation_id,
+                tokens,
+                unix_seconds,
+            } => {
+                let reservation = reservations
+                    .get_mut(reservation_id)
+                    .filter(|_| !reservation_terminals.contains(reservation_id))
+                    .with_context(|| {
+                        format!(
+                            "workspace budget floor references non-pending reservation '{reservation_id}'"
+                        )
+                    })?;
+                if *unix_seconds < reservation.unix_seconds {
+                    bail!("workspace budget floor predates reservation '{reservation_id}'");
+                }
+                if *tokens > reservation.tokens {
+                    reservation.tokens = *tokens;
+                    reservation.cost_usd = None;
+                }
+                let floor = reservation_floors
+                    .entry(reservation_id.clone())
+                    .or_insert(0);
+                *floor = (*floor).max(*tokens);
+            }
             BudgetLedgerEvent::ReservationReconciled {
                 version,
                 reservation_id,
@@ -1164,6 +1373,15 @@ fn replay_events(records: &[JournalRecord]) -> Result<Vec<BudgetLedgerEvent>> {
                 if *unix_seconds < reservation.unix_seconds {
                     bail!(
                         "workspace budget reconciliation predates reservation '{}'",
+                        reservation_id
+                    );
+                }
+                if reservation_floors
+                    .get(reservation_id)
+                    .is_some_and(|floor| *tokens < *floor)
+                {
+                    bail!(
+                        "workspace budget reconciliation '{}' settles below its persisted floor",
                         reservation_id
                     );
                 }
@@ -1822,6 +2040,270 @@ mod tests {
         assert_eq!(pool_usage.observation_revision, reservation_id);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn settlement_recovers_after_numbered_floor_publication_sync_failure() {
+        let (_temp, repo) = repository();
+        let id = "run/session/reservation/1";
+        let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        ledger.record_reservation(reservation(id, 20, 100)).unwrap();
+
+        // Fail both the append's post-publication sync and its immediate recovery.
+        crate::state_journal::fail_next_journal_directory_syncs(2);
+        let error = ledger
+            .record_reservation_floor(id.into(), 80, 101)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("injected checkpoint journal directory sync failure"));
+        assert_eq!(journal_record_paths(&repo).len(), 2);
+        assert_eq!(ledger.events.len(), 1);
+
+        let settlement = DurableBudgetReconciliation {
+            reservation_id: id.into(),
+            tokens: 80,
+            requests: 0,
+            cost_usd: Some(0.2),
+            pool: None,
+            unix_seconds: 102,
+        };
+        assert_eq!(
+            ledger.reconcile_reservation(settlement.clone()).unwrap(),
+            DurableReservationRecordOutcome::Recorded
+        );
+        assert_eq!(
+            ledger.reconcile_reservation(settlement).unwrap(),
+            DurableReservationRecordOutcome::AlreadyRecorded
+        );
+        assert_eq!(ledger.events.len(), 3);
+        assert_eq!(journal_record_paths(&repo).len(), 3);
+        drop(ledger);
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        let usage = reopened.usage_in_window(60, 102).unwrap();
+        assert_eq!(usage.tokens, 80);
+        assert_eq!(usage.cost_usd, Some(0.2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconciliation_succeeds_when_numbered_record_is_recovered_after_sync_failure() {
+        let (_temp, repo) = repository();
+        let id = "run/session/reservation/1";
+        let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        ledger.record_reservation(reservation(id, 20, 100)).unwrap();
+        let settlement = reconciliation(id, 50, None, 101);
+
+        // The numbered reconciliation lands before the directory sync fails.
+        crate::state_journal::fail_next_journal_directory_syncs(1);
+        assert_eq!(
+            ledger.reconcile_reservation(settlement.clone()).unwrap(),
+            DurableReservationRecordOutcome::Recorded
+        );
+        assert!(ledger.unsettled_reservations().is_empty());
+        assert_eq!(journal_record_paths(&repo).len(), 2);
+        drop(ledger);
+
+        let mut reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            reopened.reconcile_reservation(settlement).unwrap(),
+            DurableReservationRecordOutcome::AlreadyRecorded
+        );
+        assert_eq!(reopened.event_count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_recovery_clears_cost_only_for_a_floor_raised_reservation() {
+        let (_temp, repo) = repository();
+        let unbumped = "run/session/reservation/unbumped";
+        let bumped = "run/session/reservation/bumped";
+        let estimate = pricing("revision-1");
+        {
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            for id in [unbumped, bumped] {
+                ledger
+                    .record_reservation_with_pricing(
+                        reservation(id, 20, 100),
+                        Some(estimate.clone()),
+                    )
+                    .unwrap();
+            }
+            ledger
+                .record_reservation_floor(bumped.into(), 80, 101)
+                .unwrap();
+        }
+
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert!(reopened.unsettled_reservations().is_empty());
+        assert!(matches!(
+            reopened.reservation_terminal(bumped),
+            Some(BudgetLedgerEvent::ReservationReconciled {
+                tokens: 80,
+                cost_usd: None,
+                pricing: Some(ChargePricing { basis: ChargePricingBasis::Unpriced, contract, .. }),
+                recovered_after_process_death: true,
+                ..
+            }) if contract == &estimate.contract
+        ));
+        assert!(matches!(
+            reopened.reservation_terminal(unbumped),
+            Some(BudgetLedgerEvent::ReservationReconciled {
+                tokens: 20,
+                cost_usd: Some(cost),
+                pricing: Some(pricing),
+                recovered_after_process_death: true,
+                ..
+            }) if *cost == 0.2 && pricing == &estimate
+        ));
+        let usage = reopened.usage_in_window(60, unix_now().unwrap()).unwrap();
+        assert_eq!(usage.tokens, 100);
+        assert_eq!(usage.cost_usd, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interleaved_reservation_floors_count_once_and_yield_to_terminals() {
+        let (_temp, repo) = repository();
+        let a = "run/session/reservation/a";
+        let b = "run/session/reservation/b";
+        {
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            ledger.record_reservation(reservation(a, 20, 100)).unwrap();
+            ledger.record_reservation(reservation(b, 10, 101)).unwrap();
+            for (id, tokens, now) in [
+                (a, 35, 102),
+                (b, 40, 103),
+                (a, 75, 104),
+                (a, 75, 105),
+                (a, 50, 106),
+            ] {
+                ledger
+                    .record_reservation_floor(id.to_string(), tokens, now)
+                    .unwrap();
+            }
+            assert_eq!(ledger.events.len(), 5);
+
+            let pending = ledger.usage_in_window(60, 106).unwrap();
+            assert_eq!(pending.tokens, 115);
+            assert_eq!(pending.cost_usd, Some(0.20 + 0.10));
+            let excluded = BTreeSet::from([a.to_string()]);
+            assert_eq!(
+                ledger
+                    .usage_in_window_excluding(60, 106, &excluded)
+                    .unwrap()
+                    .tokens,
+                40
+            );
+            let before = ledger.events.len();
+            assert!(ledger
+                .reconcile_reservation(reconciliation(a, 12, None, 107))
+                .is_err());
+            assert_eq!(ledger.events.len(), before);
+            ledger
+                .reconcile_reservation(reconciliation(a, 75, None, 107))
+                .unwrap();
+            assert_eq!(ledger.usage_in_window(60, 107).unwrap().tokens, 115);
+        }
+
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert!(matches!(
+            reopened.events.last(),
+            Some(BudgetLedgerEvent::ReservationReconciled {
+                reservation_id,
+                tokens: 40,
+                recovered_after_process_death: true,
+                ..
+            }) if reservation_id == b
+        ));
+        let recovered_at = unix_now().unwrap();
+        assert_eq!(
+            reopened
+                .usage_in_window(recovered_at, recovered_at)
+                .unwrap()
+                .tokens,
+            115
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn floor_raised_reservation_reopens_after_crash_recovery() {
+        let (_temp, repo) = repository();
+        let id = "run-crashed/session-a/reservation/floor";
+        let estimate = pricing("floor-recovery");
+        let now = unix_now().unwrap();
+        {
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            ledger
+                .record_reservation_with_pricing(reservation(id, 20, now), Some(estimate.clone()))
+                .unwrap();
+            ledger
+                .record_reservation_floor(id.to_string(), 38, now)
+                .unwrap();
+        }
+
+        for operation in [
+            "recover floor-raised reservation",
+            "replay recovered reservation",
+        ] {
+            let ledger = WorkspaceBudgetLedger::open_or_create(&repo).expect(operation);
+            assert_eq!(ledger.events.len(), 3);
+            assert!(ledger.unsettled_reservations().is_empty());
+            assert!(matches!(
+                ledger.events.last(),
+                Some(BudgetLedgerEvent::ReservationReconciled {
+                    pricing: Some(recovered_pricing),
+                    reservation_id,
+                    tokens: 38,
+                    cost_usd: None,
+                    recovered_after_process_death: true,
+                    ..
+                }) if reservation_id == id
+                    && recovered_pricing.basis == ChargePricingBasis::Unpriced
+                    && recovered_pricing.contract == estimate.contract
+            ));
+            let usage = ledger
+                .usage_in_window(DEFAULT_ROLLING_WINDOW_SECONDS, unix_now().unwrap())
+                .unwrap();
+            assert_eq!(usage.tokens, 38);
+            assert_eq!(usage.cost_usd, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_rejects_reconciliation_below_persisted_floor() {
+        let (_temp, repo) = repository();
+        let id = "run/session/reservation/floor";
+        {
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            ledger.record_reservation(reservation(id, 20, 100)).unwrap();
+            ledger
+                .record_reservation_floor(id.to_string(), 50, 101)
+                .unwrap();
+            // Bypass the application write guard to persist an invalid terminal.
+            ledger
+                .publish(BudgetLedgerEvent::ReservationReconciled {
+                    version: LEDGER_FORMAT_VERSION,
+                    pricing: None,
+                    reservation_id: id.to_string(),
+                    tokens: 12,
+                    requests: 0,
+                    cost_usd: Some(0.12),
+                    pool: None,
+                    unix_seconds: 102,
+                    recovered_after_process_death: false,
+                })
+                .unwrap();
+        }
+
+        let error = WorkspaceBudgetLedger::open_or_create(&repo)
+            .err()
+            .expect("replay must reject a terminal below the persisted floor");
+        assert!(
+            format!("{error:#}").contains("settles below its persisted floor"),
+            "unexpected error: {error:#}"
+        );
+    }
+
     #[test]
     fn unresolved_reservation_recovers_conservatively_and_ages_out() {
         let (_temp, repo) = repository();
@@ -2011,6 +2493,74 @@ mod tests {
             .expect_err("terminal capacity must be reserved")
             .to_string()
             .contains("insufficient record capacity"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_reservation_preserves_stop_floor_and_terminal_capacity() {
+        let limit = BudgetLedgerJournalSpec::MAX_RECORDS;
+        let now = unix_now().unwrap();
+        let history = BudgetLedgerEvent::Consume {
+            version: LEDGER_FORMAT_VERSION,
+            run_id: "history".into(),
+            tokens: 1,
+            cost_usd: None,
+            unix_seconds: now,
+        };
+        for padding in [1, 0] {
+            let (_temp, repo) = repository();
+            let existing = limit - 3 + padding;
+            {
+                let mut journal = raw_journal(&repo);
+                for _ in 0..existing {
+                    journal
+                        .append(history.phase(), history.subject(), &history)
+                        .unwrap();
+                }
+            }
+
+            let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            let id = "last/reservation/1";
+            let admission = ledger.record_reservation(reservation(id, 20, now));
+            if padding == 1 {
+                assert!(admission.unwrap_err().is::<BudgetJournalCapacityError>());
+                assert_eq!(ledger.event_count(), limit - 2);
+                continue;
+            }
+
+            assert_eq!(
+                admission.unwrap(),
+                DurableReservationRecordOutcome::Recorded
+            );
+            assert_eq!(ledger.event_count(), limit - 2);
+            assert!(ledger
+                .record_reservation_floor(id.into(), 40, now)
+                .unwrap_err()
+                .is::<BudgetJournalCapacityError>());
+            ledger
+                .record_stop_reservation_floor(id.into(), 40, now, 0)
+                .unwrap();
+            assert_eq!(ledger.event_count(), limit - 1);
+            drop(ledger);
+
+            let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            assert_eq!(recovered.event_count(), limit);
+            assert!(recovered.unsettled_reservations().is_empty());
+            assert_eq!(
+                recovered
+                    .usage_in_window(DEFAULT_ROLLING_WINDOW_SECONDS, unix_now().unwrap())
+                    .unwrap()
+                    .tokens,
+                existing + 40
+            );
+            drop(recovered);
+            assert_eq!(
+                WorkspaceBudgetLedger::open_or_create(&repo)
+                    .unwrap()
+                    .event_count(),
+                limit
+            );
+        }
     }
 
     #[test]

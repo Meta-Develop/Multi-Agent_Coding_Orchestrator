@@ -1131,10 +1131,12 @@ fn write_attempt_evidence(
 pub(super) fn record_parent_auditor_retry(
     artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
     original: &AttemptOutcomeEvidence,
+    failure_class: Option<FailureClass>,
 ) -> Result<()> {
     let mut rejected = original.clone();
     rejected.parent_result = Some(OutcomeResult::Rejected);
     rejected.parent_cause = Some(PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE.to_string());
+    rejected.failure_class = failure_class;
     write_attempt_evidence(artifacts, &rejected)
 }
 
@@ -2490,6 +2492,32 @@ mod tests {
             outcome_record_from_this_run_attempt(&evidence).is_none(),
             "cost-only or incomplete numeric rows must not invent quality"
         );
+    }
+
+    #[test]
+    fn unknown_parent_rejections_round_trip_as_authenticated_outcomes() -> Result<()> {
+        let original = unset_terminal_parent_result(fixture());
+        let terminal = apply_parent_terminal_assignment_result(
+            &original,
+            OutcomeResult::Rejected,
+            Some(FailureClass::Unknown),
+        )?;
+        let retry = AttemptOutcomeEvidence {
+            parent_result: Some(OutcomeResult::Rejected),
+            parent_cause: Some(PARENT_AUDITOR_AUTHORIZED_RETRY_CAUSE.to_string()),
+            failure_class: Some(FailureClass::Unknown),
+            ..original
+        };
+        for stamped in [terminal, retry] {
+            let decoded: AttemptOutcomeEvidence =
+                serde_json::from_slice(&serde_json::to_vec(&stamped)?)?;
+            assert!(parent_result_is_live_authenticated_stamp(&decoded));
+            let projected =
+                outcome_record_from_this_run_attempt(&decoded).context("numeric outcome")?;
+            assert_eq!(projected.result, OutcomeResult::Rejected);
+            assert_eq!(projected.failure_class, Some(FailureClass::Unknown));
+        }
+        Ok(())
     }
 
     #[test]
@@ -3916,7 +3944,7 @@ mod tests {
             &BTreeMap::new(),
         );
         persist_worker_attempt_review_cost(&artifacts, &review_binding, &mut recorded)?;
-        record_parent_auditor_retry(&artifacts, &recorded)?;
+        record_parent_auditor_retry(&artifacts, &recorded, Some(FailureClass::Unknown))?;
         let stored: AttemptOutcomeEvidence = serde_json::from_slice(&std::fs::read(
             repo.join(RunArtifactFamily::Supervise.run_root())
                 .join(run_id.as_str())
@@ -3928,6 +3956,8 @@ mod tests {
             recorded.costs.execution_cost_microunits
         );
         assert_eq!(stored.costs.review_cost_microunits, Some(9));
+        assert_eq!(stored.parent_result, Some(OutcomeResult::Rejected));
+        assert_eq!(stored.failure_class, Some(FailureClass::Unknown));
         assert_eq!(
             stored.parent_cause.as_deref(),
             Some("parent_auditor_authorized_retry")

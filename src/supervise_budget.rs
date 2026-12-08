@@ -9,8 +9,8 @@ use crate::{
     artifacts::state_auth::random_identifier,
     budget_ledger::{
         current_rolling_binding, provider_error_is_rate_limited, unix_now,
-        CompletedPoolConsumption, DurableBudgetReconciliation, DurableBudgetReservation,
-        RollingBudgetQuota, WorkspaceBudgetLedger,
+        BudgetJournalCapacityError, CompletedPoolConsumption, DurableBudgetReconciliation,
+        DurableBudgetReservation, RollingBudgetQuota, RollingBudgetUsage, WorkspaceBudgetLedger,
     },
     llm::ProviderError,
     optimizer::quota_pools::{ConsumptionLedger, PoolKey, QuotaConfig},
@@ -648,6 +648,42 @@ pub(super) struct RunBudgetLedger {
     rolling: Option<Arc<Mutex<AttachedRollingBudget>>>,
 }
 
+/// Parent-owned stop signal for an active dispatch.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveBudgetStopHandle {
+    ledger: RunBudgetLedger,
+    reservation: BudgetReservationId,
+}
+
+impl PartialEq for LiveBudgetStopHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ledger.inner, &other.ledger.inner)
+            && self.reservation == other.reservation
+    }
+}
+impl Eq for LiveBudgetStopHandle {}
+
+impl LiveBudgetStopHandle {
+    pub(crate) fn stopped(&self) -> bool {
+        self.ledger.reservation_stopped(self.reservation)
+    }
+
+    pub(crate) fn record_observed(&self, observed_tokens: u64) {
+        if let Ok(mut state) = self.ledger.lock_state() {
+            if !state.active.contains_key(&self.reservation) {
+                return;
+            }
+            let previous = state.record_live_observed(self.reservation, observed_tokens);
+            self.ledger.persist_live_observation(
+                &mut state,
+                self.reservation,
+                previous,
+                LiveObservationScope::Pointwise,
+            );
+        }
+    }
+}
+
 /// Parent-owned live grant. It cannot be supplied by a plan or child artifact.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveTokenGrant {
@@ -678,17 +714,93 @@ impl LiveTokenGrant {
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.ledger.lock_state().map_or(true, |state| {
-            state.force_stop || !state.active.contains_key(&self.reservation)
+        self.ledger.reservation_stopped(self.reservation)
+    }
+
+    pub(crate) fn locally_exhausted(&self) -> bool {
+        self.ledger.lock_state().is_ok_and(|state| {
+            !state.force_stop && state.exhausted_grants.contains(&self.reservation)
         })
     }
+
+    pub(crate) fn stop_handle(&self) -> LiveBudgetStopHandle {
+        LiveBudgetStopHandle {
+            ledger: self.ledger.clone(),
+            reservation: self.reservation,
+        }
+    }
+
+    pub(crate) fn record_observed(&self, observed_tokens: u64) {
+        self.stop_handle().record_observed(observed_tokens);
+    }
+
+    #[cfg(test)]
     pub(crate) fn exhaust(&self) {
+        self.mark_exhausted(None);
+    }
+
+    pub(crate) fn exhaust_with_observed(&self, observed_tokens: u64) {
+        self.mark_exhausted(Some(observed_tokens));
+    }
+
+    fn mark_exhausted(&self, observed_tokens: Option<u64>) {
         if let Ok(mut state) = self.ledger.lock_state() {
-            state.force_stop = true;
-            let reason = if state.live_limits.contains_key(&self.reservation) {
+            if !state.active.contains_key(&self.reservation) {
+                return;
+            }
+            let (observation, simulated_tokens) = if let Some(tokens) = observed_tokens {
+                let previous = state.record_live_observed(self.reservation, tokens);
+                let first_exhaustion = state.observed_exhausted_grants.insert(self.reservation);
+                (Some((previous, first_exhaustion)), 0)
+            } else {
+                // Test-only exhaustion simulates reaching the grant for the stop decision.
+                let observed = state
+                    .live_observed_tokens
+                    .get(&self.reservation)
+                    .copied()
+                    .unwrap_or(0);
+                let simulated = state
+                    .held_tokens(&self.reservation)
+                    .saturating_sub(observed);
+                (None, simulated)
+            };
+            let projected_consumed = state
+                .projected_consumed_tokens()
+                .saturating_add(simulated_tokens);
+            let hard_ceiling_reached = self
+                .ledger
+                .limits
+                .hard_tokens
+                .is_some_and(|hard| projected_consumed >= hard);
+            let can_stop_locally = state.can_stop_grant_locally(
+                self.ledger.limits,
+                self.reservation,
+                simulated_tokens,
+            );
+            if let Some((previous, first_exhaustion)) = observation {
+                let scope = if !can_stop_locally {
+                    LiveObservationScope::RunExhaustion
+                } else if first_exhaustion {
+                    LiveObservationScope::LocalExhaustion
+                } else {
+                    LiveObservationScope::Pointwise
+                };
+                self.ledger
+                    .persist_live_observation(&mut state, self.reservation, previous, scope);
+                if !state.active.contains_key(&self.reservation) {
+                    return;
+                }
+            }
+            let reason = if can_stop_locally {
+                state.exhausted_grants.insert(self.reservation);
                 BudgetReason::LiveTokenGrantExhausted
             } else {
-                BudgetReason::HardTokenCeilingReached
+                state.force_stop = true;
+                if hard_ceiling_reached || !state.live_limits.contains_key(&self.reservation) {
+                    BudgetReason::HardTokenCeilingReached
+                } else {
+                    BudgetReason::LiveTokenGrantExhausted
+                }
             };
             state.persistent_reasons.insert(reason);
             self.ledger.changed.notify_all();
@@ -696,9 +808,18 @@ impl LiveTokenGrant {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LiveObservationScope {
+    Pointwise,
+    LocalExhaustion,
+    RunExhaustion,
+}
+
 #[derive(Debug)]
 struct AttachedRollingBudget {
     ledger: WorkspaceBudgetLedger,
+    uncertain_stop_floor: Option<(BudgetReservationId, usize)>,
+    uncertain_settlements: BTreeMap<BudgetReservationId, UncertainRollingSettlement>,
     quota: Option<RollingBudgetQuota>,
     repo: PathBuf,
     run_id: String,
@@ -715,6 +836,29 @@ pub(super) struct UnboundWorkerSettlement {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct PlannedBudgetDispatch {
+    pub(super) owner: String,
+    pub(super) task_id: String,
+    pub(super) role: AgentRole,
+    pub(super) estimate_tokens: usize,
+}
+
+impl PlannedBudgetDispatch {
+    fn is_direct_worker(&self) -> bool {
+        self.role == AgentRole::Worker && self.owner == self.task_id
+    }
+
+    fn matches(&self, role: AgentRole, task_id: &str, parent: Option<&str>) -> bool {
+        self.role == role
+            && self.task_id == task_id
+            && (role == AgentRole::ChildOrchestrator
+                || (role == AgentRole::Researcher && self.owner == task_id)
+                || self.is_direct_worker()
+                || parent == Some(self.owner.as_str()))
+    }
+}
+
+#[derive(Debug, Clone)]
 struct LedgerState {
     charges: Vec<BudgetChargeReport>,
     dispatch_bindings: BTreeMap<BudgetReservationId, BudgetDispatchBinding>,
@@ -722,8 +866,22 @@ struct LedgerState {
     unbound_worker_settlements: BTreeSet<UnboundWorkerSettlement>,
     next_reservation_id: u64,
     active: BTreeMap<BudgetReservationId, BudgetReservation>,
+    planned_dispatches: Vec<PlannedBudgetDispatch>,
+    active_planned_dispatches: BTreeMap<BudgetReservationId, PlannedBudgetDispatch>,
+    retired_dispatch_owners: BTreeSet<String>,
+    concurrent_dispatch_owners: BTreeSet<String>,
+    // Keep each task's estimate and the reservation ID assigned at admission.
+    // Settled IDs stay until batch end so they never count as pending again.
+    concurrent_worker_batches:
+        BTreeMap<String, BTreeMap<String, (usize, Option<BudgetReservationId>)>>,
     live_grants: BTreeMap<BudgetReservationId, usize>,
+    live_observed_tokens: BTreeMap<BudgetReservationId, usize>,
+    persisted_rolling_floors: BTreeMap<BudgetReservationId, usize>,
+    stop_floor_persisted: BTreeSet<BudgetReservationId>,
     live_limits: BTreeMap<BudgetReservationId, usize>,
+    partitioned_grants: BTreeSet<BudgetReservationId>,
+    exhausted_grants: BTreeSet<BudgetReservationId>,
+    observed_exhausted_grants: BTreeSet<BudgetReservationId>,
     consumed_tokens: usize,
     consumed_cost_usd: f64,
     reserved_tokens: usize,
@@ -736,6 +894,110 @@ struct LedgerState {
     roles: BTreeMap<AgentRole, RoleState>,
 }
 
+impl LedgerState {
+    fn can_stop_grant_locally(
+        &self,
+        limits: RunBudgetLimits,
+        reservation: BudgetReservationId,
+        simulated_tokens: usize,
+    ) -> bool {
+        // A capped Worker may have bound before any of its siblings reserved.
+        let partitioned = self.partitioned_grants.contains(&reservation);
+        let has_active_sibling = self.active.len() > 1;
+        let projected_consumed = self
+            .projected_consumed_tokens()
+            .saturating_add(simulated_tokens);
+        let observed_reserved = self
+            .live_observed_tokens
+            .keys()
+            .filter(|&&id| id != reservation)
+            .fold(self.held_tokens(&reservation), |total, id| {
+                total.saturating_add(self.held_tokens(id))
+            });
+        let other_reserved = self.reserved_tokens.saturating_sub(observed_reserved);
+        limits.hard_tokens.map_or(partitioned, |hard| {
+            let remaining = hard.saturating_sub(projected_consumed);
+            let has_headroom = projected_consumed.saturating_add(other_reserved) < hard;
+            let has_unstarted_batch_worker = self
+                .concurrent_worker_batches
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|(_, started)| started.is_none());
+            let capped_with_sibling = self.live_limits.contains_key(&reservation)
+                && (has_active_sibling
+                    || has_unstarted_batch_worker
+                    || self
+                        .planned_dispatches
+                        .iter()
+                        .any(|dispatch| self.protects_coordinator_headroom(dispatch)));
+            remaining > 0
+                && (has_active_sibling || has_headroom)
+                && (partitioned || capped_with_sibling)
+        })
+    }
+
+    fn record_live_observed(&mut self, id: BudgetReservationId, observed_tokens: u64) -> usize {
+        let observed = usize::try_from(observed_tokens).unwrap_or(usize::MAX);
+        let entry = self.live_observed_tokens.entry(id).or_insert(0);
+        let previous = *entry;
+        *entry = previous.max(observed);
+        previous
+    }
+
+    fn rolling_floor(&self, id: BudgetReservationId) -> usize {
+        self.active[&id]
+            .tokens
+            .max(self.persisted_rolling_floors.get(&id).copied().unwrap_or(0))
+    }
+
+    fn active_live_observed_tokens(&self) -> usize {
+        self.live_observed_tokens
+            .values()
+            .fold(0usize, |total, &tokens| total.saturating_add(tokens))
+    }
+
+    fn projected_consumed_tokens(&self) -> usize {
+        self.consumed_tokens
+            .saturating_add(self.active_live_observed_tokens())
+    }
+
+    fn held_tokens(&self, id: &BudgetReservationId) -> usize {
+        // A bound grant holds its full allowance, including the admission estimate.
+        self.live_grants.get(id).copied().unwrap_or_else(|| {
+            self.active
+                .get(id)
+                .map_or(0, |reservation| reservation.tokens)
+        })
+    }
+
+    fn live_observed_overage(&self) -> usize {
+        self.live_observed_tokens
+            .iter()
+            .fold(0usize, |total, (id, &observed)| {
+                total.saturating_add(observed.saturating_sub(self.held_tokens(id)))
+            })
+    }
+
+    fn active_committed_tokens(&self) -> Result<usize> {
+        self.reserved_tokens
+            .checked_add(self.live_observed_overage())
+            .ok_or(BudgetError::TokenOverflow)
+    }
+
+    fn committed_tokens(&self) -> Result<usize> {
+        let reserved_and_consumed = self
+            .consumed_tokens
+            .checked_add(self.reserved_tokens)
+            .ok_or(BudgetError::TokenOverflow)?;
+        Ok(reserved_and_consumed.saturating_add(self.live_observed_overage()))
+    }
+
+    fn protects_coordinator_headroom(&self, dispatch: &PlannedBudgetDispatch) -> bool {
+        self.concurrent_dispatch_owners.len() > 1
+            && self.concurrent_dispatch_owners.contains(&dispatch.owner)
+    }
+}
+
 impl Default for LedgerState {
     fn default() -> Self {
         Self {
@@ -745,8 +1007,19 @@ impl Default for LedgerState {
             unbound_worker_settlements: BTreeSet::new(),
             next_reservation_id: 1,
             active: BTreeMap::new(),
+            planned_dispatches: Vec::new(),
+            active_planned_dispatches: BTreeMap::new(),
+            retired_dispatch_owners: BTreeSet::new(),
+            concurrent_dispatch_owners: BTreeSet::new(),
+            concurrent_worker_batches: BTreeMap::new(),
             live_grants: BTreeMap::new(),
+            live_observed_tokens: BTreeMap::new(),
+            persisted_rolling_floors: BTreeMap::new(),
+            stop_floor_persisted: BTreeSet::new(),
             live_limits: BTreeMap::new(),
+            partitioned_grants: BTreeSet::new(),
+            exhausted_grants: BTreeSet::new(),
+            observed_exhausted_grants: BTreeSet::new(),
             consumed_tokens: 0,
             consumed_cost_usd: 0.0,
             reserved_tokens: 0,
@@ -788,7 +1061,7 @@ impl Default for RoleState {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ReconciliationCharge {
     tokens: usize,
     cost_usd: f64,
@@ -796,6 +1069,61 @@ struct ReconciliationCharge {
     cost_complete: bool,
     reason: Option<BudgetReason>,
     stop_for_uncertainty: bool,
+}
+
+#[derive(Debug)]
+enum UncertainRollingSettlement {
+    Reconcile {
+        charge: ReconciliationCharge,
+        report: BudgetChargeReport,
+    },
+    Release,
+}
+
+impl UncertainRollingSettlement {
+    fn apply(
+        &self,
+        state: &mut LedgerState,
+        id: BudgetReservationId,
+        limits: RunBudgetLimits,
+    ) -> Result<()> {
+        let reservation = remove_reservation(state, id)?;
+        let dispatch = state.active_planned_dispatches.remove(&id);
+        match self {
+            Self::Reconcile { charge, report } => {
+                apply_charge(state, reservation.role, charge, limits)?;
+                if let Some(binding) = state.dispatch_bindings.get_mut(&id) {
+                    binding.state = BudgetDispatchState::Settled;
+                    binding.charged_tokens = Some(charge.tokens);
+                    binding.usage_complete = Some(charge.usage_complete);
+                }
+                state.charges.push(report.clone());
+            }
+            Self::Release => {
+                if let Some(dispatch) = dispatch {
+                    if !state.retired_dispatch_owners.contains(&dispatch.owner) {
+                        state.planned_dispatches.push(dispatch);
+                    }
+                }
+                if let Some((_, started)) = state
+                    .concurrent_worker_batches
+                    .values_mut()
+                    .flat_map(BTreeMap::values_mut)
+                    .find(|(_, started)| *started == Some(id))
+                {
+                    *started = None;
+                }
+                if state.durable_dispatches.contains(&id) {
+                    if let Some(binding) = state.dispatch_bindings.get_mut(&id) {
+                        binding.state = BudgetDispatchState::NotStarted;
+                    }
+                } else {
+                    state.dispatch_bindings.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn rolling_binding_matches_supervisor_run(binding_run_id: &str, supervisor_run_id: &str) -> bool {
@@ -876,16 +1204,21 @@ impl RunBudgetLedger {
             WorkspaceBudgetLedger::open_or_create(&binding.repo).map_err(rolling_ledger_error)?;
         let attached = AttachedRollingBudget {
             ledger,
+            uncertain_stop_floor: None,
+            uncertain_settlements: BTreeMap::new(),
             quota: Some(binding.quota),
             repo: binding.repo,
             run_id: binding.run_id,
             quota_pools: BTreeMap::new(),
         };
         let now = unix_now().map_err(rolling_ledger_error)?;
-        if let Some(reasons) = attached.admission_block_reasons(now)? {
+        {
             let mut state = self.lock_state()?;
-            state.force_stop = true;
-            state.persistent_reasons.extend(reasons);
+            let reasons = attached.active_stop_reasons(now, &state, &self.session_id)?;
+            if !reasons.is_empty() {
+                state.force_stop = true;
+                state.persistent_reasons.extend(reasons);
+            }
         }
         self.rolling = Some(Arc::new(Mutex::new(attached)));
         Ok(())
@@ -935,6 +1268,8 @@ impl RunBudgetLedger {
         let ledger = WorkspaceBudgetLedger::open_or_create(repo).map_err(rolling_ledger_error)?;
         self.rolling = Some(Arc::new(Mutex::new(AttachedRollingBudget {
             ledger,
+            uncertain_stop_floor: None,
+            uncertain_settlements: BTreeMap::new(),
             quota: None,
             repo: repo.to_path_buf(),
             run_id: run_id.to_string(),
@@ -963,7 +1298,82 @@ impl RunBudgetLedger {
     pub(super) fn reserve(&self, request: BudgetReservationRequest) -> Result<BudgetAdmission> {
         validate_reservation_request(&request)?;
         let mut state = self.lock_state()?;
-        self.reserve_locked(&mut state, request)
+        self.reserve_locked(&mut state, request, None)
+    }
+
+    pub(super) fn configure_planned_dispatches(
+        &self,
+        mut dispatches: Vec<PlannedBudgetDispatch>,
+    ) -> Result<()> {
+        let mut state = self.lock_state()?;
+        if self.limits.hard_tokens.is_none()
+            || state.next_reservation_id != 1
+            || !state.planned_dispatches.is_empty()
+            || dispatches
+                .iter()
+                .any(|dispatch| dispatch.estimate_tokens == 0)
+        {
+            return Err(BudgetError::InconsistentState);
+        }
+        dispatches.retain(|dispatch| !state.retired_dispatch_owners.contains(&dispatch.owner));
+        state.planned_dispatches = dispatches;
+        Ok(())
+    }
+
+    pub(super) fn has_planned_dispatches(&self) -> Result<bool> {
+        let state = self.lock_state()?;
+        Ok(!state.planned_dispatches.is_empty()
+            || !state.active_planned_dispatches.is_empty()
+            || !state.concurrent_dispatch_owners.is_empty())
+    }
+
+    pub(super) fn protect_concurrent_dispatch_owners(
+        &self,
+        owners: impl Iterator<Item = String>,
+    ) -> Result<()> {
+        let mut state = self.lock_state()?;
+        state.concurrent_dispatch_owners = owners
+            .filter(|owner| !state.retired_dispatch_owners.contains(owner))
+            .collect();
+        Ok(())
+    }
+
+    pub(super) fn retire_planned_dispatch_owner(&self, owner: &str) -> Result<()> {
+        let mut state = self.lock_state()?;
+        state.retired_dispatch_owners.insert(owner.to_owned());
+        state
+            .planned_dispatches
+            .retain(|dispatch| dispatch.owner != owner);
+        state.concurrent_dispatch_owners.remove(owner);
+        state.concurrent_worker_batches.remove(owner);
+        Ok(())
+    }
+
+    pub(super) fn set_concurrent_worker_batch<'a>(
+        &self,
+        owner: &str,
+        workers: impl Iterator<Item = (&'a str, usize)>,
+    ) -> Result<()> {
+        let mut state = self.lock_state()?;
+        if state.retired_dispatch_owners.contains(owner) {
+            return Ok(());
+        }
+        let workers = workers
+            .map(|(task, estimate_tokens)| (task.to_owned(), (estimate_tokens, None)))
+            .collect::<BTreeMap<_, _>>();
+        if workers.is_empty() {
+            state.concurrent_worker_batches.remove(owner);
+        } else {
+            state
+                .concurrent_worker_batches
+                .insert(owner.to_owned(), workers);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_concurrent_worker_batches(&self) -> Result<bool> {
+        Ok(!self.lock_state()?.concurrent_worker_batches.is_empty())
     }
 
     /// Only live execution grants justify waiting. Original estimates, cost ceilings,
@@ -976,13 +1386,23 @@ impl RunBudgetLedger {
         &self,
         request: BudgetReservationRequest,
         timeout: Duration,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<BudgetAdmission> {
+        self.reserve_dispatch_waiting_for_live_grants(request, None, timeout, cancelled)
+    }
+
+    pub(super) fn reserve_dispatch_waiting_for_live_grants(
+        &self,
+        request: BudgetReservationRequest,
+        identity: Option<(&str, Option<&str>)>,
+        timeout: Duration,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<BudgetAdmission> {
         validate_reservation_request(&request)?;
         let started = Instant::now();
         let mut state = self.lock_state()?;
         if !self.request_waits_for_live_grants(&state, &request)? {
-            return self.reserve_locked(&mut state, request);
+            return self.reserve_locked(&mut state, request, identity);
         }
         loop {
             // Once waiting starts, cancellation wins even if a concurrent
@@ -991,7 +1411,7 @@ impl RunBudgetLedger {
                 return Err(BudgetError::AdmissionCancelled);
             }
             if !self.request_waits_for_live_grants(&state, &request)? {
-                return self.reserve_locked(&mut state, request);
+                return self.reserve_locked(&mut state, request, identity);
             }
             let remaining = timeout
                 .checked_sub(started.elapsed())
@@ -1013,9 +1433,8 @@ impl RunBudgetLedger {
         let fits = |state: &LedgerState| -> Result<bool> {
             let report = self.report_for_state(state)?;
             let projected = state
-                .consumed_tokens
-                .checked_add(state.reserved_tokens)
-                .and_then(|tokens| tokens.checked_add(request.tokens))
+                .committed_tokens()?
+                .checked_add(request.tokens)
                 .ok_or(BudgetError::TokenOverflow)?;
             let cost_fits = match (self.limits.hard_cost_usd, request.cost_usd) {
                 (Some(limit), Some(cost)) => !cost_exceeds(
@@ -1049,7 +1468,9 @@ impl RunBudgetLedger {
         &self,
         state: &mut LedgerState,
         request: BudgetReservationRequest,
+        identity: Option<(&str, Option<&str>)>,
     ) -> Result<BudgetAdmission> {
+        self.recover_rolling_budget(state)?;
         let current_report = self.report_for_state(state)?;
         if !current_report.new_dispatch_allowed {
             return Ok(BudgetAdmission::Refused {
@@ -1070,10 +1491,7 @@ impl RunBudgetLedger {
             });
         }
 
-        let committed_tokens = state
-            .consumed_tokens
-            .checked_add(state.reserved_tokens)
-            .ok_or(BudgetError::TokenOverflow)?;
+        let committed_tokens = state.committed_tokens()?;
         let projected_tokens = committed_tokens
             .checked_add(request.tokens)
             .ok_or(BudgetError::TokenOverflow)?;
@@ -1126,6 +1544,21 @@ impl RunBudgetLedger {
 
         if let Some(refusal) = self.rolling_admission_refusal(state, &request)? {
             let mut next = state.clone();
+            let latch_stop = if !state.active.is_empty()
+                && matches!(
+                    refusal,
+                    BudgetAdmissionRefusal::HardTokenCeiling { .. }
+                        | BudgetAdmissionRefusal::HardCostCeiling { .. }
+                ) {
+                let rolling = self.lock_rolling()?.ok_or(BudgetError::InconsistentState)?;
+                let now = unix_now().map_err(rolling_ledger_error)?;
+                let reasons = rolling.active_stop_reasons(now, state, &self.session_id)?;
+                let latch_stop = !reasons.is_empty();
+                next.persistent_reasons.extend(reasons);
+                latch_stop
+            } else {
+                true
+            };
             next.force_stop = true;
             match &refusal {
                 BudgetAdmissionRefusal::HardTokenCeiling { .. } => {
@@ -1142,8 +1575,10 @@ impl RunBudgetLedger {
                 BudgetAdmissionRefusal::NewDispatchStopped => {}
             }
             let report = self.report_for_state(&next)?;
-            *state = next;
-            self.changed.notify_all();
+            if latch_stop {
+                *state = next;
+                self.changed.notify_all();
+            }
             return Ok(BudgetAdmission::Refused { refusal, report });
         }
 
@@ -1160,6 +1595,27 @@ impl RunBudgetLedger {
         };
         let mut next = state.clone();
         next.next_reservation_id = next_id;
+        if let Some((task_id, parent)) = identity {
+            if let Some(index) = next
+                .planned_dispatches
+                .iter()
+                .position(|dispatch| dispatch.matches(request.role, task_id, parent))
+            {
+                let dispatch = next.planned_dispatches.swap_remove(index);
+                if dispatch.estimate_tokens != reservation.tokens {
+                    return Err(BudgetError::InconsistentState);
+                }
+                next.active_planned_dispatches.insert(id, dispatch);
+            }
+            if request.role == AgentRole::Worker {
+                if let Some((_, started)) = parent
+                    .and_then(|owner| next.concurrent_worker_batches.get_mut(owner))
+                    .and_then(|batch| batch.get_mut(task_id))
+                {
+                    *started = Some(id);
+                }
+            }
+        }
         add_reservation(&mut next, reservation.clone())?;
         let report = self.report_for_state(&next)?;
         self.persist_rolling_reservation(&reservation)?;
@@ -1176,10 +1632,36 @@ impl RunBudgetLedger {
         self.lock_state().map_or(true, |state| state.force_stop)
     }
 
+    fn reservation_stopped(&self, id: BudgetReservationId) -> bool {
+        self.lock_state().map_or(true, |state| {
+            state.force_stop
+                || state.exhausted_grants.contains(&id)
+                || !state.active.contains_key(&id)
+        })
+    }
+
+    pub(crate) fn live_cost_stop_handle(
+        &self,
+        id: BudgetReservationId,
+    ) -> Option<LiveBudgetStopHandle> {
+        if !self.limits.has_any_ceiling() && self.rolling.is_none() {
+            return None;
+        }
+        if self
+            .lock_state()
+            .is_ok_and(|state| state.live_grants.contains_key(&id))
+        {
+            return None;
+        }
+        Some(LiveBudgetStopHandle {
+            ledger: self.clone(),
+            reservation: id,
+        })
+    }
+
     /// Admission estimates are not execution caps. Allocate the uncommitted hard
-    /// balance equally across pending reservations, in addition to their estimates.
-    /// Issued grants are immutable and disjoint. A lone child gets the full balance;
-    /// later admissions wait/refuse while that balance is held, never overlap it.
+    /// balance across pending reservations, with headroom for concurrently
+    /// schedulable coordinators. Issued grants are immutable and disjoint.
     pub(crate) fn live_token_grant(
         &self,
         id: BudgetReservationId,
@@ -1229,24 +1711,100 @@ impl RunBudgetLedger {
             }
             *tokens
         } else {
-            let committed = state
-                .consumed_tokens
-                .checked_add(state.reserved_tokens)
-                .ok_or(BudgetError::TokenOverflow)?;
-            let available = hard
-                .checked_sub(committed)
-                .ok_or(BudgetError::InconsistentState)?;
-            let pending = state
+            let available = hard.saturating_sub(state.committed_tokens()?);
+            let unpartitioned_pending = state
                 .active
                 .len()
                 .checked_sub(state.live_grants.len())
                 .filter(|count| *count > 0)
                 .ok_or(BudgetError::InconsistentState)?;
+            let mut pending = unpartitioned_pending;
+            let mut headroom = 0usize;
+            let mut direct_worker_headroom = 0usize;
+            if state.concurrent_dispatch_owners.len() > 1
+                || !state.concurrent_worker_batches.is_empty()
+            {
+                // Retain the admission estimates for Workers, continuations and
+                // reviews in these subtrees. Only actual pending reservations
+                // and unstarted concurrent turns share the extra balance.
+                let mut unrepresented_owners = BTreeSet::new();
+                if state.concurrent_dispatch_owners.len() > 1 {
+                    unrepresented_owners.clone_from(&state.concurrent_dispatch_owners);
+                }
+                for dispatch in state.active_planned_dispatches.values() {
+                    unrepresented_owners.remove(&dispatch.owner);
+                }
+                let mut planned_batch_workers = BTreeSet::new();
+                for dispatch in &state.planned_dispatches {
+                    let pending_batch_worker = dispatch.role == AgentRole::Worker
+                        && state
+                            .concurrent_worker_batches
+                            .get(&dispatch.owner)
+                            .and_then(|batch| batch.get(&dispatch.task_id))
+                            .is_some_and(|(_, started)| started.is_none());
+                    if state.protects_coordinator_headroom(dispatch) && dispatch.is_direct_worker()
+                    {
+                        direct_worker_headroom = direct_worker_headroom
+                            .checked_add(dispatch.estimate_tokens)
+                            .ok_or(BudgetError::TokenOverflow)?;
+                    } else if pending_batch_worker || state.protects_coordinator_headroom(dispatch)
+                    {
+                        headroom = headroom
+                            .checked_add(dispatch.estimate_tokens)
+                            .ok_or(BudgetError::TokenOverflow)?;
+                    }
+                    if pending_batch_worker {
+                        // The first pending Worker represents its owner if
+                        // that subtree has no admitted dispatch yet.
+                        unrepresented_owners.remove(&dispatch.owner);
+                        pending = pending.checked_add(1).ok_or(BudgetError::TokenOverflow)?;
+                        planned_batch_workers
+                            .insert((dispatch.owner.as_str(), dispatch.task_id.as_str()));
+                    }
+                }
+                // Pending Workers without a planned dispatch keep the estimate
+                // registered for their batch entry.
+                for (owner, batch) in &state.concurrent_worker_batches {
+                    for (task, (estimate_tokens, started)) in batch {
+                        match started {
+                            Some(id) if state.active.contains_key(id) => {
+                                unrepresented_owners.remove(owner);
+                            }
+                            None if !planned_batch_workers
+                                .contains(&(owner.as_str(), task.as_str())) =>
+                            {
+                                headroom = headroom
+                                    .checked_add(*estimate_tokens)
+                                    .ok_or(BudgetError::TokenOverflow)?;
+                                pending =
+                                    pending.checked_add(1).ok_or(BudgetError::TokenOverflow)?;
+                                unrepresented_owners.remove(owner);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                pending = pending
+                    .checked_add(unrepresented_owners.len())
+                    .ok_or(BudgetError::TokenOverflow)?;
+            }
+            // Direct Workers already share the balance as concurrent owners.
+            // Cap the share if their estimates need more room than the split leaves.
+            let available_after_headroom = available.saturating_sub(headroom);
+            let extra_allowance = (available_after_headroom / pending)
+                .min(available_after_headroom.saturating_sub(direct_worker_headroom));
             let allowance = reservation
                 .tokens
-                .checked_add(available / pending)
+                .checked_add(extra_allowance)
                 .ok_or(BudgetError::TokenOverflow)?;
             let tokens = limit.map_or(allowance, |limit| allowance.min(limit));
+            let unpartitioned_allowance = reservation
+                .tokens
+                .checked_add(available / unpartitioned_pending)
+                .ok_or(BudgetError::TokenOverflow)?;
+            let unpartitioned_tokens = limit.map_or(unpartitioned_allowance, |limit| {
+                unpartitioned_allowance.min(limit)
+            });
             if tokens < reservation.tokens {
                 return Err(BudgetError::InconsistentState);
             }
@@ -1265,6 +1823,14 @@ impl RunBudgetLedger {
                 .checked_add(extra)
                 .ok_or(BudgetError::TokenOverflow)?;
             next.live_grants.insert(id, tokens);
+            if let Some(limit) = limit {
+                next.live_limits.entry(id).or_insert(limit);
+            }
+            let lone_allowance = hard.saturating_sub(state.consumed_tokens);
+            let lone_tokens = limit.map_or(lone_allowance, |limit| lone_allowance.min(limit));
+            if tokens < unpartitioned_tokens || (state.active.len() > 1 && tokens < lone_tokens) {
+                next.partitioned_grants.insert(id);
+            }
             *state = next;
             self.changed.notify_all();
             tokens
@@ -1498,15 +2064,22 @@ impl RunBudgetLedger {
     ) -> Result<BudgetReconciliation> {
         validate_measurement(&measurement)?;
         let mut state = self.lock_state()?;
+        self.recover_rolling_budget(&mut state)?;
         let reservation = state
             .active
             .get(&id)
             .cloned()
             .ok_or(BudgetError::UnknownReservation(id.get()))?;
-        let charge = reconciliation_charge_for_runtime(&reservation, &measurement, runtime)?;
-        let mut next = state.clone();
-        remove_reservation(&mut next, id)?;
-        apply_charge(&mut next, reservation.role, &charge, self.limits)?;
+        let live_floor = state.live_observed_tokens.get(&id).copied().unwrap_or(0);
+        let mut charge = reconciliation_charge_for_runtime(&reservation, &measurement, runtime)?;
+        if live_floor > charge.tokens {
+            charge.tokens = live_floor;
+            charge.cost_usd = conservative_cost(Some(charge.cost_usd), reservation.cost_usd);
+            charge.usage_complete = false;
+            charge.cost_complete = false;
+            charge.reason = Some(BudgetReason::EstimatedProviderUsage);
+            charge.stop_for_uncertainty = true;
+        }
         let mut pricing = pricing.unwrap_or_else(|| ChargePricing {
             basis: if charge.cost_complete && is_fake_backed_runtime(runtime) {
                 ChargePricingBasis::Synthetic
@@ -1535,28 +2108,28 @@ impl RunBudgetLedger {
                 ChargePricingBasis::Unpriced
             };
         }
-        let rolling_reasons =
-            self.persist_rolling_consumption(id, &charge, pool.as_ref(), &pricing)?;
-        if let Some(binding) = next.dispatch_bindings.get_mut(&id) {
-            binding.state = BudgetDispatchState::Settled;
-            binding.charged_tokens = Some(charge.tokens);
-            binding.usage_complete = Some(charge.usage_complete);
-        }
-        next.charges.push(BudgetChargeReport {
-            reservation_id: id.get(),
-            role: reservation.role,
-            tokens: charge.tokens,
-            cost_usd: charge.cost_complete.then_some(charge.cost_usd),
-            usage_complete: charge.usage_complete,
-            pricing,
-        });
-        if !rolling_reasons.is_empty() {
-            next.persistent_reasons.extend(rolling_reasons);
-            next.force_stop = true;
-        }
-        let report = self.report_for_state(&next)?;
-        *state = next;
-        self.changed.notify_all();
+        let settlement = UncertainRollingSettlement::Reconcile {
+            charge: charge.clone(),
+            report: BudgetChargeReport {
+                reservation_id: id.get(),
+                role: reservation.role,
+                tokens: charge.tokens,
+                cost_usd: charge.cost_complete.then_some(charge.cost_usd),
+                usage_complete: charge.usage_complete,
+                pricing: pricing.clone(),
+            },
+        };
+        let report =
+            self.settle_with_rolling(&mut state, id, charge.tokens, settlement, |rolling, now| {
+                self.reconcile_rolling_reservation(
+                    rolling,
+                    now,
+                    id,
+                    &charge,
+                    pool.as_ref(),
+                    &pricing,
+                )
+            })?;
         Ok(BudgetReconciliation {
             reservation,
             charged: BudgetAmount {
@@ -1575,23 +2148,28 @@ impl RunBudgetLedger {
     /// safe after a process crash.
     pub(super) fn release(&self, id: BudgetReservationId) -> Result<BudgetRelease> {
         let mut state = self.lock_state()?;
-        let mut next = state.clone();
-        let reservation = remove_reservation(&mut next, id)?;
-        if next.durable_dispatches.contains(&id) {
-            if let Some(binding) = next.dispatch_bindings.get_mut(&id) {
-                binding.state = BudgetDispatchState::NotStarted;
-            }
-        } else {
-            next.dispatch_bindings.remove(&id);
-        }
-        let rolling_reasons = self.persist_conservative_rolling_abandonment(&reservation)?;
-        if !rolling_reasons.is_empty() {
-            next.persistent_reasons.extend(rolling_reasons);
-            next.force_stop = true;
-        }
-        let report = self.report_for_state(&next)?;
-        *state = next;
-        self.changed.notify_all();
+        self.recover_rolling_budget(&mut state)?;
+        let reservation = state
+            .active
+            .get(&id)
+            .cloned()
+            .ok_or(BudgetError::UnknownReservation(id.get()))?;
+        let observed_floor = state.live_observed_tokens.get(&id).copied().unwrap_or(0);
+        let persisted_floor = state
+            .persisted_rolling_floors
+            .get(&id)
+            .copied()
+            .unwrap_or(0);
+        let tokens = reservation.tokens.max(observed_floor).max(persisted_floor);
+        let report = self.settle_with_rolling(
+            &mut state,
+            id,
+            tokens,
+            UncertainRollingSettlement::Release,
+            |rolling, now| {
+                self.persist_conservative_rolling_abandonment(rolling, now, &reservation, tokens)
+            },
+        )?;
         Ok(BudgetRelease {
             reservation,
             report,
@@ -1638,6 +2216,7 @@ impl RunBudgetLedger {
                 .checked_sub(extra)
                 .ok_or(BudgetError::InconsistentState)?;
         }
+        without_grant_extras.live_grants.clear();
         Ok(without_grant_extras)
     }
 
@@ -1664,6 +2243,179 @@ impl RunBudgetLedger {
             .transpose()
     }
 
+    fn recover_rolling_budget(&self, state: &mut LedgerState) -> Result<()> {
+        if let Some(mut rolling) = self.lock_rolling()? {
+            rolling.recover_stop_floor(state, &self.session_id, self.limits)?;
+        }
+        Ok(())
+    }
+
+    fn persist_live_observation(
+        &self,
+        state: &mut LedgerState,
+        id: BudgetReservationId,
+        previous: usize,
+        scope: LiveObservationScope,
+    ) {
+        let hard_ceiling_reached = self
+            .limits
+            .hard_tokens
+            .is_some_and(|hard| state.projected_consumed_tokens() >= hard);
+        let scope = if hard_ceiling_reached {
+            LiveObservationScope::RunExhaustion
+        } else {
+            scope
+        };
+        let mut reasons = self
+            .record_rolling_observation(state, id, previous, scope)
+            // Keep the in-memory high-water mark for settlement if persistence fails.
+            .unwrap_or_else(|_| vec![BudgetReason::MissingProviderUsage]);
+        if hard_ceiling_reached {
+            reasons.push(BudgetReason::HardTokenCeilingReached);
+        }
+        if !reasons.is_empty() {
+            state.force_stop = true;
+            state.persistent_reasons.extend(reasons);
+            self.changed.notify_all();
+        }
+    }
+
+    fn record_rolling_observation(
+        &self,
+        state: &mut LedgerState,
+        id: BudgetReservationId,
+        previous: usize,
+        scope: LiveObservationScope,
+    ) -> Result<Vec<BudgetReason>> {
+        let Some(mut rolling) = self.lock_rolling()? else {
+            return Ok(Vec::new());
+        };
+        if rolling.quota.is_none() {
+            return Ok(Vec::new());
+        }
+        rolling.recover_stop_floor(state, &self.session_id, self.limits)?;
+        let now = unix_now().map_err(rolling_ledger_error)?;
+        let stop_reasons = rolling.active_stop_reasons(now, state, &self.session_id)?;
+        if !stop_reasons.is_empty() || matches!(scope, LiveObservationScope::RunExhaustion) {
+            self.flush_active_rolling_floors(state, &mut rolling, now)?;
+            return Ok(stop_reasons);
+        }
+        let Some(&observed) = state.live_observed_tokens.get(&id) else {
+            // A recovered terminal can remove the reservation that sent this notice.
+            return Ok(stop_reasons);
+        };
+        let floor = state.rolling_floor(id);
+        if (matches!(scope, LiveObservationScope::LocalExhaustion)
+            || (state.exhausted_grants.contains(&id) && !state.stop_floor_persisted.contains(&id)))
+            && observed > floor
+        {
+            // A capacity stop may have used the stop-floor slot before the grant was
+            // exhausted. The first grant crossing still requires a durable checkpoint.
+            self.persist_stop_floor(state, &mut rolling, id, observed, now, false)?;
+            return Ok(stop_reasons);
+        }
+        if observed <= floor || observed <= previous || observed < floor.saturating_mul(2) {
+            return Ok(stop_reasons);
+        }
+        if state.stop_floor_persisted.contains(&id) {
+            let local_drain = matches!(scope, LiveObservationScope::Pointwise)
+                && !state.force_stop
+                && state.exhausted_grants.contains(&id);
+            self.persist_stop_floor(state, &mut rolling, id, observed, now, local_drain)?;
+            return Ok(stop_reasons);
+        }
+        let reservation_id = durable_reservation_id(&rolling.run_id, &self.session_id, id);
+        match rolling
+            .ledger
+            .record_reservation_floor(reservation_id, observed, now)
+        {
+            Ok(()) => {
+                state.persisted_rolling_floors.insert(id, observed);
+                Ok(stop_reasons)
+            }
+            Err(error) if error.is::<BudgetJournalCapacityError>() => {
+                if state.can_stop_grant_locally(self.limits, id, 0) {
+                    self.persist_stop_floor(state, &mut rolling, id, observed, now, false)?;
+                    state.exhausted_grants.insert(id);
+                    state
+                        .persistent_reasons
+                        .insert(BudgetReason::LiveTokenGrantExhausted);
+                    self.changed.notify_all();
+                    Ok(stop_reasons)
+                } else {
+                    self.flush_active_rolling_floors(state, &mut rolling, now)?;
+                    Ok(vec![BudgetReason::MissingProviderUsage])
+                }
+            }
+            Err(error) => Err(rolling_ledger_error(error)),
+        }
+    }
+
+    fn flush_active_rolling_floors(
+        &self,
+        state: &mut LedgerState,
+        rolling: &mut AttachedRollingBudget,
+        now: u64,
+    ) -> Result<()> {
+        rolling.recover_stop_floor(state, &self.session_id, self.limits)?;
+        let (unflushed, refresh): (Vec<_>, Vec<_>) = state
+            .live_observed_tokens
+            .iter()
+            .filter_map(|(&id, &observed)| {
+                (observed > state.rolling_floor(id)).then_some((id, observed))
+            })
+            .partition(|(id, _)| !state.stop_floor_persisted.contains(id));
+        for (id, observed) in unflushed {
+            self.persist_stop_floor(state, rolling, id, observed, now, false)?;
+        }
+        for (id, observed) in refresh {
+            if observed >= state.rolling_floor(id).saturating_mul(2) {
+                self.persist_stop_floor(state, rolling, id, observed, now, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_stop_floor(
+        &self,
+        state: &mut LedgerState,
+        rolling: &mut AttachedRollingBudget,
+        id: BudgetReservationId,
+        observed: usize,
+        now: u64,
+        allow_refresh_capacity_skip: bool,
+    ) -> Result<()> {
+        let refresh = state.stop_floor_persisted.contains(&id);
+        // Keep every sibling's unused stop-floor slot, even without a higher observation yet.
+        let remaining =
+            state.active.len() - state.stop_floor_persisted.len() - usize::from(!refresh);
+        let reservation_id = durable_reservation_id(&rolling.run_id, &self.session_id, id);
+        match rolling
+            .ledger
+            .record_stop_reservation_floor(reservation_id, observed, now, remaining)
+        {
+            Ok(()) => {
+                state.persisted_rolling_floors.insert(id, observed);
+                state.stop_floor_persisted.insert(id);
+                Ok(())
+            }
+            Err(error)
+                if allow_refresh_capacity_skip
+                    && refresh
+                    && error.is::<BudgetJournalCapacityError>() =>
+            {
+                Ok(())
+            }
+            Err(error) => {
+                // Both callers resync before writing, so only this append can be unresolved.
+                if rolling.ledger.has_unrecovered_append() {
+                    rolling.uncertain_stop_floor = Some((id, observed));
+                }
+                Err(rolling_ledger_error(error))
+            }
+        }
+    }
+
     fn rolling_admission_refusal(
         &self,
         state: &LedgerState,
@@ -1682,27 +2434,18 @@ impl RunBudgetLedger {
         if request.cost_usd.is_none() && quota.max_cost_usd.is_some() {
             return Ok(Some(BudgetAdmissionRefusal::MissingCostEstimate));
         }
-        let current_reservations = state
-            .active
-            .keys()
-            .map(|id| durable_reservation_id(&rolling.run_id, &self.session_id, *id))
-            .collect::<BTreeSet<_>>();
-        let usage = rolling
-            .ledger
-            .usage_in_window_excluding(quota.window_seconds, now, &current_reservations)
-            .map_err(rolling_ledger_error)?;
-        let projected_tokens = usage
+        let usage = rolling.usage_excluding_active(quota, now, state, &self.session_id)?;
+        let committed = usage
             .tokens
-            .checked_add(state.reserved_tokens)
-            .and_then(|tokens| tokens.checked_add(request.tokens))
+            .checked_add(state.active_committed_tokens()?)
+            .ok_or(BudgetError::TokenOverflow)?;
+        let projected_tokens = committed
+            .checked_add(request.tokens)
             .ok_or(BudgetError::TokenOverflow)?;
         if let Some(limit) = quota.max_tokens.filter(|limit| projected_tokens > *limit) {
             return Ok(Some(BudgetAdmissionRefusal::HardTokenCeiling {
                 limit,
-                committed: usage
-                    .tokens
-                    .checked_add(state.reserved_tokens)
-                    .ok_or(BudgetError::TokenOverflow)?,
+                committed,
                 requested: request.tokens,
             }));
         }
@@ -1723,17 +2466,73 @@ impl RunBudgetLedger {
         Ok(None)
     }
 
-    fn persist_rolling_consumption(
+    fn settle_with_rolling(
         &self,
+        state: &mut LedgerState,
+        id: BudgetReservationId,
+        tokens: usize,
+        settlement: UncertainRollingSettlement,
+        persist: impl FnOnce(&mut AttachedRollingBudget, u64) -> Result<()>,
+    ) -> Result<RunBudgetReport> {
+        let mut next = state.clone();
+        settlement.apply(&mut next, id, self.limits)?;
+        let durable = (|| {
+            let Some(mut rolling) = self.lock_rolling()? else {
+                return Ok(None);
+            };
+            let now = unix_now().map_err(rolling_ledger_error)?;
+            if let Err(error) = persist(&mut rolling, now) {
+                if rolling.quota.is_some() && rolling.ledger.has_unrecovered_append() {
+                    rolling.uncertain_settlements.insert(id, settlement);
+                }
+                return Err(error);
+            }
+            Ok(Some((rolling, now)))
+        })();
+        let durable = match durable {
+            Ok(durable) => durable,
+            Err(error) => {
+                // Keep the reservation pending and preserve the floor for any retry.
+                state.force_stop = true;
+                state.persistent_reasons.extend(next.persistent_reasons);
+                let floor = state.live_observed_tokens.entry(id).or_default();
+                *floor = (*floor).max(tokens);
+                self.changed.notify_all();
+                return Err(error);
+            }
+        };
+
+        let Some((mut rolling, now)) = durable else {
+            let report = self.report_for_state(&next)?;
+            *state = next;
+            self.changed.notify_all();
+            return Ok(report);
+        };
+
+        // Commit the terminal in memory before flushing siblings, which can fail independently.
+        *state = next;
+        self.changed.notify_all();
+        let reasons = rolling
+            .active_stop_reasons(now, state, &self.session_id)
+            .inspect_err(|_| state.force_stop = true)?;
+        if state.force_stop || !reasons.is_empty() {
+            state.force_stop = true;
+            state.persistent_reasons.extend(reasons);
+            self.changed.notify_all();
+            self.flush_active_rolling_floors(state, &mut rolling, now)?;
+        }
+        self.report_for_state(state)
+    }
+
+    fn reconcile_rolling_reservation(
+        &self,
+        rolling: &mut AttachedRollingBudget,
+        now: u64,
         reservation_id: BudgetReservationId,
         charge: &ReconciliationCharge,
         pool: Option<&PoolKey>,
         pricing: &ChargePricing,
-    ) -> Result<Vec<BudgetReason>> {
-        let Some(mut rolling) = self.lock_rolling()? else {
-            return Ok(Vec::new());
-        };
-        let now = unix_now().map_err(rolling_ledger_error)?;
+    ) -> Result<()> {
         let run_id = rolling.run_id.clone();
         let durable_id = durable_reservation_id(&run_id, &self.session_id, reservation_id);
         if rolling.quota.is_some() {
@@ -1772,7 +2571,7 @@ impl RunBudgetLedger {
                 )
                 .map_err(rolling_ledger_error)?;
         }
-        Ok(rolling.admission_block_reasons(now)?.unwrap_or_default())
+        Ok(())
     }
 
     fn persist_rolling_reservation(&self, reservation: &BudgetReservation) -> Result<()> {
@@ -1809,15 +2608,14 @@ impl RunBudgetLedger {
 
     fn persist_conservative_rolling_abandonment(
         &self,
+        rolling: &mut AttachedRollingBudget,
+        now: u64,
         reservation: &BudgetReservation,
-    ) -> Result<Vec<BudgetReason>> {
-        let Some(mut rolling) = self.lock_rolling()? else {
-            return Ok(Vec::new());
-        };
+        tokens: usize,
+    ) -> Result<()> {
         if rolling.quota.is_none() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let now = unix_now().map_err(rolling_ledger_error)?;
         let reservation_id =
             durable_reservation_id(&rolling.run_id, &self.session_id, reservation.id);
         rolling
@@ -1825,7 +2623,7 @@ impl RunBudgetLedger {
             .reconcile_reservation_with_pricing(
                 DurableBudgetReconciliation {
                     reservation_id,
-                    tokens: reservation.tokens,
+                    tokens,
                     requests: 0,
                     cost_usd: reservation.cost_usd,
                     pool: None,
@@ -1834,7 +2632,7 @@ impl RunBudgetLedger {
                 Some(self.reservation_pricing(reservation)),
             )
             .map_err(rolling_ledger_error)?;
-        Ok(rolling.admission_block_reasons(now)?.unwrap_or_default())
+        Ok(())
     }
 
     fn reservation_pricing(&self, reservation: &BudgetReservation) -> ChargePricing {
@@ -1865,11 +2663,17 @@ impl RunBudgetLedger {
             return Ok(());
         };
         let mut state = self.lock_state()?;
+        state.force_stop = true;
+        state
+            .persistent_reasons
+            .insert(BudgetReason::MissingProviderUsage);
+        self.changed.notify_all();
         let Some(mut rolling) = self.lock_rolling()? else {
             return Err(BudgetError::RollingLedgerUnavailable(
                 "provider rate limit reported without a bound rolling budget ledger".to_string(),
             ));
         };
+        rolling.recover_stop_floor(&mut state, &self.session_id, self.limits)?;
         let now = unix_now().map_err(rolling_ledger_error)?;
         let window_seconds = rolling
             .quota
@@ -1879,7 +2683,7 @@ impl RunBudgetLedger {
                 )
             })?
             .window_seconds;
-        rolling
+        let rate_limit_result = rolling
             .ledger
             .record_rate_limited(
                 crate::budget_ledger::DEFAULT_RATE_LIMIT_POOL,
@@ -1887,12 +2691,10 @@ impl RunBudgetLedger {
                 window_seconds,
                 now,
             )
-            .map_err(rolling_ledger_error)?;
-        state.force_stop = true;
-        state
-            .persistent_reasons
-            .insert(BudgetReason::MissingProviderUsage);
-        Ok(())
+            .map_err(rolling_ledger_error);
+        let flush_result = self.flush_active_rolling_floors(&mut state, &mut rolling, now);
+        rate_limit_result?;
+        flush_result
     }
 }
 
@@ -1908,19 +2710,76 @@ fn durable_reservation_id(
 }
 
 impl AttachedRollingBudget {
-    fn admission_block_reasons(&self, now: u64) -> Result<Option<Vec<BudgetReason>>> {
+    fn recover_stop_floor(
+        &mut self,
+        state: &mut LedgerState,
+        session_id: &str,
+        limits: RunBudgetLimits,
+    ) -> Result<()> {
+        self.ledger
+            .resync_after_failed_publish()
+            .map_err(rolling_ledger_error)?;
+        while let Some((&id, settlement)) = self.uncertain_settlements.first_key_value() {
+            let durable_id = durable_reservation_id(&self.run_id, session_id, id);
+            if self.ledger.reservation_is_terminal(&durable_id) {
+                // Apply the recovered transition to current state, including sibling progress
+                // recorded since the failed append.
+                let mut next = state.clone();
+                settlement.apply(&mut next, id, limits)?;
+                *state = next;
+            }
+            self.uncertain_settlements.remove(&id);
+        }
+        if let Some((id, attempted)) = self.uncertain_stop_floor.take() {
+            let reservation_id = durable_reservation_id(&self.run_id, session_id, id);
+            if state.active.contains_key(&id)
+                && self
+                    .ledger
+                    .pending_reservation_floor(&reservation_id)
+                    .is_some_and(|floor| floor >= attempted)
+            {
+                state.persisted_rolling_floors.insert(id, attempted);
+                state.stop_floor_persisted.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn usage_excluding_active(
+        &self,
+        quota: RollingBudgetQuota,
+        now: u64,
+        state: &LedgerState,
+        session_id: &str,
+    ) -> Result<RollingBudgetUsage> {
+        let current_reservations = state
+            .active
+            .keys()
+            .map(|id| durable_reservation_id(&self.run_id, session_id, *id))
+            .collect();
+        self.ledger
+            .usage_in_window_excluding(quota.window_seconds, now, &current_reservations)
+            .map_err(rolling_ledger_error)
+    }
+
+    fn active_stop_reasons(
+        &self,
+        now: u64,
+        state: &LedgerState,
+        session_id: &str,
+    ) -> Result<Vec<BudgetReason>> {
         let Some(quota) = self.quota else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if self.ledger.any_active_rate_limit(now).is_some() {
-            return Ok(Some(vec![BudgetReason::MissingProviderUsage]));
+            return Ok(vec![BudgetReason::MissingProviderUsage]);
         }
-        let usage = self
-            .ledger
-            .usage_in_window(quota.window_seconds, now)
-            .map_err(rolling_ledger_error)?;
+        let usage = self.usage_excluding_active(quota, now, state, session_id)?;
+        let consumed = usage
+            .tokens
+            .saturating_add(state.active_live_observed_tokens());
         let mut reasons = Vec::new();
-        if quota.max_tokens.is_some_and(|limit| usage.tokens >= limit) {
+        if quota.max_tokens.is_some_and(|limit| consumed >= limit) {
             reasons.push(BudgetReason::HardTokenCeilingReached);
         }
         if let Some(limit) = quota.max_cost_usd {
@@ -1934,11 +2793,7 @@ impl AttachedRollingBudget {
                 Some(_) => {}
             }
         }
-        if reasons.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(reasons))
-        }
+        Ok(reasons)
     }
 }
 
@@ -2048,6 +2903,12 @@ fn remove_reservation(
         .remove(&id)
         .ok_or(BudgetError::UnknownReservation(id.get()))?;
     state.live_limits.remove(&id);
+    state.live_observed_tokens.remove(&id);
+    state.persisted_rolling_floors.remove(&id);
+    state.stop_floor_persisted.remove(&id);
+    state.partitioned_grants.remove(&id);
+    state.exhausted_grants.remove(&id);
+    state.observed_exhausted_grants.remove(&id);
     let held_tokens = state.live_grants.remove(&id).unwrap_or(reservation.tokens);
     state.reserved_tokens = state
         .reserved_tokens
@@ -2192,6 +3053,24 @@ fn apply_charge(
         .checked_add(charge.tokens)
         .ok_or(BudgetError::TokenOverflow)?;
     state.consumed_cost_usd = checked_cost_add(state.consumed_cost_usd, charge.cost_usd)?;
+    if limits
+        .hard_tokens
+        .is_some_and(|hard| state.projected_consumed_tokens() >= hard)
+    {
+        state.force_stop = true;
+        state
+            .persistent_reasons
+            .insert(BudgetReason::HardTokenCeilingReached);
+    }
+    if limits
+        .hard_cost_usd
+        .is_some_and(|hard| cost_reaches(state.consumed_cost_usd, hard))
+    {
+        state.force_stop = true;
+        state
+            .persistent_reasons
+            .insert(BudgetReason::HardCostCeilingReached);
+    }
     state.usage_complete &= charge.usage_complete;
     state.cost_complete &= charge.cost_complete;
     if let Some(reason) = charge.reason {
@@ -2226,10 +3105,7 @@ fn report_for(
     state: &LedgerState,
     elapsed: Duration,
 ) -> Result<RunBudgetReport> {
-    let committed_tokens = state
-        .consumed_tokens
-        .checked_add(state.reserved_tokens)
-        .ok_or(BudgetError::TokenOverflow)?;
+    let committed_tokens = state.committed_tokens()?;
     let reserved_cost_complete = state.unknown_reserved_costs == 0;
     let committed_cost_complete = state.cost_complete && reserved_cost_complete;
     let committed_cost_usd = checked_cost_add(state.consumed_cost_usd, state.reserved_cost_usd)?;
@@ -2891,7 +3767,7 @@ mod tests {
     }
 
     #[test]
-    fn live_grants_are_disjoint_latch_stop_and_settle_partial_once() {
+    fn disjoint_live_grants_keep_sibling_running_until_uncertain_settlement() {
         let ledger = RunBudgetLedger::new(token_limits(100_000, 220_000)).unwrap();
         let first = admitted_reservation(ledger.reserve(request(16_384, Some(1.0))).unwrap());
         let second = admitted_reservation(ledger.reserve(request(16_384, Some(1.0))).unwrap());
@@ -2911,20 +3787,24 @@ mod tests {
             "temporary grant exhaustion must not cancel its holder"
         );
         a.exhaust();
-        assert!(!ledger.concurrent_admission_report().unwrap().1);
-        assert!(ledger.dispatch_stopped());
-        assert!(b.stopped());
+        assert!(a.stopped());
+        assert!(!b.stopped());
+        assert!(!ledger.dispatch_stopped());
+        assert!(ledger.concurrent_admission_report().unwrap().1);
         ledger
             .reconcile(
                 first.id,
                 UsageMeasurement::Estimated {
-                    tokens: 1296475,
+                    tokens: 120_000,
                     cost_usd: None,
                 },
             )
             .unwrap();
+        assert!(b.stopped());
+        assert!(ledger.dispatch_stopped());
+        assert!(!ledger.concurrent_admission_report().unwrap().1);
         let report = ledger.report().unwrap();
-        assert_eq!(report.consumed.tokens, 1296475);
+        assert_eq!(report.consumed.tokens, 120_000);
         assert_eq!(report.reserved.tokens, 110_000);
         assert!(!report.usage_complete);
         assert!(report.consumed.cost_usd.is_none());
@@ -2934,6 +3814,851 @@ mod tests {
             .is_err());
         ledger.release(second.id).unwrap();
         assert_eq!(ledger.report().unwrap().reserved.tokens, 0);
+    }
+
+    #[test]
+    fn cumulative_live_observations_stop_the_run_before_settlement() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(25, None)).unwrap());
+        let second = admitted_reservation(ledger.reserve(request(25, None)).unwrap());
+        let a = ledger
+            .live_token_grant_with_limit(first.id, Some(25))
+            .unwrap()
+            .unwrap();
+        let b = ledger
+            .live_token_grant_with_limit(second.id, Some(25))
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.tokens(), b.tokens()), (25, 25));
+
+        a.exhaust_with_observed(50);
+        a.exhaust_with_observed(40);
+        assert!(!ledger.dispatch_stopped());
+        assert!(!b.stopped());
+
+        b.exhaust_with_observed(50);
+        assert!(ledger.dispatch_stopped());
+        assert!(b.stopped());
+        let BudgetAdmission::Refused { refusal, report } =
+            ledger.reserve(request(1, None)).unwrap()
+        else {
+            panic!("the run reached its hard ceiling before settlement");
+        };
+        assert!(matches!(
+            refusal,
+            BudgetAdmissionRefusal::NewDispatchStopped
+        ));
+        assert!(report
+            .reasons
+            .contains(&BudgetReason::HardTokenCeilingReached));
+        assert_eq!(report.consumed.tokens, 0);
+        assert_eq!(report.reserved.tokens, 50);
+
+        ledger.release(first.id).unwrap();
+        a.exhaust_with_observed(75);
+        assert_eq!(
+            ledger.lock_state().unwrap().live_observed_tokens,
+            BTreeMap::from([(second.id, 50)])
+        );
+    }
+
+    #[test]
+    fn below_grant_observation_completes_hard_token_ceiling_in_either_order() {
+        for below_grant_first in [false, true] {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(35, None)).unwrap());
+            let second = admitted_reservation(ledger.reserve(request(15, None)).unwrap());
+            let a = ledger
+                .live_token_grant_with_limit(first.id, Some(60))
+                .unwrap()
+                .unwrap();
+            let b = ledger
+                .live_token_grant_with_limit(second.id, Some(60))
+                .unwrap()
+                .unwrap();
+            assert_eq!((a.tokens(), b.tokens()), (60, 40));
+
+            let mut observations = [(&a, 70), (&b, 30)];
+            if below_grant_first {
+                observations.swap(0, 1);
+            }
+            let [(first, first_tokens), (second, second_tokens)] = observations;
+            first.record_observed(first_tokens);
+            if first_tokens >= first.tokens() {
+                first.exhaust_with_observed(first_tokens);
+            }
+            first.record_observed(first_tokens - 1);
+            assert!(!ledger.dispatch_stopped());
+            assert!(!second.stopped());
+
+            second.record_observed(second_tokens);
+            let state = ledger.lock_state().unwrap();
+            assert!(state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            drop(state);
+            assert!(a.stopped());
+            assert!(b.stopped());
+        }
+    }
+
+    #[test]
+    fn settled_and_live_observed_tokens_stop_active_sibling_at_hard_ceiling() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let live = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let settling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger.live_token_grant(live.id).unwrap().unwrap();
+        assert!(grant.tokens() > 60);
+        grant.record_observed(60);
+        assert!(!grant.stopped());
+        assert!(!ledger.dispatch_stopped());
+
+        let settled = ledger
+            .reconcile(
+                settling.id,
+                UsageMeasurement::Reliable {
+                    tokens: 40,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(settled.report.consumed.tokens, 40);
+        assert_eq!(settled.report.active_reservations, 1);
+        assert!(ledger.dispatch_stopped());
+        assert!(grant.stopped());
+        assert!(settled
+            .report
+            .reasons
+            .contains(&BudgetReason::HardTokenCeilingReached));
+    }
+
+    #[test]
+    fn live_overshoot_reduces_headroom_for_new_reservations() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(25, None)).unwrap());
+        let second = admitted_reservation(ledger.reserve(request(25, None)).unwrap());
+        let grant = ledger
+            .live_token_grant_with_limit(first.id, Some(25))
+            .unwrap()
+            .unwrap();
+
+        grant.exhaust_with_observed(50);
+        assert_eq!(
+            ledger
+                .lock_state()
+                .unwrap()
+                .active_committed_tokens()
+                .unwrap(),
+            75
+        );
+        assert!(ledger.report().unwrap().new_dispatch_allowed);
+        let BudgetAdmission::Refused { refusal, .. } = ledger.reserve(request(26, None)).unwrap()
+        else {
+            panic!("live overshoot leaves only 25 tokens for a new reservation");
+        };
+        assert!(matches!(
+            refusal,
+            BudgetAdmissionRefusal::HardTokenCeiling {
+                limit: 100,
+                committed: 75,
+                requested: 26,
+            }
+        ));
+        assert!(ledger.lock_state().unwrap().active.contains_key(&second.id));
+    }
+
+    fn ledger_with_planned_sibling() -> RunBudgetLedger {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        ledger
+            .configure_planned_dispatches(vec![PlannedBudgetDispatch {
+                owner: "second-owner".into(),
+                task_id: "second-worker".into(),
+                role: AgentRole::Worker,
+                estimate_tokens: 60,
+            }])
+            .unwrap();
+        ledger
+            .protect_concurrent_dispatch_owners(
+                ["first-owner", "second-owner"]
+                    .into_iter()
+                    .map(str::to_owned),
+            )
+            .unwrap();
+        ledger
+    }
+
+    fn reserve_planned_sibling(ledger: &RunBudgetLedger) -> BudgetReservation {
+        admitted_reservation(
+            ledger
+                .reserve_dispatch_waiting_for_live_grants(
+                    request(60, None),
+                    Some(("second-worker", Some("second-owner"))),
+                    Duration::ZERO,
+                    || false,
+                )
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn partitioned_grant_exhaustion_preserves_bound_and_unbound_siblings() {
+        for sibling_has_grant in [false, true] {
+            let ledger = ledger_with_planned_sibling();
+            let first = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            assert_eq!(grant.tokens(), 40);
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .partitioned_grants
+                .contains(&first.id));
+            let sibling = reserve_planned_sibling(&ledger);
+            let sibling_grant =
+                sibling_has_grant.then(|| ledger.live_token_grant(sibling.id).unwrap().unwrap());
+            let report = ledger.report().unwrap();
+            assert_eq!(report.consumed.tokens, 0);
+            assert_eq!(report.reserved.tokens, 100);
+
+            grant.exhaust();
+
+            assert!(grant.stopped());
+            assert!(!ledger.dispatch_stopped());
+            let sibling_grant = sibling_grant
+                .unwrap_or_else(|| ledger.live_token_grant(sibling.id).unwrap().unwrap());
+            assert_eq!(sibling_grant.tokens(), 60);
+            assert!(!sibling_grant.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::LiveTokenGrantExhausted));
+            assert!(!state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+        }
+    }
+
+    #[test]
+    fn sibling_reserved_before_first_grant_is_protected_from_exhaustion() {
+        for sibling_bound_before_exhaustion in [false, true] {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits {
+                hard_tokens: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+            let first = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(60, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            let sibling_grant = sibling_bound_before_exhaustion
+                .then(|| ledger.live_token_grant(sibling.id).unwrap().unwrap());
+            assert_eq!(grant.tokens(), 40);
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .partitioned_grants
+                .contains(&first.id));
+
+            grant.exhaust();
+
+            let sibling_grant = sibling_grant
+                .unwrap_or_else(|| ledger.live_token_grant(sibling.id).unwrap().unwrap());
+            assert_eq!(sibling_grant.tokens(), 60);
+            assert!(!sibling_grant.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert!(!state.force_stop);
+            assert_eq!(state.exhausted_grants, BTreeSet::from([first.id]));
+        }
+    }
+
+    #[test]
+    fn capped_grant_exhaustion_protects_sibling_reserved_after_binding() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger
+            .live_token_grant_with_limit(first.id, Some(25))
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.tokens(), 25);
+        assert!(ledger.lock_state().unwrap().partitioned_grants.is_empty());
+        let sibling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+
+        grant.exhaust();
+
+        assert!(grant.stopped());
+        let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+        assert!(!sibling_grant.stopped());
+        let state = ledger.lock_state().unwrap();
+        assert!(!state.force_stop);
+        assert_eq!(state.exhausted_grants, BTreeSet::from([first.id]));
+    }
+
+    #[test]
+    fn capped_worker_exhaustion_after_sibling_settles_stops_dispatch() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let w1 = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let w2 = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        ledger.configure_live_token_limit(w1.id, 25).unwrap();
+        let w1_grant = ledger.live_token_grant(w1.id).unwrap().unwrap();
+        assert_eq!(w1_grant.tokens(), 25);
+        assert!(!ledger
+            .lock_state()
+            .unwrap()
+            .partitioned_grants
+            .contains(&w1.id));
+
+        ledger
+            .reconcile(
+                w2.id,
+                UsageMeasurement::Reliable {
+                    tokens: 20,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert!(!ledger.dispatch_stopped());
+        w1_grant.exhaust();
+        assert!(ledger.dispatch_stopped());
+        assert!(ledger.lock_state().unwrap().exhausted_grants.is_empty());
+
+        let settled = ledger
+            .reconcile(
+                w1.id,
+                UsageMeasurement::Reliable {
+                    tokens: 25,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.report.consumed.tokens, 45);
+        assert!(ledger.dispatch_stopped());
+    }
+
+    #[test]
+    fn capped_worker_exhaustion_after_coordinator_retires_stops_dispatch() {
+        for retire_sibling in [false, true] {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            ledger
+                .configure_planned_dispatches(vec![
+                    PlannedBudgetDispatch {
+                        owner: "coord-a".into(),
+                        task_id: "worker-a".into(),
+                        role: AgentRole::Worker,
+                        estimate_tokens: 20,
+                    },
+                    // coord-a's continuation remains pending while its Worker runs.
+                    PlannedBudgetDispatch {
+                        owner: "coord-a".into(),
+                        task_id: "coord-a".into(),
+                        role: AgentRole::ChildOrchestrator,
+                        estimate_tokens: 20,
+                    },
+                    PlannedBudgetDispatch {
+                        owner: "coord-b".into(),
+                        task_id: "coord-b".into(),
+                        role: AgentRole::ChildOrchestrator,
+                        estimate_tokens: 20,
+                    },
+                ])
+                .unwrap();
+            ledger
+                .protect_concurrent_dispatch_owners(
+                    ["coord-a", "coord-b"].into_iter().map(str::to_owned),
+                )
+                .unwrap();
+            let worker = admitted_reservation(
+                ledger
+                    .reserve_dispatch_waiting_for_live_grants(
+                        request(20, None),
+                        Some(("worker-a", Some("coord-a"))),
+                        Duration::ZERO,
+                        || false,
+                    )
+                    .unwrap(),
+            );
+            let grant = ledger
+                .live_token_grant_with_limit(worker.id, Some(25))
+                .unwrap()
+                .unwrap();
+            assert_eq!(grant.tokens(), 25);
+            {
+                let state = ledger.lock_state().unwrap();
+                assert!(!state.partitioned_grants.contains(&worker.id));
+                assert!(state.concurrent_dispatch_owners.contains("coord-a"));
+                assert!(state.concurrent_dispatch_owners.contains("coord-b"));
+            }
+
+            if retire_sibling {
+                ledger.retire_planned_dispatch_owner("coord-b").unwrap();
+                assert!(!ledger
+                    .lock_state()
+                    .unwrap()
+                    .concurrent_dispatch_owners
+                    .contains("coord-b"));
+            }
+
+            grant.exhaust();
+
+            assert!(grant.stopped());
+            assert_eq!(ledger.dispatch_stopped(), retire_sibling);
+            let state = ledger.lock_state().unwrap();
+            if retire_sibling {
+                assert!(state.exhausted_grants.is_empty());
+            } else {
+                assert!(state.exhausted_grants.contains(&worker.id));
+            }
+        }
+    }
+
+    #[test]
+    fn capped_batch_worker_exhaustion_only_protects_unstarted_or_active_siblings() {
+        for (sibling_started, sibling_settled) in [(false, false), (true, false), (true, true)] {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            ledger
+                .set_concurrent_worker_batch("owner", [("w1", 20), ("w2", 20)].into_iter())
+                .unwrap();
+            let reserve_worker = |task| {
+                admitted_reservation(
+                    ledger
+                        .reserve_dispatch_waiting_for_live_grants(
+                            request(20, None),
+                            Some((task, Some("owner"))),
+                            Duration::ZERO,
+                            || false,
+                        )
+                        .unwrap(),
+                )
+            };
+            let w1 = reserve_worker("w1");
+            let w1_grant = ledger
+                .live_token_grant_with_limit(w1.id, Some(25))
+                .unwrap()
+                .unwrap();
+            assert_eq!(w1_grant.tokens(), 25);
+            assert!(ledger.lock_state().unwrap().partitioned_grants.is_empty());
+
+            if sibling_started {
+                let w2 = reserve_worker("w2");
+                if sibling_settled {
+                    ledger
+                        .reconcile(
+                            w2.id,
+                            UsageMeasurement::Reliable {
+                                tokens: 20,
+                                cost_usd: Some(0.0),
+                            },
+                        )
+                        .unwrap();
+                    let state = ledger.lock_state().unwrap();
+                    assert_eq!(state.active.len(), 1);
+                    assert_eq!(
+                        state.concurrent_worker_batches["owner"]["w2"].1,
+                        Some(w2.id)
+                    );
+                }
+            }
+
+            assert!(!ledger.dispatch_stopped());
+            w1_grant.exhaust();
+            assert!(w1_grant.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert_eq!(state.force_stop, sibling_settled);
+            assert_eq!(state.exhausted_grants.contains(&w1.id), !sibling_settled);
+        }
+    }
+
+    #[test]
+    fn single_owner_batch_preserves_an_unstarted_workers_headroom() {
+        for planned in [true, false] {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            if planned {
+                ledger
+                    .configure_planned_dispatches(vec![PlannedBudgetDispatch {
+                        owner: "owner".into(),
+                        task_id: "sibling".into(),
+                        role: AgentRole::Worker,
+                        estimate_tokens: 65,
+                    }])
+                    .unwrap();
+            }
+            ledger
+                .protect_concurrent_dispatch_owners(std::iter::once("owner".into()))
+                .unwrap();
+            ledger
+                .set_concurrent_worker_batch("owner", [("first", 20), ("sibling", 65)].into_iter())
+                .unwrap();
+            let reserve_worker = |task, tokens| {
+                admitted_reservation(
+                    ledger
+                        .reserve_dispatch_waiting_for_live_grants(
+                            request(tokens, None),
+                            Some((task, Some("owner"))),
+                            Duration::ZERO,
+                            || false,
+                        )
+                        .unwrap(),
+                )
+            };
+            let first = reserve_worker("first", 20);
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            assert_eq!(grant.tokens(), 27, "planned={planned}");
+            let binding = ledger
+                .bind_dispatch(
+                    first.id,
+                    BudgetDispatchInvocation {
+                        run_id: "single-owner-batch".into(),
+                        assignment_id: "first".into(),
+                        parent_id: Some("owner".into()),
+                        attempt: 1,
+                        runtime: "codex".into(),
+                        account: BudgetAccountIdentity::LocalAuth,
+                        command_sha256: "b".repeat(64),
+                    },
+                    &grant,
+                )
+                .unwrap();
+            assert_eq!(binding.grant_tokens, 27);
+
+            grant.exhaust();
+
+            assert!(grant.stopped());
+            assert!(!ledger.dispatch_stopped());
+            ledger
+                .reconcile(
+                    first.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 27,
+                        cost_usd: Some(0.0),
+                    },
+                )
+                .unwrap();
+            let sibling = reserve_worker("sibling", 65);
+            let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+            assert_eq!(sibling_grant.tokens(), 73, "planned={planned}");
+            assert!(!sibling_grant.stopped());
+        }
+    }
+
+    #[test]
+    fn auditor_grant_preserves_unplanned_batch_worker_headroom() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        ledger
+            .set_concurrent_worker_batch("owner", [("w1", 40), ("w2", 40)].into_iter())
+            .unwrap();
+        let reserve_and_bind = |task, role, tokens| {
+            let reservation = admitted_reservation(
+                ledger
+                    .reserve_dispatch_waiting_for_live_grants(
+                        BudgetReservationRequest {
+                            role,
+                            tokens,
+                            cost_usd: None,
+                        },
+                        Some((task, Some("owner"))),
+                        Duration::ZERO,
+                        || false,
+                    )
+                    .unwrap(),
+            );
+            let grant = ledger.live_token_grant(reservation.id).unwrap().unwrap();
+            ledger
+                .bind_dispatch(
+                    reservation.id,
+                    BudgetDispatchInvocation {
+                        run_id: "batch-headroom".into(),
+                        assignment_id: task.into(),
+                        parent_id: Some("owner".into()),
+                        attempt: 1,
+                        runtime: "codex".into(),
+                        account: BudgetAccountIdentity::LocalAuth,
+                        command_sha256: "b".repeat(64),
+                    },
+                    &grant,
+                )
+                .unwrap()
+                .grant_tokens
+        };
+
+        assert_eq!(reserve_and_bind("w1", AgentRole::Worker, 40), 50);
+        assert_eq!(reserve_and_bind("audit", AgentRole::Auditor, 10), 10);
+        assert_eq!(ledger.report().unwrap().reserved.tokens, 60);
+        assert_eq!(reserve_and_bind("w2", AgentRole::Worker, 40), 40);
+    }
+
+    #[test]
+    fn lone_unbatched_worker_at_explicit_cap_stops_the_run() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let worker = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        ledger.configure_live_token_limit(worker.id, 25).unwrap();
+        let grant = ledger.live_token_grant(worker.id).unwrap().unwrap();
+        assert_eq!(grant.tokens(), 25);
+        assert!(ledger.lock_state().unwrap().partitioned_grants.is_empty());
+
+        grant.exhaust();
+
+        assert!(ledger.dispatch_stopped());
+        assert!(ledger.lock_state().unwrap().exhausted_grants.is_empty());
+    }
+
+    #[test]
+    fn lone_grant_at_hard_token_ceiling_stops_the_run() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        assert_eq!(grant.tokens(), 100);
+        assert!(ledger.lock_state().unwrap().partitioned_grants.is_empty());
+
+        grant.exhaust();
+
+        assert!(ledger.dispatch_stopped());
+    }
+
+    #[test]
+    fn settled_hard_token_ceiling_stops_sibling_after_partitioned_exhaustion() {
+        for tokens in [100, 101] {
+            let ledger = ledger_with_planned_sibling();
+            let first = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            let sibling = reserve_planned_sibling(&ledger);
+            let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+            grant.exhaust();
+            assert!(grant.stopped());
+            assert!(!ledger.dispatch_stopped());
+            assert!(!sibling_grant.stopped());
+
+            let settled = ledger
+                .reconcile(
+                    first.id,
+                    UsageMeasurement::Reliable {
+                        tokens,
+                        cost_usd: Some(0.0),
+                    },
+                )
+                .unwrap();
+
+            assert_eq!(settled.report.consumed.tokens, tokens);
+            assert!(ledger.dispatch_stopped());
+            assert!(sibling_grant.stopped());
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+        }
+    }
+
+    #[test]
+    fn observed_hard_token_ceiling_stops_partitioned_and_capped_grants_before_settlement() {
+        for cap in [None, Some(20)] {
+            for observed in [90, 91] {
+                let ledger = ledger_with_planned_sibling();
+                let settled = admitted_reservation(ledger.reserve(request(10, None)).unwrap());
+                ledger
+                    .reconcile(
+                        settled.id,
+                        UsageMeasurement::Reliable {
+                            tokens: 10,
+                            cost_usd: Some(0.0),
+                        },
+                    )
+                    .unwrap();
+                let worker = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+                let grant = ledger
+                    .live_token_grant_with_limit(worker.id, cap)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    ledger
+                        .lock_state()
+                        .unwrap()
+                        .partitioned_grants
+                        .contains(&worker.id),
+                    cap.is_none(),
+                );
+
+                grant.exhaust_with_observed(30);
+                assert!(grant.stopped());
+                assert!(!ledger.dispatch_stopped());
+                assert!(ledger.report().unwrap().new_dispatch_allowed);
+
+                grant.exhaust_with_observed(observed);
+                let state = ledger.lock_state().unwrap();
+                assert!(state.force_stop);
+                assert_eq!(state.consumed_tokens, 10);
+                assert!(state.active.contains_key(&worker.id));
+                assert!(state
+                    .persistent_reasons
+                    .contains(&BudgetReason::HardTokenCeilingReached));
+                drop(state);
+
+                let admission = ledger
+                    .reserve_dispatch_waiting_for_live_grants(
+                        request(60, None),
+                        Some(("second-worker", Some("second-owner"))),
+                        Duration::ZERO,
+                        || false,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    admission,
+                    BudgetAdmission::Refused {
+                        refusal: BudgetAdmissionRefusal::NewDispatchStopped,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_worker_cap_does_not_mark_a_grant_partitioned() {
+        let ledger = ledger_with_planned_sibling();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        // Headroom leaves an allowance of 26 tokens; without partitioning it is 100.
+        ledger.configure_live_token_limit(first.id, 25).unwrap();
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        assert_eq!(grant.tokens(), 25);
+        assert!(!ledger
+            .lock_state()
+            .unwrap()
+            .partitioned_grants
+            .contains(&first.id));
+
+        grant.exhaust();
+        assert!(grant.stopped());
+        assert!(!ledger.dispatch_stopped());
+    }
+
+    #[test]
+    fn cost_only_hard_ceiling_stops_an_active_sibling_without_a_token_grant() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_cost_usd: Some(1.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        assert!(ledger.live_token_grant(sibling.id).unwrap().is_none());
+        assert!(!stop.stopped());
+
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 20,
+                    cost_usd: Some(1.0),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(settled.report.consumed.cost_usd, Some(1.0));
+        assert!(ledger.dispatch_stopped());
+        assert!(stop.stopped());
+    }
+
+    #[test]
+    fn mixed_hard_ceilings_stop_an_active_sibling_without_a_token_grant() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            hard_cost_usd: Some(1.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        assert!(!stop.stopped());
+
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 20,
+                    cost_usd: Some(1.0),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(settled.report.active_reservations, 1);
+        assert!(settled
+            .report
+            .reasons
+            .contains(&BudgetReason::HardCostCeilingReached));
+        assert!(stop.stopped());
+    }
+
+    #[test]
+    fn token_only_ceiling_stops_granted_and_ungranted_siblings() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let granted = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let ungranted = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger.live_token_grant(granted.id).unwrap().unwrap();
+        let granted_stop = grant.stop_handle();
+        let ungranted_stop = ledger.live_cost_stop_handle(ungranted.id).unwrap();
+        assert!(!granted_stop.stopped());
+        assert!(!ungranted_stop.stopped());
+
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 100,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(settled.report.active_reservations, 2);
+        assert!(ledger.dispatch_stopped());
+        assert!(granted_stop.stopped());
+        assert!(ungranted_stop.stopped());
+    }
+
+    #[test]
+    fn settled_hard_cost_ceiling_stops_active_sibling() {
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(100),
+            hard_cost_usd: Some(1.0),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+        let stop = sibling_grant.stop_handle();
+        assert!(ledger.live_cost_stop_handle(sibling.id).is_none());
+        assert!(!sibling_grant.stopped());
+        assert!(!stop.stopped());
+
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 20,
+                    cost_usd: Some(1.0),
+                },
+            )
+            .unwrap();
+
+        assert_eq!(settled.report.consumed.cost_usd, Some(1.0));
+        assert!(ledger.dispatch_stopped());
+        assert!(sibling_grant.stopped());
+        assert!(stop.stopped());
+        assert!(ledger
+            .lock_state()
+            .unwrap()
+            .persistent_reasons
+            .contains(&BudgetReason::HardCostCeilingReached));
     }
 
     #[test]
@@ -3692,6 +5417,1621 @@ mod tests {
         }
     }
 
+    #[test]
+    fn priced_measurement_below_live_floor_is_incomplete() {
+        let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+        let reservation = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        ledger
+            .live_cost_stop_handle(reservation.id)
+            .unwrap()
+            .record_observed(80);
+
+        let settled = ledger
+            .reconcile(
+                reservation.id,
+                UsageMeasurement::Reliable {
+                    tokens: 10,
+                    cost_usd: Some(0.01),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.charged.tokens, 80);
+        assert_eq!(settled.charged.cost_usd, None);
+        assert!(!settled.report.usage_complete);
+        assert!(!settled.report.cost_complete);
+        assert!(settled
+            .report
+            .reasons
+            .contains(&BudgetReason::EstimatedProviderUsage));
+        assert!(ledger.dispatch_stopped());
+        assert_eq!(ledger.lock_state().unwrap().consumed_cost_usd, 0.25);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_keeps_funded_sibling_running() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(100), "funded-sibling")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let second = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let second_stop = ledger.live_cost_stop_handle(second.id).unwrap();
+
+        ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 50,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert!(!second_stop.stopped());
+        assert!(matches!(
+            ledger.reserve(request(1, None)).unwrap(),
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::HardTokenCeiling {
+                    limit: 100,
+                    committed: 100,
+                    requested: 1,
+                },
+                ..
+            }
+        ));
+        assert!(!second_stop.stopped());
+        ledger
+            .reconcile(
+                second.id,
+                UsageMeasurement::Reliable {
+                    tokens: 50,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert!(ledger.dispatch_stopped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_counts_active_siblings_live_usage() {
+        let (_temp, repo) = rolling_repo();
+        let _guard = crate::budget_ledger::bind_rolling_budget(
+            &repo,
+            rolling_quota(100),
+            "observed-sibling",
+        )
+        .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let second = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let second_stop = ledger.live_cost_stop_handle(second.id).unwrap();
+        second_stop.record_observed(50);
+        assert!(!second_stop.stopped());
+
+        ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 50,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert!(second_stop.stopped());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_live_observation_stops_active_sibling_at_quota() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(100), "live-quota")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let second = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let second_stop = ledger.live_cost_stop_handle(second.id).unwrap();
+        ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 90,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        assert!(!second_stop.stopped());
+
+        second_stop.record_observed(10);
+        assert!(second_stop.stopped());
+        assert!(ledger.dispatch_stopped());
+        assert!(ledger
+            .report()
+            .unwrap()
+            .reasons
+            .contains(&BudgetReason::HardTokenCeilingReached));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_exhaustion_drain_persists_geometric_floors() {
+        let (_temp, repo) = rolling_repo();
+        let _guard = crate::budget_ledger::bind_rolling_budget(
+            &repo,
+            rolling_quota(1_000),
+            "exhaustion-drain",
+        )
+        .unwrap();
+        let ledger = RunBudgetLedger::new(token_limits(20, 20)).unwrap();
+        let reservation = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger.live_token_grant(reservation.id).unwrap().unwrap();
+        assert_eq!(grant.tokens(), 20);
+        let events_before_drain = ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+
+        for observed in 21..=120 {
+            grant.exhaust_with_observed(observed);
+        }
+
+        let floor_events =
+            ledger.lock_rolling().unwrap().unwrap().ledger.event_count() - events_before_drain;
+        assert!(floor_events <= 8, "persisted {floor_events} drain floors");
+        let state = ledger.lock_state().unwrap();
+        assert_eq!(state.persisted_rolling_floors[&reservation.id], 84);
+        assert_eq!(state.live_observed_tokens[&reservation.id], 120);
+        assert!(state.force_stop);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_live_floor_appends_geometrically_and_persists_large_jumps() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(1_000), "live-floors")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let first_stop = ledger.live_cost_stop_handle(first.id).unwrap();
+        for observed in 21..=520 {
+            first_stop.record_observed(observed);
+        }
+        let floor_events = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+        assert_eq!(floor_events(), 5); // Admission plus floors at 40, 80, 160 and 320.
+        assert_eq!(
+            ledger.lock_state().unwrap().live_observed_tokens[&first.id],
+            520
+        );
+
+        let second = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let second_stop = ledger.live_cost_stop_handle(second.id).unwrap();
+        let before_jump = floor_events();
+        second_stop.record_observed(80);
+        assert_eq!(floor_events(), before_jump + 1);
+        assert_eq!(
+            ledger.lock_state().unwrap().persisted_rolling_floors[&second.id],
+            80
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_live_floor_persists_on_quota_crossing_and_exhaustion() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(100), "quota-crossing")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(token_limits(150, 200)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(50, None)).unwrap());
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 50,
+                    cost_usd: Some(0.0),
+                },
+            )
+            .unwrap();
+        assert!(settled.report.new_dispatch_allowed);
+        let second = admitted_reservation(ledger.reserve(request(30, None)).unwrap());
+        let grant = ledger.live_token_grant(second.id).unwrap().unwrap();
+        grant.record_observed(49);
+        assert!(!ledger
+            .lock_state()
+            .unwrap()
+            .persisted_rolling_floors
+            .contains_key(&second.id));
+        grant.record_observed(50);
+        assert_eq!(
+            ledger.lock_state().unwrap().persisted_rolling_floors[&second.id],
+            50
+        );
+        grant.record_observed(51);
+        assert_eq!(
+            ledger.lock_state().unwrap().persisted_rolling_floors[&second.id],
+            50
+        );
+        grant.record_observed(100);
+        assert_eq!(
+            ledger.lock_state().unwrap().persisted_rolling_floors[&second.id],
+            100
+        );
+        let floor_events = ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+        grant.exhaust_with_observed(100);
+        assert_eq!(
+            ledger.lock_rolling().unwrap().unwrap().ledger.event_count(),
+            floor_events
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_quota_stop_persists_all_active_observation_floors() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(100);
+        {
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "sibling-floors").unwrap();
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, Some(0.2))).unwrap());
+            let second = admitted_reservation(ledger.reserve(request(40, Some(0.4))).unwrap());
+            let first_stop = ledger.live_cost_stop_handle(first.id).unwrap();
+            let second_stop = ledger.live_cost_stop_handle(second.id).unwrap();
+            first_stop.record_observed(38);
+            assert!(!first_stop.stopped());
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .is_empty());
+
+            second_stop.record_observed(62);
+            assert!(first_stop.stopped());
+            assert!(second_stop.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(first.id, 38), (second.id, 62)])
+            );
+            assert_eq!(
+                ledger.lock_rolling().unwrap().unwrap().ledger.event_count(),
+                4
+            );
+        }
+
+        for operation in ["recover unsettled siblings", "replay recovered siblings"] {
+            let reopened = WorkspaceBudgetLedger::open_or_create(&repo).expect(operation);
+            assert_eq!(reopened.event_count(), 6);
+            let usage = reopened
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap();
+            assert_eq!(usage.tokens, 100);
+            assert_eq!(usage.cost_usd, None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_local_grant_stop_preserves_sibling_floor_and_terminal_slots() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "local-grant-stop").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(token_limits(130, 140)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+            assert_eq!(grant.tokens(), 60);
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .partitioned_grants
+                .contains(&first.id));
+            assert_eq!(event_count(), 4092);
+
+            stop.record_observed(47);
+            grant.exhaust_with_observed(61);
+            assert!(grant.stopped());
+            assert!(grant.locally_exhausted());
+            assert!(!stop.stopped());
+            assert!(!ledger.dispatch_stopped());
+            assert_eq!(event_count(), 4093);
+            {
+                let state = ledger.lock_state().unwrap();
+                assert_eq!(state.stop_floor_persisted, BTreeSet::from([first.id]));
+                assert_eq!(
+                    state.persisted_rolling_floors,
+                    BTreeMap::from([(first.id, 61)])
+                );
+            }
+
+            grant.record_observed(62);
+            stop.record_observed(65);
+            assert!(stop.stopped());
+            assert!(!grant.locally_exhausted());
+            assert_eq!(event_count(), 4094);
+            let state = ledger.lock_state().unwrap();
+            assert_eq!(
+                state.stop_floor_persisted,
+                BTreeSet::from([first.id, sibling.id])
+            );
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(first.id, 61), (sibling.id, 65)])
+            );
+            assert_eq!(
+                state.persistent_reasons,
+                BTreeSet::from([
+                    BudgetReason::LiveTokenGrantExhausted,
+                    BudgetReason::HardTokenCeilingReached,
+                    BudgetReason::MissingPricing,
+                ])
+            );
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(recovered.event_count(), 4096);
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            126
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_ordinary_floor_capacity_stop_preserves_sibling_slots() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "ordinary-floor-capacity")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(token_limits(130, 140)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        let first_stop = grant.stop_handle();
+        let sibling_stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+        assert_eq!(grant.tokens(), 60);
+        assert_eq!(event_count(), 4092);
+
+        sibling_stop.record_observed(47);
+        first_stop.record_observed(61);
+        assert!(first_stop.stopped());
+        assert!(!sibling_stop.stopped());
+        assert!(!ledger.dispatch_stopped());
+        grant.exhaust_with_observed(61);
+        assert_eq!(event_count(), 4093);
+        {
+            let state = ledger.lock_state().unwrap();
+            assert_eq!(state.stop_floor_persisted, BTreeSet::from([first.id]));
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(first.id, 61)])
+            );
+        }
+
+        sibling_stop.record_observed(65);
+        assert!(sibling_stop.stopped());
+        assert_eq!(event_count(), 4094);
+        assert_eq!(
+            ledger.lock_state().unwrap().persisted_rolling_floors[&sibling.id],
+            65
+        );
+        for (id, tokens) in [(first.id, 61), (sibling.id, 65)] {
+            ledger
+                .reconcile(
+                    id,
+                    UsageMeasurement::Reliable {
+                        tokens,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(event_count(), 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_grant_crossing_after_capacity_stop_persists_or_fails_closed() {
+        for settle_siblings in [true, false] {
+            let (_temp, repo) = rolling_repo();
+            let quota = rolling_quota(120);
+            let now = unix_now().unwrap();
+            WorkspaceBudgetLedger::seed_history(&repo, 4087, now - quota.window_seconds - 1)
+                .unwrap();
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "capacity-stop-crossing")
+                    .unwrap();
+            {
+                let ledger = RunBudgetLedger::new(token_limits(170, 180)).unwrap();
+                let reserve =
+                    || admitted_reservation(ledger.reserve(request(20, None)).unwrap()).id;
+                let first = reserve();
+                let siblings = [reserve(), reserve()];
+                let grant = ledger.live_token_grant(first).unwrap().unwrap();
+                let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+                assert_eq!(grant.tokens(), 60);
+                assert_eq!(event_count(), 4090);
+
+                grant.record_observed(40);
+                assert!(grant.locally_exhausted());
+                assert_eq!(event_count(), 4091);
+                {
+                    let state = ledger.lock_state().unwrap();
+                    assert_eq!(state.stop_floor_persisted, BTreeSet::from([first]));
+                    assert_eq!(state.persisted_rolling_floors[&first], 40);
+                    assert!(!state.observed_exhausted_grants.contains(&first));
+                }
+
+                for sibling in siblings {
+                    if settle_siblings {
+                        // Settlement releases each sibling's unused stop-floor slot.
+                        ledger
+                            .reconcile(
+                                sibling,
+                                UsageMeasurement::Reliable {
+                                    tokens: 20,
+                                    cost_usd: None,
+                                },
+                            )
+                            .unwrap();
+                    } else {
+                        // Fill the last two non-terminal slots with sibling stop floors.
+                        let sibling_grant = ledger
+                            .live_token_grant_with_limit(sibling, Some(20))
+                            .unwrap()
+                            .unwrap();
+                        sibling_grant.exhaust_with_observed(21);
+                        assert!(sibling_grant.locally_exhausted());
+                    }
+                }
+                assert_eq!(event_count(), 4093);
+                assert!(!ledger.dispatch_stopped());
+
+                grant.exhaust_with_observed(61);
+                let expected_floor = if settle_siblings { 61 } else { 40 };
+                {
+                    let state = ledger.lock_state().unwrap();
+                    assert!(state.observed_exhausted_grants.contains(&first));
+                    assert_eq!(state.live_observed_tokens[&first], 61);
+                    assert_eq!(state.persisted_rolling_floors[&first], expected_floor);
+                    assert_eq!(state.force_stop, !settle_siblings);
+                    assert_eq!(
+                        state
+                            .persistent_reasons
+                            .contains(&BudgetReason::MissingProviderUsage),
+                        !settle_siblings
+                    );
+                }
+                assert_eq!(event_count(), if settle_siblings { 4094 } else { 4093 });
+
+                if settle_siblings {
+                    // One non-terminal slot remains, but this tick is below the doubling threshold.
+                    grant.exhaust_with_observed(62);
+                    assert!(grant.locally_exhausted());
+                    assert_eq!(event_count(), 4094);
+                    let state = ledger.lock_state().unwrap();
+                    assert_eq!(state.live_observed_tokens[&first], 62);
+                    assert_eq!(state.persisted_rolling_floors[&first], 61);
+                }
+            }
+
+            let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            assert_eq!(
+                recovered.event_count(),
+                if settle_siblings { 4095 } else { 4096 }
+            );
+            assert_eq!(
+                recovered
+                    .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                    .unwrap()
+                    .tokens,
+                if settle_siblings { 101 } else { 82 }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_run_wide_capacity_stop_flushes_both_observation_floors() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "run-wide-capacity").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let first_stop = ledger.live_cost_stop_handle(first.id).unwrap();
+            let sibling_stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+            assert_eq!(event_count(), 4092);
+
+            sibling_stop.record_observed(30);
+            assert_eq!(event_count(), 4092);
+            assert!(!sibling_stop.stopped());
+            first_stop.record_observed(40);
+            assert!(ledger.dispatch_stopped());
+            assert!(first_stop.stopped() && sibling_stop.stopped());
+            assert_eq!(event_count(), 4094);
+            let state = ledger.lock_state().unwrap();
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::MissingProviderUsage));
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(first.id, 40), (sibling.id, 30)])
+            );
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(recovered.event_count(), 4096);
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            70
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_capped_grant_capacity_stop_is_local_with_open_ceilings() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "capped-floor-capacity")
+                .unwrap();
+        {
+            let ledger = RunBudgetLedger::new(token_limits(130, 140)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            // Bind before the sibling reserves so this capped grant is not partitioned.
+            let grant = ledger
+                .live_token_grant_with_limit(first.id, Some(45))
+                .unwrap()
+                .unwrap();
+            let sibling = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let sibling_stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            assert_eq!(grant.tokens(), 45);
+            assert!(!grant.locally_exhausted());
+            assert!(!ledger
+                .lock_state()
+                .unwrap()
+                .partitioned_grants
+                .contains(&first.id));
+            assert_eq!(
+                ledger.lock_rolling().unwrap().unwrap().ledger.event_count(),
+                4092
+            );
+
+            grant.record_observed(41);
+            assert!(grant.stopped());
+            assert!(grant.locally_exhausted());
+            assert!(!sibling_stop.stopped());
+            assert!(!ledger.dispatch_stopped());
+            assert_eq!(
+                ledger.lock_rolling().unwrap().unwrap().ledger.event_count(),
+                4093
+            );
+            let state = ledger.lock_state().unwrap();
+            assert!(!state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::LiveTokenGrantExhausted));
+            assert_eq!(state.stop_floor_persisted, BTreeSet::from([first.id]));
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(first.id, 41)])
+            );
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            81
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_local_grant_first_overshoot_persists_below_geometric_threshold() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(1_000);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "first-local-overshoot")
+                .unwrap();
+        {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let grant = ledger
+                .live_token_grant_with_limit(first.id, Some(20))
+                .unwrap()
+                .unwrap();
+            let sibling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            assert_eq!(grant.tokens(), 20);
+            let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+            let before = event_count();
+
+            grant.exhaust_with_observed(20);
+            assert!(grant.locally_exhausted());
+            assert_eq!(event_count(), before);
+            assert!(ledger.lock_state().unwrap().stop_floor_persisted.is_empty());
+
+            grant.record_observed(25);
+            assert_eq!(event_count(), before + 1);
+            {
+                let state = ledger.lock_state().unwrap();
+                assert!(!state.force_stop);
+                assert_eq!(state.stop_floor_persisted, BTreeSet::from([first.id]));
+                assert_eq!(state.persisted_rolling_floors[&first.id], 25);
+            }
+            // Later drain observations retain the geometric checkpoint policy.
+            grant.record_observed(26);
+            assert_eq!(event_count(), before + 1);
+            ledger
+                .reconcile(
+                    sibling.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 0,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap();
+            assert!(grant.locally_exhausted());
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            25
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_run_stop_flushes_sibling_below_rolling_quota() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(350);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "settlement-run-stop").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(token_limits(250, 250)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            stop.record_observed(140);
+            assert!(!stop.stopped());
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .is_empty());
+
+            let settled = ledger
+                .reconcile(
+                    first.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 120,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(settled.charged.tokens, 120);
+            assert!(stop.stopped());
+            assert!(!settled.report.new_dispatch_allowed);
+            let state = ledger.lock_state().unwrap();
+            assert!(state.force_stop);
+            assert_eq!(state.persisted_rolling_floors[&sibling.id], 140);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+        }
+
+        // The sibling never settles: crash recovery must retain its observed floor.
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            260
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_recovers_stop_floor_before_flushing_sibling_at_capacity() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "stop-floor-recovery").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(token_limits(130, 140)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+            assert_eq!(grant.tokens(), 60);
+            assert_eq!(event_count(), 4092);
+
+            stop.record_observed(47);
+            // Fail the stop-floor append's directory sync and its immediate recovery sync.
+            crate::state_journal::fail_next_journal_directory_syncs(2);
+            grant.exhaust_with_observed(61);
+            assert!(ledger.dispatch_stopped());
+            assert!(stop.stopped());
+            assert_eq!(event_count(), 4092);
+            assert!(ledger.lock_state().unwrap().stop_floor_persisted.is_empty());
+
+            // The higher drain observation reaches the quota and flushes both reservations.
+            grant.record_observed(73);
+            assert_eq!(event_count(), 4094);
+            {
+                let state = ledger.lock_state().unwrap();
+                assert_eq!(
+                    state.stop_floor_persisted,
+                    BTreeSet::from([first.id, sibling.id])
+                );
+                assert_eq!(
+                    state.persisted_rolling_floors,
+                    BTreeMap::from([(first.id, 61), (sibling.id, 47)])
+                );
+            }
+
+            for (id, tokens) in [(first.id, 73), (sibling.id, 47)] {
+                ledger
+                    .reconcile(
+                        id,
+                        UsageMeasurement::Reliable {
+                            tokens,
+                            cost_usd: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(event_count(), 4096);
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(recovered.event_count(), 4096);
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            120
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_provider_rate_limit_flushes_active_floor_at_capacity() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(120);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4093, now - quota.window_seconds - 1).unwrap();
+        {
+            let _guard = crate::budget_ledger::bind_rolling_budget(
+                &repo,
+                quota,
+                "provider-rate-limit-capacity",
+            )
+            .unwrap();
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let reservation = admitted_reservation(ledger.reserve(request(30, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(reservation.id).unwrap();
+            let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+            stop.record_observed(45);
+            assert_eq!(event_count(), 4094);
+            assert!(!stop.stopped());
+            assert!(!ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .contains_key(&reservation.id));
+
+            let result = ledger
+                .record_provider_error(&ProviderError::RateLimited("tokens per minute".into()));
+            assert!(matches!(
+                result,
+                Err(BudgetError::RollingLedgerUnavailable(msg)) if msg.contains("capacity")
+            ));
+            assert!(stop.stopped());
+            assert!(ledger.dispatch_stopped());
+            assert_eq!(event_count(), 4095);
+            assert_eq!(
+                ledger.lock_state().unwrap().persisted_rolling_floors[&reservation.id],
+                45
+            );
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(recovered.event_count(), 4096);
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            45
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_run_grant_stop_persists_active_sibling_floor_with_quota_headroom() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(200);
+        {
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "run-grant-stop").unwrap();
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(40, None)).unwrap());
+            let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+
+            stop.record_observed(47);
+            assert!(!stop.stopped());
+            assert_eq!(ledger.lock_state().unwrap().rolling_floor(sibling.id), 40);
+
+            grant.exhaust_with_observed(61);
+            assert!(ledger.dispatch_stopped());
+            assert!(grant.stopped());
+            assert!(stop.stopped());
+            assert_eq!(
+                ledger.lock_state().unwrap().persisted_rolling_floors,
+                BTreeMap::from([(first.id, 61), (sibling.id, 47)])
+            );
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            108
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_run_hard_ceiling_flushes_observation_below_floor_threshold() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(200);
+        {
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "run-hard-floor").unwrap();
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            let settled = admitted_reservation(ledger.reserve(request(70, None)).unwrap());
+            ledger
+                .reconcile(
+                    settled.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 70,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap();
+            let worker = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(worker.id).unwrap();
+
+            stop.record_observed(30);
+            assert!(stop.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            assert_eq!(state.persisted_rolling_floors[&worker.id], 30);
+        }
+
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            100
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_stop_persists_active_sibling_floor() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(250);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "settlement-stop").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let sibling = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+            let settling = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            stop.record_observed(140);
+            assert!(!stop.stopped());
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .is_empty());
+
+            let settled = ledger
+                .reconcile(
+                    settling.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 120,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(settled.charged.tokens, 120);
+            assert!(!settled.report.new_dispatch_allowed);
+            assert!(stop.stopped());
+            assert_eq!(
+                ledger.lock_state().unwrap().persisted_rolling_floors[&sibling.id],
+                140
+            );
+        }
+
+        let reopened = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let usage = reopened
+            .lock_rolling()
+            .unwrap()
+            .unwrap()
+            .ledger
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        assert_eq!(usage.tokens, 260);
+        assert!(matches!(
+            reopened.reserve(request(1, None)).unwrap(),
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::NewDispatchStopped,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_preserves_sibling_terminal_slot_when_refresh_exceeds_capacity() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(200);
+        let now = unix_now().unwrap();
+        WorkspaceBudgetLedger::seed_history(&repo, 4090, now - quota.window_seconds - 1).unwrap();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "settlement-floor-capacity")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(200),
+            hard_cost_usd: Some(1.0),
+            ..RunBudgetLimits::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(20, Some(0.25))).unwrap());
+        let first_grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+        first_grant.record_observed(40);
+        sibling_grant.record_observed(40);
+        assert!(first_grant.locally_exhausted() && sibling_grant.locally_exhausted());
+        sibling_grant.record_observed(80);
+        let event_count = || ledger.lock_rolling().unwrap().unwrap().ledger.event_count();
+        assert_eq!(event_count(), 4094);
+        assert!(!ledger.dispatch_stopped());
+
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 40,
+                    cost_usd: Some(1.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.charged.tokens, 40);
+        assert_eq!(event_count(), 4095);
+        {
+            let state = ledger.lock_state().unwrap();
+            assert!(state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardCostCeilingReached));
+            assert!(!state.active.contains_key(&first.id));
+            assert_eq!(state.consumed_tokens, 40);
+            assert_eq!(state.charges.len(), 1);
+            assert!(state.active.contains_key(&sibling.id));
+            assert_eq!(state.persisted_rolling_floors[&sibling.id], 40);
+            assert_eq!(state.live_observed_tokens[&sibling.id], 80);
+        }
+
+        let settled = ledger
+            .reconcile(
+                sibling.id,
+                UsageMeasurement::Reliable {
+                    tokens: 80,
+                    cost_usd: Some(0.25),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.charged.tokens, 80);
+        assert_eq!(event_count(), 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_settlement_commits_before_sibling_floor_publish_failure() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(250);
+        let run_id = "settlement-floor-publish-failure";
+        let _guard = crate::budget_ledger::bind_rolling_budget(&repo, quota, run_id).unwrap();
+        let ledger = RunBudgetLedger::new(token_limits(450, 500)).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(100, None)).unwrap());
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        ledger
+            .bind_dispatch(
+                first.id,
+                BudgetDispatchInvocation {
+                    run_id: run_id.into(),
+                    assignment_id: "first".into(),
+                    parent_id: None,
+                    attempt: 1,
+                    runtime: "codex".into(),
+                    account: BudgetAccountIdentity::LocalAuth,
+                    command_sha256: "b".repeat(64),
+                },
+                &grant,
+            )
+            .unwrap();
+        let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        grant.record_observed(105);
+        stop.record_observed(140);
+        assert!(!stop.stopped());
+
+        // The terminal is record 3 and the first sibling floor is record 4.
+        let blocked_record = repo
+            .join(".git/maco/state")
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .join("workspace/00000000000000000004.json");
+        std::fs::create_dir(&blocked_record).unwrap();
+        let error = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 120,
+                    cost_usd: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BudgetError::RollingLedgerUnavailable(message)
+                if message.contains("failed to persist a rolling budget journal record")
+        ));
+        {
+            let state = ledger.lock_state().unwrap();
+            assert!(!state.active.contains_key(&first.id));
+            assert!(!state.live_grants.contains_key(&first.id));
+            assert!(!state.live_observed_tokens.contains_key(&first.id));
+            let binding = &state.dispatch_bindings[&first.id];
+            assert_eq!(binding.state, BudgetDispatchState::Settled);
+            assert_eq!(binding.charged_tokens, Some(120));
+            assert_eq!(state.consumed_tokens, 120);
+            assert_eq!(state.charges.len(), 1);
+            assert!(state.active.contains_key(&sibling.id));
+            assert!(state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            assert!(state.persisted_rolling_floors.is_empty());
+        }
+        assert!(stop.stopped());
+
+        std::fs::remove_dir(blocked_record).unwrap();
+        stop.record_observed(141);
+        {
+            let state = ledger.lock_state().unwrap();
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(sibling.id, 141)])
+            );
+            assert!(!state
+                .persistent_reasons
+                .contains(&BudgetReason::MissingProviderUsage));
+        }
+        assert_eq!(
+            ledger.lock_rolling().unwrap().unwrap().ledger.event_count(),
+            4
+        );
+        drop((grant, stop, ledger));
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(recovered.event_count(), 5);
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            261
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_quota_admission_counts_active_live_overage() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(100), "live-overage")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(200),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger
+            .live_token_grant_with_limit(first.id, Some(20))
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.tokens(), 20);
+        grant.record_observed(75);
+
+        assert!(matches!(
+            ledger.reserve(request(10, None)).unwrap(),
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::HardTokenCeiling {
+                    limit: 100,
+                    committed: 95,
+                    requested: 10,
+                },
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_only_stop_handle_counts_active_live_overage() {
+        let (_temp, repo) = rolling_repo();
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, rolling_quota(100), "rolling-only")
+                .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        assert!(ledger.live_token_grant(first.id).unwrap().is_none());
+        let stop = ledger.live_cost_stop_handle(first.id).unwrap();
+        stop.record_observed(75);
+        admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+
+        assert!(matches!(
+            ledger.reserve(request(10, None)).unwrap(),
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::HardTokenCeiling {
+                    limit: 100,
+                    committed: 95,
+                    requested: 10,
+                },
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_only_live_floor_survives_failed_settlement_and_recovery() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(100);
+        let _guard = crate::budget_ledger::bind_rolling_budget(
+            &repo,
+            quota,
+            "failed-rolling-only-settlement",
+        )
+        .unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let stop = ledger.live_cost_stop_handle(first.id).unwrap();
+        stop.record_observed(80);
+        assert!(!stop.stopped());
+
+        let blocked_record = repo
+            .join(".git/maco/state")
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .join("workspace/00000000000000000003.json");
+        std::fs::create_dir(&blocked_record).unwrap();
+        let error = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 80,
+                    cost_usd: None,
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BudgetError::RollingLedgerUnavailable(message)
+                if message.contains("failed to persist a rolling budget journal record")
+        ));
+        assert!(stop.stopped());
+        std::fs::remove_dir(blocked_record).unwrap();
+        drop((stop, ledger));
+
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        let usage = reopened
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        assert_eq!(usage.tokens, 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_floor_write_failure_latches_and_settlement_retries_after_restore() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(100);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "failed-floor-write").unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let stop = ledger.live_cost_stop_handle(first.id).unwrap();
+
+        // The reservation is record 1, so the floor append targets record 2.
+        let blocked_record = repo
+            .join(".git/maco/state")
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .join("workspace/00000000000000000002.json");
+        std::fs::create_dir(&blocked_record).unwrap();
+        std::thread::scope(|scope| {
+            let (entering_wait, ready) = std::sync::mpsc::channel();
+            let waiter_ledger = &ledger;
+            let waiter = scope.spawn(move || {
+                let mut state = waiter_ledger.lock_state().unwrap();
+                entering_wait.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !state.force_stop {
+                    let (next, timeout) = waiter_ledger
+                        .changed
+                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "floor failure did not wake waiter");
+                    state = next;
+                }
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            stop.record_observed(80);
+            waiter.join().unwrap();
+        });
+        {
+            let state = ledger.lock_state().unwrap();
+            assert!(state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::MissingProviderUsage));
+            assert_eq!(state.live_observed_tokens.get(&first.id), Some(&80));
+            assert!(!state.persisted_rolling_floors.contains_key(&first.id));
+        }
+
+        std::fs::remove_dir(blocked_record).unwrap();
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 10,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.charged.tokens, 80);
+        drop((stop, ledger));
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        let usage = reopened
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        assert_eq!(usage.tokens, 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_drain_observation_resyncs_after_failed_floor_publish() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(1_000);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "floor-publish-recovery")
+                .unwrap();
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let reservation = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(reservation.id).unwrap();
+
+            // Fail the append's directory sync and its immediate recovery sync.
+            crate::state_journal::fail_next_journal_directory_syncs(2);
+            stop.record_observed(40);
+            assert!(stop.stopped());
+            let recovery_error = ledger
+                .lock_rolling()
+                .unwrap()
+                .unwrap()
+                .ledger
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap_err();
+            assert!(recovery_error
+                .to_string()
+                .contains("must recover its partially published record"));
+
+            stop.record_observed(80);
+            assert_eq!(
+                ledger.lock_state().unwrap().persisted_rolling_floors[&reservation.id],
+                80
+            );
+            let rolling = ledger.lock_rolling().unwrap().unwrap();
+            assert_eq!(rolling.ledger.event_count(), 3);
+        }
+
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        let usage = reopened
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        assert_eq!(usage.tokens, 80);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_recovers_published_terminal_before_flushing_sibling() {
+        for release in [false, true] {
+            let (_temp, repo) = rolling_repo();
+            let quota = rolling_quota(120);
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "terminal-recovery")
+                    .unwrap();
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(35, Some(0.2))).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(40, Some(0.4))).unwrap());
+            let first_stop = ledger.live_cost_stop_handle(first.id).unwrap();
+            let sibling_stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            first_stop.record_observed(55);
+            sibling_stop.record_observed(47);
+
+            // Fail the terminal's publish sync and its immediate recovery sync.
+            crate::state_journal::fail_next_journal_directory_syncs(2);
+            let error = if release {
+                ledger.release(first.id).unwrap_err()
+            } else {
+                ledger
+                    .reconcile(
+                        first.id,
+                        UsageMeasurement::Reliable {
+                            tokens: 55,
+                            cost_usd: Some(0.2),
+                        },
+                    )
+                    .unwrap_err()
+            };
+            crate::state_journal::fail_next_journal_directory_syncs(0);
+            assert!(
+                matches!(error, BudgetError::RollingLedgerUnavailable(message)
+                if message.contains("failed to recover a partially published rolling budget journal"))
+            );
+            assert!(ledger.lock_state().unwrap().active.contains_key(&first.id));
+            assert!(ledger
+                .lock_rolling()
+                .unwrap()
+                .unwrap()
+                .uncertain_settlements
+                .contains_key(&first.id));
+
+            sibling_stop.record_observed(68);
+            let state = ledger.lock_state().unwrap();
+            assert_eq!(
+                state.active.keys().copied().collect::<Vec<_>>(),
+                [sibling.id]
+            );
+            assert_eq!(
+                state.live_observed_tokens,
+                BTreeMap::from([(sibling.id, 68)])
+            );
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(sibling.id, 68)])
+            );
+            assert_eq!(state.stop_floor_persisted, BTreeSet::from([sibling.id]));
+            assert_eq!(state.reserved_tokens, 40);
+            assert_eq!(state.consumed_tokens, if release { 0 } else { 55 });
+            assert_eq!(state.charges.len(), usize::from(!release));
+            assert_eq!(
+                state.persistent_reasons,
+                BTreeSet::from([BudgetReason::HardTokenCeilingReached])
+            );
+            let rolling = ledger.lock_rolling().unwrap().unwrap();
+            assert!(rolling.uncertain_settlements.is_empty());
+            assert_eq!(rolling.ledger.event_count(), 4);
+            let usage = rolling
+                .ledger
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap();
+            assert_eq!(usage.tokens, 123);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_journal_write_failure_stops_siblings_and_retains_retry_floor() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(100);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "failed-settlement").unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits {
+            hard_tokens: Some(75),
+            ..Default::default()
+        })
+        .unwrap();
+        let first = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let sibling = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        grant.record_observed(40);
+        let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+        assert!(!stop.stopped());
+
+        // Two reservations and the live floor precede the failing settlement append.
+        let blocked_record = repo
+            .join(".git/maco/state")
+            .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+            .join("workspace/00000000000000000004.json");
+        std::fs::create_dir(&blocked_record).unwrap();
+        std::thread::scope(|scope| {
+            let (entering_wait, ready) = std::sync::mpsc::channel();
+            let waiter_ledger = &ledger;
+            let waiter = scope.spawn(move || {
+                let mut state = waiter_ledger.lock_state().unwrap();
+                entering_wait.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !state.force_stop {
+                    let (next, timeout) = waiter_ledger
+                        .changed
+                        .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out(),
+                        "settlement failure did not wake waiter"
+                    );
+                    state = next;
+                }
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let error = ledger
+                .reconcile(
+                    first.id,
+                    UsageMeasurement::Reliable {
+                        tokens: 80,
+                        cost_usd: None,
+                    },
+                )
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                BudgetError::RollingLedgerUnavailable(message)
+                    if message.contains("failed to persist a rolling budget journal record")
+            ));
+            waiter.join().unwrap();
+        });
+        assert!(stop.stopped());
+        {
+            let state = ledger.lock_state().unwrap();
+            assert!(state.force_stop);
+            assert!(state
+                .persistent_reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            assert_eq!(state.live_observed_tokens.get(&first.id), Some(&80));
+            assert!(state.active.contains_key(&first.id));
+            assert_eq!(state.consumed_tokens, 0);
+        }
+
+        std::fs::remove_dir(blocked_record).unwrap();
+        let settled = ledger
+            .reconcile(
+                first.id,
+                UsageMeasurement::Reliable {
+                    tokens: 10,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(settled.charged.tokens, 80);
+        assert!(stop.stopped());
+        drop((grant, stop, ledger));
+        let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        let usage = reopened
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        // The settlement retains 80 and recovery charges the sibling's recorded 20.
+        assert_eq!(usage.tokens, 100);
+    }
+
+    const LIVE_FLOOR_MEASUREMENTS: [UsageMeasurement; 4] = [
+        UsageMeasurement::Missing,
+        UsageMeasurement::Estimated {
+            tokens: 10,
+            cost_usd: None,
+        },
+        UsageMeasurement::ProviderCapacityRejected {
+            reported_tokens: Some(10),
+        },
+        UsageMeasurement::Reliable {
+            tokens: 10,
+            cost_usd: Some(0.0),
+        },
+    ];
+
+    fn assert_live_observation_floor(ledger: &RunBudgetLedger, measurement: UsageMeasurement) {
+        let reservation = admitted_reservation(ledger.reserve(request(25, None)).unwrap());
+        let grant = ledger.live_token_grant(reservation.id).unwrap().unwrap();
+        grant.record_observed(75);
+
+        let settled = ledger.reconcile(reservation.id, measurement).unwrap();
+        assert_eq!(settled.charged.tokens, 75);
+        assert_eq!(settled.report.consumed.tokens, 75);
+    }
+
+    #[test]
+    fn live_observation_floor_is_charged_to_run_ledger() {
+        for measurement in LIVE_FLOOR_MEASUREMENTS {
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            assert_live_observation_floor(&ledger, measurement);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_observation_floor_is_charged_to_rolling_quota() {
+        for measurement in LIVE_FLOOR_MEASUREMENTS {
+            let (_temp, repo) = rolling_repo();
+            let quota = rolling_quota(100);
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "observed-floor-run")
+                    .unwrap();
+            let ledger = RunBudgetLedger::new(token_limits(90, 100)).unwrap();
+            assert_live_observation_floor(&ledger, measurement);
+            drop(ledger);
+            let rolling = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            let usage = rolling
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap();
+            assert_eq!(usage.tokens, 75);
+        }
+    }
+
     fn quota_config(runtime: &str) -> QuotaConfig {
         QuotaConfig {
             version: crate::optimizer::quota_pools::QUOTA_CONFIG_VERSION,
@@ -3981,6 +7321,90 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn aggregate_release_charges_above_reservation_observation_across_reopen() {
+        for block_floor in [false, true] {
+            let (_temp, repo) = rolling_repo();
+            let quota = rolling_quota(100);
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "release-floor-run")
+                    .expect("bind rolling quota");
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).expect("run");
+            let reservation = admitted_reservation(ledger.reserve(request(20, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(reservation.id).unwrap();
+            // The reservation is record 1, so the floor append targets record 2.
+            let blocked_record = repo
+                .join(".git/maco/state")
+                .join(crate::budget_ledger::BUDGET_LEDGER_ROOT_NAME)
+                .join("workspace/00000000000000000002.json");
+            if block_floor {
+                std::fs::create_dir(&blocked_record).unwrap();
+            }
+            stop.record_observed(80);
+            if block_floor {
+                std::fs::remove_dir(&blocked_record).unwrap();
+            }
+
+            ledger.release(reservation.id).expect("release");
+            drop((stop, ledger));
+            let reopened = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+            let usage = reopened
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap();
+            assert_eq!(usage.tokens, 80, "block_floor={block_floor}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rolling_abandonment_stop_persists_active_sibling_floor() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(100);
+        let _guard =
+            crate::budget_ledger::bind_rolling_budget(&repo, quota, "abandonment-stop").unwrap();
+        {
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let first = admitted_reservation(ledger.reserve(request(60, None)).unwrap());
+            let sibling = admitted_reservation(ledger.reserve(request(30, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            stop.record_observed(45);
+            assert!(!stop.stopped());
+            assert!(ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .is_empty());
+
+            let release = ledger.release(first.id).unwrap();
+            assert!(!release.report.new_dispatch_allowed);
+            assert!(stop.stopped());
+            let state = ledger.lock_state().unwrap();
+            assert!(!state.active.contains_key(&first.id));
+            assert_eq!(
+                state.persisted_rolling_floors,
+                BTreeMap::from([(sibling.id, 45)])
+            );
+        }
+
+        let reopened = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let usage = reopened
+            .lock_rolling()
+            .unwrap()
+            .unwrap()
+            .ledger
+            .usage_in_window(quota.window_seconds, unix_now().unwrap())
+            .unwrap();
+        assert_eq!(usage.tokens, 105);
+        assert!(matches!(
+            reopened.reserve(request(1, None)).unwrap(),
+            BudgetAdmission::Refused {
+                refusal: BudgetAdmissionRefusal::NewDispatchStopped,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn aggregate_reconciliation_replaces_reservation_without_double_counting() {
         let (_temp, repo) = rolling_repo();
@@ -4175,6 +7599,43 @@ mod tests {
             .expect("recovered pool attribution");
         assert_eq!(pool_usage.tokens, 40);
         assert_eq!(pool_usage.requests, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_rate_limit_flushes_active_sibling_floor_for_recovery() {
+        let (_temp, repo) = rolling_repo();
+        let quota = rolling_quota(1_000);
+        {
+            let _guard =
+                crate::budget_ledger::bind_rolling_budget(&repo, quota, "rate-limit-sibling")
+                    .unwrap();
+            let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+            let sibling = admitted_reservation(ledger.reserve(request(30, None)).unwrap());
+            let stop = ledger.live_cost_stop_handle(sibling.id).unwrap();
+            stop.record_observed(45);
+            assert!(!stop.stopped());
+            assert!(!ledger
+                .lock_state()
+                .unwrap()
+                .persisted_rolling_floors
+                .contains_key(&sibling.id));
+
+            ledger
+                .record_provider_error(&ProviderError::RateLimited("tokens per minute".into()))
+                .unwrap();
+            assert!(stop.stopped());
+        }
+
+        // Reopen with the sibling still pending, as it would be after a crash.
+        let recovered = WorkspaceBudgetLedger::open_or_create(&repo).unwrap();
+        assert_eq!(
+            recovered
+                .usage_in_window(quota.window_seconds, unix_now().unwrap())
+                .unwrap()
+                .tokens,
+            45
+        );
     }
 
     #[test]

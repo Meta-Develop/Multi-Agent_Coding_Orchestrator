@@ -460,6 +460,20 @@ pub(super) fn validate_supervisor_plan_in_repo(
                 assignment.id
             );
         }
+        if assignment.phase == AssignmentPhase::Planning
+            && !plan.review_lenses.iter().any(|lens| {
+                matches!(
+                    lens.information_scope,
+                    ReviewInformationScope::OutputReportOnly
+                        | ReviewInformationScope::FullChildTranscript
+                )
+            })
+        {
+            bail!(
+                "planning assignment '{}' requires at least one review lens receiving the planning output report or transcript",
+                assignment.id
+            );
+        }
         validate_worker_assignments(assignment)?;
         canonical_environment_requirements(assignment)?;
 

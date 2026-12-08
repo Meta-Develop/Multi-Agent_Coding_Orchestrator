@@ -67,6 +67,7 @@ use crate::safe_state::unsigned_to_u32;
 use crate::safe_state::ReservedDirectory;
 use crate::secure_output::{ReservedOutputFile, SecureOutputRoot};
 use crate::supervise::AgentRole;
+use crate::supervise_budget::{LiveBudgetStopHandle, LiveTokenGrant};
 use crate::worktree::normalize_agent_id;
 use anyhow::{bail, Context, Result};
 #[cfg(target_os = "linux")]
@@ -379,6 +380,7 @@ pub struct ExternalAgentCommand {
     /// model, effort, executable, cwd, invocation, or adapter-config change fails closed.
     writable_runtime_selection: Option<WritableRuntimeSelectionEvidence>,
     live_token_grant: Option<BoundLiveTokenGrant>,
+    pub(crate) live_budget_stop: Option<LiveBudgetStopHandle>,
     /// Parent-private reservation identity and exact Claude launch snapshot. This exists even
     /// when the ledger has no hard-token ceiling and therefore issues no live token grant.
     claude_reservation_binding: Option<BoundClaudeReservationBinding>,
@@ -480,6 +482,7 @@ fn selected_merge_command_snapshot(command: &ExternalAgentCommand) -> ExternalAg
     snapshot.selected_merge_arbiter = None;
     // Budget/IPC capabilities remain with their existing live owners, not result metadata.
     snapshot.live_token_grant = None;
+    snapshot.live_budget_stop = None;
     snapshot.claude_reservation_binding = None;
     snapshot.assignment_messaging_launch = None;
     snapshot.worktree_writable_confinement = None;
@@ -1767,6 +1770,34 @@ struct BoundClaudeReservationBinding {
 }
 
 impl ExternalAgentCommand {
+    pub(crate) fn live_cost_cancellation_scope(
+        &self,
+        cancellation: &ProcessCancellation,
+    ) -> Option<ProcessCancellation> {
+        if let Some(bound) = self
+            .live_token_grant
+            .as_ref()
+            .filter(|_| self.uses_gemini_bridge())
+        {
+            // The bridge owns local stop admission and the released attempt's drain.
+            let grant = bound.grant.clone();
+            return Some(cancellation.child_scope_with_stop_check(move || {
+                grant.stopped() && !grant.locally_exhausted()
+            }));
+        }
+        self.claude_reservation_binding
+            .as_ref()
+            .and_then(|bound| bound.live_token_grant.as_ref())
+            .map(LiveTokenGrant::stop_handle)
+            .or_else(|| {
+                self.live_token_grant
+                    .as_ref()
+                    .map(|bound| bound.grant.stop_handle())
+            })
+            .or_else(|| self.live_budget_stop.clone())
+            .map(|stop| cancellation.child_scope_with_stop_check(move || stop.stopped()))
+    }
+
     pub(crate) fn uses_live_app_server_budget(&self) -> bool {
         should_use_read_only_terminal_app_server(self, ExternalExecutionRuntime::Verified)
             || managed_worker_app_server_shape(self, ExternalExecutionRuntime::Verified)
@@ -3771,6 +3802,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
             assignment_process_launch_kind: None,
@@ -3827,6 +3859,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
             assignment_process_launch_kind: None,
@@ -3883,6 +3916,7 @@ impl ExternalAgentCommand {
             writable_launch_target: WritableLaunchTarget::ManagedChildWorktree,
             writable_runtime_selection: None,
             live_token_grant: None,
+            live_budget_stop: None,
             claude_reservation_binding: None,
             worktree_writable_confinement: None,
             assignment_process_launch_kind: None,
@@ -5529,14 +5563,32 @@ impl ExternalAgentRun {
     pub(crate) fn retain_app_server_parent_evidence_for_test(&mut self) {
         self.stdout.run_metadata.codex_app_server_parent_evidence =
             self.codex_parent_evidence.clone();
-        self.stdout.run_metadata.codex_app_server_usage_complete = self.exit_code == Some(0)
-            && !self.timed_out
-            && self.error.is_none()
-            && self
-                .codex_command_execution_evidence()
-                .is_some_and(|evidence| {
-                    evidence.turn_status == codex_app_server::TurnTerminalStatus::Completed
-                });
+        self.record_app_server_usage_completeness();
+    }
+
+    fn record_app_server_usage_completeness(&mut self) {
+        use codex_app_server::TurnTerminalStatus;
+        self.stdout.run_metadata.codex_app_server_usage_complete = !self.timed_out
+            && if self.budget_interruption().is_some() {
+                self.completed_codex_turn_at_budget_stop()
+                    && !self.stdout.raw_capture_truncated()
+                    && self.stdout.target_launch_attempted
+                    && self.scratch_quiescence_verified()
+                    && self
+                        .authenticated_app_server_evidence()
+                        .is_some_and(|evidence| {
+                            self.codex_parent_evidence.as_ref() == Some(evidence)
+                        })
+                    && self.authenticated_codex_usage().is_some()
+            } else {
+                self.exit_code == Some(0)
+                    && self.error.is_none()
+                    && self
+                        .codex_command_execution_evidence()
+                        .is_some_and(|evidence| {
+                            evidence.turn_status == TurnTerminalStatus::Completed
+                        })
+            };
     }
 
     fn retain_codex_command_execution_evidence(
@@ -5552,7 +5604,15 @@ impl ExternalAgentRun {
         self.stdout.run_metadata.budget_interruption.as_ref()
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn completed_codex_turn_at_budget_stop(&self) -> bool {
+        use codex_app_server::TurnTerminalStatus::Completed;
+        self.budget_interruption().is_some_and(|interruption| {
+            self.codex_command_execution_evidence()
+                .is_some_and(|commands| interruption.acknowledged(commands, Completed))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_budget_interruption_for_test(
         &mut self,
         interruption: codex_app_server::BudgetInterruption,
@@ -5798,6 +5858,11 @@ impl ExternalAgentRun {
     /// proven empty with verified side-effect confinement.
     pub(crate) fn gemini_bridge_evidence(&self) -> Option<&gemini_bridge::HeldEvidence> {
         self.stdout.run_metadata.gemini_bridge.as_ref()
+    }
+
+    pub(crate) fn completed_gemini_turn_at_budget_stop(&self) -> bool {
+        self.gemini_bridge_evidence()
+            .is_some_and(|evidence| evidence.clean_local_budget_stop)
     }
 
     pub(crate) fn source_probe_confirmed_no_provider_release(&self) -> bool {
@@ -7783,7 +7848,14 @@ fn run_external_agent_runtime(
     review_runtime: Option<ExternalPreActionReviewRuntime<'_>>,
 ) -> ExternalAgentRun {
     let identity = spec.live_budget_invocation().ok().flatten();
-    let mut run = run_external_agent_runtime_inner(spec, runtime, cancellation, review_runtime);
+    let budget_cancellation = spec.live_cost_cancellation_scope(cancellation);
+    let mut run = run_external_agent_runtime_inner(
+        spec,
+        runtime,
+        budget_cancellation.as_ref().unwrap_or(cancellation),
+        cancellation,
+        review_runtime,
+    );
     run.stdout.run_metadata.live_budget_invocation = identity;
     run
 }
@@ -7792,6 +7864,7 @@ fn run_external_agent_runtime_inner(
     spec: &ExternalAgentCommand,
     runtime: ExternalExecutionRuntime,
     cancellation: &ProcessCancellation,
+    parent_cancellation: &ProcessCancellation,
     mut review_runtime: Option<ExternalPreActionReviewRuntime<'_>>,
 ) -> ExternalAgentRun {
     let started = Instant::now();
@@ -10177,10 +10250,11 @@ fn run_external_agent_runtime_inner(
             );
             return report;
         };
+        // Keep the transport live on budget stop so the turn driver can interrupt and drain terminal usage.
         let process = if read_only_codex_app_server {
             run_read_only_terminal_app_server_process_with_auth(
                 process_spec,
-                cancellation,
+                parent_cancellation,
                 spec,
                 prompt,
                 codex_auth.as_ref(),
@@ -10190,7 +10264,7 @@ fn run_external_agent_runtime_inner(
         } else if managed_worker_app_server {
             run_managed_worker_app_server_process_with_auth(
                 process_spec,
-                cancellation,
+                parent_cancellation,
                 spec,
                 prompt,
                 codex_auth.as_ref(),
@@ -10212,7 +10286,7 @@ fn run_external_agent_runtime_inner(
             };
             let attempt = run_duplex_app_server_process_with_auth(
                 process_spec,
-                cancellation,
+                parent_cancellation,
                 spec,
                 prompt,
                 review_runtime,
@@ -11484,12 +11558,27 @@ fn run_observed_app_server_turn<T: codex_app_server::JsonLineTransport>(
         },
         reviewer,
         worker_requests,
-        || cancellation.is_cancelled() || grant.is_some_and(|grant| grant.stopped()),
+        || {
+            cancellation.is_cancelled()
+                || grant.is_some_and(|grant| grant.stopped())
+                || spec
+                    .live_budget_stop
+                    .as_ref()
+                    .is_some_and(LiveBudgetStopHandle::stopped)
+        },
         codex_app_server::AppServerObservation {
             partial: &mut partial,
-            budget_exhausted: &mut || {
+            budget_observed: &mut |observed| {
                 if let Some(grant) = grant {
-                    grant.exhaust();
+                    grant.record_observed(observed);
+                } else if let Some(stop) = &spec.live_budget_stop {
+                    stop.record_observed(observed);
+                }
+            },
+            budget_locally_exhausted: &|| grant.is_some_and(|grant| grant.locally_exhausted()),
+            budget_exhausted: &mut |observed| {
+                if let Some(grant) = grant {
+                    grant.exhaust_with_observed(observed);
                 }
             },
         },
@@ -11945,7 +12034,14 @@ fn validate_read_only_terminal_app_server_outcome(
     if approval_requested || outcome.refused_ceiling_expansions != 0 {
         return Err("read-only terminal Codex app-server refused an approval request".to_string());
     }
-    if outcome.status != codex_app_server::TurnTerminalStatus::Completed
+    let acknowledged_budget_stop = outcome.budget_interruption.as_ref().is_some_and(|stop| {
+        use codex_app_server::TurnTerminalStatus::{Completed, Interrupted};
+        let commands = &outcome.command_execution_evidence;
+        matches!(commands.turn_status, Completed | Interrupted)
+            && stop.acknowledged(commands, commands.turn_status)
+    });
+    if (outcome.status != codex_app_server::TurnTerminalStatus::Completed
+        && !acknowledged_budget_stop)
         || outcome
             .item_outcomes
             .iter()
@@ -12567,14 +12663,7 @@ fn record_completed_app_server_target(
         report.codex_parent_evidence = Some(evidence);
     }
     // Capture token completion before an unavailable identity blocks acceptance.
-    report.stdout.run_metadata.codex_app_server_usage_complete = report.exit_code == Some(0)
-        && !report.timed_out
-        && report.error.is_none()
-        && report
-            .codex_command_execution_evidence()
-            .is_some_and(|evidence| {
-                evidence.turn_status == codex_app_server::TurnTerminalStatus::Completed
-            });
+    report.record_app_server_usage_completeness();
     report.qualify_codex_auditor_effort(launch_spec);
     if report
         .authenticated_app_server_evidence()

@@ -297,6 +297,8 @@ impl SupervisedSshHost {
                 bail!("peer placement runtime or assignment binding mismatch; no fallback");
             }
         }
+        let budget_cancellation = command.live_cost_cancellation_scope(cancellation);
+        let cancellation = budget_cancellation.as_ref().unwrap_or(cancellation);
         let custody = std::cell::Cell::new(false);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.dispatch.dispatch(

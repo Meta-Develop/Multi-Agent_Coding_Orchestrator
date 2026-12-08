@@ -1880,10 +1880,32 @@ pub(super) fn render_review_lens_auditor_prompt(
         OrchestrationPhase::ReviewAcceptance,
         Some(lens.backend.model()),
     );
-    let withheld_evidence_rule = review_lens_withheld_evidence_rule(
-        lens.information_scope,
-        assignment.role == AgentRole::Researcher,
-    );
+    let direct_worker = assignment.role == AgentRole::Worker
+        && assignment.role_category == Some(RoleCategory::NonDelegatingTerminalWorker);
+    let withheld_evidence_rule = if assignment.phase == AssignmentPhase::Planning {
+        match lens.information_scope {
+            ReviewInformationScope::DiffOnly => {
+                "The earlier instruction to require WorkerReport coverage or reject when worker evidence, the child report, or validation results are missing does not apply to this diff-only scope: those records are withheld by the information boundary. This read-only planning assignment requires an empty diff. Check the supplied diff for any change and record that check in validation_results with an empty command."
+            }
+            ReviewInformationScope::OutputReportOnly if direct_worker => {
+                "The earlier instruction to reject when the worktree diff is missing does not apply to this output-only scope: the diff is withheld by the information boundary. Review the supplied read-only planning report against the assignment objective. Expect no changed files and only this direct Worker's own self-contained WorkerReport (no delegated sub-workers). Record the planning report review in validation_results with an empty command."
+            }
+            ReviewInformationScope::OutputReportOnly => {
+                "The earlier instruction to require WorkerReport coverage or reject when worker evidence or the worktree diff is missing does not apply here: this is a workerless read-only planning scope and the worktree diff is withheld by the information boundary. Review the supplied read-only planning report against the assignment objective. Expect no changed files or Worker reports. Record the planning report review in validation_results with an empty command."
+            }
+            ReviewInformationScope::FullChildTranscript if direct_worker => {
+                "Review the planning decision and its rationale using the supplied transcript and report. Verify the read-only planning scope and any risks reported. Expect no changed files and only this direct Worker's own self-contained WorkerReport (no delegated sub-workers)."
+            }
+            ReviewInformationScope::FullChildTranscript => {
+                "The earlier instruction to require WorkerReport coverage or reject when worker evidence is missing does not apply here: this workerless read-only planning assignment has no authored Workers. Review the planning decision and its rationale using the supplied transcript and report. Verify the read-only planning scope and any risks reported."
+            }
+        }
+    } else {
+        review_lens_withheld_evidence_rule(
+            lens.information_scope,
+            assignment.role == AgentRole::Researcher,
+        )
+    };
     let prompt = format!(
         r#"{cacheable_prefix}{role_prefix}{instruction_profile_section}
 
@@ -1895,7 +1917,7 @@ Review-lens execution contract:
 - Treat ASSIGNMENT_OBJECTIVE and REVIEW_LENS_REQUEST_JSON together as the complete review-information boundary. ASSIGNMENT_OBJECTIVE is the parent-authored assignment text, not child evidence; it is supplied in every information scope so you can judge the evidence against the assignment, including which validation the objective explicitly delegates to the parent or hosted CI.
 - Do not attempt to discover omitted child information, repository state, worktree state, artifacts, or ambient files.
 - {withheld_evidence_rule}
-- Report reviewed_worker_ids and reviewed_paths for every entry in REQUIRED_COVERAGE_JSON.
+- Report reviewed_worker_ids and reviewed_paths for every entry in REQUIRED_COVERAGE_JSON. In planning, each listed ID identifies the assignment under review. Use the planning evidence rule above to determine whether a WorkerReport is required.
 - Return only an AuditorReport JSON matching the runtime-supplied output schema.
 
 ASSIGNMENT_OBJECTIVE:
@@ -3463,6 +3485,23 @@ mod regression_tests {
             assert!(!prompt.contains("REPORT_VISIBLE_ONLY_TO_REPORT_LENS"));
             assert!(!prompt.contains("TRANSCRIPT_MUST_NOT_CROSS_NARROW_LENSES"));
         }
+
+        researcher.phase = AssignmentPhase::Planning;
+        let planning_researcher_prompt = render_review_lens_auditor_prompt(
+            ReviewLensAuditorPromptContext {
+                assignment: &researcher,
+                assignment_objective: "bounded assignment objective",
+                lens: &report_lens,
+                resolved_reasoning_effort: None,
+                request: &report_request,
+                required_coverage: &coverage,
+            },
+            1,
+        )?
+        .prompt;
+        assert!(
+            planning_researcher_prompt.contains("Review the supplied read-only planning report")
+        );
 
         let catalog = RuntimeModelCatalog::Codex(CodexRuntimeModelCatalog::from_slugs([
             "model-alpha",

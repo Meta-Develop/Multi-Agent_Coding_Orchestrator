@@ -1358,11 +1358,12 @@ usage = {"inputTokens":35000, "outputTokens":2000, "cachedInputTokens":30000,
          "reasoningOutputTokens":1000, "totalTokens":37000}
 send({"method":"thread/tokenUsage/updated", "params":{"threadId":"research-thread",
       "turnId":"research-turn", "tokenUsage":{"last":usage, "total":usage, "modelContextWindow":None}}})
-if mode in ("budget", "worker-budget"):
+if mode in ("budget", "worker-budget", "worker-budget-completed"):
     interrupt = receive()
     assert interrupt["method"] == "turn/interrupt"
     assert interrupt["params"]["threadId"] == "research-thread"
-    send({"method":"turn/completed", "params":{"threadId":"research-thread", "turn":{"id":"research-turn", "status":"interrupted"}}})
+    status = "completed" if mode == "worker-budget-completed" else "interrupted"
+    send({"method":"turn/completed", "params":{"threadId":"research-thread", "turn":{"id":"research-turn", "status":status}}})
     sys.exit(0)
 if mode == "partial":
     send({"method":"unexpected/protocol/error", "params":{}})
@@ -10533,6 +10534,63 @@ fn nonpublishable_managed_child_grok_acp_stdio_cancelled_before_launch() {
 }
 
 #[test]
+fn cost_only_budget_stop_is_observed_before_external_preflight() {
+    use crate::supervise_budget::{
+        BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits, UsageMeasurement,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+        hard_cost_usd: Some(1.0),
+        ..Default::default()
+    })
+    .unwrap();
+    let reserve = || {
+        ledger
+            .reserve(BudgetReservationRequest {
+                role: AgentRole::Worker,
+                tokens: 20,
+                cost_usd: Some(0.25),
+            })
+            .unwrap()
+            .reservation()
+            .unwrap()
+            .id
+    };
+    let first = reserve();
+    let sibling = reserve();
+    let mut command = ExternalAgentCommand::codex(
+        root.path().join("unavailable-executable"),
+        root.path(),
+        root.path().join("prompt"),
+        root.path().join("log"),
+        root.path().join("report"),
+        Duration::from_secs(1),
+    );
+    command.live_budget_stop = ledger.live_cost_stop_handle(sibling);
+    assert!(command.bound_live_token_grant().unwrap().is_none());
+    assert!(!command.live_budget_stop.as_ref().unwrap().stopped());
+    ledger
+        .reconcile(
+            first,
+            UsageMeasurement::Reliable {
+                tokens: 20,
+                cost_usd: Some(1.0),
+            },
+        )
+        .unwrap();
+
+    let parent_cancel = ProcessCancellation::new();
+    let report = run_external_agent_cancellable(&command, &parent_cancel);
+    assert_eq!(
+        report.error.as_deref(),
+        Some("external agent was cancelled before executable preflight")
+    );
+    assert!(!report.stdout.target_launch_attempted);
+    assert!(!parent_cancel.is_cancelled());
+}
+
+#[test]
 fn grok_runtime_adapter_argv_immutably_disables_subagents() {
     let grok = ExternalAgentCommand::codex(
         "grok",
@@ -10897,6 +10955,19 @@ fn writable_claude_qualification_is_invocation_bound_and_refuses_drift_and_prima
         .verified_claude_managed_reservation()
         .map_err(anyhow::Error::msg)?
         .is_some());
+
+    let parent_cancellation = ProcessCancellation::new();
+    let batch_cancellation = reservation_bound
+        .live_cost_cancellation_scope(&parent_cancellation)
+        .expect("managed Claude batch receives the bound grant's stop signal");
+    assert!(!batch_cancellation.is_cancelled());
+    ledger
+        .live_token_grant(reservation.id)?
+        .unwrap()
+        .record_observed(50_000);
+    assert!(batch_cancellation.is_cancelled());
+    assert!(!parent_cancellation.is_cancelled());
+
     reservation_bound.timeout = reservation_bound
         .timeout
         .saturating_add(Duration::from_secs(1));
@@ -17421,6 +17492,51 @@ fn assignment_messaging_environment_requires_bound_lifecycle_identity() -> Resul
 include!("tests_part2.rs");
 
 #[test]
+fn codex_bound_live_token_grant_cancels_scope_when_force_stop_latches() -> anyhow::Result<()> {
+    use crate::supervise_budget::{
+        BudgetAdmission, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
+    };
+
+    let hard_tokens = 220_000;
+    let ledger = RunBudgetLedger::new(RunBudgetLimits {
+        hard_tokens: Some(hard_tokens),
+        ..Default::default()
+    })?;
+    let BudgetAdmission::Admitted { reservation, .. } =
+        ledger.reserve(BudgetReservationRequest {
+            role: crate::supervise::AgentRole::Researcher,
+            tokens: 16_384,
+            cost_usd: Some(1.0),
+        })?
+    else {
+        panic!("admission");
+    };
+    let grant = ledger.live_token_grant(reservation.id)?.unwrap();
+    let mut command = ExternalAgentCommand::codex(
+        "codex",
+        ".",
+        "prompt",
+        "events",
+        "output",
+        Duration::from_secs(1),
+    );
+    command.bind_live_token_grant(Some(grant.clone()));
+
+    let parent_cancellation = ProcessCancellation::new();
+    let scope = command
+        .live_cost_cancellation_scope(&parent_cancellation)
+        .expect("Codex batch receives the bound grant's stop signal");
+    assert!(!scope.is_cancelled());
+
+    grant.record_observed(u64::try_from(hard_tokens)?);
+
+    assert!(ledger.dispatch_stopped());
+    assert!(scope.is_cancelled());
+    assert!(!parent_cancellation.is_cancelled());
+    Ok(())
+}
+
+#[test]
 fn live_token_grant_rejects_tampered_launch_identity() {
     use crate::supervise_budget::{
         BudgetAdmission, BudgetReservationRequest, RunBudgetLedger, RunBudgetLimits,
@@ -18206,14 +18322,19 @@ mod managed_worker_live_budget {
             .find(|v| v["method"] == "turn/start")
             .unwrap();
         assert_eq!(sent_turn["params"]["input"][0]["text"], turn().prompt);
-        for mode in ["worker-complete", "worker-budget"] {
+        for mode in [
+            "worker-complete",
+            "worker-budget",
+            "worker-budget-completed",
+        ] {
             let ledger = RunBudgetLedger::new(RunBudgetLimits {
                 hard_tokens: Some(30_000),
                 ..Default::default()
             })
             .unwrap();
             let held = reserve(&ledger);
-            let grant = (mode == "worker-budget")
+            let grant = mode
+                .starts_with("worker-budget")
                 .then(|| ledger.live_token_grant(held.id).unwrap().unwrap());
             let (run, workspace, _temp) =
                 contained_read_only_terminal_app_server(mode, "worker", grant).unwrap();
@@ -18228,10 +18349,14 @@ mod managed_worker_live_budget {
                     .total_tokens,
                 37_000
             );
-            if mode == "worker-budget" {
+            if mode.starts_with("worker-budget") {
                 assert!(!run.publishable);
                 assert!(ledger.dispatch_stopped());
-                assert!(!run.authenticated_app_server_usage_complete());
+                assert_eq!(
+                    run.authenticated_app_server_usage_complete(),
+                    mode == "worker-budget-completed",
+                    "{mode}: {run:?}"
+                );
             } else {
                 assert!(run.error.is_none(), "{run:?}");
                 assert!(

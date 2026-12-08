@@ -58,11 +58,16 @@ The second-Worker threshold remains 1000 regardless of how cheaply stage one
 finishes. A replay of its first observed 19325-token notice would immediately
 cross 1000; later trustworthy drain notices still increase its settled floor.
 The 1000-token estimate is unchanged and is distinct from the live grant.
-`live_token_grant_exhausted` latches the run stop even if the aggregate ceiling has spare room,
-so the queued third Worker receives a real typed refusal. No output padding,
-spending target, or intentional infinite loop is needed. Provider notices and
-usage can vary: early first-stage exhaustion, failed review, no crossing notice,
-or timeout without observed exhaustion makes the attempt inconclusive.
+`live_token_grant_exhausted` latches the run stop in this serial scenario, so
+the queued third Worker receives a real typed refusal. An `Interrupted` Codex
+terminal at the grant boundary leaves an incomplete usage floor
+(`usage_complete = false`). A correlated, verified `Completed` terminal observed
+during the budget drain can establish complete usage (`usage_complete = true`).
+The stopped assignment remains ineligible for publication (`publishable = false`),
+and under partitioned grants a sibling can continue below the run ceiling.
+This scenario requires only ordinary Worker activity. Early first-stage
+exhaustion, failed review, no crossing notice, or timeout without observed
+exhaustion makes the attempt inconclusive.
 Do not automatically retry or change the ceiling.
 
 Before each eligible Worker provider release, `budget/dispatch-N.admitted.json` and the authenticated
@@ -152,18 +157,19 @@ bound**, with Worker and run `usage_complete=false`. The reliable usage
 aggregate excludes that incomplete Worker sample. These observations prove
 the stop/refusal behavior, not complete final consumption or full acceptance.
 
-For an interrupted turn, retain the largest trustworthy correlated cumulative
-observation through the bounded drain, charge it once as incomplete, and retain
-the missing-usage flag. An interrupted terminal acknowledges stopping; it does
-not certify the last cumulative notice as final usage. Codex 0.162.0 supplied
-no final usage certification in this attempt. Neither another identical notice
-nor a successful interrupt response would establish completeness. Complete
-actual consumption remains unknown unless the provider supplies a trustworthy
-final usage observation with explicit finality for that exact interrupted turn.
-Do not infer zero unobserved consumption, label the floor complete, or relax
-dispatch/publication gates. Stop/refusal qualification can use this explicitly
-incomplete lower bound; any claim of complete actual usage remains unproven
-until that separate provider observation exists.
+For a Codex turn that reaches an `Interrupted` terminal at the grant boundary,
+retain the largest trustworthy correlated cumulative observation through the
+bounded drain and charge it once as an incomplete floor (`usage_complete = false`).
+The interrupt acknowledgement confirms the stop. Codex 0.162.0 supplied no
+final usage certification for the interrupted turn in this attempt, and
+complete consumption would require a trustworthy usage observation with
+explicit finality for that exact turn. Stop/refusal qualification can use the
+incomplete lower bound.
+
+A correlated, verified `Completed` terminal observed during the budget drain
+can establish complete usage (`usage_complete = true`) for that exact turn.
+The stopped assignment remains ineligible for publication (`publishable = false`),
+and under partitioned grants a sibling can continue below the run ceiling.
 
 After verified writer quiescence, isolated Worker collection retains the
 runner-held journals, raw response and native stream before report parsing or

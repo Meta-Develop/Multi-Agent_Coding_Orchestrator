@@ -302,8 +302,11 @@ impl DispatchBudgetReservation<'_> {
                 DispatchUsageReliability::NotStarted
             } else {
                 let (measurement, reliability) = if let Some(usage) = usage.filter(|_| {
-                    external_process_completed(run, launch_runtime)
-                        && external_safety_verified(run, launch_runtime)
+                    external_safety_verified(run, launch_runtime)
+                        && (external_process_completed(run, launch_runtime)
+                            || (!run.publishable
+                                && !run.timed_out
+                                && held.is_some_and(|evidence| evidence.clean_local_budget_stop)))
                 }) {
                     (
                         UsageMeasurement::Reliable {
@@ -432,18 +435,28 @@ impl DispatchBudgetReservation<'_> {
             }
             _ => external_process_completed(run, launch_runtime),
         };
-        // Reliability of the captured counters is deliberately separate from
-        // completion and publication. Vibe's own limit stops exit with status 3
-        // and still write a complete export, so their exact counts are reliable
-        // once containment is verified; every other runtime keeps requiring the
-        // full safety verification of a clean exit.
-        let usage_reliability_verified = if launch_runtime == SupervisorRuntime::Vibe {
-            external_containment_verified(run, SupervisorRuntime::Vibe)
-                && !run.timed_out
-                && matches!(run.exit_code, Some(0) | Some(3))
-        } else {
-            external_safety_verified(run, launch_runtime)
+        // Vibe limit stops and clean Codex turns at a grant boundary can supply
+        // complete counters while remaining ineligible for publication.
+        let usage_reliability_verified = match launch_runtime {
+            SupervisorRuntime::Vibe => {
+                external_containment_verified(run, launch_runtime)
+                    && !run.timed_out
+                    && matches!(run.exit_code, Some(0) | Some(3))
+            }
+            SupervisorRuntime::Codex if run.budget_interruption().is_some() => {
+                run.completed_codex_turn_at_budget_stop()
+                    && !run.timed_out
+                    && external_containment_verified(run, launch_runtime)
+            }
+            _ => external_safety_verified(run, launch_runtime),
         };
+        let codex_protocol_usage_verified = commands.is_none_or(|commands| {
+            use crate::external_agent::codex_app_server::TurnTerminalStatus;
+            commands.turn_status == TurnTerminalStatus::Completed
+                && run.authenticated_app_server_evidence().is_some_and(|evidence| {
+                    run.codex_parent_evidence.as_ref() == Some(evidence)
+                })
+        });
         let capacity_rejection_verified = launch_runtime == SupervisorRuntime::Vibe
             && identity_verified
             && run.held_provider_capacity_failure(command).is_some()
@@ -463,12 +476,7 @@ impl DispatchBudgetReservation<'_> {
                     if token_process_completed
                         && usage_reliability_verified
                         && !run.stdout.raw_capture_truncated()
-                        && (run.codex_command_execution_evidence().is_none()
-                            || run.authenticated_app_server_evidence().is_some_and(|evidence| {
-                                run.codex_command_execution_evidence().is_some_and(|commands|
-                                    commands.turn_status == crate::external_agent::codex_app_server::TurnTerminalStatus::Completed)
-                                    && run.codex_parent_evidence.as_ref() == Some(evidence)
-                            })) =>
+                        && codex_protocol_usage_verified =>
                 {
                     (
                         UsageMeasurement::Reliable {
@@ -1298,6 +1306,178 @@ struct PathOwner {
 }
 
 #[cfg(test)]
+mod codex_budget_interruption_settlement_tests {
+    use super::*;
+    use crate::external_agent::codex_app_server::{
+        BudgetInterruption, CommandExecutionEvidence, TurnTerminalStatus,
+    };
+    use crate::external_agent::{
+        CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage, CodexPermissionEvidence,
+    };
+    use crate::process_runner::{ContainmentBackend, SideEffectConfinementProfileKind};
+
+    #[derive(Debug, Clone, Copy)]
+    enum Capture {
+        CompletedAfterStop,
+        Interrupted,
+        Unacknowledged,
+        MissingUsage,
+        Timeout,
+        Truncated,
+        UnverifiedContainment,
+        MismatchedEvidence,
+    }
+
+    fn assert_budget_stop_settlement(capture: Capture, expected: DispatchUsageReliability) {
+        let root = tempfile::tempdir().unwrap();
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            root.path(),
+            root.path().join("prompt"),
+            root.path().join("log"),
+            root.path().join("report"),
+            Duration::from_secs(1),
+        );
+        let ledger = RunBudgetLedger::new(crate::supervise_budget::RunBudgetLimits {
+            hard_tokens: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+        let reserve = |tokens| {
+            ledger
+                .reserve(BudgetReservationRequest { role: AgentRole::Worker, tokens, cost_usd: None })
+                .unwrap()
+                .reservation()
+                .unwrap()
+                .clone()
+        };
+        let first = reserve(40);
+        let sibling = reserve(60);
+        let grant = ledger.live_token_grant(first.id).unwrap().unwrap();
+        let sibling_grant = ledger.live_token_grant(sibling.id).unwrap().unwrap();
+        let mut held = DispatchBudgetReservation {
+            ledger: &ledger,
+            reservation: first,
+            pricing: None,
+            pricing_model: None,
+            state: DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex),
+        };
+        held.mark_invoked().unwrap();
+        grant.exhaust();
+        assert!(!sibling_grant.stopped());
+
+        let mut run = deterministic_fake_run(&command, Vec::new());
+        run.exit_code = None;
+        run.error = Some("app-server exceeded its live token grant".into());
+        run.timed_out = matches!(capture, Capture::Timeout);
+        run.stdout.target_launch_attempted = true;
+        run.stdout.truncated = matches!(capture, Capture::Truncated);
+        run.process_tree = (!matches!(capture, Capture::UnverifiedContainment)).then_some(
+            ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::SystemdUserService),
+        );
+        run.side_effects = Some(SideEffectConfinementEvidence::Verified(
+            SideEffectConfinementProfileKind::ExternalCodex,
+        ));
+        run.program_trust = ExternalProgramTrust::TrustedSystemCodex;
+        run.codex_permissions = Some(CodexPermissionEvidence {
+            codex_version: "0.144.4".into(),
+            minimum_version: "0.138.0".into(),
+            permission_profile: "maco_external_codex".into(),
+            workspace_access: command.workspace_access,
+            network_enabled: false,
+            argv_digest: "fixture".into(),
+            executable_identity: "fixture".into(),
+        });
+        let terminal_acknowledgement = match capture {
+            Capture::Interrupted => Some(TurnTerminalStatus::Interrupted),
+            Capture::Unacknowledged => None,
+            _ => Some(TurnTerminalStatus::Completed),
+        };
+        run.set_codex_command_execution_evidence_for_test(CommandExecutionEvidence {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            turn_status: terminal_acknowledgement.unwrap_or(TurnTerminalStatus::Failed),
+            observations: Vec::new(),
+        });
+        run.set_budget_interruption_for_test(BudgetInterruption {
+            grant: grant.tokens(),
+            observed_floor: 42,
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            terminal_acknowledgement,
+        });
+        run.codex_parent_evidence = Some(CodexParentEvidence {
+            codex_version: Some("0.144.4".into()),
+            thread_id: Some("thread".into()),
+            requested_model: command.model.clone(),
+            requested_effort: command.reasoning_effort.clone(),
+            rollout_model: CodexParentResolvedField::Unknown,
+            rollout_effort: CodexParentResolvedField::Unknown,
+            observed_model: CodexParentResolvedField::Unknown,
+            observed_effort: CodexParentResolvedField::Unknown,
+            server_rerouted_model: None,
+            model_mismatch: false,
+            turn_usage: if matches!(capture, Capture::MissingUsage) {
+                CodexParentTurnUsage::Unknown { reason: "no usage notice".into() }
+            } else {
+                CodexParentTurnUsage::Known {
+                    input_tokens: 40,
+                    output_tokens: 2,
+                    cached_input_tokens: 0,
+                    reasoning_output_tokens: 0,
+                }
+            },
+            resolution_status: "turn_failed".into(),
+        });
+        run.retain_app_server_parent_evidence_for_test();
+        if matches!(capture, Capture::MismatchedEvidence) {
+            run.codex_parent_evidence.as_mut().unwrap().thread_id = Some("other-thread".into());
+        } else {
+            assert_eq!(
+                run.authenticated_app_server_usage_complete(),
+                expected == DispatchUsageReliability::Reliable,
+                "{capture:?}"
+            );
+        }
+        assert!(!run.publishable);
+        assert!(!external_process_completed(&run, SupervisorRuntime::Codex));
+
+        let settled = held.settle_bound_runtime(&run, &command).unwrap();
+        assert_eq!(settled.reliability, expected, "{capture:?}");
+        let reliable = expected == DispatchUsageReliability::Reliable;
+        assert_eq!(ledger.dispatch_stopped(), !reliable, "{capture:?}");
+        assert_eq!(sibling_grant.stopped(), !reliable, "{capture:?}");
+        if reliable {
+            assert!(run.authenticated_codex_usage_complete());
+            assert_eq!(ledger.report().unwrap().consumed.tokens, 42);
+        }
+    }
+
+    #[test]
+    fn completed_turn_at_budget_stop_preserves_sibling_below_hard_ceiling() {
+        assert_budget_stop_settlement(
+            Capture::CompletedAfterStop,
+            DispatchUsageReliability::Reliable,
+        );
+    }
+
+    #[test]
+    fn budget_stop_without_complete_usage_stops_sibling_under_hard_ceiling() {
+        for capture in [
+            Capture::Interrupted,
+            Capture::Unacknowledged,
+            Capture::Timeout,
+            Capture::Truncated,
+            Capture::UnverifiedContainment,
+            Capture::MismatchedEvidence,
+        ] {
+            assert_budget_stop_settlement(capture, DispatchUsageReliability::Estimated);
+        }
+        assert_budget_stop_settlement(Capture::MissingUsage, DispatchUsageReliability::Missing);
+    }
+}
+
+#[cfg(test)]
 mod grok_native_settlement_tests {
     use super::*;
     use crate::process_runner::{
@@ -1623,6 +1803,11 @@ mod grok_native_settlement_tests {
         let run = vibe_run(&command, 3);
         let ledger = vibe_ledger();
         let mut reservation = vibe_reserve(&ledger);
+        let sibling = vibe_reserve(&ledger);
+        let sibling_grant = ledger
+            .live_token_grant_with_limit(sibling.reservation.id, Some(1_000_000))
+            .unwrap()
+            .unwrap();
         reservation
             .mark_invoked_for_runtime(SupervisorRuntime::Vibe)
             .unwrap();
@@ -1636,6 +1821,8 @@ mod grok_native_settlement_tests {
             .reasons
             .contains(&BudgetReason::EstimatedProviderUsage));
         assert!(report.new_dispatch_allowed);
+        assert!(!ledger.dispatch_stopped());
+        assert!(!sibling_grant.stopped());
     }
 
     #[test]

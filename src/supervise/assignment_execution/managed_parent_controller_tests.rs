@@ -243,6 +243,50 @@ fn exercise_isolated_result(
             case, context, preflight, outcome, result, observed,
         );
     }
+    if case == super::isolated_worker_evidence_tests::CLEAN_BUDGET_STOP_CASE {
+        let error = result
+            .err()
+            .expect("parent must reject the incomplete Worker");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.is::<super::worker_completion::IncompleteWorkerOutcome>()),
+            "{error:#}"
+        );
+        let batch_error = error
+            .chain()
+            .find_map(|cause| {
+                let message = cause.to_string();
+                message
+                    .starts_with("isolated Worker set failed;")
+                    .then_some(message)
+            })
+            .context("missing isolated Worker batch rejection")?;
+        assert!(
+            batch_error.ends_with("terminal_acknowledgement=Some(Completed)"),
+            "only the Worker at its grant should be rejected: {error:#}"
+        );
+        assert!(outcome.assignment_failed);
+        assert_eq!(observed.first().map(String::as_str), Some("parent"));
+        let mut workers = observed[1..].to_vec();
+        workers.sort_unstable();
+        assert_eq!(workers, ["worker", "worker-two"]);
+        let budget = context.budget_ledger.report()?;
+        assert_eq!(budget.charges.len(), 3);
+        assert!(budget.usage_complete, "{budget:?}");
+        assert!(budget.new_dispatch_allowed);
+        assert!(!context.budget_ledger.dispatch_stopped());
+        assert_eq!(budget.active_reservations, 0);
+        let rejection: Value = serde_json::from_slice(&fs::read(
+            context
+                .run_dir
+                .join("evidence/incoming/worker.outcome.json"),
+        )?)?;
+        assert_eq!(rejection["status"], "rejected_incomplete");
+        assert_eq!(rejection["usage_complete"], true);
+        assert_eq!(rejection["cause"]["terminal_acknowledgement"], "completed");
+        return Ok(());
+    }
     if case == "managed-cycle-isolated-worker-malformed" {
         let error = result
             .as_ref()

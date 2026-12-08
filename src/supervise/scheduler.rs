@@ -449,6 +449,145 @@ struct AssignmentSchedulerContext<'context, 'writer> {
     release_per_assignment: bool,
 }
 
+fn is_managed_execution_coordinator(assignment: &OrchestratorAssignment) -> bool {
+    assignment.role == AgentRole::ChildOrchestrator
+        && assignment.phase == AssignmentPhase::Execution
+        && assignment.effective_role_category() == RoleCategory::DelegatingCoordinator
+        && !assignment.worker_assignments.is_empty()
+}
+
+pub(super) fn configure_coordinator_dispatch_budget<'a>(
+    ledger: &RunBudgetLedger,
+    budget: &SupervisorBudgetConfig,
+    assignments: impl Iterator<Item = &'a OrchestratorAssignment>,
+    review_lens_count: usize,
+    max_concurrent_children: usize,
+) -> Result<()> {
+    use crate::supervise_budget::PlannedBudgetDispatch;
+
+    if max_concurrent_children <= 1 || ledger.effective_limits().hard_tokens.is_none() {
+        return Ok(());
+    }
+    let mut coordinators = Vec::new();
+    let mut researchers = Vec::new();
+    let mut direct_workers = Vec::new();
+    for assignment in assignments {
+        if is_managed_execution_coordinator(assignment) {
+            coordinators.push(assignment);
+        } else if assignment.role == AgentRole::Worker {
+            direct_workers.push(assignment);
+        } else if assignment.role == AgentRole::Researcher {
+            researchers.push(assignment);
+        }
+    }
+    if researchers.is_empty()
+        && (coordinators.is_empty()
+            || (direct_workers.is_empty()
+                && coordinators.len() < 2
+                && !coordinators
+                    .iter()
+                    .any(|coordinator| coordinator.worker_assignments.len() > 1)))
+    {
+        return Ok(());
+    }
+    let mut dispatches = Vec::new();
+    let mut add = |owner: &str, role: AgentRole, task_id: String| -> Result<()> {
+        let estimate_tokens = budget.reservation_tokens(role).with_context(|| {
+            format!("run budget has no token reservation for {}", role.as_str())
+        })?;
+        dispatches.push(PlannedBudgetDispatch {
+            owner: owner.to_owned(),
+            task_id,
+            role,
+            estimate_tokens,
+        });
+        Ok(())
+    };
+    for assignment in researchers.into_iter().chain(direct_workers) {
+        add(&assignment.id, assignment.role, assignment.id.clone())?;
+    }
+    for coordinator in coordinators {
+        // The managed source and continuation use the same task identity.
+        add(&coordinator.id, coordinator.role, coordinator.id.clone())?;
+        add(&coordinator.id, coordinator.role, coordinator.id.clone())?;
+        for worker in &coordinator.worker_assignments {
+            add(&coordinator.id, worker.role, worker.id.clone())?;
+        }
+        for index in 0..review_lens_count {
+            add(
+                &coordinator.id,
+                AgentRole::Auditor,
+                review_lens_auditor_id(coordinator, index),
+            )?;
+        }
+    }
+    ledger.configure_planned_dispatches(dispatches)?;
+    Ok(())
+}
+
+fn protect_concurrent_coordinator_dispatches(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    outcomes: &[Option<AssignmentExecutionOutcome>],
+    mut pending: BTreeSet<usize>,
+    mut selected: Vec<usize>,
+    width: usize,
+) -> Result<()> {
+    // Follow the actual admission order and path-conflict check. Only owners
+    // that can fill the current slots should hold headroom against live grants.
+    while selected.len() < width {
+        let Some(index) = select_ready_nonoverlapping_assignment(
+            &pending,
+            schedule,
+            outcomes,
+            plan,
+            selected.iter().copied(),
+        )?
+        else {
+            break;
+        };
+        pending.remove(&index);
+        selected.push(index);
+    }
+    ledger.protect_concurrent_dispatch_owners(
+        selected
+            .into_iter()
+            .map(|index| plan.assignments[index].id.clone()),
+    )?;
+    Ok(())
+}
+
+fn refresh_coordinator_dispatch_budget(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &SchedulerProgress,
+    pending: &BTreeSet<usize>,
+    selected: impl Iterator<Item = usize>,
+) -> Result<()> {
+    if !context.budget_ledger.has_planned_dispatches()? {
+        return Ok(());
+    }
+    let pending = pending
+        .iter()
+        .copied()
+        .filter(|index| {
+            progress
+                .prepared_preclaim_decisions
+                .as_ref()
+                .is_none_or(|decisions| decisions[*index].allows_path_claim())
+        })
+        .collect();
+    protect_concurrent_coordinator_dispatches(
+        context.budget_ledger,
+        context.plan,
+        context.assignment_schedule,
+        &progress.indexed_outcomes,
+        pending,
+        selected.collect(),
+        progress.budget_degradation.effective_fan_out,
+    )
+}
+
 struct SchedulerProgress {
     indexed_outcomes: Vec<Option<AssignmentExecutionOutcome>>,
     prepared_preclaim_decisions: Option<Vec<PreclaimDecision>>,
@@ -1637,8 +1776,7 @@ fn collect_indexed_assignment_outcomes(
 ) -> Vec<String> {
     let mut fatal_errors = Vec::new();
     for mut outcome in indexed_outcomes.into_iter().flatten() {
-        // Deferred (serial) cleanup must apply the same quarantine as the
-        // per-assignment path, before collecting any terminal release tokens.
+        // Apply quarantine before collecting any tokens for terminal release.
         outcome.quarantine_execution_authority();
         collected
             .quarantined_authority
@@ -1664,12 +1802,12 @@ fn collect_indexed_assignment_outcomes(
         selection_decisions.sort_by_key(|decision| (decision.attempt, decision.role));
         collected.selection_decisions.extend(selection_decisions);
         collected.assignment_execution_failed |= outcome.assignment_failed;
-        if !release_per_assignment {
-            collected.acquired_claim_tokens.extend(outcome.claim_tokens);
-            collected
-                .acquired_semantic_tokens
-                .extend(outcome.semantic_tokens);
-        } else {
+        // Per-assignment release drains both lists. A checkpoint failure can skip it.
+        collected.acquired_claim_tokens.extend(outcome.claim_tokens);
+        collected
+            .acquired_semantic_tokens
+            .extend(outcome.semantic_tokens);
+        if release_per_assignment {
             collected
                 .concurrently_released_claims
                 .extend(outcome.released_claims);
@@ -1806,6 +1944,66 @@ pub(super) fn recheck_narrowed_assignment_preclaim(
     }
 }
 
+fn suppress_failed_schedule_descendants(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    progress: &mut SchedulerProgress,
+    pending: &mut BTreeSet<usize>,
+) -> Result<()> {
+    suppress_failed_descendants_and_retire_dispatch_owners(
+        pending,
+        &mut progress.indexed_outcomes,
+        context.plan,
+        context.assignment_schedule,
+        context.budget_ledger,
+        |assignment, parent_assignment_id| {
+            record_shared_orchestration_event(
+                context.artifacts,
+                &assignment.id,
+                Some(parent_assignment_id),
+                OrchestrationRole::Orchestrator,
+                OrchestrationEventKind::Reject,
+                json!({
+                    "status": "suppressed",
+                    "reason": "parent_assignment_failed",
+                    "parent_assignment_id": parent_assignment_id,
+                }),
+            )
+        },
+    )
+}
+
+fn suppress_failed_descendants_and_retire_dispatch_owners(
+    pending: &mut BTreeSet<usize>,
+    outcomes: &mut [Option<AssignmentExecutionOutcome>],
+    plan: &SupervisorPlan,
+    schedule: &[AssignmentScheduleEntry],
+    ledger: &RunBudgetLedger,
+    record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
+) -> Result<()> {
+    let pending_before_suppress = pending.clone();
+    let mut result =
+        suppress_failed_descendants(pending, outcomes, plan, schedule, record_suppression);
+    for &suppressed_index in pending_before_suppress.difference(pending) {
+        let retirement =
+            ledger.retire_planned_dispatch_owner(&plan.assignments[suppressed_index].id);
+        result = result.and(retirement.map_err(Into::into));
+    }
+    result
+}
+
+fn finish_serial_assignment(
+    indexed_outcome: &mut Option<AssignmentExecutionOutcome>,
+    outcome: AssignmentExecutionOutcome,
+    record_checkpoint: impl FnOnce(&AssignmentExecutionOutcome) -> Result<()>,
+    release_assignment: impl FnOnce(&mut AssignmentExecutionOutcome),
+) -> Result<&AssignmentExecutionOutcome> {
+    // Terminal cleanup still owns the outcome if completion checkpointing fails.
+    let stored = indexed_outcome.insert(outcome);
+    record_checkpoint(stored)?;
+    release_assignment(stored);
+    Ok(stored)
+}
+
 fn run_serial_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
@@ -1818,13 +2016,7 @@ fn run_serial_assignment_schedule(
         .then(|| scheduler_preclaim_evidence(context));
     let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
     while !pending.is_empty() {
-        suppress_failed_descendants(
-            &mut pending,
-            &mut progress.indexed_outcomes,
-            context.plan,
-            context.assignment_schedule,
-            context.artifacts,
-        )?;
+        suppress_failed_schedule_descendants(context, progress, &mut pending)?;
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
         if pending.is_empty() {
             break;
@@ -1849,18 +2041,13 @@ fn run_serial_assignment_schedule(
             }
             break;
         }
-        let mut next = None;
-        for candidate in pending.iter().copied() {
-            if assignment_admission_state(
-                candidate,
-                context.assignment_schedule,
-                &progress.indexed_outcomes,
-            )? == AssignmentAdmissionState::Ready
-            {
-                next = Some(candidate);
-                break;
-            }
-        }
+        let next = select_ready_nonoverlapping_assignment(
+            &pending,
+            context.assignment_schedule,
+            &progress.indexed_outcomes,
+            context.plan,
+            std::iter::empty(),
+        )?;
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
         };
@@ -1947,20 +2134,28 @@ fn run_serial_assignment_schedule(
             external_runner: context.external_runner,
         });
         drop(concurrency_guard);
-        let mut outcome = outcome;
-        record_completed_assignment_checkpoint(context, index, &outcome)?;
-        if context.release_per_assignment {
-            release_concurrent_assignment(&mut outcome, context.sync_store, context.semantic_store);
-        }
+        let stored = finish_serial_assignment(
+            &mut progress.indexed_outcomes[index],
+            outcome,
+            |stored| record_completed_assignment_checkpoint(context, index, stored),
+            |stored| {
+                if context.release_per_assignment {
+                    release_concurrent_assignment(
+                        stored,
+                        context.sync_store,
+                        context.semantic_store,
+                    );
+                }
+            },
+        )?;
         if progress.circuit_breaker_trip.is_none() {
-            if let Some(trip) = observe_assignment_health(&mut progress.health_breaker, &outcome) {
+            if let Some(trip) = observe_assignment_health(&mut progress.health_breaker, stored) {
                 record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
                 progress.circuit_breaker_trip = Some(trip);
             }
         }
-        let abort = outcome.requires_scheduler_abort();
-        let budget_stopped = outcome.budget_dispatch_stopped;
-        progress.indexed_outcomes[index] = Some(outcome);
+        let abort = stored.requires_scheduler_abort();
+        let budget_stopped = stored.budget_dispatch_stopped;
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
         if abort || budget_stopped {
             progress.budget_prevented_dispatch |= budget_stopped;
@@ -2016,40 +2211,315 @@ impl Drop for BudgetAdmissionTestCompletion<'_> {
     }
 }
 
+fn retire_pending_dispatch_owners(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    pending: impl IntoIterator<Item = usize>,
+) -> Result<()> {
+    let mut result = Ok(());
+    for index in pending {
+        let retirement = ledger.retire_planned_dispatch_owner(&plan.assignments[index].id);
+        result = result.and(retirement.map_err(Into::into));
+    }
+    result
+}
+
+struct ConcurrentOwnerCleanupGuard<'a> {
+    armed: bool,
+    ledger: &'a RunBudgetLedger,
+    plan: &'a SupervisorPlan,
+    cancellation: &'a ProcessCancellation,
+}
+
+impl<'a> ConcurrentOwnerCleanupGuard<'a> {
+    fn new(
+        ledger: &'a RunBudgetLedger,
+        plan: &'a SupervisorPlan,
+        cancellation: &'a ProcessCancellation,
+    ) -> Self {
+        Self {
+            armed: true,
+            ledger,
+            plan,
+            cancellation,
+        }
+    }
+}
+
+impl Drop for ConcurrentOwnerCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancellation.cancel();
+            for assignment in &self.plan.assignments {
+                let _ = self.ledger.retire_planned_dispatch_owner(&assignment.id);
+            }
+        }
+    }
+}
+
+fn join_and_retire_dispatch_owner(
+    ledger: &RunBudgetLedger,
+    assignment_id: &str,
+    handle: thread::ScopedJoinHandle<'_, AssignmentExecutionOutcome>,
+) -> (AssignmentExecutionOutcome, Result<()>) {
+    let outcome = match handle.join() {
+        Ok(outcome) => outcome,
+        Err(_) => AssignmentExecutionOutcome::fatal(format!(
+            "supervisor assignment '{assignment_id}' thread panicked"
+        )),
+    };
+    let retirement = ledger.retire_planned_dispatch_owner(assignment_id);
+    (outcome, retirement.map_err(Into::into))
+}
+
+fn drain_concurrent_assignments(
+    ledger: &RunBudgetLedger,
+    plan: &SupervisorPlan,
+    active: BTreeMap<usize, thread::ScopedJoinHandle<'_, AssignmentExecutionOutcome>>,
+    mut result: Result<()>,
+    mut finish: impl FnMut(usize, AssignmentExecutionOutcome) -> Result<()>,
+) -> Result<()> {
+    for (index, handle) in active {
+        let (outcome, retirement) =
+            join_and_retire_dispatch_owner(ledger, &plan.assignments[index].id, handle);
+        result = result.and(retirement).and(finish(index, outcome));
+    }
+    result
+}
+
+fn finish_concurrent_assignment<'outcome>(
+    indexed_outcome: &'outcome mut Option<AssignmentExecutionOutcome>,
+    outcome: AssignmentExecutionOutcome,
+    terminal_checkpoint_failed: &mut bool,
+    record_checkpoint: impl FnOnce(&AssignmentExecutionOutcome) -> Result<()>,
+    release_assignment: impl FnOnce(&mut AssignmentExecutionOutcome),
+) -> Result<&'outcome AssignmentExecutionOutcome> {
+    // Keep containment evidence even when terminal checkpointing or release is unavailable.
+    let outcome = indexed_outcome.insert(outcome);
+    if !*terminal_checkpoint_failed {
+        if let Err(error) = record_checkpoint(outcome) {
+            *terminal_checkpoint_failed = true;
+            return Err(error);
+        }
+        release_assignment(outcome);
+    }
+    Ok(outcome)
+}
+
+#[cfg(test)]
+fn assert_terminal_cleanup_releases_only_ordinary_tokens(
+    schedule: impl FnOnce(
+        [ClaimToken; 2],
+        [crate::semantic_coord::SemanticIntentToken; 2],
+    ) -> Result<Vec<Option<AssignmentExecutionOutcome>>>,
+) -> Result<()> {
+    #[cfg(unix)]
+    let (sync_store, semantic_store, claims, intents, _temp) = {
+        let temp = tempfile::tempdir()?;
+        git2::Repository::init(temp.path())?;
+        let sync_store = SyncStore::open(temp.path())?;
+        let semantic_store = SemanticIntentStore::open(temp.path())?;
+        let claim_resources = |id, path: &str| -> Result<_> {
+            let claim = sync_store.claim_paths(id, [path])?;
+            let mut request = SemanticIntentRequest::new(id);
+            request.paths = vec![path.into()];
+            let report = semantic_store.claim(request)?;
+            assert!(report.persisted);
+            Ok((claim, report.intent))
+        };
+        let (ordinary_claim, ordinary_intent) = claim_resources("ordinary", "ordinary.rs")?;
+        let (quarantined_claim, quarantined_intent) =
+            claim_resources("quarantined", "quarantined.rs")?;
+        (
+            sync_store,
+            semantic_store,
+            [ordinary_claim, quarantined_claim],
+            [ordinary_intent, quarantined_intent],
+            temp,
+        )
+    };
+    #[cfg(unix)]
+    let (claim_tokens, semantic_tokens) = (
+        claims.each_ref().map(|claim| claim.token),
+        intents.each_ref().map(|intent| intent.token),
+    );
+    // The authenticated stores require Unix safe-state directories. The
+    // scheduler's checkpoint and collection logic can still run on Windows.
+    #[cfg(not(unix))]
+    let (claim_tokens, semantic_tokens) = (
+        [1, 2].map(ClaimToken::from_u64),
+        [1, 2].map(crate::semantic_coord::SemanticIntentToken::from_u64),
+    );
+
+    let indexed_outcomes = schedule(claim_tokens, semantic_tokens)?;
+    let mut collected = CollectedAssignmentOutcomes::default();
+    assert!(collect_indexed_assignment_outcomes(indexed_outcomes, true, &mut collected).is_empty());
+    assert_eq!(collected.acquired_claim_tokens, [claim_tokens[0]]);
+    assert_eq!(collected.acquired_semantic_tokens, [semantic_tokens[0]]);
+    assert_eq!(
+        collected.quarantined_authority.claim_tokens,
+        [claim_tokens[1]]
+    );
+    assert_eq!(
+        collected.quarantined_authority.semantic_tokens,
+        [semantic_tokens[1]]
+    );
+    let resources = CollectedSchedulerResources::take_from(&mut collected);
+    assert_eq!(resources.acquired_claim_tokens, [claim_tokens[0]]);
+    assert_eq!(resources.acquired_semantic_tokens, [semantic_tokens[0]]);
+
+    #[cfg(unix)]
+    {
+        let mut cleanup = SchedulerResourceCleanup {
+            sync_store: Some(&sync_store),
+            semantic_store: Some(&semantic_store),
+            resources,
+            release_skipped_per_assignment_on_error: true,
+        };
+        let planned = planned_collected_scheduler_resources(
+            cleanup.sync_store,
+            cleanup.semantic_store,
+            &cleanup.resources,
+        )?;
+        assert_eq!(planned.released_claims, claims[..1]);
+        assert_eq!(planned.released_semantic_intents, intents[..1]);
+        assert_eq!(cleanup.release(), planned);
+        assert!(cleanup.resources.acquired_claim_tokens.is_empty());
+        assert!(cleanup.resources.acquired_semantic_tokens.is_empty());
+        assert_eq!(sync_store.snapshot()?, claims[1..]);
+        assert_eq!(semantic_store.snapshot()?, intents[1..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn serial_scheduler_error_after_completion_defers_resource_release() -> Result<()> {
+    let plan = selection_policy_tests::depth_three_plan()?;
+    let assignment_schedule = selection_policy_tests::depth_three_schedule(&plan);
+    let max_concurrent_children = 1;
+    assert!(release_assignment_resources_after_completion(
+        &plan,
+        &assignment_schedule,
+        max_concurrent_children,
+    ));
+    assert_terminal_cleanup_releases_only_ordinary_tokens(|claim_tokens, semantic_tokens| {
+        let mut progress = SchedulerProgress::new(plan.assignments.len(), max_concurrent_children);
+        let outcome = AssignmentExecutionOutcome {
+            claim_tokens: vec![claim_tokens[0]],
+            semantic_tokens: vec![semantic_tokens[0]],
+            quarantined_authority: QuarantinedAssignmentAuthority {
+                claim_tokens: vec![claim_tokens[1]],
+                semantic_tokens: vec![semantic_tokens[1]],
+            },
+            ..Default::default()
+        };
+        let error = finish_serial_assignment(
+            &mut progress.indexed_outcomes[0],
+            outcome,
+            |_| bail!("injected serial completion checkpoint failure"),
+            |_| panic!("release must wait for terminal cleanup"),
+        )
+        .err()
+        .context("serial completion checkpoint failure must propagate")?;
+        assert_eq!(
+            error.to_string(),
+            "injected serial completion checkpoint failure"
+        );
+        let stored = progress.indexed_outcomes[0]
+            .as_ref()
+            .context("completed serial assignment must remain indexed")?;
+        assert_eq!(stored.claim_tokens, [claim_tokens[0]]);
+        assert_eq!(stored.semantic_tokens, [semantic_tokens[0]]);
+        assert_eq!(stored.quarantined_authority.claim_tokens, [claim_tokens[1]]);
+        assert_eq!(
+            stored.quarantined_authority.semantic_tokens,
+            [semantic_tokens[1]]
+        );
+        Ok(progress.indexed_outcomes)
+    })
+}
+
+#[test]
+fn concurrent_assignment_terminal_checkpoint_failure_defers_resource_release() -> Result<()> {
+    assert_terminal_cleanup_releases_only_ordinary_tokens(|claim_tokens, semantic_tokens| {
+        let mut indexed_outcomes = vec![None, None];
+        let mut terminal_checkpoint_failed = false;
+        let outcome = |index: usize| AssignmentExecutionOutcome {
+            claim_tokens: vec![claim_tokens[index]],
+            semantic_tokens: vec![semantic_tokens[index]],
+            external_containment_failed: index == 1,
+            ..Default::default()
+        };
+        let error = finish_concurrent_assignment(
+            &mut indexed_outcomes[0],
+            outcome(0),
+            &mut terminal_checkpoint_failed,
+            |_| bail!("injected completion checkpoint failure"),
+            |_| panic!("release must wait for terminal cleanup"),
+        )
+        .err()
+        .context("completion checkpoint failure must propagate")?;
+        assert_eq!(error.to_string(), "injected completion checkpoint failure");
+        assert!(terminal_checkpoint_failed);
+        finish_concurrent_assignment(
+            &mut indexed_outcomes[1],
+            outcome(1),
+            &mut terminal_checkpoint_failed,
+            |_| panic!("checkpointing must stop after the first failure"),
+            |_| panic!("release must wait for terminal cleanup"),
+        )?;
+        Ok(indexed_outcomes)
+    })
+}
+
 fn run_concurrent_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     semantic_block_gate: &SemanticBlockGate,
 ) -> Result<()> {
-    let fallback_preclaim_evidence = progress
-        .prepared_preclaim_decisions
-        .is_none()
-        .then(|| scheduler_preclaim_evidence(context));
-    thread::scope(|scope| -> Result<()> {
+    // This guard stays armed through the scope's implicit joins on unwind.
+    let mut post_join_cleanup =
+        ConcurrentOwnerCleanupGuard::new(context.budget_ledger, context.plan, cancellation);
+    let result = thread::scope(|scope| -> Result<()> {
         #[cfg(test)]
         let _test_completion = BudgetAdmissionTestCompletion {
             run_id: context.options.run_id.as_str(),
             owner: "scheduler",
             stage: "scheduler_finished",
         };
+        // Unwinding this closure cancels and retires owners before the scope joins workers.
+        let mut owner_cleanup =
+            ConcurrentOwnerCleanupGuard::new(context.budget_ledger, context.plan, cancellation);
+        let fallback_preclaim_evidence = progress
+            .prepared_preclaim_decisions
+            .is_none()
+            .then(|| scheduler_preclaim_evidence(context));
         let (completion_sender, completion_receiver) = mpsc::channel::<usize>();
         let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
         let mut active = BTreeMap::new();
+        let mut selected_unspawned = None;
         let mut stop_scheduling = false;
+        let mut terminal_checkpoint_failed = false;
         let mut next_semantic_block_order = 0usize;
+        let release_assignment = |outcome: &mut AssignmentExecutionOutcome| {
+            release_concurrent_assignment(outcome, context.sync_store, context.semantic_store);
+        };
 
-        while !pending.is_empty() || !active.is_empty() {
+        let schedule_result = (|| loop {
+            if pending.is_empty() && active.is_empty() {
+                break Ok(());
+            }
             if !stop_scheduling {
-                suppress_failed_descendants(
-                    &mut pending,
-                    &mut progress.indexed_outcomes,
-                    context.plan,
-                    context.assignment_schedule,
-                    context.artifacts,
-                )?;
+                suppress_failed_schedule_descendants(context, progress, &mut pending)?;
                 progress
                     .commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
+                refresh_coordinator_dispatch_budget(
+                    context,
+                    progress,
+                    &pending,
+                    active.keys().copied(),
+                )?;
                 while active.len() < progress.budget_degradation.effective_fan_out {
                     if !progress.health_breaker.permits_admission() {
                         progress.breaker_prevented_admission |= !pending.is_empty();
@@ -2107,6 +2577,11 @@ fn run_concurrent_assignment_schedule(
                     )?;
                     if !preclaim.allows_path_claim() {
                         pending.remove(&index);
+                        selected_unspawned = Some(index);
+                        context
+                            .budget_ledger
+                            .retire_planned_dispatch_owner(&assignment.id)?;
+                        selected_unspawned = None;
                         progress.indexed_outcomes[index] =
                             Some(parked_preclaim_outcome(assignment, &preclaim));
                         progress.commit_completed_selection_prefix(
@@ -2138,6 +2613,13 @@ fn run_concurrent_assignment_schedule(
                         break;
                     };
                     pending.remove(&index);
+                    selected_unspawned = Some(index);
+                    refresh_coordinator_dispatch_budget(
+                        context,
+                        progress,
+                        &pending,
+                        active.keys().copied().chain([index]),
+                    )?;
                     record_assignment_started_checkpoint(
                         context.artifacts,
                         assignment,
@@ -2239,37 +2721,13 @@ fn run_concurrent_assignment_schedule(
                     match spawn_result {
                         Ok(handle) => {
                             active.insert(index, handle);
-                            if let Err(error) = admission_receiver.recv() {
-                                cancellation.cancel();
-                                for (active_index, active_handle) in std::mem::take(&mut active) {
-                                    let mut outcome = match active_handle.join() {
-                                        Ok(outcome) => outcome,
-                                        Err(_) => AssignmentExecutionOutcome::fatal(format!(
-                                            "supervisor assignment '{}' thread panicked",
-                                            context.plan.assignments[active_index].id
-                                        )),
-                                    };
-                                    record_completed_assignment_checkpoint(
-                                        context,
-                                        active_index,
-                                        &outcome,
-                                    )?;
-                                    release_concurrent_assignment(
-                                        &mut outcome,
-                                        context.sync_store,
-                                        context.semantic_store,
-                                    );
-                                    progress.indexed_outcomes[active_index] = Some(outcome);
-                                }
-                                progress.commit_completed_selection_prefix(
-                                    context.options.runtime,
-                                    context.run_dir,
-                                )?;
-                                return Err(error).context(format!(
+                            selected_unspawned = None;
+                            admission_receiver.recv().with_context(|| {
+                                format!(
                                     "supervisor assignment '{}' ended before committing or declining budget admission",
                                     assignment.id
-                                ));
-                            }
+                                )
+                            })?;
                             #[cfg(test)]
                             observe_budget_admission_for_test(
                                 context.options.run_id.as_str(),
@@ -2292,10 +2750,19 @@ fn run_concurrent_assignment_schedule(
                                 &assignment.id,
                                 &error,
                             )?;
+                            context
+                                .budget_ledger
+                                .retire_planned_dispatch_owner(&assignment.id)?;
+                            selected_unspawned = None;
                             let outcome = progress.indexed_outcomes[index]
                                 .as_ref()
                                 .context("spawn failure outcome disappeared")?;
-                            record_completed_assignment_checkpoint(context, index, outcome)?;
+                            if let Err(error) =
+                                record_completed_assignment_checkpoint(context, index, outcome)
+                            {
+                                terminal_checkpoint_failed = true;
+                                return Err(error);
+                            }
                             progress.commit_completed_selection_prefix(
                                 context.options.runtime,
                                 context.run_dir,
@@ -2304,14 +2771,22 @@ fn run_concurrent_assignment_schedule(
                         }
                     }
                 }
+                if stop_scheduling {
+                    retire_pending_dispatch_owners(
+                        context.budget_ledger,
+                        context.plan,
+                        pending.iter().copied(),
+                    )?;
+                }
             }
 
             if active.is_empty() {
                 if pending.is_empty() || stop_scheduling {
-                    break;
+                    break Ok(());
                 }
-                cancellation.cancel();
-                bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
+                break Err(anyhow::anyhow!(
+                    "supervisor scheduler could not select a hierarchy-ready pending assignment"
+                ));
             }
 
             #[cfg(test)]
@@ -2320,45 +2795,31 @@ fn run_concurrent_assignment_schedule(
                 "scheduler_draining",
                 "scheduler",
             );
-            let completed_index = match completion_receiver.recv() {
-                Ok(index) => index,
-                Err(error) => {
-                    cancellation.cancel();
-                    return Err(error).context("supervisor assignment completion channel closed");
-                }
-            };
-            let handle = match active.remove(&completed_index) {
-                Some(handle) => handle,
-                None => {
-                    cancellation.cancel();
-                    bail!("supervisor completion referenced an inactive assignment");
-                }
-            };
-            let mut outcome = match handle.join() {
-                Ok(outcome) => outcome,
-                Err(_) => AssignmentExecutionOutcome::fatal(format!(
-                    "supervisor assignment '{}' thread panicked",
-                    context.plan.assignments[completed_index].id
-                )),
-            };
-            record_completed_assignment_checkpoint(context, completed_index, &outcome)?;
-            release_concurrent_assignment(&mut outcome, context.sync_store, context.semantic_store);
-            if outcome.requires_scheduler_abort() {
-                cancellation.cancel();
+            let completed_index = completion_receiver
+                .recv()
+                .context("supervisor assignment completion channel closed")?;
+            let handle = active
+                .remove(&completed_index)
+                .context("supervisor completion referenced an inactive assignment")?;
+            let (outcome, retirement) = join_and_retire_dispatch_owner(
+                context.budget_ledger,
+                &context.plan.assignments[completed_index].id,
+                handle,
+            );
+            let outcome = retirement.and(finish_concurrent_assignment(
+                &mut progress.indexed_outcomes[completed_index],
+                outcome,
+                &mut terminal_checkpoint_failed,
+                |outcome| record_completed_assignment_checkpoint(context, completed_index, outcome),
+                release_assignment,
+            ))?;
+            let was_scheduling = !stop_scheduling;
+            if cancel_aborted_concurrent_assignment(outcome, cancellation) {
                 stop_scheduling = true;
-                #[cfg(test)]
-                if !outcome.release_errors.is_empty() || !outcome.semantic_release_errors.is_empty()
-                {
-                    CONCURRENT_RELEASE_ERROR_OBSERVER.with(|observer| {
-                        if let Some(sender) = observer.borrow_mut().take() {
-                            let _ = sender.send(());
-                        }
-                    });
-                }
             } else {
                 if progress.circuit_breaker_trip.is_none() {
                     if let Some(trip) =
-                        observe_assignment_health(&mut progress.health_breaker, &outcome)
+                        observe_assignment_health(&mut progress.health_breaker, outcome)
                     {
                         record_breaker_trip(context.artifacts, &context.options.run_id, &trip)?;
                         progress.circuit_breaker_trip = Some(trip);
@@ -2373,10 +2834,10 @@ fn run_concurrent_assignment_schedule(
                     .budget_ledger
                     .concurrent_admission_report()
                     .context("failed to inspect run budget after concurrent dispatch")?;
-                if outcome.budget_dispatch_stopped
-                    || (!pending.is_empty()
-                        && !budget_report.new_dispatch_allowed
-                        && (active.is_empty() || !waiting_for_live_grant))
+                // A partitioned Worker stop can leave other coordinators' budgets available.
+                if !budget_report.new_dispatch_allowed
+                    && (active.is_empty() || !waiting_for_live_grant)
+                    && (outcome.budget_dispatch_stopped || !pending.is_empty())
                 {
                     progress.budget_prevented_dispatch = true;
                     progress
@@ -2385,25 +2846,71 @@ fn run_concurrent_assignment_schedule(
                     stop_scheduling = true;
                 }
             }
-            progress.indexed_outcomes[completed_index] = Some(outcome);
+            if was_scheduling && stop_scheduling {
+                retire_pending_dispatch_owners(
+                    context.budget_ledger,
+                    context.plan,
+                    pending.iter().copied(),
+                )?;
+            }
             progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
-        }
+        })();
 
-        for (index, handle) in active {
-            let mut outcome = match handle.join() {
-                Ok(outcome) => outcome,
-                Err(_) => AssignmentExecutionOutcome::fatal(format!(
-                    "supervisor assignment '{}' thread panicked",
-                    context.plan.assignments[index].id
-                )),
-            };
-            record_completed_assignment_checkpoint(context, index, &outcome)?;
-            release_concurrent_assignment(&mut outcome, context.sync_store, context.semantic_store);
-            progress.indexed_outcomes[index] = Some(outcome);
-            progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
+        if schedule_result.is_err() {
+            cancellation.cancel();
+            let _ = retire_pending_dispatch_owners(
+                context.budget_ledger,
+                context.plan,
+                pending.into_iter().chain(selected_unspawned),
+            );
         }
-        Ok(())
-    })
+        let result = drain_concurrent_assignments(
+            context.budget_ledger,
+            context.plan,
+            active,
+            schedule_result,
+            |index, outcome| {
+                finish_concurrent_assignment(
+                    &mut progress.indexed_outcomes[index],
+                    outcome,
+                    &mut terminal_checkpoint_failed,
+                    |outcome| record_completed_assignment_checkpoint(context, index, outcome),
+                    release_assignment,
+                )
+                .map(|_| ())
+            },
+        );
+        let prefix_result =
+            progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir);
+        let result = result.and(prefix_result);
+        if result.is_ok() {
+            owner_cleanup.armed = false;
+        }
+        result
+    });
+    if result.is_ok() {
+        post_join_cleanup.armed = false;
+    }
+    result
+}
+
+pub(super) fn cancel_aborted_concurrent_assignment(
+    outcome: &AssignmentExecutionOutcome,
+    cancellation: &ProcessCancellation,
+) -> bool {
+    if !outcome.requires_scheduler_abort() {
+        return false;
+    }
+    cancellation.cancel();
+    #[cfg(test)]
+    if !outcome.release_errors.is_empty() || !outcome.semantic_release_errors.is_empty() {
+        CONCURRENT_RELEASE_ERROR_OBSERVER.with(|observer| {
+            if let Some(sender) = observer.borrow_mut().take() {
+                let _ = sender.send(());
+            }
+        });
+    }
+    true
 }
 
 fn record_completed_assignment_checkpoint(
@@ -2457,7 +2964,7 @@ struct SupervisorFinalReportConstruction<'context> {
     report_plan_file: PathBuf,
     report_run_dir: PathBuf,
     runtime: SupervisorRuntime,
-    publishable: bool,
+    execution_runtime: SupervisorExecutionRuntime,
     success: bool,
     run_budget_report: Option<RunBudgetReport>,
     budget_degradations: Vec<BudgetDegradationRecord>,
@@ -2951,7 +3458,7 @@ fn build_supervisor_final_report(
         report_plan_file,
         report_run_dir,
         runtime,
-        publishable,
+        execution_runtime,
         success,
         run_budget_report,
         budget_degradations,
@@ -2985,6 +3492,14 @@ fn build_supervisor_final_report(
         breaker_tripped,
         field_guide_mutation_failed,
     } = construction;
+    let publishable = terminal_publishable(
+        success,
+        runtime,
+        execution_runtime,
+        plan,
+        &collected.orchestrator_reports,
+        &collected.candidate_inspections,
+    );
     let selection_decisions = collected.selection_decisions.clone();
     let generated_follow_up_tasks = collected
         .orchestrator_reports
@@ -3392,6 +3907,43 @@ fn release_collected_scheduler_resources(
         release_errors,
         released_semantic_intents,
         semantic_release_errors,
+    }
+}
+
+struct SchedulerResourceCleanup<'store> {
+    sync_store: Option<&'store SyncStore>,
+    semantic_store: Option<&'store SemanticIntentStore>,
+    resources: CollectedSchedulerResources,
+    release_skipped_per_assignment_on_error: bool,
+}
+
+impl SchedulerResourceCleanup<'_> {
+    fn release(&mut self) -> ReleasedSchedulerResources {
+        release_collected_scheduler_resources(
+            self.sync_store,
+            self.semantic_store,
+            &mut self.resources,
+        )
+    }
+}
+
+impl Drop for SchedulerResourceCleanup<'_> {
+    fn drop(&mut self) {
+        // Only fall back for skipped per-assignment releases. Resources normally
+        // held until finalization still follow the durable terminal release plan.
+        if self.release_skipped_per_assignment_on_error
+            && (!self.resources.acquired_claim_tokens.is_empty()
+                || !self.resources.acquired_semantic_tokens.is_empty())
+        {
+            let released = self.release();
+            if !released.release_errors.is_empty() || !released.semantic_release_errors.is_empty() {
+                tracing::warn!(
+                    claim_errors = ?released.release_errors,
+                    semantic_errors = ?released.semantic_release_errors,
+                    "failed to clean up deferred per-assignment scheduler resources"
+                );
+            }
+        }
     }
 }
 
@@ -6475,10 +7027,33 @@ fn terminal_publishable(
                 != Some(&inspection.changed_paths)
             || aggregate.authority() != ReviewLensAggregateAuthority::ParentComputed
             || aggregate.decision != ReviewAggregationDecision::Accept
+            || !planning_assignment_has_report_accepting_lens(assignment, aggregate)
             || aggregate.policy != plan.review_aggregation_policy
             || aggregate.required_coverage
                 != supervisor_review_coverage_requirement(assignment, report)
             || aggregate.lens_verdicts.len() != plan.review_lenses.len()
+        {
+            return false;
+        }
+        let worker_ids = assignment
+            .worker_assignments
+            .iter()
+            .map(|worker| worker.id.as_str())
+            .collect::<BTreeSet<_>>();
+        if assignment.role == AgentRole::ChildOrchestrator
+            && (worker_ids.len() != assignment.worker_assignments.len()
+                || report.worker_reports.len() != worker_ids.len()
+                || report
+                    .worker_reports
+                    .iter()
+                    .map(|worker| worker.id.as_str())
+                    .collect::<BTreeSet<_>>()
+                    != worker_ids
+                || report.worker_reports.iter().any(|worker| {
+                    worker.role != AgentRole::Worker
+                        || worker.no_further_delegation != Some(true)
+                        || reviewed_worker_failed(report, worker)
+                }))
         {
             return false;
         }
@@ -7385,7 +7960,7 @@ fn persist_supervisor_predispatch_failure(
         report_plan_file,
         report_run_dir,
         runtime: options.runtime,
-        publishable: false,
+        execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
         success: false,
         run_budget_report: Some(run_budget_report.clone()),
         budget_degradations: Vec::new(),
@@ -7612,6 +8187,20 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         );
     }
     let budget_config = &plan_metadata.run_budget;
+    if execution_runtime == SupervisorExecutionRuntime::Verified
+        && plan_metadata.execution_target.is_none()
+        && evidence_only_reaudit.is_none()
+    {
+        configure_coordinator_dispatch_budget(
+            &budget_ledger,
+            budget_config,
+            plan.assignments
+                .iter()
+                .filter(|assignment| !preclaim_parked_assignment_ids.contains(&assignment.id)),
+            plan.review_lenses.len(),
+            max_concurrent_children,
+        )?;
+    }
     let mut sync_store_slot = None;
     let mut semantic_store_slot = None;
     let mut field_guide_store_slot = None;
@@ -7642,6 +8231,11 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let mut circuit_breaker_trip = None;
     let mut breaker_prevented_admission = false;
     let mut achieved_concurrency = AchievedConcurrency::default();
+    let release_per_assignment = release_assignment_resources_after_completion(
+        &plan,
+        &assignment_schedule,
+        max_concurrent_children,
+    );
     let run_result = (|| -> Result<()> {
         initialize_scheduler_evidence(&mut SchedulerEvidenceInitialization {
             plan: &requested_plan,
@@ -7675,11 +8269,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
             .into_iter()
             .map(|record| record.name)
             .collect::<BTreeSet<_>>();
-        let release_per_assignment = release_assignment_resources_after_completion(
-            &plan,
-            &assignment_schedule,
-            max_concurrent_children,
-        );
         let prepared_semantic_assignments = if max_concurrent_children > 1 {
             prepare_semantic_warn_assignments(semantic_store, &plan, &assignment_schedule)?
         } else {
@@ -7821,11 +8410,16 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         }
     }
 
-    let mut scheduler_resources = CollectedSchedulerResources::take_from(&mut collected);
+    let mut resource_cleanup = SchedulerResourceCleanup {
+        sync_store: sync_store_slot.as_ref(),
+        semantic_store: semantic_store_slot.as_ref(),
+        resources: CollectedSchedulerResources::take_from(&mut collected),
+        release_skipped_per_assignment_on_error: release_per_assignment,
+    };
     let planned_scheduler_resources = planned_collected_scheduler_resources(
-        sync_store_slot.as_ref(),
-        semantic_store_slot.as_ref(),
-        &scheduler_resources,
+        resource_cleanup.sync_store,
+        resource_cleanup.semantic_store,
+        &resource_cleanup.resources,
     )?;
     let ReleasedSchedulerResources {
         released_claims,
@@ -7983,14 +8577,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         || !environment_failures.is_empty()
         || collected.orchestrator_reports.iter().any(report_failed);
     let success = !failed;
-    let publishable = terminal_publishable(
-        success,
-        runtime,
-        execution_runtime,
-        &plan,
-        &collected.orchestrator_reports,
-        &collected.candidate_inspections,
-    );
     let (report_plan_file, report_run_dir) =
         supervisor_report_paths(&repo, &options.plan_file, &run_dir, &options.run_id);
     let usage_complete = !collected.usage_incomplete;
@@ -8037,7 +8623,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         report_plan_file,
         report_run_dir,
         runtime,
-        publishable,
+        execution_runtime,
         success,
         run_budget_report,
         budget_degradations,
@@ -8119,11 +8705,7 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         (!external_containment_failed)
             .then_some(crate::artifacts::ArtifactScratchQuiescence::Verified),
         || {
-            let released = release_collected_scheduler_resources(
-                sync_store_slot.as_ref(),
-                semantic_store_slot.as_ref(),
-                &mut scheduler_resources,
-            );
+            let released = resource_cleanup.release();
             if released != planned_scheduler_resources {
                 bail!(
                     "terminal scheduler cleanup differed from its durable final-report plan: planned={planned_scheduler_resources:?}, observed={released:?}"
@@ -8184,12 +8766,20 @@ mod selection_policy_tests {
             terminal_worker_assignment("worker-b"),
         ];
         plan.assignments[1].assigned_paths = vec![PathBuf::from("tests/selector-two.rs")];
+        publication_proof_for_plan(plan)
+    }
+
+    pub(super) fn publication_proof_for_plan(
+        plan: SupervisorPlan,
+    ) -> Result<(
+        SupervisorPlan,
+        Vec<OrchestratorReviewReport>,
+        BTreeMap<String, SupervisorCandidateInspection>,
+    )> {
         let mut reports = Vec::new();
         let mut inspections = BTreeMap::new();
         for assignment in &plan.assignments {
-            let mut report = accepted_review_report(&assignment.id);
-            report.assigned_paths = assignment.assigned_paths.clone();
-            report.files_changed = assignment.assigned_paths.clone();
+            let (mut report, candidate) = publication_candidate_for_assignment(assignment)?;
             let required = supervisor_review_coverage_requirement(assignment, &report);
             let coverage = ReviewLensCoverage {
                 worker_ids: required.worker_ids.clone(),
@@ -8231,29 +8821,801 @@ mod selection_policy_tests {
                     )
                 })
                 .collect::<Result<Vec<_>>>()?;
-            report.review_lens_aggregate = Some(crate::review::aggregate_review_lenses(
-                &plan.review_lenses,
-                plan.review_aggregation_policy,
-                required,
-                verdicts,
-            )?);
-            inspections.insert(
-                assignment.id.clone(),
-                SupervisorCandidateInspection {
-                    binding: CandidateValidationBinding {
-                        version: VALIDATION_BINDING_VERSION,
-                        agent_id: assignment.id.clone(),
-                        primary_head: Some("1".repeat(40)),
-                        agent_head: Some("2".repeat(40)),
-                        merge_base: Some("1".repeat(40)),
-                        diff_oid: "3".repeat(40),
-                    },
-                    changed_paths: report.files_changed.clone(),
-                },
-            );
+            if parent_auditor_required(assignment, &report) {
+                for lens_index in 0..plan.review_lenses.len() {
+                    report.audit_reports.push(serde_json::from_value(json!({
+                        "id": review_lens_auditor_id(assignment, lens_index),
+                        "role": AgentRole::Auditor,
+                        "reviewed_worker_ids": coverage.worker_ids,
+                        "reviewed_paths": coverage.paths,
+                        "no_further_delegation": true,
+                        "read_only": true,
+                        "accepted": true,
+                        "rejected": false,
+                        "status": "succeeded",
+                    }))?);
+                }
+                report.review_lens_aggregate = Some(crate::review::aggregate_review_lenses(
+                    &plan.review_lenses,
+                    plan.review_aggregation_policy,
+                    required,
+                    verdicts,
+                )?);
+            }
+            inspections.insert(assignment.id.clone(), candidate);
             reports.push(report);
         }
         Ok((plan, reports, inspections))
+    }
+
+    pub(super) fn publication_candidate_for_assignment(
+        assignment: &OrchestratorAssignment,
+    ) -> Result<(OrchestratorReviewReport, SupervisorCandidateInspection)> {
+        let mut report = accepted_review_report(&assignment.id);
+        report.role = assignment.role;
+        report.assigned_paths = assignment.assigned_paths.clone();
+        if assignment.phase == AssignmentPhase::Execution {
+            report.files_changed = assignment.assigned_paths.clone();
+        }
+        for worker in &assignment.worker_assignments {
+            report.worker_reports.push(serde_json::from_value(json!({
+                "id": worker.id,
+                "role": worker.role,
+                "assigned_paths": worker.assigned_paths,
+                "files_changed": worker.assigned_paths,
+                "no_further_delegation": true,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+            }))?);
+        }
+        let candidate = SupervisorCandidateInspection {
+            binding: CandidateValidationBinding {
+                version: VALIDATION_BINDING_VERSION,
+                agent_id: assignment.id.clone(),
+                primary_head: Some("1".repeat(40)),
+                agent_head: Some("2".repeat(40)),
+                merge_base: Some("1".repeat(40)),
+                diff_oid: "3".repeat(40),
+            },
+            changed_paths: report.files_changed.clone(),
+        };
+        Ok((report, candidate))
+    }
+
+    pub(super) fn depth_three_plan() -> Result<SupervisorPlan> {
+        let mut plan = test_plan();
+        plan.max_depth = 4;
+        plan.max_child_assignments = 7;
+        let mut planning = terminal_worker_assignment("coordinated-planning");
+        planning.role = AgentRole::ChildOrchestrator;
+        planning.phase = AssignmentPhase::Planning;
+        planning.assigned_paths.clear();
+        for group in 1..=2 {
+            let mut coordinator =
+                terminal_worker_assignment(&format!("coordinated-execution-{group}"));
+            coordinator.role = AgentRole::ChildOrchestrator;
+            coordinator.role_category = Some(RoleCategory::DelegatingCoordinator);
+            coordinator.assigned_paths.clear();
+            for ordinal in (group * 2 - 1)..=(group * 2) {
+                let path = PathBuf::from(format!("scope-{ordinal}.rs"));
+                coordinator
+                    .worker_assignments
+                    .push(serde_json::from_value(json!({
+                        "id": format!("assignment-{ordinal:03}"),
+                        "role": AgentRole::Worker,
+                        "role_category": RoleCategory::NonDelegatingTerminalWorker,
+                        "assigned_paths": [&path],
+                    }))?);
+                coordinator.assigned_paths.push(path.clone());
+                planning.assigned_paths.push(path);
+            }
+            plan.assignments.push(coordinator);
+        }
+        plan.assignments.insert(0, planning);
+        Ok(plan)
+    }
+
+    pub(super) fn depth_three_schedule(plan: &SupervisorPlan) -> Vec<AssignmentScheduleEntry> {
+        plan.assignments
+            .iter()
+            .enumerate()
+            .map(|(index, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: (index > 0).then(|| plan.assignments[0].id.clone()),
+                depth: MIN_SUPERVISOR_DEPTH + u8::from(index > 0),
+                flattened_index: index,
+            })
+            .collect()
+    }
+
+    fn coordinator_test_budget(hard_tokens: usize) -> SupervisorBudgetConfig {
+        SupervisorBudgetConfig {
+            limits: RunBudgetLimits {
+                hard_tokens: Some(hard_tokens),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::ChildOrchestrator, 100_000),
+                (AgentRole::Worker, 16_384),
+                (AgentRole::Auditor, 16_384),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    fn coordinator_test_command(subject: &str, parent: &str) -> ExternalAgentCommand {
+        ExternalAgentCommand::codex("unused", ".", "prompt", "log", "output", Duration::ZERO)
+            .with_agent_lifecycle(".", "fixture", "budget-test", subject)
+            .with_agent_parent(parent)
+    }
+
+    fn start_coordinator_test_dispatch<'a>(
+        plan: &SupervisorPlan,
+        budget: &SupervisorBudgetConfig,
+        ledger: &'a RunBudgetLedger,
+        role: AgentRole,
+        subject: &str,
+        parent: &str,
+    ) -> Result<(
+        DispatchBudgetReservation<'a>,
+        crate::supervise_budget::LiveTokenGrant,
+    )> {
+        let admission = reserve_dispatch_budget(
+            plan,
+            budget,
+            ledger,
+            (role, SupervisorRuntime::Codex),
+            &coordinator_test_command(subject, parent),
+        )?;
+        let DispatchBudgetAdmission::Admitted(mut reservation) = admission else {
+            bail!("dispatch {subject} was refused");
+        };
+        let grant = ledger
+            .live_token_grant(reservation.reservation.id)?
+            .unwrap();
+        assert!(!grant.stopped());
+        reservation.mark_invoked()?;
+        Ok((reservation, grant))
+    }
+
+    fn settle_coordinator_test_dispatch(
+        (mut dispatch, grant): (
+            DispatchBudgetReservation<'_>,
+            crate::supervise_budget::LiveTokenGrant,
+        ),
+        tokens: usize,
+    ) -> Result<()> {
+        let settlement = dispatch.ledger.reconcile(
+            dispatch.reservation.id,
+            UsageMeasurement::Reliable {
+                tokens,
+                cost_usd: None,
+            },
+        )?;
+        dispatch.state = DispatchBudgetReservationState::Settled;
+        assert_eq!(settlement.charged.tokens, tokens);
+        assert!(grant.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn width_one_coordinator_uses_remaining_budget_until_actual_exhaustion() -> Result<()> {
+        let hard_tokens = 3_500_000;
+        let plan = depth_three_plan()?;
+        let budget = coordinator_test_budget(hard_tokens);
+        let planning = &plan.assignments[0];
+        let coordinator = &plan.assignments[1];
+        let worker = &coordinator.worker_assignments[0];
+        for reaches_hard_ceiling in [false, true] {
+            let ledger = RunBudgetLedger::new(budget.limits)?;
+            configure_coordinator_dispatch_budget(
+                &ledger,
+                &budget,
+                plan.assignments.iter(),
+                plan.review_lenses.len(),
+                1,
+            )?;
+            let start = |role, subject: &str, parent: &str| {
+                start_coordinator_test_dispatch(&plan, &budget, &ledger, role, subject, parent)
+            };
+            settle_coordinator_test_dispatch(start(planning.role, &planning.id, "root")?, 100_000)?;
+            settle_coordinator_test_dispatch(
+                start(coordinator.role, &coordinator.id, &planning.id)?,
+                100_000,
+            )?;
+            let first_worker = start(worker.role, &worker.id, &coordinator.id)?;
+            assert_eq!(first_worker.1.tokens(), 3_300_000);
+            settle_coordinator_test_dispatch(first_worker, 300_000)?;
+            let report = ledger.report()?;
+            assert_eq!(report.consumed.tokens, 500_000);
+            assert_eq!(report.reserved.tokens, 0);
+            assert!(report.new_dispatch_allowed);
+
+            let continuation = start(coordinator.role, &coordinator.id, &planning.id)?;
+            assert_eq!(continuation.1.tokens(), 3_000_000);
+            let expected_refusal = if reaches_hard_ceiling {
+                continuation.1.exhaust();
+                assert!(continuation.1.stopped());
+                assert!(ledger.dispatch_stopped());
+                settle_coordinator_test_dispatch(continuation, 3_000_000)?;
+                BudgetAdmissionRefusal::NewDispatchStopped
+            } else {
+                settle_coordinator_test_dispatch(continuation, 2_990_000)?;
+                assert!(ledger.report()?.new_dispatch_allowed);
+                BudgetAdmissionRefusal::HardTokenCeiling {
+                    limit: hard_tokens,
+                    committed: 3_490_000,
+                    requested: 16_384,
+                }
+            };
+            let admission = reserve_dispatch_budget(
+                &plan,
+                &budget,
+                &ledger,
+                (worker.role, SupervisorRuntime::Codex),
+                &coordinator_test_command(&coordinator.worker_assignments[1].id, &coordinator.id),
+            )?;
+            assert!(
+                matches!(admission, DispatchBudgetAdmission::Refused(refusal) if refusal == expected_refusal)
+            );
+            let report = ledger.report()?;
+            assert!(ledger.dispatch_stopped());
+            assert!(!report.new_dispatch_allowed);
+            assert!(report
+                .reasons
+                .contains(&BudgetReason::HardTokenCeilingReached));
+            assert_eq!(report.reserved.tokens, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_coordinator_grants_cover_pending_sibling_workers_and_auditors() -> Result<()> {
+        let mut plan = depth_three_plan()?;
+        // This third ready coordinator cannot start at width two.
+        let mut later = plan.assignments[2].clone();
+        later.id = "later-coordinator".to_string();
+        later.assigned_paths.clear();
+        for (index, worker) in later.worker_assignments.iter_mut().enumerate() {
+            let path = PathBuf::from(format!("later-{index}.rs"));
+            worker.id = format!("later-worker-{index}");
+            worker.assigned_paths = vec![path.clone()];
+            later.assigned_paths.push(path.clone());
+            plan.assignments[0].assigned_paths.push(path);
+        }
+        plan.max_child_assignments += 3;
+        plan.assignments.push(later);
+        let schedule = depth_three_schedule(&plan);
+        let planning = &plan.assignments[0];
+        let mut planning_report = accepted_review_report(&planning.id);
+        planning_report.role = planning.role;
+        let outcomes = [
+            Some(AssignmentExecutionOutcome {
+                report: Some(planning_report),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+        ];
+        for hard_tokens in [3_500_000, 20_000_000] {
+            for first in [1, 2] {
+                let second = 3 - first;
+                let budget = coordinator_test_budget(hard_tokens);
+                let ledger = RunBudgetLedger::new(budget.limits)?;
+                configure_coordinator_dispatch_budget(
+                    &ledger,
+                    &budget,
+                    plan.assignments.iter(),
+                    plan.review_lenses.len(),
+                    2,
+                )?;
+                let start = |role, subject: &str, parent: &str| {
+                    start_coordinator_test_dispatch(&plan, &budget, &ledger, role, subject, parent)
+                };
+                settle_coordinator_test_dispatch(
+                    start(planning.role, &planning.id, "root")?,
+                    100_000,
+                )?;
+                protect_concurrent_coordinator_dispatches(
+                    &ledger,
+                    &plan,
+                    &schedule,
+                    &outcomes,
+                    BTreeSet::from([second, 3]),
+                    vec![first],
+                    2,
+                )?;
+                let first = &plan.assignments[first];
+                let second = &plan.assignments[second];
+                settle_coordinator_test_dispatch(
+                    start(first.role, &first.id, &planning.id)?,
+                    100_000,
+                )?;
+                let register_worker_batch = |coordinator: &OrchestratorAssignment| {
+                    ledger.set_concurrent_worker_batch(
+                        &coordinator.id,
+                        coordinator.worker_assignments.iter().map(|worker| {
+                            (
+                                worker.id.as_str(),
+                                budget.reservation_tokens(AgentRole::Worker).unwrap(),
+                            )
+                        }),
+                    )
+                };
+                register_worker_batch(first)?;
+                let worker = &first.worker_assignments[0];
+                let first_worker = start(worker.role, &worker.id, &first.id)?;
+                let subtree_estimate = 200_000 + (2 + plan.review_lenses.len()) * 16_384;
+                assert_eq!(
+                    first_worker.1.tokens() as usize,
+                    16_384 + (hard_tokens - 100_000 - 2 * subtree_estimate) / 3,
+                );
+                assert!(first_worker.1.tokens() > 300_000);
+
+                // The first Worker still holds its full immutable grant when the sibling starts.
+                let second_source = start(second.role, &second.id, &planning.id)?;
+                assert!(second_source.1.tokens() > 100_000);
+                let held = ledger.report()?;
+                assert_eq!(held.active_reservations, 2);
+                assert!(held.consumed.tokens + held.reserved.tokens <= hard_tokens);
+                settle_coordinator_test_dispatch(second_source, 60_000)?;
+
+                register_worker_batch(second)?;
+                let mut workers = vec![first_worker];
+                for (coordinator, started) in [(second, 0), (first, 1)] {
+                    for worker in &coordinator.worker_assignments[started..] {
+                        let dispatch = start(worker.role, &worker.id, &coordinator.id)?;
+                        assert!(dispatch.1.tokens() > 300_000);
+                        workers.push(dispatch);
+                    }
+                }
+                let held = ledger.report()?;
+                assert_eq!(held.active_reservations, 4);
+                assert!(held.consumed.tokens + held.reserved.tokens <= hard_tokens);
+                for worker in workers {
+                    settle_coordinator_test_dispatch(worker, 300_000)?;
+                }
+
+                for coordinator in [first, second] {
+                    ledger.set_concurrent_worker_batch(&coordinator.id, std::iter::empty())?;
+                    settle_coordinator_test_dispatch(
+                        start(coordinator.role, &coordinator.id, &planning.id)?,
+                        100_000,
+                    )?;
+                }
+                for index in 0..plan.review_lenses.len() {
+                    let mut audits = Vec::new();
+                    for coordinator in [first, second] {
+                        let auditor = review_lens_auditor_id(coordinator, index);
+                        let dispatch = start(AgentRole::Auditor, &auditor, &coordinator.id)?;
+                        assert!(dispatch.1.tokens() > 50_000);
+                        audits.push(dispatch);
+                    }
+                    for dispatch in audits {
+                        settle_coordinator_test_dispatch(dispatch, 50_000)?;
+                    }
+                }
+                for coordinator in [first, second] {
+                    ledger.retire_planned_dispatch_owner(&coordinator.id)?;
+                }
+                let report = ledger.report()?;
+                assert_eq!(
+                    report.consumed.tokens,
+                    1_660_000 + 100_000 * plan.review_lenses.len()
+                );
+                assert_eq!(report.active_reservations, 0);
+                assert_eq!(report.reserved.tokens, 0);
+                assert!(report.new_dispatch_allowed);
+
+                protect_concurrent_coordinator_dispatches(
+                    &ledger,
+                    &plan,
+                    &schedule,
+                    &outcomes,
+                    BTreeSet::new(),
+                    vec![3],
+                    2,
+                )?;
+                let later = &plan.assignments[3];
+                let dispatch = start(later.role, &later.id, &planning.id)?;
+                assert_eq!(
+                    dispatch.1.tokens() as usize,
+                    hard_tokens - report.consumed.tokens
+                );
+                settle_coordinator_test_dispatch(dispatch, 100_000)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_worker_preserves_ready_coordinator_headroom_at_width_two() -> Result<()> {
+        let mut plan = depth_three_plan()?;
+        let mut direct_worker = terminal_worker_assignment("direct-worker");
+        direct_worker.assigned_paths = vec![plan.assignments[1].assigned_paths[0].clone()];
+        plan.assignments[1] = direct_worker;
+        let coordinator = &mut plan.assignments[2];
+        coordinator.worker_assignments.truncate(1);
+        coordinator.assigned_paths = coordinator.worker_assignments[0].assigned_paths.clone();
+        let [planning, worker, coordinator] = plan.assignments.as_slice() else {
+            unreachable!("expected a planning coordinator, direct Worker and managed coordinator");
+        };
+        let mut report = accepted_review_report(&planning.id);
+        report.role = planning.role;
+        let outcomes = [
+            Some(AssignmentExecutionOutcome {
+                report: Some(report),
+                ..Default::default()
+            }),
+            None,
+            None,
+        ];
+        let budget = coordinator_test_budget(500_000);
+        let ledger = RunBudgetLedger::new(budget.limits)?;
+        configure_coordinator_dispatch_budget(&ledger, &budget, plan.assignments.iter(), 0, 2)?;
+        protect_concurrent_coordinator_dispatches(
+            &ledger,
+            &plan,
+            &depth_three_schedule(&plan),
+            &outcomes,
+            BTreeSet::from([1, 2]),
+            Vec::new(),
+            2,
+        )?;
+
+        let start = |assignment: &OrchestratorAssignment| {
+            start_coordinator_test_dispatch(
+                &plan,
+                &budget,
+                &ledger,
+                assignment.role,
+                &assignment.id,
+                &planning.id,
+            )
+        };
+        let worker = start(worker)?;
+        let report = ledger.report()?;
+        let coordinator_estimate = 2 * 100_000 + 16_384;
+        assert!(report.remaining.hard_tokens.unwrap() >= coordinator_estimate);
+        let coordinator = start(coordinator)?;
+        assert!(!worker.1.stopped());
+        assert!(!coordinator.1.stopped());
+        assert_eq!(ledger.report()?.active_reservations, 2);
+        settle_coordinator_test_dispatch(worker, 16_384)?;
+        settle_coordinator_test_dispatch(coordinator, 100_000)?;
+        Ok(())
+    }
+
+    #[test]
+    fn direct_worker_preserves_ready_researcher_headroom_at_width_two() -> Result<()> {
+        let mut plan = test_plan();
+        let worker = terminal_worker_assignment("direct-worker");
+        let mut researcher = terminal_worker_assignment("direct-researcher");
+        researcher.role = AgentRole::Researcher;
+        researcher.assigned_paths.clear();
+        plan.assignments = vec![worker, researcher];
+        let schedule = plan
+            .assignments
+            .iter()
+            .enumerate()
+            .map(|(index, assignment)| AssignmentScheduleEntry {
+                assignment_id: assignment.id.clone(),
+                parent_assignment_id: None,
+                depth: MIN_SUPERVISOR_DEPTH,
+                flattened_index: index,
+            })
+            .collect::<Vec<_>>();
+        let budget = SupervisorBudgetConfig {
+            limits: RunBudgetLimits {
+                hard_tokens: Some(300),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::Worker, 20),
+                (AgentRole::Researcher, 220),
+            ]),
+            ..Default::default()
+        };
+        let ledger = RunBudgetLedger::new(budget.limits)?;
+        configure_coordinator_dispatch_budget(&ledger, &budget, plan.assignments.iter(), 0, 2)?;
+        protect_concurrent_coordinator_dispatches(
+            &ledger,
+            &plan,
+            &schedule,
+            &[None, None],
+            BTreeSet::from([0, 1]),
+            Vec::new(),
+            2,
+        )?;
+        let start = |assignment: &OrchestratorAssignment| {
+            start_coordinator_test_dispatch(
+                &plan,
+                &budget,
+                &ledger,
+                assignment.role,
+                &assignment.id,
+                "root",
+            )
+        };
+
+        let worker = start(&plan.assignments[0])?;
+        assert!(ledger.report()?.remaining.hard_tokens.unwrap() >= 220);
+        let researcher = start(&plan.assignments[1])?;
+        assert!(researcher.1.tokens() >= 220);
+        assert_eq!(ledger.report()?.active_reservations, 2);
+        settle_coordinator_test_dispatch(worker, 20)?;
+        settle_coordinator_test_dispatch(researcher, 220)?;
+        Ok(())
+    }
+
+    #[test]
+    fn researcher_split_grant_exhaustion_preserves_funded_direct_worker() -> Result<()> {
+        let mut plan = test_plan();
+        let mut researcher = terminal_worker_assignment("direct-researcher");
+        researcher.role = AgentRole::Researcher;
+        researcher.assigned_paths.clear();
+        let worker = terminal_worker_assignment("direct-worker");
+        plan.assignments = vec![researcher, worker];
+        let budget = SupervisorBudgetConfig {
+            limits: RunBudgetLimits {
+                hard_tokens: Some(300),
+                ..Default::default()
+            },
+            role_token_reservations: BTreeMap::from([
+                (AgentRole::Researcher, 20),
+                (AgentRole::Worker, 100),
+            ]),
+            ..Default::default()
+        };
+        let ledger = RunBudgetLedger::new(budget.limits)?;
+        configure_coordinator_dispatch_budget(&ledger, &budget, plan.assignments.iter(), 0, 2)?;
+        ledger.protect_concurrent_dispatch_owners(
+            plan.assignments
+                .iter()
+                .map(|assignment| assignment.id.clone()),
+        )?;
+        let start = |assignment: &OrchestratorAssignment| {
+            start_coordinator_test_dispatch(
+                &plan,
+                &budget,
+                &ledger,
+                assignment.role,
+                &assignment.id,
+                "root",
+            )
+        };
+        let researcher = start(&plan.assignments[0])?;
+        assert_eq!(researcher.1.tokens(), 160);
+        let worker = start(&plan.assignments[1])?;
+        assert_eq!(worker.0.reservation.tokens, 100);
+        assert_eq!(worker.1.tokens(), 140);
+
+        researcher.1.exhaust_with_observed(160);
+        assert!(researcher.1.stopped());
+        assert!(!ledger.dispatch_stopped());
+        assert!(!worker.1.stopped());
+        settle_coordinator_test_dispatch(researcher, 160)?;
+        assert!(!worker.1.stopped());
+        settle_coordinator_test_dispatch(worker, 100)?;
+        ledger.protect_concurrent_dispatch_owners(std::iter::empty())?;
+        assert!(!ledger.has_planned_dispatches()?);
+        let report = ledger.report()?;
+        assert_eq!(report.consumed.tokens, 260);
+        assert_eq!(report.active_reservations, 0);
+        assert!(report.new_dispatch_allowed);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausting_partitioned_worker_grant_preserves_sibling_dispatch() -> Result<()> {
+        let plan = depth_three_plan()?;
+        let [planning, first, second] = plan.assignments.as_slice() else {
+            unreachable!("expected a planning coordinator and two execution coordinators");
+        };
+        let budget = coordinator_test_budget(3_500_000);
+        let ledger = RunBudgetLedger::new(budget.limits)?;
+        configure_coordinator_dispatch_budget(
+            &ledger,
+            &budget,
+            plan.assignments.iter(),
+            plan.review_lenses.len(),
+            2,
+        )?;
+        let start = |role, subject: &str, parent: &str| {
+            start_coordinator_test_dispatch(&plan, &budget, &ledger, role, subject, parent)
+        };
+        settle_coordinator_test_dispatch(start(planning.role, &planning.id, "root")?, 100_000)?;
+        let outcomes = [
+            Some(AssignmentExecutionOutcome {
+                report: Some(accepted_review_report(&planning.id)),
+                ..Default::default()
+            }),
+            None,
+            None,
+        ];
+        protect_concurrent_coordinator_dispatches(
+            &ledger,
+            &plan,
+            &depth_three_schedule(&plan),
+            &outcomes,
+            BTreeSet::from([2]),
+            vec![1],
+            2,
+        )?;
+        settle_coordinator_test_dispatch(start(first.role, &first.id, &planning.id)?, 100_000)?;
+        ledger.set_concurrent_worker_batch(
+            &first.id,
+            first.worker_assignments.iter().map(|worker| {
+                (
+                    worker.id.as_str(),
+                    budget.reservation_tokens(AgentRole::Worker).unwrap(),
+                )
+            }),
+        )?;
+        let worker = &first.worker_assignments[0];
+        let dispatch = start(worker.role, &worker.id, &first.id)?;
+        let worker_grant = &dispatch.1;
+        assert_eq!(worker_grant.tokens(), 961_770);
+        worker_grant.exhaust();
+        assert!(worker_grant.stopped());
+        assert!(!ledger.dispatch_stopped());
+
+        let report = ledger.report()?;
+        assert_eq!(report.remaining.hard_tokens, Some(2_338_230));
+        assert!(report
+            .reasons
+            .contains(&BudgetReason::LiveTokenGrantExhausted));
+        let sibling = start(second.role, &second.id, &planning.id)?;
+        assert!(sibling.1.tokens() > 0);
+        assert!(!sibling.1.stopped());
+        assert!(!ledger
+            .report()?
+            .reasons
+            .contains(&BudgetReason::HardTokenCeilingReached));
+        settle_coordinator_test_dispatch(dispatch, 961_770)?;
+        settle_coordinator_test_dispatch(sibling, 100_000)?;
+        Ok(())
+    }
+
+    #[test]
+    fn depth_three_publication_requires_reviewed_planning_and_every_authored_worker() -> Result<()>
+    {
+        let (plan, reports, inspections) = publication_proof_for_plan(depth_three_plan()?)?;
+        let planning = &plan.assignments[0];
+        let mut unreviewed = reports[0].clone();
+        unreviewed.audit_reports.clear();
+        unreviewed.review_lens_aggregate = None;
+        assert!(unreviewed.files_changed.is_empty() && unreviewed.worker_reports.is_empty());
+        let candidate = inspections.get(&planning.id);
+        assert!(should_dispatch_parent_review(
+            planning,
+            &unreviewed,
+            candidate,
+            true,
+            false
+        ));
+        assert!(!should_dispatch_parent_review(
+            planning,
+            &unreviewed,
+            None,
+            true,
+            false
+        ));
+        assert!(!should_dispatch_parent_review(
+            planning,
+            &unreviewed,
+            candidate,
+            false,
+            false
+        ));
+        assert!(!should_dispatch_parent_review(
+            planning,
+            &unreviewed,
+            candidate,
+            true,
+            true
+        ));
+
+        let schedule = depth_three_schedule(&plan);
+        let pending = BTreeSet::from([1, 2]);
+        let mut outcomes = [None, None, None];
+        let next_serial_assignment = |outcomes: &[_]| {
+            select_ready_nonoverlapping_assignment(
+                &pending,
+                &schedule,
+                outcomes,
+                &plan,
+                std::iter::empty(),
+            )
+        };
+        assert_eq!(next_serial_assignment(&outcomes)?, None);
+        validate_auditor_reports(planning, Path::new("planning.json"), &mut unreviewed);
+        assert!(report_failed(&unreviewed));
+        outcomes[0] = Some(AssignmentExecutionOutcome {
+            report: Some(unreviewed),
+            ..Default::default()
+        });
+        assert_eq!(next_serial_assignment(&outcomes)?, None);
+        outcomes[0].as_mut().unwrap().report = Some(reports[0].clone());
+        assert_eq!(next_serial_assignment(&outcomes)?, Some(1));
+
+        let run_id = RunId::new("depth-three-publication")?;
+        let final_report = |reports: Vec<OrchestratorReviewReport>, success| {
+            let mut construction =
+                super::decomposition_tests::test_report_construction(&plan, run_id.clone());
+            construction.runtime = SupervisorRuntime::Codex;
+            construction.execution_runtime = SupervisorExecutionRuntime::Verified;
+            construction.success = success;
+            construction.external_containment_failed = !success;
+            construction.achieved_concurrency = AchievedConcurrency {
+                peak: 1,
+                started_assignment_count: 3,
+                completed_assignment_count: 3,
+                mean: Some(1.0),
+            };
+            construction.has_multiple_independent_assignment_scopes = true;
+            construction.collected.orchestrator_reports = reports;
+            construction.collected.candidate_inspections = inspections.clone();
+            build_supervisor_final_report(construction)
+        };
+        let completed = final_report(reports.clone(), true);
+        assert!(completed.accepted);
+        assert!(completed.publishable);
+        assert!(completed
+            .findings
+            .iter()
+            .any(|finding| finding.message.contains("width 1")));
+        assert_eq!(
+            reports[0]
+                .review_lens_aggregate
+                .as_ref()
+                .unwrap()
+                .required_coverage
+                .worker_ids,
+            ["coordinated-planning"]
+        );
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.worker_reports.len())
+                .sum::<usize>(),
+            4
+        );
+        for defect in [
+            "unreviewed-planning",
+            "missing-worker",
+            "duplicate-worker",
+            "rejected-worker",
+            "missing-lens",
+            "unsafe-execution",
+        ] {
+            let mut invalid = reports.clone();
+            match defect {
+                "unreviewed-planning" => invalid[0].review_lens_aggregate = None,
+                "missing-worker" => {
+                    invalid[1].worker_reports.pop();
+                }
+                "duplicate-worker" => {
+                    invalid[1].worker_reports[1] = invalid[1].worker_reports[0].clone()
+                }
+                "rejected-worker" => invalid[1].worker_reports[0].rejected = true,
+                "missing-lens" => {
+                    invalid[1]
+                        .review_lens_aggregate
+                        .as_mut()
+                        .unwrap()
+                        .lens_verdicts
+                        .pop();
+                }
+                "unsafe-execution" => {}
+                _ => unreachable!(),
+            }
+            let rejected = final_report(invalid, defect != "unsafe-execution");
+            assert!(!rejected.accepted && !rejected.publishable, "{defect}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -8266,6 +9628,7 @@ mod selection_policy_tests {
                 .context("fixture review aggregate")?;
             let mut source_report = report.clone();
             source_report.review_lens_aggregate = None;
+            source_report.audit_reports.clear();
             let child_transcript = format!(
                 "Synthetic publication fixture transcript for {}.",
                 report.id

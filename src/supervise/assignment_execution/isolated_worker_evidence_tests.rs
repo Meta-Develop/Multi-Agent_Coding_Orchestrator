@@ -1,10 +1,62 @@
 use super::*;
+use crate::external_agent::codex_app_server::{
+    BudgetInterruption, CommandExecutionEvidence, TurnTerminalStatus,
+};
 use crate::external_agent::{
     CapturedOutput, CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage,
 };
 
 pub(super) const CHECKPOINT_FAILURE_CASE: &str = "managed-cycle-isolated-interrupted-checkpoint";
 pub(super) const JOURNAL_FAILURE_CASE: &str = "managed-cycle-isolated-interrupted-journal-failure";
+pub(super) const CLEAN_BUDGET_STOP_CASE: &str = "managed-cycle-isolated-clean-budget-stop";
+
+pub(super) fn complete_returned_worker_at_grant(
+    command: &ExternalAgentCommand,
+    run: &mut ExternalAgentRun,
+) {
+    let grant = command.live_token_grant_for_test().unwrap();
+    grant.exhaust();
+    let thread_id = "worker-thread".to_string();
+    let turn_id = "worker-turn".to_string();
+    run.stdout.target_launch_attempted = true;
+    run.codex_parent_evidence = Some(CodexParentEvidence {
+        codex_version: Some("0.162.0".into()),
+        thread_id: Some(thread_id.clone()),
+        requested_model: command.model.clone(),
+        requested_effort: command.reasoning_effort.clone(),
+        rollout_model: CodexParentResolvedField::Unknown,
+        rollout_effort: CodexParentResolvedField::Unknown,
+        observed_model: CodexParentResolvedField::Known(command.model.clone().unwrap()),
+        observed_effort: CodexParentResolvedField::Known(command.reasoning_effort.clone().unwrap()),
+        server_rerouted_model: None,
+        model_mismatch: false,
+        turn_usage: CodexParentTurnUsage::Known {
+            input_tokens: grant.tokens(),
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            reasoning_output_tokens: 0,
+        },
+        resolution_status: "turn_failed".into(),
+    });
+    run.set_codex_command_execution_evidence_for_test(CommandExecutionEvidence {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        turn_status: TurnTerminalStatus::Completed,
+        observations: Vec::new(),
+    });
+    run.set_budget_interruption_for_test(BudgetInterruption {
+        grant: grant.tokens(),
+        observed_floor: grant.tokens(),
+        thread_id,
+        turn_id,
+        terminal_acknowledgement: Some(TurnTerminalStatus::Completed),
+    });
+    run.exit_code = None;
+    run.error = Some("Codex app-server token grant exhausted".into());
+    run.publishable = false;
+    run.retain_app_server_parent_evidence_for_test();
+    assert!(run.authenticated_app_server_usage_complete());
+}
 
 pub(super) fn interrupt_returned_worker(
     case: &str,
@@ -379,6 +431,11 @@ fn later_managed_parent_cycle_uses_fresh_isolated_worker_identity() -> Result<()
 #[test]
 fn interrupted_isolated_worker_uses_host_outcome_before_empty_report() -> Result<()> {
     super::nested_driver_tests::driver_fixture("managed-cycle-isolated-interrupted-host-outcome")
+}
+
+#[test]
+fn clean_partitioned_budget_stop_finishes_current_batch_and_skips_later_worker() -> Result<()> {
+    super::nested_driver_tests::driver_fixture(CLEAN_BUDGET_STOP_CASE)
 }
 
 #[test]

@@ -418,7 +418,7 @@ export async function connectManagedParent(socketPath, nonce, { timeoutMs = 5000
   if (!path.isAbsolute(socketPath) || !/^[a-f0-9]{64}$/.test(nonce)
       || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 5000) throw new Error("bootstrap: channel_binding");
   const socket = privateConnect({ path: socketPath });
-  let sequence = 0, stopped = false, pending, buffered = Buffer.alloc(0), queue = Promise.resolve();
+  let sequence = 0, stopped = false, budgetStopped = false, pending, buffered = Buffer.alloc(0), queue = Promise.resolve();
   const stop = () => {
     if (stopped) return;
     stopped = true; pending?.reject(new Error("bootstrap: parent_channel_lost")); pending = undefined;
@@ -436,10 +436,12 @@ export async function connectManagedParent(socketPath, nonce, { timeoutMs = 5000
     let reply;
     try { reply = JSON.parse(bytesToReply); } catch { return stop(); }
     buffered = Buffer.alloc(0);
-    if (Object.keys(reply).sort().join(",") !== "nonce,ok,sequence" || reply.nonce !== nonce
-        || reply.sequence !== sequence || reply.ok !== true
-        || JSON.stringify({ nonce: reply.nonce, sequence: reply.sequence, ok: reply.ok }) !== bytesToReply) return stop();
+    if (!reply || reply.nonce !== nonce || reply.sequence !== sequence || reply.ok !== true) return stop();
+    const budgetStop = reply.stop === true && pending.releasedTerminal;
+    const expected = { nonce, sequence, ok: true, ...(budgetStop ? { stop: true } : {}) };
+    if (JSON.stringify(expected) !== bytesToReply) return stop();
     const accepted = pending; pending = undefined; accepted.resolve(true);
+    if (budgetStop) { budgetStopped = true; stop(); }
   });
   const send = (message) => {
     const operation = queue.then(async () => {
@@ -449,7 +451,8 @@ export async function connectManagedParent(socketPath, nonce, { timeoutMs = 5000
       let timer;
       try {
         return await new Promise((resolve, reject) => {
-          pending = { resolve, reject };
+          pending = { resolve, reject, releasedTerminal: message.type === "event"
+            && message.event.kind === "terminal" && message.event.released === true };
           timer = setTimeout(stop, timeoutMs);
           socket.write(bytes, (error) => { if (error) stop(); });
         });
@@ -460,7 +463,8 @@ export async function connectManagedParent(socketPath, nonce, { timeoutMs = 5000
   };
   return Object.freeze({ send, admit: (event) => send({ type: "event", event }),
     record: (event) => send({ type: "event", event }),
-    observeTool: (event) => send({ type: "native_tool", event }), close: stop });
+    observeTool: (event) => send({ type: "native_tool", event }),
+    budgetStopped: () => budgetStopped, close: stop });
 }
 
 function requirePrivatePath(filename, { directory = false, maxBytes = 65536, empty = false } = {}) {
@@ -635,6 +639,7 @@ async function managedEntry(manifestPath) {
       content: [{ type: "text", text: prompt.toString("utf8") }],
       displayContent: "MACO managed assignment",
     } })) {
+      if (parent.budgetStopped()) return;
       if (event?.type === "message" && event.role === "agent" && Array.isArray(event.content)) {
         for (const part of event.content) {
           if (part?.type === "text" && typeof part.text === "string") output.push(part.text);
@@ -645,10 +650,13 @@ async function managedEntry(manifestPath) {
         terminalReason = event.reason;
       }
     }
+    if (parent.budgetStopped()) return;
     const toolMutationObserved = loaded.toolMutationObserved();
     const result = managedSessionResult(m.workspaceAccess, terminalReason, toolMutationObserved, output);
     writeHeldResult(m.resultPath, result);
     await parent.send({ type: "completed", resultSha256: digest(result), toolMutationObserved });
+  } catch (error) {
+    if (!parent.budgetStopped()) throw error;
   } finally { parent.close(); }
 }
 

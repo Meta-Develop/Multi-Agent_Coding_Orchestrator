@@ -798,6 +798,7 @@ impl<S: JournalSpec> AuthenticatedStateJournal<S> {
         if head_needs_recovery {
             self.write_head()?;
         }
+        self.head_dirty = false;
         Ok(())
     }
 
@@ -1604,6 +1605,14 @@ fn move_file_ex(temp: &Path, final_path: &Path, replace: bool) -> Result<()> {
 
 #[cfg(unix)]
 fn sync_parent_directory(directory: &Path) -> Result<()> {
+    #[cfg(test)]
+    if JOURNAL_DIRECTORY_SYNC_FAULTS.with(|slot| {
+        let remaining = slot.get();
+        slot.set(remaining.saturating_sub(1));
+        remaining > 0
+    }) {
+        bail!("injected checkpoint journal directory sync failure");
+    }
     File::open(directory)
         .with_context(|| {
             format!(
@@ -1784,6 +1793,16 @@ fn validate_private_state_file<S: JournalSpec>(
 #[cfg(test)]
 thread_local! {
     static JOURNAL_HEAD_WRITE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static JOURNAL_DIRECTORY_SYNC_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn fail_next_journal_directory_syncs(count: usize) {
+    JOURNAL_DIRECTORY_SYNC_FAULTS.with(|slot| slot.set(count));
 }
 
 #[cfg(test)]

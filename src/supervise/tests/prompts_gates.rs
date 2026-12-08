@@ -163,6 +163,91 @@ fn review_lens_prompts_carry_the_assignment_objective_in_every_scope() -> Result
     Ok(())
 }
 
+#[test]
+fn planning_review_lens_prompts_match_worker_report_expectations() -> Result<()> {
+    const DIFF_ONLY_RULE: &str = "The earlier instruction to require WorkerReport coverage or reject when worker evidence, the child report, or validation results are missing does not apply to this diff-only scope: those records are withheld by the information boundary. This read-only planning assignment requires an empty diff. Check the supplied diff for any change and record that check in validation_results with an empty command.";
+    const DIRECT_REPORT_RULE: &str = "The earlier instruction to reject when the worktree diff is missing does not apply to this output-only scope: the diff is withheld by the information boundary. Review the supplied read-only planning report against the assignment objective. Expect no changed files and only this direct Worker's own self-contained WorkerReport (no delegated sub-workers). Record the planning report review in validation_results with an empty command.";
+    const WORKERLESS_REPORT_RULE: &str = "The earlier instruction to require WorkerReport coverage or reject when worker evidence or the worktree diff is missing does not apply here: this is a workerless read-only planning scope and the worktree diff is withheld by the information boundary. Review the supplied read-only planning report against the assignment objective. Expect no changed files or Worker reports. Record the planning report review in validation_results with an empty command.";
+    const DIRECT_TRANSCRIPT_RULE: &str = "Review the planning decision and its rationale using the supplied transcript and report. Verify the read-only planning scope and any risks reported. Expect no changed files and only this direct Worker's own self-contained WorkerReport (no delegated sub-workers).";
+    const WORKERLESS_TRANSCRIPT_RULE: &str = "The earlier instruction to require WorkerReport coverage or reject when worker evidence is missing does not apply here: this workerless read-only planning assignment has no authored Workers. Review the planning decision and its rationale using the supplied transcript and report. Verify the read-only planning scope and any risks reported.";
+    const COVERAGE_RULE: &str = "- Report reviewed_worker_ids and reviewed_paths for every entry in REQUIRED_COVERAGE_JSON. In planning, each listed ID identifies the assignment under review. Use the planning evidence rule above to determine whether a WorkerReport is required.";
+
+    let mut assignment = injected_assignment(false);
+    assignment.phase = AssignmentPhase::Planning;
+    let mut lens = single_parent_acceptance_review_lenses()
+        .pop()
+        .expect("parent review lens fixture");
+    for (role, role_category, report_rule, transcript_rule) in [
+        (
+            AgentRole::Worker,
+            Some(RoleCategory::NonDelegatingTerminalWorker),
+            DIRECT_REPORT_RULE,
+            DIRECT_TRANSCRIPT_RULE,
+        ),
+        (
+            AgentRole::Researcher,
+            Some(RoleCategory::ReadOnlyResearcher),
+            WORKERLESS_REPORT_RULE,
+            WORKERLESS_TRANSCRIPT_RULE,
+        ),
+        (
+            AgentRole::ChildOrchestrator,
+            None,
+            WORKERLESS_REPORT_RULE,
+            WORKERLESS_TRANSCRIPT_RULE,
+        ),
+    ] {
+        assignment.role = role;
+        assignment.role_category = role_category;
+        let coverage = supervisor_review_coverage_requirement(
+            &assignment,
+            &injected_child_report(&assignment),
+        );
+        assert_eq!(coverage.worker_ids, [assignment.id.clone()]);
+        let coverage_json = serde_json::to_string(&coverage)?;
+        for (scope, expected_rule) in [
+            (ReviewInformationScope::DiffOnly, DIFF_ONLY_RULE),
+            (ReviewInformationScope::OutputReportOnly, report_rule),
+            (ReviewInformationScope::FullChildTranscript, transcript_rule),
+        ] {
+            lens.information_scope = scope;
+            let request = build_review_lens_request(
+                &lens,
+                ReviewLensRequestSources {
+                    child_transcript: "bounded planning transcript",
+                    diff: "",
+                    output_report: "bounded planning report",
+                },
+            )?;
+            let rendered = render_review_lens_auditor_prompt(
+                ReviewLensAuditorPromptContext {
+                    assignment: &assignment,
+                    assignment_objective: "plan without editing",
+                    lens: &lens,
+                    resolved_reasoning_effort: None,
+                    request: &request,
+                    required_coverage: &coverage,
+                },
+                0,
+            )?;
+            assert!(
+                rendered.prompt.contains(&format!("\n- {expected_rule}\n{COVERAGE_RULE}\n")),
+                "{role:?} {scope:?} planning prompt must include the exact evidence and coverage rules"
+            );
+            assert!(rendered
+                .prompt
+                .contains(&format!("\nREQUIRED_COVERAGE_JSON:\n{coverage_json}\n")));
+            let bytes = rendered.prompt.len();
+            let fixture_ceiling = rendered.measurements.prompts[0].fixture_ceiling_bytes;
+            assert!(
+                bytes < fixture_ceiling && bytes < MAX_SUPERVISOR_PROMPT_BYTES,
+                "{role:?} {scope:?} planning prompt has {bytes} bytes (fixture ceiling {fixture_ceiling})"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn auditor_findings_json(block: &str) -> Vec<Value> {
     block
         .split_once("```json\n")

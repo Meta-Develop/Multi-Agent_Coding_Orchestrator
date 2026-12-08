@@ -559,7 +559,7 @@ pub(super) fn suppress_failed_descendants(
     indexed_outcomes: &mut [Option<AssignmentExecutionOutcome>],
     plan: &SupervisorPlan,
     schedule: &[AssignmentScheduleEntry],
-    artifacts: &Mutex<SharedSupervisorArtifacts<'_>>,
+    mut record_suppression: impl FnMut(&OrchestratorAssignment, &str) -> Result<()>,
 ) -> Result<()> {
     loop {
         let mut suppressed = None;
@@ -580,18 +580,7 @@ pub(super) fn suppress_failed_descendants(
             .assignments
             .get(index)
             .context("suppressed assignment index is outside the supervisor plan")?;
-        record_shared_orchestration_event(
-            artifacts,
-            &assignment.id,
-            Some(&parent_assignment_id),
-            OrchestrationRole::Orchestrator,
-            OrchestrationEventKind::Reject,
-            json!({
-                "status": "suppressed",
-                "reason": "parent_assignment_failed",
-                "parent_assignment_id": parent_assignment_id,
-            }),
-        )?;
+        record_suppression(assignment, &parent_assignment_id)?;
         let slot = indexed_outcomes
             .get_mut(index)
             .context("suppressed assignment index is outside scheduler outcomes")?;
