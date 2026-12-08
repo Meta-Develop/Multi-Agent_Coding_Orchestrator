@@ -2,6 +2,14 @@ use super::*;
 use crate::external_agent::codex_app_server::{self, JsonLineTransport, TransportRead};
 use crate::external_agent::{CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage};
 use crate::messaging::transport::{ENV_MESSAGE_ENDPOINT, ENV_MESSAGE_TOKEN};
+use crate::supervise::messaging_bridge::{
+    with_supervisor_messaging_session,
+    worker_requests::{
+        frozen::{WorkerInboxEndpoint, WorkerInboxResources, WorkerInboxTurn},
+        WorkerRequestInbox,
+    },
+};
+use crate::supervise_budget::UsageMeasurement;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -94,36 +102,6 @@ fn rendezvous(state: &(Mutex<usize>, std::sync::Condvar)) {
     assert!(!deadline.timed_out(), "bounded Worker rendezvous timed out");
 }
 
-type AdmissionSignals = (Mutex<(bool, bool)>, std::sync::Condvar);
-
-fn signal(state: &AdmissionSignals, launched: bool) {
-    let mut flags = state.0.lock().unwrap();
-    if launched {
-        flags.0 = true;
-    } else {
-        flags.1 = true;
-    }
-    state.1.notify_all();
-}
-
-fn wait_for_signal(state: &AdmissionSignals, launched: bool) {
-    let flags = state.0.lock().unwrap();
-    let (_flags, deadline) = state
-        .1
-        .wait_timeout_while(flags, Duration::from_secs(10), |flags| {
-            if launched {
-                !flags.0
-            } else {
-                !flags.1
-            }
-        })
-        .unwrap();
-    assert!(
-        !deadline.timed_out(),
-        "bounded budget-admission handoff timed out"
-    );
-}
-
 fn qualification(parent_tokens: usize, width: usize, inflight: usize) -> Result<()> {
     qualification_mode(parent_tokens, width, inflight, false, None)
 }
@@ -132,7 +110,7 @@ fn qualification_mode(
     parent_tokens: usize,
     width: usize,
     inflight: usize,
-    waiting: bool,
+    stop_while_waiting: bool,
     live_limit: Option<usize>,
 ) -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -146,6 +124,9 @@ fn qualification_mode(
     loaded.plan.assignments[0]
         .worker_assignments
         .push(second.worker_assignments[0].clone());
+    if stop_while_waiting {
+        loaded.plan.assignments[0].worker_assignments.swap(0, 1);
+    }
     loaded.plan.assignments[0]
         .assigned_paths
         .extend(second.worker_assignments[0].assigned_paths.clone());
@@ -329,25 +310,15 @@ fn qualification_mode(
         admission.resolved_bound,
     )?
     .context("initial policy refused")?;
-    let concurrent = width.min(inflight) == 2 && !waiting;
+    let concurrent = width.min(inflight) == 2 && !stop_while_waiting;
     let reserved = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-    let admission_signals = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
-    let _hook = (concurrent || waiting).then(|| {
+    let _hook = concurrent.then(|| {
         let reserved = reserved.clone();
-        let signals = admission_signals.clone();
         install_budget_admission_test_hook(
             run_id.as_str(),
             Arc::new(move |stage, owner| {
-                if concurrent && stage == "reserved" && owner.ends_with("-worker") {
+                if stage == "reserved" && owner.ends_with("-worker") {
                     rendezvous(&reserved);
-                }
-                if waiting && owner == "settlement-worker" {
-                    if stage == "preparing" {
-                        wait_for_signal(&signals, true);
-                    }
-                    if stage == "waiting_for_grant" {
-                        signal(&signals, false);
-                    }
                 }
             }),
         )
@@ -498,11 +469,6 @@ fn qualification_mode(
                     binding.reservation_id
                 ))
                 .is_file());
-            if waiting {
-                assert_eq!(id, "admission-worker");
-                signal(&admission_signals, true);
-                wait_for_signal(&admission_signals, false);
-            }
             reservations.lock().unwrap().push(grant.tokens());
             if !concurrent {
                 assert_eq!(
@@ -637,19 +603,24 @@ fn qualification_mode(
         AssignmentExecutionDisposition::Continue(prepared) => prepared,
         AssignmentExecutionDisposition::Complete => bail!("initial parent unexpectedly refused"),
     };
-    let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
-        &context,
-        &mut outcome,
-        &preflight,
-        run_id.as_str(),
-        1,
-        prepared,
-        &context.budget_policy,
-        1,
-        &dirs.schemas.join("orchestrator-review-report.schema.json"),
-        &dirs.schemas.join("worker-report.schema.json"),
-        &dirs.schemas.join("auditor-report.schema.json"),
-    );
+    let result = if stop_while_waiting {
+        dispatch_with_exhausting_sibling(&context, &mut outcome, &preflight, prepared)?
+    } else {
+        super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
+            &context,
+            &mut outcome,
+            &preflight,
+            run_id.as_str(),
+            1,
+            prepared,
+            &context.budget_policy,
+            1,
+            &dirs.schemas.join("orchestrator-review-report.schema.json"),
+            &dirs.schemas.join("worker-report.schema.json"),
+            &dirs.schemas.join("auditor-report.schema.json"),
+        )
+        .map(|_| ())
+    };
     assert!(result.is_err());
     let calls = calls.lock().unwrap();
     assert_eq!(calls[0], parent.id);
@@ -663,7 +634,7 @@ fn qualification_mode(
         );
         assert_eq!(peak.load(Ordering::SeqCst), 2);
     } else {
-        let expected = if parent_tokens > 64000 {
+        let expected = if stop_while_waiting || parent_tokens > 64000 {
             vec![parent.id.clone()]
         } else {
             vec![parent.id.clone(), "admission-worker".into()]
@@ -677,7 +648,7 @@ fn qualification_mode(
         );
         assert_eq!(
             peak.load(Ordering::SeqCst),
-            usize::from(parent_tokens <= 64000)
+            usize::from(!stop_while_waiting && parent_tokens <= 64000)
         );
         assert!(outcome.budget_dispatch_stopped);
         assert!(outcome.findings.iter().any(
@@ -711,6 +682,10 @@ fn qualification_mode(
             .collect::<Vec<_>>();
         assert_eq!(refusals.len(), 2, "one blocked/terminal refusal pair");
         assert_eq!(refusals[0]["payload"]["state"], "blocked");
+        if stop_while_waiting {
+            assert_eq!(refusals[1]["payload"]["state"], "escalated");
+            return Ok(());
+        }
         if parent_tokens <= 64000 {
             assert_eq!(
                 fs::read(run_dir.join("evidence/incoming/admission-worker.json"))
@@ -807,6 +782,155 @@ fn qualification_mode(
     Ok(())
 }
 
+fn dispatch_with_exhausting_sibling<'budget>(
+    context: &AssignmentExecutionContext<'budget, '_>,
+    outcome: &mut AssignmentExecutionOutcome,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    mut prepared: Box<PreparedChildAttempt<'budget>>,
+) -> Result<Result<()>> {
+    let run_id = &context.options.run_id;
+    let binding = with_supervisor_messaging_session(context.run_dir, |factory| {
+        factory.claim_fresh_worker_request_binding(
+            run_id,
+            &preflight.assignment,
+            1,
+            prepared.launch_runtime,
+        )
+    })?;
+    let turn = WorkerInboxTurn::new(
+        binding.clone(),
+        1,
+        WorkerInboxResources {
+            repo: context.repo,
+            parent: &preflight.assignment,
+            lease: preflight.worktree_write_lease.as_ref().unwrap(),
+            claim: &preflight.claim,
+            claims: context.sync_store,
+        },
+    )?;
+    let inbox = WorkerRequestInbox::create(
+        crate::artifacts::repository_authenticator_key_only(context.repo)?,
+        binding,
+    )?;
+    let endpoint = WorkerInboxEndpoint::start(
+        context.run_dir,
+        &turn,
+        inbox,
+        preflight
+            .managed_process_cancellation
+            .cancellation()
+            .clone(),
+    )?;
+    prepared.command = prepared
+        .command
+        .clone()
+        .with_assignment_messaging(endpoint.launch());
+    prepared
+        .command
+        .verify_assignment_messaging_protocol_instructions()?;
+    prepared.command_admission = Some(
+        super::managed_parent_controller::admit_attached_parent_initial_for_test(
+            context, preflight, &prepared,
+        )?,
+    );
+    let capture = dispatch_and_capture_attached_parent_attempt(
+        context,
+        outcome,
+        preflight,
+        run_id.as_str(),
+        1,
+        prepared,
+        endpoint,
+    )?;
+    let (parent, frozen) = match inspect_attached_parent_capture(context, preflight, capture) {
+        AttachedParentInspection::Ready { parent, frozen } => (parent, *frozen),
+        AttachedParentInspection::Refused(capture) => {
+            bail!(
+                "initial parent inspection refused: {:?}",
+                capture.diagnostics
+            );
+        }
+    };
+    let bound = bound_parent_turn::BoundParentTurnYield::bind_inspected(
+        context, preflight, 1, &parent, &turn, frozen,
+    )?;
+    assert!(bound.selects_isolated_route(context, preflight, 1, &turn)?);
+
+    let ledger = context.budget_ledger;
+    let report = ledger.report()?;
+    assert_eq!(report.consumed.tokens, 41_684);
+    assert_eq!(report.charges.len(), 1);
+    assert_eq!(report.charges[0].role, AgentRole::ChildOrchestrator);
+    assert_eq!(report.active_reservations, 0);
+    assert_eq!(report.remaining.hard_tokens, Some(23_316));
+    assert_eq!(
+        context.budget_config.reservation_tokens(AgentRole::Worker),
+        Some(1_000)
+    );
+
+    // Acquire the full grant before the isolated dispatcher registers its worker batch.
+    let BudgetAdmission::Admitted {
+        reservation: sibling,
+        ..
+    } = ledger.reserve(BudgetReservationRequest {
+        role: AgentRole::Researcher,
+        tokens: 1_000,
+        cost_usd: None,
+    })?
+    else {
+        bail!("sibling reservation was refused");
+    };
+    let grant = ledger
+        .live_token_grant(sibling.id)?
+        .context("missing sibling grant")?;
+    assert_eq!(grant.tokens(), 23_316);
+
+    std::thread::scope(|scope| {
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let hook = install_budget_admission_test_hook(
+            run_id.as_str(),
+            Arc::new(move |stage, owner| {
+                if stage == "waiting_for_grant" && owner == "settlement-worker" {
+                    waiting_tx.send(()).expect("signal the sibling exhaustion");
+                }
+            }),
+        );
+        let settle_sibling = scope.spawn(move || -> Result<()> {
+            // The wait callback holds the ledger mutex, so settle on this thread.
+            waiting_rx
+                .recv()
+                .context("settlement-worker did not wait for the live grant")?;
+            let observed = grant.tokens() + 7;
+            grant.exhaust_with_observed(observed);
+            assert!(ledger.dispatch_stopped());
+            let settlement = ledger.reconcile(
+                sibling.id,
+                UsageMeasurement::Estimated {
+                    tokens: usize::try_from(observed)?,
+                    cost_usd: None,
+                },
+            )?;
+            assert_eq!(settlement.charged.tokens, 23_323);
+            Ok(())
+        });
+        let result = bound
+            .execute_isolated(
+                context,
+                preflight,
+                1,
+                &turn,
+                outcome,
+                &context.budget_policy,
+            )
+            .map(|_| ());
+        drop(hook);
+        settle_sibling
+            .join()
+            .expect("sibling settlement panicked")?;
+        Ok(result)
+    })
+}
+
 #[test]
 fn frozen_nested_workers_width_one_exhaustion_drains_settles_and_refuses_next() -> Result<()> {
     for parent in [41684, 62526] {
@@ -833,7 +957,7 @@ fn frozen_nested_workers_width_two_allows_bounded_concurrency() -> Result<()> {
 
 #[test]
 fn frozen_nested_workers_stopped_live_grant_wait_records_budget_refusal() -> Result<()> {
-    qualification_mode(41684, 2, 2, true, None)
+    qualification_mode(41_684, 2, 2, true, None)
 }
 
 #[test]

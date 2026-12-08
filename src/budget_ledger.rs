@@ -2296,8 +2296,7 @@ mod tests {
         }
 
         let error = WorkspaceBudgetLedger::open_or_create(&repo)
-            .err()
-            .expect("replay must reject a terminal below the persisted floor");
+            .expect_err("replay must reject a terminal below the persisted floor");
         assert!(
             format!("{error:#}").contains("settles below its persisted floor"),
             "unexpected error: {error:#}"

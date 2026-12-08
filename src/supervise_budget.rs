@@ -1075,7 +1075,7 @@ struct ReconciliationCharge {
 enum UncertainRollingSettlement {
     Reconcile {
         charge: ReconciliationCharge,
-        report: BudgetChargeReport,
+        report: Box<BudgetChargeReport>,
     },
     Release,
 }
@@ -1097,7 +1097,7 @@ impl UncertainRollingSettlement {
                     binding.charged_tokens = Some(charge.tokens);
                     binding.usage_complete = Some(charge.usage_complete);
                 }
-                state.charges.push(report.clone());
+                state.charges.push((**report).clone());
             }
             Self::Release => {
                 if let Some(dispatch) = dispatch {
@@ -2110,14 +2110,14 @@ impl RunBudgetLedger {
         }
         let settlement = UncertainRollingSettlement::Reconcile {
             charge: charge.clone(),
-            report: BudgetChargeReport {
+            report: Box::new(BudgetChargeReport {
                 reservation_id: id.get(),
                 role: reservation.role,
                 tokens: charge.tokens,
                 cost_usd: charge.cost_complete.then_some(charge.cost_usd),
                 usage_complete: charge.usage_complete,
                 pricing: pricing.clone(),
-            },
+            }),
         };
         let report =
             self.settle_with_rolling(&mut state, id, charge.tokens, settlement, |rolling, now| {
