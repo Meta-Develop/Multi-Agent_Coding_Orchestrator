@@ -24,6 +24,12 @@ pub trait AgentExecutor: Send + Sync {
 /// artifact constructors are a second validation layer, not permission to decode
 /// an unbounded remote response first.
 pub trait SshTransport: Send + Sync {
+    /// Revalidate local trust material without starting any subprocess.
+    /// Called before the coordinator opens repository authentication state.
+    fn validate_trust_without_spawn(&self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
     /// Check local prerequisites without contacting the remote helper. Called
     /// before durable intent; failures must be actionable and safe to retry.
     fn preflight(&self) -> ExecutorResult<()> {
@@ -942,7 +948,7 @@ struct PatchBlock {
     new_header: Option<String>,
 }
 
-fn parse_patch_paths(bytes: &[u8]) -> ExecutorResult<Vec<LogicalPath>> {
+pub(super) fn parse_patch_paths(bytes: &[u8]) -> ExecutorResult<Vec<LogicalPath>> {
     if bytes.contains(&0) {
         return Err(malformed_patch("contains NUL"));
     }

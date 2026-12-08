@@ -2797,8 +2797,12 @@ pub struct CleanupRequest {
 
 impl CleanupRequest {
     pub fn new(identity: ExecutionIdentity) -> Self {
-        let key = derive_execution_key("cleanup", &identity);
+        let key = Self::key_for(&identity);
         Self { identity, key }
+    }
+
+    pub(crate) fn key_for(identity: &ExecutionIdentity) -> IdempotencyKey {
+        derive_execution_key("cleanup", identity)
     }
 
     pub fn identity(&self) -> &ExecutionIdentity {

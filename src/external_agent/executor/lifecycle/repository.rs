@@ -8,6 +8,10 @@ pub(crate) const MAX_REPOSITORY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_REPOSITORY_ENTRIES: usize = 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct RepositoryContentViolation(pub &'static str);
+
 /// Conservative cross-platform path policy, including metadata and secret names.
 pub(crate) fn source_path(path: &str) -> Result<()> {
     if path.len() > 502
@@ -38,7 +42,9 @@ pub(crate) fn source_path(path: &str) -> Result<()> {
             ) || part.to_ascii_lowercase().starts_with(".env.")
         })
     {
-        bail!("repository transfer refuses unsafe or credential-like paths");
+        bail!(RepositoryContentViolation(
+            "repository transfer refuses unsafe or credential-like paths"
+        ));
     }
     Ok(())
 }
@@ -174,34 +180,49 @@ pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<
     let mut bytes = 0usize;
     while let Some((prefix, id)) = pending.pop() {
         if prefix.len() > 512 {
-            bail!("candidate tree depth exceeds bound");
+            bail!(RepositoryContentViolation(
+                "candidate tree depth exceeds bound"
+            ));
         }
         for entry in repo.find_tree(id)?.iter() {
             entries += 1;
             if entries > 2 * MAX_REPOSITORY_ENTRIES {
-                bail!("candidate tree exceeds entry bound");
+                bail!(RepositoryContentViolation(
+                    "candidate tree exceeds entry bound"
+                ));
             }
-            let path = format!("{prefix}{}", entry.name().context("non UTF8 tree path")?);
+            let name = entry
+                .name()
+                .context(RepositoryContentViolation("non UTF8 tree path"))?;
+            let path = format!("{prefix}{name}");
             let relative = path.strip_prefix("workspace/");
             if path != "workspace" {
-                source_path(relative.context("candidate path outside workspace")?)?;
+                source_path(relative.context(RepositoryContentViolation(
+                    "candidate path outside workspace",
+                ))?)?;
             }
             match entry.filemode() {
                 0o040000 => pending.push((format!("{path}/"), entry.id())),
                 0o100644 | 0o100755 => {
                     if relative.is_none() {
-                        bail!("candidate file outside workspace");
+                        bail!(RepositoryContentViolation(
+                            "candidate file outside workspace"
+                        ));
                     }
                     let (size, kind) = repo.odb()?.read_header(entry.id())?;
-                    bytes = bytes.checked_add(size).context("candidate size overflow")?;
+                    bytes = bytes
+                        .checked_add(size)
+                        .context(RepositoryContentViolation("candidate size overflow"))?;
                     if kind != git2::ObjectType::Blob
                         || size as u64 > MAX_FILE_BYTES
                         || bytes > MAX_REPOSITORY_BYTES
                     {
-                        bail!("candidate file exceeds bounds");
+                        bail!(RepositoryContentViolation("candidate file exceeds bounds"));
                     }
                 }
-                _ => bail!("candidate tree contains symlink, gitlink or special mode"),
+                _ => bail!(RepositoryContentViolation(
+                    "candidate tree contains symlink, gitlink or special mode"
+                )),
             }
         }
     }

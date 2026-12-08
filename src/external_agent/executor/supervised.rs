@@ -23,6 +23,27 @@ pub struct SupervisedAttemptId {
     pub nonce: Nonce,
 }
 
+impl SupervisedAttemptId {
+    pub(crate) fn assignment_identity(
+        &self,
+        host_id: &HostId,
+    ) -> ExecutorResult<AssignmentIdentity> {
+        // Keep the attempt number and coordinator nonce inside every existing
+        // lifecycle key without changing the underlying wire identity contract.
+        let nonce = Nonce::new(format!(
+            "attempt-{}-{}",
+            self.attempt,
+            Digest::for_bytes(self.nonce.as_str().as_bytes()).as_str()
+        ))?;
+        Ok(AssignmentIdentity::new(
+            host_id.clone(),
+            self.run_id.clone(),
+            self.assignment_id.clone(),
+            nonce,
+        ))
+    }
+}
+
 /// Lexical translation only: callers supply bytes from their existing secure
 /// input readers. This type neither follows links nor reads a local workspace.
 #[derive(Debug)]
@@ -103,6 +124,19 @@ pub struct SupervisedSshExecutor<T> {
 }
 
 impl<T: SshTransport> SupervisedSshExecutor<T> {
+    /// Fixture for dispatch paths that must return before inspecting SSH trust files.
+    #[cfg(test)]
+    pub(crate) fn new_for_pre_trust_test(
+        target: SshTargetConfig,
+        trust: SshConfigInput,
+        transport: T,
+    ) -> Self {
+        Self {
+            trust: SshConfig::from_test_input(trust),
+            executor: SshExecutor::new(target, transport),
+        }
+    }
+
     pub(crate) fn cancellation_grace_millis(&self) -> u64 {
         self.trust.limits().cancellation_grace_millis
     }
@@ -111,6 +145,10 @@ impl<T: SshTransport> SupervisedSshExecutor<T> {
             &self.trust,
             trust_deadline(self.trust.limits().execution_timeout_millis),
         )
+    }
+
+    pub(crate) fn validate_transport_trust(&self) -> ExecutorResult<()> {
+        self.executor.transport().validate_trust_without_spawn()
     }
 
     pub fn configure(
@@ -153,25 +191,9 @@ impl<T: SshTransport> SupervisedSshExecutor<T> {
         cancellation: ProcessCancellation,
         termination: TerminationPolicy,
     ) -> ExecutorResult<SupervisedSshAttempt<'_, T>> {
-        // Keep the attempt number and coordinator nonce inside every existing
-        // lifecycle key without changing the underlying wire identity contract.
-        let nonce = Nonce::new(format!(
-            "attempt-{}-{}",
-            binding.attempt,
-            Digest::for_bytes(binding.nonce.as_str().as_bytes()).as_str()
-        ))?;
+        let assignment = binding.assignment_identity(&self.executor.target().host_id)?;
         super::ssh::validate_manifest_launch_spec(&manifest, &launch)?;
-        let request = StageRequest::new(
-            AssignmentIdentity::new(
-                self.executor.target().host_id.clone(),
-                binding.run_id.clone(),
-                binding.assignment_id.clone(),
-                nonce,
-            ),
-            manifest,
-            launch,
-            outputs,
-        )?;
+        let request = StageRequest::new(assignment, manifest, launch, outputs)?;
         Ok(SupervisedSshAttempt {
             owner: self,
             binding,
@@ -358,29 +380,22 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
     /// inherited cancellation is observed between bounded transport operations.
     /// Transport implementations must also bound their own connection/read time.
     pub fn advance(&mut self) -> ExecutorResult<SupervisedEvent> {
-        self.advance_with_deadline(None)
+        self.advance_with_deadline(|| false)
     }
 
     /// Coordinator deadline, checked again after the potentially blocking
     /// preflight and before a new stage/launch effect. Submitted custody still
     /// follows its existing status/cancellation/collection reconciliation.
-    pub(crate) fn advance_until(
+    pub(crate) fn advance_with_deadline(
         &mut self,
-        deadline: std::time::Instant,
-    ) -> ExecutorResult<SupervisedEvent> {
-        self.advance_with_deadline(Some(deadline))
-    }
-
-    fn advance_with_deadline(
-        &mut self,
-        deadline: Option<std::time::Instant>,
+        deadline_expired: impl FnOnce() -> bool,
     ) -> ExecutorResult<SupervisedEvent> {
         self.observe_prelaunch_cancellation();
         if matches!(self.state, State::CancelledBeforeLaunch) {
             return Ok(SupervisedEvent::CancelledBeforeLaunch);
         }
         let preflight = self.preflight();
-        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        if deadline_expired() {
             self.cancellation.cancel();
         }
         self.observe_prelaunch_cancellation();
@@ -429,7 +444,7 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
                 };
                 let effect = match self.owner.executor.launch(LaunchRequest::new(staged)) {
                     Err(error @ ExecutorError::NotStarted(_)) => {
-                        self.restore_checkpoint(&retry, None)?;
+                        self.restore_checkpoint(&retry, None, false)?;
                         return Err(error);
                     }
                     outcome => outcome?,

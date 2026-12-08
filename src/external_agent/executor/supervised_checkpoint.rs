@@ -1,5 +1,5 @@
 //! Coordinator-only recovery DTOs. These carry no local execution authority.
-use super::{supervised::State, *};
+use super::{supervised::State, CollectionAuthority as CollectionBinding, *};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,8 @@ struct Process {
     pid: u32,
     pgid: u32,
     start: StartToken,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_key: Option<IdempotencyKey>,
 }
 
 impl SupervisedCheckpoint {
@@ -45,17 +47,120 @@ impl SupervisedCheckpoint {
         self.binding == initial.binding && self.stage_key == initial.stage_key
     }
 
-    pub(crate) fn migration_collected_workspace(&self) -> Option<&WorkspaceId> {
-        match &self.state {
-            ResumeState::Collected(process) => Some(&process.session.workspace),
-            ResumeState::Prepared
-            | ResumeState::StageUncertain
-            | ResumeState::Staged(_)
-            | ResumeState::Submitted(_)
-            | ResumeState::Running(_)
-            | ResumeState::Terminal(_)
-            | ResumeState::Cancelled => None,
+    pub(crate) fn preserves_execution_lineage_from(&self, previous: &Self) -> bool {
+        self.session()
+            .zip(previous.session())
+            .is_none_or(|(current, previous)| current == previous)
+            && self
+                .process()
+                .zip(previous.process())
+                .is_none_or(|(current, previous)| {
+                    (current.pid, current.pgid, &current.start)
+                        == (previous.pid, previous.pgid, &previous.start)
+                        && current
+                            .cleanup_key
+                            .as_ref()
+                            .zip(previous.cleanup_key.as_ref())
+                            .is_none_or(|(current, previous)| current == previous)
+                })
+    }
+
+    /// Each process includes a session, and only processes can carry cleanup keys.
+    pub(crate) fn execution_lineage_depth(&self) -> u8 {
+        if let Some(process) = self.process() {
+            return 2 + u8::from(process.cleanup_key.is_some());
         }
+        u8::from(self.session().is_some())
+    }
+
+    fn session(&self) -> Option<&Session> {
+        match &self.state {
+            ResumeState::Staged(session) | ResumeState::Submitted(session) => Some(session),
+            _ => self.process().map(|process| &process.session),
+        }
+    }
+
+    fn process(&self) -> Option<&Process> {
+        match &self.state {
+            ResumeState::Running(process)
+            | ResumeState::Terminal(process)
+            | ResumeState::Collected(process) => Some(process),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn collected_workspace(&self) -> Option<&WorkspaceId> {
+        let ResumeState::Collected(process) = &self.state else {
+            return None;
+        };
+        Some(&process.session.workspace)
+    }
+
+    pub(crate) fn collected_cleanup_key(&self) -> Option<&IdempotencyKey> {
+        let ResumeState::Collected(process) = &self.state else {
+            return None;
+        };
+        process.cleanup_key.as_ref()
+    }
+
+    pub(crate) fn cleanup_key(&self) -> Option<&IdempotencyKey> {
+        self.process()?.cleanup_key.as_ref()
+    }
+
+    /// Clear only a `Collected` cleanup key, for legacy commits without a binding.
+    pub(crate) fn without_collected_cleanup_key(mut self) -> Self {
+        if let ResumeState::Collected(process) = &mut self.state {
+            process.cleanup_key = None;
+        }
+        self
+    }
+
+    /// Revalidate the stored receipt and derive its cleanup key without a transport.
+    pub(crate) fn validate_committed_collection(
+        &self,
+        intent_host_id: &HostId,
+        staged_manifest_digest: &Digest,
+        binding: &CollectionBinding,
+        collection: &DurableCollection,
+    ) -> ExecutorResult<IdempotencyKey> {
+        let identity =
+            self.collected_execution_identity(intent_host_id, staged_manifest_digest, binding)?;
+        collection.restore(&identity)?;
+        Ok(CleanupRequest::key_for(&identity))
+    }
+
+    fn collected_execution_identity(
+        &self,
+        intent_host_id: &HostId,
+        staged_manifest_digest: &Digest,
+        collection: &CollectionBinding,
+    ) -> ExecutorResult<ExecutionIdentity> {
+        let ResumeState::Collected(process) = &self.state else {
+            return Err(invalid("cleanup key requires a collected checkpoint"));
+        };
+        let assignment = self.binding.assignment_identity(intent_host_id)?;
+        let expected_stage_key =
+            derive_assignment_key("stage", &assignment, staged_manifest_digest, collection);
+        if expected_stage_key != self.stage_key {
+            return Err(invalid(
+                "committed collection differs from the checkpoint stage key",
+            ));
+        }
+        ExecutionIdentity::from_wire(
+            assignment.host_id,
+            assignment.run_id,
+            assignment.assignment_id,
+            assignment.nonce,
+            staged_manifest_digest.clone(),
+            process.session.session.clone(),
+            process.session.workspace.clone(),
+            collection.launch_spec_digest().clone(),
+            collection.clone(),
+            process.pid,
+            process.pgid,
+            process.start.clone(),
+            process.session.launch_key.clone(),
+        )
     }
 
     pub(crate) fn may_have_launched(&self) -> bool {
@@ -66,6 +171,49 @@ impl SupervisedCheckpoint {
                 | ResumeState::Terminal(_)
                 | ResumeState::Collected(_)
         )
+    }
+
+    pub(crate) fn may_start_collection(&self) -> bool {
+        matches!(
+            self.state,
+            ResumeState::Terminal(_) | ResumeState::Collected(_)
+        )
+    }
+
+    pub(crate) fn regresses_launch_progress_from(&self, previous: &Self) -> bool {
+        match (self.launch_progress(), previous.launch_progress()) {
+            (None, _) => previous.may_have_launched(),
+            (Some(_), None) => true,
+            (Some(current), Some(previous)) => current < previous,
+        }
+    }
+
+    pub(crate) fn allows_not_started_rollback_from(&self, previous: &Self) -> bool {
+        match (&previous.state, &self.state) {
+            (ResumeState::StageUncertain, ResumeState::Prepared) => true,
+            (ResumeState::Submitted(previous), ResumeState::Staged(current)) => previous == current,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn allows_prelaunch_cancellation_from(&self, previous: &Self) -> bool {
+        matches!(
+            (&previous.state, &self.state),
+            (ResumeState::Submitted(_), ResumeState::Cancelled)
+        )
+    }
+
+    fn launch_progress(&self) -> Option<u8> {
+        Some(match self.state {
+            ResumeState::Prepared => 0,
+            ResumeState::StageUncertain => 1,
+            ResumeState::Staged(_) => 2,
+            ResumeState::Submitted(_) => 3,
+            ResumeState::Running(_) => 4,
+            ResumeState::Terminal(_) => 5,
+            ResumeState::Collected(_) => 6,
+            ResumeState::Cancelled => return None,
+        })
     }
 }
 
@@ -108,6 +256,7 @@ impl Process {
             pid: identity.pid(),
             pgid: identity.pgid(),
             start: identity.start_token().clone(),
+            cleanup_key: None,
         }
     }
 
@@ -141,7 +290,10 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
             State::Submitted(submitted) => ResumeState::Submitted(Session::submitted(submitted)),
             State::Running(identity) => ResumeState::Running(Process::capture(identity)),
             State::Terminal(identity) => ResumeState::Terminal(Process::capture(identity)),
-            State::Collected(result) => ResumeState::Collected(Process::capture(result.identity())),
+            State::Collected(result) => ResumeState::Collected(Process {
+                cleanup_key: Some(CleanupRequest::key_for(result.identity())),
+                ..Process::capture(result.identity())
+            }),
             State::CancelledBeforeLaunch => ResumeState::Cancelled,
             State::StageUncertain(_) | State::Failed => ResumeState::StageUncertain,
         };
@@ -168,15 +320,20 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
     pub(crate) fn restore_checkpoint(
         &mut self,
         checkpoint: &SupervisedCheckpoint,
-        collection: Option<&DurableCollection>,
+        collection: Option<(&DurableCollection, Option<&CollectionBinding>)>,
+        allow_legacy_stage_discard: bool,
     ) -> ExecutorResult<()> {
-        if checkpoint.binding != self.binding || checkpoint.stage_key != *self.request.key() {
+        if !self.matches_checkpoint_request(checkpoint) {
             return Err(invalid(
                 "checkpoint differs from the exact attempt and staged request",
             ));
         }
         self.state = match &checkpoint.state {
             ResumeState::Prepared => State::Prepared,
+            // Legacy recovery may discard this exact stage but cannot replay it.
+            ResumeState::StageUncertain if allow_legacy_stage_discard => {
+                State::CancelledBeforeLaunch
+            }
             ResumeState::StageUncertain => {
                 return Err(invalid(
                     "stage reply is uncertain; operator reconciliation required",
@@ -190,13 +347,38 @@ impl<T: SshTransport> SupervisedSshAttempt<'_, T> {
             ResumeState::Terminal(process) => State::Terminal(process.restore(&self.request)?),
             ResumeState::Collected(process) => {
                 let identity = process.restore(&self.request)?;
-                let collection =
+                let (bytes, binding) =
                     collection.ok_or_else(|| invalid("collected bytes are missing"))?;
-                State::Collected(collection.restore(&identity)?)
+                if binding.is_some_and(|binding| binding != identity.collection_authority()) {
+                    return Err(invalid(
+                        "collected checkpoint binding differs from the staged request",
+                    ));
+                }
+                match &process.cleanup_key {
+                    Some(stored) if *stored == CleanupRequest::key_for(&identity) => {}
+                    None if binding.is_none() => {}
+                    _ => {
+                        return Err(invalid(
+                            "collected checkpoint cleanup key differs from execution",
+                        ));
+                    }
+                }
+                State::Collected(bytes.restore(&identity)?)
             }
             ResumeState::Cancelled => State::CancelledBeforeLaunch,
         };
         Ok(())
+    }
+
+    pub(crate) fn collected_identity(&self) -> Option<&ExecutionIdentity> {
+        let State::Collected(result) = &self.state else {
+            return None;
+        };
+        Some(result.identity())
+    }
+
+    pub(crate) fn matches_checkpoint_request(&self, checkpoint: &SupervisedCheckpoint) -> bool {
+        checkpoint.binding == self.binding && checkpoint.stage_key == *self.request.key()
     }
 }
 
@@ -239,6 +421,98 @@ impl DurableCollection {
         }
     }
 
+    /// Older commits lack the staged identity needed to verify the receipt digest.
+    pub(crate) fn validate_legacy(
+        &self,
+        binding: Option<&CollectionBinding>,
+    ) -> ExecutorResult<()> {
+        let policy = binding.map(CollectionBinding::policy);
+        if let Some(binding) = binding {
+            let policy = binding.policy();
+            policy.revalidate()?;
+            if policy.digest() != binding.policy_digest() {
+                return Err(invalid(
+                    "SSH legacy collection policy digest differs from its authority",
+                ));
+            }
+        }
+
+        let mut declarations = Vec::new();
+        let mut previous = None;
+        for output in &self.outputs {
+            let path = LogicalPath::new(output.path.clone())?;
+            if previous.as_ref().is_some_and(|previous| previous >= &path) {
+                return Err(invalid(
+                    "SSH legacy collected output paths are not sorted and unique",
+                ));
+            }
+            if let Some(policy) = policy {
+                let declaration = policy
+                    .declared_outputs()
+                    .iter()
+                    .find(|declaration| declaration.path() == &path)
+                    .ok_or_else(|| ExecutorError::UndeclaredOutput(path.to_string()))?;
+                if declaration.media_type() != output.media_type.as_str()
+                    || output.bytes.len() as u64 > declaration.max_bytes()
+                {
+                    return Err(invalid(
+                        "SSH legacy collected output differs from its declaration",
+                    ));
+                }
+            } else {
+                declarations.push(DeclaredOutput::new(
+                    path.clone(),
+                    output.media_type.clone(),
+                    (output.bytes.len() as u64).max(1),
+                )?);
+            }
+            previous = Some(path);
+        }
+
+        if binding.is_none() {
+            // Use the protocol ceilings for historical receipts with no policy.
+            let output_bytes = declarations
+                .iter()
+                .map(DeclaredOutput::max_bytes)
+                .sum::<u64>();
+            OutputPolicy::new(
+                (self.patch.len() as u64).max(1),
+                self.changed_paths.len().max(1),
+                vec![LogicalPath::new("workspace")?],
+                declarations,
+                output_bytes.max(1),
+            )?;
+        }
+
+        let changed_paths = self
+            .changed_paths
+            .iter()
+            .cloned()
+            .map(LogicalPath::new)
+            .collect::<ExecutorResult<Vec<_>>>()?;
+        if let Some(policy) = policy {
+            if self.patch.len() as u64 > policy.patch_max_bytes()
+                || changed_paths.len() > policy.changed_paths_max()
+                || changed_paths.iter().any(|path| {
+                    !policy
+                        .assignment_scopes()
+                        .iter()
+                        .any(|scope| path.is_within(scope))
+                })
+            {
+                return Err(invalid(
+                    "SSH legacy collection patch differs from its output policy",
+                ));
+            }
+        }
+        if super::ssh::parse_patch_paths(&self.patch)? != changed_paths {
+            return Err(invalid(
+                "SSH legacy collection changed paths lack patch headers matching the manifest",
+            ));
+        }
+        Ok(())
+    }
+
     fn restore(&self, identity: &ExecutionIdentity) -> ExecutorResult<CollectedResult> {
         let authority = identity.collection_authority();
         let limits = TransportReadLimits::for_policy(authority.policy())?;
@@ -276,5 +550,87 @@ fn invalid(reason: &str) -> ExecutorError {
     ExecutorError::InvalidField {
         field: "supervised SSH checkpoint",
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_lineage_compares_each_observed_identity_field() -> anyhow::Result<()> {
+        use serde_json::json;
+
+        let checkpoint = |state| -> serde_json::Result<SupervisedCheckpoint> {
+            serde_json::from_value(json!({
+                "binding": {"run_id": "run", "assignment_id": "assignment", "attempt": 1, "nonce": "nonce"},
+                "stage_key": "0".repeat(64),
+                "state": state,
+            }))
+        };
+        let execution = json!({
+            "session": {"session": "session", "workspace": "workspace", "launch_key": "1".repeat(64)},
+            "pid": 41,
+            "pgid": 41,
+            "start": "start-41",
+            "cleanup_key": "2".repeat(64),
+        });
+        let collected = checkpoint(json!({"Collected": execution}))?;
+        let staged = checkpoint(json!({"Staged": execution["session"]}))?;
+        let cancelled = checkpoint(json!("Cancelled"))?;
+        assert!(collected.preserves_execution_lineage_from(&staged));
+        assert!(cancelled.preserves_execution_lineage_from(&collected));
+
+        for (field, value) in [
+            ("/session/session", json!("other-session")),
+            ("/session/workspace", json!("other-workspace")),
+            ("/session/launch_key", json!("3".repeat(64))),
+            ("/pid", json!(42)),
+            ("/pgid", json!(42)),
+            ("/start", json!("start-42")),
+            ("/cleanup_key", json!("3".repeat(64))),
+        ] {
+            let mut changed = execution.clone();
+            *changed.pointer_mut(field).unwrap() = value;
+            let terminal = checkpoint(json!({"Terminal": changed}))?;
+            assert!(
+                !terminal.preserves_execution_lineage_from(&collected),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn allows_only_legacy_not_started_rollbacks() {
+        let prepared: SupervisedCheckpoint = serde_json::from_value(serde_json::json!({
+            "binding": {"run_id": "run", "assignment_id": "assignment", "attempt": 1, "nonce": "nonce"},
+            "stage_key": "0".repeat(64),
+            "state": "Prepared",
+        }))
+        .unwrap();
+        let checkpoint = |state| SupervisedCheckpoint {
+            state,
+            ..prepared.clone()
+        };
+        let uncertain = checkpoint(ResumeState::StageUncertain);
+        let session = Session {
+            session: SessionId::new("session").unwrap(),
+            workspace: WorkspaceId::new("workspace").unwrap(),
+            launch_key: IdempotencyKey::new("1".repeat(64)).unwrap(),
+        };
+        let submitted = checkpoint(ResumeState::Submitted(session.clone()));
+        let staged = checkpoint(ResumeState::Staged(session.clone()));
+        let different_workspace = checkpoint(ResumeState::Staged(Session {
+            workspace: WorkspaceId::new("other-workspace").unwrap(),
+            ..session
+        }));
+
+        assert!(prepared.allows_not_started_rollback_from(&uncertain));
+        assert!(!uncertain.allows_not_started_rollback_from(&prepared));
+        assert!(staged.allows_not_started_rollback_from(&submitted));
+        assert!(!different_workspace.allows_not_started_rollback_from(&submitted));
+        assert!(!prepared.allows_not_started_rollback_from(&submitted));
+        assert!(!staged.allows_not_started_rollback_from(&staged));
     }
 }

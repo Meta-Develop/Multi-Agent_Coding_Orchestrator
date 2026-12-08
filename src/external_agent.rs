@@ -4793,7 +4793,7 @@ impl ExternalAgentCommand {
 
     /// Reads the existing private Codex native-delegation disable flag.
     /// This is not a setter and does not re-enable delegation.
-    #[cfg(test)]
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn codex_native_delegation_is_disabled(&self) -> bool {
         self.codex_native_delegation_disabled
     }

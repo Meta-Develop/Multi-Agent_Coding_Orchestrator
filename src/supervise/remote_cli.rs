@@ -7,7 +7,7 @@ use crate::{
         lifecycle::{LifecycleSshClient, OperatorTrust},
         *,
     },
-    safe_state::BoundedRegularReader,
+    safe_state::{BoundedRegularReader, SafeRoot},
 };
 
 /// Load only explicit operator capabilities. A plan cannot call this loader.
@@ -146,12 +146,93 @@ pub fn operator_ssh_hosts_from_peer_registry(
 #[path = "remote_candidate.rs"]
 mod candidate;
 
-struct CandidateCoordinator;
+pub(super) struct CandidateCoordinator;
 const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_SCHEMA_INPUTS: usize = 8;
+
+fn candidate_input(path: &Path, logical: &str, purpose: ManifestPurpose) -> Result<ManifestEntry> {
+    Ok(ManifestEntry::input_file(
+        LogicalPath::new(logical)?,
+        purpose,
+        BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT)?,
+    )?)
+}
+
+fn candidate_report_schemas(command: &ExternalAgentCommand) -> Result<Vec<ManifestEntry>> {
+    if command.read_only_input_files.len() > MAX_SCHEMA_INPUTS {
+        bail!("SSH candidate report schema count exceeds the staging limit");
+    }
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in &command.read_only_input_files {
+        let Some(output_schema) = &command.output_schema else {
+            bail!("SSH read-only inputs require a remote binding or an assignment output schema");
+        };
+        if path == output_schema || !seen.insert(path) {
+            continue;
+        }
+        // The supervisor binds its report schemas as siblings of the generated
+        // output schema. Other local file capabilities need an explicit remote binding.
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .filter(|name| name.ends_with(".schema.json"))
+            .filter(|_| path.parent() == output_schema.parent())
+            .context("SSH read-only input is outside the assignment schema binding")?;
+        entries.push(candidate_input(
+            path,
+            &format!("input/schemas/{name}"),
+            ManifestPurpose::Schema,
+        )?);
+    }
+    Ok(entries)
+}
+
+impl CandidateCoordinator {
+    /// Absolute lexical form of a log parent; parent traversal is refused.
+    fn normalize_log_parent(parent: &Path) -> Result<PathBuf> {
+        let absolute = if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("resolve current directory for SSH JSON log parent")?
+                .join(parent)
+        };
+        let mut normalized = PathBuf::new();
+        for component in absolute.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                std::path::Component::RootDir => {
+                    normalized.push(Path::new(std::path::MAIN_SEPARATOR_STR))
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(segment) => normalized.push(segment),
+                std::path::Component::ParentDir => {
+                    bail!("SSH JSON log parent contains parent traversal")
+                }
+            }
+        }
+        // Reject NUL anywhere before any ancestor can be created.
+        if normalized.as_os_str().as_encoded_bytes().contains(&0) {
+            bail!("SSH JSON log parent contains a NUL byte");
+        }
+        Ok(normalized)
+    }
+}
 
 impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     fn prepare(&self, _: &ExternalAgentCommand) -> Result<remote_execution::SupervisedSshInputs> {
         bail!("SSH candidate preparation requires assignment scopes")
+    }
+
+    fn command_uses_canonical_candidate_route(&self, command: &ExternalAgentCommand) -> bool {
+        remote_execution::is_native_codex_command(command)
+            && !command.codex_managed_worker_requests_enabled()
+            && !command.codex_managed_readonly_continuation_enabled()
+            && command.workspace_access == WorkspaceAccess::ReadWrite
+            && command.writable_launch_target
+                == crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree
+            && command.environment_requirements.is_empty()
     }
 
     fn prepare_for_scopes(
@@ -159,25 +240,199 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
         command: &ExternalAgentCommand,
         scopes: &[PathBuf],
     ) -> Result<remote_execution::SupervisedSshInputs> {
+        if !self.command_uses_canonical_candidate_route(command) {
+            bail!(
+                "SSH candidate route requires a Codex candidate command; this runtime or execution capability requires a remote binding"
+            );
+        }
+        Self::prepare_candidate_inputs(
+            command,
+            scopes,
+            command.codex_native_delegation_is_disabled(),
+        )
+    }
+
+    fn prepare_legacy_head_recovery_for_scopes(
+        &self,
+        command: &ExternalAgentCommand,
+        scopes: &[PathBuf],
+    ) -> Result<Option<remote_execution::SupervisedSshInputs>> {
         if command.invocation != crate::external_agent::ExternalAgentInvocation::CodexSupervisor
             || command.runtime_adapter.is_some()
             || !command.worker_journal_artifacts.is_empty()
             || !command.read_only_input_files.is_empty()
+            || !command.environment_requirements.is_empty()
+            || command.codex_managed_worker_requests_enabled()
+            || command.codex_managed_readonly_continuation_enabled()
+            || command.codex_native_delegation_is_disabled()
+            || command.writable_launch_target
+                != crate::runtime_adapter::WritableLaunchTarget::ManagedChildWorktree
         {
-            bail!("SSH candidate route supports plain Codex assignments only; native runtime capabilities require a remote binding");
+            return Ok(None);
         }
-        let input = |path: &Path, logical: &str, purpose| -> Result<ManifestEntry> {
-            Ok(ManifestEntry::input_file(
-                LogicalPath::new(logical)?,
-                purpose,
-                BoundedRegularReader::read_tree_no_follow(path, MAX_INPUT)?,
-            )?)
+        // Keep the workspace access in the command digest while reproducing
+        // HEAD's staging bytes for plain Codex, including read-only recovery.
+        Self::prepare_candidate_inputs(command, scopes, false).map(Some)
+    }
+
+    fn import_candidate(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<()> {
+        bail!("SSH candidate import requires the coordinator's frozen repository manifest")
+    }
+
+    fn import_candidate_in_repo_pinned(
+        &self,
+        candidate_parent: &SafeRoot,
+        _: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        candidate::import(candidate_parent, result, manifest)
+    }
+
+    fn legacy_candidate_dir_for_recovery(
+        &self,
+        command: &ExternalAgentCommand,
+        result: &CollectedResult,
+    ) -> Result<Option<PathBuf>> {
+        let parent = command
+            .json_log
+            .parent()
+            .context("SSH JSON log has no parent")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
         };
-        let mut entries = vec![input(
-            &command.prompt,
-            "input/prompt",
+        // The no-follow walk includes the log parent. Only the candidate store
+        // must satisfy the owner-private policy.
+        let root = match SafeRoot::open_existing(parent.join(remote_execution::CANDIDATE_DIRECTORY))
+        {
+            Ok(root) => root.require_owner_private()?,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error).context("inspect SSH candidate directory"),
+        };
+        Ok(root
+            .direct_child_exists(result.binding().collection_key().as_str())?
+            .then(|| root.path().to_path_buf()))
+    }
+
+    fn log_adjacent_candidate_parent_for_recovery(
+        &self,
+        command: &ExternalAgentCommand,
+        canonical_candidate_dir: &Path,
+    ) -> Result<Option<SafeRoot>> {
+        let parent = command
+            .json_log
+            .parent()
+            .context("SSH JSON log has no parent")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let parent = match SafeRoot::open_existing_and_flush_parents(parent) {
+            Ok(parent) => parent,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // Absent log parent: resolve lexically, reject traversal, and
+                // refuse any overlap with the strict canonical store before mkdir.
+                let normalized = Self::normalize_log_parent(parent)?;
+                let candidate = normalized.join(remote_execution::CANDIDATE_DIRECTORY);
+                let canonical_maco = canonical_candidate_dir.parent();
+                if normalized.starts_with(canonical_candidate_dir)
+                    || candidate.starts_with(canonical_candidate_dir)
+                    || canonical_maco.is_some_and(|maco| normalized == maco)
+                {
+                    return Ok(None);
+                }
+                SafeRoot::open_or_create_and_flush_parents(&normalized)
+                    .context("create SSH JSON log parent for candidate recovery")?
+            }
+            Err(error) => return Err(error).context("inspect SSH JSON log parent"),
+        };
+        if parent
+            .direct_child(remote_execution::CANDIDATE_DIRECTORY)?
+            .starts_with(canonical_candidate_dir)
+        {
+            return Ok(None);
+        }
+        parent.verify()?;
+        Ok(Some(parent))
+    }
+
+    fn revalidate_candidate_in_repo(
+        &self,
+        candidate_dir: &Path,
+        _: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        // Walk the candidate store path without following symlinks and require
+        // an owner-private store with an existing key.
+        candidate::revalidate_candidate_root_from_inputs(
+            &SafeRoot::open_existing(candidate_dir)?,
+            result,
+            manifest,
+        )
+    }
+
+    fn revalidate_candidate_in_repo_pinned(
+        &self,
+        candidate_parent: &SafeRoot,
+        _: &ExternalAgentCommand,
+        result: &CollectedResult,
+        manifest: &InputManifest,
+    ) -> Result<()> {
+        candidate::revalidate_from_inputs(candidate_parent, result, manifest)
+    }
+
+    fn cleanup_after_candidate_import(&self) -> bool {
+        // Durable collection and completed/refused import permit terminal
+        // cleanup only. They never establish native acceptance authority.
+        true
+    }
+
+    fn recapture(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<ExternalAgentRun> {
+        bail!("remote candidate bytes cannot create native runtime evidence")
+    }
+}
+
+impl CandidateCoordinator {
+    fn prepare_candidate_inputs(
+        command: &ExternalAgentCommand,
+        scopes: &[PathBuf],
+        disable_native_delegation: bool,
+    ) -> Result<remote_execution::SupervisedSshInputs> {
+        let mut entries = candidate_report_schemas(command)?;
+        let mut prompt = BoundedRegularReader::read_tree_no_follow(&command.prompt, MAX_INPUT)?;
+        if !command.worker_journal_artifacts.is_empty() || !command.read_only_input_files.is_empty()
+        {
+            // Local journal, messaging and output capabilities stay with the coordinator.
+            // Carry source edits and a final message through the bounded candidate channel.
+            prompt.extend_from_slice(
+                b"\nSSH candidate execution\n\
+                  Use the current directory as the assigned worktree. Return the report as your final message.\n\
+                  The coordinator owns its journal, messaging and artifact paths. Report only evidence you observed.\n\
+                  The staged report schemas are under ../input/schemas relative to the worktree.\n",
+            );
+            if prompt.len() as u64 > MAX_INPUT {
+                bail!("SSH candidate prompt exceeds the staging limit");
+            }
+        }
+        entries.push(ManifestEntry::input_file(
+            LogicalPath::new("input/prompt")?,
             ManifestPurpose::Prompt,
-        )?];
+            prompt,
+        )?);
         let mut args = vec![
             TypedArg::Literal(BoundedLiteral::new(
                 command
@@ -188,8 +443,20 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
             TypedArg::Literal(BoundedLiteral::new("exec")?),
             TypedArg::Literal(BoundedLiteral::new("--json")?),
         ];
+        if disable_native_delegation {
+            for feature in ["multi_agent", "goals"] {
+                args.extend([
+                    TypedArg::Literal(BoundedLiteral::new("--disable")?),
+                    TypedArg::Literal(BoundedLiteral::new(feature)?),
+                ]);
+            }
+        }
         if let Some(schema) = &command.output_schema {
-            entries.push(input(schema, "input/schema", ManifestPurpose::Schema)?);
+            entries.push(candidate_input(
+                schema,
+                "input/schema",
+                ManifestPurpose::Schema,
+            )?);
             args.extend([
                 TypedArg::Literal(BoundedLiteral::new("--output-schema")?),
                 TypedArg::ManifestPath(LogicalPath::new("input/schema")?),
@@ -271,51 +538,6 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
                 2 * MAX_INPUT,
             )?,
         })
-    }
-
-    fn import_candidate(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<()> {
-        bail!("SSH candidate import requires the coordinator's frozen repository manifest")
-    }
-
-    fn import_candidate_from_inputs(
-        &self,
-        command: &ExternalAgentCommand,
-        result: &CollectedResult,
-        manifest: &InputManifest,
-    ) -> Result<()> {
-        manifest.revalidate()?;
-        if manifest.digest() != result.identity().staged_digest() {
-            bail!("SSH candidate differs from coordinator's frozen staging manifest");
-        }
-        let bundle = manifest
-            .entries()
-            .iter()
-            .find(|entry| {
-                entry.path().as_str()
-                    == crate::external_agent::executor::lifecycle::repository::BUNDLE_PATH
-            })
-            .and_then(ManifestEntry::input_bytes)
-            .context("SSH candidate repository bundle is missing from frozen inputs")?;
-        candidate::import(command, result, bundle).map(|_| ())
-    }
-
-    fn revalidate_candidate_from_inputs(
-        &self,
-        command: &ExternalAgentCommand,
-        result: &CollectedResult,
-        manifest: &InputManifest,
-    ) -> Result<()> {
-        candidate::revalidate_from_inputs(command, result, manifest)
-    }
-
-    fn cleanup_after_candidate_import(&self) -> bool {
-        // Durable collection and completed/refused import permit terminal
-        // cleanup only. They never establish native acceptance authority.
-        true
-    }
-
-    fn recapture(&self, _: &ExternalAgentCommand, _: &CollectedResult) -> Result<ExternalAgentRun> {
-        bail!("remote candidate bytes cannot create native runtime evidence")
     }
 }
 
@@ -844,7 +1066,14 @@ mod tests {
                     &ProcessCancellation::new(),
                 )
                 .unwrap_err();
-            assert!(error.to_string().contains("SSH trust configuration"));
+            assert!(
+                format!("{error:#}").contains("SSH trust configuration"),
+                "{error:#}"
+            );
+            assert_eq!(
+                error.downcast_ref::<remote_execution::LaunchCustody>(),
+                Some(&remote_execution::LaunchCustody::Submitted)
+            );
             assert!(!absent_repo.exists());
         }
     }
@@ -913,86 +1142,214 @@ mod tests {
     }
 
     #[test]
+    fn modern_codex_candidate_stages_schemas_without_coordinator_authority() -> Result<()> {
+        use remote_execution::SupervisedSshCoordinator;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let worktree = root.join("worktree");
+        let repo = Repository::init(&worktree)?;
+        fs::write(worktree.join("source.txt"), b"base\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("source.txt"))?;
+        index.write()?;
+        let prompt = root.join("prompt");
+        let schema = root.join("worker-report.schema.json");
+        let output_schema = root.join("worker-report.codex-output.schema.json");
+        fs::write(&prompt, b"Edit source.txt\n")?;
+        fs::write(&schema, b"{\"title\":\"worker report\"}")?;
+        fs::write(&output_schema, b"{\"type\":\"object\"}")?;
+        let mut command = ExternalAgentCommand::codex(
+            "codex",
+            worktree,
+            prompt,
+            root.join("events"),
+            root.join("result"),
+            Duration::from_secs(10),
+        )
+        .with_read_only_input_file(&schema)
+        .with_read_only_input_file(&schema)
+        .with_read_only_input_file(&output_schema)
+        .with_worker_journal_artifact("worker", &root, root.join("private-journal"))
+        .with_codex_native_delegation_disabled();
+        command.output_schema = Some(output_schema);
+        command.runtime_adapter = Some(crate::runtime_adapter::RuntimeAdapterConfig::defaults(
+            RuntimeId::Codex,
+        ));
+        let scopes = [PathBuf::from("source.txt")];
+        let inputs = CandidateCoordinator.prepare_for_scopes(&command, &scopes)?;
+        let entries = inputs.manifest.entries();
+        let schema_entry = entries
+            .iter()
+            .find(|entry| entry.path().as_str() == "input/schemas/worker-report.schema.json")
+            .context("staged worker report schema")?;
+        assert_eq!(
+            schema_entry.input_bytes(),
+            Some(fs::read(&schema)?.as_slice())
+        );
+        assert_eq!(entries.len(), 6);
+        assert_eq!(fs::read(&command.prompt)?, b"Edit source.txt\n");
+        let argv = inputs.launch.argv().arguments();
+        for feature in ["multi_agent", "goals"] {
+            assert!(argv.windows(2).any(|pair| {
+                matches!(pair, [TypedArg::Literal(flag), TypedArg::Literal(value)]
+                    if flag.as_str() == "--disable" && value.as_str() == feature)
+            }));
+        }
+        assert!(argv.contains(&TypedArg::ManifestPath(LogicalPath::new("input/schema")?)));
+        assert_eq!(argv.last(), Some(&TypedArg::FinalStdinMarker));
+        assert!(CandidateCoordinator
+            .prepare_for_scopes(
+                &command
+                    .clone()
+                    .with_read_only_input_file(root.join("auth.json")),
+                &scopes,
+            )
+            .is_err());
+        let mut unsupported = command.clone();
+        unsupported
+            .runtime_adapter
+            .as_mut()
+            .unwrap()
+            .argument_template = vec!["override".into()];
+        assert!(CandidateCoordinator
+            .prepare_for_scopes(&unsupported, &scopes)
+            .is_err());
+        unsupported = command;
+        unsupported.invocation = crate::external_agent::ExternalAgentInvocation::Grok;
+        assert!(CandidateCoordinator
+            .prepare_for_scopes(&unsupported, &scopes)
+            .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_candidate_refuses_capabilities_outside_head_staging() -> Result<()> {
+        use crate::external_agent::{
+            EnvironmentConfiguration, EnvironmentCredential, EnvironmentExecutable,
+            EnvironmentNetworkAccess, EnvironmentRequirement, EnvironmentSandboxCapability,
+        };
+        use remote_execution::SupervisedSshCoordinator;
+
+        // Missing files ensure the capability guard runs before input staging.
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            "missing-worktree",
+            "missing-prompt",
+            "events",
+            "result",
+            Duration::from_secs(10),
+        )
+        .with_workspace_access(WorkspaceAccess::ReadOnly);
+        for requirement in [
+            EnvironmentRequirement::executable(EnvironmentExecutable::Git, None),
+            EnvironmentRequirement::credential(EnvironmentCredential::CodexApiKey),
+            EnvironmentRequirement::configuration(EnvironmentConfiguration::CodexAuthFile),
+            EnvironmentRequirement::network(EnvironmentNetworkAccess::Disabled),
+            EnvironmentRequirement::sandbox(EnvironmentSandboxCapability::VerifiedExternalCodex),
+        ] {
+            let unsupported = command.clone().with_environment_requirement(requirement);
+            let inputs =
+                CandidateCoordinator.prepare_legacy_head_recovery_for_scopes(&unsupported, &[])?;
+            assert!(inputs.is_none());
+        }
+        for unsupported in [
+            command.clone().with_codex_managed_worker_requests(),
+            command.clone().with_codex_managed_readonly_continuation(),
+            command.clone().with_codex_native_delegation_disabled(),
+            command.with_writable_launch_target(
+                crate::runtime_adapter::WritableLaunchTarget::PrimaryWorktree,
+            ),
+        ] {
+            let inputs =
+                CandidateCoordinator.prepare_legacy_head_recovery_for_scopes(&unsupported, &[])?;
+            assert!(inputs.is_none());
+        }
+        Ok(())
+    }
+
+    struct OfflineTransport;
+    impl SshTransport for OfflineTransport {
+        fn stage(&self, r: StageTransportRequest) -> TransportCall<StageTransportReceipt> {
+            TransportCall::Response(StageTransportReceipt::from_wire(
+                EXECUTOR_PROTOCOL_VERSION,
+                r.stage.key().clone(),
+                r.stage.identity().clone(),
+                r.stage.manifest().digest().clone(),
+                SessionId::new("offline-session").unwrap(),
+                WorkspaceId::new("offline-workspace").unwrap(),
+            ))
+        }
+        fn launch(&self, r: LaunchTransportRequest) -> TransportCall<LaunchReceipt> {
+            let s = r.submitted;
+            let a = s.assignment();
+            let identity = ExecutionIdentity::from_wire(
+                a.host_id().clone(),
+                a.run_id().clone(),
+                a.assignment_id().clone(),
+                a.nonce().clone(),
+                s.staged_digest().clone(),
+                s.session_id().clone(),
+                s.workspace_id().clone(),
+                s.launch_spec_digest().clone(),
+                s.collection_authority().clone(),
+                41,
+                41,
+                StartToken::new("offline-start").unwrap(),
+                s.launch_key().clone(),
+            )
+            .unwrap();
+            TransportCall::Response(LaunchReceipt::from_wire(
+                EXECUTOR_PROTOCOL_VERSION,
+                s.launch_key().clone(),
+                identity,
+            ))
+        }
+        fn collect(&self, r: CollectionTransportRequest) -> TransportCall<CollectionReceipt> {
+            let patch = CollectedBlob::checksummed(Vec::new(), 1024).unwrap();
+            let digest = CollectionReceipt::canonical_manifest_digest(
+                EXECUTOR_PROTOCOL_VERSION,
+                &r.key,
+                &r.identity,
+                &r.policy_digest,
+                &patch,
+                &[],
+                &[],
+            );
+            TransportCall::Response(
+                CollectionReceipt::from_wire_bounded(
+                    EXECUTOR_PROTOCOL_VERSION,
+                    r.key,
+                    r.identity,
+                    r.policy_digest,
+                    patch,
+                    vec![],
+                    vec![],
+                    digest,
+                    &r.read_limits,
+                )
+                .unwrap(),
+            )
+        }
+        fn status(&self, _: StatusTransportRequest) -> TransportCall<StatusReceipt> {
+            panic!("unused offline operation")
+        }
+        fn wait(&self, _: WaitTransportRequest) -> TransportCall<WaitReceipt> {
+            panic!("unused offline operation")
+        }
+        fn control(&self, _: ControlTransportRequest) -> TransportCall<ControlReceipt> {
+            panic!("unused offline operation")
+        }
+        fn cleanup(&self, _: CleanupTransportRequest) -> TransportCall<CleanupReceipt> {
+            panic!("candidate refusal must not clean up remote evidence")
+        }
+    }
+
+    #[test]
     fn candidate_coordinator_refuses_import_and_native_recapture() {
         use crate::external_agent::executor::RunId;
         use remote_execution::SupervisedSshCoordinator;
 
-        struct OfflineTransport;
-        impl SshTransport for OfflineTransport {
-            fn stage(&self, r: StageTransportRequest) -> TransportCall<StageTransportReceipt> {
-                TransportCall::Response(StageTransportReceipt::from_wire(
-                    EXECUTOR_PROTOCOL_VERSION,
-                    r.stage.key().clone(),
-                    r.stage.identity().clone(),
-                    r.stage.manifest().digest().clone(),
-                    SessionId::new("offline-session").unwrap(),
-                    WorkspaceId::new("offline-workspace").unwrap(),
-                ))
-            }
-            fn launch(&self, r: LaunchTransportRequest) -> TransportCall<LaunchReceipt> {
-                let s = r.submitted;
-                let a = s.assignment();
-                let identity = ExecutionIdentity::from_wire(
-                    a.host_id().clone(),
-                    a.run_id().clone(),
-                    a.assignment_id().clone(),
-                    a.nonce().clone(),
-                    s.staged_digest().clone(),
-                    s.session_id().clone(),
-                    s.workspace_id().clone(),
-                    s.launch_spec_digest().clone(),
-                    s.collection_authority().clone(),
-                    41,
-                    41,
-                    StartToken::new("offline-start").unwrap(),
-                    s.launch_key().clone(),
-                )
-                .unwrap();
-                TransportCall::Response(LaunchReceipt::from_wire(
-                    EXECUTOR_PROTOCOL_VERSION,
-                    s.launch_key().clone(),
-                    identity,
-                ))
-            }
-            fn collect(&self, r: CollectionTransportRequest) -> TransportCall<CollectionReceipt> {
-                let patch = CollectedBlob::checksummed(Vec::new(), 1024).unwrap();
-                let digest = CollectionReceipt::canonical_manifest_digest(
-                    EXECUTOR_PROTOCOL_VERSION,
-                    &r.key,
-                    &r.identity,
-                    &r.policy_digest,
-                    &patch,
-                    &[],
-                    &[],
-                );
-                TransportCall::Response(
-                    CollectionReceipt::from_wire_bounded(
-                        EXECUTOR_PROTOCOL_VERSION,
-                        r.key,
-                        r.identity,
-                        r.policy_digest,
-                        patch,
-                        vec![],
-                        vec![],
-                        digest,
-                        &r.read_limits,
-                    )
-                    .unwrap(),
-                )
-            }
-            fn status(&self, _: StatusTransportRequest) -> TransportCall<StatusReceipt> {
-                panic!("unused offline operation")
-            }
-            fn wait(&self, _: WaitTransportRequest) -> TransportCall<WaitReceipt> {
-                panic!("unused offline operation")
-            }
-            fn control(&self, _: ControlTransportRequest) -> TransportCall<ControlReceipt> {
-                panic!("unused offline operation")
-            }
-            fn cleanup(&self, _: CleanupTransportRequest) -> TransportCall<CleanupReceipt> {
-                panic!("candidate refusal must not clean up remote evidence")
-            }
-        }
         let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
             "host_id": "offline", "endpoint": "offline.invalid", "user": "runner",
             "port": 22, "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
@@ -1065,5 +1422,306 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("remote candidate bytes cannot create native runtime evidence"));
+    }
+
+    #[test]
+    fn log_adjacent_recovery_rejects_unsafe_parents_before_creating_ancestors() {
+        use remote_execution::SupervisedSshCoordinator;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let canonical = base
+            .join("maco")
+            .join(remote_execution::CANDIDATE_DIRECTORY);
+        let command_with_parent = |parent: PathBuf| {
+            let mut command = ExternalAgentCommand::codex(
+                "recovery-unused",
+                Path::new("/offline"),
+                PathBuf::from("/offline/prompt"),
+                PathBuf::from("/offline/events"),
+                PathBuf::from("/offline/result"),
+                Duration::from_secs(1),
+            );
+            command.json_log = parent.join("log");
+            command
+        };
+
+        // A missing ancestor followed by a NUL component must not be created.
+        let nul = std::ffi::OsString::from_vec(b"bad\0name".to_vec());
+        let command = command_with_parent(base.join("nul-ancestor").join(nul));
+        assert!(CandidateCoordinator
+            .log_adjacent_candidate_parent_for_recovery(&command, &canonical)
+            .is_err());
+        assert!(!base.join("nul-ancestor").exists());
+
+        // Parent traversal is refused without creating the leading ancestor.
+        let command = command_with_parent(base.join("dots-ancestor").join("..").join("escape"));
+        assert!(CandidateCoordinator
+            .log_adjacent_candidate_parent_for_recovery(&command, &canonical)
+            .is_err());
+        assert!(!base.join("dots-ancestor").exists());
+        assert!(!base.join("escape").exists());
+
+        // A parent inside the canonical store is declined without creating it.
+        let command = command_with_parent(canonical.join("nested"));
+        assert!(CandidateCoordinator
+            .log_adjacent_candidate_parent_for_recovery(&command, &canonical)
+            .unwrap()
+            .is_none());
+        assert!(!base.join("maco").exists());
+    }
+
+    /// Imports a real candidate into `<store>/ssh-candidates` and returns the
+    /// command whose JSON log lives in `store`, plus the frozen result/manifest.
+    fn imported_candidate(
+        base: &Path,
+        store: &Path,
+    ) -> Result<(ExternalAgentCommand, CollectedResult, InputManifest)> {
+        use crate::external_agent::executor::RunId;
+        use remote_execution::SupervisedSshCoordinator;
+
+        let repo_dir = base.join("repo");
+        fs::create_dir(&repo_dir)?;
+        let repo = git2::Repository::init(&repo_dir)?;
+        fs::write(repo_dir.join("a.txt"), b"a\n")?;
+        let mut index = repo.index()?;
+        index.add_path(Path::new("a.txt"))?;
+        index.write()?;
+        fs::write(base.join("prompt"), b"offline prompt")?;
+        let mut command = ExternalAgentCommand::codex(
+            "offline-unused",
+            &repo_dir,
+            base.join("prompt"),
+            base.join("events"),
+            base.join("result"),
+            Duration::from_secs(1),
+        );
+        command.json_log = store.join("log");
+        let inputs = CandidateCoordinator::prepare_candidate_inputs(
+            &command,
+            &[PathBuf::from("src")],
+            false,
+        )?;
+        let manifest = inputs.manifest.clone();
+        let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
+            "host_id": "offline", "endpoint": "offline.invalid", "user": "runner",
+            "port": 22, "root": "/srv/maco", "helper": "/usr/bin/maco-helper",
+        }))?;
+        let executor = SshExecutor::new(target.clone(), OfflineTransport);
+        let stage = StageRequest::new(
+            AssignmentIdentity::new(
+                target.host_id,
+                RunId::new("offline-run")?,
+                AssignmentId::new("offline-assignment")?,
+                Nonce::new("offline-nonce")?,
+            ),
+            inputs.manifest,
+            inputs.launch,
+            inputs.outputs,
+        )?;
+        let Effect::Confirmed(staged) = executor.stage(stage)? else {
+            bail!("offline staging must be confirmed");
+        };
+        let Effect::Confirmed(launched) = executor.launch(LaunchRequest::new(staged))? else {
+            bail!("offline launch must be confirmed");
+        };
+        let Effect::Confirmed(result) =
+            executor.collect(CollectRequest::new(launched.identity().clone()))?
+        else {
+            bail!("offline collection must be confirmed");
+        };
+        let store_root = SafeRoot::open_existing(store)?.require_owner_private()?;
+        CandidateCoordinator.import_candidate_in_repo_pinned(
+            &store_root,
+            &command,
+            &result,
+            &manifest,
+        )?;
+        Ok((command, result, manifest))
+    }
+
+    #[test]
+    fn candidate_recovery_ignores_log_parent_mode_but_requires_private_candidate_root() -> Result<()>
+    {
+        use remote_execution::SupervisedSshCoordinator;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let store = base.join("log-parent");
+        fs::create_dir(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        let (command, result, manifest) = imported_candidate(&base, &store)?;
+        let candidate_dir = store.join(remote_execution::CANDIDATE_DIRECTORY);
+        // Operators may leave the log directory group-writable.
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o775))?;
+
+        let recover = || CandidateCoordinator.legacy_candidate_dir_for_recovery(&command, &result);
+        let revalidate = || {
+            CandidateCoordinator.revalidate_candidate_in_repo(
+                &candidate_dir,
+                &command,
+                &result,
+                &manifest,
+            )
+        };
+        assert_eq!(recover()?, Some(candidate_dir.clone()));
+        revalidate()?;
+        for entry in fs::read_dir(&candidate_dir)? {
+            let name = entry?.file_name();
+            assert!(
+                !name.as_encoded_bytes().starts_with(b"import-stage-"),
+                "revalidation left a staging entry in the candidate store: {name:?}"
+            );
+        }
+
+        for mode in [0o755, 0o775] {
+            fs::set_permissions(&candidate_dir, fs::Permissions::from_mode(mode))?;
+            assert!(recover().is_err(), "legacy recovery accepted {mode:o}");
+            assert!(revalidate().is_err(), "revalidation accepted {mode:o}");
+            assert_eq!(
+                fs::metadata(&candidate_dir)?.permissions().mode() & 0o777,
+                mode
+            );
+        }
+        fs::set_permissions(&candidate_dir, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(recover()?, Some(candidate_dir.clone()));
+
+        let linked_parent = base.join("linked-log-parent");
+        symlink(&store, &linked_parent)?;
+        let normal_parent = base.join("other-log-parent");
+        fs::create_dir(&normal_parent)?;
+        symlink(
+            &candidate_dir,
+            normal_parent.join(remote_execution::CANDIDATE_DIRECTORY),
+        )?;
+        for (parent, case) in [
+            (linked_parent, "symlinked log parent"),
+            (normal_parent, "symlinked candidate store"),
+        ] {
+            let mut linked_command = command.clone();
+            linked_command.json_log = parent.join("log");
+            let linked_candidate = parent.join(remote_execution::CANDIDATE_DIRECTORY);
+            assert!(
+                CandidateCoordinator
+                    .legacy_candidate_dir_for_recovery(&linked_command, &result)
+                    .is_err(),
+                "legacy recovery accepted {case}"
+            );
+            assert!(
+                CandidateCoordinator
+                    .revalidate_candidate_in_repo(
+                        &linked_candidate,
+                        &linked_command,
+                        &result,
+                        &manifest,
+                    )
+                    .is_err(),
+                "revalidation accepted {case}"
+            );
+        }
+
+        // An absent candidate store is not an error and is never created.
+        let absent = base.join("absent-parent");
+        let mut missing = command.clone();
+        missing.json_log = absent.join("log");
+        assert_eq!(
+            CandidateCoordinator.legacy_candidate_dir_for_recovery(&missing, &result)?,
+            None
+        );
+        assert!(!absent.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn log_adjacent_recovery_requires_parent_flush_on_creation_and_reopen() -> Result<()> {
+        use crate::safe_state::TEST_UNOWNED_UNREADABLE_CREATION_PARENT;
+        use remote_execution::SupervisedSshCoordinator;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let parent = base.join("log-parent");
+        let canonical = base
+            .join("maco")
+            .join(remote_execution::CANDIDATE_DIRECTORY);
+        let recover = |parent: &Path| {
+            let command = ExternalAgentCommand::codex(
+                "recovery-unused",
+                &base,
+                base.join("prompt"),
+                parent.join("events"),
+                base.join("result"),
+                Duration::from_secs(1),
+            );
+            CandidateCoordinator.log_adjacent_candidate_parent_for_recovery(&command, &canonical)
+        };
+        let assert_parent_flush_denied = |attempt: Result<Option<SafeRoot>>, component: &Path| {
+            let error = attempt.expect_err("recovery requires a durable parent");
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error),
+                Some(libc::EACCES),
+                "{error:#}",
+            );
+            let context = format!(
+                "failed to open parent directory for {}",
+                component.display()
+            );
+            assert!(
+                error.chain().any(|cause| cause.to_string() == context),
+                "{error:#}",
+            );
+        };
+
+        assert!(!parent.exists());
+        TEST_UNOWNED_UNREADABLE_CREATION_PARENT.with(|slot| slot.replace(Some(parent.clone())));
+        let creation = recover(&parent);
+        let created_before_flush = parent.is_dir();
+        let reopen = recover(&parent);
+        TEST_UNOWNED_UNREADABLE_CREATION_PARENT.with(|slot| slot.replace(None));
+
+        assert!(created_before_flush);
+        for attempt in [creation, reopen] {
+            assert_parent_flush_denied(attempt, &parent);
+        }
+        let recovered =
+            recover(&parent)?.context("recover log parent after restoring flush access")?;
+        assert_eq!(recovered.path(), parent.as_path());
+
+        let intermediate = base.join("nested");
+        let nested_parent = intermediate.join("log-parent");
+        assert!(!intermediate.exists());
+        TEST_UNOWNED_UNREADABLE_CREATION_PARENT
+            .with(|slot| slot.replace(Some(intermediate.clone())));
+        assert_parent_flush_denied(recover(&nested_parent), &intermediate);
+        assert!(intermediate.is_dir());
+        assert!(!nested_parent.exists());
+        assert_parent_flush_denied(recover(&nested_parent), &intermediate);
+        assert!(!nested_parent.exists());
+
+        fs::create_dir(&nested_parent)?;
+        fs::set_permissions(&nested_parent, fs::Permissions::from_mode(0o700))?;
+        let original_permissions = fs::metadata(&base)?.permissions();
+        // The seam changes ownership only inside the flush helper. Remove owner
+        // write permission so an owned-writable walk cannot mask a skipped flush.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o500))?;
+        let containing_mode = fs::metadata(&base).map(|metadata| metadata.permissions().mode());
+        let nested_reopen = recover(&nested_parent);
+        TEST_UNOWNED_UNREADABLE_CREATION_PARENT.with(|slot| slot.replace(None));
+        fs::set_permissions(&base, original_permissions)?;
+
+        assert_eq!(containing_mode? & 0o200, 0);
+        assert_parent_flush_denied(nested_reopen, &intermediate);
+        let recovered = recover(&nested_parent)?
+            .context("recover nested log parent after restoring flush access")?;
+        assert_eq!(recovered.path(), nested_parent.as_path());
+        Ok(())
     }
 }

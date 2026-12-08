@@ -24,6 +24,14 @@ impl LifecycleSshClient {
         })
     }
 
+    fn preflight_deadline(&self) -> Result<Instant> {
+        Instant::now()
+            .checked_add(Duration::from_millis(
+                self.config.limits().execution_timeout_millis,
+            ))
+            .context("SSH preflight deadline overflow")
+    }
+
     /// Authenticated query through the same sealed SSH executable, pinned keys,
     /// fixed helper, deadline, and containment as lifecycle operations.
     pub fn probe_capacity(&self) -> Result<crate::peer_capacity::CapacityReport> {
@@ -182,13 +190,15 @@ impl LifecycleSshClient {
 }
 
 impl SshTransport for LifecycleSshClient {
+    fn validate_trust_without_spawn(&self) -> ExecutorResult<()> {
+        self.preflight_deadline()
+            .and_then(|deadline| self.trust.validate_until(Some(deadline)))
+            .map_err(|error| TransportNotStarted::new(format!("{error:#}")).into())
+    }
+
     fn preflight(&self) -> ExecutorResult<()> {
         (|| -> Result<()> {
-            let deadline = Instant::now()
-                .checked_add(Duration::from_millis(
-                    self.config.limits().execution_timeout_millis,
-                ))
-                .context("SSH preflight deadline overflow")?;
+            let deadline = self.preflight_deadline()?;
             self.trust.validate_until(Some(deadline))?;
             super::process::preflight(deadline)
         })()

@@ -64,6 +64,16 @@ fn entry_exists(path: &Path) -> Result<bool> {
     }
 }
 
+fn remove_assignment_files(dir: &Path) -> Result<()> {
+    let root = crate::safe_state::SafeRoot::open_existing(dir)?.require_owner_private()?;
+    crate::safe_state::remove_direct_child_tree_with_max_depth(
+        &root,
+        "files",
+        crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
+        512,
+    )
+}
+
 fn create_dir(path: &Path) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))?,
@@ -381,17 +391,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             // Keep the tombstone even if removal loses its reply. Launch checks
             // this intent before spawning, under the same helper lock.
             atomic(&dir.join("discard-stage.json"), &receipt)?;
-            let files = dir.join("files");
-            if entry_exists(&files)? {
-                let owned_root = crate::safe_state::SafeRoot::open_existing(&dir)?;
-                let identity = crate::safe_state::identity_for_path(&files)?;
-                crate::safe_state::remove_direct_child_tree(
-                    &owned_root,
-                    "files",
-                    Some(&identity),
-                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-                )?;
-            }
+            remove_assignment_files(&dir)?;
             Ok(Reply::DiscardStage(receipt))
         }
         Request::Launch(request) => {
@@ -629,17 +629,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 true,
             );
             atomic(&dir.join("cleanup-intent.json"), &receipt)?;
-            let files = dir.join("files");
-            if entry_exists(&files)? {
-                let owned_root = crate::safe_state::SafeRoot::open_existing(&dir)?;
-                let identity = crate::safe_state::identity_for_path(&files)?;
-                crate::safe_state::remove_direct_child_tree(
-                    &owned_root,
-                    "files",
-                    Some(&identity),
-                    crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles,
-                )?;
-            }
+            remove_assignment_files(&dir)?;
             atomic(&dir.join("cleanup.json"), &receipt)?;
             // Keep bounded receipts and the identity tombstone for exact-key reconciliation.
             Ok(Reply::Cleanup(receipt))
@@ -1071,6 +1061,143 @@ mod bound_tests {
             dispatch(&root, Request::Launch(launch)).is_err(),
             "tombstone must prohibit later launch"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn discard_removes_deep_stage_and_resumes_interrupted_quarantine() -> Result<()> {
+        for interrupt in [false, true] {
+            let temp = private_tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let request = stage_fixture(&root, source_bundle()?)?;
+            dispatch(&root, Request::Stage(request.clone()))?;
+            let dir = root.join(request.stage.key().as_str());
+            let files = dir.join("files");
+            let mut nested = files.join("workspace");
+            for _ in 0..150 {
+                nested.push("d");
+            }
+            fs::create_dir_all(&nested)?;
+            fs::write(nested.join("leaf"), b"discard me")?;
+
+            if interrupt {
+                let _hook = crate::safe_state::set_scavenge_deadline_hook(|phase| {
+                    phase == "before opening quarantined tree"
+                });
+                let error = dispatch(&root, Request::DiscardStage(request.clone()))
+                    .err()
+                    .context("interrupted discard must return an error")?;
+                assert!(format!("{error:#}").contains("before opening quarantined tree"));
+                assert!(!entry_exists(&files)?);
+                assert_eq!(fs::read_dir(&dir)?.count(), 3, "quarantine must remain");
+            }
+
+            let Reply::DiscardStage(receipt) = dispatch(&root, Request::DiscardStage(request))?
+            else {
+                bail!("expected stage cleanup receipt");
+            };
+            assert!(receipt.workspace_removed);
+            assert!(entry_exists(&dir.join("discard-stage.json"))?);
+            assert!(entry_exists(&dir.join("stage.json"))?);
+            assert_eq!(
+                fs::read_dir(&dir)?.count(),
+                2,
+                "only stage records may remain"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_resumes_interrupted_deep_workspace_quarantine() -> Result<()> {
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let request = stage_fixture(&root, source_bundle()?)?;
+        dispatch(&root, Request::Stage(request.clone()))?;
+        let dir = root.join(request.stage.key().as_str());
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let launch = submitted(&state);
+        let assignment = launch.assignment();
+        let identity = ExecutionIdentity::from_wire(
+            assignment.host_id().clone(),
+            assignment.run_id().clone(),
+            assignment.assignment_id().clone(),
+            assignment.nonce().clone(),
+            launch.staged_digest().clone(),
+            launch.session_id().clone(),
+            launch.workspace_id().clone(),
+            launch.launch_spec_digest().clone(),
+            launch.collection_authority().clone(),
+            42,
+            42,
+            StartToken::new("offline-terminal")?,
+            launch.launch_key().clone(),
+        )?;
+        atomic(
+            &dir.join("launch.json"),
+            &LaunchReceipt::from_wire(
+                EXECUTOR_PROTOCOL_VERSION,
+                identity.launch_key().clone(),
+                identity.clone(),
+            ),
+        )?;
+        atomic(&dir.join("terminal.json"), &WaitOutcome::Exited { code: 0 })?;
+        let authority = identity.collection_authority();
+        assert!(matches!(
+            dispatch(
+                &root,
+                Request::Collect(CollectionTransportRequest {
+                    target: request.target.clone(),
+                    key: authority.collection_key().clone(),
+                    identity: identity.clone(),
+                    policy_digest: authority.policy_digest().clone(),
+                    policy: authority.policy().clone(),
+                    read_limits: TransportReadLimits::for_policy(authority.policy())?,
+                }),
+            )?,
+            Reply::Collect(_)
+        ));
+
+        let cleanup = CleanupTransportRequest {
+            target: request.target,
+            key: CleanupRequest::key_for(&identity),
+            workspace_id: identity.workspace_id().clone(),
+            identity,
+        };
+        let files = dir.join("files");
+        let mut nested = files.join("workspace");
+        for _ in 0..150 {
+            nested.push("d");
+        }
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("leaf"), b"clean me")?;
+        {
+            let _hook = crate::safe_state::set_scavenge_deadline_hook(|phase| {
+                phase == "before opening quarantined tree"
+            });
+            let error = dispatch(&root, Request::Cleanup(cleanup.clone()))
+                .err()
+                .context("interrupted cleanup must return an error")?;
+            assert!(format!("{error:#}").contains("before opening quarantined tree"));
+        }
+        assert!(!entry_exists(&files)?);
+        assert!(!entry_exists(&dir.join("cleanup.json"))?);
+        assert_eq!(fs::read_dir(&dir)?.count(), 6, "quarantine must remain");
+
+        for _ in 0..2 {
+            let Reply::Cleanup(receipt) = dispatch(&root, Request::Cleanup(cleanup.clone()))?
+            else {
+                bail!("expected terminal cleanup receipt");
+            };
+            assert!(receipt.workspace_removed());
+        }
+        assert!(entry_exists(&dir.join("cleanup.json"))?);
+        for entry in fs::read_dir(&dir)? {
+            assert!(
+                entry?.file_type()?.is_file(),
+                "only lifecycle records may remain"
+            );
+        }
         Ok(())
     }
 
