@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_mars");
 const RETIRED_AUTOPILOT_MESSAGE: &str =
-    "autopilot plan/run is retired; use literal instruction routing: maco <instruction>";
+    "autopilot plan/run is retired; use literal instruction routing: mars <instruction>";
 
 struct SleepChild(Child);
 
@@ -306,7 +306,7 @@ fn fake_autopilot_git_forge_does_not_grant_history_authority() -> Result<()> {
     assert_eq!(repository.head()?.target(), Some(head_before));
     assert_eq!(fs::read(repository.path().join("index"))?, index_before);
     assert!(repository.statuses(None)?.is_empty());
-    assert!(!repo.join(".maco").exists());
+    assert!(!repo.join(".mars").exists());
     Ok(())
 }
 
@@ -323,19 +323,19 @@ fn create_committed_autopilot_repo(root: &Path) -> Result<PathBuf> {
         );
     }
     fs::create_dir_all(repo.join("src"))?;
-    fs::write(repo.join(".gitignore"), ".maco/\n")?;
+    fs::write(repo.join(".gitignore"), ".mars/\n")?;
     fs::write(repo.join("README.md"), "# Authority fixture\n")?;
     fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { true }\n")?;
     let repository = Repository::open(&repo)?;
     let mut config = repository.config()?;
-    config.set_str("user.name", "maco test")?;
-    config.set_str("user.email", "maco-test@example.invalid")?;
+    config.set_str("user.name", "mars test")?;
+    config.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repository.index()?;
     index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
     index.write()?;
     let tree_id = index.write_tree()?;
     let tree = repository.find_tree(tree_id)?;
-    let signature = Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
     repository.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
     drop(tree);
     drop(repository);

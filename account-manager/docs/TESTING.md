@@ -132,7 +132,7 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-The active MACO [account-manager workflow](../../.github/workflows/account-manager.yml)
+The active MARS [account-manager workflow](../../.github/workflows/account-manager.yml)
 runs type checking, lint, format checking, Vitest, and the frontend build. Rust
 checks, Clippy, and existing tests run with both the default desktop feature and
 `--no-default-features` on Linux, macOS, and Windows. The headless dependency

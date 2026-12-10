@@ -131,10 +131,10 @@ fn orchestrate_resume_uses_checkpoint_defaults_and_reports_json() -> Result<()> 
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -143,7 +143,7 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 }
 
 fn run_json_regardless(args: &[&str]) -> Result<(Value, bool)> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     let report = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "parse orchestration json from stdout: {} stderr: {}",
@@ -179,8 +179,8 @@ fn create_committed_repo(root: &Path) -> Result<std::path::PathBuf> {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index().context("open index")?;
     index
         .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
@@ -189,7 +189,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
         .context("commit")
 }

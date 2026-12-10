@@ -32,9 +32,9 @@
   ],
   "objective_profile": {
     "profile": {
-      "id": "maco-default-objective-v2",
+      "id": "mars-default-objective-v2",
       "version": 2,
-      "content_hash": "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9",
+      "content_hash": "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb",
       "quality": {
         "held_out_percent": 50,
         "breadth_percent": 25,

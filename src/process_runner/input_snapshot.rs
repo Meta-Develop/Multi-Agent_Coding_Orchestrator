@@ -60,7 +60,7 @@ impl ReadOnlyInputSnapshot {
         // An owned 0700 directory outside every child-visible workspace. Only the
         // exact file is mounted. Close its only writable descriptor before launch.
         let root = tempfile::Builder::new()
-            .prefix("maco-source-input-")
+            .prefix("mars-source-input-")
             .tempdir()?;
         let source = root.path().join("input");
         {

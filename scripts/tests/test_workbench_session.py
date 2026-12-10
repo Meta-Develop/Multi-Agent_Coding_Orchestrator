@@ -26,8 +26,8 @@ SPEC.loader.exec_module(SESSION)
 
 
 class Host:
-    def __init__(self, repo, gitdir, maco):
-        self.repo, self.gitdir, self.maco = str(repo), str(gitdir), str(maco)
+    def __init__(self, repo, gitdir, mars):
+        self.repo, self.gitdir, self.mars = str(repo), str(gitdir), str(mars)
         self.units = {}
         self.calls = []
         self.submissions = []
@@ -87,9 +87,9 @@ class Host:
                 return result()
             props = self.units.get(unit, {"LoadState": "not-found"})
             return result(text="\n".join(k + "=" + v for k, v in props.items()))
-        if argv[0] == self.maco and argv[1:] == ["--help"]:
+        if argv[0] == self.mars and argv[1:] == ["--help"]:
             return result(text="Commands:\n  supervise  runs\n")
-        if argv[0] == self.maco and argv[1:3] == ["supervise", "status"]:
+        if argv[0] == self.mars and argv[1:3] == ["supervise", "status"]:
             run_id = argv[3]
             status = self.statuses.get(run_id)
             if status is None:
@@ -116,18 +116,18 @@ class ServiceTests(unittest.TestCase):
         self.repo.mkdir()
         self.gitdir = self.repo / ".git"
         self.gitdir.mkdir()
-        self.maco = self.base / "maco"
-        self.maco.write_text("trusted installed fixture, never executed")
-        self.maco.chmod(0o700)
+        self.mars = self.base / "mars"
+        self.mars.write_text("trusted installed fixture, never executed")
+        self.mars.chmod(0o700)
         self.config = self.base / "machine-global.json"
         self.config.write_text('{"reviewed":true}')
         self.config.chmod(0o600)
         self.state = self.base / "state"
         self.argv = ["--repo", str(self.repo), "--github-repo", "Example/Project",
-                     "--maco", str(self.maco), "--state-dir", str(self.state),
+                     "--mars", str(self.mars), "--state-dir", str(self.state),
                      "--machine-global-config", str(self.config),
                      "--machine-global-runtime-root-id", "runtime"]
-        self.host = Host(self.repo, self.gitdir, self.maco)
+        self.host = Host(self.repo, self.gitdir, self.mars)
         self.mock = patch.object(SESSION, "invoke", self.host.invoke)
         self.mock.start()
         self.addCleanup(self.mock.stop)
@@ -410,7 +410,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(status["result"]["state"], "failed")
         self.assertTrue(status["result"]["terminal"])
         self.assertEqual(status["result"]["exec_main_status"], "7")
-        self.assertFalse(status["result"]["maco"]["available"])
+        self.assertFalse(status["result"]["mars"]["available"])
         self.host.units.clear()
         self.assertEqual(self.request("status", run_id=run["run_id"])[1]["result"]["state"], "failed")
 
@@ -420,7 +420,7 @@ class ServiceTests(unittest.TestCase):
                 run = self.start(request_id=error, task=error)
 
                 def unavailable(argv, timeout=30):
-                    if argv[:3] == [str(self.maco), "supervise", "status"]:
+                    if argv[:3] == [str(self.mars), "supervise", "status"]:
                         # Stop confirmation and terminal facts must already be
                         # durable when this optional command starts.
                         saved = self.db()["runs"][run["run_id"]]["attempts"][-1]
@@ -433,7 +433,7 @@ class ServiceTests(unittest.TestCase):
                     code, response = self.request("cancel", run_id=run["run_id"])
                     self.assertEqual(code, 0, response)
                     self.assertEqual(response["result"]["state"], "stopped")
-                    self.assertEqual(response["result"]["maco"], {"available": False, "error": error})
+                    self.assertEqual(response["result"]["mars"], {"available": False, "error": error})
                     # The fixture garbage-collects the unit during stop.
                     self.assertNotIn(run["unit"], self.host.units)
                     self.assertEqual(self.request("status", run_id=run["run_id"])[1]["result"]["state"], "stopped")
@@ -444,7 +444,7 @@ class ServiceTests(unittest.TestCase):
             ActiveState="failed", SubState="failed", Result="exit-code", ExecMainCode="1", ExecMainStatus="23")
 
         def timeout_and_gc(argv, timeout=30):
-            if argv[:3] == [str(self.maco), "supervise", "status"]:
+            if argv[:3] == [str(self.mars), "supervise", "status"]:
                 saved = self.db()["runs"][run["run_id"]]
                 self.assertEqual(saved["attempts"][-1]["last_terminal"]["exec_main_status"], "23")
                 self.assertEqual(saved["snapshot"]["state"], "failed")
@@ -456,7 +456,7 @@ class ServiceTests(unittest.TestCase):
             code, response = self.request("status", run_id=run["run_id"])
         self.assertEqual(code, 0, response)
         self.assertEqual(response["result"]["exec_main_status"], "23")
-        self.assertEqual(response["result"]["maco"]["error"], "command_timeout")
+        self.assertEqual(response["result"]["mars"]["error"], "command_timeout")
         restored = self.request("status", run_id=run["run_id"])[1]["result"]
         self.assertEqual(restored["state"], "failed")
         self.assertEqual(restored["exec_main_status"], "23")
@@ -487,7 +487,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["result"]["state"], "failed")
         self.assertEqual(response["result"]["freshness"], "refreshed")
         self.assertEqual([a[-1] for a in self.host.calls if a[0] == SESSION.SYSTEMCTL], [changed["unit"]])
-        self.assertEqual([a[3] for a in self.host.calls if a[0] == str(self.maco)], [changed["run_id"]])
+        self.assertEqual([a[3] for a in self.host.calls if a[0] == str(self.mars)], [changed["run_id"]])
         for limit in (0, 101, True, "1"):
             self.assertEqual(self.request("list", limit=limit)[0], 1)
 
@@ -630,7 +630,7 @@ class ServiceTests(unittest.TestCase):
         def invoke(argv, timeout=30):
             if threading.current_thread().name == "snapshot-list":
                 list_calls.append(argv)
-            if argv[:4] == [str(self.maco), "supervise", "status", slow["run_id"]]:
+            if argv[:4] == [str(self.mars), "supervise", "status", slow["run_id"]]:
                 status_entered.set()
                 release.wait()
             return self.host.invoke(argv, timeout)
@@ -686,7 +686,7 @@ class ServiceTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
 
         def invoke(argv, timeout=30):
-            if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
+            if (argv[:4] == [str(self.mars), "supervise", "status", run["run_id"]]
                     and threading.current_thread().name == "blocked-status"):
                 entered.set()
                 release.wait()
@@ -713,7 +713,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(code, 0, observed)
         self.assertEqual(observed["result"]["state"], "stopped")
         self.assertEqual(observed["result"]["enrichment_discarded"], "observation_changed")
-        self.assertNotEqual(observed["result"]["maco"].get("lifecycle"), "active")
+        self.assertNotEqual(observed["result"]["mars"].get("lifecycle"), "active")
         self.assertEqual(self.db()["runs"][run["run_id"]]["snapshot"]["state"], "stopped")
         self.assertEqual(len(self.host.submissions), 1)
 
@@ -724,7 +724,7 @@ class ServiceTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
 
         def invoke(argv, timeout=30):
-            if (argv[:4] == [str(self.maco), "supervise", "status", run["run_id"]]
+            if (argv[:4] == [str(self.mars), "supervise", "status", run["run_id"]]
                     and threading.current_thread().name == "old-generation"):
                 entered.set()
                 release.wait()
@@ -753,7 +753,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(observed["result"]["enrichment_discarded"], "observation_changed")
         saved = self.db()["runs"][run["run_id"]]
         self.assertEqual(saved["attempt_number"], 2)
-        self.assertNotEqual(saved["snapshot"]["maco"].get("lifecycle"), "finalized")
+        self.assertNotEqual(saved["snapshot"]["mars"].get("lifecycle"), "finalized")
         self.assertEqual(len(self.host.submissions), 2)
 
     def check_capacity_after_reservation(self, legacy):
@@ -887,7 +887,7 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(result["stop_confirmed"])
         self.assertEqual(result["persistence"], {"saved": False, "stage": "execution",
                                                 "error": "disk_full", "execution_saved": False})
-        self.assertFalse(any(a[0] == str(self.maco) for a in self.host.calls))
+        self.assertFalse(any(a[0] == str(self.mars) for a in self.host.calls))
         self.assertEqual(self.start()["state"], "unknown")  # No durable stop fact: never guess.
         self.assertEqual(len(self.host.submissions), 1)
 
@@ -897,7 +897,7 @@ class ServiceTests(unittest.TestCase):
         queried = threading.Event()
 
         def invoke(argv, timeout=30):
-            if argv[:3] == [str(self.maco), "supervise", "status"]:
+            if argv[:3] == [str(self.mars), "supervise", "status"]:
                 queried.set()
             return self.host.invoke(argv, timeout)
 
@@ -1035,10 +1035,10 @@ class ServiceTests(unittest.TestCase):
 
     def test_stale_repository_executable_and_config_identity(self):
         self.start()
-        self.maco.write_text("different installed build")
+        self.mars.write_text("different installed build")
         code, response = self.request("list")
         self.assertEqual(response["error"]["code"], "stale_identity")
-        self.maco.write_text("trusted installed fixture, never executed")
+        self.mars.write_text("trusted installed fixture, never executed")
         self.config.write_text("different config")
         self.assertEqual(self.request("list")[1]["error"]["code"], "stale_identity")
         self.config.write_text('{"reviewed":true}')
@@ -1055,18 +1055,18 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(self.db()["runs"])
 
     def test_untrusted_installation_and_lock_files_refuse_before_dispatch(self):
-        for path in ("/tmp/${HOME}/maco", "/tmp/%n/maco", "/tmp/control\n/maco"):
+        for path in ("/tmp/${HOME}/mars", "/tmp/%n/mars", "/tmp/control\n/mars"):
             with self.assertRaises(SESSION.Refusal):
                 SESSION.identity(path, executable=True)
         self.base.chmod(0o777)
         self.assertEqual(self.request("list")[0], 1)
         self.base.chmod(0o700)
-        actual = self.base / "actual-maco"
-        self.maco.rename(actual)
-        self.maco.symlink_to(actual)
+        actual = self.base / "actual-mars"
+        self.mars.rename(actual)
+        self.mars.symlink_to(actual)
         self.assertEqual(self.request("list")[0], 1)
-        self.maco.unlink()
-        actual.rename(self.maco)
+        self.mars.unlink()
+        actual.rename(self.mars)
         self.state.mkdir(mode=0o700)
         target = self.base / "untouched-lock"
         target.write_text("intact")
@@ -1104,7 +1104,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(replay[0], 0, replay)
         self.assertEqual(replay[1]["result"]["attempt"], 2)
         argv = self.host.submissions[-1]
-        self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:3], ["supervise", "resume", run["run_id"]])
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:3], ["supervise", "resume", run["run_id"]])
         self.assertNotIn("run", argv)
         self.assertEqual(self.request("retry", run_id=run["run_id"], request_id="retry")[0], 0)
         self.assertEqual(len(self.host.submissions), 2)
@@ -1118,7 +1118,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(code, 0, response)
         self.assertNotEqual(response["result"]["run_id"], run["run_id"])
         argv = self.host.submissions[-1]
-        self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:6],
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:6],
                          ["supervise", "re-audit", run["run_id"], "worker-1", "--runtime", "codex"])
         self.assertNotIn("review", argv)
         self.assertEqual(self.request("review", run_id=run["run_id"], request_id="review", assignment_id="worker-1")[0], 0)

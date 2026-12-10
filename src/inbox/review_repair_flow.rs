@@ -670,7 +670,7 @@ where
                 .unwrap_or_default(),
             prior_head: existing.prior_head_oid.clone(),
             resume_command: format!(
-                "maco inbox resume-repair --repo {} --run-id {} --item-index {} --grant <operator-grant.json>",
+                "mars inbox resume-repair --repo {} --run-id {} --item-index {} --grant <operator-grant.json>",
                 input.repo.display(),
                 input.run_id.as_str(),
                 input.item_index
@@ -689,7 +689,7 @@ where
         .clone()
         .unwrap_or_default();
     let resume_command = format!(
-        "maco inbox resume-repair --repo {} --run-id {} --item-index {} --grant <operator-grant.json>",
+        "mars inbox resume-repair --repo {} --run-id {} --item-index {} --grant <operator-grant.json>",
         input.repo.display(),
         input.run_id.as_str(),
         input.item_index

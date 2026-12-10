@@ -19,7 +19,7 @@ use std::{
 
 use crate::pinned_exec::{self, HIDDEN_PINNED_EXEC_ARGUMENT};
 
-pub(crate) const HIDDEN_CLAUDE_RELAY_ARGUMENT: &str = "--maco-internal-claude-relay-v1";
+pub(crate) const HIDDEN_CLAUDE_RELAY_ARGUMENT: &str = "--mars-internal-claude-relay-v1";
 pub(crate) const CLAUDE_CHILD_LOOPBACK_PORT: u16 = 38_473;
 pub(crate) const CLAUDE_CHILD_LOOPBACK_BASE_URL: &str = "http://127.0.0.1:38473";
 
@@ -536,7 +536,7 @@ fn register_with_parent(
     stream.set_read_timeout(Some(IO_POLL))?;
     stream.set_write_timeout(Some(IO_POLL))?;
     let registration = format!(
-        "MACO-CLAUDE-HELPER-V1\t{}\t{}\t{}\t{}\t{}\n",
+        "MARS-CLAUDE-HELPER-V1\t{}\t{}\t{}\t{}\t{}\n",
         request.registration_nonce,
         std::process::id(),
         start_ticks,
@@ -556,7 +556,7 @@ fn register_with_parent(
         request.deadline_unix_millis,
         "Claude helper registration acknowledgement",
     )?;
-    if acknowledgement != b"MACO-CLAUDE-HELPER-ACK-V1\n" {
+    if acknowledgement != b"MARS-CLAUDE-HELPER-ACK-V1\n" {
         return Err(io::Error::other(
             "Claude parent refused the helper registration binding",
         ));
@@ -705,7 +705,7 @@ mod tests {
                 "/run/user/1000/private/relay.sock",
                 "123456789",
                 "1000",
-                "maco-process-7-9.service",
+                "mars-process-7-9.service",
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
                 HIDDEN_PINNED_EXEC_ARGUMENT,
                 "/run/user/1000/private/pinned-exec-v1.bin",
@@ -721,7 +721,7 @@ mod tests {
         );
         assert_eq!(request.deadline_unix_millis, 123456789);
         assert_eq!(request.expected_uid, 1000);
-        assert_eq!(request.expected_unit, "maco-process-7-9.service");
+        assert_eq!(request.expected_unit, "mars-process-7-9.service");
         assert_eq!(
             request.registration_nonce,
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -738,7 +738,7 @@ mod tests {
             "/run/user/1000/private/relay.sock",
             "123456789",
             "1000",
-            "maco-process-7-9.service",
+            "mars-process-7-9.service",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "--not-the-pinned-helper",
             "/run/user/1000/private/pinned-exec-v1.bin",
@@ -752,7 +752,7 @@ mod tests {
             "/run/user/1000/private/relay.sock",
             "123456789",
             "1000",
-            "maco-process-7-9.service",
+            "mars-process-7-9.service",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             HIDDEN_PINNED_EXEC_ARGUMENT,
             "/run/user/1000/private/pinned-exec-v1.bin",
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn parent_endpoint_is_kernel_bound_before_registration_or_request() {
         let root = tempfile::Builder::new()
-            .prefix("maco-t")
+            .prefix("mars-t")
             .tempdir_in("/tmp")
             .unwrap();
         let socket = root.path().join("parent.sock");

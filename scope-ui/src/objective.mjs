@@ -2,9 +2,9 @@
 // it re-scores recorded evaluation documents under operator-proposed weights.
 
 export const DEFAULT_OBJECTIVE = {
-  id: "maco-default-objective-v2",
+  id: "mars-default-objective-v2",
   version: 1,
-  label: "MACO default (50/25/25 quality)",
+  label: "MARS default (50/25/25 quality)",
   quality: {
     held_out: 50,
     breadth: 25,

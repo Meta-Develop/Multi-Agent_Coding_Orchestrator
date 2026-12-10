@@ -1311,7 +1311,7 @@ fn is_control_path(path: &Path) -> bool {
     path.components()
         .next()
         .and_then(|component| component.as_os_str().to_str())
-        .is_some_and(|component| matches!(component, ".git" | ".maco" | ".codex"))
+        .is_some_and(|component| matches!(component, ".git" | ".mars" | ".codex"))
 }
 
 fn is_intrinsically_sensitive(path: &Path) -> bool {

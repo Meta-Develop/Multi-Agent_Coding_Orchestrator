@@ -4,7 +4,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>MACO Scope</title>
+    <title>MARS Scope</title>
     <style>
 
       :root {
@@ -466,11 +466,11 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
 
     </style>
   </head>
-  <body data-maco-scope-ui="client-v1">
-    <!-- Stable marker: MACO_SCOPE_LIVE_MULTIPROJECT_UI -->
+  <body data-mars-scope-ui="client-v1">
+    <!-- Stable marker: MARS_SCOPE_LIVE_MULTIPROJECT_UI -->
     <main class="shell">
       <header class="masthead">
-        <h1 class="brand"><span>MACO</span> Scope</h1>
+        <h1 class="brand"><span>MARS</span> Scope</h1>
         <div id="connection" class="connection" data-state="loading" role="status" aria-live="polite">DISCOVERING</div>
       </header>
       <nav id="appNav" class="app-nav" aria-label="Scope client pages">
@@ -478,8 +478,8 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
         <a href="#/catalog" data-page="catalog">Catalog</a>
         <a href="#/objective" data-page="objective">Objective</a>
       </nav>
-      <div id="liveView" data-maco-scope-ui="live-multiproject-v2">
-<!-- Stable marker: MACO_SCOPE_LIVE_MULTIPROJECT_UI -->
+      <div id="liveView" data-mars-scope-ui="live-multiproject-v2">
+<!-- Stable marker: MARS_SCOPE_LIVE_MULTIPROJECT_UI -->
     
       
 
@@ -624,7 +624,7 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
         <option value="requested">Requested model</option>
         <option value="role">Role category</option>
         <option value="role_requested">Role category x requested model</option>
-        <option value="outcome">Run outcome (MACO native result)</option>
+        <option value="outcome">Run outcome (MARS native result)</option>
       </select>
       <button id="evidenceClear" type="button">Clear</button>
     </div>
@@ -673,11 +673,11 @@ tr[data-frontier="true"] td:last-child { color: var(--amber); }
   <div class="toolbar" style="border-radius: 0.7rem;">
     <div class="field">
       <label for="objectiveId">Profile id</label>
-      <input id="objectiveId" type="text" value="maco-default-objective-v2" autocomplete="off">
+      <input id="objectiveId" type="text" value="mars-default-objective-v2" autocomplete="off">
     </div>
     <div class="field">
       <label for="objectiveLabel">Label</label>
-      <input id="objectiveLabel" type="text" value="MACO default (50/25/25 quality)" autocomplete="off">
+      <input id="objectiveLabel" type="text" value="MARS default (50/25/25 quality)" autocomplete="off">
     </div>
     <div class="field">
       <label for="objectiveFile">Evaluation JSON</label>
@@ -889,8 +889,8 @@ function coverageEvidence(event, payload) {
   });
   return Array.from(new Set(targets));
 }
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.lifecycle = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.lifecycle = {
     DEFAULT_STATUS: DEFAULT_STATUS,
     normalizedStatus: normalizedStatus,
     explicitLifecycleStatus: explicitLifecycleStatus,
@@ -948,8 +948,8 @@ function parseProjectsPayload(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return [];
   return Array.isArray(snapshot.projects) ? snapshot.projects : [];
 }
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.api = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.api = {
     fetchProjects: fetchProjects,
     fetchRunEvents: fetchRunEvents,
     streamUrl: streamUrl,
@@ -1041,7 +1041,7 @@ const MODEL_GROUPING_LABELS = {
   requested: "Requested model",
   role: "Role category",
   role_requested: "Role category x requested model",
-  outcome: "Run outcome (MACO native result)",
+  outcome: "Run outcome (MARS native result)",
 };
 
 function modelGroupingLabel(grouping) {
@@ -1421,8 +1421,8 @@ function formatExactCount(value) {
   if (Number.isSafeInteger(value)) return String(value);
   return "—";
 }
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.catalog = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.catalog = {
     catalogRows: catalogRows,
     catalogSummary: catalogSummary,
     liveHref: liveHref,
@@ -1448,9 +1448,9 @@ function formatExactCount(value) {
 // it re-scores recorded evaluation documents under operator-proposed weights.
 
 const DEFAULT_OBJECTIVE = {
-  id: "maco-default-objective-v2",
+  id: "mars-default-objective-v2",
   version: 1,
-  label: "MACO default (50/25/25 quality)",
+  label: "MARS default (50/25/25 quality)",
   quality: {
     held_out: 50,
     breadth: 25,
@@ -1852,8 +1852,8 @@ function clampWeight(value, fallback) {
   if (number > 100) return 100;
   return Math.round(number);
 }
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.objective = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.objective = {
     DEFAULT_OBJECTIVE: DEFAULT_OBJECTIVE,
     cloneObjective: cloneObjective,
     qualityWeightSum: qualityWeightSum,
@@ -1898,8 +1898,8 @@ function hrefFor(page, params) {
 function pageFromLocation(location) {
   return parseHash(location && location.hash).page;
 }
-  global.MacoScope = global.MacoScope || {};
-  global.MacoScope.router = {
+  global.MarsScope = global.MarsScope || {};
+  global.MarsScope.router = {
     PAGES: PAGES,
     parseHash: parseHash,
     hrefFor: hrefFor,
@@ -3253,7 +3253,7 @@ function pageFromLocation(location) {
 (function () {
   "use strict";
 
-  var router = globalThis.MacoScope && globalThis.MacoScope.router;
+  var router = globalThis.MarsScope && globalThis.MarsScope.router;
   if (!router) return;
 
   var nav = document.getElementById("appNav");
@@ -3278,9 +3278,9 @@ function pageFromLocation(location) {
         link.classList.toggle("is-active", active);
       });
     }
-    document.body.dataset.macoPage = page;
+    document.body.dataset.marsPage = page;
     document.dispatchEvent(
-      new CustomEvent("maco-scope-page", { detail: { page: page } }),
+      new CustomEvent("mars-scope-page", { detail: { page: page } }),
     );
   }
 
@@ -3314,8 +3314,8 @@ function pageFromLocation(location) {
 (function () {
   "use strict";
 
-  var catalog = globalThis.MacoScope && globalThis.MacoScope.catalog;
-  var api = globalThis.MacoScope && globalThis.MacoScope.api;
+  var catalog = globalThis.MarsScope && globalThis.MarsScope.catalog;
+  var api = globalThis.MarsScope && globalThis.MarsScope.api;
   if (!catalog || !api) return;
 
   var root = document.getElementById("catalogView");
@@ -3694,11 +3694,11 @@ function pageFromLocation(location) {
   renderEvidence();
 
   if (refresh) refresh.addEventListener("click", load);
-  document.addEventListener("maco-scope-page", function (event) {
+  document.addEventListener("mars-scope-page", function (event) {
     if (event.detail && event.detail.page === "catalog") load();
   });
 
-  globalThis.MacoScope.catalogView = {
+  globalThis.MarsScope.catalogView = {
     load: load,
     render: render,
     importFiles: importFiles,
@@ -3711,7 +3711,7 @@ function pageFromLocation(location) {
 (function () {
   "use strict";
 
-  var objective = globalThis.MacoScope && globalThis.MacoScope.objective;
+  var objective = globalThis.MarsScope && globalThis.MarsScope.objective;
   if (!objective) return;
 
   var root = document.getElementById("objectiveView");
@@ -4002,7 +4002,7 @@ function pageFromLocation(location) {
   writeProfile(state.profile);
   renderPreview();
 
-  globalThis.MacoScope.objectiveView = {
+  globalThis.MarsScope.objectiveView = {
     adoptDocument: adoptDocument,
     renderPreview: renderPreview,
     demoDocument: demoDocument,

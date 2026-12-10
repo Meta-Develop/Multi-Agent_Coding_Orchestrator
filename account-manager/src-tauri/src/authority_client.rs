@@ -891,7 +891,7 @@ mod connection {
     use super::*;
     use serde::Deserialize;
 
-    pub const LAUNCHER: &str = "/usr/local/libexec/maco-account-authority";
+    pub const LAUNCHER: &str = "/usr/local/libexec/mars-account-authority";
     const MAX_RECORD_BYTES: u64 = 16 * 1024;
 
     #[derive(Clone, Deserialize)]
@@ -1647,8 +1647,8 @@ mod connection {
 
         fn record() -> Value {
             json!({"version":1,"transport":"wsl","distribution":"Distribution-1","user":"owner",
-                "expectedUid":1000,"socketPath":"/run/user/1000/maco/account-authority.sock",
-                "expectedHelper":"/opt/maco/package/bin/account-authority",
+                "expectedUid":1000,"socketPath":"/run/user/1000/mars/account-authority.sock",
+                "expectedHelper":"/opt/mars/package/bin/account-authority",
                 "helperElfSha256":"a".repeat(64),"sourceManifestSha256":"b".repeat(64),"authorityId":"c".repeat(64)})
         }
         #[test]

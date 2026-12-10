@@ -16,7 +16,7 @@ RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
 
 
-def version_output(binary='maco', version='0.3.0', revision='a' * 40, state='clean'):
+def version_output(binary='mars', version='0.3.0', revision='a' * 40, state='clean'):
     return (f'{binary} {version}\npackage_version={version}\n'
             f'source_revision={revision}\nsource_state={state}')
 
@@ -30,7 +30,7 @@ class LauncherTests(unittest.TestCase):
         self.addCleanup(self.process.stop)
         self.run = Mock(return_value=SimpleNamespace(returncode=0))
         self.translate = Mock(return_value='/mnt/c/projects/example')
-        self.parity = Mock(return_value=(version_output('mars'), version_output('maco')))
+        self.parity = Mock(return_value=(version_output('mars'), version_output('mars')))
 
     def cli(self, repo='/srv/projects/example', mode='--execute', arguments=None,
             extra=(), run=None, translator=None, parity_probe=None):
@@ -66,7 +66,7 @@ class LauncherTests(unittest.TestCase):
         self.process_mock.assert_not_called()
 
     def test_explicit_state_plan_is_global_and_probe_free(self):
-        state = '/home/operator/.local/state/maco/repositories'
+        state = '/home/operator/.local/state/mars/repositories'
         for flag in (['--state-dir', state], ['--state-dir=' + state]):
             with self.subTest(flag=flag):
                 code, output, _ = self.cli(repo=r'C:\projects\example', mode='--plan',
@@ -172,7 +172,7 @@ class LauncherTests(unittest.TestCase):
     def test_invalid_forwarded_authority_is_refused_without_probes(self):
         config_flag = '--machine-global-config'
         root_flag = '--machine-global-runtime-root-id'
-        config = '/home/operator/.config/maco/machine-global.json'
+        config = '/home/operator/.config/mars/machine-global.json'
         values = [[config_flag, config], [root_flag, 'runtime'],
                   [config_flag], [root_flag], [config_flag + '='], [root_flag + '='],
                   [config_flag, root_flag, 'runtime'],
@@ -192,7 +192,7 @@ class LauncherTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_supervise_plan_forwards_config_without_runtime_root_id(self):
-        config = '/home/operator/.config/maco/machine-global.json'
+        config = '/home/operator/.config/mars/machine-global.json'
         arguments = ['supervise', 'plan', '--repo', '.', '--from-goal', '/srv/goal.md',
                      '--machine-global-config', config]
         code, output, _ = self.cli(mode='--plan', arguments=arguments)
@@ -241,7 +241,7 @@ class LauncherTests(unittest.TestCase):
     def test_state_execute_keeps_hidden_distro_probes_and_child_exit_status(self):
         state = '/home/operator/private-state'
         arguments = ['supervise', 'run', '--repo', '.', '--machine-global-config',
-                     '/home/operator/.config/maco/machine-global.json',
+                     '/home/operator/.config/mars/machine-global.json',
                      '--machine-global-runtime-root-id', 'runtime']
         self.process_mock.side_effect = [
             SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
@@ -345,18 +345,14 @@ class LauncherTests(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_structured_version_identity_and_matching_launch(self):
-        for native_binary, guest_binary in (('mars', 'mars'), ('maco', 'maco'),
-                                            ('mars', 'maco'), ('maco', 'mars')):
-            with self.subTest(native=native_binary, guest=guest_binary):
-                native = version_output(native_binary)
-                guest = version_output(guest_binary)
-                self.assertEqual(RUN.version_identity(native),
-                                 ('0.3.0', '0.3.0', 'a' * 40, 'clean'))
-                self.parity.return_value = (native, guest)
-                code, _, errors = self.cli()
-                self.assertEqual(code, 0)
-                self.assertEqual(errors, [])
-        self.assertEqual(self.run.call_count, 4)
+        identity = version_output('mars')
+        self.assertEqual(RUN.version_identity(identity),
+                         ('0.3.0', '0.3.0', 'a' * 40, 'clean'))
+        self.parity.return_value = (identity, identity)
+        code, _, errors = self.cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, [])
+        self.run.assert_called_once()
 
     def test_structured_package_and_revision_mismatches_fail_closed(self):
         for guest in (version_output(version='0.4.0'),
@@ -525,7 +521,7 @@ class LauncherTests(unittest.TestCase):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
                                    SimpleNamespace(returncode=0,
                                                    stdout=version_output('mars').replace('\n', '\r\n') + '\r\n'),
-                                   SimpleNamespace(returncode=0, stdout=version_output('maco') + '\n'),
+                                   SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
                                    SimpleNamespace(returncode=0)])
         self.assertEqual(self.cli(repo=r'C:\projects\example', run=runner,
                                   translator=RUN.translate_windows, parity_probe=RUN.probe_parity)[0], 0)

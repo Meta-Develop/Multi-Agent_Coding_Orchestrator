@@ -132,7 +132,7 @@ fn default_worktree_root_is_stable_and_repository_local() {
     let expected = repo
         .workdir()
         .expect("workdir")
-        .join(".maco/worktrees/repo_name");
+        .join(".mars/worktrees/repo_name");
 
     assert_eq!(default_worktree_root(&repo), expected);
     assert_eq!(
@@ -144,7 +144,7 @@ fn default_worktree_root_is_stable_and_repository_local() {
         !expected.exists(),
         "resolving must not create or migrate state"
     );
-    assert!(!temp.path().join(".maco").exists());
+    assert!(!temp.path().join(".mars").exists());
 }
 
 #[test]
@@ -169,18 +169,18 @@ fn default_worktree_root_preserves_explicit_overrides() {
 
 #[test]
 fn default_exclude_append_preserves_bytes_newlines_and_idempotence() {
-    let rule = "/.maco/worktrees/repo/";
+    let rule = "/.mars/worktrees/repo/";
     for (prior, expected) in [
-        (b"".as_slice(), b"/.maco/worktrees/repo/\n".as_slice()),
+        (b"".as_slice(), b"/.mars/worktrees/repo/\n".as_slice()),
         (
             b"# operator\nkeep\n",
-            b"# operator\nkeep\n/.maco/worktrees/repo/\n",
+            b"# operator\nkeep\n/.mars/worktrees/repo/\n",
         ),
         (
             b"# operator\r\nkeep",
-            b"# operator\r\nkeep\r\n/.maco/worktrees/repo/\r\n",
+            b"# operator\r\nkeep\r\n/.mars/worktrees/repo/\r\n",
         ),
-        (b"keep", b"keep\n/.maco/worktrees/repo/\n"),
+        (b"keep", b"keep\n/.mars/worktrees/repo/\n"),
     ] {
         let next =
             append_default_worktree_exclude(prior, rule).expect("append bounded literal rule");
@@ -203,14 +203,14 @@ fn default_exclude_rule_is_literal_and_only_matches_selected_group() {
     assert_eq!(sanitize_path_segment("repo+[x]*?!name"), "repo__x____name");
     let repo = Repository::init(temp.path().join("repo+[x]!name")).unwrap();
     let rule = default_worktree_exclude_rule(&repo).unwrap();
-    assert_eq!(rule, "/.maco/worktrees/repo__x__name/");
+    assert_eq!(rule, "/.mars/worktrees/repo__x__name/");
     repo.add_ignore_rule(&format!("{rule}\n")).unwrap();
     assert!(repo
-        .status_should_ignore(Path::new(".maco/worktrees/repo__x__name/lane/README.md"))
+        .status_should_ignore(Path::new(".mars/worktrees/repo__x__name/lane/README.md"))
         .unwrap());
     for path in [
-        ".maco/operator.txt",
-        ".maco/worktrees/other/lane/README.md",
+        ".mars/operator.txt",
+        ".mars/worktrees/other/lane/README.md",
         ".worktrees/manual/README.md",
         "README.md",
     ] {
@@ -225,12 +225,12 @@ fn default_exclude_rule_is_literal_and_only_matches_selected_group() {
 fn default_exclude_matching_negations_are_not_overridden() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
-    let rule = "/.maco/worktrees/repo/";
+    let rule = "/.mars/worktrees/repo/";
     for prior in [
-        "!/.maco/worktrees/repo/\n",
-        "!/.maco/worktrees/*/\r\n",
+        "!/.mars/worktrees/repo/\n",
+        "!/.mars/worktrees/*/\r\n",
         "!repo/\n",
-        "!/.maco/worktrees/repo/\n/.maco/worktrees/repo/\n",
+        "!/.mars/worktrees/repo/\n/.mars/worktrees/repo/\n",
     ] {
         assert!(
             reject_default_exclude_negations(
@@ -304,7 +304,7 @@ fn default_exclude_expired_deadline_refuses_patterns_and_budget_recount() {
     let temp = TempDir::new().unwrap();
     let repo = Repository::init(temp.path()).unwrap();
     let expired = Instant::now() - Duration::from_secs(1);
-    let rule = "/.maco/worktrees/repo/";
+    let rule = "/.mars/worktrees/repo/";
     assert!(reject_default_exclude_negations(&repo, b"!elsewhere/\n", rule, expired).is_err());
     assert!(default_exclude_negation_probe(b"!elsewhere/\n", rule, expired).is_err());
     assert!(ensure_default_exclude_budget(0, expired).is_err());
@@ -380,7 +380,7 @@ fn default_worktree_creation_initializes_missing_optional_git_info() {
     assert!(info.is_dir());
     assert_eq!(
         fs::read(info.join("exclude")).expect("created exclude"),
-        append_default_worktree_exclude(b"", "/.maco/worktrees/repo/").unwrap()
+        append_default_worktree_exclude(b"", "/.mars/worktrees/repo/").unwrap()
     );
     assert_eq!(
         repo.head()
@@ -404,18 +404,18 @@ fn default_exclude_post_git_closing_fence_rejects_binding_races() {
         ".git/config.worktree",
         ".git/info",
         ".git/objects",
-        ".maco",
+        ".mars",
         ".gitignore",
-        ".maco/.gitignore",
-        ".maco/worktrees/.gitignore",
-        ".git/.maco/managed_worktrees.lock",
+        ".mars/.gitignore",
+        ".mars/worktrees/.gitignore",
+        ".git/.mars/managed_worktrees.lock",
     ] {
         let temp = TempDir::new().unwrap();
         let repo_path = temp.path().join("repo");
         WorktreeManager::init_repository(&repo_path, "main").unwrap();
         let repo = crate::git_repository::open(&repo_path).unwrap();
         commit_readme(&repo).unwrap();
-        fs::create_dir_all(repo_path.join(".maco/worktrees")).unwrap();
+        fs::create_dir_all(repo_path.join(".mars/worktrees")).unwrap();
         let store = ManagedWorktreeRegistryStore::open(&repo).unwrap();
         let lock = store.lock().unwrap();
         let lock_path = store.state_root.path().join("managed_worktrees.lock");
@@ -462,14 +462,14 @@ fn default_exclude_gitignore_from_nested_runtime_anchors_paths_and_preserves_neg
     let temp = TempDir::new().unwrap();
     let workdir = temp.path().join("repo");
     let primary = Repository::init(&workdir).unwrap();
-    fs::create_dir_all(workdir.join(".maco/worktrees/repo")).unwrap();
+    fs::create_dir_all(workdir.join(".mars/worktrees/repo")).unwrap();
     let runtime = primary.commondir().join("maco/state/exclude-preview");
     fs::create_dir_all(&runtime).unwrap();
     let preview = Repository::init(runtime.join("git")).unwrap();
-    let rule = "/.maco/worktrees/repo/";
+    let rule = "/.mars/worktrees/repo/";
     fs::write(
         preview.commondir().join("info/exclude"),
-        "/.maco/worktrees/repo/\n",
+        "/.mars/worktrees/repo/\n",
     )
     .unwrap();
     let check = |anchored: bool| {
@@ -492,7 +492,7 @@ fn default_exclude_gitignore_from_nested_runtime_anchors_paths_and_preserves_neg
         check(true).success(),
         "production args must anchor the exact group"
     );
-    fs::write(workdir.join(".gitignore"), "!/.maco/worktrees/repo/\n").unwrap();
+    fs::write(workdir.join(".gitignore"), "!/.mars/worktrees/repo/\n").unwrap();
     assert_eq!(
         check(true).code(),
         Some(1),
@@ -509,8 +509,8 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
     WorktreeManager::init_repository(&repo_path, "main").unwrap();
     let repo = crate::git_repository::open(&repo_path).unwrap();
     commit_readme(&repo).unwrap();
-    fs::create_dir(repo_path.join(".maco")).unwrap();
-    commit_descendant(&repo, ".maco/operator.txt", "operator baseline\n").unwrap();
+    fs::create_dir(repo_path.join(".mars")).unwrap();
+    commit_descendant(&repo, ".mars/operator.txt", "operator baseline\n").unwrap();
     let prior = b"# operator rules\r\noperator-ignored\r\n";
     let exclude = repo.commondir().join("info/exclude");
     fs::write(&exclude, prior).unwrap();
@@ -529,7 +529,7 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
     assert!(once.starts_with(prior));
     assert_eq!(
         once,
-        append_default_worktree_exclude(prior, "/.maco/worktrees/repo/").unwrap()
+        append_default_worktree_exclude(prior, "/.mars/worktrees/repo/").unwrap()
     );
     manager
         .create(options("default-b", None))
@@ -556,7 +556,7 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
     index.write().unwrap();
     assert!(!index
         .iter()
-        .any(|entry| entry.path.starts_with(b".maco/worktrees/")));
+        .any(|entry| entry.path.starts_with(b".mars/worktrees/")));
     let manual = repo_path.join(".worktrees");
     manager
         .create(options("manual", Some(manual)))
@@ -569,9 +569,9 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
     fs::write(repo_path.join("README.md"), "indexed operator edit\n").unwrap();
     index.add_path(Path::new("README.md")).unwrap();
     index.write().unwrap();
-    fs::write(repo_path.join(".maco/operator.txt"), "working tree edit\n").unwrap();
+    fs::write(repo_path.join(".mars/operator.txt"), "working tree edit\n").unwrap();
     fs::write(
-        repo_path.join(".maco/operator-new.txt"),
+        repo_path.join(".mars/operator-new.txt"),
         "untracked operator edit\n",
     )
     .unwrap();
@@ -583,13 +583,13 @@ fn default_exclude_managed_creation_is_invisible_to_plain_git_and_index_add_all(
     let visible = String::from_utf8(status.stdout).unwrap();
     for expected in [
         "M  README.md",
-        " M .maco/operator.txt",
-        "?? .maco/operator-new.txt",
+        " M .mars/operator.txt",
+        "?? .mars/operator-new.txt",
         ".worktrees/manual/",
     ] {
         assert!(visible.contains(expected), "missing {expected}: {visible}");
     }
-    assert!(!visible.contains(".maco/worktrees/repo/"));
+    assert!(!visible.contains(".mars/worktrees/repo/"));
 }
 
 #[cfg(target_os = "linux")]
@@ -623,10 +623,10 @@ fn default_exclude_unsafe_inputs_and_operator_conflicts_fail_before_root_creatio
                 vec![b'a'; MAX_WORKTREE_GIT_TEXT_FILE_BYTES as usize],
             )
             .unwrap(),
-            "negation" => fs::write(&exclude, "!/.maco/worktrees/repo/\n").unwrap(),
+            "negation" => fs::write(&exclude, "!/.mars/worktrees/repo/\n").unwrap(),
             "gitignore" => {
                 fs::write(&exclude, "# operator\n").unwrap();
-                commit_descendant(&repo, ".gitignore", "!/.maco/worktrees/repo/\n").unwrap();
+                commit_descendant(&repo, ".gitignore", "!/.mars/worktrees/repo/\n").unwrap();
             }
             _ => unreachable!(),
         }
@@ -673,10 +673,10 @@ fn default_exclude_fence_preserves_concurrent_operator_edit_and_absence() {
 #[test]
 fn default_exclude_root_and_ignore_ancestor_links_do_not_mutate_operator_exclude() {
     for linked in [
-        ".maco",
-        ".maco/worktrees",
-        ".maco/worktrees/repo",
-        ".maco/.gitignore",
+        ".mars",
+        ".mars/worktrees",
+        ".mars/worktrees/repo",
+        ".mars/.gitignore",
     ] {
         let temp = TempDir::new().unwrap();
         let repo_path = temp.path().join("repo");
@@ -775,7 +775,7 @@ fn sweep_root_association_preserves_exact_legacy_and_repository_local_layouts() 
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     let workspace = fs::canonicalize(temp.path()).expect("workspace");
-    let legacy = workspace.join(".maco/worktrees/repo_name");
+    let legacy = workspace.join(".mars/worktrees/repo_name");
     let managed = default_worktree_root(&repo);
     let local = repo.workdir().expect("workdir").join(".worktrees");
     fs::create_dir_all(&managed).expect("project managed root");
@@ -913,7 +913,7 @@ fn bounded_status_parsers_are_lossless_and_fail_closed() {
 fn bounded_status_runtime_anchor_keeps_embedded_child_cache_outside_primary() {
     let primary = Path::new("workspace/primary");
     let common = primary.join(".git");
-    let child = primary.join(".maco/worktrees/primary/agent-a");
+    let child = primary.join(".mars/worktrees/primary/agent-a");
     let anchor = bounded_status_runtime_anchor(&child, &common).unwrap();
     assert_eq!(anchor, primary.parent().unwrap());
     assert!(!anchor.starts_with(primary));
@@ -1056,7 +1056,7 @@ fn bounded_status_runtime_root_fails_closed_when_the_explicit_root_crosses_files
         return;
     };
     let foreign_root = foreign_parent.join(format!(
-        "maco-test-bounded-status-crossfs-{}",
+        "mars-test-bounded-status-crossfs-{}",
         std::process::id()
     ));
     let config = BoundedStatusRuntimeRootConfig {
@@ -1445,7 +1445,7 @@ fn neutral_worktree_refuses_inherited_durable_claim_without_mutating_it() {
         vec![inherited]
     );
     assert!(repo
-        .find_branch("maco/neutral-arbiter", BranchType::Local)
+        .find_branch("mars/neutral-arbiter", BranchType::Local)
         .is_err());
     assert!(!worktree_root.join("neutral-arbiter").exists());
 }
@@ -1459,7 +1459,7 @@ fn neutral_worktree_refuses_preexisting_default_branch() {
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     let base_oid = commit_readme(&repo).expect("initial commit");
     let base = repo.find_commit(base_oid).expect("find base commit");
-    repo.branch("maco/neutral-arbiter", &base, false)
+    repo.branch("mars/neutral-arbiter", &base, false)
         .expect("seed branch");
     let manager = WorktreeManager::new(&repo_path);
 
@@ -1474,9 +1474,9 @@ fn neutral_worktree_refuses_preexisting_default_branch() {
 
     assert!(error
         .to_string()
-        .contains("requires a fresh MACO-owned default branch"));
+        .contains("requires a fresh MARS-owned default branch"));
     assert_eq!(
-        repo.find_branch("maco/neutral-arbiter", BranchType::Local)
+        repo.find_branch("mars/neutral-arbiter", BranchType::Local)
             .expect("preexisting branch remains")
             .get()
             .target(),
@@ -1548,7 +1548,7 @@ fn neutral_worktree_uses_fresh_default_branch_at_exact_base_without_claim() {
         .expect("create neutral worktree");
 
     assert_eq!(record.name, "neutral-arbiter");
-    assert_eq!(record.branch, "maco/neutral-arbiter");
+    assert_eq!(record.branch, "mars/neutral-arbiter");
     assert_eq!(
         repo.find_branch(&record.branch, BranchType::Local)
             .expect("fresh neutral branch")
@@ -1574,7 +1574,7 @@ fn neutral_worktree_uses_fresh_default_branch_at_exact_base_without_claim() {
         .records
         .get("neutral-arbiter")
         .expect("neutral binding");
-    assert!(binding.branch_created_by_maco);
+    assert!(binding.branch_created_by_mars);
     assert_eq!(binding.base_oid, exact_base_oid.to_string());
     assert_eq!(binding.created_branch_oid, exact_base_oid.to_string());
     assert!(SyncStore::open(&repo_path)
@@ -1612,9 +1612,9 @@ fn neutral_worktree_production_cleanliness_seam_uses_exact_base_without_claim() 
         .expect("create production capability-bound neutral worktree");
 
     assert_eq!(record.name, "neutral-production-arbiter");
-    assert_eq!(record.branch, "maco/neutral-production-arbiter");
+    assert_eq!(record.branch, "mars/neutral-production-arbiter");
     assert_eq!(
-        repo.find_branch("maco/neutral-production-arbiter", BranchType::Local)
+        repo.find_branch("mars/neutral-production-arbiter", BranchType::Local)
             .expect("fresh neutral branch")
             .get()
             .target(),
@@ -1655,7 +1655,7 @@ fn repository_cleanliness_capability_creates_clean_managed_worktree() {
         .expect("create capability-bound worktree");
 
     assert_eq!(record.name, "capability-worker");
-    assert_eq!(record.branch, "maco/capability-worker");
+    assert_eq!(record.branch, "mars/capability-worker");
     assert!(record.path.join("README.md").is_file());
     assert!(bounded_repository_status_paths(
         &record.path,
@@ -1693,7 +1693,7 @@ fn public_create_derives_cleanliness_from_a_clean_repository() {
         .expect("public create derives cleanliness from a clean repository");
 
     assert_eq!(record.name, "public-create-worker");
-    assert_eq!(record.branch, "maco/public-create-worker");
+    assert_eq!(record.branch, "mars/public-create-worker");
     assert!(record.path.join("README.md").is_file());
     assert_eq!(
         manager.list_managed_verified().expect("list worktrees"),
@@ -1732,7 +1732,7 @@ fn repository_cleanliness_capability_refuses_dirty_primary_before_create() {
     assert!(error.to_string().contains("primary repository is dirty"));
     assert!(!worktree_root.exists());
     assert!(repo
-        .find_branch("maco/must-not-exist", BranchType::Local)
+        .find_branch("mars/must-not-exist", BranchType::Local)
         .is_err());
 }
 
@@ -1841,7 +1841,7 @@ fn pending_inspection_is_read_only_and_force_cleanup_is_explicit() {
             staging_path: Some(staging_root.join(&name)),
             staged_path_identity: None,
             staged_metadata: None,
-            branch: "maco/agent-pending".to_string(),
+            branch: "mars/agent-pending".to_string(),
             base_oid: oid.to_string(),
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::Unknown,
@@ -1935,7 +1935,7 @@ fn pending_inspection_is_read_only_and_force_cleanup_is_explicit() {
 }
 
 #[test]
-fn pending_inspection_of_fresh_repository_creates_no_maco_state() {
+fn pending_inspection_of_fresh_repository_creates_no_mars_state() {
     let temp = TempDir::new().expect("tempdir");
     let repo_path = temp.path().join("repo");
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
@@ -2431,7 +2431,7 @@ fn creates_lists_and_removes_worktree() {
         .expect("create worktree");
 
     assert_eq!(created.name, "agent-a");
-    assert_eq!(created.branch, "maco/agent-a");
+    assert_eq!(created.branch, "mars/agent-a");
     assert!(created.path.join("README.md").exists());
 
     let listed = manager.list().expect("list worktrees");
@@ -2443,7 +2443,7 @@ fn creates_lists_and_removes_worktree() {
         .expect("force remove worktree");
     assert_eq!(removed.name, "agent-a");
     assert!(!removed.path.exists());
-    assert!(repo.find_branch("maco/agent-a", BranchType::Local).is_err());
+    assert!(repo.find_branch("mars/agent-a", BranchType::Local).is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -2456,7 +2456,7 @@ fn workspace_sweep_defaults_to_dry_run_and_requires_apply_for_removal() {
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
-    let worktree_root = workspace.join(".maco/worktrees/repo_name");
+    let worktree_root = workspace.join(".mars/worktrees/repo_name");
     let created = create_gc_worktree(
         &WorktreeManager::new(&repo_path),
         "sweep-default",
@@ -2665,7 +2665,7 @@ fn workspace_sweep_discovers_direct_child_repo_local_and_managed_roots_once_each
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
     let manager = WorktreeManager::new(&repo_path);
-    let managed_root = workspace.join(".maco/worktrees/repo");
+    let managed_root = workspace.join(".mars/worktrees/repo");
     let local_root = repo_path.join(".worktrees");
     let managed_old = create_gc_worktree(&manager, "managed-old-lane", &managed_root);
     fs::write(managed_old.path.join("sizing.bin"), vec![b'm'; 64 * 1024])
@@ -2937,15 +2937,15 @@ fn gc_rejects_requested_root_beneath_intermediate_symlink() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn workspace_sweep_inspects_repository_and_group_with_maco_prefix() {
+fn workspace_sweep_inspects_repository_and_group_with_mars_prefix() {
     skip_without_containment!();
     let temp = TempDir::new().expect("tempdir");
     let workspace = temp.path().join("workspace");
-    let repo_path = workspace.join(".maco-repository");
+    let repo_path = workspace.join(".mars-repository");
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
-    let worktree_root = workspace.join(".maco/worktrees/.maco-repository");
+    let worktree_root = workspace.join(".mars/worktrees/.mars-repository");
     let created = create_gc_worktree(
         &WorktreeManager::new(&repo_path),
         "prefixed-lane",
@@ -2958,7 +2958,7 @@ fn workspace_sweep_inspects_repository_and_group_with_maco_prefix() {
     assert_eq!(report.repository_inspected_count, 1);
     assert_eq!(report.repository_failure_count, 0);
     assert_eq!(report.repositories.len(), 1);
-    assert_eq!(report.repositories[0].group, ".maco-repository");
+    assert_eq!(report.repositories[0].group, ".mars-repository");
     assert_eq!(
         report.repositories[0].status,
         WorktreeSweepRepositoryStatus::Inspected
@@ -2988,7 +2988,7 @@ fn workspace_sweep_rejects_symlinked_metadata_root_before_outside_gc() {
         "outside-lane",
         &outside_worktree_root,
     );
-    symlink(&outside_metadata, workspace.join(".maco")).expect("link metadata root");
+    symlink(&outside_metadata, workspace.join(".mars")).expect("link metadata root");
 
     let error = sweep_workspace_worktrees(workspace_sweep_options(&workspace, true))
         .expect_err("symlinked metadata root must fail closed");
@@ -3021,7 +3021,7 @@ fn workspace_sweep_reports_symlinked_group_and_continues_valid_group() {
     WorktreeManager::init_repository(&valid_repo_path, "main").expect("init valid repo");
     let valid_repo = crate::git_repository::open(&valid_repo_path).expect("open valid repo");
     commit_readme(&valid_repo).expect("initial valid commit");
-    let worktrees_root = workspace.join(".maco/worktrees");
+    let worktrees_root = workspace.join(".mars/worktrees");
     let valid_group = worktrees_root.join("z-valid");
     let valid_lane = create_gc_worktree(
         &WorktreeManager::new(&valid_repo_path),
@@ -3077,9 +3077,9 @@ fn workspace_sweep_continues_after_typed_repository_open_failure() {
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
-    let valid_root = workspace.join(".maco/worktrees/valid_repo");
+    let valid_root = workspace.join(".mars/worktrees/valid_repo");
     let valid = create_gc_worktree(&WorktreeManager::new(&repo_path), "valid-lane", &valid_root);
-    let broken_lane = workspace.join(".maco/worktrees/broken/lane");
+    let broken_lane = workspace.join(".mars/worktrees/broken/lane");
     fs::create_dir_all(&broken_lane).expect("broken lane");
     fs::write(
         broken_lane.join(".git"),
@@ -3139,7 +3139,7 @@ fn workspace_sweep_passes_retention_and_keep_target_options_to_gc() {
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
-    let worktree_root = workspace.join(".maco/worktrees/retained_repo");
+    let worktree_root = workspace.join(".mars/worktrees/retained_repo");
     let old = create_gc_worktree(
         &WorktreeManager::new(&repo_path),
         "retention-old",
@@ -3194,7 +3194,7 @@ fn workspace_sweep_inherits_combined_active_claim_and_lease_protection() {
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
     let manager = WorktreeManager::new(&repo_path);
-    let worktree_root = workspace.join(".maco/worktrees/protected_repo");
+    let worktree_root = workspace.join(".mars/worktrees/protected_repo");
     let claimed = create_gc_worktree(&manager, "claimed-lane", &worktree_root);
     let leased = create_gc_worktree(&manager, "leased-lane", &worktree_root);
     SyncStore::open(&repo_path)
@@ -3234,7 +3234,7 @@ fn workspace_sweep_marks_gc_error_as_effectful_failure_without_clean_report() {
     WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
     commit_readme(&repo).expect("initial commit");
-    let orphan = workspace.join(".maco/worktrees/orphan_repo/plain-orphan");
+    let orphan = workspace.join(".mars/worktrees/orphan_repo/plain-orphan");
     fs::create_dir_all(&orphan).expect("orphan lane");
 
     let report = sweep_workspace_worktrees(workspace_sweep_options(&workspace, true))
@@ -3278,7 +3278,7 @@ fn gc_removes_finished_clean_worktree_and_keeps_branch() {
     assert_eq!(report.entries[0].reason, WorktreeGcReason::FinishedBranch);
     assert!(!created.path.exists());
     assert!(repo
-        .find_branch("maco/agent-finished", BranchType::Local)
+        .find_branch("mars/agent-finished", BranchType::Local)
         .is_ok());
 }
 
@@ -4047,7 +4047,7 @@ fn gc_targets_only_reclaims_untracked_lane_target_and_keeps_lane_branch_and_orph
     assert!(created.path.join("TASK.md").exists());
     assert!(orphan.exists());
     assert!(repo
-        .find_branch("maco/target-only-lane", BranchType::Local)
+        .find_branch("mars/target-only-lane", BranchType::Local)
         .is_ok());
     assert_eq!(manager.list().expect("retained lane"), vec![created]);
 }
@@ -5135,6 +5135,85 @@ fn gc_recovery_refuses_target_presence_and_identity_changes_before_liveness() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn pending_removal_resumes_with_exact_legacy_lock_reason() -> Result<()> {
+    let temp = TempDir::new()?;
+    let repo_path = temp.path().join("repo");
+    let worktree_root = temp.path().join("worktrees");
+    WorktreeManager::init_repository(&repo_path, "main")?;
+    let repo = crate::git_repository::open(&repo_path)?;
+    commit_readme(&repo)?;
+    let manager = WorktreeManager::new(&repo_path);
+    create_gc_worktree(&manager, "legacy-lock", &worktree_root);
+    let store = ManagedWorktreeRegistryStore::open(&repo)?;
+    let lock = store.lock()?;
+    let mut registry = store.load(&lock)?;
+    let (binding, worktree_quarantine, metadata_quarantine, _) =
+        prepare_remove_operation_for_test(&repo, &store, &lock, &mut registry);
+    let legacy_path = |path: &Path| -> Result<PathBuf> {
+        let suffix = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(".mars-remove-"))
+            .context("current removal quarantine name")?;
+        Ok(path.with_file_name(format!(".maco-remove-{suffix}")))
+    };
+    let operation = registry
+        .operations
+        .get_mut(&binding.name)
+        .context("prepared removal")?;
+    operation.worktree_quarantine_path = Some(legacy_path(&worktree_quarantine)?);
+    operation.metadata_quarantine_path = Some(legacy_path(&metadata_quarantine)?);
+    let operation = operation.clone();
+    store.save(&lock, &mut registry)?;
+
+    let worktree = repo.find_worktree(&binding.name)?;
+    for reason in [
+        None,
+        Some("MACO removal quarantine; child process must be stopped (manual)"),
+    ] {
+        worktree.lock(reason)?;
+        let lock_path = binding.metadata_dir.join("locked");
+        let lock_bytes = fs::read(&lock_path)?;
+        let error = recover_remove_operation_with_lease_using_target_liveness(
+            &repo,
+            &store,
+            &lock,
+            &mut registry,
+            operation.clone(),
+            None,
+            &|_| WorktreeTargetLiveness::Clear,
+        )
+        .expect_err("foreign lock must prevent removal");
+        assert!(
+            error.to_string().contains("locked by another owner"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&lock_path)?, lock_bytes);
+        assert!(binding.path.try_exists()?);
+        assert!(registry.operations.contains_key(&binding.name));
+        worktree.unlock()?;
+    }
+
+    worktree.lock(Some(
+        "MACO removal quarantine; child process must be stopped",
+    ))?;
+    recover_remove_operation_with_lease_using_target_liveness(
+        &repo,
+        &store,
+        &lock,
+        &mut registry,
+        operation,
+        None,
+        &|_| WorktreeTargetLiveness::Clear,
+    )?;
+    assert!(!binding.path.try_exists()?);
+    assert!(!binding.metadata_dir.try_exists()?);
+    assert!(!registry.operations.contains_key(&binding.name));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn clean_legacy_remove_refuses_until_explicit_force_reauthorization() {
     let temp = TempDir::new().expect("tempdir");
     let repo_path = temp.path().join("repo");
@@ -5576,7 +5655,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
     let staging = root
         .reserve_random_direct_child_directory("gap-stage")
         .expect("empty staging root");
-    repo.branch("maco/gap-abandoned", &commit, false)
+    repo.branch("mars/gap-abandoned", &commit, false)
         .expect("preexisting branch");
     let reservation_identity = reserved.identity().clone();
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("registry store");
@@ -5598,7 +5677,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
             staging_path: Some(staging.path().join(&name)),
             staged_path_identity: None,
             staged_metadata: None,
-            branch: "maco/gap-abandoned".to_string(),
+            branch: "mars/gap-abandoned".to_string(),
             base_oid: oid.to_string(),
             branch_preexisting_oid: Some(oid.to_string()),
             branch_ownership: ManagedBranchOwnership::Preexisting,
@@ -5644,7 +5723,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
     );
     assert!(staging.path().exists());
     assert_eq!(
-        local_branch_oid(&repo, "maco/gap-abandoned").expect("branch during held lease"),
+        local_branch_oid(&repo, "mars/gap-abandoned").expect("branch during held lease"),
         Some(oid)
     );
 
@@ -5657,7 +5736,7 @@ fn abandoned_prepared_create_recovers_after_lease_release() {
     assert!(!reserved.path().exists());
     assert!(!staging.path().exists());
     assert_eq!(
-        local_branch_oid(&repo, "maco/gap-abandoned").expect("preexisting branch after recovery"),
+        local_branch_oid(&repo, "mars/gap-abandoned").expect("preexisting branch after recovery"),
         Some(oid)
     );
 }
@@ -5704,7 +5783,7 @@ fn changed_operation_identity_refuses_publication_without_consuming_unrelated_st
             bystander.name = "gap-bystander".to_string();
             bystander.phase = ManagedWorktreeOperationPhase::CreateIntent;
             bystander.path = holder.root.join("gap-bystander");
-            bystander.branch = "maco/gap-bystander".to_string();
+            bystander.branch = "mars/gap-bystander".to_string();
             bystander.base_oid = "bystander-marker".to_string();
             bystander.prepared_path_identity = None;
             bystander.staging_root = None;
@@ -5847,7 +5926,7 @@ fn same_agent_create_refuses_other_root_while_create_lease_is_live() {
             let error = WorktreeManager::new(&repo_path)
                 .create_for_test(WorktreeCreateOptions {
                     agent_id: "gap-same".to_string(),
-                    branch: Some("maco/gap-same-other".to_string()),
+                    branch: Some("mars/gap-same-other".to_string()),
                     base: None,
                     worktree_root: Some(other_root.clone()),
                 })
@@ -5886,7 +5965,7 @@ fn same_agent_create_refuses_other_root_while_create_lease_is_live() {
         })
         .expect("original create completes after the colliding create is refused");
     assert_eq!(created.name, "gap-same");
-    assert_eq!(created.branch, "maco/gap-same");
+    assert_eq!(created.branch, "mars/gap-same");
     assert!(created.path.join("README.md").exists());
     assert!(!other_root.join("gap-same").exists());
 
@@ -5987,7 +6066,7 @@ fn remove_refuses_live_create_without_changing_prepared_identity() {
         })
         .expect("original create completes after refused removal");
     assert_eq!(created.name, "gap-remove");
-    assert_eq!(created.branch, "maco/gap-remove");
+    assert_eq!(created.branch, "mars/gap-remove");
     assert!(created.path.join("README.md").exists());
 
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("final registry store");
@@ -6008,9 +6087,9 @@ fn remove_refuses_live_create_without_changing_prepared_identity() {
 #[test]
 fn cross_process_create_lease_blocks_pending_recovery() {
     skip_without_containment!();
-    const CHILD_ENV: &str = "MACO_TEST_CREATE_LEASE_RECOVERY_CHILD";
-    const REPO_ENV: &str = "MACO_TEST_CREATE_LEASE_REPO";
-    const RECEIPT_ENV: &str = "MACO_TEST_CREATE_LEASE_RECEIPT";
+    const CHILD_ENV: &str = "MARS_TEST_CREATE_LEASE_RECOVERY_CHILD";
+    const REPO_ENV: &str = "MARS_TEST_CREATE_LEASE_REPO";
+    const RECEIPT_ENV: &str = "MARS_TEST_CREATE_LEASE_RECEIPT";
     const COMPLETED: &[u8] = b"cross-process create lease recovery left the operation intact\n";
 
     if std::env::var_os(CHILD_ENV).is_some() {
@@ -6048,7 +6127,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
             reservation_identity
         );
         assert_eq!(
-            local_branch_oid(&repo, "maco/gap-cross").expect("branch after cross-process recovery"),
+            local_branch_oid(&repo, "mars/gap-cross").expect("branch after cross-process recovery"),
             Some(
                 Oid::from_str(&before.owned_branch_oid.expect("owned branch oid"))
                     .expect("owned oid")
@@ -6085,7 +6164,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
     let staging = root
         .reserve_random_direct_child_directory("gap-cross-stage")
         .expect("empty staging root");
-    repo.branch("maco/gap-cross", &commit, false)
+    repo.branch("mars/gap-cross", &commit, false)
         .expect("owned branch");
     let reservation_identity = reserved.identity().clone();
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("registry store");
@@ -6107,10 +6186,10 @@ fn cross_process_create_lease_blocks_pending_recovery() {
             staging_path: Some(staging.path().join(&name)),
             staged_path_identity: None,
             staged_metadata: None,
-            branch: "maco/gap-cross".to_string(),
+            branch: "mars/gap-cross".to_string(),
             base_oid: oid.to_string(),
             branch_preexisting_oid: None,
-            branch_ownership: ManagedBranchOwnership::CreatedByMaco,
+            branch_ownership: ManagedBranchOwnership::CreatedByMars,
             owned_branch_oid: Some(oid.to_string()),
             binding: None,
             delete_branch: false,
@@ -6196,7 +6275,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
         reservation_identity
     );
     assert_eq!(
-        local_branch_oid(&repo, "maco/gap-cross").expect("branch after child"),
+        local_branch_oid(&repo, "mars/gap-cross").expect("branch after child"),
         Some(oid)
     );
     drop(lease);
@@ -6208,7 +6287,7 @@ fn cross_process_create_lease_blocks_pending_recovery() {
     assert!(recovered.records.is_empty());
     assert!(!reserved.path().exists());
     assert_eq!(
-        local_branch_oid(&repo, "maco/gap-cross").expect("owned branch cleaned after release"),
+        local_branch_oid(&repo, "mars/gap-cross").expect("owned branch cleaned after release"),
         None
     );
 }
@@ -6246,7 +6325,7 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
     let staging = root
         .reserve_random_direct_child_directory("life-create-stage")
         .expect("empty staging root");
-    repo.branch("maco/life-create", &commit, false)
+    repo.branch("mars/life-create", &commit, false)
         .expect("owned create branch");
     let reservation_identity = reserved.identity().clone();
     let store = ManagedWorktreeRegistryStore::open(&repo).expect("registry store");
@@ -6268,10 +6347,10 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
             staging_path: Some(staging.path().join(&create_name)),
             staged_path_identity: None,
             staged_metadata: None,
-            branch: "maco/life-create".to_string(),
+            branch: "mars/life-create".to_string(),
             base_oid: oid.to_string(),
             branch_preexisting_oid: None,
-            branch_ownership: ManagedBranchOwnership::CreatedByMaco,
+            branch_ownership: ManagedBranchOwnership::CreatedByMars,
             owned_branch_oid: Some(oid.to_string()),
             binding: None,
             delete_branch: false,
@@ -6370,7 +6449,7 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
         reservation_identity
     );
     assert_eq!(
-        local_branch_oid(&repo, "maco/life-create").expect("create branch while lease is held"),
+        local_branch_oid(&repo, "mars/life-create").expect("create branch while lease is held"),
         Some(oid)
     );
 
@@ -6401,7 +6480,7 @@ fn no_cleanliness_recovery_skips_busy_create_and_refuses_after_release() {
     );
     assert!(staging.path().exists());
     assert_eq!(
-        local_branch_oid(&repo, "maco/life-create").expect("create branch after refusal"),
+        local_branch_oid(&repo, "mars/life-create").expect("create branch after refusal"),
         Some(oid)
     );
 }
@@ -6418,9 +6497,9 @@ const GAP_PEER: &str = "gap-peer";
 #[cfg(target_os = "linux")]
 const GAP_BYSTANDER: &str = "gap-bystander";
 #[cfg(target_os = "linux")]
-const GAP_PEER_BRANCH: &str = "maco/gap-peer";
+const GAP_PEER_BRANCH: &str = "mars/gap-peer";
 #[cfg(target_os = "linux")]
-const GAP_BYSTANDER_BRANCH: &str = "maco/gap-bystander";
+const GAP_BYSTANDER_BRANCH: &str = "mars/gap-bystander";
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
@@ -6705,7 +6784,7 @@ fn public_create_allows_peer_progress_at_each_owned_cleanliness_gap() {
         assert!(registry.operations.is_empty(), "{kind:?} operations remain");
         let owner_binding = registry.records.get(GAP_OWNER).expect("owner record");
         assert_eq!(owner_binding.path, owner.path);
-        assert_eq!(owner_binding.branch, "maco/gap-owner");
+        assert_eq!(owner_binding.branch, "mars/gap-owner");
         assert!(!owner_binding.creation_lock_pending);
         assert_ne!(owner_binding.branch, peer_binding.branch);
         assert_eq!(registry.records.get(GAP_PEER), Some(&peer_binding));
@@ -7561,7 +7640,7 @@ fn guard_protocol_is_validated_public_read_only_metadata() -> Result<()> {
     fs::write(&pre_push, HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5)?;
     fs::set_permissions(&pre_push, fs::Permissions::from_mode(0o755))?;
     install_primary_worktree_guard(repository.workdir().context("primary")?)?;
-    let metadata = common.join("hooks/.maco-worktree-guard");
+    let metadata = common.join("hooks/.mars-worktree-guard");
     assert_eq!(
         public_worktree_guard_metadata(&common)?,
         Some(metadata.clone())
@@ -7632,7 +7711,7 @@ fn confined_linked_commits_keep_guard_protocol_readable_in_both_state_modes() ->
                     .with_visible_read_write_root(&common),
                 &linked,
             )?;
-            let metadata = common.join("hooks/.maco-worktree-guard");
+            let metadata = common.join("hooks/.mars-worktree-guard");
             assert!(profile.visible_read_only_roots().contains(&metadata));
             assert!(!profile
                 .hidden_roots()

@@ -499,7 +499,7 @@ enum ArtifactRunState {
 
 fn autopilot_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactRunState> {
     let run_dir = repo
-        .join(".maco")
+        .join(".mars")
         .join("autopilot")
         .join("runs")
         .join(run_id.as_str());
@@ -794,8 +794,8 @@ fn bounded_repository_dirty_paths(repo_path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn is_local_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
-        || path.starts_with(".maco-cache")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")
         || path.starts_with(".agents/storage")
@@ -852,7 +852,7 @@ fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 fn public_run_dir() -> PathBuf {
-    PathBuf::from(".maco").join("autopilot").join("runs")
+    PathBuf::from(".mars").join("autopilot").join("runs")
 }
 
 fn public_report_path(repo: &Path, path: &Path) -> Option<PathBuf> {
@@ -866,7 +866,7 @@ fn public_report_path(repo: &Path, path: &Path) -> Option<PathBuf> {
     if relative.as_os_str().is_empty() {
         return None;
     }
-    if relative.starts_with(".maco") || relative.starts_with(".agents") {
+    if relative.starts_with(".mars") || relative.starts_with(".agents") {
         return relative.file_name().map(PathBuf::from);
     }
     Some(relative)

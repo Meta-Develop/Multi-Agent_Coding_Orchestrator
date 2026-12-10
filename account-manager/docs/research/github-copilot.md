@@ -390,7 +390,7 @@ are not Observed models. Quota observe remains `[unknown]`.
 
 This section is the #409 evidence record for official Copilot CLI
 supported-model catalog pages. It does not replace §6. No adapter, Rust
-`observe_models`, `login.start`, `activate_account`, or MACO
+`observe_models`, `login.start`, `activate_account`, or MARS
 `role_models` change is implied. This update did not run a host probe,
 did not invoke `copilot`, and did not sign in. Official catalog prose is
 `[verified-docs]`. Nothing here is `[verified-local]`.
@@ -399,7 +399,7 @@ did not invoke `copilot`, and did not sign in. Official catalog prose is
 help` / `--model` strings, or the interactive `/model` picker as
 Observed models. Catalog ≠ Observed. Do not copy vendor table slugs
 into the Rust adapter as Observed models. Do not hard-code those slugs
-as MACO `role_models`. Account-specific availability stays
+as MARS `role_models`. Account-specific availability stays
 `[unknown]` until a signed-in host observation or a documented
 non-interactive models JSON exists. Inventing Observed models from
 these pages is out of scope.
@@ -664,7 +664,7 @@ prove that override.
 - **Catalog models are not Observed entitlement.** The official
   Supported models table and `copilot help` / `--model` strings are
   vendor catalog pages `[verified-docs]`. Do not copy those slugs into
-  the adapter as Observed models or into MACO `role_models`. Account
+  the adapter as Observed models or into MARS `role_models`. Account
   availability stays `[unknown]`. `/model --global` / `--repo` persist
   is interactive and is not a write-safe programmatic switch
   `[unknown]`.

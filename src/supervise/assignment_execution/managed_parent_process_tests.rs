@@ -567,7 +567,7 @@ pub(super) fn exercise(
                     })?;
                     let mut captured =
                         read_worker_report(Some(&bytes), Path::new("worker.json"))?.report;
-                    // MACO binds each reported command to its journal record (#1075);
+                    // MARS binds each reported command to its journal record (#1075);
                     // everything else reaches acceptance exactly as captured.
                     for (raw, accepted) in
                         captured.commands_run.iter_mut().zip(&report.commands_run)

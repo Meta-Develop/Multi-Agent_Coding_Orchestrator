@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/merge-preview-report-v2.schema.json",
-  "title": "MACO Merge Preview Report v2",
-  "description": "Current v2 contract for `maco merge preview --json`. It closes the complete report shape and binds the candidate, safety, and review intent preview to a nested version-2 freshness watermark.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/merge-preview-report-v2.schema.json",
+  "title": "MARS Merge Preview Report v2",
+  "description": "Current v2 contract for `mars merge preview --json`. It closes the complete report shape and binds the candidate, safety, and review intent preview to a nested version-2 freshness watermark.",
   "type": "object",
   "additionalProperties": false,
   "required": [

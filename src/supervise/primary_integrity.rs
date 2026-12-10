@@ -241,7 +241,7 @@ pub(super) fn primary_worktree_snapshot_sha256(
     runtime: SupervisorExecutionRuntime,
 ) -> Result<String> {
     let snapshot = primary_worktree_snapshot(repo_path, runtime)?;
-    let framed = format!("maco-primary-worktree-snapshot-v1\n{snapshot:?}");
+    let framed = format!("mars-primary-worktree-snapshot-v1\n{snapshot:?}");
     Ok(crate::artifacts::state_auth::sha256_hex(framed.as_bytes()))
 }
 

@@ -850,7 +850,7 @@ mod tests {
             .revalidate(&wrong_semantic_store, "worker", &command)
             .is_err());
         let mut worktree = fixture.worktree.clone();
-        worktree.branch = "maco/substituted".into();
+        worktree.branch = "mars/substituted".into();
         let wrong_record = AssignmentAttemptAuthority {
             worktree: &worktree,
             ..fixture.authority()

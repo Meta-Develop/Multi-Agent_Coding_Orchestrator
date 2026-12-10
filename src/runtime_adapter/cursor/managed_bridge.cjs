@@ -27,7 +27,7 @@ const WRITE_PROTO_MODULE = "../proto/dist/generated/agent/v1/write_exec_pb.js";
 const SHELL_PROTO_MODULE = "../proto/dist/generated/agent/v1/shell_exec_pb.js";
 const RESOURCE_POLICY_VERSION = 1;
 const SHARED_SERVICES_POLICY_VERSION = 1;
-const PROVIDERLESS_QUALIFICATION_MODEL = "maco-providerless-qualification";
+const PROVIDERLESS_QUALIFICATION_MODEL = "mars-providerless-qualification";
 const MANAGED_RESOURCE_SPECS = Object.freeze([
   Object.freeze({
     kind: "filesystemRead",
@@ -60,7 +60,7 @@ const MANAGED_RESOURCE_SPECS = Object.freeze([
     successTypeName: "agent.v1.ShellSuccess",
   }),
 ]);
-const OFFLINE_CHECK_COMMAND = "maco-offline-check assigned-paths-changed-only-utf8";
+const OFFLINE_CHECK_COMMAND = "mars-offline-check assigned-paths-changed-only-utf8";
 const KNOWN_RAW_CASES = new Set([
   "interactionUpdate",
   "interactionQuery",
@@ -1431,7 +1431,7 @@ function patchAgentClientFactory(webpackRequire, parent, state, operation) {
     if (typeof AgentClient !== "function" || typeof AgentClient.prototype?.run !== "function") {
       refuse("CURSOR_AGENT_CLIENT_SHAPE_MISMATCH", "pinned PW client class shape drifted");
     }
-    if (AgentClient.prototype.run.__macoCursorBridge === true) {
+    if (AgentClient.prototype.run.__marsCursorBridge === true) {
       refuse("CURSOR_AGENT_CLIENT_ALREADY_PATCHED", "PW client was patched before bridge admission");
     }
     const originalRun = AgentClient.prototype.run;
@@ -1479,7 +1479,7 @@ function patchAgentClientFactory(webpackRequire, parent, state, operation) {
         }
       }
     }
-    Object.defineProperty(guardedRun, "__macoCursorBridge", { value: true });
+    Object.defineProperty(guardedRun, "__marsCursorBridge", { value: true });
     AgentClient.prototype.run = guardedRun;
     state.agentFactoryPatched = true;
   };
@@ -1666,7 +1666,7 @@ function installBridge({
     const write = await executorByKind.get("filesystemWrite").execute(
       { signal: operation.signal },
       argumentFor(writeSpec, { path: request.path, fileText: request.text }),
-      { execId: "maco-providerless-write" },
+      { execId: "mars-providerless-write" },
     );
     const check = await executorByKind.get("offlineCheck").execute(
       { signal: operation.signal },
@@ -1674,7 +1674,7 @@ function installBridge({
         command: OFFLINE_CHECK_COMMAND,
         workingDirectory: request.workingDirectory,
       }),
-      { execId: "maco-providerless-check" },
+      { execId: "mars-providerless-check" },
     );
     return Object.freeze({
       providerlessQualification: true,

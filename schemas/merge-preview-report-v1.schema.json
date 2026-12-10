@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/merge-preview-report-v1.schema.json",
-  "title": "MACO Merge Preview Report v1",
-  "description": "Contract for `maco merge preview --json`. The version is carried by this schema identity; the runtime report has no version member.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/merge-preview-report-v1.schema.json",
+  "title": "MARS Merge Preview Report v1",
+  "description": "Contract for `mars merge preview --json`. The version is carried by this schema identity; the runtime report has no version member.",
   "type": "object",
   "additionalProperties": false,
   "required": [

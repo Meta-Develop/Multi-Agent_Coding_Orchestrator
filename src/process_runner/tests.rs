@@ -78,7 +78,7 @@ fn program_visibility_sandbox(workspace_root: &Path) -> ResolvedSystemdSandbox {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_program_visibility_rejects_private_tmp_and_hidden_roots() {
-    let mut sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+    let mut sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
     sandbox.hidden_roots = vec![PathBuf::from("/srv/private")];
     for program in [
         Path::new("/tmp/target/debug/probe"),
@@ -99,7 +99,7 @@ fn sandbox_program_visibility_rejects_private_tmp_and_hidden_roots() {
     }
 
     assert!(sandbox
-        .validate_program_visibility(Path::new("/opt/maco/bin/probe"))
+        .validate_program_visibility(Path::new("/opt/mars/bin/probe"))
         .is_ok());
     assert!(sandbox
         .validate_program_visibility(Path::new("/tmp-adjacent/bin/probe"))
@@ -111,7 +111,7 @@ fn sandbox_program_visibility_rejects_private_tmp_and_hidden_roots() {
 fn sandbox_program_visibility_requires_explicit_protected_home_binding() {
     for root in ["/home/user", "/root", "/run/user/1000"] {
         let program = Path::new(root).join("custom-bin/grok");
-        let mut sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+        let mut sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
         let error = sandbox.validate_program_visibility(&program).unwrap_err();
         let (failure, started) = environment_failure_from_source(&error).unwrap();
         assert!(!started);
@@ -126,7 +126,7 @@ fn sandbox_program_visibility_requires_explicit_protected_home_binding() {
             .push(program.parent().unwrap().to_path_buf());
         assert!(sandbox.validate_program_visibility(&program).is_err());
     }
-    let sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+    let sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
     for adjacent in [
         "/home-adjacent/grok",
         "/root-adjacent/grok",
@@ -152,7 +152,7 @@ fn external_grok_home_program_exact_bind_starts_without_exposing_siblings() {
         "test requires HOME under a ProtectHome-covered root"
     );
     let temp = tempfile::Builder::new()
-        .prefix("maco-grok-program-")
+        .prefix("mars-grok-program-")
         .tempdir_in(home)
         .unwrap();
     let workspace = temp.path().join("worktree");
@@ -259,7 +259,7 @@ fn sandbox_program_visibility_accepts_explicit_private_tmp_bindings() {
         .validate_program_visibility(workspace_program)
         .is_ok());
 
-    sandbox.workspace_root = PathBuf::from("/opt/maco/workspace");
+    sandbox.workspace_root = PathBuf::from("/opt/mars/workspace");
     sandbox.current_dir = sandbox.workspace_root.clone();
     let read_only_root_program = Path::new("/tmp/read-only-tools/bin/probe");
     sandbox
@@ -314,11 +314,11 @@ fn sandbox_program_visibility_checks_invocation_and_canonical_symlink_paths() {
     use std::os::unix::{fs::symlink, fs::PermissionsExt};
 
     let private_tmp = tempfile::Builder::new()
-        .prefix("maco-private-tmp-link-")
+        .prefix("mars-private-tmp-link-")
         .tempdir_in("/tmp")
         .expect("private tmp symlink directory");
     let visible_target_root = tempfile::Builder::new()
-        .prefix("maco-visible-target-")
+        .prefix("mars-visible-target-")
         .tempdir_in("/dev/shm")
         .expect("visible target directory");
     let visible_target = visible_target_root.path().join("probe");
@@ -338,12 +338,12 @@ fn sandbox_program_visibility_checks_invocation_and_canonical_symlink_paths() {
         .expect("resolve hidden invocation and target");
     assert_eq!(paths.first(), Some(&hidden_invocation));
     assert_eq!(paths.get(1), Some(&visible_target));
-    let sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+    let sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
     assert!(sandbox.validate_program_visibility(&paths[0]).is_err());
     assert!(sandbox.validate_program_visibility(&paths[1]).is_ok());
 
     let hidden_target_root = tempfile::Builder::new()
-        .prefix("maco-hidden-target-")
+        .prefix("mars-hidden-target-")
         .tempdir_in("/var/tmp")
         .expect("hidden target directory");
     let hidden_target = hidden_target_root.path().join("probe");
@@ -351,7 +351,7 @@ fn sandbox_program_visibility_checks_invocation_and_canonical_symlink_paths() {
     fs::set_permissions(&hidden_target, fs::Permissions::from_mode(0o755))
         .expect("hidden target permissions");
     let visible_invocation_root = tempfile::Builder::new()
-        .prefix("maco-visible-link-")
+        .prefix("mars-visible-link-")
         .tempdir_in("/dev/shm")
         .expect("visible symlink directory");
     let visible_invocation = visible_invocation_root.path().join("probe");
@@ -375,7 +375,7 @@ fn sandbox_program_visibility_checks_invocation_and_canonical_symlink_paths() {
 fn systemd_namespace_exit_classifier_is_typed_and_corroboration_aware() {
     use std::os::unix::process::ExitStatusExt;
 
-    let program = Path::new("/tmp/maco-target/debug/probe");
+    let program = Path::new("/tmp/mars-target/debug/probe");
     let corroborated = classify_systemd_namespace_failure(
         ExitStatus::from_raw(226 << 8),
         "Failed at step NAMESPACE spawning child",
@@ -443,8 +443,8 @@ fn systemd_namespace_exit_classifier_is_typed_and_corroboration_aware() {
 #[cfg(target_os = "linux")]
 #[test]
 fn sandbox_environment_failure_message_names_cause_and_program_path() {
-    let program = Path::new("/tmp/maco-target/debug/probe");
-    let sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+    let program = Path::new("/tmp/mars-target/debug/probe");
+    let sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
     let source = sandbox
         .validate_program_visibility(program)
         .expect_err("PrivateTmp-hidden program must fail preflight");
@@ -492,7 +492,7 @@ fn missing_delegated_user_manager_is_a_typed_pre_spawn_environment_failure() {
 fn delegated_user_manager_cgroup_detection_remains_exact() {
     assert_eq!(
         delegated_systemd_user_manager_cgroup(
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/maco.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/mars.scope\n",
         )
         .expect("delegated user manager"),
         PathBuf::from("/user.slice/user-1000.slice/user@1000.service")
@@ -568,14 +568,14 @@ fn slice_oom_kill_increase_is_reported_for_a_failed_unit() {
 
     let message = oom_kill_failure_message(
         "worker",
-        "maco-process-1-2.service",
+        "mars-process-1-2.service",
         Path::new("/sys/fs/cgroup/app.slice"),
         Some(33),
         Some(34),
     )
     .expect("an increased oom_kill counter is reported");
     assert!(message.contains("killed by the OOM killer"), "{message}");
-    assert!(message.contains("maco-process-1-2.service"), "{message}");
+    assert!(message.contains("mars-process-1-2.service"), "{message}");
     assert!(message.contains("from 33 to 34"), "{message}");
     for (before, after) in [(Some(34), Some(34)), (None, Some(34)), (Some(33), None)] {
         assert_eq!(
@@ -1213,7 +1213,7 @@ fn test_containment_slot_limit_constrains_real_permit_acquisition() {
     assert!(
         !runtime_root
             .path()
-            .join(format!("maco-process-runner-slot-{}.lock", test_slot_limit))
+            .join(format!("mars-process-runner-slot-{}.lock", test_slot_limit))
             .exists(),
         "real acquisition path must not probe a host-derived slot beyond the test limit"
     );
@@ -1415,7 +1415,7 @@ fn external_grok_network_properties_require_unix_without_netlink() {
 fn external_grok_profile_projects_exact_systemd_properties() {
     let temp = tempfile::tempdir_in("/tmp").expect("PrivateTmp fixture");
     let workspace = temp.path().join("worktree");
-    let read_only_root = workspace.join(".maco");
+    let read_only_root = workspace.join(".mars");
     let prompt = temp.path().join("prompt.md");
     let auth = temp.path().join("auth.json");
     let read_write_root = workspace.join(".agents/docs");
@@ -1590,7 +1590,7 @@ fn existing_hidden_root_under_home_is_optional_because_protect_home_masks_it_fir
     // Model the real post-OAuth host state without requiring this unit test to mutate /home.
     assert!(hidden_root_mask_is_optional(&hidden_root, true));
 
-    let mut sandbox = program_visibility_sandbox(Path::new("/opt/maco/workspace"));
+    let mut sandbox = program_visibility_sandbox(Path::new("/opt/mars/workspace"));
     sandbox.kind = SideEffectConfinementProfileKind::ExternalGrok;
     sandbox.hidden_roots.push(hidden_root.clone());
     sandbox.mount_checks.push(SandboxMountCheck {
@@ -1609,7 +1609,7 @@ fn existing_hidden_root_under_home_is_optional_because_protect_home_masks_it_fir
     assert!(hidden_check.optional);
 
     let mut command = Command::new("systemd-run");
-    apply_systemd_sandbox_properties(&mut command, &sandbox, Path::new("/run/maco-test-runtime"));
+    apply_systemd_sandbox_properties(&mut command, &sandbox, Path::new("/run/mars-test-runtime"));
     assert!(command.get_args().any(|argument| {
         argument == systemd_path_property("InaccessiblePaths=", &hidden_root, true)
     }));
@@ -1647,7 +1647,7 @@ fn existing_hidden_root_under_private_tmp_is_optional_and_still_masked() {
         .iter()
         .any(|identity| identity.path == present));
     let mut command = Command::new("systemd-run");
-    apply_systemd_sandbox_properties(&mut command, &sandbox, Path::new("/run/maco-test-runtime"));
+    apply_systemd_sandbox_properties(&mut command, &sandbox, Path::new("/run/mars-test-runtime"));
     assert!(command.get_args().any(|argument| {
         argument == systemd_path_property("InaccessiblePaths=", &present, true)
     }));
@@ -1657,8 +1657,8 @@ fn existing_hidden_root_under_private_tmp_is_optional_and_still_masked() {
 #[test]
 fn existing_hidden_roots_outside_private_mounts_remain_required() {
     for path in [
-        "/srv/maco/secrets",
-        "/opt/maco/private",
+        "/srv/mars/secrets",
+        "/opt/mars/private",
         "/tmp-other",
         "/var/tmp-other",
     ] {
@@ -1711,7 +1711,7 @@ fn absent_hidden_roots_are_optional_and_remain_masked_if_created() {
     apply_systemd_sandbox_properties(
         &mut command,
         &sandbox,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     let arguments = command
         .get_args()
@@ -1764,7 +1764,7 @@ fn grok_profile_accepts_private_ambient_home_without_relaxing_visible_roots() {
 fn external_grok_profile_resolves_only_declared_managed_paths() {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("worktree");
-    let read_only_root = workspace.join(".maco");
+    let read_only_root = workspace.join(".mars");
     let read_only_file = workspace.join(".git");
     let read_write_root = workspace.join(".agents/docs");
     let read_write_file = workspace.join("AGENTS.md");
@@ -1982,8 +1982,8 @@ fn external_grok_read_only_file_capability_rejects_writable_descriptor() {
 fn external_codex_writable_workspace_resolves_nested_read_only_controls() {
     let temp = tempfile::tempdir().expect("tempdir");
     let workspace = temp.path().join("worktree");
-    let control_root = workspace.join(".maco");
-    let cache_root = workspace.join(".maco-cache");
+    let control_root = workspace.join(".mars");
+    let cache_root = workspace.join(".mars-cache");
     let control_file = workspace.join(".git");
     let policy_root = workspace.join(".agents");
     let exception_root = policy_root.join("docs");
@@ -2109,8 +2109,8 @@ fn external_codex_writable_workspace_resolves_nested_read_only_controls() {
 #[cfg(target_os = "linux")]
 #[test]
 fn staged_codex_home_replaces_runtime_directory_codex_home_in_environment() {
-    let runtime_dir = Path::new("/run/user/1000/maco-process-1-1");
-    let staged_home = Path::new("/run/user/1000/.maco-external-output-1-1/codex-home");
+    let runtime_dir = Path::new("/run/user/1000/mars-process-1-1");
+    let staged_home = Path::new("/run/user/1000/.mars-external-output-1-1/codex-home");
     let spec = ProcessSpec::direct(
         "staged Codex home",
         PathBuf::from("/bin/true"),
@@ -2253,7 +2253,7 @@ fn external_codex_rejects_writable_aliases_to_every_protected_file_class() {
         let git_marker = workspace.join(".git");
         let policy_root = workspace.join(".agents");
         let policy_file = policy_root.join("policy.md");
-        let permanent_root = workspace.join(".maco");
+        let permanent_root = workspace.join(".mars");
         let permanent_file = permanent_root.join("state");
         let incoming = temp.path().join("incoming");
         create_linked_git_fixture(temp.path(), &workspace);
@@ -2522,7 +2522,7 @@ fn sandbox_scan_preserves_resolving_sibling_symlink_checks() {
 #[test]
 fn sandbox_scan_skips_child_entries_that_vanish_but_keeps_root_and_other_errors_closed() {
     let temp = tempfile::Builder::new()
-        .prefix("maco-t")
+        .prefix("mars-t")
         .tempdir_in("/tmp")
         .expect("tempdir");
     let root = temp.path().join("agents");
@@ -2745,7 +2745,7 @@ fn exact_writable_file_capability_carves_read_only_parent_from_writable_artifact
     apply_systemd_sandbox_properties(
         &mut command,
         &sandbox,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     let arguments = command
         .get_args()
@@ -2765,9 +2765,9 @@ fn exact_writable_file_capability_carves_read_only_parent_from_writable_artifact
 fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritable() {
     use std::os::unix::fs::PermissionsExt;
 
-    const CHILD_ENV: &str = "MACO_TEST_NESTED_CODEX_JOURNAL_CHILD";
-    const JOURNAL_ENV: &str = "MACO_TEST_NESTED_CODEX_JOURNAL_PATH";
-    const JOURNAL_PARENT_ENV: &str = "MACO_TEST_NESTED_CODEX_JOURNAL_PARENT";
+    const CHILD_ENV: &str = "MARS_TEST_NESTED_CODEX_JOURNAL_CHILD";
+    const JOURNAL_ENV: &str = "MARS_TEST_NESTED_CODEX_JOURNAL_PATH";
+    const JOURNAL_PARENT_ENV: &str = "MARS_TEST_NESTED_CODEX_JOURNAL_PARENT";
     const TEST_NAME: &str = "process_runner::tests::nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritable";
 
     if env::var_os(CHILD_ENV).is_some() {
@@ -2837,20 +2837,20 @@ fn nested_codex_profile_appends_exact_journal_while_outer_keeps_parent_nonwritab
     .expect("trusted Codex executable");
     let test_binary = env::current_exe().expect("current test executable");
     let filesystem_permissions = format!(
-        "permissions.maco_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},{}=\"write\",{}=\"read\"}}",
+        "permissions.mars_external_codex.filesystem={{\":minimal\"=\"read\",\":workspace_roots\"={{\".\"=\"write\"}},{}=\"write\",{}=\"read\"}}",
         toml_test_string(&journal_parent),
         toml_test_string(&test_binary)
     );
     let argv = vec![
         OsString::from("-c"),
-        OsString::from("default_permissions=\"maco_external_codex\""),
+        OsString::from("default_permissions=\"mars_external_codex\""),
         OsString::from("-c"),
-        OsString::from("permissions.maco_external_codex.network={enabled=false}"),
+        OsString::from("permissions.mars_external_codex.network={enabled=false}"),
         OsString::from("-c"),
         OsString::from(filesystem_permissions),
         OsString::from("sandbox"),
         OsString::from("-P"),
-        OsString::from("maco_external_codex"),
+        OsString::from("mars_external_codex"),
         OsString::from("-C"),
         workspace.as_os_str().to_os_string(),
         OsString::from("--"),
@@ -2908,18 +2908,18 @@ fn toml_test_string(path: &Path) -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
-    const CHILD_ENV: &str = "MACO_TEST_EXTERNAL_CODEX_WRITE_BOUNDARY_CHILD";
-    const ASSIGNED_PATH_ENV: &str = "MACO_TEST_EXTERNAL_CODEX_ASSIGNED_PATH";
-    const REPORT_PATH_ENV: &str = "MACO_TEST_EXTERNAL_CODEX_REPORT_PATH";
+    const CHILD_ENV: &str = "MARS_TEST_EXTERNAL_CODEX_WRITE_BOUNDARY_CHILD";
+    const ASSIGNED_PATH_ENV: &str = "MARS_TEST_EXTERNAL_CODEX_ASSIGNED_PATH";
+    const REPORT_PATH_ENV: &str = "MARS_TEST_EXTERNAL_CODEX_REPORT_PATH";
     const PROTECTED_PATH_ENVS: &[&str] = &[
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_0",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_1",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_2",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_3",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_4",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_5",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_6",
-        "MACO_TEST_EXTERNAL_CODEX_PROTECTED_7",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_0",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_1",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_2",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_3",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_4",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_5",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_6",
+        "MARS_TEST_EXTERNAL_CODEX_PROTECTED_7",
     ];
 
     if env::var_os(CHILD_ENV).is_some() {
@@ -2957,8 +2957,8 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
     let primary_git = primary.join(".git");
     let common_state = primary_git.join("maco/state");
     let workspace = temp.path().join("worktree");
-    let permanent_control = workspace.join(".maco/control");
-    let cache_control = workspace.join(".maco-cache/state");
+    let permanent_control = workspace.join(".mars/control");
+    let cache_control = workspace.join(".mars-cache/state");
     let codex_control = workspace.join(".codex/state");
     let policy_control = workspace.join(".agents/policy.md");
     let git_marker = workspace.join(".git");
@@ -2968,15 +2968,15 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
     let report = incoming.join("report.txt");
     create_linked_git_fixture(temp.path(), &workspace);
     fs::create_dir_all(&common_state).expect("common claim state");
-    fs::create_dir_all(workspace.join(".maco")).expect("MACO control root");
-    fs::create_dir_all(workspace.join(".maco-cache")).expect("MACO cache root");
+    fs::create_dir_all(workspace.join(".mars")).expect("MARS control root");
+    fs::create_dir_all(workspace.join(".mars-cache")).expect("MARS cache root");
     fs::create_dir_all(workspace.join(".codex")).expect("Codex control root");
     fs::create_dir_all(workspace.join(".agents")).expect("policy control root");
     fs::create_dir_all(workspace.join("src")).expect("assigned source root");
     fs::create_dir(&incoming).expect("incoming report root");
     let primary_config = fs::read(primary_git.join("config")).expect("primary config");
     fs::write(common_state.join("claims.json"), "common-state\n").expect("common state");
-    fs::write(&permanent_control, "MACO control\n").expect("MACO control");
+    fs::write(&permanent_control, "MARS control\n").expect("MARS control");
     fs::write(&cache_control, "cache control\n").expect("cache control");
     fs::write(&codex_control, "Codex control\n").expect("Codex control");
     fs::write(&policy_control, "policy control\n").expect("policy control");
@@ -3005,8 +3005,8 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
     environment.insert(REPORT_PATH_ENV.to_string(), report.display().to_string());
     let profile = ExternalCodexProfile::read_write(&workspace)
         .with_visible_read_only_file(&test_binary)
-        .with_visible_read_only_root(workspace.join(".maco"))
-        .with_visible_read_only_root(workspace.join(".maco-cache"))
+        .with_visible_read_only_root(workspace.join(".mars"))
+        .with_visible_read_only_root(workspace.join(".mars-cache"))
         .with_visible_read_only_root(workspace.join(".codex"))
         .with_visible_read_only_root(workspace.join(".agents"))
         .with_visible_read_only_file(&git_marker)
@@ -3054,7 +3054,7 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
         "common-state\n"
     );
     for (path, expected) in [
-        (&permanent_control, "MACO control\n"),
+        (&permanent_control, "MARS control\n"),
         (&cache_control, "cache control\n"),
         (&codex_control, "Codex control\n"),
         (&policy_control, "policy control\n"),
@@ -3088,12 +3088,12 @@ fn external_codex_outer_sandbox_enforces_control_and_report_write_boundaries() {
 fn external_grok_unix_stream_initialization_preserves_codex_and_write_boundaries() {
     use std::os::unix::net::UnixStream;
 
-    const MODE_FILE: &str = ".maco-external-grok-unix-stream-mode";
+    const MODE_FILE: &str = ".mars-external-grok-unix-stream-mode";
     const MARKER_FILE: &str = "initialized.txt";
     const PROTECTED_FILE: &str = "outside-worktree.txt";
 
     // The strict guardian starts from `env -i`; keep this nested test independent of screened
-    // `MACO_TEST_*` propagation by carrying its mode in the already-confined managed worktree.
+    // `MARS_TEST_*` propagation by carrying its mode in the already-confined managed worktree.
     let current_dir = env::current_dir().expect("current test directory");
     let mode_file = current_dir.join(MODE_FILE);
     if mode_file.is_file() {
@@ -3286,7 +3286,7 @@ fn assert_projected_home_hardlink_resolution(home: &Path) -> io::Result<()> {
 
     let workspace = home.join("repo");
     let _repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
-    let registry = home.join(".maco-repository-state-registrations-v1");
+    let registry = home.join(crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME);
     assert!(!registry.exists());
     let ordinary = workspace.join("ordinary");
     let ordinary_alias = workspace.join("ordinary-alias");
@@ -3361,7 +3361,7 @@ fn isolated_host_view_resolves_projected_home_with_hidden_absent_registry() -> i
     let workspace = home.join("projects/repo");
     fs::create_dir_all(&workspace)?;
     let _repository = git2::Repository::init(&workspace).map_err(io::Error::other)?;
-    let registry = home.join(".maco-repository-state-registrations-v1");
+    let registry = home.join(crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME);
     assert!(!registry.exists());
 
     let profile = StrictOfflineWorkspaceProfile::read_only(&workspace)
@@ -3431,7 +3431,7 @@ fn isolated_host_view_resolves_projected_home_with_hidden_absent_registry() -> i
 fn projected_home_hardlinks_resolve_with_separately_mounted_repository() -> io::Result<()> {
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
-    const CHILD_HOME: &str = "MACO_TEST_PROJECTED_HOME_MOUNT";
+    const CHILD_HOME: &str = "MARS_TEST_PROJECTED_HOME_MOUNT";
     if let Some(home) = env::var_os(CHILD_HOME) {
         // Only the re-executed test child enters this branch, in its own user
         // and private mount namespaces. The parent owns fixture cleanup.
@@ -3510,7 +3510,7 @@ fn projected_home_scaffolding_preserves_host_mount_authority_checks() -> io::Res
             }
             sandbox.git_metadata_projections = git_metadata_projection::prepare(
                 &workspace,
-                &[home.join(".maco-repository-state-registrations-v1")],
+                &[home.join(crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME)],
                 &mut sandbox.visible_read_only_roots,
                 &mut sandbox.visible_read_only_files,
                 &mut sandbox.visible_read_write_roots,
@@ -3612,7 +3612,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
     let policy_root = workspace.join(".agents");
     let protected_file = workspace.join(".git");
     let exception = policy_root.join("docs/worker.md");
-    let incoming = PathBuf::from("/run/maco/incoming");
+    let incoming = PathBuf::from("/run/mars/incoming");
     let sandbox = ResolvedSystemdSandbox {
         git_metadata_projections: Vec::new(),
         writable_private_git_projections: Vec::new(),
@@ -3649,7 +3649,7 @@ fn same_filesystem_mount_identity_rejects_rw_aliases_and_nested_conflicts() {
 
     let mut artifact_alias = base.to_vec();
     artifact_alias.extend_from_slice(
-        b"12 10 8:1 /repo/worktree/.agents /run/maco/incoming rw - ext4 /dev/root rw\n",
+        b"12 10 8:1 /repo/worktree/.agents /run/mars/incoming rw - ext4 /dev/root rw\n",
     );
     let artifact_mountinfo =
         parse_sandbox_mountinfo(&artifact_alias).expect("artifact alias mountinfo");
@@ -3685,7 +3685,7 @@ fn ordinary_external_codex_exact_path_properties_reject_drift() {
         workspace_root: PathBuf::from("/worktree"),
         current_dir: PathBuf::from("/worktree"),
         workspace_access: WorkspaceAccess::ReadWrite,
-        visible_read_only_roots: vec![PathBuf::from("/worktree/.maco")],
+        visible_read_only_roots: vec![PathBuf::from("/worktree/.mars")],
         visible_read_only_files: vec![PathBuf::from("/worktree/.git")],
         visible_read_write_roots: vec![PathBuf::from("/worktree/.agents/docs")],
         visible_read_write_files: vec![PathBuf::from("/worktree/AGENTS.md")],
@@ -3699,7 +3699,7 @@ fn ordinary_external_codex_exact_path_properties_reject_drift() {
         path_identities: Vec::new(),
         mount_checks: Vec::new(),
     };
-    let runtime = Path::new("/run/user/1000/maco-process");
+    let runtime = Path::new("/run/user/1000/mars-process");
     let mut inaccessible = BTreeSet::from([PathBuf::from("/primary")]);
     inaccessible.extend(known_sensitive_socket_paths());
     let exact = BTreeMap::from([
@@ -3709,20 +3709,20 @@ fn ordinary_external_codex_exact_path_properties_reject_drift() {
         ),
         (
             "ReadOnlyPaths".to_string(),
-            "/worktree/.git /worktree/.maco".to_string(),
+            "/worktree/.git /worktree/.mars".to_string(),
         ),
         (
             "BindReadOnlyPaths".to_string(),
-            "/worktree/.maco /worktree/.git".to_string(),
+            "/worktree/.mars /worktree/.git".to_string(),
         ),
         (
             "ReadWritePaths".to_string(),
-            "/worktree /worktree/.agents/docs /worktree/AGENTS.md /run/user/1000/maco-process"
+            "/worktree /worktree/.agents/docs /worktree/AGENTS.md /run/user/1000/mars-process"
                 .to_string(),
         ),
         (
             "BindPaths".to_string(),
-            "/run/user/1000/maco-process /worktree /worktree/.agents/docs /worktree/AGENTS.md"
+            "/run/user/1000/mars-process /worktree /worktree/.agents/docs /worktree/AGENTS.md"
                 .to_string(),
         ),
     ]);
@@ -3878,9 +3878,9 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
         stat_program: PathBuf::from("/usr/bin/stat"),
         findmnt_program: PathBuf::from("/usr/bin/findmnt"),
         helper_search_path,
-        name: "maco-cursor-helper-command-fixture.service".to_string(),
-        cgroup_membership: "/maco-cursor-helper-command-fixture".to_string(),
-        cgroup_path: PathBuf::from("/sys/fs/cgroup/maco-cursor-helper-command-fixture"),
+        name: "mars-cursor-helper-command-fixture.service".to_string(),
+        cgroup_membership: "/mars-cursor-helper-command-fixture".to_string(),
+        cgroup_path: PathBuf::from("/sys/fs/cgroup/mars-cursor-helper-command-fixture"),
         runtime_dir: runtime.to_path_buf(),
         client_runtime: runtime
             .parent()
@@ -4083,7 +4083,7 @@ fn systemd_start_gate_timeout_preserves_bounded_redacted_diagnostics_before_clea
     fs::write(&unit.fifo_waiting_path, b"").unwrap();
     fs::write(&unit.waiting_path, b"").unwrap();
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "printf '%s\\n' 'maco containment guardian: could not inspect sandbox mount: /private/credential-path' 'untrusted argv=SECRET env=SECRET' >&2; printf .; read -r token"])
+        .args(["-c", "printf '%s\\n' 'mars containment guardian: could not inspect sandbox mount: /private/credential-path' 'untrusted argv=SECRET env=SECRET' >&2; printf .; read -r token"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4122,7 +4122,7 @@ fn systemd_start_gate_timeout_preserves_bounded_redacted_diagnostics_before_clea
     }
     assert!(message.contains("operation_remaining_ms=0"), "{message}");
     assert!(
-        message.contains("maco containment guardian: could not inspect sandbox mount"),
+        message.contains("mars containment guardian: could not inspect sandbox mount"),
         "{message}"
     );
     assert!(
@@ -4211,7 +4211,7 @@ fn cursor_offline_uds_build_command_pins_helpers_and_refuses_host_fallback() {
     assert_eq!(args[boundary + 5], OsStr::new(SYSTEMD_GUARDIAN_SCRIPT));
     let guardian = args
         .iter()
-        .position(|arg| *arg == OsStr::new("maco-containment-guardian"))
+        .position(|arg| *arg == OsStr::new("mars-containment-guardian"))
         .unwrap();
     assert_eq!(args[guardian + 9], unit.sleep_program.as_os_str());
     assert_eq!(args[guardian + 11], unit.stat_program.as_os_str());
@@ -4466,7 +4466,7 @@ fn isolated_root_guardian_parses_one_unshadowed_row_and_refuses_malformed_or_uns
     let temp = tempfile::tempdir().unwrap();
     let unit = systemd_unit_fixture(temp.path(), None);
     let mut child = Command::new("/bin/sh")
-        .args(["-c", "printf '%s\\n' 'maco containment guardian root: results=2 shape=valid fstype=tmpfs kernel_type=1021994 ro=true' 'maco containment guardian root: results=1 shape=valid fstype=PRIVATE_TYPE kernel_type=PRIVATE_MAGIC ro=true' 'maco containment guardian: isolated root kernel type did not match tmpfs' >&2; printf .; read -r token"])
+        .args(["-c", "printf '%s\\n' 'mars containment guardian root: results=2 shape=valid fstype=tmpfs kernel_type=1021994 ro=true' 'mars containment guardian root: results=1 shape=valid fstype=PRIVATE_TYPE kernel_type=PRIVATE_MAGIC ro=true' 'mars containment guardian: isolated root kernel type did not match tmpfs' >&2; printf .; read -r token"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     child
         .stdout
@@ -4534,8 +4534,8 @@ fn ordinary_mount_options_writer_refuses_multiline_and_access_drift() {
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(
-                stderr == "maco containment guardian: sandbox mount options were not one well-formed row\n"
-                    || stderr == "maco containment guardian: sandbox mount options did not match the declared access\n"
+                stderr == "mars containment guardian: sandbox mount options were not one well-formed row\n"
+                    || stderr == "mars containment guardian: sandbox mount options did not match the declared access\n"
             );
             assert!(!stderr.contains("PRIVATE_OPTIONS"));
         }
@@ -4557,11 +4557,11 @@ fn isolated_runtime_helper_prefers_nix_store_over_ubuntu_host_helper() {
     assert!(isolated.starts_with("/nix/store"));
     assert!(canonical_isolated.starts_with("/nix/store"));
     let smoke = Command::new(&isolated)
-        .args(["-i", "MACO_ISOLATED_ENV_SMOKE=present"])
+        .args(["-i", "MARS_ISOLATED_ENV_SMOKE=present"])
         .output()
         .expect("execute selected Nix env alias");
     assert!(smoke.status.success());
-    assert_eq!(smoke.stdout, b"MACO_ISOLATED_ENV_SMOKE=present\n");
+    assert_eq!(smoke.stdout, b"MARS_ISOLATED_ENV_SMOKE=present\n");
     assert!(smoke.stderr.is_empty());
     if trusted_canonical_unix_executable(Path::new("/usr/bin/env")).is_some() {
         assert_eq!(fixed, Some(PathBuf::from("/usr/bin/env")));
@@ -4584,7 +4584,7 @@ fn isolated_runtime_helper_rejects_unavailable_outside_and_untrusted_candidates(
             .is_none()
     );
     assert!(find_trusted_nix_store_executable_in_path(
-        "maco-helper-that-does-not-exist",
+        "mars-helper-that-does-not-exist",
         &env::var_os("PATH").unwrap_or_default()
     )
     .is_none());
@@ -5202,19 +5202,19 @@ fn isolated_exact_bindings_are_order_independent_and_alias_mounts_bind_target_id
         (PathBuf::from("/review-view"), PathBuf::from("/review-view")),
         (PathBuf::from("/usr/bin/env"), PathBuf::from("/usr/bin/env")),
         (
-            PathBuf::from("/nix/store/helper/bin/maco"),
-            PathBuf::from("/nix/store/helper/bin/maco"),
+            PathBuf::from("/nix/store/helper/bin/mars"),
+            PathBuf::from("/nix/store/helper/bin/mars"),
         ),
     ]);
     verify_exact_property_bindings(
         "BindReadOnlyPaths",
-        "/usr/bin/env /nix/store/helper/bin/maco /review-view /nix/store",
+        "/usr/bin/env /nix/store/helper/bin/mars /review-view /nix/store",
         &expected,
     )
     .expect("canonical binding set ignores property order");
     assert!(verify_exact_property_bindings(
         "BindReadOnlyPaths",
-        "/usr/bin/env /nix/store/helper/bin/maco /review-view /nix/store /unexpected",
+        "/usr/bin/env /nix/store/helper/bin/mars /review-view /nix/store /unexpected",
         &expected,
     )
     .is_err());
@@ -5483,7 +5483,7 @@ fn external_codex_and_grok_admit_inner_bubblewrap_namespaces_and_mounts() {
     apply_systemd_sandbox_properties(
         &mut command,
         &external,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     let arguments = command
         .get_args()
@@ -5522,7 +5522,7 @@ fn external_codex_and_grok_admit_inner_bubblewrap_namespaces_and_mounts() {
     apply_systemd_sandbox_properties(
         &mut grok_command,
         &external,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     let grok_arguments = grok_command
         .get_args()
@@ -5561,7 +5561,7 @@ fn external_codex_and_grok_admit_inner_bubblewrap_namespaces_and_mounts() {
         apply_systemd_sandbox_properties(
             &mut command,
             &ordinary,
-            Path::new("/run/user/1000/maco-test-runtime"),
+            Path::new("/run/user/1000/mars-test-runtime"),
         );
         let arguments = command
             .get_args()
@@ -5722,7 +5722,7 @@ fn hard_link_and_fifo_creation_are_allowed_by_every_profile_filter() {
         apply_systemd_sandbox_properties(
             &mut command,
             &sandbox,
-            Path::new("/run/user/1000/maco-test-runtime"),
+            Path::new("/run/user/1000/mars-test-runtime"),
         );
         let filter = command
             .get_args()
@@ -6222,11 +6222,11 @@ fn unsupported_path_masking_refuses_before_target_and_leaves_no_residue() {
 fn inaccessible_placeholder_blocks_nix_daemon_socket_access() {
     use std::os::unix::net::UnixStream;
 
-    const CHILD_ENV: &str = "MACO_TEST_INACCESSIBLE_SOCKET_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_INACCESSIBLE_SOCKET_CHILD";
     const SOCKET_PATH: &str = "/nix/var/nix/daemon-socket/socket";
     if env::var_os(CHILD_ENV).is_some() {
         let marker = PathBuf::from(
-            env::var_os("MACO_TEST_INACCESSIBLE_SOCKET_MARKER").expect("marker path"),
+            env::var_os("MARS_TEST_INACCESSIBLE_SOCKET_MARKER").expect("marker path"),
         );
         let open_error = File::open(SOCKET_PATH).expect_err("masked socket must not open");
         let connect_error =
@@ -6260,7 +6260,7 @@ fn inaccessible_placeholder_blocks_nix_daemon_socket_access() {
     let mut environment = BTreeMap::new();
     environment.insert(CHILD_ENV.to_string(), "1".to_string());
     environment.insert(
-        "MACO_TEST_INACCESSIBLE_SOCKET_MARKER".to_string(),
+        "MARS_TEST_INACCESSIBLE_SOCKET_MARKER".to_string(),
         marker.display().to_string(),
     );
     let unit_capture = TestSystemdUnitNameCapture::start();
@@ -6444,7 +6444,7 @@ fn strict_target_cannot_launch_sibling_user_unit() {
     let marker = temp.path().join("sibling-unit-ran");
     let release = temp.path().join("release-sibling-unit");
     let unit = format!(
-        "maco-escape-test-{}-{}",
+        "mars-escape-test-{}-{}",
         std::process::id(),
         NEXT_SYSTEMD_UNIT_ID.fetch_add(1, Ordering::Relaxed)
     );
@@ -6676,9 +6676,9 @@ fn required_containment_kills_setsid_delayed_mutation_with_closed_stdio() {
 #[cfg(target_os = "linux")]
 #[test]
 fn required_containment_unavailable_refuses_before_spawn() {
-    const CHILD_ENV: &str = "MACO_TEST_CONTAINMENT_UNAVAILABLE_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_CONTAINMENT_UNAVAILABLE_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
-        let marker = PathBuf::from(env::var_os("MACO_TEST_CONTAINMENT_MARKER").expect("marker"));
+        let marker = PathBuf::from(env::var_os("MARS_TEST_CONTAINMENT_MARKER").expect("marker"));
         let spec = ProcessSpec::shell(
             "unavailable strict containment",
             Shell::UnixSh,
@@ -6703,8 +6703,8 @@ fn required_containment_unavailable_refuses_before_spawn() {
             "process_runner::tests::required_containment_unavailable_refuses_before_spawn",
         ])
         .env(CHILD_ENV, "1")
-        .env("MACO_TEST_DISABLE_STRICT_CONTAINMENT", "1")
-        .env("MACO_TEST_CONTAINMENT_MARKER", &marker)
+        .env("MARS_TEST_DISABLE_STRICT_CONTAINMENT", "1")
+        .env("MARS_TEST_CONTAINMENT_MARKER", &marker)
         .current_dir(temp.path())
         .status()
         .expect("run unavailable-containment child test");
@@ -7318,9 +7318,9 @@ fn exhausted_total_budget_returns_typed_setup_timeout_without_starting_target() 
 #[test]
 fn strict_runtime_files_ignore_ambient_tmpdir() {
     skip_without_containment!();
-    const CHILD_ENV: &str = "MACO_TEST_AMBIENT_TMP_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_AMBIENT_TMP_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
-        let ambient = PathBuf::from(env::var_os("MACO_TEST_AMBIENT_TMP_PATH").expect("ambient"));
+        let ambient = PathBuf::from(env::var_os("MARS_TEST_AMBIENT_TMP_PATH").expect("ambient"));
         let output = run_process(ProcessSpec::shell(
             "ambient temp containment",
             Shell::UnixSh,
@@ -7347,7 +7347,7 @@ fn strict_runtime_files_ignore_ambient_tmpdir() {
             "process_runner::tests::strict_runtime_files_ignore_ambient_tmpdir",
         ])
         .env(CHILD_ENV, "1")
-        .env("MACO_TEST_AMBIENT_TMP_PATH", &ambient)
+        .env("MARS_TEST_AMBIENT_TMP_PATH", &ambient)
         .env("TMPDIR", &ambient)
         .current_dir(temp.path())
         .status()
@@ -7360,13 +7360,13 @@ fn strict_runtime_files_ignore_ambient_tmpdir() {
 #[test]
 #[ignore = "requires the trusted user-systemd/cgroup runtime; compile-only in claimed validation waves"]
 fn parent_death_around_launcher_spawn_leaves_no_runtime_or_secret() {
-    const CHILD_ENV: &str = "MACO_TEST_LAUNCHER_DEATH_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_LAUNCHER_DEATH_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
-        let root = PathBuf::from(env::var_os("MACO_TEST_LAUNCHER_DEATH_ROOT").expect("root"));
+        let root = PathBuf::from(env::var_os("MARS_TEST_LAUNCHER_DEATH_ROOT").expect("root"));
         let marker = root.join("target-ran");
         let mut environment = BTreeMap::new();
         environment.insert(
-            "MACO_PRIVATE_LAUNCH_SECRET".to_string(),
+            "MARS_PRIVATE_LAUNCH_SECRET".to_string(),
             "never-persist-before-service".to_string(),
         );
         let _ = run_process(
@@ -7397,13 +7397,13 @@ fn parent_death_around_launcher_spawn_leaves_no_runtime_or_secret() {
                     "process_runner::tests::parent_death_around_launcher_spawn_leaves_no_runtime_or_secret",
                 ])
                 .env(CHILD_ENV, "1")
-                .env("MACO_TEST_LAUNCHER_DEATH_ROOT", temp.path());
+                .env("MARS_TEST_LAUNCHER_DEATH_ROOT", temp.path());
         if case == "before-spawn" {
-            command.env("MACO_TEST_ABORT_BEFORE_CHILD_SPAWN", "1");
+            command.env("MARS_TEST_ABORT_BEFORE_CHILD_SPAWN", "1");
         } else {
             command
-                .env("MACO_TEST_AFTER_CHILD_SPAWN_MARKER", &spawned)
-                .env("MACO_TEST_HOLD_AFTER_CHILD_SPAWN", "1");
+                .env("MARS_TEST_AFTER_CHILD_SPAWN_MARKER", &spawned)
+                .env("MARS_TEST_HOLD_AFTER_CHILD_SPAWN", "1");
         }
         let mut child = command.spawn().expect("spawn launcher death child");
         let runner_pid = child.id();
@@ -7441,13 +7441,13 @@ fn parent_death_around_launcher_spawn_leaves_no_runtime_or_secret() {
 #[test]
 #[ignore = "requires the trusted user-systemd/cgroup runtime; compile-only in claimed validation waves"]
 fn parent_sigkill_after_environment_publish_removes_secret_and_unit() {
-    const CHILD_ENV: &str = "MACO_TEST_PUBLISHED_ENV_DEATH_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_PUBLISHED_ENV_DEATH_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
-        let root = PathBuf::from(env::var_os("MACO_TEST_PUBLISHED_ENV_ROOT").expect("root"));
+        let root = PathBuf::from(env::var_os("MARS_TEST_PUBLISHED_ENV_ROOT").expect("root"));
         let marker = root.join("target-ran");
         let mut environment = BTreeMap::new();
         environment.insert(
-            "MACO_PUBLISHED_PRIVATE_SECRET".to_string(),
+            "MARS_PUBLISHED_PRIVATE_SECRET".to_string(),
             "remove-me-with-runtime-directory".to_string(),
         );
         let _ = run_process(
@@ -7476,9 +7476,9 @@ fn parent_sigkill_after_environment_publish_removes_secret_and_unit() {
                 "process_runner::tests::parent_sigkill_after_environment_publish_removes_secret_and_unit",
             ])
             .env(CHILD_ENV, "1")
-            .env("MACO_TEST_PUBLISHED_ENV_ROOT", temp.path())
-            .env("MACO_TEST_ENVIRONMENT_PUBLISHED_MARKER", &published)
-            .env("MACO_TEST_HOLD_AFTER_ENVIRONMENT_PUBLISH", "1")
+            .env("MARS_TEST_PUBLISHED_ENV_ROOT", temp.path())
+            .env("MARS_TEST_ENVIRONMENT_PUBLISHED_MARKER", &published)
+            .env("MARS_TEST_HOLD_AFTER_ENVIRONMENT_PUBLISH", "1")
             .spawn()
             .expect("spawn published environment death child");
     let runner_pid = child.id();
@@ -7492,7 +7492,7 @@ fn parent_sigkill_after_environment_publish_removes_secret_and_unit() {
         thread::sleep(POLL_INTERVAL);
     }
     let runtime_root = trusted_linux_runtime_root().expect("runtime root");
-    let prefix = format!("maco-process-{runner_pid}-");
+    let prefix = format!("mars-process-{runner_pid}-");
     let environment_path = fs::read_dir(&runtime_root)
         .unwrap()
         .filter_map(Result::ok)
@@ -7603,10 +7603,10 @@ fn target_environment_cannot_overwrite_guardian_gate_state() {
 #[test]
 #[ignore = "requires the trusted user-systemd/cgroup runtime; compile-only in claimed validation waves"]
 fn guardian_reaps_unit_when_runner_aborts_before_start_release() {
-    const CHILD_ENV: &str = "MACO_TEST_PRE_GATE_ABORT_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_PRE_GATE_ABORT_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
         let marker =
-            PathBuf::from(env::var_os("MACO_TEST_PRE_GATE_MARKER").expect("pre-gate marker path"));
+            PathBuf::from(env::var_os("MARS_TEST_PRE_GATE_MARKER").expect("pre-gate marker path"));
         let _ = run_process(
             ProcessSpec::shell(
                 "pre-gate abort guardian child",
@@ -7632,8 +7632,8 @@ fn guardian_reaps_unit_when_runner_aborts_before_start_release() {
             "process_runner::tests::guardian_reaps_unit_when_runner_aborts_before_start_release",
         ])
         .env(CHILD_ENV, "1")
-        .env("MACO_TEST_ABORT_BEFORE_START_RELEASE", "1")
-        .env("MACO_TEST_PRE_GATE_MARKER", &marker)
+        .env("MARS_TEST_ABORT_BEFORE_START_RELEASE", "1")
+        .env("MARS_TEST_PRE_GATE_MARKER", &marker)
         .current_dir(temp.path())
         .spawn()
         .expect("spawn isolated pre-gate guardian child test");
@@ -7686,15 +7686,15 @@ fn guardian_reaps_unit_when_runner_aborts_before_start_release() {
 #[test]
 #[ignore = "requires the trusted user-systemd/cgroup runtime; compile-only in claimed validation waves"]
 fn guardian_reaps_unit_and_blocks_mutation_after_runner_sigabrt() {
-    const CHILD_ENV: &str = "MACO_TEST_ABORTED_GUARDIAN_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_ABORTED_GUARDIAN_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
         let started =
-            PathBuf::from(env::var_os("MACO_TEST_GUARDIAN_STARTED").expect("started marker path"));
+            PathBuf::from(env::var_os("MARS_TEST_GUARDIAN_STARTED").expect("started marker path"));
         let mutation = PathBuf::from(
-            env::var_os("MACO_TEST_GUARDIAN_MUTATION").expect("mutation marker path"),
+            env::var_os("MARS_TEST_GUARDIAN_MUTATION").expect("mutation marker path"),
         );
         let trigger = PathBuf::from(
-            env::var_os("MACO_TEST_GUARDIAN_TRIGGER").expect("mutation trigger path"),
+            env::var_os("MARS_TEST_GUARDIAN_TRIGGER").expect("mutation trigger path"),
         );
         let command = format!(
             "touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; touch '{}'; sleep 30",
@@ -7729,9 +7729,9 @@ fn guardian_reaps_unit_and_blocks_mutation_after_runner_sigabrt() {
             "process_runner::tests::guardian_reaps_unit_and_blocks_mutation_after_runner_sigabrt",
         ])
         .env(CHILD_ENV, "1")
-        .env("MACO_TEST_GUARDIAN_STARTED", &started)
-        .env("MACO_TEST_GUARDIAN_MUTATION", &mutation)
-        .env("MACO_TEST_GUARDIAN_TRIGGER", &trigger)
+        .env("MARS_TEST_GUARDIAN_STARTED", &started)
+        .env("MARS_TEST_GUARDIAN_MUTATION", &mutation)
+        .env("MARS_TEST_GUARDIAN_TRIGGER", &trigger)
         .current_dir(temp.path())
         .spawn()
         .expect("spawn isolated guardian child test");
@@ -8011,53 +8011,53 @@ fn command_line_references_systemd_unit(command_line: &[u8], unit_name: &str) ->
 #[test]
 fn systemd_unit_name_capture_is_thread_local_and_raii_scoped() {
     let main_capture = TestSystemdUnitNameCapture::start();
-    record_systemd_unit_name_for_test("maco-process-1-26.service");
+    record_systemd_unit_name_for_test("mars-process-1-26.service");
     let child_names = thread::spawn(|| {
-        record_systemd_unit_name_for_test("maco-process-1-ignored.service");
+        record_systemd_unit_name_for_test("mars-process-1-ignored.service");
         let child_capture = TestSystemdUnitNameCapture::start();
-        record_systemd_unit_name_for_test("maco-process-1-260.service");
+        record_systemd_unit_name_for_test("mars-process-1-260.service");
         child_capture.finish()
     })
     .join()
     .expect("join isolated unit-name capture");
-    record_systemd_unit_name_for_test("maco-process-1-27.service");
+    record_systemd_unit_name_for_test("mars-process-1-27.service");
 
-    assert_eq!(child_names, vec!["maco-process-1-260.service".to_string()]);
+    assert_eq!(child_names, vec!["mars-process-1-260.service".to_string()]);
     assert_eq!(
         main_capture.finish(),
         vec![
-            "maco-process-1-26.service".to_string(),
-            "maco-process-1-27.service".to_string()
+            "mars-process-1-26.service".to_string(),
+            "mars-process-1-27.service".to_string()
         ]
     );
-    let runtime_260 = b"/run/user/1000/maco-process-1-260/environment\0target\0";
+    let runtime_260 = b"/run/user/1000/mars-process-1-260/environment\0target\0";
     assert!(!command_line_references_systemd_unit(
         runtime_260,
-        "maco-process-1-26.service"
+        "mars-process-1-26.service"
     ));
     assert!(command_line_references_systemd_unit(
         runtime_260,
-        "maco-process-1-260.service"
+        "mars-process-1-260.service"
     ));
     assert!(command_line_references_systemd_unit(
-        b"systemd-run\0--unit\0maco-process-1-26.service\0",
-        "maco-process-1-26.service"
+        b"systemd-run\0--unit\0mars-process-1-26.service\0",
+        "mars-process-1-26.service"
     ));
 
     let abandoned_capture = TestSystemdUnitNameCapture::start();
-    record_systemd_unit_name_for_test("maco-process-1-abandoned.service");
+    record_systemd_unit_name_for_test("mars-process-1-abandoned.service");
     drop(abandoned_capture);
     let fresh_capture = TestSystemdUnitNameCapture::start();
-    record_systemd_unit_name_for_test("maco-process-1-fresh.service");
+    record_systemd_unit_name_for_test("mars-process-1-fresh.service");
     assert_eq!(
         fresh_capture.finish(),
-        vec!["maco-process-1-fresh.service".to_string()]
+        vec!["mars-process-1-fresh.service".to_string()]
     );
 }
 
 #[cfg(target_os = "linux")]
 fn systemd_runner_residue(runner_pid: u32) -> Vec<String> {
-    let prefix = format!("maco-process-{runner_pid}-");
+    let prefix = format!("mars-process-{runner_pid}-");
     let pattern = format!("{prefix}*");
     let mut residue = Vec::new();
     let systemctl = find_trusted_unix_executable(
@@ -8133,13 +8133,13 @@ fn systemd_runner_residue(runner_pid: u32) -> Vec<String> {
 
 #[test]
 fn stuck_owned_io_thread_aborts_instead_of_detaching() {
-    const CHILD_ENV: &str = "MACO_TEST_STUCK_IO_CHILD";
+    const CHILD_ENV: &str = "MARS_TEST_STUCK_IO_CHILD";
     if env::var_os(CHILD_ENV).is_some() {
         let deadline_observed = PathBuf::from(
-            env::var_os("MACO_TEST_STUCK_IO_DEADLINE_OBSERVED").expect("logical deadline marker"),
+            env::var_os("MARS_TEST_STUCK_IO_DEADLINE_OBSERVED").expect("logical deadline marker"),
         );
         let unexpected_return = PathBuf::from(
-            env::var_os("MACO_TEST_STUCK_IO_UNEXPECTED_RETURN").expect("unexpected-return marker"),
+            env::var_os("MARS_TEST_STUCK_IO_UNEXPECTED_RETURN").expect("unexpected-return marker"),
         );
 
         struct StepClock {
@@ -8195,8 +8195,8 @@ fn stuck_owned_io_thread_aborts_instead_of_detaching() {
             "process_runner::tests::stuck_owned_io_thread_aborts_instead_of_detaching",
         ])
         .env(CHILD_ENV, "1")
-        .env("MACO_TEST_STUCK_IO_DEADLINE_OBSERVED", &deadline_observed)
-        .env("MACO_TEST_STUCK_IO_UNEXPECTED_RETURN", &unexpected_return)
+        .env("MARS_TEST_STUCK_IO_DEADLINE_OBSERVED", &deadline_observed)
+        .env("MARS_TEST_STUCK_IO_UNEXPECTED_RETURN", &unexpected_return)
         .current_dir(temp.path())
         .stderr(stderr)
         .spawn()

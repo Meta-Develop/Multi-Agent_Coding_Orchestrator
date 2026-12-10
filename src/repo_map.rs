@@ -431,9 +431,16 @@ fn size_bytes(entry: &BoundedTreeEntry, kind: RepoEntryKind) -> Option<u64> {
 }
 
 /// Runtime/control roots skipped by repository scans and merge dirty-primary
-/// checks. `.maco` does not match `.maco-cache` under component-wise
-/// `Path::starts_with`, so both must be listed.
-pub const REPOSITORY_RUNTIME_ROOTS: &[&str] = &[".maco", ".maco-cache", ".codex", ".agents/live"];
+/// checks. Include retained runtime state and list each cache root separately
+/// because the check uses component-wise `Path::starts_with`.
+pub const REPOSITORY_RUNTIME_ROOTS: &[&str] = &[
+    ".mars",
+    ".mars-cache",
+    ".maco",
+    ".maco-cache",
+    ".codex",
+    ".agents/live",
+];
 
 const REPOSITORY_SCAN_IGNORED_ROOTS: &[&str] = &[
     ".git",
@@ -588,7 +595,7 @@ mod tests {
         fs::create_dir_all(repo_path.join(".agents/temp")).expect("create agents temp");
         fs::create_dir_all(repo_path.join(".agents/storage")).expect("create agents storage");
         fs::create_dir_all(repo_path.join(".agents/live/claims")).expect("create live claims");
-        fs::create_dir_all(repo_path.join(".maco/state")).expect("create state");
+        fs::create_dir_all(repo_path.join(".mars/state")).expect("create state");
         fs::create_dir_all(repo_path.join("target/debug")).expect("create target");
         fs::write(repo_path.join(".agent/docs/rules.md"), "# Rules\n").expect("write rules");
         fs::write(repo_path.join(".agent/temp/scratch"), "tmp\n").expect("write temp");
@@ -599,11 +606,11 @@ mod tests {
         fs::write(repo_path.join(".agents/storage/cache"), "cache\n").expect("write agents cache");
         fs::write(repo_path.join(".agents/live/claims/worker.md"), "# Claim\n")
             .expect("write live claim");
-        fs::write(repo_path.join(".maco/state/claims.json"), "{}\n").expect("write state");
+        fs::write(repo_path.join(".mars/state/claims.json"), "{}\n").expect("write state");
         fs::write(repo_path.join("target/debug/output"), "generated\n").expect("write target");
-        fs::create_dir_all(repo_path.join(".maco-cache/objects")).expect("create cache");
+        fs::create_dir_all(repo_path.join(".mars-cache/objects")).expect("create cache");
         fs::create_dir_all(repo_path.join(".codex/tmp")).expect("create codex");
-        fs::write(repo_path.join(".maco-cache/objects/blob"), "cache\n").expect("write cache blob");
+        fs::write(repo_path.join(".mars-cache/objects/blob"), "cache\n").expect("write cache blob");
         fs::write(repo_path.join(".codex/tmp/session.rs"), "fn skip() {}\n").expect("write codex");
 
         let map = scan_repository(&repo_path).expect("scan");
@@ -618,15 +625,43 @@ mod tests {
         assert!(paths.contains(&PathBuf::from(".agents")));
         assert!(paths.contains(&PathBuf::from(".agents/docs/rules.md")));
         assert!(!paths.iter().any(|path| path.starts_with(".git")));
-        assert!(!paths.iter().any(|path| path.starts_with(".maco")));
+        assert!(!paths.iter().any(|path| path.starts_with(".mars")));
         assert!(!paths.iter().any(|path| path.starts_with("target")));
         assert!(!paths.iter().any(|path| path.starts_with(".agent/temp")));
         assert!(!paths.iter().any(|path| path.starts_with(".agent/storage")));
         assert!(!paths.iter().any(|path| path.starts_with(".agents/temp")));
         assert!(!paths.iter().any(|path| path.starts_with(".agents/storage")));
         assert!(!paths.iter().any(|path| path.starts_with(".agents/live")));
-        assert!(!paths.iter().any(|path| path.starts_with(".maco-cache")));
+        assert!(!paths.iter().any(|path| path.starts_with(".mars-cache")));
         assert!(!paths.iter().any(|path| path.starts_with(".codex")));
+    }
+
+    #[test]
+    fn scan_excludes_retained_runtime_roots_at_component_boundaries() {
+        skip_without_containment!();
+        let temp = TempDir::new().expect("tempdir");
+        let repo_path = temp.path().join("repo");
+        WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+        for root in [".maco", ".maco-cache", ".maco-cache-docs", "src/.maco"] {
+            let dir = repo_path.join(root);
+            fs::create_dir_all(&dir).expect("create fixture directory");
+            fs::write(dir.join("example.txt"), "fixture\n").expect("write fixture");
+        }
+
+        let map = scan_repository(&repo_path).expect("scan");
+        assert_eq!(
+            map.entries
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            [
+                PathBuf::from(".maco-cache-docs"),
+                PathBuf::from(".maco-cache-docs/example.txt"),
+                PathBuf::from("src"),
+                PathBuf::from("src/.maco"),
+                PathBuf::from("src/.maco/example.txt"),
+            ]
+        );
     }
 
     #[test]
@@ -670,17 +705,23 @@ mod tests {
     }
 
     #[test]
-    fn runtime_control_roots_do_not_treat_maco_as_maco_cache() {
+    fn runtime_control_roots_do_not_treat_mars_as_mars_cache() {
+        assert!(is_runtime_control_path(Path::new(".mars")));
+        assert!(is_runtime_control_path(Path::new(".mars/state")));
+        assert!(is_runtime_control_path(Path::new(".mars-cache")));
+        assert!(is_runtime_control_path(Path::new(".mars-cache/objects")));
         assert!(is_runtime_control_path(Path::new(".maco")));
         assert!(is_runtime_control_path(Path::new(".maco/state")));
         assert!(is_runtime_control_path(Path::new(".maco-cache")));
         assert!(is_runtime_control_path(Path::new(".maco-cache/objects")));
+        assert!(!is_runtime_control_path(Path::new(".maco-cache-docs")));
+        assert!(!is_runtime_control_path(Path::new("src/.maco")));
         assert!(is_runtime_control_path(Path::new(".codex/session.json")));
         assert!(is_runtime_control_path(Path::new(".agents/live/claims")));
         assert!(!is_runtime_control_path(Path::new(".agents/docs")));
         assert!(!is_runtime_control_path(Path::new("src/lib.rs")));
         assert!(!is_ignored_scan_path(Path::new(".agents/docs/rules.md")));
-        assert!(is_ignored_scan_path(Path::new(".maco-cache/index")));
+        assert!(is_ignored_scan_path(Path::new(".mars-cache/index")));
         assert!(is_ignored_worktree_store_path(Path::new(".worktrees")));
         assert!(is_ignored_worktree_store_path(Path::new(
             ".worktrees/lane/.git"
@@ -749,7 +790,7 @@ mod tests {
         let tree_id = index.write_tree().expect("write tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let signature =
-            git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+            git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
         repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
             .expect("commit");
     }

@@ -67,7 +67,7 @@ for help_exit in (0, 127):
                 if any(a.endswith('-a') and a.startswith('--unit=') for a in args):
                     repo = Path(next(a.split('=', 1)[1] for a in args if a.startswith('--working-directory=')))
                     with (repo / 'README.md').open('a') as stream:
-                        stream.write('Hello from MACO\n')
+                        stream.write('Hello from MARS\n')
 
             def communicate(self, input=None, timeout=None):
                 if self.stdin:
@@ -105,7 +105,7 @@ for help_exit in (0, 127):
             return original_path_open(path, *args, **kwargs)
 
         namespace = {'__name__': '__main__'}
-        with mock.patch.dict(os.environ, {'OUT': str(out), 'MACO_GROK_BIN': str(program),
+        with mock.patch.dict(os.environ, {'OUT': str(out), 'MARS_GROK_BIN': str(program),
                 'R38_SUMMARY': str(summary), 'XDG_RUNTIME_DIR': str(runtime),
                 'HTTPS_PROXY': 'http://fixture.invalid:8080',
                 'R38_SECRET': 'ambient-secret-fixture'}, clear=True), \

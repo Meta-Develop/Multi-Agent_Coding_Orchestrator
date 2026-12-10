@@ -53,10 +53,10 @@ fn tree_deletion_accepts_entry_quarantine_filename_collisions() -> Result<()> {
         let payload = SafeRoot::open_existing(child.path())?;
         AtomicStateWriter::write_direct(
             &payload,
-            ".maco-entry-quarantine-report.txt",
+            ".mars-entry-quarantine-report.txt",
             b"ordinary artifact",
         )?;
-        let directory = payload.reserve_direct_child_directory(".maco-entry-quarantine-user")?;
+        let directory = payload.reserve_direct_child_directory(".mars-entry-quarantine-user")?;
         AtomicStateWriter::write_direct(
             &SafeRoot::open_existing(directory.path())?,
             "data",
@@ -1591,11 +1591,77 @@ fn forged_or_legacy_deletion_quarantine_is_never_removed() {
     assert!(format!("{error:#}").contains("authentication tag"));
     assert!(root.path().join(&forged).join("sentinel").exists());
 
-    let legacy = OsStr::new(".maco-delete-maco-v1-deadbeef-0000000000000001-0000000000000002");
-    assert!(deletion_quarantine_binding(legacy)
-        .expect_err("legacy quarantine must be rejected")
+    let forged_legacy = forged.to_str().expect("ASCII quarantine name").replacen(
+        ".mars-delete-v2-",
+        ".maco-delete-v2-",
+        1,
+    );
+    assert!(deletion_quarantine_binding(OsStr::new(&forged_legacy))
+        .expect_err("forged legacy quarantine must be rejected")
         .to_string()
-        .contains("version is unsupported"));
+        .contains("authentication tag"));
+
+    for name in [
+        ".mars-delete-maco-v1-deadbeef-0000000000000001-0000000000000002",
+        ".maco-delete-v3-unsupported",
+    ] {
+        assert!(deletion_quarantine_binding(OsStr::new(name))
+            .expect_err("unsupported quarantine version must be rejected")
+            .to_string()
+            .contains("version is unsupported"));
+    }
+    assert!(
+        deletion_quarantine_binding(OsStr::new(".maco-delete-v2-truncated"))
+            .expect_err("malformed legacy v2 quarantine must be rejected")
+            .to_string()
+            .contains("name is malformed")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scavenge_resumes_legacy_v2_deletion_quarantine() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("residues"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "bounded-status.lock")?;
+    let residue = root.reserve_random_direct_child_directory("git-status")?;
+    let source = residue.path().file_name().context("residue name")?;
+    let live_name = deletion_quarantine_name(source, residue.identity());
+    let body = live_name
+        .to_str()
+        .and_then(|name| name.strip_prefix(".mars-delete-v2-"))
+        .context("current producer must use the MARS prefix")?;
+    let old_name = format!(".maco-delete-v2-{body}");
+    let old_path = root.path().join(old_name);
+    fs::rename(residue.path(), &old_path)?;
+    let payload = SafeRoot::open_existing(&old_path)?;
+    let entry = payload.reserve_direct_child_directory("nested")?;
+    let current = entry_quarantine_name(OsStr::new("nested"), entry.identity());
+    let body = current
+        .to_str()
+        .and_then(|name| name.strip_prefix(".mars-entry-quarantine-"))
+        .context("current entry isolation prefix")?;
+    let wrapper =
+        payload.reserve_direct_child_directory(format!(".maco-entry-quarantine-{body}"))?;
+    fs::rename(entry.path(), wrapper.path().join("payload"))?;
+
+    assert_eq!(
+        scavenge_private_random_directories(
+            &root,
+            "bounded-status.lock",
+            "git-status",
+            PrivateDirectoryScavengeLimits {
+                max_root_entries: 8,
+                max_directories: 4,
+                max_tree_entries: 1,
+                max_total_bytes: 1024,
+                max_duration: Duration::from_secs(5),
+            },
+        )?,
+        1
+    );
+    assert!(!old_path.try_exists()?);
+    Ok(())
 }
 
 #[test]
@@ -3102,6 +3168,178 @@ fn private_residue_preparation_recovers_at_exact_inventory_limits() -> Result<()
 
 #[cfg(target_os = "linux")]
 #[test]
+fn private_residue_resumes_legacy_preparation_at_its_original_coordinate() -> Result<()> {
+    for phase in [
+        "partial proof",
+        "after mkdir",
+        "partial sentinel",
+        "prepared",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        let source = root.reserve_random_direct_child_directory("git-status")?;
+        let container = deletion_quarantine_name_with_prefix(
+            ".maco-delete-v2-",
+            &source.name,
+            source.identity(),
+        );
+        let proof = preparation_proof_name(&container);
+        assert!(proof.as_bytes().starts_with(b".maco-prepare-container-v1."));
+        if phase == "prepared" {
+            interrupt_after_quarantine_container_prepare();
+        } else {
+            interrupt_quarantine_container_preparation(phase);
+        }
+        assert!(prepare_container(&root, &container, &source.name, source.identity()).is_err());
+        assert_eq!(root.direct_child_exists(&proof)?, phase != "prepared");
+        if phase == "prepared" {
+            let slot = SafeRoot::open_existing(root.path().join(&container))?;
+            assert!(slot.direct_child_exists(".maco-quarantine-container-v1")?);
+        }
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: 2,
+            max_directories: 1,
+            max_tree_entries: 8,
+            max_total_bytes: 4096,
+            max_duration: Duration::from_secs(5),
+        };
+        assert_eq!(
+            scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?,
+            1,
+            "{phase}"
+        );
+        assert_eq!(
+            root.direct_child_names_bounded(8)?,
+            [OsString::from("status.lock")]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_residue_rejects_conflicting_current_and_legacy_preparations() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+    let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+    let source = root.reserve_random_direct_child_directory("git-status")?;
+    let coordinates = deletion_quarantine_coordinates(&source.name, source.identity());
+    for container in &coordinates {
+        interrupt_quarantine_container_preparation("after authorization");
+        assert!(prepare_container(&root, container, &source.name, source.identity()).is_err());
+    }
+    let limits = PrivateDirectoryScavengeLimits {
+        max_root_entries: 2,
+        max_directories: 1,
+        max_tree_entries: 8,
+        max_total_bytes: 4096,
+        max_duration: Duration::from_secs(5),
+    };
+    let error = scavenge_private_random_directories(&root, "status.lock", "git-status", limits)
+        .expect_err("two coordinates must not authorize cleanup");
+    assert!(error
+        .to_string()
+        .contains("conflicting deletion coordinates"));
+    assert!(root.direct_child_exists(&source.name)?);
+    for container in &coordinates {
+        assert!(root.direct_child_exists(preparation_proof_name(container))?);
+        assert!(!root.direct_child_exists(container)?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_retention_cleanup_replays_an_identity_bound_legacy_proof() -> Result<()> {
+    for after_rmdir in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let source = format!(
+            ".maco-quarantine-v1-{:016x}-{}",
+            1,
+            stable_checksum(b"victim")
+        );
+        let child = root.reserve_direct_child_directory(&source)?;
+        let expected = child.identity();
+        let cleanup =
+            deletion_quarantine_name_with_prefix(".maco-delete-v2-", OsStr::new(&source), expected);
+        assert_eq!(
+            quarantined_direct_child_cleanup_name(&source, expected)?,
+            cleanup
+        );
+        assert!(
+            quarantined_direct_child_cleanup_name(format!("{source}-extra"), expected)?
+                .as_bytes()
+                .starts_with(b".mars-delete-v2-")
+        );
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        quarantine_direct_child_directory(&root, &source, &cleanup, expected)?;
+        interrupt_quarantine_container_cleanup(after_rmdir);
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            &source,
+            expected,
+            TreeLinkPolicy::UnlinkLinks
+        )
+        .is_err());
+        assert!(root
+            .direct_child_names_bounded(4)?
+            .iter()
+            .any(|name| name.as_bytes().starts_with(b".maco-empty-container-v1.")));
+        assert!(remove_quarantined_direct_child_tree(
+            &root,
+            &source,
+            expected,
+            TreeLinkPolicy::UnlinkLinks
+        )?);
+        assert!(root.is_empty()?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_residue_scavenge_replays_legacy_empty_container_proofs() -> Result<()> {
+    for after_rmdir in [false, true] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "status.lock")?;
+        let child = root.reserve_random_direct_child_directory("git-status")?;
+        let cleanup =
+            deletion_quarantine_name_with_prefix(".maco-delete-v2-", &child.name, child.identity());
+        let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+        quarantine_direct_child_directory(&root, &child.name, &cleanup, child.identity())?;
+        interrupt_quarantine_container_cleanup(after_rmdir);
+        assert!(remove_tree_at_name_linux(
+            &root,
+            &cleanup,
+            child.identity(),
+            TreeLinkPolicy::UnlinkLinks
+        )
+        .is_err());
+        assert!(root
+            .direct_child_names_bounded(4)?
+            .iter()
+            .any(|name| name.as_bytes().starts_with(b".maco-empty-container-v1.")));
+        let limits = PrivateDirectoryScavengeLimits {
+            max_root_entries: 2,
+            max_directories: 1,
+            max_tree_entries: 1,
+            max_total_bytes: 4096,
+            max_duration: Duration::from_secs(5),
+        };
+        scavenge_private_random_directories(&root, "status.lock", "git-status", limits)?;
+        assert_eq!(
+            root.direct_child_names_bounded(4)?,
+            [OsString::from("status.lock")]
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn bootstrap_classification_recovers_direct_protocol_proofs() -> Result<()> {
     let key = "repository-state-binding-v1.key";
     for phase in [
@@ -3136,6 +3374,167 @@ fn bootstrap_classification_recovers_direct_protocol_proofs() -> Result<()> {
             root.direct_child_names_bounded(16)?,
             vec![OsString::from("registry.lock")]
         );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_recovers_legacy_temp_residue_at_its_original_coordinate() -> Result<()> {
+    let key = "repository-state-binding-v1.key";
+    let source = OsString::from(format!(".{key}.1-2.tmp"));
+    for phase in [
+        "renamed",
+        "partial proof",
+        "partial sentinel",
+        "payload",
+        "re-isolated",
+        "cleanup",
+        "removed",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "registry.lock")?;
+        AtomicStateWriter::write_direct(&root, &source, b"unpublished key")?;
+        let identity = BoundedRegularReader::identity(root.path().join(&source))?;
+        let container = temp_quarantine_name_with_prefix(
+            LEGACY_TEMP_QUARANTINE_V2_PREFIX,
+            OsStr::new(key),
+            &source,
+            &identity,
+        );
+        if matches!(phase, "renamed" | "re-isolated") {
+            fs::rename(root.path().join(&source), root.path().join(&container))?;
+            if phase == "re-isolated" {
+                let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+                let nested = temp_quarantine_name_with_prefix(
+                    LEGACY_TEMP_QUARANTINE_V2_PREFIX,
+                    OsStr::new(key),
+                    &container,
+                    &identity,
+                );
+                interrupt_after_quarantine_container_prepare();
+                assert!(quarantine_regular_file(&root, &container, &nested, &identity).is_err());
+            }
+        } else {
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            if matches!(phase, "partial proof" | "partial sentinel") {
+                interrupt_quarantine_container_preparation(phase);
+                assert!(quarantine_regular_file(&root, &source, &container, &identity).is_err());
+            } else {
+                quarantine_regular_file(&root, &source, &container, &identity)?;
+                let slot = SafeRoot::open_existing(root.path().join(&container))?;
+                assert!(slot.direct_child_exists(".maco-quarantine-container-v1")?);
+                if matches!(phase, "cleanup" | "removed") {
+                    interrupt_quarantine_container_cleanup(phase == "removed");
+                    assert!(unlink_quarantined_regular(&root, &container, &identity).is_err());
+                }
+            }
+        }
+        let before = root.direct_child_names_bounded(16)?;
+        assert!(
+            crate::artifacts::state_auth::RepositoryBindingAuthenticator::is_interrupted_bootstrap(
+                &root,
+                "registry.lock",
+            )?,
+            "{phase}",
+        );
+        assert_eq!(root.direct_child_names_bounded(16)?, before);
+        AtomicStateWriter::scavenge_direct_temps(&root, key)?;
+        assert_eq!(
+            root.direct_child_names_bounded(16)?,
+            [OsString::from("registry.lock")],
+            "{phase}",
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_rejects_malformed_or_forged_legacy_temp_residue() -> Result<()> {
+    let key = OsStr::new("repository-state-binding-v1.key");
+    let source = OsStr::new(".repository-state-binding-v1.key.1-2.tmp");
+    for kind in [
+        "version",
+        "checksum",
+        "inode",
+        "sentinel source",
+        "proof namespace",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let _lock = KernelStateLock::acquire_direct(&root, "registry.lock")?;
+        AtomicStateWriter::write_direct(&root, source, b"unpublished key")?;
+        let identity = BoundedRegularReader::identity(root.path().join(source))?;
+        let canonical = temp_quarantine_name_with_prefix(
+            LEGACY_TEMP_QUARANTINE_V2_PREFIX,
+            key,
+            source,
+            &identity,
+        );
+        if matches!(kind, "sentinel source" | "proof namespace") {
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            if kind == "sentinel source" {
+                let wrong_source = OsStr::new(".foreign.key.1-2.tmp");
+                fs::rename(root.path().join(source), root.path().join(wrong_source))?;
+                quarantine_regular_file(&root, wrong_source, &canonical, &identity)?;
+            } else {
+                quarantine_regular_file(&root, source, &canonical, &identity)?;
+                let slot = open_container(&root, &canonical, Some(source), &identity)?;
+                let legacy = empty_container_proof_name(&canonical, &slot.sentinel);
+                let current = empty_container_proof_name(
+                    &temp_quarantine_name(key, source, &identity),
+                    &slot.sentinel,
+                );
+                interrupt_quarantine_container_cleanup(true);
+                assert!(unlink_quarantined_regular(&root, &canonical, &identity).is_err());
+                // Preserve the legacy coordinate digest and change only its prefix.
+                let forged = legacy.to_str().unwrap().replacen(".maco-", ".mars-", 1);
+                assert_ne!(OsStr::new(&forged), current.as_os_str());
+                fs::rename(root.path().join(legacy), root.path().join(forged))?;
+            }
+        } else {
+            let name = match kind {
+                "version" => {
+                    OsString::from(canonical.to_str().unwrap().replacen("-v2-", "-v1-", 1))
+                }
+                "checksum" => {
+                    let mut name = canonical.into_vec();
+                    let binding_start = name.len() - 34 - 32;
+                    name[binding_start] = if name[binding_start] == b'0' {
+                        b'1'
+                    } else {
+                        b'0'
+                    };
+                    OsString::from_vec(name)
+                }
+                _ => temp_quarantine_name_with_prefix(
+                    LEGACY_TEMP_QUARANTINE_V2_PREFIX,
+                    key,
+                    source,
+                    &FileIdentity {
+                        device: identity.device,
+                        file: identity.file ^ 1,
+                    },
+                ),
+            };
+            fs::rename(root.path().join(source), root.path().join(name))?;
+        }
+        let before = root.direct_child_names_bounded(16)?;
+        assert!(
+            crate::artifacts::state_auth::RepositoryBindingAuthenticator::is_interrupted_bootstrap(
+                &root,
+                "registry.lock",
+            )
+            .is_err(),
+            "{kind}",
+        );
+        assert!(
+            AtomicStateWriter::scavenge_direct_temps(&root, key).is_err(),
+            "{kind}"
+        );
+        assert_eq!(root.direct_child_names_bounded(16)?, before);
     }
     Ok(())
 }
@@ -3323,6 +3722,136 @@ fn direct_deletion_recovers_orphan_authorization_with_or_without_expected_identi
             TreeLinkPolicy::UnlinkLinks
         )
         .is_err());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_deletion_resumes_legacy_assignment_files_quarantine() -> Result<()> {
+    for (phase, explicit_identity) in [
+        ("prepared", false),
+        ("renamed", false),
+        ("payload", false),
+        ("cleanup", false),
+        ("removed", false),
+        ("removed", true),
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let source = root.reserve_direct_child_directory("files")?;
+        let identity = source.identity();
+        let [current, legacy] = deletion_quarantine_coordinates(&source.name, identity);
+        if phase == "renamed" {
+            fs::rename(source.path(), root.path().join(&legacy))?;
+        } else {
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            if phase == "prepared" {
+                interrupt_quarantine_container_preparation("after authorization");
+                assert!(prepare_container(&root, &legacy, &source.name, identity).is_err());
+            } else {
+                quarantine_direct_child_directory(&root, &source.name, &legacy, identity)?;
+                if matches!(phase, "cleanup" | "removed") {
+                    interrupt_quarantine_container_cleanup(phase == "removed");
+                    assert!(remove_tree_at_name_linux(
+                        &root,
+                        &legacy,
+                        identity,
+                        TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                    )
+                    .is_err());
+                }
+            }
+        }
+        assert!(!root.direct_child_exists(&current)?);
+        if explicit_identity {
+            remove_direct_child_tree(
+                &root,
+                "files",
+                Some(identity),
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )?;
+        } else {
+            remove_direct_child_tree_with_max_depth(
+                &root,
+                "files",
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                512,
+            )?;
+        }
+        assert!(root.is_empty()?, "{phase}");
+        remove_direct_child_tree_with_max_depth(
+            &root,
+            "files",
+            TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            512,
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_deletion_rejects_ambiguous_or_unbound_legacy_assignment_files_evidence() -> Result<()> {
+    for kind in [
+        "dual coordinates",
+        "wrong sentinel source",
+        "wrong expected identity",
+        "wrong orphan namespace",
+    ] {
+        let temp = TempDir::new()?;
+        let root = SafeRoot::open_or_create(temp.path().join("state"))?;
+        let source = root.reserve_direct_child_directory("other")?;
+        let identity = source.identity();
+        let [current, legacy] = deletion_quarantine_coordinates(OsStr::new("files"), identity);
+        if matches!(kind, "wrong sentinel source" | "wrong orphan namespace") {
+            let _errno = inject_rename_noreplace_errno(libc::EINVAL);
+            if kind == "wrong sentinel source" {
+                quarantine_direct_child_directory(&root, "other", &legacy, identity)?;
+            } else {
+                fs::rename(source.path(), root.path().join("files"))?;
+                quarantine_direct_child_directory(&root, "files", &legacy, identity)?;
+                let slot = open_container(&root, &legacy, Some(OsStr::new("files")), identity)?;
+                let proof = empty_container_proof_name(&legacy, &slot.sentinel);
+                interrupt_quarantine_container_cleanup(true);
+                assert!(remove_tree_at_name_linux(
+                    &root,
+                    &legacy,
+                    identity,
+                    TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                )
+                .is_err());
+                let forged = proof.to_str().unwrap().replacen(".maco-", ".mars-", 1);
+                fs::rename(root.path().join(proof), root.path().join(forged))?;
+            }
+        } else {
+            fs::rename(source.path(), root.path().join(&legacy))?;
+            if kind == "dual coordinates" {
+                root.reserve_direct_child_directory(&current)?;
+            }
+        }
+        let before = root.direct_child_names_bounded(8)?;
+        let result = if kind == "wrong expected identity" {
+            let mismatched = FileIdentity {
+                device: identity.device,
+                file: identity.file ^ 1,
+            };
+            remove_direct_child_tree(
+                &root,
+                "files",
+                Some(&mismatched),
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )
+        } else {
+            remove_direct_child_tree_with_max_depth(
+                &root,
+                "files",
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+                512,
+            )
+        };
+        assert!(result.is_err(), "{kind}");
+        assert_eq!(root.direct_child_names_bounded(8)?, before);
     }
     Ok(())
 }

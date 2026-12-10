@@ -237,7 +237,7 @@ impl RevalidationGuard {
         });
         let (stop_tx, stop_rx) = mpsc::channel();
         let join = thread::Builder::new()
-            .name("maco-guard-heartbeat".to_string())
+            .name("mars-guard-heartbeat".to_string())
             .spawn(move || run_guard_owned_heartbeat(persist, remote, stop_rx, interval))
             .map_err(|source| RevalidationError::HeartbeatPersist {
                 source: anyhow::Error::from(source)
@@ -1266,7 +1266,7 @@ mod tests {
         index.write()?;
         let tree_id = index.write_tree()?;
         let tree = repo.find_tree(tree_id)?;
-        let signature = Signature::now("maco", "maco@example.com")?;
+        let signature = Signature::now("mars", "mars@example.com")?;
         let parents = match repo.head() {
             Ok(head) => vec![head.peel_to_commit()?],
             Err(_) => Vec::new(),

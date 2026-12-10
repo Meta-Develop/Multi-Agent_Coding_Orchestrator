@@ -366,10 +366,10 @@ fn sync_directory_claim_frequency_crosses_threshold_across_releases() -> Result<
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

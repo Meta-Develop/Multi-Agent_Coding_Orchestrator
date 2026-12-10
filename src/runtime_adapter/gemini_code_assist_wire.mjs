@@ -1,4 +1,4 @@
-// Isolated Code Assist 0.41.2 foundation. Not connected to a MACO launcher.
+// Isolated Code Assist 0.41.2 foundation. Not connected to a MARS launcher.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 

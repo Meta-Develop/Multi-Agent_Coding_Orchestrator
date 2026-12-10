@@ -91,7 +91,7 @@ const errors: Record<string, string> = {
   selectionUnconfirmed:
     'Orca selection could not be confirmed. Refresh accounts before retrying.',
   removalUncertain:
-    'Removal could not be confirmed. It may have taken effect or Orca may have refused it, including while agents use the profile. Check Orca and explicitly refresh before another review. MACO never stops agents or retries removal automatically.',
+    'Removal could not be confirmed. It may have taken effect or Orca may have refused it, including while agents use the profile. Check Orca and explicitly refresh before another review. MARS never stops agents or retries removal automatically.',
   signInUnavailable:
     'Unable to open the official Orca sign-in UI. Check the local installation and try again.',
   signInActive:

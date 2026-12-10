@@ -59,7 +59,7 @@ the remaining implementation must establish the following:
 
 - **Owned profile and package closure.** The [pinned profile loader](https://unpkg.com/@deepseek-ai/dsh-app-boot@0.2.2-alpha.3/lib/index.js)
   supports a custom manifest with `dsh.profile.bundles: []` and a complete vetted
-  tree supplied by owned `cordis.patch.yml` or `--patch` inserts. MACO must build
+  tree supplied by owned `cordis.patch.yml` or `--patch` inserts. MARS must build
   and validate that closed Worker profile, retain the Agent, official adapter,
   headless driver, permission/sandbox services, filesystem/shell/test tools and
   journal support, and omit delegation, workflow/PTC, dynamic plugin management,
@@ -104,7 +104,7 @@ proofs exist; missing counters, identity mismatch or incomplete captures retain
 conservative accounting. No operator flag, offline fixture or static capability
 assertion supplies the missing implementation or live acceptance.
 
-[Issue #840](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/840#issuecomment-7433673298)
+[Issue #840](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/840#issuecomment-7433673298)
 reports an unprovisioned launch key and an unpaired
 Bitwarden access route on the earlier qualification host; these remain open
 until current non-secret provisioning evidence establishes otherwise.
@@ -129,16 +129,16 @@ do not infer a Mistral subscription or enable PAYG. Keep unknowns explicit.
 
 Host preflight below executes the already provisioned CLI but makes no provider
 call. It is separate from offline source/fixture checks. Follow the shared
-preparation contract for `$repo`, `$maco`, `$config` and fresh private `$OUT`;
+preparation contract for `$repo`, `$mars`, `$config` and fresh private `$OUT`;
 set `$prior_dsh` to the accepted repository-relative prior snapshot.
 
 ```bash
-export MACO_DSH_BIN="/absolute/canonical/path/to/dsh"
-test -f "$MACO_DSH_BIN" && test ! -L "$MACO_DSH_BIN" || exit 1
-"$MACO_DSH_BIN" --version > "$OUT/dsh-version.txt"
+export MARS_DSH_BIN="/absolute/canonical/path/to/dsh"
+test -f "$MARS_DSH_BIN" && test ! -L "$MARS_DSH_BIN" || exit 1
+"$MARS_DSH_BIN" --version > "$OUT/dsh-version.txt"
 node --version > "$OUT/node-version.txt"
-sha256sum "$MACO_DSH_BIN" > "$OUT/dsh-sha256.txt"
-"$MACO_DSH_BIN" --profile headless --help > "$OUT/dsh-headless-help.txt" || exit 1
+sha256sum "$MARS_DSH_BIN" > "$OUT/dsh-sha256.txt"
+"$MARS_DSH_BIN" --profile headless --help > "$OUT/dsh-headless-help.txt" || exit 1
 ```
 
 Compare the actual version, Node engine requirement and
@@ -163,15 +163,15 @@ codex_executable="$(readlink -f "$(command -v codex)")"
 test -f "$codex_executable" && test -x "$codex_executable" || exit 1
 run_id=qualification-deepseek-researcher-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- env MACO_DSH_BIN="$MACO_DSH_BIN" \
-  "$maco" supervise run "$research_fixture" --runtime codex --repo "$repo" \
+  --working-directory="$repo" -- env MARS_DSH_BIN="$MARS_DSH_BIN" \
+  "$mars" supervise run "$research_fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --runtime-bin "$codex_executable" \
-  --additional-runtime-bin "deepseek=$MACO_DSH_BIN" --prior-data "$prior_dsh" \
+  --additional-runtime-bin "deepseek=$MARS_DSH_BIN" --prior-data "$prior_dsh" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```
@@ -196,24 +196,24 @@ Supply `DEEPSEEK_API_KEY` as an exported launch-environment variable before
 running; the scope inherits it. Keep its value out of command arguments.
 
 ```bash
-export MACO_DSH_BIN="/absolute/canonical/path/to/dsh"
-test -f "$MACO_DSH_BIN" && test ! -L "$MACO_DSH_BIN" || exit 1
+export MARS_DSH_BIN="/absolute/canonical/path/to/dsh"
+test -f "$MARS_DSH_BIN" && test ! -L "$MARS_DSH_BIN" || exit 1
 test -n "${DEEPSEEK_API_KEY:-}" || exit 1
 test -n "$prior_dsh" && test -f "$repo/$prior_dsh" || exit 1
 codex_executable="$(readlink -f "$(command -v codex)")"
 test -f "$codex_executable" && test -x "$codex_executable" || exit 1
 run_id=qualification-deepseek-worker-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- env MACO_DSH_BIN="$MACO_DSH_BIN" \
-  "$maco" supervise run "$fixture" --runtime codex --repo "$repo" \
+  --working-directory="$repo" -- env MARS_DSH_BIN="$MARS_DSH_BIN" \
+  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --runtime-bin "$codex_executable" \
-  --additional-runtime-bin "deepseek=$MACO_DSH_BIN" \
+  --additional-runtime-bin "deepseek=$MARS_DSH_BIN" \
   --qualify-deepseek-headless --prior-data "$prior_dsh" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

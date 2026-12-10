@@ -12,9 +12,9 @@ fn init_repo(identity: bool) -> (tempfile::TempDir, std::path::PathBuf) {
     if identity {
         let mut local =
             git2::Config::open(&repository.path().join("config")).expect("local config");
-        local.set_str("user.name", "maco test").expect("user.name");
+        local.set_str("user.name", "mars test").expect("user.name");
         local
-            .set_str("user.email", "maco-test@example.invalid")
+            .set_str("user.email", "mars-test@example.invalid")
             .expect("user.email");
     }
     std::fs::write(repo.join("README.md"), "baseline\n").expect("write baseline");
@@ -90,7 +90,7 @@ fn make_group_world_writable(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn write_stale_private_config(repo: &std::path::Path) {
-    let private = repo.join(".git/worktrees/prior/maco-private-git-v1");
+    let private = repo.join(".git/worktrees/prior/mars-private-git-v1");
     std::fs::create_dir_all(&private).expect("retained private dir");
     std::fs::write(private.join("config"), b"not-the-fixed-policy\n").expect("stale config");
 }
@@ -305,7 +305,7 @@ fn stale_retained_private_config_refuses_before_dispatch_and_reservation() {
         &[
             "changed from its fixed policy",
             "retained from a prior run is stale",
-            "maco-private-git-v1",
+            "mars-private-git-v1",
         ],
     );
     assert_shared_validation_independent(&repo);
@@ -314,7 +314,7 @@ fn stale_retained_private_config_refuses_before_dispatch_and_reservation() {
     assert!(causes.iter().any(|cause| {
         cause.contains("changed from its fixed policy")
             && cause.contains("retained from a prior run is stale")
-            && cause.contains("maco-private-git-v1")
+            && cause.contains("mars-private-git-v1")
     }));
 }
 

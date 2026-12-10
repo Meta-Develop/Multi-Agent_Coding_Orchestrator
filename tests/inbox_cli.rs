@@ -215,18 +215,18 @@ fn run_processes_default_fake_items_and_writes_expected_artifacts() -> Result<()
     assert!(item_reports[0]["independent_audit_lane"].is_null());
     assert_eq!(
         item_reports[0]["plan_path"],
-        ".maco/inbox/runs/default-flow/item-1-plan.json"
+        ".mars/inbox/runs/default-flow/item-1-plan.json"
     );
     assert_eq!(
         item_reports[0]["autopilot_report_path"],
-        ".maco/inbox/runs/default-flow/item-1-autopilot-report.json"
+        ".mars/inbox/runs/default-flow/item-1-autopilot-report.json"
     );
     assert_eq!(
         item_reports[0]["github_report_path"],
-        ".maco/inbox/runs/default-flow/item-1-github-report.json"
+        ".mars/inbox/runs/default-flow/item-1-github-report.json"
     );
 
-    let run_dir = repo_path.join(".maco/inbox/runs/default-flow");
+    let run_dir = repo_path.join(".mars/inbox/runs/default-flow");
     for artifact in [
         "scan-report.json",
         "selected-items.json",
@@ -332,7 +332,7 @@ fn sequential_inbox_runs_draw_down_rolling_quota_then_refuse_before_dispatch() -
     assert_eq!(first["item_reports"].as_array().map(Vec::len), Some(1));
     assert_eq!(first["item_reports"][0]["item_id"], "issue-101");
     let first_autopilot = read_json_file(
-        &repo_path.join(".maco/inbox/runs/rolling-quota-first/item-1-autopilot-report.json"),
+        &repo_path.join(".mars/inbox/runs/rolling-quota-first/item-1-autopilot-report.json"),
     )?;
     let first_budget = &first_autopilot["supervisor"]["run_budget"];
     assert_eq!(
@@ -377,7 +377,7 @@ fn sequential_inbox_runs_draw_down_rolling_quota_then_refuse_before_dispatch() -
     assert_eq!(second["refusals"].as_array().map(Vec::len), Some(1));
     assert_eq!(second["refusals"][0]["kind"], "hard_token_ceiling");
     let second_autopilot = read_json_file(
-        &repo_path.join(".maco/inbox/runs/rolling-quota-second/item-1-autopilot-report.json"),
+        &repo_path.join(".mars/inbox/runs/rolling-quota-second/item-1-autopilot-report.json"),
     )?;
     assert_eq!(second_autopilot["status"], "failed");
     assert_eq!(second_autopilot["success"], false);
@@ -398,7 +398,7 @@ fn sequential_inbox_runs_draw_down_rolling_quota_then_refuse_before_dispatch() -
             && denial["reason"]["denial"] == "new_dispatch_stopped"
     }));
     let second_github = read_json_file(
-        &repo_path.join(".maco/inbox/runs/rolling-quota-second/item-1-github-report.json"),
+        &repo_path.join(".mars/inbox/runs/rolling-quota-second/item-1-github-report.json"),
     )?;
     assert_eq!(second_github["status"], "skipped");
     assert_eq!(second_github["success"], false);
@@ -424,7 +424,7 @@ fn inbox_generates_run_ids_refuses_reuse_and_prunes_only_run_dirs() -> Result<()
     let run_id = report["run_id"].as_str().context("generated run id")?;
     assert!(run_id.starts_with("inbox-"));
     assert!(repo_path
-        .join(".maco/inbox/runs")
+        .join(".mars/inbox/runs")
         .join(run_id)
         .join("final-report.json")
         .exists());
@@ -460,8 +460,8 @@ fn inbox_generates_run_ids_refuses_reuse_and_prunes_only_run_dirs() -> Result<()
         ])?;
         assert_eq!(finalized["status"], "dry_run");
     }
-    let old_dir = repo_path.join(".maco/inbox/runs/aa-old");
-    let new_dir = repo_path.join(".maco/inbox/runs/zz-new");
+    let old_dir = repo_path.join(".mars/inbox/runs/aa-old");
+    let new_dir = repo_path.join(".mars/inbox/runs/zz-new");
 
     let latest = run_success_json(&[
         "inbox",
@@ -488,8 +488,8 @@ fn inbox_generates_run_ids_refuses_reuse_and_prunes_only_run_dirs() -> Result<()
     assert_eq!(prune["deleted_count"], 2);
     assert!(new_dir.exists(), "latest run must be kept");
     assert!(!old_dir.exists(), "old run should be pruned");
-    assert!(repo_path.join(".maco/inbox").exists());
-    assert!(repo_path.join(".maco").exists());
+    assert!(repo_path.join(".mars/inbox").exists());
+    assert!(repo_path.join(".mars").exists());
 
     Ok(())
 }
@@ -520,7 +520,7 @@ fn status_and_collect_return_sanitized_repo_relative_reports() -> Result<()> {
         "--json",
     ])?;
     assert_eq!(status["run_id"], "collectable");
-    assert_eq!(status["run_dir"], ".maco/inbox/runs/collectable");
+    assert_eq!(status["run_dir"], ".mars/inbox/runs/collectable");
     assert_eq!(status["artifacts"]["scan_report"], true);
     assert_eq!(status["artifacts"]["selected_items"], true);
     assert_eq!(status["artifacts"]["final_report"], true);
@@ -596,9 +596,9 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
         assert_eq!(report["status"], "dry_run");
     }
 
-    let verified_dir = repo_path.join(".maco/inbox/runs/verified");
+    let verified_dir = repo_path.join(".mars/inbox/runs/verified");
     let marker: Value = serde_json::from_slice(
-        &fs::read(verified_dir.join(".maco-artifact-final.json")).context("read marker")?,
+        &fs::read(verified_dir.join(".mars-artifact-final.json")).context("read marker")?,
     )
     .context("parse marker")?;
     assert_eq!(marker["publish_requested"], false);
@@ -619,7 +619,7 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
     assert_eq!(verified["final_report"]["status"], "dry_run");
     assert_eq!(verified["artifacts"]["item_plan_count"], 1);
 
-    let active_dir = repo_path.join(".maco/inbox/runs/active");
+    let active_dir = repo_path.join(".mars/inbox/runs/active");
     fs::create_dir(&active_dir).context("create active run")?;
     fs::set_permissions(&active_dir, fs::Permissions::from_mode(0o700))
         .context("chmod active run")?;
@@ -658,12 +658,12 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
     assert!(active_collect.contains("active or unfinalized"));
 
     write_json_file(
-        &repo_path.join(".maco/inbox/runs/report-tamper/final-report.json"),
+        &repo_path.join(".mars/inbox/runs/report-tamper/final-report.json"),
         &json!({"status": "succeeded", "success": true}),
     )?;
     assert_corrupt_inbox_status(&repo_path, "report-tamper")?;
 
-    let hmac_path = repo_path.join(".maco/inbox/runs/hmac-tamper/.maco-artifact-final.json");
+    let hmac_path = repo_path.join(".mars/inbox/runs/hmac-tamper/.mars-artifact-final.json");
     let mut hmac_marker: Value =
         serde_json::from_slice(&fs::read(&hmac_path)?).context("parse hmac marker")?;
     hmac_marker["hmac_sha256"] = Value::String("00".repeat(32));
@@ -671,7 +671,7 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
     assert_corrupt_inbox_status(&repo_path, "hmac-tamper")?;
 
     fs::write(
-        repo_path.join(".maco/inbox/runs/marker-malformed/.maco-artifact-final.json"),
+        repo_path.join(".mars/inbox/runs/marker-malformed/.mars-artifact-final.json"),
         "{not json\n",
     )?;
     assert_corrupt_inbox_status(&repo_path, "marker-malformed")?;
@@ -717,10 +717,10 @@ fn dry_run_cli_does_not_launch_autopilot() -> Result<()> {
     assert_eq!(report["selected_item_count"], 1);
     assert_eq!(report["item_reports"][0]["status"], "dry_run");
     assert_eq!(report["item_reports"][0]["autopilot_success"], Value::Null);
-    assert!(!repo_path.join(".maco/autopilot/runs").exists());
+    assert!(!repo_path.join(".mars/autopilot/runs").exists());
 
     let skipped =
-        read_json_file(&repo_path.join(".maco/inbox/runs/dry/item-1-autopilot-report.json"))?;
+        read_json_file(&repo_path.join(".mars/inbox/runs/dry/item-1-autopilot-report.json"))?;
     assert_eq!(skipped["status"], "skipped");
     assert_eq!(
         skipped["reason"],
@@ -735,7 +735,7 @@ fn dry_run_config_does_not_require_cli_flag() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     let repo_path = create_committed_repo(temp.path())?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({
             "action_policy": "dry_run",
             "selection": {"max_items": 1}
@@ -756,7 +756,7 @@ fn dry_run_config_does_not_require_cli_flag() -> Result<()> {
     assert_eq!(report["action_policy"], "dry_run");
     assert_eq!(report["status"], "dry_run");
     assert_eq!(report["selected_item_count"], 1);
-    assert!(!repo_path.join(".maco/autopilot/runs").exists());
+    assert!(!repo_path.join(".mars/autopilot/runs").exists());
 
     Ok(())
 }
@@ -768,8 +768,8 @@ fn invalid_repository_configs_fail_before_run_artifact_creation() -> Result<()> 
 
     let temp = TempDir::new().context("tempdir")?;
     let repo_path = create_committed_repo(temp.path())?;
-    let config_path = repo_path.join("maco-inbox.json");
-    let run_dir = repo_path.join(".maco/inbox/runs/invalid-config");
+    let config_path = repo_path.join("mars-inbox.json");
+    let run_dir = repo_path.join(".mars/inbox/runs/invalid-config");
 
     for value in [
         json!({"selection": {"unknown": "do-not-expose-this-value"}}),
@@ -827,7 +827,7 @@ fn permission_config_overrides_legacy_action_policy() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     let repo_path = create_committed_repo(temp.path())?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({
             "action_policy": "github",
             "permission_mode": "fake",
@@ -869,7 +869,7 @@ fn assert_github_intake_failed_closed(
 
     let scan = read_json_file(
         &repo_path
-            .join(".maco/inbox/runs")
+            .join(".mars/inbox/runs")
             .join(run_id)
             .join("scan-report.json"),
     )?;
@@ -880,7 +880,7 @@ fn assert_github_intake_failed_closed(
         "unexpected intake failure: {message}"
     );
 
-    assert!(!repo_path.join(".maco/autopilot/runs").exists());
+    assert!(!repo_path.join(".mars/autopilot/runs").exists());
     let gh_log = fs::read_to_string(&gh.log_path).unwrap_or_default();
     assert!(!gh_log.contains("comment"));
     assert!(!gh_log.contains("pr create"));
@@ -898,7 +898,7 @@ fn github_read_permission_fails_closed_before_planning_without_intake_capability
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-read-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({"selection": {"pull_requests": false, "max_items": 1}}),
     )?;
     commit_all(&Repository::open(&repo_path)?, "inbox github read config")?;
@@ -923,7 +923,7 @@ fn github_read_permission_fails_closed_before_planning_without_intake_capability
     assert_eq!(report["permission_mode"], "github_read");
     assert_github_intake_failed_closed(&report, &repo_path, "github-read", &gh)?;
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-read/item-1-plan.json")
+        .join(".mars/inbox/runs/github-read/item-1-plan.json")
         .exists());
 
     Ok(())
@@ -935,7 +935,7 @@ fn github_local_fails_closed_before_local_publication_without_intake_capability(
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-local-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({"selection": {"pull_requests": false, "max_items": 1}}),
     )?;
     commit_all(&Repository::open(&repo_path)?, "inbox github local config")?;
@@ -959,7 +959,7 @@ fn github_local_fails_closed_before_local_publication_without_intake_capability(
     assert_eq!(report["permission_mode"], "github_local");
     assert_github_intake_failed_closed(&report, &repo_path, "github-local", &gh)?;
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-local/item-1-github-report.json")
+        .join(".mars/inbox/runs/github-local/item-1-github-report.json")
         .exists());
 
     Ok(())
@@ -971,7 +971,7 @@ fn github_pr_permission_dry_run_fails_closed_without_intake_capability() -> Resu
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-pr-dry-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({"selection": {"pull_requests": false, "max_items": 1}}),
     )?;
     commit_all(&Repository::open(&repo_path)?, "inbox github pr config")?;
@@ -997,7 +997,7 @@ fn github_pr_permission_dry_run_fails_closed_without_intake_capability() -> Resu
     assert_eq!(report["permission_mode"], "github_pr");
     assert_github_intake_failed_closed(&report, &repo_path, "github-pr-dry", &gh)?;
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-pr-dry/item-1-plan.json")
+        .join(".mars/inbox/runs/github-pr-dry/item-1-plan.json")
         .exists());
 
     Ok(())
@@ -1009,7 +1009,7 @@ fn github_git_permission_dry_run_fails_closed_without_intake_capability() -> Res
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-git-dry-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({"selection": {"pull_requests": false, "max_items": 1}}),
     )?;
     commit_all(&Repository::open(&repo_path)?, "inbox github git config")?;
@@ -1035,7 +1035,7 @@ fn github_git_permission_dry_run_fails_closed_without_intake_capability() -> Res
     assert_eq!(report["permission_mode"], "github_git");
     assert_github_intake_failed_closed(&report, &repo_path, "github-git-dry", &gh)?;
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-git-dry/item-1-plan.json")
+        .join(".mars/inbox/runs/github-git-dry/item-1-plan.json")
         .exists());
 
     Ok(())
@@ -1047,7 +1047,7 @@ fn github_git_permission_refuses_without_bound_external_reviewer() -> Result<()>
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-git-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({
             "selection": {"pull_requests": false, "max_items": 1},
             "default_validation_commands": ["true"]
@@ -1073,7 +1073,7 @@ fn github_git_permission_refuses_without_bound_external_reviewer() -> Result<()>
 
     assert!(error.contains("external reviewer"));
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-git-publish")
+        .join(".mars/inbox/runs/github-git-publish")
         .exists());
     assert!(
         !gh.log_path.exists(),
@@ -1089,7 +1089,7 @@ fn github_pr_permission_refuses_without_bound_external_reviewer() -> Result<()> 
     let repo_path = create_committed_repo(temp.path())?;
     add_https_origin(&repo_path, "github-pr-origin")?;
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({
             "selection": {"pull_requests": false, "max_items": 1},
             "default_validation_commands": ["true"]
@@ -1115,7 +1115,7 @@ fn github_pr_permission_refuses_without_bound_external_reviewer() -> Result<()> 
 
     assert!(error.contains("external reviewer"));
     assert!(!repo_path
-        .join(".maco/inbox/runs/github-pr-publish")
+        .join(".mars/inbox/runs/github-pr-publish")
         .exists());
     assert!(
         !gh.log_path.exists(),
@@ -1136,7 +1136,7 @@ fn github_full_workspace_refuses_without_bound_external_reviewer() -> Result<()>
     ] {
         add_https_origin(repo_path, repository_name)?;
         write_json_file(
-            &repo_path.join("maco-inbox.json"),
+            &repo_path.join("mars-inbox.json"),
             &json!({
                 "selection": {"pull_requests": false, "max_items": 1},
                 "default_validation_commands": [validation]
@@ -1253,7 +1253,7 @@ fn run_with_custom_codex_bin_fails_closed_without_executing_it() -> Result<()> {
     assert_eq!(report["selected_item_count"], 1);
     assert_eq!(report["item_reports"][0]["autopilot_success"], false);
     let autopilot =
-        read_json_file(&repo_path.join(".maco/inbox/runs/codex-bin/item-1-autopilot-report.json"))?;
+        read_json_file(&repo_path.join(".mars/inbox/runs/codex-bin/item-1-autopilot-report.json"))?;
     assert_eq!(autopilot["success"], false);
     let environment_failures =
         serde_json::to_string(&autopilot["supervisor"]["environment_failures"])
@@ -1485,9 +1485,9 @@ fn workspace_scan_aggregates_multiple_fake_repos_without_leaking_paths() -> Resu
     let serialized = serde_json::to_string(&scan).context("serialize workspace scan")?;
     assert_public_json_is_sanitized(&serialized, temp.path());
     assert!(!serialized.contains("secret-value"));
-    assert!(!issue_repo.join(".maco/autopilot/runs").exists());
-    assert!(!mixed_repo.join(".maco/autopilot/runs").exists());
-    assert!(!disabled_repo.join(".maco/autopilot/runs").exists());
+    assert!(!issue_repo.join(".mars/autopilot/runs").exists());
+    assert!(!mixed_repo.join(".mars/autopilot/runs").exists());
+    assert!(!disabled_repo.join(".mars/autopilot/runs").exists());
 
     Ok(())
 }
@@ -1576,8 +1576,8 @@ fn workspace_scan_uses_default_github_read_and_repo_fake_override() -> Result<()
     assert!(!gh_log.contains("pr list"));
     assert!(!gh_log.contains("comment"));
     assert_no_approval_or_merge_in_gh_log(&gh_log);
-    assert!(!github_repo.join(".maco/autopilot/runs").exists());
-    assert!(!fake_repo.join(".maco/autopilot/runs").exists());
+    assert!(!github_repo.join(".mars/autopilot/runs").exists());
+    assert!(!fake_repo.join(".mars/autopilot/runs").exists());
 
     let serialized = serde_json::to_string(&scan).context("serialize workspace scan")?;
     assert_public_json_is_sanitized(&serialized, temp.path());
@@ -1650,7 +1650,7 @@ fn workspace_watch_once_runs_one_workspace_iteration() -> Result<()> {
     assert!(runs[0]["run_dir"]
         .as_str()
         .context("workspace run dir")?
-        .starts_with(".maco/inbox-workspace/runs/inbox-workspace-"));
+        .starts_with(".mars/inbox-workspace/runs/inbox-workspace-"));
     let repo_entry = workspace_repo_entry(&runs[0], "watch")?;
     assert_eq!(repo_entry["status"], "dry_run");
     assert_eq!(repo_entry["success"], true);
@@ -1737,13 +1737,13 @@ fn workspace_run_non_strict_continues_and_strict_fails_on_refusal() -> Result<()
     assert_eq!(report["repo_counts"]["refused"], 1);
     assert_eq!(
         report["run_dir"],
-        ".maco/inbox-workspace/runs/workspace-partial"
+        ".mars/inbox-workspace/runs/workspace-partial"
     );
     assert_eq!(report["auto_merge_performed"], false);
     assert_eq!(report["auto_approval_performed"], false);
     assert!(temp
         .path()
-        .join(".maco/inbox-workspace/runs/workspace-partial/final-report.json")
+        .join(".mars/inbox-workspace/runs/workspace-partial/final-report.json")
         .exists());
 
     let good_entry = workspace_repo_entry(&report, "good")?;
@@ -1894,7 +1894,7 @@ fn workspace_run_github_modes_fail_closed_without_intake_capability() -> Result<
         .as_str()
         .context("read next action")?
         .contains("repair inbox intake"));
-    assert!(!read_repo.join(".maco/autopilot/runs").exists());
+    assert!(!read_repo.join(".mars/autopilot/runs").exists());
 
     let local_entry = workspace_repo_entry(&read_local, "local")?;
     assert_eq!(local_entry["permission_mode"], "github_local");
@@ -1902,7 +1902,7 @@ fn workspace_run_github_modes_fail_closed_without_intake_capability() -> Result<
     assert_eq!(local_entry["success"], false);
     assert_eq!(local_entry["run_report"]["status"], "failed");
     assert_eq!(local_entry["run_report"]["selected_item_count"], 0);
-    assert!(!local_repo.join(".maco/autopilot/runs").exists());
+    assert!(!local_repo.join(".mars/autopilot/runs").exists());
 
     let git_repo = create_named_committed_repo(temp.path(), "git-repo")?;
     let pr_repo = create_named_committed_repo(temp.path(), "pr-repo")?;
@@ -1960,14 +1960,14 @@ fn workspace_run_github_modes_fail_closed_without_intake_capability() -> Result<
     assert_eq!(git_entry["status"], "failed");
     assert_eq!(git_entry["run_report"]["status"], "failed");
     assert_eq!(git_entry["run_report"]["selected_item_count"], 0);
-    assert!(!git_repo.join(".maco/autopilot/runs").exists());
+    assert!(!git_repo.join(".mars/autopilot/runs").exists());
 
     let pr_entry = workspace_repo_entry(&dry_publish, "github-pr")?;
     assert_eq!(pr_entry["permission_mode"], "github_pr");
     assert_eq!(pr_entry["status"], "failed");
     assert_eq!(pr_entry["run_report"]["status"], "failed");
     assert_eq!(pr_entry["run_report"]["selected_item_count"], 0);
-    assert!(!pr_repo.join(".maco/autopilot/runs").exists());
+    assert!(!pr_repo.join(".mars/autopilot/runs").exists());
 
     let gh_log = fs::read_to_string(&gh.log_path).unwrap_or_default();
     assert!(!gh_log.contains("issue comment"));
@@ -2079,7 +2079,7 @@ fn workspace_run_fails_closed_real_publication_modes_before_intake() -> Result<(
     }
 
     let repo_run_artifact = read_json_file(&temp.path().join(
-        ".maco/inbox-workspace/runs/workspace-publish-no-validation/repo-github-pr-run-report.json",
+        ".mars/inbox-workspace/runs/workspace-publish-no-validation/repo-github-pr-run-report.json",
     ))?;
     assert_eq!(repo_run_artifact["phase"], "run");
     assert_eq!(repo_run_artifact["status"], "failed");
@@ -2088,9 +2088,9 @@ fn workspace_run_fails_closed_real_publication_modes_before_intake() -> Result<(
         .as_str()
         .context("artifact refusal message")?
         .contains("external reviewer"));
-    assert!(!git_repo.join(".maco/autopilot/runs").exists());
-    assert!(!pr_repo.join(".maco/autopilot/runs").exists());
-    assert!(!full_repo.join(".maco/autopilot/runs").exists());
+    assert!(!git_repo.join(".mars/autopilot/runs").exists());
+    assert!(!pr_repo.join(".mars/autopilot/runs").exists());
+    assert!(!full_repo.join(".mars/autopilot/runs").exists());
 
     assert!(
         !gh.log_path.exists(),
@@ -2106,7 +2106,7 @@ fn workspace_run_fails_closed_real_publication_modes_before_intake() -> Result<(
 #[test]
 fn workspace_scan_error_redacts_generic_temp_absolute_paths() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
-    let secret_path = PathBuf::from(format!("/tmp/maco-secret-path-{}", std::process::id()));
+    let secret_path = PathBuf::from(format!("/tmp/mars-secret-path-{}", std::process::id()));
     let config_path = temp.path().join("workspace-redact-generic-path.json");
     write_json_file(
         &config_path,
@@ -2154,7 +2154,7 @@ fn workspace_scan_error_redacts_generic_temp_absolute_paths() -> Result<()> {
 
     let serialized = serde_json::to_string(&scan).context("serialize workspace scan")?;
     assert_public_json_is_sanitized(&serialized, temp.path());
-    assert!(!serialized.contains("/tmp/maco-secret-path"));
+    assert!(!serialized.contains("/tmp/mars-secret-path"));
     assert!(!serialized.contains(path_str(&secret_path)?));
 
     Ok(())
@@ -2263,7 +2263,7 @@ fn repeated_workspace_run_suppresses_duplicate_items_for_same_repo() -> Result<(
         .as_array()
         .context("second item reports")?
         .is_empty());
-    let autopilot_runs = repo_path.join(".maco/autopilot/runs");
+    let autopilot_runs = repo_path.join(".mars/autopilot/runs");
     assert!(fs::read_dir(&autopilot_runs)
         .context("list autopilot runs")?
         .filter_map(|entry| entry.ok())
@@ -2474,14 +2474,14 @@ fn non_overlapping_locks_do_not_refuse_inbox_run() -> Result<()> {
 #[test]
 fn dirty_primary_real_file_refuses_run_while_runtime_paths_are_ignored() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
-    let repo_path = create_committed_repo_without_maco_ignore(temp.path())?;
+    let repo_path = create_committed_repo_without_mars_ignore(temp.path())?;
     write_file(
         &repo_path.join("README.md"),
         "# Smoke\n\nreal dirty change\n",
     )?;
-    write_file(&repo_path.join(".maco/inbox/runs/old/state.json"), "{}\n")?;
+    write_file(&repo_path.join(".mars/inbox/runs/old/state.json"), "{}\n")?;
     make_inbox_artifact_root_private(&repo_path)?;
-    write_file(&repo_path.join(".maco-cache/inbox/state.json"), "{}\n")?;
+    write_file(&repo_path.join(".mars-cache/inbox/state.json"), "{}\n")?;
 
     let report = run_inbox_refusal(&repo_path, "dirty-primary")?;
 
@@ -2497,23 +2497,23 @@ fn dirty_primary_real_file_refuses_run_while_runtime_paths_are_ignored() -> Resu
     let refusals = report["artifacts"]["run_dir"]
         .as_str()
         .context("artifact root")?;
-    assert_eq!(refusals, ".maco/inbox/runs/dirty-primary");
+    assert_eq!(refusals, ".mars/inbox/runs/dirty-primary");
 
     let serialized = serde_json::to_string(&report).context("serialize report")?;
     assert_public_json_is_sanitized(&serialized, &repo_path);
-    assert!(!serialized.contains(".maco-cache/inbox/state.json"));
+    assert!(!serialized.contains(".mars-cache/inbox/state.json"));
     assert!(serialized.contains("README.md"));
 
     Ok(())
 }
 
 #[test]
-fn maco_runtime_paths_do_not_self_block() -> Result<()> {
+fn mars_runtime_paths_do_not_self_block() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
-    let repo_path = create_committed_repo_without_maco_ignore(temp.path())?;
-    write_file(&repo_path.join(".maco/inbox/runs/old/state.json"), "{}\n")?;
+    let repo_path = create_committed_repo_without_mars_ignore(temp.path())?;
+    write_file(&repo_path.join(".mars/inbox/runs/old/state.json"), "{}\n")?;
     make_inbox_artifact_root_private(&repo_path)?;
-    write_file(&repo_path.join(".maco-cache/inbox/state.json"), "{}\n")?;
+    write_file(&repo_path.join(".mars-cache/inbox/state.json"), "{}\n")?;
 
     let report = run_success_json(&[
         "inbox",
@@ -2547,7 +2547,7 @@ fn fake_mode_inbox_skips_configured_validation_commands_without_executing_them()
     // commands; the marker file proves the command was not executed.
     let marker = temp.path().join("validation-executed.marker");
     write_json_file(
-        &repo_path.join("maco-inbox.json"),
+        &repo_path.join("mars-inbox.json"),
         &json!({
             "selection": {"max_items": 1},
             "max_repair_attempts": 0,
@@ -2583,7 +2583,7 @@ fn fake_mode_inbox_skips_configured_validation_commands_without_executing_them()
     assert_eq!(report["item_reports"][0]["autopilot_success"], true);
 
     let autopilot =
-        read_json_file(&repo_path.join(".maco/inbox/runs/timeout/item-1-autopilot-report.json"))?;
+        read_json_file(&repo_path.join(".mars/inbox/runs/timeout/item-1-autopilot-report.json"))?;
     assert_eq!(autopilot["validation"]["status"], "skipped");
     assert!(autopilot["validation"]["reports"]
         .as_array()
@@ -2619,7 +2619,7 @@ fn auto_merge_is_never_performed() -> Result<()> {
 
     assert_eq!(report["auto_merge_performed"], false);
     let autopilot = read_json_file(
-        &repo_path.join(".maco/inbox/runs/no-auto-merge/item-1-autopilot-report.json"),
+        &repo_path.join(".mars/inbox/runs/no-auto-merge/item-1-autopilot-report.json"),
     )?;
     assert_eq!(autopilot["auto_merge_requested"], false);
     assert_eq!(autopilot["auto_merge_performed"], false);
@@ -2646,7 +2646,7 @@ fn make_inbox_artifact_root_private(_repo: &Path) -> Result<()> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(
-            _repo.join(".maco/inbox/runs"),
+            _repo.join(".mars/inbox/runs"),
             fs::Permissions::from_mode(0o700),
         )
         .context("chmod inbox artifact root")?;
@@ -2727,7 +2727,7 @@ fn assert_public_json_is_sanitized(serialized: &str, repo_path: &Path) {
     assert!(!serialized.contains(&repo_path.display().to_string()));
     assert!(!serialized.contains("/mnt/d/"));
     assert!(!serialized.contains("/home/"));
-    assert!(!serialized.contains("/tmp/maco-secret-path"));
+    assert!(!serialized.contains("/tmp/mars-secret-path"));
     assert!(!serialized.contains("C:\\Users\\"));
 }
 
@@ -2783,9 +2783,9 @@ fn run_failure_stderr_with_optional_path(args: &[&str], path_dir: Option<&Path>)
     if let Some(path_dir) = path_dir {
         command.env("PATH", path_with_prefix(path_dir)?);
     }
-    let output = command.output().context("run maco")?;
+    let output = command.output().context("run mars")?;
     if output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     Ok(String::from_utf8_lossy(&output.stderr).into_owned())
 }
@@ -2812,16 +2812,16 @@ fn run_json_command(
     if let Some(path_dir) = path_dir {
         command.env("PATH", path_with_prefix(path_dir)?);
     }
-    let output = command.output().context("run maco")?;
+    let output = command.output().context("run mars")?;
     if expect_success && !output.status.success() {
         anyhow::bail!(
-            "maco command failed: stdout: {} stderr: {}",
+            "mars command failed: stdout: {} stderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }
     if !expect_success && output.status.success() {
-        anyhow::bail!("maco command unexpectedly succeeded");
+        anyhow::bail!("mars command unexpectedly succeeded");
     }
     serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
@@ -2863,11 +2863,11 @@ JSON
     printf 'https://github.test/acme/demo/comment/1\n'
     ;;
   "pr create")
-    printf 'https://github.com/maco-tests/inbox-fixture/pull/1\n'
+    printf 'https://github.com/mars-tests/inbox-fixture/pull/1\n'
     ;;
   "pr view")
     cat <<'JSON'
-{{"url":"https://github.com/maco-tests/inbox-fixture/pull/1","headRefOid":"1111111111111111111111111111111111111111","baseRefOid":"2222222222222222222222222222222222222222","number":1,"baseRefName":"main","state":"OPEN","isDraft":true,"title":"Agent inbox fixture changes","body":"Prepared Inbox fixture\n<!-- maco-publication-marker:0000000000000000000000000000000000000000000000000000000000000000 -->\n","headRefName":"maco/autopilot/inbox-fixture","headRepository":{{"name":"inbox-fixture","nameWithOwner":"maco-tests/inbox-fixture"}},"headRepositoryOwner":{{"login":"maco-tests"}},"isCrossRepository":false,"author":{{"login":"maco-test-publisher"}}}}
+{{"url":"https://github.com/mars-tests/inbox-fixture/pull/1","headRefOid":"1111111111111111111111111111111111111111","baseRefOid":"2222222222222222222222222222222222222222","number":1,"baseRefName":"main","state":"OPEN","isDraft":true,"title":"Agent inbox fixture changes","body":"Prepared Inbox fixture\n<!-- maco-publication-marker:0000000000000000000000000000000000000000000000000000000000000000 -->\n","headRefName":"mars/autopilot/inbox-fixture","headRepository":{{"name":"inbox-fixture","nameWithOwner":"mars-tests/inbox-fixture"}},"headRepositoryOwner":{{"login":"mars-tests"}},"isCrossRepository":false,"author":{{"login":"mars-test-publisher"}}}}
 JSON
     ;;
   *)
@@ -2887,7 +2887,7 @@ fn fake_gh_receipt_fixture_uses_https_marker_and_exact_provenance_shape() -> Res
     let fixture = write_fake_gh(temp.path())?;
     let script = fs::read_to_string(fixture.path_dir.join("gh")).context("read fake gh")?;
 
-    assert!(script.contains("https://github.com/maco-tests/inbox-fixture/pull/1"));
+    assert!(script.contains("https://github.com/mars-tests/inbox-fixture/pull/1"));
     assert!(script.contains("maco-publication-marker:"));
     for field in [
         "headRefOid",
@@ -3075,10 +3075,10 @@ fn create_committed_repo(root: &Path) -> Result<std::path::PathBuf> {
 }
 
 fn create_named_committed_repo(root: &Path, name: &str) -> Result<std::path::PathBuf> {
-    create_named_committed_repo_with_gitignore(root, name, ".maco/\n.maco-cache/\n")
+    create_named_committed_repo_with_gitignore(root, name, ".mars/\n.mars-cache/\n")
 }
 
-fn create_committed_repo_without_maco_ignore(root: &Path) -> Result<std::path::PathBuf> {
+fn create_committed_repo_without_mars_ignore(root: &Path) -> Result<std::path::PathBuf> {
     create_committed_repo_with_gitignore(root, "# runtime paths intentionally unignored\n")
 }
 
@@ -3113,10 +3113,10 @@ fn create_named_committed_repo_with_gitignore(
     let repo = Repository::open(&repo_path).context("open repo")?;
     let mut config = repo.config().context("repo config")?;
     config
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .context("set user name")?;
     config
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .context("set user email")?;
     commit_all(&repo, "initial commit")?;
 
@@ -3130,7 +3130,7 @@ fn add_https_origin(repo: &Path, repository_name: &str) -> Result<()> {
         "remote",
         "add",
         "origin",
-        &format!("https://github.com/maco-tests/{repository_name}.git"),
+        &format!("https://github.com/mars-tests/{repository_name}.git"),
     ])
 }
 
@@ -3154,7 +3154,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

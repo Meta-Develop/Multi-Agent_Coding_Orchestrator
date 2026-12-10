@@ -180,7 +180,7 @@ fn serialized_result_matches_schema_document_invariants() {
     .expect("parse result schema");
     assert_eq!(
         schema["$id"],
-        "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/eval-harness-result-v1.schema.json"
+        "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/eval-harness-result-v1.schema.json"
     );
     for key in [
         "version",

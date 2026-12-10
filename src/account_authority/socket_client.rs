@@ -217,7 +217,7 @@ fn required_string_field(value: &Value, field: &str) -> Result<String> {
 #[cfg(target_os = "linux")]
 fn next_request_id() -> String {
     let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-    format!("maco-cam-{id}")
+    format!("mars-cam-{id}")
 }
 
 #[cfg(target_os = "linux")]

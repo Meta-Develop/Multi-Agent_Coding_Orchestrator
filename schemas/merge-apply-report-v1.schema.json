@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/merge-apply-report-v1.schema.json",
-  "title": "MACO Merge Apply Report v1",
-  "description": "Contract for `maco merge apply --json`. A blocked report is emitted before the command exits unsuccessfully.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/merge-apply-report-v1.schema.json",
+  "title": "MARS Merge Apply Report v1",
+  "description": "Contract for `mars merge apply --json`. A blocked report is emitted before the command exits unsuccessfully.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

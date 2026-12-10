@@ -14,7 +14,7 @@ use super::error::OptimizerError;
 use super::features::{FeatureBag, FeatureValue};
 use super::ids::FeatureId;
 
-pub const SEED_EVIDENCE_SCHEMA: &str = "maco.optimizer.seed-evidence.v0";
+pub const SEED_EVIDENCE_SCHEMA: &str = "mars.optimizer.seed-evidence.v0";
 pub const SHIPPED_SEED_EVIDENCE_JSON: &str = include_str!("data/seed-evidence-v0.json");
 
 /// Tracked seed-evidence document. Unknown top-level keys fail closed so a
@@ -239,7 +239,7 @@ mod tests {
     fn role_model_table_fails_closed_as_seed_evidence() {
         let error = parse_seed_evidence(
             r#"{
-                "schema": "maco.optimizer.seed-evidence.v0",
+                "schema": "mars.optimizer.seed-evidence.v0",
                 "observations": [
                     {"model": "any", "axis": "cost", "value": 1, "source": "test"}
                 ],
@@ -259,7 +259,7 @@ mod tests {
     fn empty_or_rule_shaped_documents_fail_closed() {
         let empty = parse_seed_evidence(
             r#"{
-                "schema": "maco.optimizer.seed-evidence.v0",
+                "schema": "mars.optimizer.seed-evidence.v0",
                 "observations": []
             }"#,
         )
@@ -268,7 +268,7 @@ mod tests {
 
         let wrong_schema = parse_seed_evidence(
             r#"{
-                "schema": "maco.optimizer.model-policy.v1",
+                "schema": "mars.optimizer.model-policy.v1",
                 "observations": [
                     {"model": "any", "axis": "cost", "value": 1, "source": "test"}
                 ]

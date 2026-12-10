@@ -42,22 +42,22 @@ fn consult_ask_fake_runtime_writes_report_and_artifacts() -> Result<()> {
         .context("question summary")?
         .contains("<redacted:local-path>"));
     assert!(repo_path
-        .join(".maco/consult/runs/consult-fake/trusted/question.md")
+        .join(".mars/consult/runs/consult-fake/trusted/question.md")
         .exists());
     assert!(repo_path
-        .join(".maco/consult/runs/consult-fake/trusted/consultant-report.json")
+        .join(".mars/consult/runs/consult-fake/trusted/consultant-report.json")
         .exists());
     assert!(repo_path
-        .join(".maco/consult/runs/consult-fake/trusted/raw.log")
+        .join(".mars/consult/runs/consult-fake/trusted/raw.log")
         .exists());
     assert!(repo_path
-        .join(".maco/consult/runs/consult-fake/trusted/schemas/consultant-report.schema.json")
+        .join(".mars/consult/runs/consult-fake/trusted/schemas/consultant-report.schema.json")
         .exists());
     assert!(!repo_path
-        .join(".maco/consult/runs/consult-fake/incoming")
+        .join(".mars/consult/runs/consult-fake/incoming")
         .exists());
     assert!(!repo_path
-        .join(".maco/consult/runs/consult-fake/capture")
+        .join(".mars/consult/runs/consult-fake/capture")
         .exists());
 
     let run_id = RunId::new("consult-fake")?;
@@ -118,11 +118,11 @@ fn consult_operational_refusal_is_redacted_and_finalized() -> Result<()> {
     assert_eq!(report["success"], false);
     assert_eq!(report["status"], "failed");
     assert_eq!(report["question_summary"], "<redacted:refused-question>");
-    let run_dir = repo_path.join(".maco/consult/runs/consult-refused");
+    let run_dir = repo_path.join(".mars/consult/runs/consult-refused");
     let question = fs::read(run_dir.join("trusted/question.md"))?;
     let raw = fs::read(run_dir.join("trusted/raw.log"))?;
     let final_report = fs::read(run_dir.join("trusted/consultant-report.json"))?;
-    let marker = fs::read(run_dir.join(".maco-artifact-final.json"))?;
+    let marker = fs::read(run_dir.join(".mars-artifact-final.json"))?;
     for artifact in [&question, &raw, &final_report, &marker] {
         assert!(!String::from_utf8_lossy(artifact).contains("never-persist-this"));
     }
@@ -159,7 +159,7 @@ fn consult_operational_refusal_is_redacted_and_finalized() -> Result<()> {
         .contains("--consultant-bin"));
     let missing_bin_id = RunId::new("consult-missing-bin")?;
     ArtifactRunReader::open(&repo_path, RunArtifactFamily::Consult, &missing_bin_id)?;
-    let missing_bin_dir = repo_path.join(".maco/consult/runs/consult-missing-bin");
+    let missing_bin_dir = repo_path.join(".mars/consult/runs/consult-missing-bin");
     assert!(!missing_bin_dir.join("incoming").exists());
     assert!(!missing_bin_dir.join("capture").exists());
     Ok(())
@@ -183,7 +183,7 @@ fn consult_artifact_reader_rejects_tampered_final_report() -> Result<()> {
     let run_id = RunId::new("consult-tamper")?;
     ArtifactRunReader::open(&repo_path, RunArtifactFamily::Consult, &run_id)?;
     fs::write(
-        repo_path.join(".maco/consult/runs/consult-tamper/trusted/consultant-report.json"),
+        repo_path.join(".mars/consult/runs/consult-tamper/trusted/consultant-report.json"),
         b"{}\n",
     )?;
     let error = match ArtifactRunReader::open(&repo_path, RunArtifactFamily::Consult, &run_id) {
@@ -211,7 +211,7 @@ fn consult_artifact_reader_rejects_tampered_final_report() -> Result<()> {
         "--json",
     ])?;
     let marker_path =
-        repo_path.join(".maco/consult/runs/consult-marker-tamper/.maco-artifact-final.json");
+        repo_path.join(".mars/consult/runs/consult-marker-tamper/.mars-artifact-final.json");
     let mut marker: Value = serde_json::from_slice(&fs::read(&marker_path)?)?;
     marker["hmac_sha256"] = Value::String("0".repeat(64));
     let mut marker_bytes = serde_json::to_vec_pretty(&marker)?;
@@ -314,8 +314,8 @@ fn consult_artifacts_list_latest_prune_and_refuse_run_id_reuse() -> Result<()> {
     ])?;
     assert_eq!(prune["delete_candidate_count"], 1);
     assert_eq!(prune["deleted_count"], 1);
-    assert!(repo_path.join(".maco/consult/runs/consult-two").exists());
-    assert!(!repo_path.join(".maco/consult/runs/consult-one").exists());
+    assert!(repo_path.join(".mars/consult/runs/consult-two").exists());
+    assert!(!repo_path.join(".mars/consult/runs/consult-one").exists());
 
     Ok(())
 }
@@ -383,16 +383,16 @@ fn consult_custom_codex_is_confined_but_never_publishable() -> Result<()> {
     assert!(command.iter().any(|arg| arg == "--strict-config"));
     assert!(command
         .iter()
-        .any(|arg| arg == "default_permissions=\"maco_external_codex\""));
+        .any(|arg| arg == "default_permissions=\"mars_external_codex\""));
     assert!(command
         .iter()
-        .any(|arg| { arg == "permissions.maco_external_codex.network={enabled=false}" }));
+        .any(|arg| { arg == "permissions.mars_external_codex.network={enabled=false}" }));
     assert!(
         command_contains_sequence(
             command,
             &[
                 "-c",
-                "permissions.maco_external_codex.network={enabled=false}",
+                "permissions.mars_external_codex.network={enabled=false}",
                 "-c",
                 "<redacted:local-path>",
                 "-c",
@@ -407,7 +407,7 @@ fn consult_custom_codex_is_confined_but_never_publishable() -> Result<()> {
     );
     assert!(!command.iter().any(|arg| {
         arg.as_str()
-            .is_some_and(|text| text.starts_with("permissions.maco_external_codex.filesystem="))
+            .is_some_and(|text| text.starts_with("permissions.mars_external_codex.filesystem="))
     }));
     let repo_path_text = path_str(&repo_path)?;
     let fake_codex_text = path_str(&fake_codex)?;
@@ -426,11 +426,11 @@ fn consult_custom_codex_is_confined_but_never_publishable() -> Result<()> {
     assert!(!public_report.contains(fake_codex_text));
     assert!(!public_report.contains(path_str(temp.path())?));
 
-    let run_dir = repo_path.join(".maco/consult/runs/consult-codex");
+    let run_dir = repo_path.join(".mars/consult/runs/consult-codex");
     assert_eq!(fs::read(run_dir.join("trusted/raw.log"))?, b"");
     assert!(!run_dir.join("incoming").exists());
     assert!(!run_dir.join("capture").exists());
-    assert!(run_dir.join(".maco-artifact-final.json").exists());
+    assert!(run_dir.join(".mars-artifact-final.json").exists());
 
     let run_id = RunId::new("consult-codex")?;
     let reader = ArtifactRunReader::open(&repo_path, RunArtifactFamily::Consult, &run_id)?;
@@ -493,14 +493,14 @@ fn consult_claude_adapter_is_refused_before_launch() -> Result<()> {
         .iter()
         .any(|arg| arg.as_str().is_some_and(|text| text.contains("danger"))));
     assert_eq!(
-        fs::read(repo_path.join(".maco/consult/runs/consult-claude/trusted/raw.log"))?,
+        fs::read(repo_path.join(".mars/consult/runs/consult-claude/trusted/raw.log"))?,
         b""
     );
     assert!(!repo_path
-        .join(".maco/consult/runs/consult-claude/incoming")
+        .join(".mars/consult/runs/consult-claude/incoming")
         .exists());
     assert!(!repo_path
-        .join(".maco/consult/runs/consult-claude/capture")
+        .join(".mars/consult/runs/consult-claude/capture")
         .exists());
 
     Ok(())
@@ -536,7 +536,7 @@ fn consult_claude_refusal_precedes_result_envelope_parsing() -> Result<()> {
         .contains("no enforceable inner read-only permission contract"));
     assert_eq!(
         fs::read(
-            repo_path.join(".maco/consult/runs/consult-claude-missing-result/trusted/raw.log")
+            repo_path.join(".mars/consult/runs/consult-claude-missing-result/trusted/raw.log")
         )?,
         b""
     );
@@ -701,10 +701,10 @@ fn command_contains_sequence(command: &[Value], expected: &[&str]) -> bool {
 }
 
 fn run_success_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: stdout={} stderr={}",
+            "mars command failed: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -713,10 +713,10 @@ fn run_success_json(args: &[&str]) -> Result<Value> {
 }
 
 fn run_failure_json(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if output.status.success() {
         anyhow::bail!(
-            "maco command unexpectedly succeeded: {}",
+            "mars command unexpectedly succeeded: {}",
             String::from_utf8_lossy(&output.stdout)
         );
     }
@@ -738,11 +738,11 @@ fn create_committed_repo(root: &Path) -> Result<std::path::PathBuf> {
     if !output.status.success() {
         anyhow::bail!("init failed: {}", String::from_utf8_lossy(&output.stderr));
     }
-    for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+    for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
         fs::create_dir_all(repo_path.join(protected_root))
             .with_context(|| format!("create protected root {protected_root}"))?;
     }
-    fs::write(repo_path.join(".gitignore"), ".maco/\n").context("write gitignore")?;
+    fs::write(repo_path.join(".gitignore"), ".mars/\n").context("write gitignore")?;
     fs::write(repo_path.join("README.md"), "# Test Repo\n").context("write readme")?;
     let repo = Repository::open(&repo_path).context("open repo")?;
     commit_all(&repo, "initial")?;

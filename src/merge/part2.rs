@@ -244,7 +244,7 @@ impl TemporaryIndex {
             create_private_directory(&refs_heads)?;
             create_private_directory(&refs_tags)?;
             write_git_alternates_file(&object_directory, &alternate_object_directory)?;
-            write_private_file(&directory.join("HEAD"), b"ref: refs/heads/maco-isolated\n")?;
+            write_private_file(&directory.join("HEAD"), b"ref: refs/heads/mars-isolated\n")?;
             let hooks = directory.join("disabled-hooks");
             create_private_directory(&hooks)?;
             let config_path = directory.join("config");
@@ -3757,9 +3757,9 @@ pub(crate) fn ensure_repo_common_state_directory(repo: &Repository) -> Result<Pa
             common_dir.display()
         )
     })?;
-    let maco = ensure_private_managed_directory(common_dir, "maco")?;
+    let mars = ensure_private_managed_directory(common_dir, "maco")?;
     ensure_private_managed_directory(common_dir, "maco-state-migration-v1")?;
-    ensure_private_managed_directory(&maco, "state")
+    ensure_private_managed_directory(&mars, "state")
 }
 
 pub(crate) fn ensure_private_managed_directory(parent: &Path, name: &str) -> Result<PathBuf> {

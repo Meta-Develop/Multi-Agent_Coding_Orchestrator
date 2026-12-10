@@ -842,7 +842,7 @@ impl RepositoryStateRoot {
         };
         let (root, context) =
             crate::repository_state::open_shared_control_for(repo, true)
-                .context("MACO state directory is not owner-private. Refusing to change legacy permissions automatically. Independently verify its ownership and contents, then migrate the directory to mode 0700 and each state/lock file to mode 0600 before retrying")?;
+                .context("MARS state directory is not owner-private. Refusing to change legacy permissions automatically. Independently verify its ownership and contents, then migrate the directory to mode 0700 and each state/lock file to mode 0600 before retrying")?;
         Ok(Self {
             state_path: root.direct_child(state_file)?,
             root,
@@ -869,7 +869,7 @@ impl RepositoryStateRoot {
             common_dir_identity: common_root.identity().clone(),
         };
         let (root, context) = crate::repository_state::open_shared_control_for(repo, false)
-            .context("existing MACO state root is absent or unsafe")?;
+            .context("existing MARS state root is absent or unsafe")?;
         Ok(Self {
             state_path: root.direct_child(state_file)?,
             root,
@@ -3947,11 +3947,11 @@ mod tests {
     #[cfg(unix)]
     const WATCHDOG_COMPLETION_RECEIPT: &[u8] = b"sync-store-test-complete-v1\n";
     #[cfg(unix)]
-    const WATCHDOG_RECEIPT_PATH_ENV: &str = "MACO_SYNC_STORE_TEST_RECEIPT_PATH";
+    const WATCHDOG_RECEIPT_PATH_ENV: &str = "MARS_SYNC_STORE_TEST_RECEIPT_PATH";
     #[cfg(unix)]
-    const WATCHDOG_FORCE_STALL_ENV: &str = "MACO_SYNC_STORE_TEST_FORCE_STALL";
+    const WATCHDOG_FORCE_STALL_ENV: &str = "MARS_SYNC_STORE_TEST_FORCE_STALL";
     #[cfg(unix)]
-    const WATCHDOG_STALL_READY_PATH_ENV: &str = "MACO_SYNC_STORE_TEST_STALL_READY_PATH";
+    const WATCHDOG_STALL_READY_PATH_ENV: &str = "MARS_SYNC_STORE_TEST_STALL_READY_PATH";
     #[cfg(unix)]
     const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -5299,7 +5299,7 @@ mod tests {
         );
         drop(lock);
         assert_eq!(
-            store.owner_of(".maco").expect("fixture owner").owner,
+            store.owner_of(".mars").expect("fixture owner").owner,
             Some("o1-worktree-cleanup".to_string())
         );
 
@@ -6192,7 +6192,7 @@ mod tests {
         let tree_id = index.write_tree().context("write tree")?;
         let tree = repo.find_tree(tree_id).context("find tree")?;
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+            Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
         repo.commit(
             Some("HEAD"),
             &signature,

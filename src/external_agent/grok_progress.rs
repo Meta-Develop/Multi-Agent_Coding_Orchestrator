@@ -1,5 +1,5 @@
 //! Fail closed on an idle headless WorkerReport; one continuation in the same
-//! unit preserves the native session, credentials, deadline and MACO authority.
+//! unit preserves the native session, credentials, deadline and MARS authority.
 use super::*;
 use crate::process_runner::{ContainedProcessSession, InteractiveProcessRead};
 use crate::runtime_adapter::grok::{parse_grok_event_stream, GrokStreamOutcome};
@@ -21,7 +21,7 @@ pub(super) fn record_launch_policy(
                 ),
             )
     {
-        report.stderr.text.push_str("\nMACO launch policy: ");
+        report.stderr.text.push_str("\nMARS launch policy: ");
         report.stderr.text.push_str(launch_policy_evidence(spec));
     }
 }
@@ -172,7 +172,7 @@ fn interact_turns(
         }
         let event: serde_json::Value =
             serde_json::from_slice(&line).map_err(|_| "Grok worker stream invalid")?;
-        if event.get("type").and_then(serde_json::Value::as_str) == Some("maco_grok_turn_exit") {
+        if event.get("type").and_then(serde_json::Value::as_str) == Some("mars_grok_turn_exit") {
             let code = event
                 .get("code")
                 .and_then(serde_json::Value::as_i64)
@@ -209,12 +209,12 @@ fn capture_matches(
     let mut expected = Vec::new();
     if let Some(previous) = prior {
         expected.extend_from_slice(previous);
-        expected.extend_from_slice(b"{\"type\":\"maco_grok_turn_exit\",\"code\":0}\n");
+        expected.extend_from_slice(b"{\"type\":\"mars_grok_turn_exit\",\"code\":0}\n");
     }
     expected.extend_from_slice(last);
     if let Some(code) = boundaries.last() {
         expected.extend_from_slice(
-            format!("{{\"type\":\"maco_grok_turn_exit\",\"code\":{code}}}\n").as_bytes(),
+            format!("{{\"type\":\"mars_grok_turn_exit\",\"code\":{code}}}\n").as_bytes(),
         );
     }
     !raw.is_truncated() && raw.as_bytes() == expected
@@ -447,7 +447,7 @@ mod tests {
         assert!(wire["stderr"]["text"]
             .as_str()
             .unwrap()
-            .contains("MACO launch policy:"));
+            .contains("MARS launch policy:"));
         let mut acp_config = RuntimeAdapterConfig::defaults(RuntimeId::Grok);
         acp_config.grok_interaction_protocol =
             crate::runtime_adapter::GrokInteractionProtocol::AcpStdio;
@@ -503,7 +503,7 @@ else
 fi
 "#,
                     edit = if progress {
-                        "printf 'Hello from MACO\\n' >> README.md"
+                        "printf 'Hello from MARS\\n' >> README.md"
                     } else {
                         ":"
                     }
@@ -563,7 +563,7 @@ fi
                 assert!(outcome.process.status.is_some_and(|s| s.success()));
                 assert_eq!(
                     std::fs::read_to_string(temp.path().join("README.md"))?,
-                    "original\nHello from MACO\n"
+                    "original\nHello from MARS\n"
                 );
             } else {
                 assert_eq!(outcome.interaction.unwrap_err(), NO_PROGRESS);

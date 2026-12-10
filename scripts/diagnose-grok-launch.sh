@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Run on the parent host: OUT=/existing/private/dir MACO_GROK_BIN=/absolute/grok ./scripts/diagnose-grok-launch.sh
+# Run on the parent host: OUT=/existing/private/dir MARS_GROK_BIN=/absolute/grok ./scripts/diagnose-grok-launch.sh
 # Up to 15 sequential 180-second probes. No credentials are read/copied by this script;
 # only systemd read-only mounts expose auth.json to Grok. Do not run with bash -x.
 set -euo pipefail
 set +x
 umask 077
 : "${OUT:?Set OUT to an existing output directory}"
-: "${MACO_GROK_BIN:?Set MACO_GROK_BIN to the absolute Grok executable}"
+: "${MARS_GROK_BIN:?Set MARS_GROK_BIN to the absolute Grok executable}"
 test -d "$OUT"
 exec python3 - <<'PY'
 import json
@@ -20,9 +20,9 @@ import tempfile
 import time
 
 out = Path(os.environ['OUT']).resolve(strict=True)
-grok = Path(os.environ['MACO_GROK_BIN'])
+grok = Path(os.environ['MARS_GROK_BIN'])
 if not grok.is_absolute() or grok.is_symlink() or not grok.is_file() or not os.access(grok, os.X_OK):
-    raise SystemExit('MACO_GROK_BIN must be an absolute, regular, non-symlink executable path')
+    raise SystemExit('MARS_GROK_BIN must be an absolute, regular, non-symlink executable path')
 grok = grok.resolve(strict=True)
 cam = Path.home() / '.local/share/coding-agent-manager/accounts/grok-cli/work2'
 if not (cam / 'auth.json').is_file() or (cam / 'auth.json').is_symlink():
@@ -135,7 +135,7 @@ if (out / 'summary.txt').exists():
     raise SystemExit('Use a fresh OUT: summary.txt already exists')
 note('R38 diagnostic; exit 124=timeout; other nonzero may be launch/protocol failure.')
 note('A reproduces Grok argv/environment/stdin and outer policy, with a trivial prompt/fresh git repo.')
-note('Standalone diagnostic omits MACO guardian/FD sealing, CAM lease, journal and live IPC tokens; private Git uses fresh local objects.')
+note('Standalone diagnostic omits MARS guardian/FD sealing, CAM lease, journal and live IPC tokens; private Git uses fresh local objects.')
 note('No production launch code or sandbox policy is changed. Each probe has timeout 180; units have RuntimeMaxSec=180s.')
 note('J tests native bwrap/tool network; inference requests may run in the Grok parent outside that inner namespace.')
 note('C uses --prompt-file /dev/stdin; D uses --single. Bare stdin/positional prompts select the interactive UI and are not headless comparisons.')
@@ -263,15 +263,15 @@ def run(name, change='baseline'):
                               stdout=subprocess.PIPE, env=git_env).stdout.decode().strip()
         # Recreate managed_git_environment's private index/object indirection,
         # using ONLY this new repository. Never touch the checkout or real run.
-        private_git = home / 'maco-private-git-v1'
+        private_git = home / 'mars-private-git-v1'
         shared_objects = home / 'shared-objects'
         (private_git / 'objects').mkdir(parents=True)
         (private_git / 'refs/heads').mkdir(parents=True)
         shutil.copyfile(repo / '.git/index', private_git / 'index')
         shutil.move(str(repo / '.git/objects'), shared_objects)
         shutil.rmtree(repo / '.git')
-        (private_git / 'HEAD').write_text('ref: refs/heads/maco-worker\n')
-        (private_git / 'refs/heads/maco-worker').write_text(base + '\n')
+        (private_git / 'HEAD').write_text('ref: refs/heads/mars-worker\n')
+        (private_git / 'refs/heads/mars-worker').write_text(base + '\n')
         (private_git / 'config').write_text('[core]\nrepositoryformatversion = 0\nbare = false\nfilemode = true\n')
         (repo / '.git').write_text('gitdir: ' + str(private_git) + '\n')
         managed_git_env = {'GIT_DIR': str(private_git),
@@ -283,7 +283,7 @@ def run(name, change='baseline'):
             'GIT_CONFIG_KEY_1': 'maintenance.auto', 'GIT_CONFIG_VALUE_1': 'false',
             'GIT_WORK_TREE': str(repo)}
         git_env.update(managed_git_env)
-        prompt = ('Append exactly one final line "Hello from MACO" to README.md. '
+        prompt = ('Append exactly one final line "Hello from MARS" to README.md. '
                   'Do not change any other file. Do not stage, commit, push, delegate or inspect credentials. '
                   'Return a result matching the supplied JSON schema if present.\n')
         prompt_path = home / 'worker-effective-prompt.md'
@@ -308,7 +308,7 @@ def run(name, change='baseline'):
         child_env = {'PATH': trusted_path, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
                      'TERM': 'dumb', 'HOME': str(home), 'TMPDIR': str(home), 'GROK_HOME': str(home)}
         child_env.update(managed_git_env)
-        child_env.update(MACO_RUN_ID='r38-diag', MACO_TASK_ID='readme-worker')
+        child_env.update(MARS_RUN_ID='r38-diag', MARS_TASK_ID='readme-worker')
         if Path('/etc/ssl/certs/ca-bundle.crt').is_file():
             child_env.update(SSL_CERT_FILE='/etc/ssl/certs/ca-bundle.crt',
                              NIX_SSL_CERT_FILE='/etc/ssl/certs/ca-bundle.crt')
@@ -341,7 +341,7 @@ def run(name, change='baseline'):
                       'ReadOnlyPaths=' + property_path(path)]
         if change == 'bwrap-probe':
             if not bwrap:
-                note(f'{name} SKIP: no bwrap on MACO trusted PATH')
+                note(f'{name} SKIP: no bwrap on MARS trusted PATH')
                 save(name + '.out', '')
                 save(name + '.err', 'SKIP: bwrap missing from trusted PATH\n')
                 return '', None
@@ -404,7 +404,7 @@ def run(name, change='baseline'):
         diff = subprocess.run([git, '-C', str(repo), 'diff', '--no-ext-diff', '--no-textconv', '--', 'README.md'],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=git_env)
         save(name + '.diff', diff.stdout)
-        edited = (repo / 'README.md').read_text() == 'R38 diagnostic repository\nHello from MACO\n'
+        edited = (repo / 'README.md').read_text() == 'R38 diagnostic repository\nHello from MARS\n'
         seconds = time.monotonic() - started
         save_json(name + '.status.json', {'exit_code': code, 'seconds': seconds,
              'exact_readme_edit': edited, 'observed_native_stage_markers': stages})
@@ -450,5 +450,5 @@ else:
     save('L-network-env.out', '')
     save('L-network-env.err', 'SKIP: no ambient proxy/CA variables to compare\n')
     note('L-network-env SKIP: no ambient proxy/CA variables')
-note('Finished. Review .out/.err, .launch.json and .diff alongside exit codes; no MACO acceptance is implied.')
+note('Finished. Review .out/.err, .launch.json and .diff alongside exit codes; no MARS acceptance is implied.')
 PY

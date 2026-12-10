@@ -1,8 +1,8 @@
 (function () {
   "use strict";
 
-  var catalog = globalThis.MacoScope && globalThis.MacoScope.catalog;
-  var api = globalThis.MacoScope && globalThis.MacoScope.api;
+  var catalog = globalThis.MarsScope && globalThis.MarsScope.catalog;
+  var api = globalThis.MarsScope && globalThis.MarsScope.api;
   if (!catalog || !api) return;
 
   var root = document.getElementById("catalogView");
@@ -381,11 +381,11 @@
   renderEvidence();
 
   if (refresh) refresh.addEventListener("click", load);
-  document.addEventListener("maco-scope-page", function (event) {
+  document.addEventListener("mars-scope-page", function (event) {
     if (event.detail && event.detail.page === "catalog") load();
   });
 
-  globalThis.MacoScope.catalogView = {
+  globalThis.MarsScope.catalogView = {
     load: load,
     render: render,
     importFiles: importFiles,

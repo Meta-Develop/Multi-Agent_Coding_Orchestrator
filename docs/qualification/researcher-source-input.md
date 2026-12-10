@@ -28,15 +28,15 @@ printf '%s  %s\n' \
   examples/supervise/qualification-data/source-packet.md | sha256sum --check || exit 1
 git ls-files --error-unmatch examples/supervise/qualification-data/source-packet.md || exit 1
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$maco" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 if timeout --signal=TERM --kill-after=30s 5400 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- "$maco" supervise run "$fixture" \
+  --working-directory="$repo" -- "$mars" supervise run "$fixture" \
   --runtime codex --repo "$repo" --run-id "$run_id" --codex-bin codex \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```
@@ -47,8 +47,8 @@ to 240,000, about 20% above the historical supplied-source failure (41,321
 Researcher + 154,651 Auditor = 195,972 tokens). A later attempt charged 242,032
 tokens against that limit and interrupted its last review lens, so the ceiling
 was raised to 300,000 (57,968 tokens, about 24% above that attempt). Historical positive routes used
-[130,507 tokens](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/680#issuecomment-5850136768)
-and [127,944 tokens](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/631#issuecomment-5868103079);
+[130,507 tokens](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/680#issuecomment-5850136768)
+and [127,944 tokens](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/631#issuecomment-5868103079);
 neither qualifies this fixture or proves its current `xhigh` consumption.
 
 The outer command deadline is 5,400 seconds: four serial invocations (one
@@ -92,7 +92,7 @@ Required acceptance evidence:
   For Codex, each `commands_run[].command` is a one-element array holding the exact
   command submitted to the tool, for example
   `["nl -ba examples/supervise/qualification-data/source-packet.md"]`.
-  MACO decodes exactly one literal `/bin/bash -lc` or `/bin/bash -c` wrapper from
+  MARS decodes exactly one literal `/bin/bash -lc` or `/bin/bash -c` wrapper from
   the native event; the submitted string is compared byte-for-byte, without
   normalizing whitespace, quoting or nested shells. Unknown/malformed wrappers
   fail closed. Host start/completion wrappers must agree exactly, and each claim
@@ -121,7 +121,7 @@ write-denial and actual-profile source-input regressions, the pinned providerles
 inner-sandbox case where installed, and the NotStarted versus unknown-helper
 accounting/late-refusal regressions. Do not mutate live input capabilities to
 conduct paid negative probes. Retain the historical missing-mount failures and
-the [195,972-token failed review](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/680#issuecomment-5862565454)
+the [195,972-token failed review](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/680#issuecomment-5862565454)
 (41,321 Researcher, 154,651 Auditor); none of its lenses inspected the packet.
 The earlier bad-contract attempt consumed 212,868 tokens before the final lens;
 the 300,000 ceiling leaves 87,132 tokens beyond that partial trajectory and

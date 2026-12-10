@@ -41,7 +41,7 @@ pub fn bind_and_serve(bind: &str, plane: SteeringPlane) -> Result<()> {
     let local_address = listener
         .local_addr()
         .context("failed to inspect steering listener address")?;
-    println!("MACO steering control plane listening on http://{local_address}");
+    println!("MARS steering control plane listening on http://{local_address}");
     serve_listener(listener, plane, Arc::new(AtomicBool::new(false)))
         .context("steering control plane failed")
 }
@@ -78,7 +78,7 @@ pub fn serve_listener(
                 let shutdown = Arc::clone(&shutdown);
                 let active = Arc::clone(&active);
                 let _ = thread::Builder::new()
-                    .name("maco-steering-http".to_string())
+                    .name("mars-steering-http".to_string())
                     .spawn(move || {
                         let _ = handle_connection(stream, plane, shutdown);
                         active.fetch_sub(1, Ordering::AcqRel);

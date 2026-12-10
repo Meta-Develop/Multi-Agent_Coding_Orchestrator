@@ -101,7 +101,7 @@ pub(crate) fn bind_and_serve(bind: &str, source: Arc<dyn ScopeDataSource>) -> Re
     let local_address = listener
         .local_addr()
         .context("failed to inspect Scope listener address")?;
-    println!("MACO Scope listening on http://{local_address}");
+    println!("MARS Scope listening on http://{local_address}");
     serve_listener(listener, source, Arc::new(AtomicBool::new(false)))
         .context("Scope server failed")
 }
@@ -194,7 +194,7 @@ fn start_connection_thread(
     }
     let mut reply = stream.try_clone().ok();
     if thread::Builder::new()
-        .name("maco-scope-http".to_string())
+        .name("mars-scope-http".to_string())
         .spawn(move || {
             let _permit = permit;
             let _ = handle_connection(stream, source, shutdown, config);
@@ -1361,7 +1361,7 @@ mod tests {
 
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("text/html; charset=utf-8"));
-        assert!(response.contains("MACO_SCOPE_LIVE_MULTIPROJECT_UI"));
+        assert!(response.contains("MARS_SCOPE_LIVE_MULTIPROJECT_UI"));
 
         for default_filter in [
             "<select id=\"projectSelect\"><option value=\"\" selected>All projects</option></select>",

@@ -135,7 +135,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     await page('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     await page('Page.navigate', { url });
     await until('streams.length===1 && document.querySelector("#connection").dataset.state==="live"');
-    assert.equal(await evaluate('document.body.dataset.macoPage'), 'live');
+    assert.equal(await evaluate('document.body.dataset.marsPage'), 'live');
     assert.equal(await evaluate('streams[0].url'), '/api/stream');
     assert.equal(await evaluate('calls.length'), 1);
     assert.equal(await evaluate('document.querySelector("#exactRunLink").hidden'), true);
@@ -240,7 +240,7 @@ test('shipped Scope entry renders live mobile runs, exact routes and failures', 
     await page('Emulation.setDeviceMetricsOverride', { width: 320, height: 844, deviceScaleFactor: 1, mobile: true });
     for (const name of ['catalog', 'objective', 'live']) {
       await evaluate(`document.querySelector('[data-page="${name}"]').click()`);
-      await until(`document.body.dataset.macoPage==="${name}"`);
+      await until(`document.body.dataset.marsPage==="${name}"`);
       assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'), `${name} overflow`);
     }
   } finally {

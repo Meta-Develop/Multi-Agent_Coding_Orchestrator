@@ -1,7 +1,7 @@
 //! Shadow-mode decision provider consultation (#970, second slice).
 //!
 //! Shadow mode consults the operator-configured decision-model provider only
-//! when the operator sets `MACO_DECISION_PROVIDER_CONFIG`, records what the
+//! when the operator sets `MARS_DECISION_PROVIDER_CONFIG`, records what the
 //! provider would have chosen as run evidence, and never changes the binding:
 //! the deterministic choice stays binding until calibration (#971).
 
@@ -16,7 +16,7 @@ use crate::selection::decision_proposal::{decision_question, DecisionAdoption, D
 use crate::selection::DecisionStatus;
 use crate::supervise::{AgentRole, SupervisorSelectionEvent, SupervisorSelectionEventCause};
 
-pub(super) const DECISION_PROVIDER_CONFIG_ENV: &str = "MACO_DECISION_PROVIDER_CONFIG";
+pub(super) const DECISION_PROVIDER_CONFIG_ENV: &str = "MARS_DECISION_PROVIDER_CONFIG";
 pub(super) const DECISION_PROPOSAL_DIR: &str = "decision-proposals";
 const MAX_DECISION_PROVIDER_CONFIG_BYTES: u64 = 64 * 1024;
 
@@ -43,37 +43,37 @@ pub(super) fn load_decision_provider_config(
     let path = Path::new(value);
     if path.as_os_str().is_empty() || !path.is_absolute() {
         return Err(anyhow!(
-            "MACO_DECISION_PROVIDER_CONFIG must be an absolute path"
+            "MARS_DECISION_PROVIDER_CONFIG must be an absolute path"
         ));
     }
     let metadata = std::fs::metadata(path).with_context(|| {
         format!(
-            "failed to stat MACO_DECISION_PROVIDER_CONFIG path {}",
+            "failed to stat MARS_DECISION_PROVIDER_CONFIG path {}",
             path.display()
         )
     })?;
     if !metadata.is_file() {
         return Err(anyhow!(
-            "MACO_DECISION_PROVIDER_CONFIG must be a regular file: {}",
+            "MARS_DECISION_PROVIDER_CONFIG must be a regular file: {}",
             path.display()
         ));
     }
     if metadata.len() > MAX_DECISION_PROVIDER_CONFIG_BYTES {
         return Err(anyhow!(
-            "MACO_DECISION_PROVIDER_CONFIG file {} is larger than {} bytes",
+            "MARS_DECISION_PROVIDER_CONFIG file {} is larger than {} bytes",
             path.display(),
             MAX_DECISION_PROVIDER_CONFIG_BYTES
         ));
     }
     let contents = std::fs::read_to_string(path).with_context(|| {
         format!(
-            "failed to read MACO_DECISION_PROVIDER_CONFIG file {}",
+            "failed to read MARS_DECISION_PROVIDER_CONFIG file {}",
             path.display()
         )
     })?;
     let config = serde_json::from_str(&contents).with_context(|| {
         format!(
-            "failed to parse MACO_DECISION_PROVIDER_CONFIG file {}",
+            "failed to parse MARS_DECISION_PROVIDER_CONFIG file {}",
             path.display()
         )
     })?;

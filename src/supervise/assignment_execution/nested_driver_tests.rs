@@ -185,8 +185,8 @@ impl GrokBinaryEnvironmentGuard {
         let lock = GROK_BINARY_ENVIRONMENT_LOCK
             .lock()
             .expect("lock Grok binary environment");
-        let previous = std::env::var_os("MACO_GROK_BIN");
-        std::env::set_var("MACO_GROK_BIN", program);
+        let previous = std::env::var_os("MARS_GROK_BIN");
+        std::env::set_var("MARS_GROK_BIN", program);
         (lock, Self { previous })
     }
 }
@@ -194,8 +194,8 @@ impl GrokBinaryEnvironmentGuard {
 impl Drop for GrokBinaryEnvironmentGuard {
     fn drop(&mut self) {
         match self.previous.take() {
-            Some(previous) => std::env::set_var("MACO_GROK_BIN", previous),
-            None => std::env::remove_var("MACO_GROK_BIN"),
+            Some(previous) => std::env::set_var("MARS_GROK_BIN", previous),
+            None => std::env::remove_var("MARS_GROK_BIN"),
         }
     }
 }
@@ -466,7 +466,7 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
             config: temp.path().join("unused-retention.json"),
             root_id: "runtime".into(),
-            owner: "maco-supervise".into(),
+            owner: "mars-supervise".into(),
             correction_correlation_id: run_id.as_str().into(),
         }),
     };
@@ -1002,7 +1002,7 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
             (!grok_worker).then(|| crate::external_agent::CodexPermissionEvidence {
                 codex_version: "0.142.3".into(),
                 minimum_version: "0.138.0".into(),
-                permission_profile: "maco_external_codex".into(),
+                permission_profile: "mars_external_codex".into(),
                 workspace_access: command.workspace_access,
                 network_enabled: false,
                 argv_digest: "fixture".into(),
@@ -2155,14 +2155,14 @@ fn exercise_fixture_continuation(
         let initial = fs::read_to_string(&collected.attempt_artifacts.prompt_path)?;
         assert!(initial.contains("Source and Git are read-only"));
         assert!(initial.contains(
-            "Do not use Native SubAgent, spawn_agent, a raw provider CLI, or nested MACO worker launches."
+            "Do not use Native SubAgent, spawn_agent, a raw provider CLI, or nested MARS worker launches."
         ));
-        assert!(initial.contains("maco_worker_request"));
+        assert!(initial.contains("mars_worker_request"));
         assert!(initial.contains("outcome=yield_workers"));
         assert!(initial.contains("request_id=r1 worker_id=worker"));
         assert!(initial.contains("request_id=r2 worker_id=worker-two"));
         assert!(!prompt.contains("Launch every supplied terminal worker"));
-        assert!(prompt.contains("Native SubAgent, spawn_agent, raw CLI/provider processes and nested MACO launches are forbidden"));
+        assert!(prompt.contains("Native SubAgent, spawn_agent, raw CLI/provider processes and nested MARS launches are forbidden"));
         assert!(prompt.contains(contract.summaries()));
         assert!(prompt.contains("Fresh parent turn: 2"));
         assert!(prompt.contains("No Worker-journal write capability"));
@@ -2203,11 +2203,11 @@ fn exercise_fixture_continuation(
             let mut compiler = boon::Compiler::new();
             compiler.set_default_draft(boon::Draft::V2020_12);
             compiler
-                .add_resource("urn:maco:continuation-test", schema)
+                .add_resource("urn:mars:continuation-test", schema)
                 .expect("register continuation schema");
             let mut schemas = boon::Schemas::new();
             let index = compiler
-                .compile("urn:maco:continuation-test", &mut schemas)
+                .compile("urn:mars:continuation-test", &mut schemas)
                 .expect("compile continuation schema");
             schemas
                 .validate(&instance, index)

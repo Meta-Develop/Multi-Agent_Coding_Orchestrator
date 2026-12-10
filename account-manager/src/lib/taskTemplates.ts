@@ -9,7 +9,7 @@ export const taskTemplates = [
     source: 'task',
     description: 'Implement a bounded goal and verify its acceptance criteria.',
     guidance:
-      'Implement the scoped goal. Reuse MACO planning and approved assigned paths; ask for clarification when scope or acceptance is missing. Verify the candidate through the normal acceptance flow. Publication remains with the parent operator.',
+      'Implement the scoped goal. Reuse MARS planning and approved assigned paths; ask for clarification when scope or acceptance is missing. Verify the candidate through the normal acceptance flow. Publication remains with the parent operator.',
   },
   {
     id: 'regression',
@@ -17,7 +17,7 @@ export const taskTemplates = [
     source: 'task',
     description: 'Reproduce a reported failure, fix its cause, and verify it.',
     guidance:
-      'Reproduce the reported regression, identify its cause, and make a scoped fix with meaningful regression coverage. Reuse MACO planning and approved assigned paths. Verify the candidate through the normal acceptance flow. Publication remains with the parent operator.',
+      'Reproduce the reported regression, identify its cause, and make a scoped fix with meaningful regression coverage. Reuse MARS planning and approved assigned paths. Verify the candidate through the normal acceptance flow. Publication remains with the parent operator.',
   },
   {
     id: 'acceptance',
@@ -25,13 +25,13 @@ export const taskTemplates = [
     source: 'task',
     description: 'Check a scoped goal against its stated acceptance criteria.',
     guidance:
-      'Check the scoped goal against its acceptance criteria and report evidence and unresolved gaps. Reuse MACO planning and approved assigned paths; request clarification for missing criteria. Use the normal candidate acceptance flow. Publication remains with the parent operator.',
+      'Check the scoped goal against its acceptance criteria and report evidence and unresolved gaps. Reuse MARS planning and approved assigned paths; request clarification for missing criteria. Use the normal candidate acceptance flow. Publication remains with the parent operator.',
   },
   {
     id: 'scoped-issue',
     name: 'Scoped GitHub issue',
     source: 'issue',
-    description: 'Use the existing issue snapshot and MACO planning unchanged.',
+    description: 'Use the existing issue snapshot and MARS planning unchanged.',
     guidance: null,
   },
 ] as const
@@ -42,7 +42,7 @@ export function taskTemplate(id: unknown): TaskTemplate | null {
   return taskTemplates.find((template) => template.id === id) ?? null
 }
 
-const KEY = 'maco.workbench.v1.template-preference'
+const KEY = 'mars.workbench.v1.template-preference'
 export function templatePreference(): TaskTemplateId | null {
   const raw = localStorage.getItem(KEY)
   if (raw === null) return null

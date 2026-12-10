@@ -2,7 +2,7 @@
 
 Producer scope only. No GUI files change. The stdin/stdout envelope remains
 version 1. The following are additive status/list result fields; older installed
-native binaries yield `maco.operator_evidence: null`. Missing, null, unavailable,
+native binaries yield `mars.operator_evidence: null`. Missing, null, unavailable,
 unqualified, truncated, and saved observations must remain visibly distinct.
 
 ```ts
@@ -76,7 +76,7 @@ type OperatorStatusFields = {
   correction_target: CorrectionTarget;
   correction: CorrectionAvailability;
 };
-// Within the existing maco.available === true branch:
+// Within the existing mars.available === true branch:
 type NativeOperatorFields = {
   resume_gate_denial: CheckpointDenial | null;
   supported_next_action: "wait_for_native_status" | "resume_finalization"
@@ -114,7 +114,7 @@ and scope, a parent-bound read-only non-delegating auditor, and a non-fake runti
 Legacy rows without a recorded lens binding remain unqualified. An unqualified
 succeeded row cannot supply an independent review indicator. Unqualified accept
 or reject outcomes, and all fake-runtime outcomes, are suppressed as `null`.
-`maco.source_report_success` is also `null` for fake or unknown runtimes.
+`mars.source_report_success` is also `null` for fake or unknown runtimes.
 These records are
 historical evidence, never approval tokens; the producer does not reconstruct
 `ReviewLensAggregate` authority after deserialization. Native admission, review,
@@ -207,7 +207,7 @@ owner-controlled and outside the worktree. No policy is created or changed by
 this feature.
 
 Workbench submits a typed `bounded_code_change` request file to the existing
-`maco supervise plan <FILE> --repo <REPO> --json` command. It preserves exact task
+`mars supervise plan <FILE> --repo <REPO> --json` command. It preserves exact task
 bytes, supplies only the confirmed scope and policy selector, and executes the
 intact authored document with ordinary `supervise run`. Native lowering still
 uses the frozen routing policy and its direct Worker or planning/Worker route;
@@ -223,7 +223,7 @@ there is no discovery or mounting of an operator's Cargo/Rustup home or shared
 cache. For example (hash placeholders must be replaced with actual SHA-256):
 
 ```json
-{"version":1,"commands":["/var/lib/maco/public-inputs/rust/toolchain/bin/cargo test --offline --locked --lib review::tests"],"cargo_dependencies":{"root":"/var/lib/maco/public-inputs/rust","non_sensitive":true,"manifest_sha256":"<SHA-256 of exact manifest.json bytes>"}}
+{"version":1,"commands":["/var/lib/mars/public-inputs/rust/toolchain/bin/cargo test --offline --locked --lib review::tests"],"cargo_dependencies":{"root":"/var/lib/mars/public-inputs/rust","non_sensitive":true,"manifest_sha256":"<SHA-256 of exact manifest.json bytes>"}}
 ```
 
 The bundle's `manifest.json` has the exact shape
@@ -263,8 +263,8 @@ task hashes, proposed files and target, policy bytes, command identity, direct
 argv and executable bytes. Native loading and scheduler admission reacquire and
 check that evidence; stale base/policy or a missing/mismatched declaration denies
 dispatch. Clean-base checks ignore only the established untracked runtime roots
-(such as `.maco/o2/runs`); staged/tracked runtime changes and user changes still
-deny dispatch. Only notes beginning with `maco-preclaim-v1:` whose parsed
+(such as `.mars/o2/runs`); staged/tracked runtime changes and user changes still
+deny dispatch. Only notes beginning with `mars-preclaim-v1:` whose parsed
 `verification_contract.kind` is exactly `bounded_code_change` select this contract.
 This is a declaration of a check that must run, never a successful
 check receipt.
@@ -280,7 +280,7 @@ again after execution. Candidate source is mounted read-only for the entire
 command lifetime; HOME, temporary files and Cargo target output use the separate
 private writable validation environment. Before/after hashes remain an additional
 integrity check. Admission and the merge cleanliness gate share the same ownership
-rules: only wholly untracked runtime state under `.maco`, `.maco-cache`,
+rules: only wholly untracked runtime state under `.mars`, `.mars-cache`,
 `.agents/live`, `.agents/temp` and `.agents/storage` is exempt. Tracked or staged
 changes there still block validation.
 The command uses an empty host filesystem with explicit
@@ -347,7 +347,7 @@ The opt-in Rust process fixture is
 `bounded_code_change_executes_locked_vendored_rust_fixture`. Prepare an
 owner-private external policy with exactly
 `<bundle>/toolchain/bin/cargo test --offline --locked --lib lib_tests::uses_vendored_dependency`,
-set `MACO_BOUNDED_RUST_FIXTURE_POLICY` to that policy path, and include the
+set `MARS_BOUNDED_RUST_FIXTURE_POLICY` to that policy path, and include the
 `tests/fixtures/bounded_rust/vendor` files and their exact hashes in its public
 bundle manifest along with the complete toolchain. This tiny unpublished fixture
 uses a synthetic package checksum consistent between its lockfile and vendored

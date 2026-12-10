@@ -695,7 +695,7 @@ impl ReservedOutputFile {
             let _ = fault;
             self.verify_path_identity()?;
             let temp_name = std::ffi::OsString::from(format!(
-                ".maco-secure-{}-{}-{}.tmp",
+                ".mars-secure-{}-{}-{}.tmp",
                 std::process::id(),
                 self.inode,
                 TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -1331,7 +1331,7 @@ fn quarantine_and_remove_rebound_leaf(
     let mut renamed = None;
     for _ in 0..16 {
         let quarantine = std::ffi::OsString::from(format!(
-            ".maco-secure-quarantine-{}-{}.tmp",
+            ".mars-secure-quarantine-{}-{}.tmp",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1394,7 +1394,7 @@ fn quarantine_and_remove_rebound_leaf(
     let mut quarantine = None;
     for _ in 0..16 {
         let quarantine_name = std::ffi::OsString::from(format!(
-            ".maco-secure-quarantine-{}-{}.tmp",
+            ".mars-secure-quarantine-{}-{}.tmp",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -2032,7 +2032,7 @@ mod tests {
         assert!(!std::fs::read_dir(root.path())?.any(|entry| {
             entry
                 .ok()
-                .is_some_and(|entry| entry.file_name().to_string_lossy().contains("maco-secure"))
+                .is_some_and(|entry| entry.file_name().to_string_lossy().contains("mars-secure"))
         }));
         Ok(())
     }
@@ -2104,7 +2104,7 @@ mod tests {
             .collect::<std::io::Result<Vec<_>>>()?;
         assert!(names
             .iter()
-            .all(|name| !name.to_string_lossy().starts_with(".maco-secure-")));
+            .all(|name| !name.to_string_lossy().starts_with(".mars-secure-")));
         Ok(())
     }
 }

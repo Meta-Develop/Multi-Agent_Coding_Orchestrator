@@ -3,19 +3,22 @@
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maco");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 #[path = "support/fixture_git.rs"]
 mod fixture_git;
-const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/maco-worktree-guard.sh");
-const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/maco-worktree-guard-v3.sh");
+const WORKTREE_GUARD_ASSET: &[u8] = include_bytes!("../assets/mars-worktree-guard.sh");
+const WORKTREE_GUARD_ASSET_V3_LEGACY: &[u8] = include_bytes!("../assets/mars-worktree-guard-v3.sh");
+const WORKTREE_GUARD_ASSET_PRIOR_INSTALL: &[u8] =
+    include_bytes!("../assets/worktree-guard-prior-install.sh");
 const HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5: &str = r#"#!/usr/bin/env bash
 # human-authorship-guard dispatcher v5
 set -euo pipefail
@@ -97,7 +100,7 @@ fn canonical_v5_then_primary_guard_preserves_both_enforcement_paths() -> Result<
         fs::read(
             fixture
                 .hooks
-                .join("pre-push.human-authorship-previous.maco-worktree-guard-previous")
+                .join("pre-push.human-authorship-previous.mars-worktree-guard-previous")
         )?,
         original_v5_previous
     );
@@ -105,7 +108,7 @@ fn canonical_v5_then_primary_guard_preserves_both_enforcement_paths() -> Result<
         fs::read(
             fixture
                 .hooks
-                .join("pre-commit.maco-worktree-guard-previous")
+                .join("pre-commit.mars-worktree-guard-previous")
         )?,
         original_pre_commit
     );
@@ -135,10 +138,10 @@ fn canonical_v5_then_primary_guard_preserves_both_enforcement_paths() -> Result<
         fs::read_to_string(fixture.common.join("user-pre-push.stdin"))?.contains("refs/heads/main")
     );
 
-    git_success(&fixture.primary, &["switch", "-q", "-c", "maco/blocked"])?;
+    git_success(&fixture.primary, &["switch", "-q", "-c", "mars/blocked"])?;
     stage_file(&fixture.primary, "blocked.txt", "blocked\n")?;
     let blocked_commit = git(&fixture.primary, &["commit", "-m", "blocked commit"])?;
-    assert_refusal(&blocked_commit, "commit", "maco/blocked");
+    assert_refusal(&blocked_commit, "commit", "mars/blocked");
     assert_success(
         git(
             &fixture.primary,
@@ -155,16 +158,16 @@ fn canonical_v5_then_primary_guard_preserves_both_enforcement_paths() -> Result<
     );
     let blocked_push = git(
         &fixture.primary,
-        &["push", "origin", "HEAD:refs/heads/maco/blocked"],
+        &["push", "origin", "HEAD:refs/heads/mars/blocked"],
     )?;
-    assert_refusal(&blocked_push, "push", "maco/blocked");
+    assert_refusal(&blocked_push, "push", "mars/blocked");
 
     let removed = run_guard_json("uninstall", &fixture.primary)?;
     assert_eq!(removed["status"], "removed");
     assert_eq!(fs::read(&pre_commit)?, original_pre_commit);
     assert_eq!(fs::read(&pre_push)?, original_pre_push);
     assert_eq!(fs::read(&v5_previous)?, original_v5_previous);
-    assert!(!fixture.hooks.join(".maco-worktree-guard").exists());
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
     assert_eq!(
         run_guard_json("uninstall", &fixture.primary)?["status"],
         "already_absent"
@@ -179,7 +182,7 @@ fn v5_first_order_keeps_the_user_hook_live_between_install_steps() -> Result<()>
     let v5_previous = fixture.hooks.join("pre-push.human-authorship-previous");
     let guard_previous = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     let original_user_hook = fs::read(&pre_push)?;
@@ -189,7 +192,7 @@ fn v5_first_order_keeps_the_user_hook_live_between_install_steps() -> Result<()>
     assert!(String::from_utf8_lossy(&guard_first.stderr)
         .contains("human-authorship dispatcher v5 is missing or modified"));
     assert_eq!(fs::read(&pre_push)?, original_user_hook);
-    assert!(!fixture.hooks.join(".maco-worktree-guard").exists());
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
 
     install_canonical_v5_dispatcher(&fixture)?;
     let interrupted_verify = run_guard("verify", &fixture.primary)?;
@@ -212,7 +215,7 @@ fn v5_first_order_keeps_the_user_hook_live_between_install_steps() -> Result<()>
     assert_eq!(fs::read(&v5_previous)?, WORKTREE_GUARD_ASSET);
     assert_eq!(fs::read(&guard_previous)?, original_user_hook);
     assert_eq!(
-        fs::read_to_string(fixture.hooks.join(".maco-worktree-guard/pre-push-target"))?,
+        fs::read_to_string(fixture.hooks.join(".mars-worktree-guard/pre-push-target"))?,
         "pre-push.human-authorship-previous\n"
     );
     assert_eq!(
@@ -230,10 +233,10 @@ fn v5_first_order_keeps_the_user_hook_live_between_install_steps() -> Result<()>
     assert!(user_log.contains("private:pre-push origin"));
     assert!(user_log.contains("actor:"));
 
-    git_success(&fixture.primary, &["switch", "-q", "-c", "maco/v5-first"])?;
+    git_success(&fixture.primary, &["switch", "-q", "-c", "mars/v5-first"])?;
     stage_file(&fixture.primary, "blocked.txt", "blocked\n")?;
     let blocked_commit = git(&fixture.primary, &["commit", "-m", "blocked commit"])?;
-    assert_refusal(&blocked_commit, "commit", "maco/v5-first");
+    assert_refusal(&blocked_commit, "commit", "mars/v5-first");
     assert_success(
         git(
             &fixture.primary,
@@ -250,9 +253,9 @@ fn v5_first_order_keeps_the_user_hook_live_between_install_steps() -> Result<()>
     );
     let blocked_push = git(
         &fixture.primary,
-        &["push", "origin", "HEAD:refs/heads/maco/v5-first"],
+        &["push", "origin", "HEAD:refs/heads/mars/v5-first"],
     )?;
-    assert_refusal(&blocked_push, "push", "maco/v5-first");
+    assert_refusal(&blocked_push, "push", "mars/v5-first");
 
     assert_eq!(
         run_guard_json("uninstall", &fixture.primary)?["status"],
@@ -287,7 +290,7 @@ fn tampered_v5_dispatcher_fails_closed_before_and_after_installation() -> Result
         .contains("human-authorship dispatcher v5 is missing or modified"));
     assert_eq!(fs::read(&pre_push)?, tampered.as_bytes());
     assert_eq!(fs::read(&v5_previous)?, original_previous);
-    assert!(!fixture.hooks.join(".maco-worktree-guard").exists());
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
 
     write_executable(&pre_push, HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5)?;
     run_guard_json("install", &fixture.primary)?;
@@ -300,7 +303,7 @@ fn tampered_v5_dispatcher_fails_closed_before_and_after_installation() -> Result
     }
     assert_eq!(fs::read(&pre_push)?, tampered.as_bytes());
     assert_eq!(fs::read(&v5_previous)?, WORKTREE_GUARD_ASSET);
-    assert!(fixture.hooks.join(".maco-worktree-guard").is_dir());
+    assert!(fixture.hooks.join(".mars-worktree-guard").is_dir());
     Ok(())
 }
 
@@ -311,7 +314,7 @@ fn tampered_outer_dispatcher_refuses_an_ordinary_push_before_the_user_hook() -> 
     let chained = fixture.hooks.join("pre-push.human-authorship-previous");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     install_canonical_v5_dispatcher(&fixture)?;
@@ -354,7 +357,7 @@ fn executable_outer_without_nested_guard_is_cli_detected_but_ordinary_push_succe
     let chained = fixture.hooks.join("pre-push.human-authorship-previous");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
     let replacement_log = fixture.common.join("outer-replacement.log");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
@@ -619,7 +622,7 @@ fn interrupted_legacy_upgrade_is_recovered_before_uninstall() -> Result<()> {
         "removed"
     );
     assert!(!staged_commit.exists());
-    assert!(!fixture.hooks.join(".maco-worktree-guard").exists());
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
     assert_eq!(
         fs::read(fixture.hooks.join("pre-push.human-authorship-previous"))?,
         USER_PRE_PUSH.as_bytes()
@@ -632,14 +635,186 @@ fn interrupted_legacy_upgrade_is_recovered_before_uninstall() -> Result<()> {
 }
 
 #[test]
+fn base_installed_guard_upgrades_in_place_and_restores_original_hooks() -> Result<()> {
+    let fixture = GuardFixture::new("base-guard-upgrade")?;
+    let state = install_base_guard_fixture(&fixture)?;
+    let targets = active_guard_targets(&fixture);
+    let backups = targets
+        .each_ref()
+        .map(|target| base_guard_backup_path(target));
+    let original_hooks = backups
+        .iter()
+        .map(|path| Ok((fs::read(path)?, fs::symlink_metadata(path)?.mode() & 0o7777)))
+        .collect::<Result<Vec<_>>>()?;
+    let original_state = snapshot_guard_files(&state)?;
+    let outer = fixture.hooks.join("pre-push");
+
+    exercise_allowed_primary_push(&fixture, "before-rename")?;
+    let before_install = snapshot_guard_files(&fixture.hooks)?;
+    let verify = run_guard("verify", &fixture.primary)?;
+    assert!(!verify.status.success());
+    assert!(String::from_utf8_lossy(&verify.stderr).contains("requires an in-place upgrade"));
+    assert_eq!(snapshot_guard_files(&fixture.hooks)?, before_install);
+    assert_eq!(
+        run_guard_json("install", &fixture.primary)?["status"],
+        "installed"
+    );
+    assert_eq!(
+        run_guard_json("verify", &fixture.primary)?["status"],
+        "verified"
+    );
+    assert_eq!(
+        run_guard_json("install", &fixture.primary)?["status"],
+        "already_installed"
+    );
+    assert_eq!(snapshot_guard_files(&state)?, original_state);
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
+    assert_eq!(
+        fs::read(&outer)?,
+        HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5.as_bytes()
+    );
+    for (backup, (bytes, mode)) in backups.iter().zip(&original_hooks) {
+        assert_eq!(&fs::read(backup)?, bytes);
+        assert_eq!(fs::symlink_metadata(backup)?.mode() & 0o7777, *mode);
+    }
+
+    exercise_allowed_primary_push(&fixture, "after-rename")?;
+    let log = fs::read_to_string(fixture.common.join("user-hooks.log"))?;
+    assert_eq!(log.matches("user-pre-push:origin").count(), 2);
+    assert_eq!(
+        log.matches("authorship:pre-push-approved origin").count(),
+        2
+    );
+    let push_input = fs::read_to_string(fixture.common.join("user-pre-push.stdin"))?;
+    assert_eq!(push_input.lines().count(), 2);
+    for branch in ["maco/base-branch", "mars/new-branch"] {
+        git_success(&fixture.primary, &["checkout", "-qb", branch])?;
+        let refusal = git(
+            &fixture.primary,
+            &["commit", "--allow-empty", "-m", "blocked"],
+        )?;
+        assert_refusal(&refusal, "commit", branch);
+        let remote_ref = format!("HEAD:refs/heads/{branch}");
+        let refusal = git(&fixture.primary, &["push", "-q", "origin", &remote_ref])?;
+        assert_refusal(&refusal, "push", branch);
+        git_success(&fixture.primary, &["checkout", "-q", "main"])?;
+    }
+
+    assert_eq!(
+        run_guard_json("uninstall", &fixture.primary)?["status"],
+        "removed"
+    );
+    assert!(!state.exists());
+    for ((target, backup), (bytes, mode)) in targets.iter().zip(&backups).zip(&original_hooks) {
+        assert!(!backup.exists());
+        assert_eq!(&fs::read(target)?, bytes);
+        assert_eq!(fs::symlink_metadata(target)?.mode() & 0o7777, *mode);
+    }
+    assert_eq!(
+        fs::read(outer)?,
+        HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5.as_bytes()
+    );
+    exercise_allowed_primary_push(&fixture, "after-uninstall")?;
+    Ok(())
+}
+
+#[test]
+fn base_guard_staged_upgrade_resumes_but_conflicting_state_is_read_only() -> Result<()> {
+    let fixture = GuardFixture::new("base-guard-interrupted-upgrade")?;
+    let state = install_base_guard_fixture(&fixture)?;
+    let [nested, pre_commit, pre_merge] = active_guard_targets(&fixture);
+    write_executable_bytes(&pre_commit, WORKTREE_GUARD_ASSET_V3_LEGACY)?;
+    let staged_commit = fixture
+        .hooks
+        .join("pre-commit.maco-worktree-guard-installing");
+    write_executable_bytes(&staged_commit, WORKTREE_GUARD_ASSET_PRIOR_INSTALL)?;
+    let staged_merge = fixture
+        .hooks
+        .join("pre-merge-commit.maco-worktree-guard-installing");
+    write_executable(&staged_merge, "#!/bin/sh\nexit 9\n")?;
+    assert_guard_upgrade_refused_without_writes(&fixture, "staged upgrade changed")?;
+    fs::remove_file(staged_merge)?;
+
+    let conflicting_state = fixture.hooks.join(".mars-worktree-guard");
+    fs::create_dir(&conflicting_state)?;
+    assert_guard_upgrade_refused_without_writes(&fixture, "conflicting MARS and prior")?;
+    fs::remove_dir(conflicting_state)?;
+
+    let expected_backup = base_guard_backup_path(&pre_merge);
+    let original_backup = fs::read(&expected_backup)?;
+    fs::write(&expected_backup, "#!/bin/sh\nexit 8\n")?;
+    assert_guard_upgrade_refused_without_writes(&fixture, "preserved-hook binding changed")?;
+    fs::write(&expected_backup, original_backup)?;
+
+    assert_eq!(
+        run_guard_json("install", &fixture.primary)?["status"],
+        "installed"
+    );
+    assert!(!staged_commit.exists());
+    let upgraded = fs::read(&nested)?;
+    assert_ne!(upgraded, WORKTREE_GUARD_ASSET_PRIOR_INSTALL);
+    fs::rename(&pre_commit, &staged_commit)?;
+    write_executable_bytes(&pre_commit, WORKTREE_GUARD_ASSET_PRIOR_INSTALL)?;
+    assert_eq!(
+        run_guard_json("uninstall", &fixture.primary)?["status"],
+        "removed"
+    );
+    assert!(!staged_commit.exists());
+    assert!(!state.exists());
+    assert_eq!(fs::read(nested)?, USER_PRE_PUSH.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn base_guard_incomplete_install_and_uninstall_are_read_only() -> Result<()> {
+    let fixture = GuardFixture::new("base-guard-incomplete")?;
+    let state = install_base_guard_fixture(&fixture)?;
+    let [nested, _, _] = active_guard_targets(&fixture);
+    let staged = fixture
+        .hooks
+        .join("pre-push.human-authorship-previous.maco-worktree-guard-installing");
+    fs::rename(&nested, &staged)?;
+    fs::hard_link(base_guard_backup_path(&nested), &nested)?;
+    assert_guard_upgrade_refused_without_writes(&fixture, "single-link regular file")?;
+    fs::remove_file(staged)?;
+    fs::remove_file(base_guard_backup_path(&nested))?;
+    assert_guard_upgrade_refused_without_writes(&fixture, "preserved-hook binding changed")?;
+    assert!(state.exists());
+    assert_eq!(fs::read(nested)?, USER_PRE_PUSH.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn orphaned_base_guard_refuses_both_pre_push_placements() -> Result<()> {
+    for direct in [false, true] {
+        let fixture = GuardFixture::new("base-guard-orphan")?;
+        let outer = fixture.hooks.join("pre-push");
+        let nested = fixture.hooks.join("pre-push.human-authorship-previous");
+        if direct {
+            write_executable_bytes(&outer, WORKTREE_GUARD_ASSET_PRIOR_INSTALL)?;
+        } else {
+            install_canonical_v5_dispatcher(&fixture)?;
+            write_executable_bytes(&nested, WORKTREE_GUARD_ASSET_PRIOR_INSTALL)?;
+        }
+        assert_guard_upgrade_refused_without_writes(&fixture, "worktree guard")?;
+        let orphaned_backup = base_guard_backup_path(if direct { &outer } else { &nested });
+        fs::remove_file(if direct { &outer } else { &nested })?;
+        install_canonical_v5_dispatcher(&fixture)?;
+        write_executable(&orphaned_backup, USER_PRE_PUSH)?;
+        assert_guard_upgrade_refused_without_writes(&fixture, "orphaned worktree guard residue")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn pre_push_target_tamper_cannot_redirect_or_strand_the_user_hook() -> Result<()> {
     let fixture = GuardFixture::new("target-tamper")?;
     let pre_push = fixture.hooks.join("pre-push");
     let chained = fixture.hooks.join("pre-push.human-authorship-previous");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
-    let target_state = fixture.hooks.join(".maco-worktree-guard/pre-push-target");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
+    let target_state = fixture.hooks.join(".mars-worktree-guard/pre-push-target");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     install_canonical_v5_dispatcher(&fixture)?;
@@ -697,8 +872,8 @@ fn mode_suffix_state_tamper_blocks_runtime_verify_and_uninstall() -> Result<()> 
     let chained = fixture.hooks.join("pre-push.human-authorship-previous");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
-    let state_path = fixture.hooks.join(".maco-worktree-guard/pre-push-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
+    let state_path = fixture.hooks.join(".mars-worktree-guard/pre-push-previous");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     install_canonical_v5_dispatcher(&fixture)?;
@@ -772,7 +947,7 @@ fn chmod_only_executable_backup_drift_blocks_runtime_verify_and_uninstall() -> R
     let chained = fixture.hooks.join("pre-push.human-authorship-previous");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     install_canonical_v5_dispatcher(&fixture)?;
@@ -839,7 +1014,7 @@ fn missing_or_replaced_user_backup_blocks_verify_and_uninstall() -> Result<()> {
     let pre_push = fixture.hooks.join("pre-push");
     let user_backup = fixture
         .hooks
-        .join("pre-push.human-authorship-previous.maco-worktree-guard-previous");
+        .join("pre-push.human-authorship-previous.mars-worktree-guard-previous");
     write_executable(&pre_push, USER_PRE_PUSH)?;
     install_v5_guard_bundle(&fixture)?;
     install_canonical_v5_dispatcher(&fixture)?;
@@ -855,7 +1030,7 @@ fn missing_or_replaced_user_backup_blocks_verify_and_uninstall() -> Result<()> {
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("preserved-hook binding changed"));
     }
-    assert!(fixture.hooks.join(".maco-worktree-guard").is_dir());
+    assert!(fixture.hooks.join(".mars-worktree-guard").is_dir());
 
     write_executable(&user_backup, "#!/bin/sh\nexit 0\n")?;
     for operation in ["verify", "uninstall"] {
@@ -885,7 +1060,7 @@ fn already_absent_uninstall_refuses_an_orphaned_backup() -> Result<()> {
     let fixture = GuardFixture::new("orphaned-backup")?;
     let orphan = fixture
         .hooks
-        .join("pre-commit.maco-worktree-guard-previous");
+        .join("pre-commit.mars-worktree-guard-previous");
     write_executable(&orphan, "#!/bin/sh\nexit 0\n")?;
 
     let uninstall = run_guard("uninstall", &fixture.primary)?;
@@ -910,7 +1085,7 @@ fn shared_default_hook_allows_linked_lane_and_blocks_its_branch_from_primary() -
             "add",
             "-q",
             "-b",
-            "maco/linked-lane",
+            "mars/linked-lane",
             linked.to_str().context("linked path is not UTF-8")?,
         ],
     )?;
@@ -935,12 +1110,12 @@ fn shared_default_hook_allows_linked_lane_and_blocks_its_branch_from_primary() -
             "switch",
             "-q",
             "--ignore-other-worktrees",
-            "maco/linked-lane",
+            "mars/linked-lane",
         ],
     )?;
     stage_file(&fixture.primary, "primary.txt", "wrong worktree\n")?;
     let blocked = git(&fixture.primary, &["commit", "-m", "wrong worktree commit"])?;
-    assert_refusal(&blocked, "commit", "maco/linked-lane");
+    assert_refusal(&blocked, "commit", "mars/linked-lane");
     Ok(())
 }
 
@@ -962,14 +1137,14 @@ fn primary_guard_blocks_a_merge_commit_on_an_agent_branch() -> Result<()> {
     git_success(&fixture.primary, &["commit", "-q", "-m", "main commit"])?;
     git_success(
         &fixture.primary,
-        &["switch", "-q", "-c", "maco/merge-blocked"],
+        &["switch", "-q", "-c", "mars/merge-blocked"],
     )?;
 
     let blocked = git(
         &fixture.primary,
         &["merge", "--no-ff", "topic", "-m", "blocked merge commit"],
     )?;
-    assert_refusal(&blocked, "commit", "maco/merge-blocked");
+    assert_refusal(&blocked, "commit", "mars/merge-blocked");
     run_guard_json("uninstall", &fixture.primary)?;
     assert_eq!(fs::read(&pre_merge_commit)?, original_pre_merge_commit);
     Ok(())
@@ -988,7 +1163,7 @@ fn verify_and_uninstall_fail_closed_after_guard_hook_changes() -> Result<()> {
     assert!(String::from_utf8_lossy(&verify.stderr).contains("worktree guard hook changed"));
     let uninstall = run_guard("uninstall", &fixture.primary)?;
     assert!(!uninstall.status.success());
-    assert!(fixture.hooks.join(".maco-worktree-guard").is_dir());
+    assert!(fixture.hooks.join(".mars-worktree-guard").is_dir());
     assert_eq!(
         fs::read(fixture.hooks.join("pre-commit"))?,
         b"#!/bin/sh\nexit 0\n"
@@ -1011,7 +1186,7 @@ fn install_refuses_a_custom_hooks_path_without_changing_it() -> Result<()> {
         git_stdout(&fixture.primary, &["config", "--get", "core.hooksPath"])?,
         ".git/custom-hooks"
     );
-    assert!(!fixture.hooks.join(".maco-worktree-guard").exists());
+    assert!(!fixture.hooks.join(".mars-worktree-guard").exists());
     Ok(())
 }
 
@@ -1107,6 +1282,100 @@ fn install_canonical_v5_dispatcher(fixture: &GuardFixture) -> Result<()> {
     write_executable(&pre_push, HUMAN_AUTHORSHIP_PRE_PUSH_DISPATCHER_V5)
 }
 
+fn install_base_guard_fixture(fixture: &GuardFixture) -> Result<PathBuf> {
+    const BASE_STATE: &str = ".maco-worktree-guard";
+    let pre_push = fixture.hooks.join("pre-push");
+    write_executable(&pre_push, USER_PRE_PUSH)?;
+    install_v5_guard_bundle(fixture)?;
+    install_canonical_v5_dispatcher(fixture)?;
+    let [nested, pre_commit, pre_merge] = active_guard_targets(fixture);
+    write_executable(&pre_commit, "#!/bin/sh\nexit 0\n")?;
+    fs::write(&pre_merge, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(&pre_merge, fs::Permissions::from_mode(0o750))?;
+
+    // Reproduce the exact base install format using its shipped dispatcher,
+    // canonical v5 outer hook, and independent Git blob hashes.
+    let state = fixture.hooks.join(BASE_STATE);
+    fs::create_dir(&state)?;
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+    let common = fs::canonicalize(&fixture.common)?;
+    let common = common
+        .to_str()
+        .context("fixture Git directory is not UTF-8")?;
+    for (name, value) in [
+        ("marker", "maco-worktree-guard-v3"),
+        ("git-dir", common),
+        ("common-dir", common),
+        ("pre-push-target", "pre-push.human-authorship-previous"),
+    ] {
+        let path = state.join(name);
+        fs::write(&path, format!("{value}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    for (name, target) in [
+        ("pre-commit-previous", pre_commit),
+        ("pre-merge-commit-previous", pre_merge),
+        ("pre-push-previous", nested),
+    ] {
+        let mode = fs::symlink_metadata(&target)?.mode() & 0o7777;
+        let hash = git_stdout(
+            &fixture.primary,
+            &[
+                "hash-object",
+                "--no-filters",
+                "--",
+                target.to_str().context("fixture hook path")?,
+            ],
+        )?;
+        let path = state.join(name);
+        fs::write(&path, format!("present:{hash}:{mode:o}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&target, base_guard_backup_path(&target))?;
+        write_executable_bytes(&target, WORKTREE_GUARD_ASSET_PRIOR_INSTALL)?;
+    }
+    Ok(state)
+}
+
+fn base_guard_backup_path(target: &Path) -> PathBuf {
+    let mut backup = target.as_os_str().to_os_string();
+    backup.push(".maco-worktree-guard-previous");
+    PathBuf::from(backup)
+}
+
+fn snapshot_guard_files(dir: &Path) -> Result<BTreeMap<PathBuf, (u32, Vec<u8>)>> {
+    let mut files = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        let bytes = if metadata.is_dir() {
+            files.extend(snapshot_guard_files(&path)?);
+            Vec::new()
+        } else {
+            fs::read(&path)?
+        };
+        files.insert(path, (metadata.mode(), bytes));
+    }
+    Ok(files)
+}
+
+fn assert_guard_upgrade_refused_without_writes(
+    fixture: &GuardFixture,
+    expected: &str,
+) -> Result<()> {
+    let before = snapshot_guard_files(&fixture.hooks)?;
+    for operation in ["install", "uninstall"] {
+        let output = run_guard(operation, &fixture.primary)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{operation}: {stderr}"
+        );
+        assert_eq!(snapshot_guard_files(&fixture.hooks)?, before);
+    }
+    Ok(())
+}
+
 fn exercise_allowed_primary_push(fixture: &GuardFixture, label: &str) -> Result<()> {
     let path = format!("allowed-{label}.txt");
     stage_file(&fixture.primary, &path, "allowed\n")?;
@@ -1174,14 +1443,14 @@ fn active_guard_targets(fixture: &GuardFixture) -> [PathBuf; 3] {
 fn guard_backup_path(target: &Path) -> PathBuf {
     let name = target.file_name().expect("test hook path has a filename");
     let mut backup = name.to_os_string();
-    backup.push(".maco-worktree-guard-previous");
+    backup.push(".mars-worktree-guard-previous");
     target.with_file_name(backup)
 }
 
 fn guard_staged_path(target: &Path) -> PathBuf {
     let name = target.file_name().expect("test hook path has a filename");
     let mut staged = name.to_os_string();
-    staged.push(".maco-worktree-guard-installing");
+    staged.push(".mars-worktree-guard-installing");
     target.with_file_name(staged)
 }
 

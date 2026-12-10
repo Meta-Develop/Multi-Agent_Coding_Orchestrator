@@ -1,10 +1,10 @@
-//! Propagate the operator-pinned headless CAM authority socket into nested MACO child launches.
+//! Propagate the operator-pinned headless CAM authority socket into nested MARS child launches.
 
 use crate::external_agent::ExternalAgentCommand;
 use std::collections::BTreeMap;
 
 /// Operator override shared with supervise CLI pinning and the CAM authority client.
-pub(crate) const CAM_AUTHORITY_SOCKET_ENV: &str = "MACO_CAM_AUTHORITY_SOCKET";
+pub(crate) const CAM_AUTHORITY_SOCKET_ENV: &str = "MARS_CAM_AUTHORITY_SOCKET";
 
 /// Returns the supervise process pinned socket path when present and non-empty.
 pub(crate) fn parent_cam_authority_socket_value() -> Option<String> {
@@ -68,10 +68,10 @@ mod tests {
 
     #[test]
     fn parent_socket_reads_non_empty_env() {
-        let _guard = EnvGuard::set(Some("/tmp/maco-authority.sock"));
+        let _guard = EnvGuard::set(Some("/tmp/mars-authority.sock"));
         assert_eq!(
             parent_cam_authority_socket_value().as_deref(),
-            Some("/tmp/maco-authority.sock")
+            Some("/tmp/mars-authority.sock")
         );
     }
 
@@ -88,13 +88,13 @@ mod tests {
         let mut environment = BTreeMap::new();
         insert_cam_authority_socket_into_launch_environment(
             &mut environment,
-            Some("/run/maco/cam.sock"),
+            Some("/run/mars/cam.sock"),
         );
         assert_eq!(
             environment
                 .get(CAM_AUTHORITY_SOCKET_ENV)
                 .map(String::as_str),
-            Some("/run/maco/cam.sock")
+            Some("/run/mars/cam.sock")
         );
     }
 }

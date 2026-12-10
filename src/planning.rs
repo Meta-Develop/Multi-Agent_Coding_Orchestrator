@@ -1807,7 +1807,7 @@ fn complete_provider_planning_request<P: LlmProvider + ?Sized>(
     payload: serde_json::Value,
 ) -> Result<LlmResponse> {
     let task = format!(
-        "{operation}. Deterministic MACO validation is authoritative; do not propose commands or patches.\n{}",
+        "{operation}. Deterministic MARS validation is authoritative; do not propose commands or patches.\n{}",
         serde_json::to_string(&payload).context("failed to serialize provider planning input")?
     );
     let budget = RequestBudget::default();
@@ -3683,12 +3683,12 @@ fn remaining_inventory_time(deadline: Instant, phase: &str) -> Result<Duration> 
 }
 
 fn should_skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | ".maco" | ".maco-cache" | "target")
+    matches!(name, ".git" | ".mars" | ".mars-cache" | "target")
 }
 
 fn is_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
-        || path.starts_with(".maco-cache")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
         || path.starts_with("target")
         || path.starts_with(".agent/temp")
         || path.starts_with(".agent/storage")
@@ -4662,25 +4662,25 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         write_file(repo, "src/lib.rs", "pub fn append() {}\npub fn add() {}\n");
         for (task, target) in [
             (
-                "Update README.md: append one final line that reads exactly\n`Hello from MACO`\nDo not change any other file.",
+                "Update README.md: append one final line that reads exactly\n`Hello from MARS`\nDo not change any other file.",
                 "README.md",
             ),
             (
-                "Append one final line that reads exactly `Hello from MACO` to README.md. Do not change any other file.",
+                "Append one final line that reads exactly `Hello from MARS` to README.md. Do not change any other file.",
                 "README.md",
             ),
             (
-                "In README.md, add one line: `Hello from MACO`. Do not change any other file.",
+                "In README.md, add one line: `Hello from MARS`. Do not change any other file.",
                 "README.md",
             ),
             (
-                "Update `docs/x.md` to append exactly one line: `Hello from MACO`.",
+                "Update `docs/x.md` to append exactly one line: `Hello from MARS`.",
                 "docs/x.md",
             ),
-            ("Append `Hello from MACO` to README.md.", "README.md"),
-            ("In README.md, add 'Hello from MACO'.", "README.md"),
-            ("Update `docs/x.md` to append \"Hello from MACO\".", "docs/x.md"),
-            ("In README.md, add 'Hello  from MACO'.", "README.md"),
+            ("Append `Hello from MARS` to README.md.", "README.md"),
+            ("In README.md, add 'Hello from MARS'.", "README.md"),
+            ("Update `docs/x.md` to append \"Hello from MARS\".", "docs/x.md"),
+            ("In README.md, add 'Hello  from MARS'.", "README.md"),
         ] {
             let proposal = decompose_with_test_inventory(
                 repo,
@@ -4715,7 +4715,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
 
     #[test]
     fn literal_existing_file_edit_parser_accepts_only_the_exact_verification_workflow() {
-        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MACO`. Do not change any other file.";
+        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.";
         let task = format!("{goal} {LITERAL_FILE_EDIT_EXECUTION_WORKFLOW}");
         assert_eq!(
             explicit_existing_file_line_edit_target(&task),
@@ -4756,7 +4756,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "Update docs/../README.md: append one line: `Hello`.",
             "Update docs\\x.md: append one line: `Hello`.",
             "Update `.git/config`: append one line: `Hello`.",
-            "Update `.maco/state.json`: append one line: `Hello`.",
+            "Update `.mars/state.json`: append one line: `Hello`.",
             "Update `.agents/temp/x.md`: append one line: `Hello`.",
             "Update `target/x.md`: append one line: `Hello`.",
         ] {
@@ -4799,7 +4799,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 );
             }
 
-            let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.";
+            let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.";
             let proposal = propose_task_decomposition(repo, task, "")
                 .expect("explicit new-file creation proposal");
 
@@ -4830,10 +4830,10 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             git2::Repository::init(repo).expect("init repo");
             write_file(repo, "README.md", "# Scratch repository\n");
             for directory in [
-                ".maco",
+                ".mars",
                 ".GIT",
                 ".Git",
-                ".MACO",
+                ".MARS",
                 "TARGET",
                 ".Agents/temp",
                 ".Codex",
@@ -4847,10 +4847,10 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
                 "../hello.txt",
                 "/hello.txt",
                 ".git/hello.txt",
-                ".maco/hello.txt",
+                ".mars/hello.txt",
                 ".GIT/x",
                 ".Git/x",
-                ".MACO/x",
+                ".MARS/x",
                 "TARGET/x",
                 ".Agents/temp/x",
                 ".Codex/x",
@@ -4888,7 +4888,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
 
             let task =
                 "Add a new file `hello.txt` at the repository root containing exactly one line:\n\
-                `Hello from MACO`\n\
+                `Hello from MARS`\n\
                 Do not change any other file.";
             let proposal =
                 decompose_with_test_inventory(repo, "", task, vec![PathBuf::from("README.md")])
@@ -4924,8 +4924,8 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         git2::Repository::init(repo).expect("init repo");
         for directory in [
             "docs",
-            ".maco",
-            ".maco-cache",
+            ".mars",
+            ".mars-cache",
             "target",
             ".codex",
             ".worktrees",
@@ -4955,8 +4955,8 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
             "docs\\hello.txt",
             ".git/config",
             "docs/.git/config",
-            ".maco/hello.txt",
-            ".maco-cache/hello.txt",
+            ".mars/hello.txt",
+            ".mars-cache/hello.txt",
             "target/hello.txt",
             ".codex/hello.txt",
             ".worktrees/hello.txt",
@@ -4984,8 +4984,8 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         let repo = temp.path();
         for directory in [
             ".git",
-            ".maco",
-            ".maco-cache",
+            ".mars",
+            ".mars-cache",
             "target",
             ".codex",
             ".worktrees",
@@ -6592,7 +6592,7 @@ Add a single new line at the end of `RELEASE_NOTES.md`. Do not change any other 
         let tree_id = index.write_tree().expect("write tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let signature =
-            git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+            git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
         repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
             .expect("commit test files")
     }

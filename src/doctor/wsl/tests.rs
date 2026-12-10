@@ -28,7 +28,6 @@ fn ready_json() -> serde_json::Value {
         "helpers_available": [true, true, true, true, true, true, true],
         "runtime_directory": "/run/user/1000",
         "mars": {"path": "/usr/local/bin/mars", "version": VERSION},
-        "maco": {"path": "/usr/local/bin/maco", "version": VERSION},
         "codex": "/usr/bin/codex"
     })
 }
@@ -66,7 +65,6 @@ fn ready_wsl2_has_package_parity_but_does_not_claim_launch_or_login_qualificatio
         "wsl_containment_helpers",
         "wsl_runtime_directory",
         "wsl_mars_version",
-        "wsl_maco_version",
         "wsl_runtime_executable",
     ] {
         assert_eq!(row(&rows, id).status, Status::Pass, "{id}");
@@ -164,16 +162,14 @@ fn absent_systemd_or_delegated_cgroup_is_a_blocker_with_setup_remedy() {
 }
 
 #[test]
-fn missing_mars_unknown_version_and_either_binary_version_mismatch_fail_clearly() {
-    for name in ["mars", "maco"] {
-        for version in [serde_json::json!("999.0.0"), serde_json::Value::Null] {
-            let mut json = ready_json();
-            json[name]["version"] = version;
-            let rows = evaluate_probe(&probe(json));
-            let check = row(&rows, &format!("wsl_{name}_version"));
-            assert_eq!(check.status, Status::Fail);
-            assert!(check.reason.contains(&format!("native version={VERSION}")));
-        }
+fn missing_mars_unknown_version_and_version_mismatch_fail_clearly() {
+    for version in [serde_json::json!("999.0.0"), serde_json::Value::Null] {
+        let mut json = ready_json();
+        json["mars"]["version"] = version;
+        let rows = evaluate_probe(&probe(json));
+        let check = row(&rows, "wsl_mars_version");
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.reason.contains(&format!("native version={VERSION}")));
     }
     let mut json = ready_json();
     json["mars"] = serde_json::Value::Null;
@@ -182,11 +178,6 @@ fn missing_mars_unknown_version_and_either_binary_version_mismatch_fail_clearly(
     assert!(row(&rows, "wsl_mars_version")
         .reason
         .contains("binary missing"));
-    let mut json = ready_json();
-    json["maco"] = serde_json::Value::Null;
-    let rows = evaluate_probe(&probe(json));
-    assert_eq!(row(&rows, "wsl_mars_version").status, Status::Pass);
-    assert_eq!(row(&rows, "wsl_maco_version").status, Status::Warn);
 }
 
 #[test]
@@ -354,7 +345,7 @@ fn windows_diagnostics_preserve_json_fields_and_failures_propagate_to_exit() {
     assert_eq!(route["guest_mars"], "/usr/local/bin/mars");
     assert_eq!(route["guest_codex"], "/usr/bin/codex");
     assert_eq!(route["login_separation"]["status"], "WARN");
-    assert_eq!(route["checks"].as_array().unwrap().len(), 11);
+    assert_eq!(route["checks"].as_array().unwrap().len(), 10);
     for index in [2, 3, 4, 5] {
         assert_eq!(json["checks"][index]["status"], "PASS");
     }

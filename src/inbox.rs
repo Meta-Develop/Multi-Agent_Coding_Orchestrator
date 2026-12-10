@@ -91,7 +91,7 @@ pub(crate) type InboxBeforeAuditorLaunch<'a> =
     &'a mut dyn FnMut(&str, &InboxIndependentAuditorSelectionEvidence) -> Result<()>;
 
 const INBOX_SCHEMA_VERSION: u32 = 1;
-const CONFIG_FILE: &str = "maco-inbox.json";
+const CONFIG_FILE: &str = "mars-inbox.json";
 const DEFAULT_MAX_ITEMS: usize = 4;
 const DEFAULT_BODY_LIMIT: usize = 12 * 1024;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
@@ -133,7 +133,7 @@ const SOURCE_SNAPSHOT_DIGEST_DOMAIN: &[u8] = b"MACO\0inbox-source-snapshot\0v2\0
 const GH_OUTPUT_LIMIT: usize = 512 * 1024;
 const GH_DIAGNOSTIC_LIMIT: usize = 4 * 1024;
 const COMMENT_BODY_LIMIT: usize = 6 * 1024;
-const ARTIFACT_FINAL_MARKER: &str = ".maco-artifact-final.json";
+const ARTIFACT_FINAL_MARKER: &str = ".mars-artifact-final.json";
 const PR_OBJECT_FETCH_CAPTURE_LIMIT: usize = 64 * 1024;
 const PR_OBJECT_FETCH_MAX_OBJECTS: usize = 131_072;
 const PR_OBJECT_FETCH_MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -173,7 +173,7 @@ impl InboxMachineGlobalInput {
         MachineGlobalRetentionBinding {
             config: self.config.clone(),
             root_id: self.runtime_root_id.clone(),
-            owner: "maco-inbox".to_string(),
+            owner: "mars-inbox".to_string(),
             correction_correlation_id: autopilot_run_id.as_str().to_string(),
         }
     }
@@ -1768,7 +1768,7 @@ fn scan_inbox_with_bound_policy_and_resolver(
         next_action: if selected_count == 0 {
             "no safe non-duplicate inbox items selected".to_string()
         } else {
-            "run maco inbox run with a stable run id".to_string()
+            "run mars inbox run with a stable run id".to_string()
         },
     })
 }
@@ -2759,7 +2759,7 @@ pub fn collect_inbox_run(repo: impl AsRef<Path>, run_id: RunId) -> Result<Value>
             "run_id": run_id,
             "status": "missing",
             "success": false,
-            "next_action": "rerun maco inbox run for this run id"
+            "next_action": "rerun mars inbox run for this run id"
         })),
         ArtifactRunState::Active(_) => bail!(
             "inbox run '{}' is active or unfinalized; collect requires a verified finalization marker",
@@ -3770,7 +3770,7 @@ fn public_config_file_name(path: &Path) -> PathBuf {
 }
 
 fn public_workspace_run_dir() -> PathBuf {
-    PathBuf::from(".maco").join("inbox-workspace").join("runs")
+    PathBuf::from(".mars").join("inbox-workspace").join("runs")
 }
 
 fn workspace_run_dir(config_dir: &Path, run_id: &RunId) -> PathBuf {
@@ -5152,8 +5152,8 @@ fn materialize_trusted_github_pull_request_objects(
             profile = profile.with_hidden_root(root);
         }
         state_binding.verify()?;
-        let base_refspec = format!("+{}:refs/maco-inbox/base", request.base_remote_ref);
-        let head_refspec = format!("+{}:refs/maco-inbox/head", request.head_remote_ref);
+        let base_refspec = format!("+{}:refs/mars-inbox/base", request.base_remote_ref);
+        let head_refspec = format!("+{}:refs/mars-inbox/head", request.head_remote_ref);
         let args = vec![
             "--git-dir".into(),
             directory.as_os_str().to_os_string(),
@@ -5170,7 +5170,7 @@ fn materialize_trusted_github_pull_request_objects(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
-            "maco-inbox".into(),
+            "mars-inbox".into(),
             base_refspec.into(),
             head_refspec.into(),
         ];
@@ -5232,7 +5232,7 @@ fn initialize_pull_request_fetch_repository(
     crate::merge::create_private_directory(&directory.join("refs/heads"))?;
     crate::merge::create_private_directory(&directory.join("refs/tags"))?;
     crate::merge::create_private_directory(&directory.join("disabled-hooks"))?;
-    crate::merge::write_private_file(&directory.join("HEAD"), b"ref: refs/heads/maco-inbox\n")?;
+    crate::merge::write_private_file(&directory.join("HEAD"), b"ref: refs/heads/mars-inbox\n")?;
     let config_path = directory.join("config");
     crate::merge::write_private_file(&config_path, b"")?;
     crate::merge::write_private_file(&directory.join("disabled-global-config"), b"")?;
@@ -5263,8 +5263,8 @@ fn initialize_pull_request_fetch_repository(
     config.set_i32("gc.auto", 0)?;
     config.set_bool("maintenance.auto", false)?;
     config.set_bool("submodule.recurse", false)?;
-    config.set_str("remote.maco-inbox.url", &request.remote_url)?;
-    config.set_str("remote.maco-inbox.tagopt", "--no-tags")?;
+    config.set_str("remote.mars-inbox.url", &request.remote_url)?;
+    config.set_str("remote.mars-inbox.tagopt", "--no-tags")?;
     Ok(())
 }
 
@@ -5273,8 +5273,8 @@ fn validate_materialized_pull_request_refs(
     request: &TrustedGithubPullRequestObjectRequest,
 ) -> Result<()> {
     let expected = [
-        ("refs/maco-inbox/base", request.expected_base_oid),
-        ("refs/maco-inbox/head", request.expected_head_oid),
+        ("refs/mars-inbox/base", request.expected_base_oid),
+        ("refs/mars-inbox/head", request.expected_head_oid),
     ];
     let mut observed_names = BTreeSet::new();
     for reference in repository.references()? {
@@ -6476,7 +6476,7 @@ fn github_action_for_item(
     let body = sanitize_public_text(
         repo,
         &format!(
-            "maco inbox processed this item in explicit GitHub mode.\n\nResult: succeeded\nNext action: {}",
+            "mars inbox processed this item in explicit GitHub mode.\n\nResult: succeeded\nNext action: {}",
             autopilot_message.unwrap_or_else(|| "review generated reports".to_string())
         ),
         COMMENT_BODY_LIMIT,
@@ -7082,7 +7082,7 @@ fn fake_issue_candidates(config: &InboxConfig) -> Vec<RawIssueCandidate> {
             body: "Implement the smallest safe code change for this deterministic fake issue."
                 .to_string(),
             url: Some("fake://github/issues/101".to_string()),
-            author: Some("maco-fake".to_string()),
+            author: Some("mars-fake".to_string()),
             labels: config.selection.labels.clone(),
             updated_at: "1970-01-01T00:00:00Z".to_string(),
             state: "OPEN".to_string(),
@@ -7098,7 +7098,7 @@ fn fake_issue_candidates(config: &InboxConfig) -> Vec<RawIssueCandidate> {
             body: "Duplicate copy of the deterministic fake issue; it should be skipped."
                 .to_string(),
             url: Some("fake://github/issues/101#duplicate".to_string()),
-            author: Some("maco-fake".to_string()),
+            author: Some("mars-fake".to_string()),
             labels: config.selection.labels.clone(),
             updated_at: "1970-01-01T00:00:00Z".to_string(),
             state: "OPEN".to_string(),
@@ -7114,7 +7114,7 @@ fn fake_issue_candidates(config: &InboxConfig) -> Vec<RawIssueCandidate> {
             body: "Do not publish local path /home/example/project or API_TOKEN=secret-value."
                 .to_string(),
             url: Some("fake://github/issues/303".to_string()),
-            author: Some("maco-fake".to_string()),
+            author: Some("mars-fake".to_string()),
             labels: config.selection.labels.clone(),
             updated_at: "1970-01-01T00:00:00Z".to_string(),
             state: "OPEN".to_string(),
@@ -7134,7 +7134,7 @@ fn fake_pr_candidates(config: &InboxConfig) -> Vec<RawPrCandidate> {
         body: "A deterministic fake pull request with requested changes and a failing check."
             .to_string(),
         url: Some("fake://github/pulls/202".to_string()),
-        author: Some("maco-fake".to_string()),
+        author: Some("mars-fake".to_string()),
         labels: config.selection.labels.clone(),
         updated_at: "1970-01-01T00:00:00Z".to_string(),
         state: "OPEN".to_string(),
@@ -7146,7 +7146,7 @@ fn fake_pr_candidates(config: &InboxConfig) -> Vec<RawPrCandidate> {
         base_oid: "2222222222222222222222222222222222222222".to_string(),
         is_draft: false,
         source_trust: GithubPrSourceTrust::TrustedTargetRepository,
-        head_repository: Some("fake/maco/inbox".to_string()),
+        head_repository: Some("fake/mars/inbox".to_string()),
         changed_files: config.default_assigned_paths.clone(),
         assigned_path_limit_exceeded: false,
         checks: vec![GithubCheckSummary {
@@ -7160,7 +7160,7 @@ fn fake_pr_candidates(config: &InboxConfig) -> Vec<RawPrCandidate> {
             review_decision: Some("CHANGES_REQUESTED".to_string()),
             requested_changes: true,
             unresolved_thread_count: Some(1),
-            reviewer_logins: vec!["maco-fake-reviewer".to_string()],
+            reviewer_logins: vec!["mars-fake-reviewer".to_string()],
             summaries: vec!["deterministic fake requested change".to_string()],
         },
     }]
@@ -8480,7 +8480,7 @@ mod pr_intake_always_on_audit_tests {
         for name in ["maco", "maco-state-migration-v1"] {
             fs::create_dir_all(repository.commondir().join(name)).expect("private mask carrier");
         }
-        for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+        for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
             let path = command.cwd.join(protected_root);
             fs::create_dir_all(&path).expect("create inbox sink protected worktree control");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
@@ -8830,10 +8830,10 @@ mod pr_intake_always_on_audit_tests {
         copy_pull_request_object_closure(&source, &fetched, base, head)
             .expect("copy test object closure");
         fetched
-            .reference("refs/maco-inbox/base", head, true, "test swapped base")
+            .reference("refs/mars-inbox/base", head, true, "test swapped base")
             .expect("write swapped base");
         fetched
-            .reference("refs/maco-inbox/head", base, true, "test swapped head")
+            .reference("refs/mars-inbox/head", base, true, "test swapped head")
             .expect("write swapped head");
 
         let error = validate_materialized_pull_request_refs(&fetched, &request)
@@ -9235,7 +9235,7 @@ mod pr_intake_always_on_audit_tests {
             base_oid: "2222222222222222222222222222222222222222".to_string(),
             is_draft: false,
             source_trust: GithubPrSourceTrust::TrustedTargetRepository,
-            head_repository: Some("fake/maco/inbox".to_string()),
+            head_repository: Some("fake/mars/inbox".to_string()),
             changed_files: vec![PathBuf::from("src/feature.rs")],
             assigned_path_limit_exceeded: false,
             checks: vec![GithubCheckSummary {
@@ -9417,7 +9417,7 @@ mod github_watch_pr_producer_tests {
             status: InboxRunStatus::NoItems,
             refusals: Vec::new(),
             artifacts: InboxRunArtifacts {
-                run_dir: PathBuf::from(".maco/inbox/runs/test"),
+                run_dir: PathBuf::from(".mars/inbox/runs/test"),
                 scan_report: PathBuf::from("scan-report.json"),
                 selected_items: PathBuf::from("selected-items.json"),
                 final_report: PathBuf::from("final-report.json"),

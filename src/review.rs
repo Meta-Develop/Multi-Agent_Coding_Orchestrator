@@ -2796,7 +2796,7 @@ impl MaterializedReviewerProgram {
                 .context("external reviewer requires an owner-private runtime root")?;
             let root = SafeRoot::open_existing(runtime_root)
                 .map_err(|_| anyhow::anyhow!("external reviewer runtime root is unsafe"))?;
-            let reserved = root.reserve_random_direct_child_directory("maco-review-program")?;
+            let reserved = root.reserve_random_direct_child_directory("mars-review-program")?;
             let directory_name = reserved
                 .path()
                 .file_name()
@@ -2967,7 +2967,7 @@ impl SanitizedReviewerView {
                 .context("sanitized reviewer view requires an owner-private runtime root")?;
             let root = SafeRoot::open_existing(runtime_root)
                 .map_err(|_| anyhow::anyhow!("sanitized reviewer runtime root is unsafe"))?;
-            let reserved = root.reserve_random_direct_child_directory("maco-review-view")?;
+            let reserved = root.reserve_random_direct_child_directory("mars-review-view")?;
             let directory_name = reserved
                 .path()
                 .file_name()
@@ -3236,7 +3236,7 @@ fn collect_sanitized_view_selection(
         let path = path_from_git_bytes(&entry.path)?;
         validate_snapshot_relative_path(&path)?;
         if sanitized_view_excludes_path(&path) {
-            bail!("sanitized reviewer view refuses tracked .maco runtime paths");
+            bail!("sanitized reviewer view refuses tracked .mars runtime paths");
         }
         let flags = git2::IndexEntryExtendedFlag::from_bits_truncate(entry.flags_extended);
         let origin = entries.entry(path).or_default();
@@ -3280,13 +3280,13 @@ fn collect_sanitized_view_selection(
 
 fn sanitized_view_excludes_path(path: &Path) -> bool {
     path.components().next().is_some_and(|component| {
-        matches!(component, std::path::Component::Normal(value) if value == OsStr::new(".maco"))
+        matches!(component, std::path::Component::Normal(value) if value == OsStr::new(".mars"))
     })
 }
 
 fn validate_sanitized_changed_paths(paths: &[PathBuf]) -> Result<()> {
     if paths.iter().any(|path| sanitized_view_excludes_path(path)) {
-        bail!("verified external review refuses changed .maco runtime paths");
+        bail!("verified external review refuses changed .mars runtime paths");
     }
     Ok(())
 }

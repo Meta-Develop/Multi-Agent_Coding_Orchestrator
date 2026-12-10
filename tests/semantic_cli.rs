@@ -370,10 +370,10 @@ fn cli_semantic_risk_maps_python_and_marks_unknown_language_paths() -> Result<()
 }
 
 fn run_success_json<const N: usize>(args: [&str; N]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }

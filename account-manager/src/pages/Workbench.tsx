@@ -317,9 +317,9 @@ export default function Workbench() {
         description="Choose a registered local project and activate its existing worktree in Orca."
       />
       <p className="mb-5 text-sm text-ink-muted">
-        Orca provides the terminal, editor/browser, and diff/PR views. MACO
+        Orca provides the terminal, editor/browser, and diff/PR views. MARS
         retains run admission and publication ownership. Opening a worktree does
-        not admit a MACO run or authorize publication.
+        not admit a MARS run or authorize publication.
       </p>
       <WorkbenchTemplates />
       {error && (

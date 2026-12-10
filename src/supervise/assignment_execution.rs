@@ -141,7 +141,7 @@ pub(crate) fn refuse_runtime_executable_binding_mismatch(
     let configured = canonicalize_explicit_runtime_executable(&configured)?;
     if requested != configured {
         bail!(
-            "configured runtime executable {} does not match required --runtime-bin {} for runtime '{}'; set the matching MACO_*_BIN (or Codex --runtime-bin) before reservation",
+            "configured runtime executable {} does not match required --runtime-bin {} for runtime '{}'; set the matching MARS_*_BIN (or Codex --runtime-bin) before reservation",
             configured.display(),
             requested.display(),
             runtime_name(runtime)
@@ -159,7 +159,7 @@ pub(crate) fn selected_runtime_program(
         let program = frozen
             .as_deref()
             .map(|path| path.as_os_str().to_os_string())
-            .or_else(|| std::env::var_os("MACO_DSH_BIN"));
+            .or_else(|| std::env::var_os("MARS_DSH_BIN"));
         return crate::runtime_adapter::deepseek::resolve_configured_executable(program.as_deref());
     }
     if let Some(program) = super::runtime_executables::selected_program(launch_runtime, options)? {
@@ -182,7 +182,7 @@ pub(super) fn configured_runtime_program(
             .unwrap_or_else(|| Path::new(launch_runtime.default_binary()))
             .to_path_buf()),
         SupervisorRuntime::Grok => {
-            let program_override = std::env::var_os("MACO_GROK_BIN");
+            let program_override = std::env::var_os("MARS_GROK_BIN");
             crate::runtime_adapter::grok::resolve_configured_grok_executable(
                 program_override.as_deref(),
             )
@@ -199,7 +199,7 @@ pub(super) fn configured_runtime_program(
         SupervisorRuntime::Fake => Ok(PathBuf::from(launch_runtime.default_binary())),
         SupervisorRuntime::DeepSeek => {
             crate::runtime_adapter::deepseek::resolve_configured_executable(
-                std::env::var_os("MACO_DSH_BIN").as_deref(),
+                std::env::var_os("MARS_DSH_BIN").as_deref(),
             )
         }
     }
@@ -1314,7 +1314,7 @@ fn dispatch_isolated_parent_workers(
 }
 
 /// The direct terminal Worker assignment that an isolated managed parent cycle
-/// launches for one authored Worker, with the runtime MACO selected for it. A
+/// launches for one authored Worker, with the runtime MARS selected for it. A
 /// Vibe Worker is admitted by the direct Worker launch of this subject (#1051).
 pub(super) fn isolated_worker_subject(
     parent: &OrchestratorAssignment,
@@ -3827,7 +3827,7 @@ fn prepare_child_attempt_with_purpose<'a>(
     command =
         command.with_assignment_process_launch(AssignmentProcessLaunchKind::AssignmentChild, grant);
     if continuation.is_none() {
-        command = pin_cam_authority_socket_for_nested_maco_launch(command, launch_runtime);
+        command = pin_cam_authority_socket_for_nested_mars_launch(command, launch_runtime);
     }
     let command_admission_result = if *execution_runtime == SupervisorExecutionRuntime::Verified
         && !context
@@ -4293,7 +4293,7 @@ fn launch_runtime_binds_assignment_messaging(runtime: SupervisorRuntime) -> bool
     )
 }
 
-fn pin_cam_authority_socket_for_nested_maco_launch(
+fn pin_cam_authority_socket_for_nested_mars_launch(
     command: ExternalAgentCommand,
     launch_runtime: SupervisorRuntime,
 ) -> ExternalAgentCommand {
@@ -4335,7 +4335,7 @@ fn bind_assignment_messaging_unless_managed_readonly<'a>(
     task_id: &str,
     command: &mut ExternalAgentCommand,
 ) -> Result<Option<crate::messaging::transport::AssignmentMessagingServer>> {
-    // DeepSeek's pinned headless contract carries no MACO messaging bridge.
+    // DeepSeek's pinned headless contract carries no MARS messaging bridge.
     // Keep this qualification Worker free of a parent/control endpoint.
     if command.invocation == crate::external_agent::ExternalAgentInvocation::DeepSeek {
         if command.assignment_messaging_launch().is_some() {
@@ -7451,12 +7451,12 @@ struct ParentAuditorLensExecution<'a> {
 /// README in sync if this ownership or cleanup mechanism changes.
 pub(super) fn create_review_lens_scope_workspace() -> Result<tempfile::TempDir> {
     let workspace = tempfile::Builder::new()
-        .prefix("maco-review-lens-")
+        .prefix("mars-review-lens-")
         .tempdir()
         .context("failed to create isolated review-lens workspace")?;
     Repository::init(workspace.path())
         .context("failed to initialize isolated review-lens workspace")?;
-    for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+    for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
         fs::create_dir(workspace.path().join(protected_root)).with_context(|| {
             format!("failed to create isolated review-lens protected root '{protected_root}'")
         })?;
@@ -7713,7 +7713,7 @@ fn prepare_parent_auditor<'a>(
         lens_index,
     )?;
     let auditor_prompt = if launch_runtime == SupervisorRuntime::GeminiCli {
-        auditor_prompt + "\nThe selected runtime is managed Gemini with native ReadFile only. Use the complete parent-supplied review packet. Shell, WriteFile, Edit, delegation and ambient repository discovery are unavailable. Return commands_run=[]; validation_results may state review conclusions with command=[] only. MACO validates native custody and the selected personal authority independently.\n"
+        auditor_prompt + "\nThe selected runtime is managed Gemini with native ReadFile only. Use the complete parent-supplied review packet. Shell, WriteFile, Edit, delegation and ambient repository discovery are unavailable. Return commands_run=[]; validation_results may state review conclusions with command=[] only. MARS validates native custody and the selected personal authority independently.\n"
     } else {
         auditor_prompt
     };
@@ -7936,7 +7936,7 @@ fn prepare_parent_auditor<'a>(
     auditor_command = auditor_command
         .with_assignment_process_launch(AssignmentProcessLaunchKind::ParentAuditor, grant);
     auditor_command =
-        pin_cam_authority_socket_for_nested_maco_launch(auditor_command, launch_runtime);
+        pin_cam_authority_socket_for_nested_mars_launch(auditor_command, launch_runtime);
     Ok(ParentAuditorPreparation::Ready(PreparedParentAuditor {
         selection_guard,
         lens: lens.clone(),
@@ -10560,7 +10560,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "researcher-prompt-order".to_string(),
             }),
         };
@@ -10596,7 +10596,7 @@ mod decomposition_tests {
             let selection: ExecutorSelection =
                 serde_json::from_value(json!({"kind":"ssh", "target":{
                     "host_id":"test-peer", "endpoint":"test.invalid", "user":"runner", "port":2222,
-                    "helper":"/opt/maco/helper", "root":"/srv/maco/workspaces"
+                    "helper":"/opt/mars/helper", "root":"/srv/mars/workspaces"
                 }}))?;
             if ssh_cleaned {
                 assignment_metadata
@@ -11017,7 +11017,7 @@ mod decomposition_tests {
             let mut previous = Vec::new();
             let mut apply = |name: &'static str, value: Option<&std::ffi::OsStr>| {
                 previous.push((name, std::env::var_os(name)));
-                // SAFETY: this test serializes MACO_GROK_* mutation under
+                // SAFETY: this test serializes MARS_GROK_* mutation under
                 // GROK_BINARY_ENVIRONMENT_LOCK and restores prior values in Drop.
                 unsafe {
                     match value {
@@ -11026,7 +11026,7 @@ mod decomposition_tests {
                     }
                 }
             };
-            apply("MACO_GROK_BIN", Some(program.as_os_str()));
+            apply("MARS_GROK_BIN", Some(program.as_os_str()));
             for (name, value) in extra {
                 apply(name, value.map(std::ffi::OsStr::new));
             }
@@ -11056,10 +11056,10 @@ mod decomposition_tests {
         let mut local = git2::Config::open(&repo.commondir().join("config"))
             .expect("open fixture local Git config");
         local
-            .set_str("user.name", "maco test")
+            .set_str("user.name", "mars test")
             .expect("configure fixture author name");
         local
-            .set_str("user.email", "maco-test@example.invalid")
+            .set_str("user.email", "mars-test@example.invalid")
             .expect("configure fixture author email");
         let mut index = repo.index().expect("open fixture index");
         index
@@ -11069,7 +11069,7 @@ mod decomposition_tests {
         let tree_id = index.write_tree().expect("write fixture tree");
         let tree = repo.find_tree(tree_id).expect("find fixture tree");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
         repo.commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
             .expect("commit fixture baseline");
     }
@@ -11090,7 +11090,7 @@ mod decomposition_tests {
             .and_then(|head| head.peel_to_commit())
             .expect("find managed worktree parent commit");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
         repo.commit(
             Some("HEAD"),
             &signature,
@@ -11151,7 +11151,7 @@ mod decomposition_tests {
         run.codex_permissions = Some(crate::external_agent::CodexPermissionEvidence {
             codex_version: "0.142.3".to_string(),
             minimum_version: "0.138.0".to_string(),
-            permission_profile: "maco_external_codex".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
             workspace_access: command.workspace_access,
             network_enabled: false,
             argv_digest: "fixture-digest".to_string(),
@@ -11179,7 +11179,7 @@ mod decomposition_tests {
         let tree_id = index.write_tree().expect("primary tree");
         let tree = primary_repo.find_tree(tree_id).expect("find primary tree");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("primary signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("primary signature");
         let source_parent = primary_repo.find_commit(expected).expect("source parent");
         let primary_head = primary_repo
             .commit(
@@ -11250,7 +11250,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "late-source-base-refusal".to_string(),
             }),
         };
@@ -11393,7 +11393,7 @@ mod decomposition_tests {
             .find_commit(expected)
             .expect("source head commit");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
         child_repo
             .commit(
                 Some("HEAD"),
@@ -11505,10 +11505,10 @@ mod decomposition_tests {
     fn review_lens_execution_boundary_hides_primary_and_child_roots_from_hostile_process(
     ) -> Result<()> {
         skip_without_containment!(ok);
-        const CHILD_ENV: &str = "MACO_TEST_REVIEW_LENS_BOUNDARY_CHILD";
-        const PRIMARY_SECRET_ENV: &str = "MACO_TEST_REVIEW_LENS_PRIMARY_SECRET";
-        const CHILD_SECRET_ENV: &str = "MACO_TEST_REVIEW_LENS_CHILD_SECRET";
-        const SCHEMA_ENV: &str = "MACO_TEST_REVIEW_LENS_SCHEMA";
+        const CHILD_ENV: &str = "MARS_TEST_REVIEW_LENS_BOUNDARY_CHILD";
+        const PRIMARY_SECRET_ENV: &str = "MARS_TEST_REVIEW_LENS_PRIMARY_SECRET";
+        const CHILD_SECRET_ENV: &str = "MARS_TEST_REVIEW_LENS_CHILD_SECRET";
+        const SCHEMA_ENV: &str = "MARS_TEST_REVIEW_LENS_SCHEMA";
 
         if std::env::var_os(CHILD_ENV).is_some() {
             for environment_name in [PRIMARY_SECRET_ENV, CHILD_SECRET_ENV] {
@@ -11814,7 +11814,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "direct-assignment-phases".to_string(),
             }),
         };
@@ -12592,7 +12592,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "parent-gate-review-cost".to_string(),
             }),
         };
@@ -13368,7 +13368,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "partial-review-assignment-complete".to_string(),
             }),
         };
@@ -13742,7 +13742,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "gate-error-after-review-dispatch".to_string(),
             }),
         };
@@ -14237,7 +14237,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "issuer-sink-admission".to_string(),
             }),
         };
@@ -15189,7 +15189,7 @@ mod decomposition_tests {
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "direct-assignment-phases".to_string(),
             }),
         };
@@ -15260,7 +15260,7 @@ mod decomposition_tests {
             run.codex_permissions = Some(crate::external_agent::CodexPermissionEvidence {
                 codex_version: "0.142.3".to_string(),
                 minimum_version: "0.138.0".to_string(),
-                permission_profile: "maco_external_codex".to_string(),
+                permission_profile: "mars_external_codex".to_string(),
                 workspace_access: command.workspace_access,
                 network_enabled: false,
                 argv_digest: "fixture-digest".to_string(),
@@ -15528,7 +15528,7 @@ mod decomposition_tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         Repository::init(&workspace)?;
-        for protected_root in [".maco", ".maco-cache", ".codex", ".agents"] {
+        for protected_root in [".mars", ".mars-cache", ".codex", ".agents"] {
             fs::create_dir(workspace.join(protected_root))?;
         }
 
@@ -15598,7 +15598,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: config.clone(),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "active-claim-preserves-supervise-staging".to_string(),
             }),
         };
@@ -15639,7 +15639,7 @@ done
                 candidate
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(".maco-external-output-"))
+                    .is_some_and(|name| name.starts_with(".mars-external-output-"))
                     && fs::read(candidate.join("last-message.raw"))
                         .is_ok_and(|contents| contents == marker.as_bytes())
             })
@@ -17278,7 +17278,7 @@ done
         let worktree = WorktreeRecord {
             name: "child-a".to_string(),
             path: PathBuf::from("/tmp/work"),
-            branch: "maco/child-a".to_string(),
+            branch: "mars/child-a".to_string(),
         };
         let claim = PathClaim {
             token: crate::sync::ClaimToken::from_u64(7),
@@ -17443,7 +17443,7 @@ done
         let worktree = WorktreeRecord {
             name: "planning-child".to_string(),
             path: PathBuf::from("/tmp/work"),
-            branch: "maco/planning-child".to_string(),
+            branch: "mars/planning-child".to_string(),
         };
         let claim = PathClaim {
             token: crate::sync::ClaimToken::from_u64(7),
@@ -17933,7 +17933,7 @@ done
         let worktree = WorktreeRecord {
             name: assignment.id.clone(),
             path: command.cwd.clone(),
-            branch: "maco/grok-worker".to_string(),
+            branch: "mars/grok-worker".to_string(),
         };
         let claim = PathClaim {
             token: crate::sync::ClaimToken::from_u64(11),
@@ -18035,9 +18035,9 @@ done
     fn selector_bound_grok_worker_uses_checked_acp_protocol_and_ignores_operator_args() -> Result<()>
     {
         let (_temp, runtime, command) = bind_selector_grok_worker_launch(&[
-            ("MACO_GROK_INTERACTION_PROTOCOL", Some("acp_stdio")),
+            ("MARS_GROK_INTERACTION_PROTOCOL", Some("acp_stdio")),
             (
-                "MACO_GROK_ARGS",
+                "MARS_GROK_ARGS",
                 Some("--prompt-file {prompt} --permission-mode dontAsk"),
             ),
         ])?;
@@ -18083,7 +18083,7 @@ done
     #[test]
     fn selector_bound_grok_worker_refuses_unsupported_interaction_protocol() -> Result<()> {
         let error = match bind_selector_grok_worker_launch(&[(
-            "MACO_GROK_INTERACTION_PROTOCOL",
+            "MARS_GROK_INTERACTION_PROTOCOL",
             Some("native"),
         )]) {
             Ok((_, runtime, _)) => bail!("unsupported protocol launched as {runtime:?}"),
@@ -18091,7 +18091,7 @@ done
         };
         let message = format!("{error:#}");
         assert!(
-            message.contains("MACO_GROK_INTERACTION_PROTOCOL"),
+            message.contains("MARS_GROK_INTERACTION_PROTOCOL"),
             "{message}"
         );
         assert!(message.contains("native"), "{message}");
@@ -18108,7 +18108,7 @@ done
             let worktree = WorktreeRecord {
                 name: "grok-worker".to_string(),
                 path: command.cwd.clone(),
-                branch: "maco/grok-worker".to_string(),
+                branch: "mars/grok-worker".to_string(),
             };
             let claim = PathClaim {
                 token: crate::sync::ClaimToken::from_u64(12),
@@ -19130,7 +19130,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "weak-mechanical-parsed-duty".to_string(),
             }),
         };
@@ -19966,7 +19966,7 @@ done
 
     #[cfg(target_os = "linux")]
     fn chmod_control_dirs(repo: &Path) -> Result<()> {
-        for name in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+        for name in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
             let path = repo.join(name);
             if !path.exists() {
                 fs::create_dir(&path)?;
@@ -20026,7 +20026,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "weak-mechanical-named-codex".to_string(),
             }),
         };
@@ -20248,7 +20248,7 @@ done
                 .seal_independently_verified_canonical_binding(
                     &wrong_cwd.program,
                     ["exec"],
-                    Path::new("/run/maco/output/named-codex.raw"),
+                    Path::new("/run/mars/output/named-codex.raw"),
                     Path::new("/wrong-mechanical-cwd"),
                 )?,
         );
@@ -20267,7 +20267,7 @@ done
                 .seal_independently_verified_canonical_binding(
                     &wrong_argv.program,
                     ["--version"],
-                    Path::new("/run/maco/output/named-codex.raw"),
+                    Path::new("/run/mars/output/named-codex.raw"),
                     &wrong_argv.cwd,
                 )?,
         );
@@ -20443,7 +20443,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "luna-named-codex".to_string(),
             }),
         };
@@ -20611,7 +20611,7 @@ done
         run.codex_permissions = Some(crate::external_agent::CodexPermissionEvidence {
             codex_version: "0.142.3".to_string(),
             minimum_version: "0.138.0".to_string(),
-            permission_profile: "maco_external_codex".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
             workspace_access: command.workspace_access,
             network_enabled: false,
             argv_digest: "fixture-digest".to_string(),
@@ -20745,7 +20745,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "weak-mechanical-dispatch-spawn".to_string(),
             }),
         };
@@ -21186,7 +21186,7 @@ done
             machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
                 config: temp.path().join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-supervise".to_string(),
+                owner: "mars-supervise".to_string(),
                 correction_correlation_id: "direct-mechanical-degrade-spawn".to_string(),
             }),
         };
@@ -21605,7 +21605,7 @@ done
     }
 
     #[test]
-    fn nested_maco_child_launch_pins_cam_authority_socket_when_parent_env_set() -> Result<()> {
+    fn nested_mars_child_launch_pins_cam_authority_socket_when_parent_env_set() -> Result<()> {
         use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
         use crate::mutation_taxonomy::AssignmentProcessLaunchKind;
 
@@ -21620,7 +21620,7 @@ done
         command.assignment_process_launch_kind = Some(AssignmentProcessLaunchKind::AssignmentChild);
 
         let _unset = CamAuthoritySocketTestGuard::install(None);
-        let unpinned = super::pin_cam_authority_socket_for_nested_maco_launch(
+        let unpinned = super::pin_cam_authority_socket_for_nested_mars_launch(
             command.clone(),
             SupervisorRuntime::Codex,
         );
@@ -21628,15 +21628,15 @@ done
         drop(_unset);
 
         let _set = CamAuthoritySocketTestGuard::install(Some(std::ffi::OsStr::new(
-            "/tmp/maco-nested.sock",
+            "/tmp/mars-nested.sock",
         )));
-        let pinned = super::pin_cam_authority_socket_for_nested_maco_launch(
+        let pinned = super::pin_cam_authority_socket_for_nested_mars_launch(
             command,
             SupervisorRuntime::Codex,
         );
         assert_eq!(
             pinned.cam_authority_socket_pin(),
-            Some("/tmp/maco-nested.sock")
+            Some("/tmp/mars-nested.sock")
         );
         Ok(())
     }
@@ -21647,7 +21647,7 @@ done
         use crate::mutation_taxonomy::AssignmentProcessLaunchKind;
 
         let _set = CamAuthoritySocketTestGuard::install(Some(std::ffi::OsStr::new(
-            "/tmp/maco-nested.sock",
+            "/tmp/mars-nested.sock",
         )));
         let mut command = ExternalAgentCommand::codex(
             Path::new("/unused/grok"),
@@ -21658,7 +21658,7 @@ done
             Duration::from_secs(30),
         );
         command.assignment_process_launch_kind = Some(AssignmentProcessLaunchKind::AssignmentChild);
-        let unpinned = super::pin_cam_authority_socket_for_nested_maco_launch(
+        let unpinned = super::pin_cam_authority_socket_for_nested_mars_launch(
             command,
             SupervisorRuntime::Grok,
         );

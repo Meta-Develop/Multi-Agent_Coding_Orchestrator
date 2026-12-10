@@ -475,7 +475,7 @@ fn lost<T>() -> TransportCall<T> {
 fn target() -> SshTargetConfig {
     serde_json::from_value(serde_json::json!({
         "host_id": "test-host", "endpoint": "test.invalid", "user": "runner", "port": 2222,
-        "helper": "/opt/maco/helper", "root": "/srv/maco/workspaces"
+        "helper": "/opt/mars/helper", "root": "/srv/mars/workspaces"
     }))
     .unwrap()
 }
@@ -730,19 +730,19 @@ fn candidate_directory_stays_bound_to_the_authenticated_linked_worktree() -> Res
     let repo = Repository::init(&repo_path)?;
     fs::set_permissions(repo.commondir(), fs::Permissions::from_mode(0o755))?;
     let tree = repo.find_tree(repo.index()?.write_tree()?)?;
-    let signature = git2::Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = git2::Signature::now("mars test", "mars-test@example.invalid")?;
     repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])?;
     let linked = temp.path().join("linked");
     repo.worktree("linked", &linked, None)?;
 
     let authenticator = repository_auth_writer(&linked)?.into_authenticator()?;
     let journal = RemoteJournal::open_or_initialize(authenticator, &"1".repeat(64))?;
-    let maco = repo.commondir().join("maco");
-    let expected = maco.join("ssh-candidates");
+    let mars = repo.commondir().join("maco");
+    let expected = mars.join("ssh-candidates");
     let parent = candidate_storage_parent(journal.authenticator())?;
     assert_eq!(parent.direct_child("ssh-candidates")?, expected);
     assert!(!expected.exists());
-    assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o700);
 
     fs::rename(&linked, temp.path().join("old-linked"))?;
     let replacement = Repository::init(&linked)?;
@@ -759,20 +759,20 @@ fn canonical_candidate_directory_verifies_both_parent_mounts() -> Result<()> {
     let fixture = Fixture::new();
     let journal = fixture.journal();
     let common = journal.authenticator().common_root();
-    let maco = candidate_storage_parent(journal.authenticator())?;
-    maco.open_or_create_direct_child_directory_pinned(CANDIDATE_DIRECTORY)?;
-    let candidates = candidate_directory_if_present(&maco)?.context("missing candidate root")?;
+    let mars = candidate_storage_parent(journal.authenticator())?;
+    mars.open_or_create_direct_child_directory_pinned(CANDIDATE_DIRECTORY)?;
+    let candidates = candidate_directory_if_present(&mars)?.context("missing candidate root")?;
     let mount = common.linux_mount_id()?;
     assert_eq!(candidates.linux_mount_id()?, mount);
     candidates.verify_descriptor_pinned()?;
 
-    for directory in [&maco, &candidates] {
+    for directory in [&mars, &candidates] {
         crate::safe_state::with_test_directory_mount_id(directory, mount ^ 1, || {
             for result in [candidates.verify(), candidates.verify_descriptor_pinned()] {
                 let error = result.expect_err("candidate root crossed a parent mount");
                 assert!(format!("{error:#}").contains("mount"), "{error:#}");
             }
-            assert!(candidate_directory_if_present(&maco).is_err());
+            assert!(candidate_directory_if_present(&mars).is_err());
         });
     }
     Ok(())
@@ -1283,8 +1283,8 @@ fn preexisting_candidate_hierarchy_is_flushed_on_publication_and_recovery() -> R
     let (fixture, command, current, head) = legacy_read_only_fixture()?;
     let repository = Repository::open(&fixture.repo)?;
     let common = repository.commondir();
-    let maco = common.join("maco");
-    let root = SafeRoot::open_or_create(maco.join("ssh-candidates"))?;
+    let mars = common.join("maco");
+    let root = SafeRoot::open_or_create(mars.join("ssh-candidates"))?;
     let dispatch = |host: &SupervisedSshHost| {
         host.dispatch(
             &fixture.repo,
@@ -1302,7 +1302,7 @@ fn preexisting_candidate_hierarchy_is_flushed_on_publication_and_recovery() -> R
 
     // A publication can be visible while its parent still needs a durability fence.
     // The coordinator must retain the collection and retry the existing candidate.
-    for path in [maco.as_path(), root.path(), maco.as_path(), common] {
+    for path in [mars.as_path(), root.path(), mars.as_path(), common] {
         crate::safe_state::fail_next_directory_sync(path);
         let error = dispatch(&current);
         assert!(
@@ -1634,9 +1634,9 @@ fn read_only_legacy_prelaunch_intent_discards_without_admission_or_launch() -> R
         }
         drop(journal);
 
-        let maco = fixture.repo.join(".git/maco");
-        fs::create_dir_all(&maco)?;
-        fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+        let mars = fixture.repo.join(".git/maco");
+        fs::create_dir_all(&mars)?;
+        fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
         for _ in 0..2 {
             let custody = std::cell::Cell::new(LaunchCustody::NotStarted);
             let error = current
@@ -1663,8 +1663,8 @@ fn read_only_legacy_prelaunch_intent_discards_without_admission_or_launch() -> R
         assert_eq!(observed.discards, observed.stages);
         assert!(observed.launches.is_empty());
         assert!(observed.statuses.is_empty());
-        assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o755);
-        assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+        assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o755);
+        assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
     }
     Ok(())
 }
@@ -1692,9 +1692,9 @@ fn legacy_head_lifecycle_defers_private_candidate_storage_check() -> Result<()> 
         .unwrap_err();
     assert!(launch_may_have_started(&error), "{error:#}");
 
-    let maco = fixture.repo.join(".git/maco");
-    fs::create_dir_all(&maco)?;
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+    let mars = fixture.repo.join(".git/maco");
+    fs::create_dir_all(&mars)?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
     let resume = |cancellation: &ProcessCancellation| {
         current.dispatch(
             &fixture.repo,
@@ -1727,13 +1727,13 @@ fn legacy_head_lifecycle_defers_private_candidate_storage_check() -> Result<()> 
         assert_eq!(observed.cleanups, 0);
     }
     assert!(!phases(&fixture.repo).contains(&"before_import".into()));
-    assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+    assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
 
     FAIL_PHASE.with(|slot| slot.replace(Some("before_cleanup".into())));
     let error = resume(&ProcessCancellation::new()).unwrap_err();
     assert!(format!("{error:#}").contains("publication failure: before_cleanup"));
     assert!(phases(&fixture.repo).contains(&"candidate_rejected".into()));
-    assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+    assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
 
     let error = resume(&ProcessCancellation::new()).unwrap_err();
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
@@ -1741,7 +1741,7 @@ fn legacy_head_lifecycle_defers_private_candidate_storage_check() -> Result<()> 
     let error = resume(&ProcessCancellation::new()).unwrap_err();
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
     assert!(format!("{error:#}").contains("native acceptance refused"));
-    assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o755);
     let phases = phases(&fixture.repo);
     assert!(phases.contains(&"cleanup_receipt".into()));
     assert!(!phases.contains(&"candidate_imported".into()));
@@ -4369,7 +4369,7 @@ fn pre_trust_linked_worktree_missing_git_file_preserves_submitted_custody() -> R
     let fixture = Fixture::new();
     let repo = Repository::open(&fixture.repo)?;
     let tree = repo.find_tree(repo.index()?.write_tree()?)?;
-    let signature = git2::Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = git2::Signature::now("mars test", "mars-test@example.invalid")?;
     repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])?;
     let linked = fixture._temp.path().join("linked");
     repo.worktree("linked", &linked, None)?;
@@ -4883,21 +4883,21 @@ fn busy_writable_open_does_not_return_stale_not_started_custody() -> Result<()> 
 
 #[cfg(unix)]
 #[test]
-fn owner_0755_maco_refuses_new_attempt_before_admission_or_preflight() -> Result<()> {
+fn owner_0755_mars_refuses_new_attempt_before_admission_or_preflight() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    for maco_mode in [0o755, 0o700] {
+    for mars_mode in [0o755, 0o700] {
         let fixture = Fixture::new();
-        let maco = fixture.repo.join(".git/maco");
-        fs::create_dir(&maco)?;
-        fs::set_permissions(&maco, fs::Permissions::from_mode(maco_mode))?;
-        let candidates = maco.join(CANDIDATE_DIRECTORY);
-        let unsafe_root = if maco_mode == 0o700 {
+        let mars = fixture.repo.join(".git/maco");
+        fs::create_dir(&mars)?;
+        fs::set_permissions(&mars, fs::Permissions::from_mode(mars_mode))?;
+        let candidates = mars.join(CANDIDATE_DIRECTORY);
+        let unsafe_root = if mars_mode == 0o700 {
             fs::create_dir(&candidates)?;
             fs::set_permissions(&candidates, fs::Permissions::from_mode(0o755))?;
             &candidates
         } else {
-            &maco
+            &mars
         };
         let mut expected_calls = fixture.transport.call_counts();
         expected_calls[0] += 1; // Transport trust, without transport preflight.
@@ -4926,8 +4926,8 @@ fn owner_0755_maco_refuses_new_attempt_before_admission_or_preflight() -> Result
             .unacknowledged_stage
             .is_none());
         assert!(phases(&fixture.repo).is_empty());
-        assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, maco_mode);
-        if maco_mode == 0o700 {
+        assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, mars_mode);
+        if mars_mode == 0o700 {
             assert_eq!(
                 fs::metadata(&candidates)?.permissions().mode() & 0o777,
                 0o755
@@ -4942,16 +4942,16 @@ fn owner_0755_maco_refuses_new_attempt_before_admission_or_preflight() -> Result
 
 #[cfg(target_os = "linux")]
 #[test]
-fn interrupted_legacy_head_candidate_revalidates_under_owner_0755_maco() -> Result<()> {
+fn interrupted_legacy_head_candidate_revalidates_under_owner_0755_mars() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let (fixture, mut command, current, head) = legacy_read_only_fixture()?;
     // Place the legacy candidate beside the log in a subdirectory of
-    // `.git/maco`: inside the 0755 maco, outside the canonical store.
-    let maco = fixture.repo.join(".git/maco");
-    let log_dir = maco.join("legacy-log");
+    // `.git/maco`: inside the 0755 mars, outside the canonical store.
+    let mars = fixture.repo.join(".git/maco");
+    let log_dir = mars.join("legacy-log");
     fs::create_dir_all(&log_dir)?;
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o700))?;
     command.json_log = log_dir.join("log");
     let scopes = [PathBuf::from("src")];
     let dispatch = |host: &SupervisedSshHost| {
@@ -4973,14 +4973,14 @@ fn interrupted_legacy_head_candidate_revalidates_under_owner_0755_maco() -> Resu
     rewrite_as_legacy_collection(&fixture)?;
     let legacy = command.json_log.parent().unwrap().join("ssh-candidates");
     assert!(legacy.is_dir());
-    assert!(legacy.starts_with(&log_dir) && !legacy.starts_with(maco.join(CANDIDATE_DIRECTORY)));
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
-    assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+    assert!(legacy.starts_with(&log_dir) && !legacy.starts_with(mars.join(CANDIDATE_DIRECTORY)));
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
+    assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
 
     let error = dispatch(&current);
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
-    assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o755);
-    assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+    assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o755);
+    assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
     let phases = phases(&fixture.repo);
     for phase in ["candidate_imported", "candidate_held", "cleanup_receipt"] {
         assert!(phases.iter().any(|record| record == phase), "{phases:?}");
@@ -4992,7 +4992,7 @@ fn interrupted_legacy_head_candidate_revalidates_under_owner_0755_maco() -> Resu
 
 #[cfg(target_os = "linux")]
 #[test]
-fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_nonprivate_maco(
+fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_nonprivate_mars(
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -5022,10 +5022,10 @@ fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_
     assert!(replay.collection.is_some() && replay.collection_binding.is_some());
     assert!(!replay.imported);
 
-    let maco = fixture.repo.join(".git/maco");
-    let canonical = maco.join(CANDIDATE_DIRECTORY);
+    let mars = fixture.repo.join(".git/maco");
+    let canonical = mars.join(CANDIDATE_DIRECTORY);
     let adjacent = log_parent.direct_child(CANDIDATE_DIRECTORY)?;
-    assert!(!adjacent.starts_with(&maco) && !canonical.exists());
+    assert!(!adjacent.starts_with(&mars) && !canonical.exists());
     let candidate_file = adjacent
         .join(
             fixture.transport.0.lock().unwrap().collections[0]
@@ -5034,7 +5034,7 @@ fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_
         )
         .join("workspace/src/lib.rs");
     assert_eq!(fs::read(&candidate_file)?, b"new\n");
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
     let before = phases(&fixture.repo);
 
     let error = dispatch(&current);
@@ -5046,7 +5046,7 @@ fn explicit_collection_binding_replay_never_adopts_log_adjacent_candidate_under_
     let chain = format!("{error:#}");
     assert!(
         chain.contains("safe state directory is not owner-private")
-            && chain.contains(&maco.display().to_string()),
+            && chain.contains(&mars.display().to_string()),
         "{chain}"
     );
     assert!(!canonical.exists(), "canonical candidate store was created");
@@ -5080,13 +5080,13 @@ fn interrupted_unpublished_legacy_candidate_uses_private_log_adjacent_store() ->
         "{error:#}"
     );
     rewrite_as_legacy_collection(&fixture)?;
-    let maco = fixture.repo.join(".git/maco");
-    fs::create_dir_all(&maco)?;
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+    let mars = fixture.repo.join(".git/maco");
+    fs::create_dir_all(&mars)?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
     let adjacent = command.json_log.parent().unwrap().join(CANDIDATE_DIRECTORY);
     assert!(!adjacent.exists());
 
-    let canonical = maco.join(CANDIDATE_DIRECTORY);
+    let canonical = mars.join(CANDIDATE_DIRECTORY);
     fs::create_dir(&canonical)?;
     let cleanups = fixture.transport.0.lock().unwrap().cleanups;
     assert_eq!(cleanups, 0);
@@ -5155,16 +5155,16 @@ fn interrupted_unpublished_legacy_candidate_creates_absent_nested_log_parent() -
     rewrite_as_legacy_collection(&fixture)?;
     assert!(phases(&fixture.repo).contains(&"collection_committed".into()));
     assert!(!log_dir.exists());
-    let maco = fixture.repo.join(".git/maco");
-    fs::create_dir_all(&maco)?;
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+    let mars = fixture.repo.join(".git/maco");
+    fs::create_dir_all(&mars)?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
     let adjacent = log_dir.join(CANDIDATE_DIRECTORY);
-    let canonical = maco.join(CANDIDATE_DIRECTORY);
+    let canonical = mars.join(CANDIDATE_DIRECTORY);
 
     let error = dispatch(&current);
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
     assert_eq!(fs::metadata(&log_dir)?.permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o755);
     assert!(!canonical.exists());
     let candidate = fs::read_dir(&adjacent)?
         .filter_map(std::result::Result::ok)
@@ -5189,7 +5189,7 @@ fn interrupted_unpublished_legacy_candidate_creates_absent_nested_log_parent() -
 
 #[cfg(target_os = "linux")]
 #[test]
-fn missing_imported_legacy_candidate_under_owner_0755_maco_stays_submitted() -> Result<()> {
+fn missing_imported_legacy_candidate_under_owner_0755_mars_stays_submitted() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let (fixture, command, current, head) = legacy_read_only_fixture()?;
@@ -5220,9 +5220,9 @@ fn missing_imported_legacy_candidate_under_owner_0755_maco_stays_submitted() -> 
         .find(|path| path.is_dir())
         .context("expected imported legacy candidate")?;
     fs::remove_dir_all(&candidate)?;
-    let maco = fixture.repo.join(".git/maco");
-    fs::create_dir_all(&maco)?;
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+    let mars = fixture.repo.join(".git/maco");
+    fs::create_dir_all(&mars)?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
     let cleanups = fixture.transport.0.lock().unwrap().cleanups;
     assert_eq!(cleanups, 0);
 
@@ -5240,7 +5240,7 @@ fn missing_imported_legacy_candidate_under_owner_0755_maco_stays_submitted() -> 
 
 #[cfg(target_os = "linux")]
 #[test]
-fn current_format_attempt_under_owner_0755_maco_refuses_without_log_adjacent_scratch() -> Result<()>
+fn current_format_attempt_under_owner_0755_mars_refuses_without_log_adjacent_scratch() -> Result<()>
 {
     use std::os::unix::fs::PermissionsExt;
 
@@ -5264,9 +5264,9 @@ fn current_format_attempt_under_owner_0755_maco_refuses_without_log_adjacent_scr
         format!("{error:#}").contains("publication failure: before_import"),
         "{error:#}"
     );
-    let maco = fixture.repo.join(".git/maco");
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
-    let canonical = maco.join(CANDIDATE_DIRECTORY);
+    let mars = fixture.repo.join(".git/maco");
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
+    let canonical = mars.join(CANDIDATE_DIRECTORY);
     let adjacent = fixture
         .command
         .json_log
@@ -5289,7 +5289,7 @@ fn current_format_attempt_under_owner_0755_maco_refuses_without_log_adjacent_scr
         assert!(!adjacent.exists());
         assert!(!canonical.exists());
     }
-    assert_eq!(fs::metadata(&maco)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&mars)?.permissions().mode() & 0o777, 0o755);
     let phases = phases(&fixture.repo);
     assert!(!phases.iter().any(|record| record == "candidate_imported"));
     assert!(!phases.iter().any(|record| record == "cleanup_receipt"));
@@ -5395,15 +5395,15 @@ fn current_retry_ignores_matching_log_adjacent_candidate() -> Result<()> {
     assert!(before.iter().any(|phase| phase == "candidate_imported"));
 
     // Move the exact publication for this journal, with receipt and tree intact.
-    let maco = fixture.repo.join(".git/maco");
-    let canonical = maco.join(CANDIDATE_DIRECTORY);
+    let mars = fixture.repo.join(".git/maco");
+    let canonical = mars.join(CANDIDATE_DIRECTORY);
     let adjacent = log_parent.direct_child(CANDIDATE_DIRECTORY)?;
     fs::rename(&canonical, &adjacent)?;
     for (mode, expected_error) in [
         (0o700, "SSH persisted candidate is missing"),
         (0o755, "expected 0700, observed 0755"),
     ] {
-        fs::set_permissions(&maco, fs::Permissions::from_mode(mode))?;
+        fs::set_permissions(&mars, fs::Permissions::from_mode(mode))?;
         let error = dispatch();
         assert!(format!("{error:#}").contains(expected_error), "{error:#}");
         assert_eq!(
@@ -5417,7 +5417,7 @@ fn current_retry_ignores_matching_log_adjacent_candidate() -> Result<()> {
         assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
     }
 
-    fs::set_permissions(&maco, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&mars, fs::Permissions::from_mode(0o700))?;
     fs::rename(&adjacent, &canonical)?;
     let error = dispatch();
     assert!(terminal_cleanup_confirmed(&error), "{error:#}");
@@ -5475,9 +5475,9 @@ fn created_legacy_log_parent_flushes_containing_directory_before_import() -> Res
         );
         rewrite_as_legacy_collection(&fixture)?;
         assert!(!log_dir.exists());
-        let maco = fixture.repo.join(".git/maco");
-        fs::create_dir_all(&maco)?;
-        fs::set_permissions(&maco, fs::Permissions::from_mode(0o755))?;
+        let mars = fixture.repo.join(".git/maco");
+        fs::create_dir_all(&mars)?;
+        fs::set_permissions(&mars, fs::Permissions::from_mode(0o755))?;
 
         let adjacent = log_dir.join(CANDIDATE_DIRECTORY);
         let assert_flush_failure = |error: &anyhow::Error| -> Result<()> {
@@ -5521,7 +5521,7 @@ fn created_legacy_log_parent_flushes_containing_directory_before_import() -> Res
             .find(|path| path.is_dir())
             .context("expected imported legacy candidate")?;
         assert_eq!(fs::read(candidate.join("workspace/src/lib.rs"))?, b"new\n");
-        assert!(!maco.join(CANDIDATE_DIRECTORY).exists());
+        assert!(!mars.join(CANDIDATE_DIRECTORY).exists());
         assert_eq!(
             journal_launch_custody(&fixture.journal())?,
             LaunchCustody::Submitted

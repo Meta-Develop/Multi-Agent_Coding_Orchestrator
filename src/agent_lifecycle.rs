@@ -21,8 +21,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub const MACO_RUN_ID_ENV: &str = "MACO_RUN_ID";
-pub const MACO_TASK_ID_ENV: &str = "MACO_TASK_ID";
+pub const MARS_RUN_ID_ENV: &str = "MARS_RUN_ID";
+pub const MARS_TASK_ID_ENV: &str = "MARS_TASK_ID";
 
 const REGISTRY_VERSION: u32 = 1;
 const REGISTRY_FILE: &str = "registry.json";
@@ -143,7 +143,7 @@ pub struct AgentProcessRecord {
     pub mechanical_executor: Option<MechanicalExecutorLaunchEvidence>,
 }
 
-/// Authority MACO derived from the declared lifecycle role and the exact
+/// Authority MARS derived from the declared lifecycle role and the exact
 /// launched argv. This is deliberately not caller-authored lifecycle input.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -910,7 +910,7 @@ impl AgentRegistry {
             None
         };
         let state_dir = context.as_ref().map_or_else(
-            || repo.join(".maco").join("agents"),
+            || repo.join(".mars").join("agents"),
             |context| context.shared_state_path().join("agents"),
         );
         let registry = Self {
@@ -979,7 +979,7 @@ impl AgentRegistry {
             None
         };
         let state_dir = context.as_ref().map_or_else(
-            || repo.join(".maco").join("agents"),
+            || repo.join(".mars").join("agents"),
             |context| context.shared_state_path().join("agents"),
         );
         Ok(Self {
@@ -1250,7 +1250,7 @@ impl AgentRegistry {
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
-            bail!("no registered MACO agent matches selector '{selector}'");
+            bail!("no registered MARS agent matches selector '{selector}'");
         }
         let competing = competing_stop_records(&matches);
         if competing.len() > 1 {
@@ -1436,7 +1436,7 @@ fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()>
         worktrees.push(worktree.path().to_path_buf());
     }
     for worktree in worktrees {
-        let path = worktree.join(".maco/agents");
+        let path = worktree.join(".mars/agents");
         match std::fs::symlink_metadata(&path) {
             Ok(_) => bail!(
                 "legacy process registry requires explicit migration before external state use"
@@ -2288,7 +2288,7 @@ mod tests {
             mechanical_executor: None,
         };
         registry.replace_records(vec![record.clone()])?;
-        let registry_path = registry.repo().join(".maco/agents/registry.json");
+        let registry_path = registry.repo().join(".mars/agents/registry.json");
         let before = std::fs::read(&registry_path)?;
         let inspections = registry.inspect()?;
         assert_eq!(inspections.len(), 1);
@@ -2727,7 +2727,7 @@ mod tests {
             run_id: "run-reused".to_string(),
             task_id: "reused".to_string(),
             parent: None,
-            repo: PathBuf::from("/tmp/maco-agent-lifecycle-reused"),
+            repo: PathBuf::from("/tmp/mars-agent-lifecycle-reused"),
             argv: vec!["test".to_string()],
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
@@ -2748,7 +2748,7 @@ mod tests {
             run_id: "run-pidfd".to_string(),
             task_id: "pidfd".to_string(),
             parent: None,
-            repo: PathBuf::from("/tmp/maco-agent-lifecycle-pidfd"),
+            repo: PathBuf::from("/tmp/mars-agent-lifecycle-pidfd"),
             argv: vec!["sleep".to_string()],
             launch_timestamp_ms: unix_timestamp_ms()?,
             mechanical_executor: None,
@@ -2766,7 +2766,7 @@ mod tests {
             "role": "worker",
             "run_id": "run-legacy",
             "task_id": "task-legacy",
-            "repo": "/tmp/maco-agent-lifecycle-legacy",
+            "repo": "/tmp/mars-agent-lifecycle-legacy",
             "argv": ["sleep", "60"],
             "launch_timestamp_ms": 1
         }"#;
@@ -2785,7 +2785,7 @@ mod tests {
             run_id: "run-luna".to_string(),
             task_id: "task-luna".to_string(),
             parent: None,
-            repo: PathBuf::from("/tmp/maco-agent-lifecycle-luna"),
+            repo: PathBuf::from("/tmp/mars-agent-lifecycle-luna"),
             argv: vec![
                 "/usr/bin/codex".to_string(),
                 "exec".to_string(),
@@ -2834,7 +2834,7 @@ mod tests {
             run_id: "run-evidence".to_string(),
             task_id: "assignment-a".to_string(),
             parent: None,
-            repo: PathBuf::from("/tmp/maco-agent-lifecycle-evidence"),
+            repo: PathBuf::from("/tmp/mars-agent-lifecycle-evidence"),
             argv: evidence.argv.clone(),
             launch_timestamp_ms: 1,
             mechanical_executor: Some(evidence.clone()),

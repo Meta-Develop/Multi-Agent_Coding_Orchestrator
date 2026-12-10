@@ -234,7 +234,7 @@ describe('Local Orca accounts', () => {
     )
     expect(screen.queryByText(/console opened/)).not.toBeInTheDocument()
   })
-  it('is independent on Accounts even when MACO listing fails, and does nothing until requested', async () => {
+  it('is independent on Accounts even when MARS listing fails, and does nothing until requested', async () => {
     stub({
       list_providers: () => Promise.reject('fixture failure'),
       list_accounts: () => [],
@@ -261,7 +261,7 @@ describe('Local Orca accounts', () => {
     await load()
     expect(
       screen.getByText(
-        /MACO’s accounts, MACO launch selection, and native provider usage are separate/,
+        /MARS’s accounts, MARS launch selection, and native provider usage are separate/,
       ),
     ).toBeVisible()
   })

@@ -9,7 +9,7 @@ use super::{CandidateKey, ReasoningEffort};
 use crate::safe_state::BoundedRegularReader;
 
 const DEFAULT_POLICY: &str = include_str!("data/routing-policy.json");
-pub const ROUTING_POLICY_FILE: &str = "maco-routing-policy.json";
+pub const ROUTING_POLICY_FILE: &str = "mars-routing-policy.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

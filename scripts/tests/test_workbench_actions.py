@@ -1,7 +1,7 @@
 """Contract fixtures for workbench actions; no models, real sessions, or network.
 
 Native JSON is simulated here. These fixtures test the adapter's trust boundary,
-not MACO's cryptography. Optional real CLI checks use only a disposable repository.
+not MARS's cryptography. Optional real CLI checks use only a disposable repository.
 """
 import copy
 import concurrent.futures
@@ -126,7 +126,7 @@ class ActionTests(unittest.TestCase):
                     return result(self.branch or "", 0 if self.branch else 1)
                 if argv[-1] == "HEAD":
                     return result(self.head)
-            if argv[0] == str(self.maco):
+            if argv[0] == str(self.mars):
                 if argv[1:] == ["--help"]:
                     return result("Commands:\n  merge  gates\n  supervise  runs\n" + (
                         "" if self.legacy else "  steer  steering\n  agents  agents\n"))
@@ -201,7 +201,7 @@ class ActionTests(unittest.TestCase):
             if case.use_real_spawn:
                 # Prove the pre-spawn failure with an actual invalid executable,
                 # without contacting a real user manager from a contract fixture.
-                return REAL_INVOKE([str(case.maco)], mutation=True, **options)
+                return REAL_INVOKE([str(case.mars)], mutation=True, **options)
             return case.host.invoke(argv, **options)
 
         mutation = patch.object(SESSION.Service, "action_mutate", staticmethod(mutate))
@@ -218,7 +218,7 @@ class ActionTests(unittest.TestCase):
                            preview_id=preview["preview_id"], request_id=request_id, **fields))
 
     def calls(self, first, second):
-        return [a for a in self.host.calls if a[0] == str(self.maco)
+        return [a for a in self.host.calls if a[0] == str(self.mars)
                 and a[1:3] == [first, second] and "--help" not in a]
 
     def test_supported_preview_apply_and_dedupe_exact_review(self):
@@ -269,7 +269,7 @@ class ActionTests(unittest.TestCase):
                                       assignment_id="worker-1", request_id="review-native")
         self.assertEqual(code, 0, response)
         argv = self.host.submissions[-1]
-        self.assertEqual(argv[argv.index(str(self.maco)) + 1:][:3], ["supervise", "re-audit", native_id])
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:3], ["supervise", "re-audit", native_id])
 
     def test_full_registry_refuses_before_apply_and_safe_same_request_recovery(self):
         self.prepare()
@@ -362,7 +362,7 @@ class ActionTests(unittest.TestCase):
         respond = self.host.respond
 
         def no_json(argv):
-            if argv[:3] == [str(self.maco), "merge", "apply"] and "--help" not in argv:
+            if argv[:3] == [str(self.mars), "merge", "apply"] and "--help" not in argv:
                 return subprocess.CompletedProcess(argv, 1, b"PRIVATE containment refusal")
             return respond(argv)
         self.host.respond = no_json
@@ -720,7 +720,7 @@ class ActionTests(unittest.TestCase):
                                     request_id="operator-scope", text="fix parser")
         self.assertEqual(code, 1)
         self.assertEqual(result["error"]["code"], "stale_identity")
-        self.assertFalse(any(a[0] == str(self.maco) for a in self.host.calls))
+        self.assertFalse(any(a[0] == str(self.mars) for a in self.host.calls))
 
     def test_uncertain_apply_never_replays(self):
         self.prepare()
@@ -821,11 +821,11 @@ class InboxRevisionTests(unittest.TestCase):
             'head_oid': 'b' * 40, 'base_oid': 'a' * 40,
             'content_digest': '2' * 64, 'action_revision_digest': '3' * 64}
         # Native deterministic_digest: stable_checksum(domain + ordered DTO JSON).
-        snapshot['digest'] = 'maco-v1-024dd1094518572e4a5656a63e2a5dda-620'
+        snapshot['digest'] = 'mars-v1-024dd1094518572e4a5656a63e2a5dda-620'
         self.item = {'item_id': 'pr-12', 'source_key': 'github_pr:12',
             'kind': 'pull_request', 'title': 'Repair failed check', 'source_snapshot': snapshot,
             'pull_request': {'number': 12, 'title': 'Repair failed check', 'labels': [],
-                'updated_at': snapshot['updated_at'], 'head_ref': 'maco/fix', 'base_ref': 'main',
+                'updated_at': snapshot['updated_at'], 'head_ref': 'mars/fix', 'base_ref': 'main',
                 'is_draft': False, 'source_trust': 'trusted_target_repository',
                 'head_repository': 'example/project', 'changed_files': ['src/lib.rs'],
                 'checks': [{'name': 'unit', 'status': 'completed', 'conclusion': 'failure', 'summary': 'unit failed'}],
@@ -838,11 +838,11 @@ class InboxRevisionTests(unittest.TestCase):
             'success': True, 'refused': False, 'github_enabled': True,
             'permission_mode': 'github_read', 'refusals': [], 'candidate_count': 1,
             'selected_count': 1, 'items': [self.item],
-            'next_action': 'run maco inbox run with a stable run id'}
+            'next_action': 'run mars inbox run with a stable run id'}
         self.repo_info = {'id': 99, 'full_name': 'example/project', 'permissions': {'push': True}, 'default_branch': 'main'}
         self.pr = {'number': 12, 'state': 'open', 'merged': False, 'draft': False,
-                   'base': {'repo': {'id': 99}}, 'head': {'repo': {'id': 99}, 'sha': 'b' * 40, 'ref': 'maco/fix'}}
-        self.branch_info = {'name': 'maco/fix', 'protected': False, 'commit': {'sha': 'b' * 40}}
+                   'base': {'repo': {'id': 99}}, 'head': {'repo': {'id': 99}, 'sha': 'b' * 40, 'ref': 'mars/fix'}}
+        self.branch_info = {'name': 'mars/fix', 'protected': False, 'commit': {'sha': 'b' * 40}}
         self.checks = {'total_count': 1, 'check_runs': [{'id': 321, 'head_sha': 'b' * 40, 'status': 'completed',
                         'conclusion': 'failure', 'name': 'PRIVATE PROVIDER', 'details_url': 'https://evil.invalid/execute'}]}
         self.scan_permission = 'github_read'
@@ -851,9 +851,9 @@ class InboxRevisionTests(unittest.TestCase):
         def respond(argv):
             def result(value, code=0):
                 return subprocess.CompletedProcess(argv, code, (value if isinstance(value, str) else json.dumps(value)).encode())
-            if argv == [str(self.maco), '--help']:
+            if argv == [str(self.mars), '--help']:
                 return result('Commands:\n  inbox  read\n  supervise  runs\n  merge  gates\n  steer  steer\n  agents  agents\n')
-            if argv[0] == str(self.maco) and argv[1:3] == ['inbox', 'scan']:
+            if argv[0] == str(self.mars) and argv[1:3] == ['inbox', 'scan']:
                 self.assertEqual(argv[3:], ['--github', '--permission', 'github_read', '--repo', str(self.repo), '--json'])
                 return result(dict(self.scan_report, permission_mode=self.scan_permission))
             if argv[0] == '/usr/bin/gh':
@@ -862,7 +862,7 @@ class InboxRevisionTests(unittest.TestCase):
                 endpoint = argv[-1]
                 if endpoint == prefix: return result(self.repo_info)
                 if endpoint == prefix + '/pulls/12': return result(self.pr)
-                if endpoint == prefix + '/branches/maco%2Ffix': return result(self.branch_info)
+                if endpoint == prefix + '/branches/mars%2Ffix': return result(self.branch_info)
                 if endpoint == prefix + '/commits/' + 'b' * 40 + '/check-runs?per_page=100': return result(self.checks)
                 self.fail('Unexpected endpoint: ' + endpoint)
             return original(argv)
@@ -1093,7 +1093,7 @@ class InboxRevisionTests(unittest.TestCase):
         self.assertEqual(len(self.host.submissions), 1)
 
 
-@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MACO"), "set WORKBENCH_TEST_MACO to an existing native executable")
+@unittest.skipUnless(os.environ.get("WORKBENCH_TEST_MARS"), "set WORKBENCH_TEST_MARS to an existing native executable")
 class RealCliTests(unittest.TestCase):
     """Exercise native evidence refusals in an isolated disposable repository.
 
@@ -1106,20 +1106,20 @@ class RealCliTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
         self.repo = self.base / "repo"
-        self.maco = str(Path(os.environ["WORKBENCH_TEST_MACO"]).resolve())
+        self.mars = str(Path(os.environ["WORKBENCH_TEST_MARS"]).resolve())
         self.env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
                     "TMPDIR": str(self.base)}
         for name in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
             if name in os.environ:
                 self.env[name] = os.environ[name]
-        self.run_cli([self.maco, "init", "--repo", str(self.repo),
+        self.run_cli([self.mars, "init", "--repo", str(self.repo),
                       "--initial-branch", "workbench/integration", "--json"])
         self.file = self.repo / "unit.txt"
         self.file.write_text("old\n")
         exclude = self.repo / ".git/info/exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
-        exclude.write_text(".maco/\n")
+        exclude.write_text(".mars/\n")
         self.git("add", "--all")
         self.git("-c", "user.name=Workbench Fixture", "-c", "user.email=fixture@invalid",
                  "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-m", "fixture")
@@ -1137,7 +1137,7 @@ class RealCliTests(unittest.TestCase):
         return self.run_cli(["/usr/bin/git", "-C", str(self.repo), *args])
 
     def native(self, operation, extra=(), success=True):
-        argv = [self.maco, "merge", operation, "worker-1", "--repo", str(self.repo),
+        argv = [self.mars, "merge", operation, "worker-1", "--repo", str(self.repo),
                 "--claim=unit.txt", "--require-validation", "--block-megafiles",
                 "--local-git-timeout-seconds", "10", "--json", *extra]
         result = subprocess.run(argv, cwd=self.base, env=self.env, stdin=subprocess.DEVNULL,
@@ -1146,7 +1146,7 @@ class RealCliTests(unittest.TestCase):
         return json.loads(result.stdout)
 
     def test_real_native_merge_gates_or_environment_refusal(self):
-        result = subprocess.run([self.maco, "worktree", "create", "worker-1", "--repo", str(self.repo),
+        result = subprocess.run([self.mars, "worktree", "create", "worker-1", "--repo", str(self.repo),
                                  "--worktree-root", str(self.base / "lanes"), "--json"],
                                 cwd=self.base, env=self.env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=False)
@@ -1201,7 +1201,7 @@ class RealCliTests(unittest.TestCase):
         from types import SimpleNamespace
         command = '/usr/bin/test "$(/usr/bin/cat unit.txt)" = new'
         service = SimpleNamespace(
-            args=SimpleNamespace(maco=self.maco, repo=str(self.repo), apply_branch="workbench/integration"),
+            args=SimpleNamespace(mars=self.mars, repo=str(self.repo), apply_branch="workbench/integration"),
             validation_commands=[command], action_decode=SESSION.decode,
             action_directory=SESSION.directory,
             binding={"repository": {"gitdir": str(self.repo / ".git")}})
@@ -1220,7 +1220,7 @@ class RealCliTests(unittest.TestCase):
         service.preflight = lambda: SESSION.Service.preflight(service)
         service.native_command = lambda argv, **options: SESSION.Service.native_command(service, argv, **options)
         actions = SESSION.ACTIONS.Actions(service)
-        result = subprocess.run([self.maco, "worktree", "create", "worker-1", "--repo", str(self.repo),
+        result = subprocess.run([self.mars, "worktree", "create", "worker-1", "--repo", str(self.repo),
                                  "--worktree-root", str(self.base / "lanes"), "--json"],
                                 cwd=self.base, env=self.env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=False)
@@ -1287,7 +1287,7 @@ class RealCliTests(unittest.TestCase):
         print("native positive component: isolated validation/apply, stale receipt refusal, later edit fails validation", file=sys.stderr)
 
     def test_real_steer_unknown_target_refusal_when_advertised(self):
-        help_text = self.run_cli([self.maco, "--help"]).stdout.decode()
+        help_text = self.run_cli([self.mars, "--help"]).stdout.decode()
         if "\n  steer " not in help_text:
             self.skipTest("installed native CLI does not advertise steer; do not invoke an unknown command")
         import time
@@ -1299,7 +1299,7 @@ class RealCliTests(unittest.TestCase):
         path = self.base / "request.json"
         path.write_text(json.dumps(request))
         try:
-            result = subprocess.run([self.maco, "steer", "submit", str(path), "--repo", str(self.repo), "--json"],
+            result = subprocess.run([self.mars, "steer", "submit", str(path), "--repo", str(self.repo), "--json"],
                                     cwd=self.base, env=self.env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=False)
         except subprocess.TimeoutExpired:
@@ -1308,16 +1308,16 @@ class RealCliTests(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["refusal"], "unknown_target")
         self.assertFalse(report["steered"])
-        evidence = json.loads(self.run_cli([self.maco, "steer", "evidence", run_id,
+        evidence = json.loads(self.run_cli([self.mars, "steer", "evidence", run_id,
                                             "--repo", str(self.repo), "--json"]).stdout)
         self.assertTrue(any(e["action_id"] == request["action_id"] and e["event"] == "refuse" for e in evidence))
 
     def test_real_unsigned_source_report_is_not_authenticated_evidence(self):
         run_id = "wb-" + "1" * 32
-        report_path = self.repo / ".maco/o2/runs" / run_id / "reports/supervisor-final.json"
+        report_path = self.repo / ".mars/o2/runs" / run_id / "reports/supervisor-final.json"
         report_path.parent.mkdir(parents=True)
         report_path.write_text(json.dumps({"run_id": run_id, "accepted": True, "success": True}))
-        result = subprocess.run([self.maco, "supervise", "status", run_id,
+        result = subprocess.run([self.mars, "supervise", "status", run_id,
                                  "--repo", str(self.repo), "--json"], cwd=self.base, env=self.env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 timeout=30, check=False)

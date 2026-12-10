@@ -12,7 +12,7 @@ import stat
 import sys
 
 ADMIN_UID = 0
-RELATIVE_ROOT = ".local/share/maco/workbench"
+RELATIVE_ROOT = ".local/share/mars/workbench"
 
 
 class Refusal(Exception):
@@ -88,7 +88,7 @@ def dispatch():
 
 def legacy_entry():
     for folder in os.get_exec_path():
-        candidate = Path(folder) / "maco-workbench-session"
+        candidate = Path(folder) / "mars-workbench-session"
         if os.path.lexists(candidate):
             if not os.access(candidate, os.X_OK):
                 raise Refusal("permission_denied")

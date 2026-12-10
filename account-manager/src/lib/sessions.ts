@@ -253,7 +253,7 @@ export interface SessionRun {
   } | null
   freshness?: 'saved_snapshot' | 'refreshed'
   observed_at?: number | null
-  maco_observed_at?: number | null
+  mars_observed_at?: number | null
   enrichment_discarded?: string | null
   persistence?: {
     saved: boolean
@@ -279,7 +279,7 @@ export interface SessionRun {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
-  maco: {
+  mars: {
     available: boolean
     lifecycle?: string | null
     command_exit_code?: number | null
@@ -383,7 +383,7 @@ export function sessionRequest(
 export interface SetupRequest {
   repo: string
   github_repo: string
-  maco?: string
+  mars?: string
   validation_policy?: string
   apply_branch?: string
   inbox_project_root?: string
@@ -394,7 +394,7 @@ export interface SetupResult {
   repo: string
   windows_repo?: string | null
   github_repo: string
-  maco: string
+  mars: string
   validation_policy?: string | null
   apply_branch?: string | null
   inbox_project_root?: string | null
@@ -438,7 +438,7 @@ export interface WslToolsStatus {
   systemd_run: boolean
   loginctl: boolean
 }
-export interface WslMacoCandidate {
+export interface WslMarsCandidate {
   path: string
   physical_path: string | null
   is_symlink: boolean
@@ -582,8 +582,8 @@ export interface WslReadinessResult {
   linger: boolean
   runtime_dir_private: boolean
   tools: WslToolsStatus
-  recommended_maco: string | null
-  maco_candidates: WslMacoCandidate[]
+  recommended_mars: string | null
+  mars_candidates: WslMarsCandidate[]
   machine_global_tmpfs_warning: boolean
   workbench_prepared: boolean
   missing: string[]
@@ -600,10 +600,10 @@ export function checkWslReadiness(
   })
 }
 
-const PENDING = 'maco.sessions.v1.pending'
-const SELECTED = 'maco.sessions.v1.selected'
-const ATTEMPT = 'maco.sessions.v1.attempt'
-const ACTION = 'maco.sessions.v1.action'
+const PENDING = 'mars.sessions.v1.pending'
+const SELECTED = 'mars.sessions.v1.selected'
+const ATTEMPT = 'mars.sessions.v1.attempt'
+const ACTION = 'mars.sessions.v1.action'
 const ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/
 export const RUN_ID = /^wb-[a-f0-9]{32}$/
 export function validIssue(issue: Issue): boolean {
@@ -897,7 +897,7 @@ export function validAnswer(answer: PlanningAnswer): boolean {
         /^[A-Za-z0-9_][A-Za-z0-9_./-]{0,1023}$/.test(p) &&
         p
           .split('/')
-          .every((s) => !['', '.', '..', '.git', '.maco'].includes(s)),
+          .every((s) => !['', '.', '..', '.git', '.mars', '.maco'].includes(s)),
     )
   )
 }

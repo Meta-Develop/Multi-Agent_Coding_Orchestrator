@@ -1995,7 +1995,7 @@ pub(super) fn inspect_primary_scope_candidate(
     let current = capture_primary_scope_snapshot(repo, &assignment.assigned_paths, false, runtime)?;
     let changed_paths = primary_scope_changed_paths(baseline, &current);
     let framed = format!(
-        "maco-primary-worktree-candidate-v1\nassignment={}\nbaseline={baseline:?}\ncurrent={current:?}",
+        "mars-primary-worktree-candidate-v1\nassignment={}\nbaseline={baseline:?}\ncurrent={current:?}",
         assignment.id
     );
     let diff_oid = Oid::hash_object(ObjectType::Blob, framed.as_bytes())
@@ -3319,7 +3319,7 @@ pub(super) fn validate_worker_execution_journal_evidence(
             worker_report.findings.push(Finding {
                 severity: FindingSeverity::Info,
                 message: format!(
-                    "MACO appended {} commands_run entries for completed or failed records of execution journal {} that worker '{}' did not report",
+                    "MARS appended {} commands_run entries for completed or failed records of execution journal {} that worker '{}' did not report",
                     appended.len(),
                     journal.evidence_relative_path.display(),
                     worker_report.id

@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Read, Write};
 
-const MAGIC: &[u8; 8] = b"MACOLC01";
+const MAGIC: &[u8; 8] = b"MARSLC01";
 const MAX_FRAME: u64 = 64 * 1024 * 1024;
 const WORK_CHUNK_BYTES: usize = 16 * 1024;
 

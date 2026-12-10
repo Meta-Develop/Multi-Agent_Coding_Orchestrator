@@ -263,7 +263,7 @@ pub(super) fn repair_disposition_auditor_prompt(
     selection: &InboxIndependentAuditorSelectionEvidence,
 ) -> Result<String> {
     let task_json = serde_json::to_string_pretty(task).context("serialize repair audit task")?;
-    let frame = format!("MACO_UNTRUSTED_REPAIR_TASK_V1_{}", task.task_digest_sha256);
+    let frame = format!("MARS_UNTRUSTED_REPAIR_TASK_V1_{}", task.task_digest_sha256);
     Ok(format!(
         "You are the terminal read-only independent repair-disposition auditor for one exact candidate.\n\
 Stay offline, non-interactive, and non-delegating. Do not modify files, comment, approve, merge, or dispatch work.\n\
@@ -894,7 +894,7 @@ mod tests {
         let temp = TempDir::new().expect("tempdir");
         WorktreeManager::init_repository(temp.path(), "main").expect("init");
         let repo = Repository::open(temp.path()).expect("open");
-        let sig = Signature::now("maco test", "maco-test@example.invalid").expect("sig");
+        let sig = Signature::now("mars test", "mars-test@example.invalid").expect("sig");
         fs::write(temp.path().join("base.txt"), "base\n").expect("write base");
         let mut index = repo.index().expect("index");
         index.add_path(Path::new("base.txt")).expect("add base");

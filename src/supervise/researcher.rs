@@ -681,7 +681,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn researcher_strict_linux_boundary_refuses_workspace_writes() -> Result<()> {
-        const CHILD_ENV: &str = "MACO_TEST_RESEARCHER_READ_ONLY_CHILD";
+        const CHILD_ENV: &str = "MARS_TEST_RESEARCHER_READ_ONLY_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
             assert_eq!(fs::read_to_string("source.txt")?, "inspection input");
             assert!(fs::write("source.txt", "corrupted").is_err());

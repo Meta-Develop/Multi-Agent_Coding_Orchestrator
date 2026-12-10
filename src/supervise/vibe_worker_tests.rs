@@ -412,7 +412,7 @@ fn vibe_generated_and_published_schemas_admit_the_runtime() -> anyhow::Result<()
                 {
                     let mut compiler = boon::Compiler::new();
                     let mut schemas = boon::Schemas::new();
-                    let uri = "https://maco.invalid/vibe-runtime";
+                    let uri = "https://mars.invalid/vibe-runtime";
                     compiler
                         .add_resource(uri, value.clone())
                         .expect("local runtime enum");

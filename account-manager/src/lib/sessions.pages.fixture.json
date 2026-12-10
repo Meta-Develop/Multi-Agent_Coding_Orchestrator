@@ -25,11 +25,11 @@
           "exec_main_status": "0",
           "freshness": "saved_snapshot",
           "kind": "task",
-          "maco": {
+          "mars": {
             "available": false,
             "command_exit_code": 1
           },
-          "maco_observed_at": 1796020254.5063763,
+          "mars_observed_at": 1796020254.5063763,
           "native_run_id": "wb-8a3f323f5898426996410b3e66881204",
           "observed_at": 1796020254.2177808,
           "run_id": "wb-8a3f323f5898426996410b3e66881204",
@@ -38,7 +38,7 @@
           "sub_state": "running",
           "submission_exit_code": 0,
           "terminal": false,
-          "unit": "maco-workbench-8a3f323f5898426996410b3e66881204-1.service"
+          "unit": "mars-workbench-8a3f323f5898426996410b3e66881204-1.service"
         }
       ]
     },
@@ -71,11 +71,11 @@
           "exec_main_status": "0",
           "freshness": "saved_snapshot",
           "kind": "task",
-          "maco": {
+          "mars": {
             "available": false,
             "command_exit_code": 1
           },
-          "maco_observed_at": 1796020254.215376,
+          "mars_observed_at": 1796020254.215376,
           "native_run_id": "wb-b4af94326d5e4f73b56d33435b88fd06",
           "observed_at": 1796020253.1645758,
           "run_id": "wb-b4af94326d5e4f73b56d33435b88fd06",
@@ -84,7 +84,7 @@
           "sub_state": "running",
           "submission_exit_code": 0,
           "terminal": false,
-          "unit": "maco-workbench-b4af94326d5e4f73b56d33435b88fd06-1.service"
+          "unit": "mars-workbench-b4af94326d5e4f73b56d33435b88fd06-1.service"
         }
       ]
     },

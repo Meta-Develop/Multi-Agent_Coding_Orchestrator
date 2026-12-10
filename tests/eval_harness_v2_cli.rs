@@ -40,7 +40,7 @@ fn eval_harness_run_v2_emits_v3_machine_readable_local_fake_json() -> Result<()>
             .is_some_and(|digest| digest.len() == 64));
         assert_eq!(
             results["objective_profile"]["profile"]["id"],
-            "maco-default-objective-v2"
+            "mars-default-objective-v2"
         );
         assert_eq!(results["production_eligible"], false);
         assert_eq!(results["comparability"]["status"], "comparable");

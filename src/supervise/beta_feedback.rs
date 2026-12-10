@@ -25,7 +25,7 @@ use super::{
     ValidationResult, WorkerReport, SELECTION_LEDGER_RELATIVE,
 };
 
-const FAKE_OPEN_ISSUES_RELATIVE: &str = ".maco/feedback/fake-open-issues.json";
+const FAKE_OPEN_ISSUES_RELATIVE: &str = ".mars/feedback/fake-open-issues.json";
 const FAKE_FIXTURE_MAX_BYTES: u64 = 1024 * 1024;
 const FINDING_LINE_CHARS: usize = 500;
 const TITLE_CHARS: usize = 120;
@@ -101,7 +101,7 @@ pub fn supervise_feedback(options: FeedbackOptions) -> Result<FeedbackReport> {
     let repo_root = discover_repo_root(&options.repo)?;
     let run_id = RunId::new(&options.run_id)?;
     let run_dir = repo_root
-        .join(".maco")
+        .join(".mars")
         .join("o2")
         .join("runs")
         .join(run_id.as_str());
@@ -870,7 +870,7 @@ fn render_body(
     body.trusted("\n## Evidence\nReport paths:\n");
     let safe_run_id = redact_feedback_text(run_id.as_str(), ctx);
     for relative in evidence_paths(repo_root, run_id) {
-        body.trusted("- .maco/o2/runs/");
+        body.trusted("- .mars/o2/runs/");
         body.sanitized(&safe_run_id);
         body.trusted("/");
         body.trusted(relative);
@@ -1221,7 +1221,7 @@ mod tests {
             "role": "supervisor",
             "repo": ".",
             "plan_file": "plan.json",
-            "run_dir": format!(".maco/o2/runs/{run_id}"),
+            "run_dir": format!(".mars/o2/runs/{run_id}"),
             "runtime": "fake",
             "publishable": false,
             "success": false,
@@ -1428,7 +1428,7 @@ mod tests {
         assert!(body.contains("output count: 4"), "{body}");
         assert!(body.contains("total count: 7"), "{body}");
         assert!(body.contains("cost usd: 1.25"), "{body}");
-        assert!(body.contains(".maco/o2/runs/feedback-failed/reports/supervisor-final.json"));
+        assert!(body.contains(".mars/o2/runs/feedback-failed/reports/supervisor-final.json"));
         assert!(body.contains(
             "The finished run did not succeed, so its result cannot be treated as ready."
         ));
@@ -1673,7 +1673,7 @@ mod tests {
         assert_eq!(created.fingerprint, again.fingerprint);
 
         let marker = format!("<!-- maco-feedback:{} -->", created.fingerprint);
-        let fixture = repo.join(".maco/feedback/fake-open-issues.json");
+        let fixture = repo.join(".mars/feedback/fake-open-issues.json");
         fs::create_dir_all(fixture.parent().expect("parent")).expect("fixture dir");
         let closed = serde_json::json!([
             {"url": "fake://issue/closed", "body": marker, "state": "closed"}
@@ -1742,7 +1742,7 @@ mod tests {
             "role": "supervisor",
             "repo": ".",
             "plan_file": "plan.json",
-            "run_dir": ".maco/o2/runs/feedback-ledger",
+            "run_dir": ".mars/o2/runs/feedback-ledger",
             "runtime": "fake",
             "publishable": false,
             "success": false,
@@ -1838,7 +1838,7 @@ mod tests {
             assert!(!body.contains(secret), "{secret} leaked:\n{body}");
         }
         assert!(
-            body.contains(".maco/o2/runs/<redacted>/reports/supervisor-final.json"),
+            body.contains(".mars/o2/runs/<redacted>/reports/supervisor-final.json"),
             "{body}"
         );
         assert!(body.contains("<!-- maco-feedback:"));

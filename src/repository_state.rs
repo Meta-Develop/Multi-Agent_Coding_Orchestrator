@@ -1358,10 +1358,10 @@ fn legacy_state_exists(common: &SafeRoot) -> Result<bool> {
     if !common.direct_child_exists("maco")? {
         return Ok(false);
     }
-    let maco = SafeRoot::open_existing(common.direct_child("maco")?)?;
-    let exists = maco.direct_child_exists("state")?;
+    let mars = SafeRoot::open_existing(common.direct_child("maco")?)?;
+    let exists = mars.direct_child_exists("state")?;
     if exists {
-        SafeRoot::open_existing(maco.direct_child("state")?)?.verify()?;
+        SafeRoot::open_existing(mars.direct_child("state")?)?.verify()?;
     }
     common.verify()?;
     Ok(exists)
@@ -1839,7 +1839,7 @@ mod tests {
         let trusted = Path::new("/run/user/1000");
         let control = Path::new("/home/owner/control");
         assert!(validate_runtime_location(
-            Path::new("/run/user/1000/maco/runtime"),
+            Path::new("/run/user/1000/mars/runtime"),
             trusted,
             control
         )
@@ -1858,9 +1858,9 @@ mod tests {
             );
         }
         assert!(validate_runtime_location(
-            Path::new("/run/user/1000/maco/runtime"),
+            Path::new("/run/user/1000/mars/runtime"),
             trusted,
-            Path::new("/run/user/1000/maco")
+            Path::new("/run/user/1000/mars")
         )
         .is_err());
     }
@@ -2218,12 +2218,82 @@ mod tests {
         }
 
         #[test]
+        fn default_registry_keeps_the_persisted_account_path() {
+            let path = crate::machine_global::repository_state_registry_path()
+                .expect("canonical account registry path");
+            assert_eq!(
+                path.file_name(),
+                Some(std::ffi::OsStr::new(
+                    ".maco-repository-state-registrations-v1"
+                ))
+            );
+        }
+
+        #[test]
+        fn persisted_registry_prevents_reopening_stale_local_state() {
+            let Some(fixture) = Fixture::try_new() else {
+                return;
+            };
+            let registry = fixture
+                .config
+                .parent()
+                .expect("configuration directory")
+                .join(".maco-repository-state-registrations-v1");
+            let selection = fixture.selection().with_test_registry(registry.clone());
+            let external =
+                RepositoryStateContext::establish_or_open(&fixture.repo, Some(&selection))
+                    .expect("persisted external binding");
+
+            let new_default_config = fixture.config.with_file_name("new-machine-global.json");
+            let local_only = crate::machine_global::MachineGlobalConfig {
+                version: VERSION,
+                state_root: fixture.temp.path().join("machine-state"),
+                repository_state_root: None,
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            };
+            fs::write(
+                &new_default_config,
+                serde_json::to_vec(&local_only).expect("local-only config JSON"),
+            )
+            .expect("write local-only config");
+            fs::set_permissions(&new_default_config, fs::Permissions::from_mode(0o600))
+                .expect("private config");
+            let new_default = RepositoryStateSelection::load(&new_default_config)
+                .expect("local-only selection")
+                .with_test_registry(registry);
+            crate::machine_global::with_test_repository_state_selection(new_default, || {
+                let (shared, _) =
+                    open_shared_control_for(&fixture.repo, false).expect("reopen external state");
+                assert_eq!(shared.path(), external.shared_state_path());
+
+                let common = fixture.repo.commondir();
+                let local =
+                    SafeRoot::open_or_create(common.join("maco/state")).expect("stale local state");
+                fs::write(local.path().join("stale"), b"old state").expect("stale data");
+                let before = snapshot(fixture.temp.path());
+                for create in [false, true] {
+                    assert!(open_shared_control_for(&fixture.repo, create).is_err());
+                }
+                assert_eq!(snapshot(fixture.temp.path()), before);
+
+                fs::rename(&fixture.config, fixture.config.with_extension("old"))
+                    .expect("remove pinned config from its registered path");
+                let before = snapshot(fixture.temp.path());
+                for create in [false, true] {
+                    assert!(open_shared_control_for(&fixture.repo, create).is_err());
+                }
+                assert_eq!(snapshot(fixture.temp.path()), before);
+            });
+        }
+
+        #[test]
         fn alternate_config_and_xdg_authority_cannot_create_an_empty_registration_domain() {
             let Some(fixture) = Fixture::try_new() else {
                 return;
             };
             fixture.establish();
-            let other_dir = fixture.temp.path().join("other-xdg-maco");
+            let other_dir = fixture.temp.path().join("other-xdg-mars");
             SafeRoot::open_or_create(&other_dir).expect("alternate config directory");
             let other_config = other_dir.join("machine-global.json");
             fs::copy(&fixture.config, &other_config).expect("alternate config");

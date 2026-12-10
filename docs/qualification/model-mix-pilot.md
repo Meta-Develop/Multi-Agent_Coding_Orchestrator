@@ -32,7 +32,7 @@ or paid cell. Only role models and the explicit Worker runtime can differ.
 With the accepted executable and this checkout, validate offline:
 
 ```bash
-"$maco" evaluation experiment examples/supervise/model-mix-pilot-manifest.json \
+"$mars" evaluation experiment examples/supervise/model-mix-pilot-manifest.json \
   --validate-only --provider-plan examples/supervise/model-mix-pilot-plan.json --json
 ```
 
@@ -71,8 +71,8 @@ and standard 4.7 at xhigh in the source repository, and use its exact commit.
 After those gates and explicit paid-run approval, the exact live command is:
 
 ```bash
-env MACO_GROK_BIN="$grok" MACO_GROK_INTERACTION_PROTOCOL=headless_streaming_json \
-  "$maco" evaluation experiment "$manifest" \
+env MARS_GROK_BIN="$grok" MARS_GROK_INTERACTION_PROTOCOL=headless_streaming_json \
+  "$mars" evaluation experiment "$manifest" \
   --execute-held-out --execution real-provider --allow-real-provider \
   --source-repo "$repo" --base-commit "$source_commit" \
   --provider-plan "$plan_outside_source" --runtime codex --runtime-bin "$codex" \

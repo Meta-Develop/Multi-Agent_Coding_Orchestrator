@@ -203,7 +203,7 @@ fn lost<T>() -> TransportCall<T> {
 fn target() -> SshTargetConfig {
     serde_json::from_value(serde_json::json!({
         "host_id": "test-host", "endpoint": "test.invalid", "user": "runner", "port": 2222,
-        "helper": "/opt/maco/helper", "root": "/srv/maco/workspaces"
+        "helper": "/opt/mars/helper", "root": "/srv/mars/workspaces"
     }))
     .unwrap()
 }

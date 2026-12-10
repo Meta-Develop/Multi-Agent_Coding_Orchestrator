@@ -436,7 +436,7 @@ impl PublicationClaimHeartbeat {
         let (stop_tx, stop_rx) = mpsc::channel();
         let interval = timing.heartbeat_interval_seconds.max(1);
         let join = thread::Builder::new()
-            .name("maco-publication-claim-heartbeat".into())
+            .name("mars-publication-claim-heartbeat".into())
             .spawn(move || {
                 run_publication_claim_heartbeat(
                     store,

@@ -1,4 +1,4 @@
-//! Thin MACO consumer for Coding Agent Manager selected-account authority.
+//! Thin MARS consumer for Coding Agent Manager selected-account authority.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -212,7 +212,7 @@ pub(crate) fn install_pricing_account_fixture(run_id: &str, account_id: &str) {
     );
 }
 
-/// Non-secret selected binding recorded on MACO execution evidence.
+/// Non-secret selected binding recorded on MARS execution evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ManagedGrokAccountSelectionEvidence {
@@ -225,7 +225,7 @@ pub(crate) struct ManagedGrokAccountSelectionEvidence {
     pub authority_id: Option<String>,
 }
 
-/// Non-secret Gemini selected binding recorded on MACO execution evidence.
+/// Non-secret Gemini selected binding recorded on MARS execution evidence.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ManagedGeminiAccountSelectionEvidence {
@@ -826,7 +826,7 @@ mod run_binding_tests {
         use coding_agent_manager_lib::account_authority::SelectedAccountBinding;
 
         let root = tempfile::tempdir().unwrap();
-        let socket = root.path().join("maco/account-authority.sock");
+        let socket = root.path().join("mars/account-authority.sock");
         let _socket = CamAuthoritySocketTestGuard::install_default(socket.clone());
         let binding = |provider: &str| SelectedAccountBinding {
             provider_id: provider.into(),

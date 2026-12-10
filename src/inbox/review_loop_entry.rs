@@ -1,6 +1,6 @@
 //! Inbox-facing caller for the #90 review-loop state machine.
 //!
-//! `maco inbox scan` and `maco inbox run` reach [`open_review_loop`] through
+//! `mars inbox scan` and `mars inbox run` reach [`open_review_loop`] through
 //! this module. The review loop itself only emits readiness evidence. After a
 //! separately launched audit is accepted, the trusted inbox caller may pass
 //! freshly observed provider evidence to the distinct authenticated executor.
@@ -42,9 +42,9 @@ use std::collections::BTreeSet;
 use std::{path::Path, time::SystemTime};
 
 const INDEPENDENT_AUDIT_LANE_VERSION: u32 = 1;
-const INDEPENDENT_AUDITOR_STABLE_ID: &str = "maco-independent-pr-auditor";
+const INDEPENDENT_AUDITOR_STABLE_ID: &str = "mars-independent-pr-auditor";
 const INDEPENDENT_AUDITOR_TASK_CLASS: &str = "review_gate";
-const INDEPENDENT_AUDITOR_PERMISSION_PROFILE: &str = "maco_external_codex";
+const INDEPENDENT_AUDITOR_PERMISSION_PROFILE: &str = "mars_external_codex";
 const MAX_AUDIT_LENSES: usize = 8;
 const MAX_AUDIT_TOKEN_BYTES: usize = 128;
 const MAX_AUDIT_SUMMARY_BYTES: usize = 4 * 1024;
@@ -236,7 +236,7 @@ pub fn independent_auditor_permission_profile() -> &'static str {
     INDEPENDENT_AUDITOR_PERMISSION_PROFILE
 }
 
-/// Run MACO's replayable evaluation selector for the critical read-only
+/// Run MARS's replayable evaluation selector for the critical read-only
 /// auditor role. `available_models` is a trusted runtime-catalog observation,
 /// not model output.
 pub fn select_critical_independent_auditor(
@@ -567,7 +567,7 @@ pub fn independent_auditor_prompt(
 ) -> Result<String> {
     let task_json = serde_json::to_string_pretty(task)
         .context("serialize source-bound independent-audit task")?;
-    let frame = format!("MACO_UNTRUSTED_PR_TASK_V1_{}", task.source_snapshot_digest);
+    let frame = format!("MARS_UNTRUSTED_PR_TASK_V1_{}", task.source_snapshot_digest);
     Ok(format!(
         "You are the terminal critical independent auditor for one pull-request candidate.\n\
 Stay read-only, non-interactive, and offline. Do not delegate, modify files, comment, approve, or merge.\n\
@@ -1305,7 +1305,7 @@ fn provider_id(provider: InboxSourceProvider) -> &'static str {
 
 fn repository_locator(item: &InboxItem) -> Result<String> {
     match item.source_snapshot.provider() {
-        InboxSourceProvider::Fake => Ok("fake.local/maco/inbox".to_string()),
+        InboxSourceProvider::Fake => Ok("fake.local/mars/inbox".to_string()),
         InboxSourceProvider::Github => {
             let selector = item
                 .source_snapshot
@@ -1630,7 +1630,7 @@ mod tests {
         item.source_snapshot = InboxSourceSnapshotBinding::for_pull_request(
             InboxSourceProvider::Github,
             "github.com",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             publication::stable_external_digest(b"github-review-repository"),
             9,
             "2026-08-16T01:02:03Z",
@@ -1832,14 +1832,14 @@ mod tests {
                 number: 9,
                 title: "Ready PR".to_string(),
                 url: None,
-                author: Some("maco-fake".to_string()),
+                author: Some("mars-fake".to_string()),
                 labels: Vec::new(),
                 updated_at: Some("1970-01-01T00:00:00Z".to_string()),
                 head_ref: None,
                 base_ref: None,
                 is_draft: false,
                 source_trust: GithubPrSourceTrust::TrustedTargetRepository,
-                head_repository: Some("fake/maco/inbox".to_string()),
+                head_repository: Some("fake/mars/inbox".to_string()),
                 changed_files: Vec::new(),
                 checks: vec![GithubCheckSummary {
                     name: "fake-ci".to_string(),
@@ -1852,7 +1852,7 @@ mod tests {
                     review_decision: Some("APPROVED".to_string()),
                     requested_changes: false,
                     unresolved_thread_count: None,
-                    reviewer_logins: vec!["maco-fake-reviewer".to_string()],
+                    reviewer_logins: vec!["mars-fake-reviewer".to_string()],
                     summaries: vec!["approved".to_string()],
                 },
                 body_summary: String::new(),

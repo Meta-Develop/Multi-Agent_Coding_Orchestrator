@@ -77,7 +77,7 @@ const DEFAULT_CHILD_TIMEOUT_SECONDS: u64 = 600;
 const VALIDATION_OUTPUT_LIMIT: usize = 8 * 1024;
 const VALIDATION_CAPTURE_LIMIT_BYTES: usize = VALIDATION_OUTPUT_LIMIT * 4;
 const AUTOPILOT_MESSAGE_LIMIT_CHARS: usize = 8 * 1024;
-const ARTIFACT_FINAL_MARKER: &str = ".maco-artifact-final.json";
+const ARTIFACT_FINAL_MARKER: &str = ".mars-artifact-final.json";
 const AUTOPILOT_PLAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const AUTOPILOT_TASK_MAX_BYTES: usize = 256 * 1024;
 const AUTOPILOT_MAX_PATHS: usize = 4096;
@@ -942,7 +942,7 @@ fn apply_autopilot_input_shape_gate(
     }
     let denial = GateDenial::from_approval_review(
         run_id.as_str(),
-        "maco-autopilot",
+        "mars-autopilot",
         ApprovalReviewDenial::PermissionExpansion,
         assigned_paths,
     )?;
@@ -1774,7 +1774,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     if authority_plan.refusal_reason.is_some() {
         let denial = GateDenial::from_approval_review(
             options.run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             ApprovalReviewDenial::PermissionExpansion,
             &plan.assigned_paths,
         )?;
@@ -1916,7 +1916,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                 follow_up_profile_refusal = Some(binding);
                 let denial = GateDenial::from_approval_review(
                     options.run_id.as_str(),
-                    "maco-autopilot",
+                    "mars-autopilot",
                     ApprovalReviewDenial::InconsistentRequest,
                     effective_paths,
                 )?;
@@ -1930,7 +1930,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                         denial: BudgetAdmissionDenial::NewDispatchStopped,
                     },
                     VerifiedGateContext::new(
-                        "maco-autopilot",
+                        "mars-autopilot",
                         GateCheckSource::BudgetAdmission,
                         effective_paths,
                     )?,
@@ -2683,7 +2683,7 @@ pub fn collect_autopilot_run(repo: impl AsRef<Path>, run_id: RunId) -> Result<Va
             "run_id": run_id,
             "status": "missing",
             "success": false,
-            "next_action": "rerun maco autopilot run for this run id"
+            "next_action": "rerun mars autopilot run for this run id"
         })),
         ArtifactRunState::Active(_) => bail!(
             "autopilot run '{}' is active or unfinalized; collect requires a verified finalization marker",
@@ -2875,7 +2875,7 @@ fn safety_report(
         if !dirty_paths.is_empty() {
             gate_denials.push(GateDenial::from_apply_blocker(
                 run_id.as_str(),
-                "maco-autopilot",
+                "mars-autopilot",
                 GateCheckSource::PrimaryDrift,
                 ApplyBlocker::DirtyPrimary,
                 dirty_paths,
@@ -2893,7 +2893,7 @@ fn safety_report(
     if !sync_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(sync_paths),
         )?);
     }
@@ -2916,7 +2916,7 @@ fn safety_report(
     if !semantic_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(semantic_paths),
         )?);
     }
@@ -2931,7 +2931,7 @@ fn safety_report(
     if !live_paths.is_empty() {
         gate_denials.push(GateDenial::from_claim_conflict(
             run_id.as_str(),
-            "maco-autopilot",
+            "mars-autopilot",
             sorted_paths(live_paths),
         )?);
     }

@@ -130,7 +130,7 @@ fn encoded_nonnegative_integer(value: Option<&Value>) -> Option<u64> {
             .as_u64()
             .filter(|value| *value <= MAX_SAFE_JSON_INTEGER),
         Value::Object(object) if object.len() == 1 => {
-            let decimal = object.get("$macoInt")?.as_str()?;
+            let decimal = object.get("$marsInt")?.as_str()?;
             // managed_entry.cjs::encode uses BigInt.toString(10), which never
             // emits signs, whitespace or redundant leading zeros for uint64.
             if decimal.is_empty()
@@ -162,7 +162,7 @@ mod tests {
 
     fn complete_turn() -> Value {
         turn(json!({"inputTokens": 7, "outputTokens": 3,
-            "cacheReadTokens": {"$macoInt": "2"}, "cacheWriteTokens": 0}))
+            "cacheReadTokens": {"$marsInt": "2"}, "cacheWriteTokens": 0}))
     }
 
     #[test]
@@ -195,22 +195,22 @@ mod tests {
             json!(null),
             json!(true),
             json!(9_007_199_254_740_992_u64),
-            json!({"$macoInt": "+1"}),
-            json!({"$macoInt": "01"}),
-            json!({"$macoInt": " 1"}),
-            json!({"$macoInt": "-1"}),
-            json!({"$macoInt": "1.0"}),
-            json!({"$macoInt": "18446744073709551616"}),
-            json!({"$macoInt": "1", "extra": true}),
-            json!({"$macoInt": 1}),
+            json!({"$marsInt": "+1"}),
+            json!({"$marsInt": "01"}),
+            json!({"$marsInt": " 1"}),
+            json!({"$marsInt": "-1"}),
+            json!({"$marsInt": "1.0"}),
+            json!({"$marsInt": "18446744073709551616"}),
+            json!({"$marsInt": "1", "extra": true}),
+            json!({"$marsInt": 1}),
         ] {
             assert_eq!(encoded_nonnegative_integer(Some(&value)), None, "{value}");
         }
         for value in [
             json!(0),
             json!(9_007_199_254_740_991_u64),
-            json!({"$macoInt": "0"}),
-            json!({"$macoInt": "18446744073709551615"}),
+            json!({"$marsInt": "0"}),
+            json!({"$marsInt": "18446744073709551615"}),
         ] {
             assert!(
                 encoded_nonnegative_integer(Some(&value)).is_some(),

@@ -9,7 +9,7 @@ use crate::hierarchy_ledger::{observe_hierarchy, ObservedHierarchyNode};
 
 pub const SUPERVISOR_COLLECT_ARTIFACT_KIND: &str = "supervisor_collect_report";
 pub const SUPERVISOR_COLLECT_SCHEMA_VERSION: u32 = 1;
-pub const SUPERVISOR_COLLECT_SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/supervisor-collect-report-v1.schema.json";
+pub const SUPERVISOR_COLLECT_SCHEMA_ID: &str = "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/supervisor-collect-report-v1.schema.json";
 pub(super) const SUPERVISOR_COLLECT_UNFINALIZED_PLAN_FILE: &str = "<unavailable-until-finalized>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -829,7 +829,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
                 licensed_breakage: None,
                 notes: generated_preclaim_notes.clone().or_else(|| {
                     Some(
-                        "MACO-visible read-only planning root; its execution child is parent-gated"
+                        "MARS-visible read-only planning root; its execution child is parent-gated"
                             .to_string(),
                     )
                 }),
@@ -1572,7 +1572,7 @@ mod task_routing_lowering_tests {
                 assert!(format!("{error:#}").contains(expected_error), "{error:#}");
                 assert_eq!(gate_calls.get(), expected_gate_calls);
                 assert!(!source_dispatch_started.load(Ordering::SeqCst));
-                assert!(!repo.join(".maco").exists());
+                assert!(!repo.join(".mars").exists());
             }
         }
     }
@@ -1605,7 +1605,7 @@ mod task_routing_lowering_tests {
             )),
             "{error:#}"
         );
-        assert!(!repo.join(".maco").exists());
+        assert!(!repo.join(".mars").exists());
 
         let mut explicitly_reserved = parsed.clone();
         explicitly_reserved.plan_metadata.run_budget = conservative_generated_role_budget();
@@ -1619,7 +1619,7 @@ mod task_routing_lowering_tests {
     #[test]
     fn readme_goal_lowering_carries_replayable_assessment_through_the_file_entry() {
         let (_owner, repo) = super::super::tests::injected_repository();
-        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MACO`. Do not change any other file.";
+        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.";
         let documented_goal = format!("{goal} {}", planning::LITERAL_FILE_EDIT_EXECUTION_WORKFLOW);
         for goal in [goal, documented_goal.as_str()] {
             let session = planning::task_planning_session_with_test_inventory(
@@ -2949,7 +2949,7 @@ mod task_routing_lowering_tests {
 
 const AUTHORITATIVE_NEW_FILE_DIAGNOSTIC: &str =
     "an explicit safe new-file creation directive bounded the task before semantic inference";
-const GENERATED_PRECLAIM_DIRECTIVE_PREFIX: &str = "maco-preclaim-v1:";
+const GENERATED_PRECLAIM_DIRECTIVE_PREFIX: &str = "mars-preclaim-v1:";
 
 fn authoritative_new_file_workstream_id(
     proposal: &planning::TaskDecompositionProposal,
@@ -6059,7 +6059,7 @@ impl FrozenHeldOutRuntimeAllowlist {
 }
 
 /// Canonicalize and verify every declared runtime executable against current
-/// operator program selection. Does not mutate `MACO_*_BIN` or process
+/// operator program selection. Does not mutate `MARS_*_BIN` or process
 /// environment.
 pub(crate) fn freeze_held_out_runtime_allowlist(
     primary_runtime: SupervisorRuntime,
@@ -7908,7 +7908,7 @@ pub fn collect_supervisor_run(
         ),
         SupervisorRunLifecycle::Resumable => (
             "the authenticated checkpoint can safely resume artifact finalization only".to_string(),
-            format!("run `maco supervise resume {}`", run_id.as_str()),
+            format!("run `mars supervise resume {}`", run_id.as_str()),
         ),
         SupervisorRunLifecycle::Uncertain => (
             "an authenticated dispatch start lacks durable completion; repeating it could duplicate side effects".to_string(),
@@ -8564,7 +8564,7 @@ mod diagnostics_emission_tests {
         index.write().expect("write index");
         let tree_id = index.write_tree().expect("tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
-        let signature = Signature::now("maco test", "maco-test@example.invalid").expect("sig");
+        let signature = Signature::now("mars test", "mars-test@example.invalid").expect("sig");
         let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
         let parents = parent.iter().collect::<Vec<_>>();
         repo.commit(

@@ -628,7 +628,7 @@ fn external_source_guard_separates_full_freshness_from_action_revision_and_accep
         .expect("same-repository source evidence");
     let mut volatile = original.clone();
     volatile["updatedAt"] = serde_json::json!("2026-07-13T00:01:00Z");
-    volatile["statusCheckRollup"] = serde_json::json!([{"name": "maco", "status": "SUCCESS"}]);
+    volatile["statusCheckRollup"] = serde_json::json!([{"name": "mars", "status": "SUCCESS"}]);
     let volatile_guard = github_source_guard_from_value(
         "github.example",
         "github.example/acme/repo",
@@ -901,7 +901,7 @@ fn legacy_plaintext_publication_journal_requires_explicit_migration_without_muta
     let error = refuse_legacy_publication_journals(&repository)
         .expect_err("legacy journal must require migration");
     assert!(error.to_string().contains("explicit signed migration"));
-    assert!(error.to_string().contains("maco state migrate"));
+    assert!(error.to_string().contains("mars state migrate"));
     assert_eq!(
         fs::read(&legacy_record).expect("legacy record remains"),
         b"legacy plaintext must remain untouched\n"
@@ -971,10 +971,10 @@ fn create_publication_lease_fixture(
     let repo = crate::git_repository::open(&repo_path).expect("open fixture repository");
     let mut config = repo.config().expect("open fixture config");
     config
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .expect("configure test name");
     config
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .expect("configure test email");
     drop(config);
     let mut index = repo.index().expect("open fixture index");
@@ -985,7 +985,7 @@ fn create_publication_lease_fixture(
     let tree_id = index.write_tree().expect("write fixture tree");
     let tree = repo.find_tree(tree_id).expect("find fixture tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     drop(tree);
@@ -1579,8 +1579,8 @@ fn completed_github_journal(sequence: u64) -> PublicationTransactionJournal {
         remote_name: "origin".to_string(),
         remote_binding_digest: "2222222222222222222222222222222222222222".to_string(),
         remote_display: "https://example.invalid/owner/repo.git".to_string(),
-        remote_ref: "refs/heads/maco/review/agent-a/test".to_string(),
-        remote_branch: "maco/review/agent-a/test".to_string(),
+        remote_ref: "refs/heads/mars/review/agent-a/test".to_string(),
+        remote_branch: "mars/review/agent-a/test".to_string(),
         github_repository: Some(GithubRepositoryIdentity {
             host: "example.invalid".to_string(),
             owner: "owner".to_string(),
@@ -1602,7 +1602,7 @@ fn completed_github_journal(sequence: u64) -> PublicationTransactionJournal {
         pr_number: Some(7),
         pr_title: Some("Agent agent-a changes".to_string()),
         pr_body: Some(body),
-        pr_head_ref_name: Some("maco/review/agent-a/test".to_string()),
+        pr_head_ref_name: Some("mars/review/agent-a/test".to_string()),
         pr_head_repository_owner: Some("owner".to_string()),
         pr_head_repository_name: Some("repo".to_string()),
         pr_is_cross_repository: Some(false),
@@ -1924,8 +1924,8 @@ fn publication_journal_retains_only_latest_32_of_100_retries() {
             remote_name: "origin".to_string(),
             remote_binding_digest,
             remote_display: remote_display.to_string(),
-            remote_ref: "refs/heads/maco/review/agent-a/test".to_string(),
-            remote_branch: "maco/review/agent-a/test".to_string(),
+            remote_ref: "refs/heads/mars/review/agent-a/test".to_string(),
+            remote_branch: "mars/review/agent-a/test".to_string(),
             github_repository: Some(GithubRepositoryIdentity {
                 host: "example.invalid".to_string(),
                 owner: "owner".to_string(),
@@ -2180,8 +2180,8 @@ fn github_receipt_requires_matching_base_and_open_state() {
         remote_name: "origin".to_string(),
         remote_binding_digest,
         remote_display: remote_display.to_string(),
-        remote_ref: "refs/heads/maco/review/agent-a/test".to_string(),
-        remote_branch: "maco/review/agent-a/test".to_string(),
+        remote_ref: "refs/heads/mars/review/agent-a/test".to_string(),
+        remote_branch: "mars/review/agent-a/test".to_string(),
         github_repository: Some(GithubRepositoryIdentity {
             host: "example.invalid".to_string(),
             owner: "owner".to_string(),
@@ -2224,7 +2224,7 @@ fn github_receipt_requires_matching_base_and_open_state() {
         is_draft: true,
         title: "Agent agent-a changes".to_string(),
         body: test_publication_pr_body(),
-        head_ref_name: "maco/review/agent-a/test".to_string(),
+        head_ref_name: "mars/review/agent-a/test".to_string(),
         head_repository_owner: "owner".to_string(),
         head_repository_name: "repo".to_string(),
         is_cross_repository: false,
@@ -2257,7 +2257,7 @@ fn github_receipt_requires_exact_marker_head_repository_and_author_provenance() 
     changed.body.push_str("different");
     cases.push(("body", changed));
     let mut changed = exact.clone();
-    changed.head_ref_name = "maco/review/agent-a/front-run".to_string();
+    changed.head_ref_name = "mars/review/agent-a/front-run".to_string();
     cases.push(("head ref", changed));
     let mut changed = exact.clone();
     changed.head_repository_owner = "attacker".to_string();
@@ -2427,7 +2427,7 @@ fn github_pr_receipt_parser_bounds_strings_and_requires_canonical_values() {
         "isDraft": true,
         "title": "Agent agent-a changes",
         "body": test_publication_pr_body(),
-        "headRefName": "maco/review/agent-a/test",
+        "headRefName": "mars/review/agent-a/test",
         "headRepository": {
             "name": "repo",
             "nameWithOwner": "owner/repo"
@@ -2475,8 +2475,8 @@ fn invalid_github_receipt_is_not_persisted_before_contract_checks() {
             remote_name: "origin".to_string(),
             remote_binding_digest: "3333333333333333333333333333333333333333".to_string(),
             remote_display: "https://github.example/owner/repo.git".to_string(),
-            remote_ref: "refs/heads/maco/review/agent-a/test".to_string(),
-            remote_branch: "maco/review/agent-a/test".to_string(),
+            remote_ref: "refs/heads/mars/review/agent-a/test".to_string(),
+            remote_branch: "mars/review/agent-a/test".to_string(),
             github_repository: Some(GithubRepositoryIdentity {
                 host: "github.example".to_string(),
                 owner: "owner".to_string(),
@@ -2523,7 +2523,7 @@ fn invalid_github_receipt_is_not_persisted_before_contract_checks() {
         is_draft: true,
         title: "Agent agent-a changes".to_string(),
         body: test_publication_pr_body(),
-        head_ref_name: "maco/review/agent-a/test".to_string(),
+        head_ref_name: "mars/review/agent-a/test".to_string(),
         head_repository_owner: "owner".to_string(),
         head_repository_name: "repo".to_string(),
         is_cross_repository: false,
@@ -2622,7 +2622,7 @@ fn publication_git_uses_only_private_path_scoped_basic_auth_config() {
     let args = context.command_args(vec![
         OsString::from("ls-remote"),
         OsString::from("--refs"),
-        OsString::from("maco-publication"),
+        OsString::from("mars-publication"),
         OsString::from("refs/heads/test"),
     ]);
     let argv = args
@@ -2647,7 +2647,7 @@ fn publication_git_uses_only_private_path_scoped_basic_auth_config() {
     );
     assert_eq!(
         config
-            .get_string("remote.maco-publication.url")
+            .get_string("remote.mars-publication.url")
             .expect("bound remote"),
         "https://example.invalid/owner/repo.git"
     );
@@ -2975,7 +2975,7 @@ fn private_publication_object_database_contains_only_exact_reachable_closure() {
     let tree_oid = tree.write().expect("write tree");
     let tree = source.find_tree(tree_oid).expect("find tree");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     let commit = source
         .commit(None, &signature, &signature, "candidate", &tree, &[])
         .expect("commit candidate");
@@ -3014,7 +3014,7 @@ fn publication_closure_rejects_duplicate_parents_cycles_and_excessive_tree_depth
     let destination =
         Repository::init_bare(temp.path().join("destination.git")).expect("destination repo");
     let signature =
-        git2::Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+        git2::Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     let empty_tree_oid = source
         .treebuilder(None)
         .expect("empty tree")
@@ -3527,7 +3527,7 @@ fn publication_url_slug_ref_and_oid_bounds_fail_closed() {
         OsString::from("push"),
         OsString::from("--no-verify"),
         OsString::from("--force-with-lease=refs/heads/review:"),
-        OsString::from("maco-publication"),
+        OsString::from("mars-publication"),
         OsString::from(format!("{}:refs/heads/review", "A".repeat(40))),
     ])
     .is_err());

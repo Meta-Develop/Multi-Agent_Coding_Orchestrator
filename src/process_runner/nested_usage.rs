@@ -1,6 +1,6 @@
 //! Process-boundary nested-worker usage observation.
 //!
-//! Nested terminal workers are launched by an enclosing runtime, not as separate MACO-owned
+//! Nested terminal workers are launched by an enclosing runtime, not as separate MARS-owned
 //! processes. This module makes their usage observable across that process boundary:
 //! the parent stamps a journal path and span identity, the child (or in-process Fake writer)
 //! appends role-tagged JSONL records, and the parent harvests the same inode after the child
@@ -22,9 +22,9 @@ use std::{
 
 use super::{read_bounded_regular_file_nofollow, EnvironmentMode};
 
-pub const MACO_NESTED_USAGE_JOURNAL_ENV: &str = "MACO_NESTED_USAGE_JOURNAL";
-pub const MACO_PARENT_SPAN_ID_ENV: &str = "MACO_PARENT_SPAN_ID";
-pub const NESTED_USAGE_SCHEMA_V1: &str = "maco.nested_usage.v1";
+pub const MARS_NESTED_USAGE_JOURNAL_ENV: &str = "MARS_NESTED_USAGE_JOURNAL";
+pub const MARS_PARENT_SPAN_ID_ENV: &str = "MARS_PARENT_SPAN_ID";
+pub const NESTED_USAGE_SCHEMA_V1: &str = "mars.nested_usage.v1";
 
 const MAX_NESTED_USAGE_JOURNAL_BYTES: usize = 64 * 1024;
 const MAX_NESTED_USAGE_RECORDS: usize = 256;
@@ -112,11 +112,11 @@ pub fn stamp_nested_usage_environment(
         EnvironmentMode::Inherit => return,
     };
     values.insert(
-        MACO_NESTED_USAGE_JOURNAL_ENV.to_string(),
+        MARS_NESTED_USAGE_JOURNAL_ENV.to_string(),
         request.journal_path.to_string_lossy().into_owned(),
     );
     values.insert(
-        MACO_PARENT_SPAN_ID_ENV.to_string(),
+        MARS_PARENT_SPAN_ID_ENV.to_string(),
         request.parent_span_id.clone(),
     );
 }
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn missing_journal_is_an_explicit_marker_not_zero_usage() {
         let observation = harvest_nested_usage_journal(
-            Path::new("/tmp/maco-missing-nested-usage-journal.jsonl"),
+            Path::new("/tmp/mars-missing-nested-usage-journal.jsonl"),
             "run-1/task-1",
         );
         assert!(matches!(

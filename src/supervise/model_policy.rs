@@ -98,7 +98,7 @@ pub struct TrackedLiteInstructionProfile {
     pub applies_to_phase: OrchestrationPhase,
 }
 
-pub const WEAK_MECHANICAL_LITE_PROFILE_ID: &str = "maco-weak-mechanical-lite-v1";
+pub const WEAK_MECHANICAL_LITE_PROFILE_ID: &str = "mars-weak-mechanical-lite-v1";
 pub const WEAK_MECHANICAL_LITE_PROFILE_VERSION: u32 = 1;
 
 /// Shipped mechanical-only lite profile. Discovery, triage, merge, gate, audit,
@@ -698,7 +698,7 @@ pub fn install_test_fixture_models(
     models: &[(&str, ModelCapabilityClass)],
 ) -> Result<InstalledModelCapabilityPolicy> {
     let mut policy = default_model_capability_policy();
-    policy.id = "maco-test-fixture-capability-v1".to_string();
+    policy.id = "mars-test-fixture-capability-v1".to_string();
     policy.source = "test fixture overlay; not production evidence".to_string();
     for (model, capability) in models {
         policy.models.retain(|entry| entry.model != *model);
@@ -794,7 +794,7 @@ mod tests {
             .contains("static capability tier cannot override measured eligibility"));
 
         let overlay = install_model_capability_policy(ModelCapabilityPolicy {
-            id: "maco-test-terra-override-v1".to_string(),
+            id: "mars-test-terra-override-v1".to_string(),
             version: 1,
             source: "test overlay that tries to revive a measured-ineligible slug".to_string(),
             models: vec![ModelCapabilityEvidence {
@@ -899,7 +899,7 @@ mod tests {
         );
         assert_eq!(
             WEAK_MECHANICAL_LITE_PROFILE.id,
-            "maco-weak-mechanical-lite-v1"
+            "mars-weak-mechanical-lite-v1"
         );
         assert!(phase_permits_lite_instruction_profile(
             OrchestrationPhase::MechanicalTerminal
@@ -938,7 +938,7 @@ mod tests {
             ModelCapabilityClass::GeneralJudgment,
         ));
         let section = render_mechanical_lite_instruction_profile_section();
-        assert!(section.contains("INSTRUCTION_PROFILE: maco-weak-mechanical-lite-v1"));
+        assert!(section.contains("INSTRUCTION_PROFILE: mars-weak-mechanical-lite-v1"));
         assert!(section.contains("stop and report the block"));
         assert!(
             section.contains("Discovery, triage, merge, and acceptance decisions are out of scope")

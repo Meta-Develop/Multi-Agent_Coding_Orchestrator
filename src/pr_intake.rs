@@ -1634,7 +1634,7 @@ fn production_event_from_item(item: &InboxItem) -> anyhow::Result<ProductionEven
         .base_oid()
         .ok_or_else(|| anyhow::anyhow!("GitHub PR observation omitted base OID"))?;
     let delivery_material = serde_json::to_vec(&(
-        "maco_github_pr_delivery_v1",
+        "mars_github_pr_delivery_v1",
         item.source_snapshot.repository_selector(),
         pull_request.number,
         head_oid,
@@ -2589,7 +2589,7 @@ mod tests {
     fn pull_request_event() -> IntakeEvent {
         IntakeEvent::PullRequest(PullRequestIntakeEvent {
             number: 17,
-            repository: "Meta-Develop/MACO".to_string(),
+            repository: "Meta-Develop/MARS".to_string(),
             is_draft: false,
             source_trust: GithubPrSourceTrust::TrustedTargetRepository,
             evidence: evidence(),
@@ -2600,8 +2600,8 @@ mod tests {
         let mut evidence = evidence();
         evidence.event_id = "candidate-event-1".to_string();
         IntakeEvent::CandidateBranchRegistered(CandidateBranchRegisteredIntakeEvent {
-            repository: "Meta-Develop/MACO".to_string(),
-            branch: "maco/candidate".to_string(),
+            repository: "Meta-Develop/MARS".to_string(),
+            branch: "mars/candidate".to_string(),
             evidence,
         })
     }
@@ -3503,7 +3503,7 @@ mod tests {
         stale.observed_head_oid = "d".repeat(40);
         let stale_event = IntakeEvent::PullRequest(PullRequestIntakeEvent {
             number: 17,
-            repository: "Meta-Develop/MACO".to_string(),
+            repository: "Meta-Develop/MARS".to_string(),
             is_draft: false,
             source_trust: GithubPrSourceTrust::TrustedTargetRepository,
             evidence: stale,
@@ -3526,7 +3526,7 @@ mod tests {
         failed.checks[0].conclusion = Some("failure".to_string());
         let failed_event = IntakeEvent::PullRequest(PullRequestIntakeEvent {
             number: 17,
-            repository: "Meta-Develop/MACO".to_string(),
+            repository: "Meta-Develop/MARS".to_string(),
             is_draft: false,
             source_trust: GithubPrSourceTrust::TrustedTargetRepository,
             evidence: failed,

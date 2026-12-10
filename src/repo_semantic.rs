@@ -1588,8 +1588,8 @@ pub fn endpoint() {}
         write_file(&repo, "src/z.rs", "pub fn zed() {}\n");
         write_file(&repo, "src/a.rs", "pub fn alpha() {}\n");
         write_file(&repo, "target/generated.rs", "pub fn generated() {}\n");
-        write_file(&repo, ".maco/state/skipped.rs", "pub fn skipped() {}\n");
-        write_file(&repo, ".maco-cache/generated.rs", "pub fn cached() {}\n");
+        write_file(&repo, ".mars/state/skipped.rs", "pub fn skipped() {}\n");
+        write_file(&repo, ".mars-cache/generated.rs", "pub fn cached() {}\n");
         write_file(&repo, ".codex/session.rs", "pub fn session() {}\n");
         write_file(&repo, ".agent/temp/skipped.rs", "pub fn skipped() {}\n");
         write_file(&repo, ".agent/storage/skipped.rs", "pub fn skipped() {}\n");

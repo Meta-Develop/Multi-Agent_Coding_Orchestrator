@@ -175,7 +175,7 @@ fn normal_intake_cursor_checks_bound_node_before_account_scoring() -> Result<()>
 
     // Only read the vendor sources. Both executable fixtures are marker scripts,
     // so this exercises real source binding without running Cursor or Node.
-    let source = PathBuf::from(std::env::var_os("MACO_CURSOR_PINNED_ROOT_FOR_TEST").unwrap_or_else(|| {
+    let source = PathBuf::from(std::env::var_os("MARS_CURSOR_PINNED_ROOT_FOR_TEST").unwrap_or_else(|| {
         "/nix/store/cfyqr2wp1rs4wmjqvm10fckkb3n566z0-cursor-cli-0-unstable-2026-04-08/share/cursor-agent".into()
     }));
     let device = DeviceFixture::new()?;

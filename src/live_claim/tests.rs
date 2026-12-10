@@ -2308,6 +2308,159 @@ fn projection_fixture() -> Result<(tempfile::TempDir, LivePlacement, KernelState
 
 #[cfg(target_os = "linux")]
 #[test]
+fn legacy_live_claim_lock_reuses_base_inode_and_refuses_split_coordination() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = SafeRoot::open_or_create(claims_dir(temp.path()))?;
+    let legacy_name = ".maco-live-claims.lock";
+    let renamed_name = ".mars-live-claims.lock";
+    let base_lock = KernelStateLock::acquire_direct_empty_coordination(&root, legacy_name)?;
+    let identity = base_lock.identity().clone();
+    drop(base_lock);
+
+    let lock = acquire_claim_board_lock(&root)?;
+    assert_eq!(lock.identity(), &identity);
+    prepare_claim_board(&root, &lock)?;
+    assert!(load_stable_claim_board(&root, &lock)?.0.is_empty());
+    assert!(!root.direct_child_exists(renamed_name)?);
+
+    let base_descriptor = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(legacy_name))?;
+    let try_base_lock =
+        || unsafe { libc::flock(base_descriptor.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(try_base_lock(), -1);
+    assert_eq!(
+        std::io::Error::last_os_error().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    AtomicStateWriter::write_direct(&root, renamed_name, b"")?;
+    assert!(verify_claim_board_lock(&root, &lock).is_err());
+    assert!(acquire_claim_board_lock(&root).is_err());
+    drop(lock);
+    assert_eq!(try_base_lock(), 0);
+
+    let renamed_only = SafeRoot::open_or_create(temp.path().join("renamed-only"))?;
+    AtomicStateWriter::write_direct(&renamed_only, renamed_name, b"")?;
+    assert!(acquire_claim_board_lock(&renamed_only).is_err());
+    assert!(!renamed_only.direct_child_exists(legacy_name)?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_projection_manifest_preserves_binding_and_refuses_competing_manifest() -> Result<()> {
+    let (_temp, placement, lock) = projection_fixture()?;
+    let root = placement.root.as_ref().context("authority")?;
+    let projection =
+        SafeRoot::open_or_create(placement.projection.as_ref().context("projection")?)?;
+    let name = "legacy-claim.md";
+    let contents = b"legacy projection bytes";
+    AtomicStateWriter::write_direct(root, name, contents)?;
+    AtomicStateWriter::write_direct(&projection, name, contents)?;
+    let projected = read_entry_generation(&projection, OsStr::new(name), MAX_CLAIM_BYTES)?;
+    let legacy = serde_json::json!({
+        "records": {
+            (name): {
+                "sha256": sha256_hex(contents),
+                "bytes": contents.len(),
+                "identity": projected.identity
+            }
+        },
+        "pending": null
+    });
+    let legacy_name = ".maco-live-projection-v1.json";
+    AtomicStateWriter::write_direct(root, legacy_name, &serde_json::to_vec(&legacy)?)?;
+    inspect_projection(&placement)?;
+    sync_projection(&placement, &lock)?;
+    assert!(!root.direct_child_exists(PROJECTION_MANIFEST)?);
+
+    let mut forged = legacy.clone();
+    forged["records"][name]["identity"] = serde_json::to_value(root.identity())?;
+    AtomicStateWriter::write_direct(root, legacy_name, &serde_json::to_vec(&forged)?)?;
+    assert!(inspect_projection(&placement).is_err());
+    assert!(sync_projection(&placement, &lock).is_err());
+    assert_eq!(fs::read(projection.path().join(name))?, contents);
+    AtomicStateWriter::write_direct(root, legacy_name, &serde_json::to_vec(&legacy)?)?;
+
+    begin_projection(&placement, &lock, OsStr::new(name), b"next generation")?;
+    AtomicStateWriter::write_direct(root, name, b"next generation")?;
+    sync_projection(&placement, &lock)?;
+    inspect_projection(&placement)?;
+    assert_eq!(fs::read(projection.path().join(name))?, b"next generation");
+    assert!(!root.direct_child_exists(PROJECTION_MANIFEST)?);
+
+    let manifest = fs::read(root.path().join(legacy_name))?;
+    AtomicStateWriter::write_direct(root, PROJECTION_MANIFEST, &manifest)?;
+    assert!(inspect_projection(&placement).is_err());
+    assert!(sync_projection(&placement, &lock).is_err());
+    assert_eq!(fs::read(root.path().join(legacy_name))?, manifest);
+    assert_eq!(fs::read(root.path().join(PROJECTION_MANIFEST))?, manifest);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_projection_stage_recovers_only_canonical_bound_evidence() -> Result<()> {
+    for defect in [None, Some("checksum"), Some("identity"), Some("name")] {
+        let (_temp, placement, lock) = projection_fixture()?;
+        let root = placement.root.as_ref().context("authority")?;
+        let projection =
+            SafeRoot::open_or_create(placement.projection.as_ref().context("projection")?)?;
+        let name = "pending-legacy.md";
+        let contents = b"pending projection bytes";
+        AtomicStateWriter::write_direct(root, name, contents)?;
+        let stage_name = if defect == Some("name") {
+            ".maco-projection-v1.007-9.txn"
+        } else {
+            ".maco-projection-v1.7-9.txn"
+        };
+        let stage = projection.reserve_direct_child_directory(stage_name)?;
+        let mut legacy = serde_json::json!({
+            "records": {},
+            "pending": {
+                "name": name,
+                "contents": contents.as_slice(),
+                "sha256": sha256_hex(contents),
+                "stage": {
+                    "directory": stage_name,
+                    "directory_identity": stage.identity(),
+                    "identity": null,
+                    "cleanup_authorized": false
+                }
+            }
+        });
+        if defect == Some("checksum") {
+            legacy["pending"]["sha256"] = sha256_hex(b"other bytes").into();
+        }
+        if defect == Some("identity") {
+            legacy["pending"]["stage"]["directory_identity"] =
+                serde_json::to_value(projection.identity())?;
+        }
+        let legacy_name = ".maco-live-projection-v1.json";
+        let original = serde_json::to_vec(&legacy)?;
+        AtomicStateWriter::write_direct(root, legacy_name, &original)?;
+        if let Some(defect) = defect {
+            assert!(inspect_projection(&placement).is_err(), "{defect}");
+            assert!(sync_projection(&placement, &lock).is_err(), "{defect}");
+            assert!(projection.direct_child_exists(stage_name)?);
+            assert!(!projection.direct_child_exists(name)?);
+            assert_eq!(fs::read(root.path().join(legacy_name))?, original);
+        } else {
+            inspect_projection(&placement)?;
+            sync_projection(&placement, &lock)?;
+            assert_eq!(fs::read(projection.path().join(name))?, contents);
+            assert!(!projection.direct_child_exists(stage_name)?);
+            assert!(read_projection_manifest(root)?.pending.is_none());
+            inspect_projection(&placement)?;
+        }
+        assert!(!root.direct_child_exists(PROJECTION_MANIFEST)?);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn projection_recovers_empty_and_partial_staging_but_refuses_unknown_or_replaced_temps(
 ) -> Result<()> {
     for partial in [0, 17] {

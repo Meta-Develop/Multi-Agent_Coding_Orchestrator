@@ -398,10 +398,10 @@ function createView() {
     },
     createElement: element,
   };
-  const context = { document, MacoScope: { objective: objectiveApi } };
+  const context = { document, MarsScope: { objective: objectiveApi } };
   runInNewContext(viewSource, context);
   return {
-    api: context.MacoScope.objectiveView,
+    api: context.MarsScope.objectiveView,
     get: (id) => document.getElementById(id),
     rows: () => new Map(document.getElementById("objectiveBody").children.map((row) => [row.children[0].textContent, row])),
   };

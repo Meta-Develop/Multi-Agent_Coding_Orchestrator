@@ -15,8 +15,8 @@ fn dirty_primary_uses_admission_runtime_ownership_and_exact_untracked_status() -
     fs::write(temp.path().join("source.txt"), b"fixture")?;
     commit_all_for_semantic_test(&repo, "base")?;
     for root in [
-        ".maco",
-        ".maco-cache",
+        ".mars",
+        ".mars-cache",
         ".agents/live",
         ".agents/temp",
         ".agents/storage",
@@ -64,7 +64,7 @@ fn dirty_primary_uses_admission_runtime_ownership_and_exact_untracked_status() -
         "user.txt",
         ".agents/config.json",
         ".agents/temporary/file",
-        ".maco-visible",
+        ".mars-visible",
         ".codex/config.toml",
     ] {
         let path = temp.path().join(relative);
@@ -291,7 +291,7 @@ fn fake_arbitration_prepared(
         neutral_worktree: ArbitrationNeutralWorktree {
             agent_id: "neutral-arbiter".to_string(),
             path: repo.join("neutral-worktree"),
-            branch: "maco/neutral-arbiter".to_string(),
+            branch: "mars/neutral-arbiter".to_string(),
             exact_base_oid: ARBITRATION_BASE.to_string(),
             inherited_claim: false,
         },
@@ -934,7 +934,7 @@ fn create_managed_merge_fixture(
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit fixture");
     drop(tree);
@@ -998,7 +998,7 @@ fn commit_all_for_semantic_test(repo: &Repository, message: &str) -> Result<Oid>
         .find_tree(tree_id)
         .context("find semantic fixture tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(
@@ -2010,7 +2010,7 @@ fn exact_pr_base_candidate_excludes_original_pr_change_from_repair_claim() {
         .find_tree(builder.write().expect("write PR tree"))
         .expect("find PR tree");
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+        Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
     let source_head = repository
         .commit(
             None,
@@ -2499,13 +2499,13 @@ fn candidate_validation_redacts_registered_private_output() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempfile::tempdir().expect("tempdir");
-    let old_secret = env::var_os("MACO_VALIDATION_TEST_SECRET");
+    let old_secret = env::var_os("MARS_VALIDATION_TEST_SECRET");
     let old_openai_key = env::var_os("OPENAI_API_KEY");
     let old_aws_key = env::var_os("AWS_ACCESS_KEY_ID");
     // SAFETY: the environment value is scoped to this test and restored below.
     unsafe {
         env::set_var(
-            "MACO_VALIDATION_TEST_SECRET",
+            "MARS_VALIDATION_TEST_SECRET",
             "candidate-validation-super-secret",
         );
         env::set_var("OPENAI_API_KEY", "openai-validation-private-key");
@@ -2523,7 +2523,7 @@ fn candidate_validation_redacts_registered_private_output() {
         );
     // SAFETY: restore the exact previous process environment value.
     unsafe {
-        restore_test_environment("MACO_VALIDATION_TEST_SECRET", old_secret);
+        restore_test_environment("MARS_VALIDATION_TEST_SECRET", old_secret);
         restore_test_environment("OPENAI_API_KEY", old_openai_key);
         restore_test_environment("AWS_ACCESS_KEY_ID", old_aws_key);
     }
@@ -3037,7 +3037,7 @@ fn initialized_repository_fingerprint_ignores_ignored_output() {
     index.write().expect("write index");
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit");
 
@@ -3117,7 +3117,7 @@ fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
     let tree_id = index.write_tree().expect("write tree");
     let tree = repo.find_tree(tree_id).expect("find tree");
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").expect("create signature");
+        Signature::now("mars test", "mars-test@example.invalid").expect("create signature");
     repo.commit(
         Some("HEAD"),
         &signature,
@@ -3139,7 +3139,7 @@ fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
             metadata: WorktreeMergeMetadata {
                 agent_id: "agent-a".to_string(),
                 worktree_path: repo_path.clone(),
-                branch: "maco/agent-a".to_string(),
+                branch: "mars/agent-a".to_string(),
                 primary_repo_root: repo_path.clone(),
                 primary_head: None,
                 agent_head: None,
@@ -3273,7 +3273,7 @@ fn candidate_validation_rejects_failed_apply_and_mismatched_materialization() {
     assert!(output.status.success());
     let worktrees = String::from_utf8_lossy(&output.stdout);
     assert!(
-        !worktrees.contains("maco-candidate-validation-"),
+        !worktrees.contains("mars-candidate-validation-"),
         "{worktrees}"
     );
 }
@@ -3535,7 +3535,7 @@ fn private_runtime_scavenger_retains_corrupt_unknown_and_unverifiable_entries_pe
     .expect("corrupt owner");
     std::mem::forget(corrupt);
 
-    let unknown = root.join("maco-publication-git-not-a-valid-reservation");
+    let unknown = root.join("mars-publication-git-not-a-valid-reservation");
     create_private_directory(&unknown).expect("create unknown managed entry");
     let mut non_utf8_name = PrivateRuntimeKind::CandidateValidation
         .prefix()
@@ -3626,8 +3626,8 @@ fn private_runtime_scavenger_recovers_each_owner_publication_crash_point() {
 #[cfg(target_os = "linux")]
 #[test]
 fn private_runtime_parent_sigkill_residue_is_reclaimed_on_next_entry() {
-    const CHILD_ROOT: &str = "MACO_TEST_PRIVATE_RUNTIME_CHILD_ROOT";
-    const CHILD_READY: &str = "MACO_TEST_PRIVATE_RUNTIME_CHILD_READY";
+    const CHILD_ROOT: &str = "MARS_TEST_PRIVATE_RUNTIME_CHILD_ROOT";
+    const CHILD_READY: &str = "MARS_TEST_PRIVATE_RUNTIME_CHILD_READY";
     if let (Some(root), Some(ready)) = (env::var_os(CHILD_ROOT), env::var_os(CHILD_READY)) {
         let runtime = PrivateRuntimeDirectory::create_in_root(
             Path::new(&root),
@@ -4095,7 +4095,7 @@ fn static_arbitration_runner_is_test_only_nongrant_and_does_not_spawn() {
 fn chmod_merge_control_roots(workspace: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    for control_root in [".git", ".maco", ".maco-cache", ".codex", ".agents"] {
+    for control_root in [".git", ".mars", ".mars-cache", ".codex", ".agents"] {
         let path = workspace.join(control_root);
         fs::create_dir_all(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
@@ -4110,7 +4110,7 @@ fn write_merge_arbiter_fixture_agent(dir: &Path, marker: &Path, hold: bool) -> R
     let agent = dir.join("fixture-agent.sh");
     let body = if hold {
         format!(
-            "#!/bin/sh\ntouch '{}'\nprintf '%s\\n%s\\n' \"$MACO_RUN_ID\" \"$MACO_TASK_ID\" > '{}/lifecycle-env'\nwhile [ ! -f '{}/provider-release' ]; do sleep 0.01; done\nexit 0\n",
+            "#!/bin/sh\ntouch '{}'\nprintf '%s\\n%s\\n' \"$MARS_RUN_ID\" \"$MARS_TASK_ID\" > '{}/lifecycle-env'\nwhile [ ! -f '{}/provider-release' ]; do sleep 0.01; done\nexit 0\n",
             marker.display(),
             dir.display(),
             dir.display()
@@ -4833,10 +4833,10 @@ while :; do sleep 1; done\n",
             let args = vec![
                 OsString::from("-c"),
                 OsString::from(format!(
-                    "alias.maco-network-cancel=!{}",
+                    "alias.mars-network-cancel=!{}",
                     script.to_string_lossy()
                 )),
-                OsString::from("maco-network-cancel"),
+                OsString::from("mars-network-cancel"),
             ];
             let workdir = temp.path().to_path_buf();
             let worker_cancellation = cancellation.clone();

@@ -12,7 +12,7 @@ async fn perform<T: Send + 'static>(
         let mut service = state.0.lock().map_err(|_| {
             error(
                 "unavailable",
-                "Orca accounts are unavailable. Restart MACO.",
+                "Orca accounts are unavailable. Restart MARS.",
             )
         })?;
         action(&mut service)

@@ -7,8 +7,8 @@ set -eu
 [ "${1:-}" = "--no-auto-update" ] || exit 2
 shift
 
-MODE="${MACO_WRITABLE_GROK_ACP_FIXTURE_MODE:-success}"
-SESSION="maco-fixture-acp-session"
+MODE="${MARS_WRITABLE_GROK_ACP_FIXTURE_MODE:-success}"
+SESSION="mars-fixture-acp-session"
 RESOLVED_MODEL="grok-4.6"
 RESOLVED_EFFORT="xhigh"
 COST_TICKS=20000000

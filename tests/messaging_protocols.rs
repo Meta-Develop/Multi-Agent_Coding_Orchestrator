@@ -806,7 +806,7 @@ fn journal_partial_and_complete_truncation_reorder_and_tamper_fail_closed() {
 #[test]
 #[cfg(any(unix, windows))]
 fn relative_path_transplant_between_working_directories_is_refused() {
-    const CHILD_MODE: &str = "MACO_MESSAGING_RELATIVE_TRANSPLANT_CHILD";
+    const CHILD_MODE: &str = "MARS_MESSAGING_RELATIVE_TRANSPLANT_CHILD";
     const RELATIVE_JOURNAL: &str = "messages.jsonl";
 
     match std::env::var(CHILD_MODE) {

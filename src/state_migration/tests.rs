@@ -352,7 +352,7 @@ mod external_migration {
                 .join(self.family.label())
                 .join("runs")
                 .join(self.id.as_str())
-                .join(".maco-artifact-final.json");
+                .join(".mars-artifact-final.json");
             let mut found = None;
             for entry in fs::read_dir(root)? {
                 let worktrees = entry?.path().join("worktrees");
@@ -403,7 +403,7 @@ mod external_migration {
                     b"signed ordinary evidence",
                     ArtifactFileDisposition::PrivateEvidence,
                 )?;
-                let marker = writer.run_dir().join(".maco-artifact-final.json");
+                let marker = writer.run_dir().join(".mars-artifact-final.json");
                 writer.finalize(&report, false)?;
                 fs::write(
                     marker.with_file_name(".artifact.lock"),
@@ -535,7 +535,7 @@ mod external_migration {
                         .files
                         .iter()
                         .all(|file| file.identity.is_some()));
-                    assert!(reader.read(".maco-artifact-final.json").is_err());
+                    assert!(reader.read(".mars-artifact-final.json").is_err());
                     assert!(reader.read(".artifact.lock").is_err());
                     assert_eq!(
                         reader.read(".artifact.lock.notes")?,
@@ -611,7 +611,7 @@ mod external_migration {
             let staged = run.control_marker(&fixture)?.context("staged authority")?;
             let staged_identity = identity_for_path(&staged)?;
             let staged_bytes = fs::read(&staged)?;
-            for name in [".maco-artifact-final.json", ".artifact.lock"] {
+            for name in [".mars-artifact-final.json", ".artifact.lock"] {
                 let original = payload.direct_child(name)?;
                 let saved = fixture.path.with_file_name("saved-control-residue");
                 let bytes = fs::read(&original)?;
@@ -631,8 +631,8 @@ mod external_migration {
                 assert!(read_only_dry_run(&fixture).is_err());
                 fs::write(&original, bytes)?;
             }
-            let alias = payload.direct_child(".MACO-ARTIFACT-FINAL.JSON")?;
-            AtomicStateWriter::write_direct(&payload, ".MACO-ARTIFACT-FINAL.JSON", b"alias")?;
+            let alias = payload.direct_child(".MARS-ARTIFACT-FINAL.JSON")?;
+            AtomicStateWriter::write_direct(&payload, ".MARS-ARTIFACT-FINAL.JSON", b"alias")?;
             assert!(migrate_repository_state(&fixture.path, true).is_err());
             assert_eq!(fs::read(&alias)?, b"alias");
             fs::remove_file(alias)?;
@@ -746,7 +746,7 @@ mod external_migration {
                 .and_then(Path::parent)
                 .context("private artifact runs")?
                 .join(ordinary_id.as_str())
-                .join(".maco-artifact-final.json");
+                .join(".mars-artifact-final.json");
             let mut bad_mac = serde_json::to_value(finalization)?;
             bad_mac["hmac_sha256"] = Value::String("0".repeat(64));
             for invalid in [b"not-json".to_vec(), serde_json::to_vec(&bad_mac)?] {
@@ -1029,7 +1029,7 @@ mod external_migration {
             assert_eq!(read(&linked)?, b"link");
             let marker = |worktree: &Path| {
                 crate::artifacts::run_dir(worktree, family, &run_id)
-                    .join(".maco-artifact-final.json")
+                    .join(".mars-artifact-final.json")
             };
             fs::write(marker(&linked), fs::read(marker(&fixture.path))?)?;
             assert_eq!(read(&fixture.path)?, b"main");

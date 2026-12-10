@@ -578,7 +578,7 @@ mod tests {
         ExecutorRequest {
             assignment_id: "assign-001".to_string(),
             argv: vec!["codex".to_string(), "exec".to_string()],
-            working_directory: Some(PathBuf::from("/tmp/maco-local-executor")),
+            working_directory: Some(PathBuf::from("/tmp/mars-local-executor")),
         }
     }
 

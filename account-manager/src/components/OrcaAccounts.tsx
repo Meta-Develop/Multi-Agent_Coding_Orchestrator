@@ -69,7 +69,7 @@ function OfficialSignIn({
           </>
         )}
         <p>
-          Complete sign-in outside MACO, then refresh accounts here. Orca owns
+          Complete sign-in outside MARS, then refresh accounts here. Orca owns
           the sign-in UI, accounts, and credentials. Never paste codes, keys, or
           tokens into this page. Opening a flow does not confirm a saved
           account. Adding an account may also change Orca’s selection; refresh
@@ -90,7 +90,7 @@ function OfficialSignIn({
   )
 }
 
-/** Independent of MACO's account store, native adapters, and launch selection. */
+/** Independent of MARS's account store, native adapters, and launch selection. */
 export default function OrcaAccounts() {
   const id = useId()
   const [runtimes, setRuntimes] = useState<OrcaRuntime[] | null>(null)
@@ -307,7 +307,7 @@ export default function OrcaAccounts() {
       </h2>
       <p className="text-sm text-ink-muted">
         Choose the account future LOCAL ORCA launches use on this computer. Orca
-        owns these accounts and this selection. MACO’s accounts, MACO launch
+        owns these accounts and this selection. MARS’s accounts, MARS launch
         selection, and native provider usage are separate. This is not the Orca
         app subscription account.
       </p>
@@ -542,7 +542,7 @@ export default function OrcaAccounts() {
               Select {pending.label}
               {pending.detail && ` · ${pending.detail}`} · {pending.scopeLabel}{' '}
               for future local Orca {providerName} launches on this computer?
-              MACO’s own launch selection is separate.{' '}
+              MARS’s own launch selection is separate.{' '}
               {provider === 'antigravity'
                 ? 'Orca will also change Antigravity’s native login.'
                 : 'This does not change the provider’s own sign-in outside Orca.'}
@@ -582,7 +582,7 @@ export default function OrcaAccounts() {
               </span>
               <span className="block">
                 Orca requires this profile to have no running agents before
-                removal. Check in Orca first; MACO does not verify agent
+                removal. Check in Orca first; MARS does not verify agent
                 liveness and never stops agents. This action cannot be undone
                 here. The exact target is checked again when you confirm.
               </span>

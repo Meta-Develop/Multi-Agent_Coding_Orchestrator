@@ -18,8 +18,8 @@ fn codex_parent_grok_worker_uses_frozen_executables_and_independent_auditor() ->
     let grok = temp.path().join("grok-fixture");
     // The provider shims consume a deterministic parent-authored report on stdin.
     // Only the Worker edits; the independently launched Auditor verifies the bytes.
-    fs::write(&grok, "#!/bin/sh\nset -eu\nprintf 'baseline\\nHello from MACO\\n' > README.md\nIFS= read -r report\nprintf '%s\\n' \"$report\"\n")?;
-    fs::write(&codex, "#!/bin/sh\nset -eu\n{ IFS= read -r first; IFS= read -r second; } < \"$1\"\n[ \"$first\" = baseline ]\n[ \"$second\" = 'Hello from MACO' ]\nIFS= read -r report\nprintf '%s\\n' \"$report\"\n")?;
+    fs::write(&grok, "#!/bin/sh\nset -eu\nprintf 'baseline\\nHello from MARS\\n' > README.md\nIFS= read -r report\nprintf '%s\\n' \"$report\"\n")?;
+    fs::write(&codex, "#!/bin/sh\nset -eu\n{ IFS= read -r first; IFS= read -r second; } < \"$1\"\n[ \"$first\" = baseline ]\n[ \"$second\" = 'Hello from MARS' ]\nIFS= read -r report\nprintf '%s\\n' \"$report\"\n")?;
     for path in [&codex, &grok] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }

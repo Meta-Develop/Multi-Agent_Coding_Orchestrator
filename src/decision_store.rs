@@ -659,15 +659,15 @@ mod tests {
     #[test]
     fn open_existing_without_store_returns_none_and_creates_nothing() {
         let (_temp, repo) = repository();
-        let maco_root = repo.join(".git").join("maco");
-        let state_root = maco_root.join("state");
+        let mars_root = repo.join(".git").join("maco");
+        let state_root = mars_root.join("state");
 
         assert!(DecisionStore::open_existing(&repo)
             .expect("read-only query")
             .is_none());
         assert!(
-            !maco_root.exists(),
-            "open_existing must not create Git-common maco state"
+            !mars_root.exists(),
+            "open_existing must not create Git-common mars state"
         );
         assert!(
             !state_root.exists(),

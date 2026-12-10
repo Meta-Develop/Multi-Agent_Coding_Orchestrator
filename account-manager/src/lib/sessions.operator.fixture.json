@@ -41,7 +41,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "active",
@@ -65,7 +65,7 @@
         "source_report_success": null,
         "supported_next_action": "wait_for_native_status"
       },
-      "maco_observed_at": 1796030148.1831532,
+      "mars_observed_at": 1796030148.1831532,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030148.1480234,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -75,7 +75,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -204,7 +204,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "active",
@@ -228,7 +228,7 @@
         "source_report_success": null,
         "supported_next_action": "wait_for_native_status"
       },
-      "maco_observed_at": 1796030148.6309369,
+      "mars_observed_at": 1796030148.6309369,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030148.6305969,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -238,7 +238,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -304,7 +304,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "active",
@@ -328,7 +328,7 @@
         "source_report_success": null,
         "supported_next_action": "wait_for_native_status"
       },
-      "maco_observed_at": 1796030148.6376455,
+      "mars_observed_at": 1796030148.6376455,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030148.637337,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -338,7 +338,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -376,7 +376,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "interrupted",
@@ -409,7 +409,7 @@
         "source_report_success": null,
         "supported_next_action": "inspect_authenticated_checkpoint"
       },
-      "maco_observed_at": 1796030149.1857681,
+      "mars_observed_at": 1796030149.1857681,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030149.1854506,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -419,7 +419,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -457,7 +457,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "interrupted",
@@ -515,7 +515,7 @@
         "source_report_success": null,
         "supported_next_action": "inspect_authenticated_checkpoint"
       },
-      "maco_observed_at": 1796030150.397828,
+      "mars_observed_at": 1796030150.397828,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030150.3974903,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -525,7 +525,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -563,7 +563,7 @@
       "exec_main_status": "0",
       "freshness": "refreshed",
       "kind": "task",
-      "maco": {
+      "mars": {
         "available": true,
         "final_report_exists": false,
         "lifecycle": "interrupted",
@@ -1424,7 +1424,7 @@
         "source_report_success": null,
         "supported_next_action": "inspect_authenticated_checkpoint"
       },
-      "maco_observed_at": 1796030150.7686224,
+      "mars_observed_at": 1796030150.7686224,
       "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
       "observed_at": 1796030150.7676504,
       "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -1434,7 +1434,7 @@
       "sub_state": "failed",
       "submission_exit_code": 0,
       "terminal": true,
-      "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+      "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
     },
     "version": 1
   },
@@ -1476,7 +1476,7 @@
           "exec_main_status": "0",
           "freshness": "saved_snapshot",
           "kind": "task",
-          "maco": {
+          "mars": {
             "available": true,
             "final_report_exists": false,
             "lifecycle": "interrupted",
@@ -2337,7 +2337,7 @@
             "source_report_success": null,
             "supported_next_action": "inspect_authenticated_checkpoint"
           },
-          "maco_observed_at": 1796030150.7686224,
+          "mars_observed_at": 1796030150.7686224,
           "native_run_id": "wb-002381eb8ede411b819f376695a3e747",
           "observed_at": 1796030150.7676504,
           "run_id": "wb-002381eb8ede411b819f376695a3e747",
@@ -2347,7 +2347,7 @@
           "sub_state": "failed",
           "submission_exit_code": 0,
           "terminal": true,
-          "unit": "maco-workbench-002381eb8ede411b819f376695a3e747-1.service"
+          "unit": "mars-workbench-002381eb8ede411b819f376695a3e747-1.service"
         }
       ]
     },
@@ -2410,11 +2410,11 @@
         "url": "https://github.com/example/project/issues/43"
       },
       "kind": "issue",
-      "maco": {
+      "mars": {
         "available": false,
         "command_exit_code": 1
       },
-      "maco_observed_at": 1796030153.3827672,
+      "mars_observed_at": 1796030153.3827672,
       "native_run_id": "wb-4de06efacd734055a5480a2501f50bf4",
       "observed_at": 1796030152.007052,
       "run_id": "wb-4de06efacd734055a5480a2501f50bf4",
@@ -2424,7 +2424,7 @@
       "sub_state": "running",
       "submission_exit_code": 0,
       "terminal": false,
-      "unit": "maco-workbench-4de06efacd734055a5480a2501f50bf4-1.service"
+      "unit": "mars-workbench-4de06efacd734055a5480a2501f50bf4-1.service"
     },
     "version": 1
   }

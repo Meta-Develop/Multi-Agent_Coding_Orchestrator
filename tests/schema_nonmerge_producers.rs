@@ -112,7 +112,7 @@ fn supervise_collect_cli_advertises_and_validates_its_interrupted_contract() -> 
     let repository = temp.path().join("repository");
     Repository::init(&repository).context("initialize supervise collect repository")?;
     let run_id = "schema-collect-interrupted";
-    let run_dir = repository.join(".maco/o2/runs").join(run_id);
+    let run_dir = repository.join(".mars/o2/runs").join(run_id);
     fs::create_dir_all(&run_dir).context("create interrupted supervise run directory")?;
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
         .context("secure interrupted supervise run directory")?;
@@ -453,7 +453,7 @@ fn write_beta_feedback_run(repo: &Path, run_id: &str, succeeded: bool) -> Result
         "role": "supervisor",
         "repo": ".",
         "plan_file": "plan.json",
-        "run_dir": format!(".maco/o2/runs/{run_id}"),
+        "run_dir": format!(".mars/o2/runs/{run_id}"),
         "runtime": "fake",
         "publishable": false,
         "success": succeeded,

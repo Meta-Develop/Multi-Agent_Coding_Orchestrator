@@ -5,7 +5,7 @@ use crate::safe_state::BoundedRegularReader;
 use anyhow::ensure;
 use std::time::Instant;
 
-const PREFIX: &str = "maco-preclaim-v1:";
+const PREFIX: &str = "mars-preclaim-v1:";
 const KIND: &str = "bounded_code_change";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -912,9 +912,9 @@ print('bounded fixture assertion executed; source read-only; private state writa
         let (_temp, repo, request) = fixture()?;
         let loaded = author(&repo, request)?;
         let contract = loaded.plan_metadata.bounded_code_change.as_ref().unwrap();
-        std::fs::create_dir_all(repo.join(".maco/o2/runs/native/reports"))?;
+        std::fs::create_dir_all(repo.join(".mars/o2/runs/native/reports"))?;
         std::fs::write(
-            repo.join(".maco/o2/runs/native/reports/pending.json"),
+            repo.join(".mars/o2/runs/native/reports/pending.json"),
             b"{}",
         )?;
         validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
@@ -922,13 +922,13 @@ print('bounded fixture assertion executed; source read-only; private state writa
             ".agents/temp",
             ".agents/storage",
             ".agents/live",
-            ".maco-cache",
+            ".mars-cache",
         ] {
             std::fs::create_dir_all(repo.join(root))?;
             std::fs::write(repo.join(root).join("pending.json"), b"{}")?;
         }
         validate_plan(Some(&repo), &loaded.plan, Some(contract))?;
-        for path in ["user.txt", ".maco-visible", ".agents/config.json"] {
+        for path in ["user.txt", ".mars-visible", ".agents/config.json"] {
             let file = repo.join(path);
             std::fs::create_dir_all(file.parent().unwrap())?;
             std::fs::write(&file, b"user change")?;
@@ -1102,7 +1102,7 @@ print('bounded fixture assertion executed; source read-only; private state writa
         use crate::worktree::{WorktreeCreateOptions, WorktreeManager};
         let (_temp, repo, mut request) = fixture()?;
         let policy_path = PathBuf::from(
-            std::env::var_os("MACO_BOUNDED_RUST_FIXTURE_POLICY")
+            std::env::var_os("MARS_BOUNDED_RUST_FIXTURE_POLICY")
                 .context("explicit owner-private Rust fixture policy required")?,
         );
         let bytes = BoundedRegularReader::read_tree_no_follow(&policy_path, 65536)?;

@@ -43,13 +43,13 @@ fn load_config(repo: &Path) -> Result<LoadedConfig> {
     let root = SafeRoot::open_existing(repo).context("failed to bind inbox repository root")?;
     let (config, config_path) = if root.direct_child_exists(CONFIG_FILE)? {
         let contents = BoundedRegularReader::read_direct(&root, CONFIG_FILE, MAX_CONFIG_BYTES)
-            .context("failed to read bounded no-follow inbox config maco-inbox.json")?;
+            .context("failed to read bounded no-follow inbox config mars-inbox.json")?;
         root.verify()
             .context("inbox repository root changed during config read")?;
         let contents = String::from_utf8(contents).context("inbox config is not valid UTF-8")?;
         (
             serde_json::from_str::<InboxConfig>(&contents)
-                .context("failed to parse inbox config maco-inbox.json")?,
+                .context("failed to parse inbox config mars-inbox.json")?,
             Some(PathBuf::from(CONFIG_FILE)),
         )
     } else {
@@ -423,7 +423,7 @@ enum ArtifactRunState {
 
 fn inbox_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactRunState> {
     let Some(run_dir) =
-        verified_unfinalized_run_dir(repo, &[".maco", "inbox", "runs", run_id.as_str()])?
+        verified_unfinalized_run_dir(repo, &[".mars", "inbox", "runs", run_id.as_str()])?
     else {
         return Ok(ArtifactRunState::Missing);
     };
@@ -555,7 +555,7 @@ fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 fn public_run_dir() -> PathBuf {
-    PathBuf::from(".maco").join("inbox").join("runs")
+    PathBuf::from(".mars").join("inbox").join("runs")
 }
 
 fn public_repo_path() -> PathBuf {
@@ -609,8 +609,8 @@ fn permission_mode_label(mode: InboxPermissionMode) -> &'static str {
 }
 
 fn is_ignored_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
-        || path.starts_with(".maco-cache")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
         || path.starts_with(".agents/live")
         || path.starts_with(".agents/temp")
         || path.starts_with(".agents/storage")

@@ -69,7 +69,7 @@ fn short_socket_bind_path(path: &Path) -> io::Result<(Option<TempDir>, PathBuf)>
         )
     })?;
     let short_bind_root = tempfile::Builder::new()
-        .prefix("maco-sock-")
+        .prefix("mars-sock-")
         .tempdir_in("/tmp")?;
     let parent_alias = short_bind_root.path().join("p");
     symlink(fs::canonicalize(parent_path)?, &parent_alias)?;

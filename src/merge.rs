@@ -104,7 +104,7 @@ const MAX_BOUND_VALIDATION_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_BOUND_VALIDATION_PATHS_PER_REPORT: usize = 8192;
 pub(crate) const DEFAULT_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS: u64 = 120;
 pub(crate) const MAX_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
-pub(crate) const LOCAL_GIT_PROCESS_TIMEOUT_ENV: &str = "MACO_MERGE_LOCAL_GIT_TIMEOUT_SECONDS";
+pub(crate) const LOCAL_GIT_PROCESS_TIMEOUT_ENV: &str = "MARS_MERGE_LOCAL_GIT_TIMEOUT_SECONDS";
 const LOCAL_GIT_PROCESS_TIMEOUT_FLAG: &str = "--local-git-timeout-seconds";
 const LOCAL_GIT_PROCESS_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_LOCAL_GIT_PROCESS_TIMEOUT_SECONDS);
@@ -116,8 +116,8 @@ const GIT_STDIN_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const REPOSITORY_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_OWNER_VERSION: u32 = 1;
-const PRIVATE_RUNTIME_OWNER_FILE: &str = "maco-runtime-owner.json";
-const PRIVATE_RUNTIME_LOCK_FILE: &str = ".maco-private-runtime.lock";
+const PRIVATE_RUNTIME_OWNER_FILE: &str = "mars-runtime-owner.json";
+const PRIVATE_RUNTIME_LOCK_FILE: &str = ".mars-private-runtime.lock";
 const PRIVATE_RUNTIME_OWNER_MAX_BYTES: u64 = 4 * 1024;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES: usize = 128;
@@ -2537,10 +2537,10 @@ impl PrivateRuntimeKind {
     #[cfg(unix)]
     fn prefix(self) -> &'static str {
         match self {
-            Self::CandidateCapture => "maco-candidate-capture-",
-            Self::CandidateValidation => "maco-candidate-validation-",
-            Self::PublicationGit => "maco-publication-git-",
-            Self::GhConfig => "maco-gh-config-",
+            Self::CandidateCapture => "mars-candidate-capture-",
+            Self::CandidateValidation => "mars-candidate-validation-",
+            Self::PublicationGit => "mars-publication-git-",
+            Self::GhConfig => "mars-gh-config-",
         }
     }
 

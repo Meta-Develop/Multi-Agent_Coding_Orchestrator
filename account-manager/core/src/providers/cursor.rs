@@ -17,7 +17,7 @@
 //! - Global macOS/Linux: `~/.cursor/cli-config.json`
 //! - Global Windows: `%USERPROFILE%\.cursor\cli-config.json`
 //! - Project: `.cursor/cli.json` (permissions only)
-//! - `CURSOR_CONFIG_DIR` relocates Cursor state. MACO pairs it with an isolated
+//! - `CURSOR_CONFIG_DIR` relocates Cursor state. MARS pairs it with an isolated
 //!   managed `HOME` and the documented file credential store; it never imports
 //!   an ambient editor or CLI home.
 //!
@@ -37,7 +37,7 @@
 //!
 //! macOS Keychain service names `cursor-access-token`,
 //! `cursor-refresh-token`, and `cursor-api-key` are [verified-docs]. Default
-//! Linux/Windows persist remains [unknown]. MACO therefore selects managed
+//! Linux/Windows persist remains [unknown]. MARS therefore selects managed
 //! accounts only through an explicit launch environment and never mutates the
 //! ambient Cursor account.
 //!

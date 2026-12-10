@@ -86,7 +86,7 @@ skip = [
     { name = "cpufeatures", version = "=0.2.17", reason = "sha2/argon2/dbus-secret-service on digest 0.10; poly1305/chacha20 on cpufeatures 0.3." },
     { name = "inout", version = "=0.1.4", reason = "cipher 0.4 inout for dbus-secret-service; cipher 0.5 inout 0.2 for chacha20poly1305." },
     { name = "rand_core", version = "=0.6.4", reason = "password-hash/argon2 salt API; crypto-common 0.2 uses rand_core 0.10." },
-    # Three getrandom majors: CAM+argon2 (0.2), MACO libgit2/cc/boon builds (0.3), chacha20/tempfile (0.4).
+    # Three getrandom majors: CAM+argon2 (0.2), MARS libgit2/cc/boon builds (0.3), chacha20/tempfile (0.4).
     { name = "getrandom", version = "=0.2.17", reason = "coding-agent-manager lists getrandom 0.2; argon2 password-hash uses rand_core 0.6." },
     { name = "getrandom", version = "=0.4.3", reason = "crypto-common 0.2 for chacha20poly1305 and tempfile 3.27 dev/runtime paths." },
     { name = "r-efi", version = "=5.3.0", reason = "Target getrandom 0.3.4 in libgit2-sys/cc/aws-lc-sys build graph." },
@@ -97,7 +97,7 @@ skip-tree = [
 ]
 
 # The depth-zero syn 2 entry above is the sole scoped duplicate bridge; keep
-# `skip` entries version-exact. getrandom 0.3.4 remains the shared MACO build
+# `skip` entries version-exact. getrandom 0.3.4 remains the shared MARS build
 # path (git2/libgit2-sys, criterion/alloca, boon/ahash); 0.2 and 0.4 skips
 # cover CAM argon2/chacha20 and tempfile branches without a global allow.
 

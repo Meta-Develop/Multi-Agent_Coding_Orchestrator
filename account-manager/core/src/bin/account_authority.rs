@@ -147,7 +147,7 @@ mod relay {
     use super::*;
 
     #[cfg(target_os = "linux")]
-    const APPROVED_LAUNCHER: &str = "/usr/local/libexec/maco-account-authority";
+    const APPROVED_LAUNCHER: &str = "/usr/local/libexec/mars-account-authority";
 
     struct Binding {
         socket: PathBuf,
@@ -815,11 +815,11 @@ mod relay {
         fn args() -> Vec<String> {
             [
                 "--socket-path",
-                "/run/user/1000/maco/account-authority.sock",
+                "/run/user/1000/mars/account-authority.sock",
                 "--expected-uid",
                 "1000",
                 "--expected-helper",
-                "/opt/maco/package/bin/account-authority",
+                "/opt/mars/package/bin/account-authority",
                 "--helper-elf-sha256",
                 &"a".repeat(64),
                 "--source-manifest-sha256",

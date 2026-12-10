@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
-pub const OBJECTIVE_PROFILE_OVERRIDE_FILE: &str = "maco-objective-profiles.json";
-pub const DEFAULT_OBJECTIVE_PROFILE_ID: &str = "maco-default-objective-v2";
+pub const OBJECTIVE_PROFILE_OVERRIDE_FILE: &str = "mars-objective-profiles.json";
+pub const DEFAULT_OBJECTIVE_PROFILE_ID: &str = "mars-default-objective-v2";
 pub const DEFAULT_OBJECTIVE_PROFILE_VERSION: u32 = 2;
 pub const HELD_OUT_WEIGHT_PERCENT: u32 = 50;
 pub const BREADTH_WEIGHT_PERCENT: u32 = 25;
@@ -645,7 +645,7 @@ mod tests {
         let second = profile.content_hash().expect("hash");
         assert_eq!(first, second);
         assert_eq!(first.len(), 64);
-        assert_eq!(profile.id, "maco-default-objective-v2");
+        assert_eq!(profile.id, "mars-default-objective-v2");
         assert_eq!(profile.version, 2);
         assert_eq!(
             profile.switch_costs,
@@ -668,7 +668,7 @@ mod tests {
         decoded.validate().expect("round-tripped binding");
         assert_eq!(
             first,
-            "82e6de7f5e27768fdad19b5dfa70d70ed1fb9d041262678e3174d5373330b4f9"
+            "02ee2debc0a4ee33f401dab2ec74081340653fa488f2aaf351e0a7b3196b50cb"
         );
         assert_eq!(
             profile.quality_operations_balance,

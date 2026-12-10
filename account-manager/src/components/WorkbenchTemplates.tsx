@@ -13,7 +13,7 @@ export default function WorkbenchTemplates() {
       <p className="text-sm text-ink-muted">
         Templates are recipes, separate from run instances. Prepare one in
         Sessions, choose the existing repository route and issue or scoped goal,
-        then deliberately Start session. MACO retains planning, assigned paths
+        then deliberately Start session. MARS retains planning, assigned paths
         and acceptance. The Orca workspace selected below does not select a
         Sessions repository.
       </p>

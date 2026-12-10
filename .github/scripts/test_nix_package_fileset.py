@@ -19,7 +19,7 @@ def evaluate(nix: str, source: Path) -> subprocess.CompletedProcess[str]:
             "--no-update-lock-file",
             "--no-write-lock-file",
             "--raw",
-            f"path:{source}#packages.x86_64-linux.maco.drvPath",
+            f"path:{source}#packages.x86_64-linux.mars.drvPath",
         ],
         capture_output=True,
         text=True,
@@ -39,7 +39,7 @@ def check_fileset(root: Path) -> None:
         check=True,
     ).stdout.split(b"\0")
     original_lock = (root / "flake.lock").read_bytes()
-    with tempfile.TemporaryDirectory(prefix="maco-nix-fileset-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="mars-nix-fileset-") as temporary:
         source = Path(temporary) / "source"
         source.mkdir()
         # Copy only repository inputs, without Git metadata, caches or build outputs.

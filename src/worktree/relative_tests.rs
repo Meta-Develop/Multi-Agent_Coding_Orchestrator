@@ -16,7 +16,7 @@ impl RelativeFixture {
         WorktreeManager::init_repository(&repo_path, "main")?;
         let repo = crate::git_repository::open(&repo_path)?;
         commit_readme(&repo)?;
-        let root = repo_path.join(".maco/worktrees/作業/ワークツリー spaces");
+        let root = repo_path.join(".mars/worktrees/作業/ワークツリー spaces");
         let manager = WorktreeManager::new(&repo_path).with_relative_paths(true);
         Ok(Self {
             _temp: temp,

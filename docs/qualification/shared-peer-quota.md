@@ -1,6 +1,6 @@
 # Shared account allowance admission
 
-Opt in with `maco supervise run PLAN --shared-account-trust FILE` alongside
+Opt in with `mars supervise run PLAN --shared-account-trust FILE` alongside
 the normal supervise options. The same flag works with `--from-goal FILE` and
 explicit `--literal-goal TEXT`. Bare instruction rewriting treats this flag as
 literal goal text; use the explicit supervise command to install trust.
@@ -28,7 +28,7 @@ run evidence by this loader.
   "timeout_millis": 1000,
   "transport": {
     "kind": "coordinator_local",
-    "directory": "/srv/maco-private/quota-authority"
+    "directory": "/srv/mars-private/quota-authority"
   },
   "routes": [
     { "runtime": "codex", "account_id": 23, "dispatch_units": 5 },
@@ -60,7 +60,7 @@ Replace only `transport` in the example above with:
 ```json
 {
   "kind": "ssh",
-  "registry": "/srv/maco-private/peers/registry.json",
+  "registry": "/srv/mars-private/peers/registry.json",
   "owner_id": "operator-owner",
   "peer_id": "quota-authority-peer",
   "expected_generation": 4,
@@ -68,9 +68,9 @@ Replace only `transport` in the example above with:
   "host": "authority.example.invalid",
   "user": "quota-host-11",
   "port": 22,
-  "remote_root": "/srv/maco-private/quota-authority",
-  "helper_path": "/usr/local/libexec/maco-quota-host-11",
-  "identity_file": "/srv/maco-private/ssh/quota-host-11",
+  "remote_root": "/srv/mars-private/quota-authority",
+  "helper_path": "/usr/local/libexec/mars-quota-host-11",
+  "identity_file": "/srv/mars-private/ssh/quota-host-11",
   "ssh_binary": "/usr/bin/ssh"
 }
 ```

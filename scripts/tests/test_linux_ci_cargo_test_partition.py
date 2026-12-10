@@ -32,7 +32,6 @@ def sample_package() -> dict:
         "targets": [
             {"kind": ["custom-build"], "name": "build-script-build"},
             {"kind": ["lib"], "name": "multi_agent_runtime_system"},
-            {"kind": ["bin"], "name": "maco"},
             {"kind": ["bin"], "name": "mars"},
             {"kind": ["bin"], "name": "multi-agent-runtime-system"},
             {"kind": ["test"], "name": "merge_cli"},
@@ -51,7 +50,6 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
             partition.partition_argv(targets, "non-lib"),
             [
                 "--bench", "coordination",
-                "--bin", "maco",
                 "--bin", "mars",
                 "--bin", "multi-agent-runtime-system",
                 "--test", "merge_cli",
@@ -213,8 +211,8 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
     def test_duplicate_metadata_target_key_fails_closed(self) -> None:
         package = {
             "targets": [
-                {"kind": ["bin"], "name": "maco"},
-                {"kind": ["bin"], "name": "maco"},
+                {"kind": ["bin"], "name": "mars"},
+                {"kind": ["bin"], "name": "mars"},
             ]
         }
         with self.assertRaises(ValueError):
@@ -222,7 +220,7 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
 
     def test_duplicate_partition_argv_key_fails_closed(self) -> None:
         with self.assertRaises(ValueError):
-            partition.argv_to_keys(["--bin", "maco", "--bin", "maco"])
+            partition.argv_to_keys(["--bin", "mars", "--bin", "mars"])
 
     def test_unsupported_partition_flag_fails_closed(self) -> None:
         with self.assertRaises(ValueError):
@@ -235,7 +233,7 @@ class LinuxCiCargoTestPartitionTests(unittest.TestCase):
     def test_missing_lib_target_fails(self) -> None:
         package = {
             "targets": [
-                {"kind": ["bin"], "name": "maco"},
+                {"kind": ["bin"], "name": "mars"},
             ]
         }
         targets = partition.collect_testable_targets(package)

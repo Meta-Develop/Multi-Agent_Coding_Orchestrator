@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Owner-only, one-request JSON adapter for persistent MACO user services.
+"""Owner-only, one-request JSON adapter for persistent MARS user services.
 
 No listener, shell, credential access, runtime selection, or publication API.
 See docs/WORKBENCH_SESSIONS.md for the protocol and trust boundary.
@@ -144,8 +144,8 @@ def identity(path, executable=False):
                 and info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
                 "unsafe_file", "Trusted input must be an owner-controlled regular file.")
         if executable:
-            require(path.name in ("mars", "maco") and info.st_mode & 0o111,
-                    "unsafe_executable", "Select an installed executable named mars or maco.")
+            require(path.name == "mars" and info.st_mode & 0o111,
+                    "unsafe_executable", "Select an installed executable named mars.")
         h = hashlib.sha256()
         while True:
             block = os.read(fd, MAX_BYTES)
@@ -499,33 +499,33 @@ class Actions:
     def native(self, argv, allow_failure=False, mutation=False):
         invoke = self.s.action_mutate if mutation else self.s.action_invoke
         options = {"timeout": 120 + 600 * len(self.s.validation_commands)} if mutation else {}
-        command = [self.s.args.maco] + argv + ["--repo", self.s.args.repo, "--json"]
+        command = [self.s.args.mars] + argv + ["--repo", self.s.args.repo, "--json"]
         if argv[:2] in (["merge", "preview"], ["merge", "apply"], ["supervise", "plan"]):
             code, raw = self.s.native_command(command, mutation=mutation, **options)
         else:
             code, raw = invoke(command, **options)
         require(code == 0 or allow_failure, "native_unavailable",
-                "Native MACO query failed; authenticated evidence is unavailable.")
+                "Native MARS query failed; authenticated evidence is unavailable.")
         try:
             value = self.s.action_decode(raw)
         except (ValueError, Refusal):
-            raise Refusal("native_unavailable", "Native MACO returned no usable JSON evidence.")
+            raise Refusal("native_unavailable", "Native MARS returned no usable JSON evidence.")
         return code, value
 
     def support(self, steering=False):
-        # Older MACO treats unknown top-level words as a goal. Probe only --help
+        # Older MARS treats unknown top-level words as a goal. Probe only --help
         # before ever issuing a newer command; never fall through to intake.
-        code, help_text = self.s.action_invoke([self.s.args.maco, "--help"])
+        code, help_text = self.s.action_invoke([self.s.args.mars, "--help"])
         commands = set(re.findall(r"^  ([a-z][a-z-]+)\s", help_text, re.MULTILINE))
         required = {"steer", "agents"} if steering else {"merge", "supervise"}
         require(code == 0 and required <= commands, "native_unsupported",
-                "Installed MACO does not advertise the required native commands.")
+                "Installed MARS does not advertise the required native commands.")
         if not steering:
-            code, help_text = self.s.action_invoke([self.s.args.maco, "merge", "apply", "--help"])
+            code, help_text = self.s.action_invoke([self.s.args.mars, "merge", "apply", "--help"])
             require(code == 0 and all(flag in help_text for flag in (
                 "--reviewed-watermark", "--require-validation", "--block-megafiles",
                 "--local-git-timeout-seconds", "--validation-command")), "native_unsupported",
-                "Installed MACO lacks the reviewed-preview merge contract.")
+                "Installed MARS lacks the reviewed-preview merge contract.")
 
     def status(self, run):
         _, report = self.native(["supervise", "status", self.s.native_run_id(run)])
@@ -646,7 +646,7 @@ class Actions:
         argv = ["merge", operation, assignment, "--require-validation", "--block-megafiles",
                 "--local-git-timeout-seconds", "10"]
         argv += ["--claim=" + path for path in scope]
-        # Commands originate only in the pinned owner policy. MACO binds them
+        # Commands originate only in the pinned owner policy. MARS binds them
         # into review intent and executes them on its isolated merged snapshot.
         argv += ["--validation-command=" + command for command in self.s.validation_commands]
         return argv
@@ -768,7 +768,7 @@ class Actions:
         source = self.source(run, record["assignment_id"])
         require(source == record["source"] and source["eligible"], "changed_evidence",
                 "Authenticated source review or validation evidence changed.")
-        # Native MACO recaptures candidate/primary under its mutation gates and
+        # Native MARS recaptures candidate/primary under its mutation gates and
         # checks this exact watermark before applying; never generate a fresh
         # watermark during apply or let the caller replace it.
         name = preview_id + ".json"
@@ -907,10 +907,10 @@ class Actions:
         require(expected == run.get("snapshot", {}).get("correction_target"),
                 "stale_correction_target", "Correction snapshot changed; refresh status.")
         observation = self.s.record_observation(run, self.s.unit(run["attempts"][-1]), persist=False)
-        maco = self.s.maco_status(native_id)
+        mars = self.s.mars_status(native_id)
         processes = {}
-        correction = self.s.correction_targets(run, observation, maco, processes)
-        fingerprint = self.s.correction_binding(run, maco, correction)["snapshot_generation"]
+        correction = self.s.correction_targets(run, observation, mars, processes)
+        fingerprint = self.s.correction_binding(run, mars, correction)["snapshot_generation"]
         require(fingerprint == run["attempts"][-1].get("operator_evidence_fingerprint"),
                 "stale_correction_target", "Native attempt or target changed; refresh status.")
         targets = [row for row in correction["assignments"] if row["assignment_id"] == assignment]
@@ -964,9 +964,9 @@ class Inbox:
             raise Refusal("ci_read_unavailable", "GitHub returned invalid observation evidence.") from None
 
     def scan(self):
-        code, help_text = self.s.action_invoke([self.s.args.maco, "--help"])
+        code, help_text = self.s.action_invoke([self.s.args.mars, "--help"])
         require(code == 0 and re.search(r"^  inbox\s", help_text, re.MULTILINE),
-                "native_unsupported", "Installed MACO does not advertise Inbox.")
+                "native_unsupported", "Installed MARS does not advertise Inbox.")
         _, report = self.a.native(["inbox", "scan", "--github", "--permission", "github_read"])
         # InboxScanReport intentionally redacts the local root to public_repo_path()
         # (src/inbox/part2.rs). The invocation still uses the exact verified root;
@@ -1117,7 +1117,7 @@ class Inbox:
                 "ci_unknown_observation", "Observation is absent or belongs to another workspace.")
         observation, owner = bound["observation"], bound["owner"]
         # A deterministic corrective goal uses no provider text, URLs or commands.
-        text = ("Revise the failed CI candidate through normal MACO admission and review. "
+        text = ("Revise the failed CI candidate through normal MARS admission and review. "
                 "Do not modify remote PRs or publish. Repository " + observation["repository"]
                 + "; PR " + str(observation["pr"]) + "; head " + observation["head_sha"]
                 + "; failed checks " + canonical(observation["checks"])
@@ -1263,7 +1263,7 @@ def issue_lookup(repository, number):
     try:
         connection.request("GET", "/repos/" + repository + "/issues/" + str(number), headers={
             "Accept": "application/vnd.github.raw+json", "Accept-Encoding": "identity",
-            "User-Agent": "MACO-workbench-issue-reader", "X-GitHub-Api-Version": "2022-11-28"})
+            "User-Agent": "MARS-workbench-issue-reader", "X-GitHub-Api-Version": "2022-11-28"})
         remaining()
         response = connection.getresponse()
         try:
@@ -1575,7 +1575,7 @@ class Questions:
                 "native_agent_questions_available": False, "questions": [{
                     "question_id": question_id, "kind": "planning_clarification",
                     "native_run_id": evidence["native_run_id"], "observations": evidence["observations"],
-                    "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MACO will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate."}]}
+                    "prompt": "Confirm a bounded task using 1 to 16 exact tracked repository files and an existing test/verification target among those paths. MARS will author a plan and evaluate a new attempt through normal admission; this does not approve or override a gate."}]}
 
     def validate_answer(self, answer):
         self.require(isinstance(answer, dict) and set(answer) in ({
@@ -1589,7 +1589,7 @@ class Questions:
         # These are filenames, never a command/argv/program supplied by the user.
         for path in paths:
             self.require(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,1023}", path)
-                         and all(p not in ("", ".", "..", ".git", ".maco") for p in path.split("/")),
+                         and all(p not in ("", ".", "..", ".git", ".mars") for p in path.split("/")),
                          "invalid_answer", "Use canonical repository-relative file paths.")
         self.require(isinstance(target, str) and target in paths, "invalid_answer",
                      "verification_target must be one of the confirmed tracked files.")
@@ -1632,10 +1632,10 @@ class Questions:
         # Never probe a bare unknown command: old binaries route it as a goal.
         for argv, words in ((["--help"], ("supervise",)),
                             (["supervise", "--help"], ("plan", "run", "status"))):
-            code, raw = self.s.action_invoke([self.s.args.maco, *argv])
+            code, raw = self.s.action_invoke([self.s.args.mars, *argv])
             commands = set(re.findall(r"^  ([a-z][a-z-]+)\s", raw, re.MULTILINE))
             self.require(code == 0 and set(words) <= commands, "native_unsupported",
-                         "Installed MACO lacks the native planning contract.")
+                         "Installed MARS lacks the native planning contract.")
 
     def result(self, run, record, observation=None):
         if self.s.attempt_number(run) == record["answer_attempt"]:
@@ -1653,7 +1653,7 @@ class Questions:
             result = self.s.enrich(result)
         return dict(result, question_id=question_id, kind="planning_clarification",
                     answer_recorded=True, outcome="new_attempt_observation",
-                    admission="native_maco_gates_no_acceptance_inferred")
+                    admission="native_mars_gates_no_acceptance_inferred")
 
     def answer(self, request, run):
         self.require(not set(request) - {"version", "command", "run_id", "question_id", "request_id", "answer"},
@@ -1688,7 +1688,7 @@ class Questions:
         self.require(isinstance(plan, dict), "planning_unavailable", "Native planner returned no authored plan.")
         self.validate_plan(plan, answer)
         # The service runs exactly this authored document, never an edited plan
-        # or a second decomposition of the goal. MACO selects all models.
+        # or a second decomposition of the goal. MARS selects all models.
         name = native_id + ".plan.json"
         self.s.store.write(name, plan)
         self.require(self.evidence(run) == record["evidence"] and self.tracked(answer["paths"]) == tracked,
@@ -1707,9 +1707,9 @@ class Questions:
     def author_plan(self, answer, native_id, goal):
         if "check" not in answer:
             return self.native(["supervise", "plan", "--from-goal", goal])[1]
-        code, help_text = self.s.action_invoke([self.s.args.maco, "supervise", "plan", "--help"])
+        code, help_text = self.s.action_invoke([self.s.args.mars, "supervise", "plan", "--help"])
         self.require(code == 0 and "bounded_code_change" in help_text, "native_unsupported",
-                     "Installed MACO lacks bounded_code_change planning and candidate checks; upgrade native MACO.")
+                     "Installed MARS lacks bounded_code_change planning and candidate checks; upgrade native MARS.")
         name = native_id + ".scope-request.json"
         self.s.store.write(name, {"kind": "bounded_code_change", "version": 1,
                                  **{k: answer[k] for k in ("paths", "verification_target", "task")},
@@ -1720,7 +1720,7 @@ class Questions:
             error = plan.get("error", "") if isinstance(plan, dict) else ""
             error = error if isinstance(error, str) else ""
             self.require("unsupported on this host" not in error, "native_check_unsupported",
-                         "Native MACO cannot acquire bounded check identity on this host; no service submitted.")
+                         "Native MARS cannot acquire bounded check identity on this host; no service submitted.")
             self.require(False, "planning_check_unavailable",
                          "Native bounded planning refused the scope, base, or trusted check. Inspect the native plan diagnostic; no service submitted.")
         return plan
@@ -1867,7 +1867,7 @@ class Questions:
         # Match RequestedPreclaimDirective / RequestedPreclaimVerificationContract
         # in scheduler/preclaim.rs. Hash raw UTF-8 tasks, not canonical JSON.
         notes = assignment.get("notes")
-        prefix = "maco-preclaim-v1:"
+        prefix = "mars-preclaim-v1:"
         directive = None
         if isinstance(notes, str) and notes.strip().startswith(prefix) and notes.count(prefix) == 1:
             try:
@@ -1930,7 +1930,7 @@ class Service:
                     "invalid_config", "Inbox project root must be an exact registered Windows drive path.")
         self.binding = {"version": VERSION, "uid": os.getuid(),
                         "repository": None,
-                        "maco": identity(args.maco, executable=True),
+                        "mars": identity(args.mars, executable=True),
                         "machine_config": identity(args.machine_global_config),
                         "runtime_root_id": args.machine_global_runtime_root_id}
         if args.inbox_project_root is not None:
@@ -1945,9 +1945,9 @@ class Service:
         repo = Path(args.repo)
         require(state != repo and repo not in state.parents, "unsafe_state",
                 "State directory must be outside the target worktree.")
-        for trusted in (args.maco, args.machine_global_config):
+        for trusted in (args.mars, args.machine_global_config):
             require(Path(trusted) != repo and repo not in Path(trusted).parents,
-                    "unsafe_file", "Installed MACO and reviewed config must be outside the target worktree.")
+                    "unsafe_file", "Installed MARS and reviewed config must be outside the target worktree.")
         self.validation_commands = []
         if args.validation_policy is not None:
             policy_path = safe_path(args.validation_policy)
@@ -2329,7 +2329,7 @@ class Service:
         self.preflight()
         run = {"run_id": run_id, "kind": payload["kind"], "fingerprint": fingerprint, "attempts": []}
         if payload["kind"] == "review":
-            source = self.maco_status(payload["source_run_id"])
+            source = self.mars_status(payload["source_run_id"])
             runtime = source.get("runtime")
             require(source.get("lifecycle") == "finalized" and isinstance(runtime, str)
                     and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime) and runtime != "fake",
@@ -2345,7 +2345,7 @@ class Service:
                     raise Refusal(error.code, error.message) from None
                 run["issue_snapshot"] = issue
                 text = (payload["scope"]["task"] if "scope" in payload else ISSUES.goal(issue)
-                        + "\nRespect protected branches and normal MACO admission and review gates.")
+                        + "\nRespect protected branches and normal MARS admission and review gates.")
             else:
                 # Literal native verification is bound to the exact UTF-8 goal.
                 text = payload["task"]
@@ -2374,7 +2374,7 @@ class Service:
     def native_command(self, argv, timeout=30, mutation=False):
         try:
             self.preflight()
-            unit = "maco-workbench-command-" + uuid.uuid4().hex + ".scope"
+            unit = "mars-workbench-command-" + uuid.uuid4().hex + ".scope"
             command = [SYSTEMD_RUN, "--user", "--scope", "--quiet", "--expand-environment=no", "--unit=" + unit,
                        "--property=Delegate=yes", "--property=RuntimeMaxSec=" + str(timeout) + "s",
                        "--", *argv]
@@ -2422,8 +2422,8 @@ class Service:
 
     def submit(self, run, argv, native_run_id=None):
         number = self.attempt_number(run) + 1
-        attempt = {"unit": "maco-workbench-" + run["run_id"][3:] + "-" + str(number) + ".service",
-                   "description": "MACO workbench " + uuid.uuid4().hex,
+        attempt = {"unit": "mars-workbench-" + run["run_id"][3:] + "-" + str(number) + ".service",
+                   "description": "MARS workbench " + uuid.uuid4().hex,
                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                    "invocation_id": None, "phase": "dispatch_uncertain", "stop_confirmed": False}
         if native_run_id is not None:
@@ -2448,7 +2448,7 @@ class Service:
                 "--property=Restart=no", "--property=KillMode=control-group",
                 "--property=TimeoutStopSec=30s", "--property=StandardInput=null",
                 "--property=StandardOutput=null", "--property=StandardError=null",
-                "--working-directory=" + self.args.repo, "--", self.args.maco] + argv
+                "--working-directory=" + self.args.repo, "--", self.args.mars] + argv
         try:
             code, _ = invoke(argv, timeout=45)
             attempt["submission_exit_code"] = code
@@ -2485,9 +2485,9 @@ class Service:
         attempt["invocation_id"] = invocation
         return props
 
-    def maco_status(self, run_id):
+    def mars_status(self, run_id):
         try:
-            code, raw = invoke([self.args.maco, "supervise", "status", run_id, "--repo", self.args.repo, "--json"])
+            code, raw = invoke([self.args.mars, "supervise", "status", run_id, "--repo", self.args.repo, "--json"])
         except Refusal as error:
             return {"available": False, "error": error.code}
         if code:
@@ -2495,11 +2495,11 @@ class Service:
         try:
             report = decode(raw)
             require(isinstance(report, dict) and report.get("run_id") == run_id,
-                    "invalid_status", "MACO status identity mismatch.")
+                    "invalid_status", "MARS status identity mismatch.")
             final = report.get("final_report")
             lifecycle = report.get("lifecycle")
             require(lifecycle in ("active", "interrupted", "uncertain", "resumable", "finalized"),
-                    "invalid_status", "Invalid MACO lifecycle.")
+                    "invalid_status", "Invalid MARS lifecycle.")
             runtime = final.get("runtime") if isinstance(final, dict) else None
             if not isinstance(runtime, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", runtime):
                 runtime = None
@@ -2529,18 +2529,18 @@ class Service:
                     "source_report_success": success if type(success) is bool else None,
                     "runtime": runtime}
         except (ValueError, Refusal, RecursionError, TypeError, KeyError, AttributeError):
-            return {"available": False, "error": "invalid_maco_status"}
+            return {"available": False, "error": "invalid_mars_status"}
 
-    def correction_binding(self, run, maco, correction):
+    def correction_binding(self, run, mars, correction):
         binding = {"run_id": run["run_id"], "native_run_id": self.native_run_id(run),
                    "attempt": self.attempt_number(run),
                    "issue_sha256": run.get("issue_snapshot", {}).get("sha256")}
         return dict(binding, snapshot_generation="sg-" + digest({
-            **binding, "maco": maco, "correction": correction}))
+            **binding, "mars": mars, "correction": correction}))
 
-    def correction_targets(self, run, observation, maco, processes=None):
+    def correction_targets(self, run, observation, mars, processes=None):
         unavailable = {"available": False, "reason": "no_verified_live_native_target", "assignments": []}
-        if observation.get("state") != "running" or maco.get("available") is not True or maco.get("lifecycle") != "active":
+        if observation.get("state") != "running" or mars.get("available") is not True or mars.get("lifecycle") != "active":
             return unavailable
         try:
             actions = ACTIONS.Actions(self)
@@ -2604,8 +2604,8 @@ class Service:
             result["submission_exit_code"] = attempt["submission_exit_code"]
         if result["state"] == "unknown":
             result["reason"] = "dispatch_unconfirmed_or_unit_lost_no_automatic_relaunch"
-        result.update(observed_at=None, maco_observed_at=None,
-                      maco={"available": False, "error": "not_queried"})
+        result.update(observed_at=None, mars_observed_at=None,
+                      mars={"available": False, "error": "not_queried"})
         return result
 
     def observe(self, run):
@@ -2653,10 +2653,10 @@ class Service:
             result["submission_exit_code"] = attempt["submission_exit_code"]
         if result["state"] == "unknown":
             result["reason"] = "dispatch_unconfirmed_or_unit_lost_no_automatic_relaunch"
-        result.update(observed_at=time.time(), maco_observed_at=None, freshness="refreshed",
-                      maco={"available": False, "error": "not_queried"})
+        result.update(observed_at=time.time(), mars_observed_at=None, freshness="refreshed",
+                      mars={"available": False, "error": "not_queried"})
         run["snapshot"] = dict(result)
-        # Persist real terminal/stop facts before optional MACO work can time out,
+        # Persist real terminal/stop facts before optional MARS work can time out,
         # fail, or be interrupted after the manager garbage-collects the unit.
         if persist:
             self.persist_result(result, "execution")
@@ -2685,9 +2685,9 @@ class Service:
         run_id, revision = result["run_id"], self.revision
         # No run, launch, or registry lock is held during optional native work.
         run = self.db["runs"][run_id]
-        maco = self.maco_status(self.native_run_id(run))
-        correction = self.correction_targets(run, result, maco)
-        binding = self.correction_binding(run, maco, correction)
+        mars = self.mars_status(self.native_run_id(run))
+        correction = self.correction_targets(run, result, mars)
+        binding = self.correction_binding(run, mars, correction)
         evidence_fingerprint = binding["snapshot_generation"]
         # A generation identifies this published observation, even when the
         # native facts are unchanged. Keep their separate digest owner-private
@@ -2706,7 +2706,7 @@ class Service:
                     # Return its facts without publishing stale enrichment.
                     return dict(run["snapshot"], freshness="saved_snapshot",
                                 enrichment_discarded="observation_changed")
-                result.update(maco=maco, maco_observed_at=observed_at,
+                result.update(mars=mars, mars_observed_at=observed_at,
                               correction=correction, correction_target=binding,
                               snapshot_generation=binding["snapshot_generation"])
                 run["attempts"][-1]["operator_evidence_fingerprint"] = evidence_fingerprint
@@ -2729,9 +2729,9 @@ class Service:
             return self.observe(run)
         status = self.observe(run)
         # This query is required admission evidence, not optional enrichment.
-        source = self.maco_status(self.native_run_id(run)) if status["terminal"] else {}
+        source = self.mars_status(self.native_run_id(run)) if status["terminal"] else {}
         require(status["terminal"] and source.get("lifecycle") == "resumable",
-                "retry_unavailable", "Only terminal runs with a MACO resumable finalization checkpoint can retry.")
+                "retry_unavailable", "Only terminal runs with a MARS resumable finalization checkpoint can retry.")
         self.preflight()
         self.remember(key, fingerprint, run["run_id"])
         return self.submit(run, ["supervise", "resume", self.native_run_id(run), "--repo", self.args.repo, "--json"], native_run_id=self.native_run_id(run))
@@ -2739,7 +2739,7 @@ class Service:
 
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
-    for name in ("repo", "github-repo", "maco", "state-dir", "machine-global-config", "machine-global-runtime-root-id"):
+    for name in ("repo", "github-repo", "mars", "state-dir", "machine-global-config", "machine-global-runtime-root-id"):
         result.add_argument("--" + name, required=True)
     result.add_argument("--validation-policy", help="Owner-controlled JSON policy outside the worktree containing known validation commands")
     result.add_argument("--inbox-project-root", help="Exact registered Windows Inbox root explicitly mapped by the operator to --repo; pinned in the service identity")

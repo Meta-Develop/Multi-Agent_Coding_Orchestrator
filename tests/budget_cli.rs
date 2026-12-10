@@ -516,7 +516,7 @@ fn create_committed_repo(root: &Path) -> Result<PathBuf> {
         );
     }
     fs::create_dir(repo.join("src")).context("create fixture source directory")?;
-    fs::write(repo.join(".gitignore"), ".maco/\n")?;
+    fs::write(repo.join(".gitignore"), ".mars/\n")?;
     fs::write(repo.join("README.md"), "# Budget CLI fixture\n")?;
     fs::write(repo.join("src/lib.rs"), "pub fn ok() -> bool { true }\n")?;
     commit_all(&Repository::open(&repo)?, "initial budget CLI fixture")?;
@@ -526,14 +526,14 @@ fn create_committed_repo(root: &Path) -> Result<PathBuf> {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index()?;
     index.add_all(["*"], git2::IndexAddOption::DEFAULT, None)?;
     index.write()?;
     let tree_id = index.write_tree()?;
     let tree = repo.find_tree(tree_id)?;
-    let signature = Signature::now("maco test", "maco-test@example.invalid")?;
+    let signature = Signature::now("mars test", "mars-test@example.invalid")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

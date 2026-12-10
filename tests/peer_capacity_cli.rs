@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const BIN: &str = env!("CARGO_BIN_EXE_maco");
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
 
 fn run(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(BIN)
@@ -53,7 +53,7 @@ fn captured_healthy_contract_is_evaluated_without_repository_or_mutation() {
         report["advertisement"]["free_disk_bytes"],
         100_000_000_000u64
     );
-    assert_eq!(report["maco_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(report["mars_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["dispatch"]["decision"], "admissible");
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
@@ -157,7 +157,7 @@ fn bounded_closed_serde_and_remote_route_refusals_never_fall_back() {
         "expected_generation":1,
         "host_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINdamAGCsQq31Uv+08lkBzoO4XLz2qYjJa8CGmj3B1Ea",
         "ssh_binary":"/nonexistent/ssh", "identity_file":"/nonexistent/identity",
-        "remote_maco_path":"/usr/bin/maco", "expected_host_name":"fixture",
+        "remote_mars_path":"/usr/bin/mars", "expected_host_name":"fixture",
         "remote_evidence_file":null, "remote_disk_path":"/"
     });
     fs::write(

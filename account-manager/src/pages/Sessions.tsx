@@ -448,7 +448,7 @@ function SessionsPage({
             !sameSessionBinding(pendingBinding(), binding)
           )
             throw new Error('pending request changed')
-          localStorage.removeItem('maco.sessions.v1.pending')
+          localStorage.removeItem('mars.sessions.v1.pending')
           if (alive.current) {
             setPending(null)
             setPendingRoute(null)
@@ -567,7 +567,7 @@ function SessionsPage({
     <>
       <PageHeader
         title="Sessions"
-        description="Start and observe persistent MACO work on the operator workbench. Reconnect after closing this window; remote runs continue independently."
+        description="Start and observe persistent MARS work on the operator workbench. Reconnect after closing this window; remote runs continue independently."
       />
       <section className="panel mb-4 p-5" aria-label="Session connection">
         <label className="block text-sm">
@@ -672,7 +672,7 @@ function SessionsPage({
         )}
         <p className="mt-2 text-sm">
           Connecting may start the selected WSL distribution. The operator must
-          already have a compatible MACO and Linux prerequisites. Use project
+          already have a compatible MARS installation and Linux prerequisites. Use project
           setup below the route controls to preview and confirm an existing
           project. For recovery through the original route, connect its verified
           operator installation, repository, and state directory. Pending starts
@@ -682,7 +682,7 @@ function SessionsPage({
           Setup:{' '}
           <a
             className="underline"
-            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/account-manager/docs/SESSIONS.md"
+            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/account-manager/docs/SESSIONS.md"
             target="_blank"
             rel="noreferrer"
           >
@@ -691,7 +691,7 @@ function SessionsPage({
           ,{' '}
           <a
             className="underline"
-            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/docs/PACKAGING.md"
+            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/PACKAGING.md"
             target="_blank"
             rel="noreferrer"
           >
@@ -700,7 +700,7 @@ function SessionsPage({
           and{' '}
           <a
             className="underline"
-            href="https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/blob/main/docs/OPERATOR_QUICKSTART.md"
+            href="https://github.com/Meta-Develop/Multi-Agent_Runtime_System/blob/main/docs/OPERATOR_QUICKSTART.md"
             target="_blank"
             rel="noreferrer"
           >
@@ -793,7 +793,7 @@ function SessionsPage({
             <p className="text-sm">
               Original route:{' '}
               {pendingRoute.route.kind === 'ssh'
-                ? 'Remote SSH · maco-workbench'
+                ? 'Remote SSH · mars-workbench'
                 : `Local WSL · ${pendingRoute.route.distribution}`}
               . Reconnect this route to its original verified workbench.
             </p>
@@ -860,7 +860,7 @@ function SessionsPage({
               <p className="text-sm text-ink-muted">
                 {template?.description ?? 'Use the ordinary Sessions inputs.'} A
                 template is reusable; each deliberate Start session creates a
-                normal MACO run instance. The selected route owns the configured
+                normal MARS run instance. The selected route owns the configured
                 repository. Planning confirms assigned paths; candidate review
                 and acceptance remain in this run.
               </p>
@@ -1304,17 +1304,17 @@ function SessionsPage({
                   >
                     {new Date(chosen.observed_at * 1000).toLocaleString()}
                   </time>
-                  {chosen.maco_observed_at != null && (
+                  {chosen.mars_observed_at != null && (
                     <>
                       {' '}
-                      · MACO observed:{' '}
+                      · MARS observed:{' '}
                       <time
                         dateTime={new Date(
-                          chosen.maco_observed_at * 1000,
+                          chosen.mars_observed_at * 1000,
                         ).toISOString()}
                       >
                         {new Date(
-                          chosen.maco_observed_at * 1000,
+                          chosen.mars_observed_at * 1000,
                         ).toLocaleString()}
                       </time>
                     </>
@@ -1356,8 +1356,8 @@ function SessionsPage({
                 </p>
               )}
               {chosen.terminal &&
-                chosen.maco.final_report_exists !== true &&
-                !chosen.maco.resume_gate_denial && (
+                chosen.mars.final_report_exists !== true &&
+                !chosen.mars.resume_gate_denial && (
                   <p className="notice notice-warn mt-2">
                     Service ended without an authenticated final report.
                     Checkpoint denial reason is unavailable in this service
@@ -1395,21 +1395,21 @@ function SessionsPage({
                   </dd>
                 </div>
                 <div>
-                  <dt className="inline font-medium">MACO status: </dt>
+                  <dt className="inline font-medium">MARS status: </dt>
                   <dd className="inline">
-                    {chosen.maco.available
-                      ? (chosen.maco.lifecycle ?? 'available')
-                      : `unavailable${chosen.maco.command_exit_code != null ? ` (query exit ${chosen.maco.command_exit_code})` : ''}`}
+                    {chosen.mars.available
+                      ? (chosen.mars.lifecycle ?? 'available')
+                      : `unavailable${chosen.mars.command_exit_code != null ? ` (query exit ${chosen.mars.command_exit_code})` : ''}`}
                   </dd>
                 </div>
                 <div>
                   <dt className="inline font-medium">Source final report: </dt>
                   <dd className="inline">
-                    {chosen.maco.runtime === 'fake'
+                    {chosen.mars.runtime === 'fake'
                       ? 'Simulated — task success unavailable'
-                      : chosen.maco.source_report_success === true
+                      : chosen.mars.source_report_success === true
                         ? 'Success'
-                        : chosen.maco.source_report_success === false
+                        : chosen.mars.source_report_success === false
                           ? 'Failed'
                           : 'Unavailable'}{' '}
                     — source report only; follow-up cascade may differ.

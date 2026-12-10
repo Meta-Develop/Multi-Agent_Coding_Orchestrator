@@ -58,7 +58,7 @@ const childSource = `
 `;
 
 function socketPath() {
-  const name = `maco-cursor-entry-${process.pid}-${randomUUID()}`;
+  const name = `mars-cursor-entry-${process.pid}-${randomUUID()}`;
   return process.platform === "win32"
     ? `\\\\.\\pipe\\${name}`
     : path.join(os.tmpdir(), `${name}.sock`);
@@ -167,7 +167,7 @@ test("successful bootstrap preserves bridge, argv, RPC encoding and completion d
     assert.equal(result.signal, null);
     assert.equal(result.stderr, "");
     assert.deepEqual(result.reports, [{ phase: "success" }, { phase: "drained" }]);
-    assert.deepEqual(request, { id: "parent-1", method: "authorizeAction", payload: { counter: { $macoInt: "7" } } });
+    assert.deepEqual(request, { id: "parent-1", method: "authorizeAction", payload: { counter: { $marsInt: "7" } } });
   } finally {
     await close(server);
   }

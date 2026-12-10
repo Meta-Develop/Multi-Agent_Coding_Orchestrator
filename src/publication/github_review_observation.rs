@@ -802,7 +802,7 @@ mod tests {
     use serde_json::{json, Value};
     use std::collections::VecDeque;
 
-    const SELECTOR: &str = "github.com/meta-develop/maco";
+    const SELECTOR: &str = "github.com/meta-develop/mars";
     const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const UPDATED: &str = "2026-08-16T01:02:03Z";
@@ -867,8 +867,8 @@ mod tests {
     }
 
     fn rest_repository() -> Value {
-        json!({"node_id":"R_repo", "full_name":"meta-develop/maco",
-            "html_url":"https://github.com/meta-develop/maco"})
+        json!({"node_id":"R_repo", "full_name":"meta-develop/mars",
+            "html_url":"https://github.com/meta-develop/mars"})
     }
 
     #[test]
@@ -908,13 +908,13 @@ mod tests {
 
     fn rest_issue() -> Value {
         json!({"node_id":"I_issue", "number":89,
-            "html_url":"https://github.com/meta-develop/maco/issues/89",
+            "html_url":"https://github.com/meta-develop/mars/issues/89",
             "updated_at":UPDATED})
     }
 
     fn rest_comment(id: u64) -> Value {
         json!({"node_id":format!("IC_{id}"), "id":id,
-            "html_url":format!("https://github.com/meta-develop/maco/issues/89#issuecomment-{id}"),
+            "html_url":format!("https://github.com/meta-develop/mars/issues/89#issuecomment-{id}"),
             "body":"observed", "created_at":"2026-08-15T01:02:03Z",
             "user":{"node_id":"U_writer", "login":"writer", "type":"User"}})
     }
@@ -925,14 +925,14 @@ mod tests {
 
     fn graphql_comment(id: u64) -> Value {
         json!({"id":format!("RC_{id}"), "fullDatabaseId":id.to_string(),
-            "url":format!("https://github.com/meta-develop/maco/pull/90#discussion_r{id}"),
+            "url":format!("https://github.com/meta-develop/mars/pull/90#discussion_r{id}"),
             "body":"review evidence", "createdAt":"2026-08-15T01:02:03Z",
             "author":{"id":"U_reviewer", "login":"reviewer", "__typename":"User"}})
     }
 
     fn graphql_repository() -> Value {
-        json!({"id":"R_repo", "nameWithOwner":"meta-develop/maco",
-            "url":"https://github.com/meta-develop/maco"})
+        json!({"id":"R_repo", "nameWithOwner":"meta-develop/mars",
+            "url":"https://github.com/meta-develop/mars"})
     }
 
     fn graphql_pr_parent() -> Value {
@@ -983,7 +983,7 @@ mod tests {
                 "api",
                 "--method",
                 "GET",
-                "repos/meta-develop/maco/issues/89/comments?per_page=100&page=2",
+                "repos/meta-develop/mars/issues/89/comments?per_page=100&page=2",
             ]
             .map(str::to_string)
             .to_vec()
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(comments[0].url(), rest_url);
 
         let mut review = graphql_comment(202);
-        review["url"] = json!("https://github.com/Meta-Develop/MaCo/pull/90#discussion_r202");
+        review["url"] = json!("https://github.com/Meta-Develop/Mars/pull/90#discussion_r202");
         let comment: GraphqlReviewComment =
             serde_json::from_value(review.clone()).expect("review comment");
         assert!(super::graphql_comment(&pr(), comment).is_ok());
@@ -1066,10 +1066,10 @@ mod tests {
         }
         for invalid in [
             "https://github.com/Meta-Develop/Foreign/pull/90#discussion_r202",
-            "https://github.com/Meta-Develop/MaCo/pull/91#discussion_r202",
-            "https://github.com/Meta-Develop/MaCo/issues/90#discussion_r202",
-            "https://github.com/Meta-Develop/MaCo/pull/90#issuecomment-202",
-            "https://github.com/Meta-Develop/MaCo/pull/90#discussion_r203",
+            "https://github.com/Meta-Develop/Mars/pull/91#discussion_r202",
+            "https://github.com/Meta-Develop/Mars/issues/90#discussion_r202",
+            "https://github.com/Meta-Develop/Mars/pull/90#issuecomment-202",
+            "https://github.com/Meta-Develop/Mars/pull/90#discussion_r203",
         ] {
             let mut bad = review.clone();
             bad["url"] = json!(invalid);

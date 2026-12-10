@@ -318,7 +318,7 @@ pub(crate) fn stop_message(outcome: &str) -> Option<String> {
     let max_tokens = template_argument("--max-tokens")?;
     let time_limit = template_argument("--time-limit")?;
     Some(format!(
-        "Vibe stopped without finishing: run outcome {outcome}; MACO launches Vibe with --max-turns {max_turns}, --max-tokens {max_tokens} and --time-limit {time_limit}"
+        "Vibe stopped without finishing: run outcome {outcome}; MARS launches Vibe with --max-turns {max_turns}, --max-tokens {max_tokens} and --time-limit {time_limit}"
     ))
 }
 

@@ -508,7 +508,7 @@ mod tests {
             command_binding: Some(WorkerJournalCommandBinding {
                 executable: normalized_absolute_path(
                     &env::current_exe()?,
-                    "current MACO journal appender",
+                    "current MARS journal appender",
                 )?,
                 journal: declared.path.clone(),
                 device: 1,

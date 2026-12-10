@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const buildScript = fileURLToPath(new URL("./build.mjs", import.meta.url));
 const embedded = fileURLToPath(new URL("../../src/scope/placeholder.html", import.meta.url));
-const temp = mkdtempSync(join(tmpdir(), "maco-scope-embedded-"));
+const temp = mkdtempSync(join(tmpdir(), "mars-scope-embedded-"));
 
 // Ignore only the CR byte in CRLF pairs; preserve every other byte, including
 // whitespace, lone CR bytes, and the presence or absence of a final newline.

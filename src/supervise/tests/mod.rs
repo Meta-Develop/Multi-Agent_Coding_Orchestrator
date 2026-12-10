@@ -310,8 +310,8 @@ pub(super) fn ensure_test_repository_identity(repo: &Path) {
     let mut local = git2::Config::open(&repository.commondir().join("config"))
         .expect("open fixture local Git config");
     for (key, value) in [
-        ("user.name", "maco test"),
-        ("user.email", "maco-test@example.invalid"),
+        ("user.name", "mars test"),
+        ("user.email", "mars-test@example.invalid"),
     ] {
         if !local.get_string(key).is_ok_and(|actual| actual == value) {
             local
@@ -338,8 +338,8 @@ fn commit_injected_repository(path: &Path, message: &str) {
     // Follow-up commits reuse the declared author. Avoid rewriting the config
     // (and its lockfile) twice for every additional fixture snapshot.
     for (key, value) in [
-        ("user.name", "maco test"),
-        ("user.email", "maco-test@example.invalid"),
+        ("user.name", "mars test"),
+        ("user.email", "mars-test@example.invalid"),
     ] {
         if !local.get_string(key).is_ok_and(|actual| actual == value) {
             local.set_str(key, value).expect("set fixture author");
@@ -352,7 +352,7 @@ fn commit_injected_repository(path: &Path, message: &str) {
     index.write().expect("write injected index");
     let tree_id = index.write_tree().expect("write injected tree");
     let tree = repo.find_tree(tree_id).expect("find injected tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(
@@ -597,7 +597,7 @@ fn injected_machine_global_retention(
     crate::machine_global::MachineGlobalRetentionBinding {
         config: root.join("unused-machine-global.json"),
         root_id: "runtime".to_string(),
-        owner: "maco-supervise-test".to_string(),
+        owner: "mars-supervise-test".to_string(),
         correction_correlation_id: "injected-supervise-test".to_string(),
     }
 }
@@ -1625,10 +1625,10 @@ fn injected_managed_child_git_command(
         .env_remove("GIT_CONFIG_PARAMETERS")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "maco test")
-        .env("GIT_AUTHOR_EMAIL", "maco-test@example.invalid")
-        .env("GIT_COMMITTER_NAME", "maco test")
-        .env("GIT_COMMITTER_EMAIL", "maco-test@example.invalid");
+        .env("GIT_AUTHOR_NAME", "mars test")
+        .env("GIT_AUTHOR_EMAIL", "mars-test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "mars test")
+        .env("GIT_COMMITTER_EMAIL", "mars-test@example.invalid");
     process
 }
 
@@ -1660,12 +1660,12 @@ fn injected_managed_child_git_ignores_inherited_config() {
         ),
         ("GIT_CONFIG_GLOBAL", OsStr::new("/dev/null")),
         ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
-        ("GIT_AUTHOR_NAME", OsStr::new("maco test")),
-        ("GIT_AUTHOR_EMAIL", OsStr::new("maco-test@example.invalid")),
-        ("GIT_COMMITTER_NAME", OsStr::new("maco test")),
+        ("GIT_AUTHOR_NAME", OsStr::new("mars test")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("mars-test@example.invalid")),
+        ("GIT_COMMITTER_NAME", OsStr::new("mars test")),
         (
             "GIT_COMMITTER_EMAIL",
-            OsStr::new("maco-test@example.invalid"),
+            OsStr::new("mars-test@example.invalid"),
         ),
     ] {
         assert_eq!(envs.get(OsStr::new(key)), Some(&Some(value)), "{key}");
@@ -1771,7 +1771,7 @@ fn injected_verified_run_without_journals(command: &ExternalAgentCommand) -> Ext
         codex_permissions: Some(CodexPermissionEvidence {
             codex_version: "0.142.3".to_string(),
             minimum_version: "0.138.0".to_string(),
-            permission_profile: "maco_external_codex".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
             workspace_access: command.workspace_access,
             network_enabled: command.development_codex_network_enabled(),
             argv_digest: "injected-digest".to_string(),

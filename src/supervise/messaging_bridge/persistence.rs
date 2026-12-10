@@ -127,7 +127,7 @@ pub(crate) fn migration_export(
         let workdir = SafeRoot::open_existing(workdir)?;
         let mut runs = workdir;
         let mut exists = true;
-        for component in [".maco", "o2", "runs"] {
+        for component in [".mars", "o2", "runs"] {
             if !runs.direct_child_exists(component)? {
                 exists = false;
                 break;

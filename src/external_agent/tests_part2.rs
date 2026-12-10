@@ -374,7 +374,7 @@
     fn explicit_custom_version_preflight_retains_private_probe_stderr_on_failure() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        const MARKER: &str = "MACO_FIXED_VERSION_PROBE_DIAGNOSTIC_MARKER";
+        const MARKER: &str = "MARS_FIXED_VERSION_PROBE_DIAGNOSTIC_MARKER";
 
         let temp = tempfile::tempdir()?;
         create_mandatory_control_roots(temp.path())?;

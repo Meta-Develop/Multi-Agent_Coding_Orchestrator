@@ -243,13 +243,13 @@ fn legacy_retention_recovers_sentinel_bound_terminal_deletion() -> Result<()> {
                 terminal_path.join("payload"),
             )?;
             if phase == "preceding container removed" {
-                fs::remove_file(preceding_path.join(".maco-quarantine-container-v1"))?;
+                fs::remove_file(preceding_path.join(".mars-quarantine-container-v1"))?;
                 fs::remove_dir(&preceding_path)?;
             }
         }
         let unverified = matches!(phase, "terminal missing" | "terminal replaced");
         if unverified {
-            let sentinel_name = ".maco-quarantine-container-v1";
+            let sentinel_name = ".mars-quarantine-container-v1";
             let sentinel = fs::read(terminal_path.join(sentinel_name))?;
             fs::remove_file(terminal_path.join(sentinel_name))?;
             fs::remove_dir(&terminal_path)?;
@@ -653,7 +653,7 @@ fn terminal_supervisor_cleanup_preserves_foreign_leak_and_finalization_cause() {
         &repo,
         RunArtifactFamily::Supervise,
         run_id,
-        "maco-supervise",
+        "mars-supervise",
     )
     .expect("reserve supervise writer");
     writer
@@ -1949,14 +1949,14 @@ fn expired_unfinalized_runs_are_reclaimed_but_fresh_and_active_runs_are_pinned()
 #[test]
 fn program_logs_are_covered_and_dry_run_bytes_match_apply() {
     let (_temp, repo) = committed_repo();
-    let maco = repo.join(".maco");
-    let old = maco.join("program-a");
-    let newest = maco.join("program-z");
+    let mars = repo.join(".mars");
+    let old = mars.join("program-a");
+    let newest = mars.join("program-z");
     fs::create_dir_all(old.join("logs")).expect("old program logs");
     fs::write(old.join("logs/old.jsonl"), b"old-log\n").expect("old log");
     fs::create_dir_all(newest.join("logs")).expect("new program logs");
     fs::write(newest.join("logs/new.jsonl"), b"new-log-longer\n").expect("new log");
-    fs::write(maco.join("unrelated-sentinel"), b"keep\n").expect("sentinel");
+    fs::write(mars.join("unrelated-sentinel"), b"keep\n").expect("sentinel");
     let policy = ArtifactRetentionPolicy {
         max_count: usize::MAX,
         max_age: None,
@@ -1976,7 +1976,7 @@ fn program_logs_are_covered_and_dry_run_bytes_match_apply() {
     )
     .expect("program dry-run");
     assert_eq!(dry.family, ArtifactRetentionFamily::Program);
-    assert_eq!(dry.run_root, PathBuf::from(".maco"));
+    assert_eq!(dry.run_root, PathBuf::from(".mars"));
     assert_eq!(
         dry.scanned_bytes,
         b"old-log\n".len() as u64 + b"new-log-longer\n".len() as u64
@@ -1989,11 +1989,11 @@ fn program_logs_are_covered_and_dry_run_bytes_match_apply() {
     assert!(old.exists());
     assert!(newest.exists());
     assert!(
-        !maco.join(RETENTION_LOCK_FILE).exists(),
+        !mars.join(RETENTION_LOCK_FILE).exists(),
         "dry-run must not create coordination metadata"
     );
     assert!(
-        !maco.join(RETENTION_QUARANTINE_DIRECTORY).exists(),
+        !mars.join(RETENTION_QUARANTINE_DIRECTORY).exists(),
         "dry-run must not create a quarantine"
     );
 
@@ -2010,7 +2010,7 @@ fn program_logs_are_covered_and_dry_run_bytes_match_apply() {
     assert!(!old.exists());
     assert!(!newest.exists());
     assert_eq!(
-        fs::read(maco.join("unrelated-sentinel")).expect("sentinel"),
+        fs::read(mars.join("unrelated-sentinel")).expect("sentinel"),
         b"keep\n"
     );
 }
@@ -2018,7 +2018,7 @@ fn program_logs_are_covered_and_dry_run_bytes_match_apply() {
 #[test]
 fn noncooperating_artifacts_require_writer_stop_acknowledgement() {
     let (_temp, repo) = committed_repo();
-    let program = repo.join(".maco/program-live");
+    let program = repo.join(".mars/program-live");
     fs::create_dir_all(program.join("logs")).expect("program logs");
     fs::write(program.join("logs/events.jsonl"), b"events\n").expect("program log");
     let mut policy = ArtifactRetentionPolicy {
@@ -2781,7 +2781,7 @@ fn committed_repo() -> (TempDir, PathBuf) {
     index.write().expect("index write");
     let tree_id = index.write_tree().expect("tree id");
     let tree = repo.find_tree(tree_id).expect("tree");
-    let signature = Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+    let signature = Signature::now("mars test", "mars-test@example.invalid").expect("signature");
     let oid: Oid = repo
         .commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
         .expect("commit");
@@ -2954,6 +2954,222 @@ fn read_only_artifact_scans_recognize_interrupted_container_preparation() -> Res
 
 #[cfg(target_os = "linux")]
 #[test]
+fn retained_local_marker_blocks_rekey_and_preserves_authenticated_evidence() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let run_id = RunId::new("retained-marker")?;
+    finalize_private_test_run(&repo, family, &run_id, "consult");
+    let repository = discover_artifact_repository(&repo)?;
+    let key = repository_authenticator_key_only_for(&repository)?;
+    let current_root = open_existing_run_root(&repository, family)?;
+    let retained_root = move_to_retained_payload_root(&repo, family, &current_root)?;
+    let run = open_marker_scan_run(&retained_root, OsStr::new(run_id.as_str()))?;
+    let marker = write_base_finalization_marker(&run, false, &key)?;
+    assert!(check_run_dir_available(&repo, family, &run_id).is_err());
+    assert_eq!(
+        scan_registered_finalization_markers(&repository, Some(&key))?,
+        1
+    );
+
+    let mut forged = marker.clone();
+    forged.provenance.producer = "forged".to_string();
+    forged.checksum = finalization_checksum(&forged)?;
+    write_private(
+        &run.path().join(RETAINED_FINALIZATION_MARKER),
+        &serde_json::to_vec(&forged)?,
+    );
+    assert!(scan_registered_finalization_markers(&repository, Some(&key)).is_err());
+    write_private(
+        &run.path().join(RETAINED_FINALIZATION_MARKER),
+        &serde_json::to_vec(&marker)?,
+    );
+    write_private(&run.path().join(FINALIZATION_MARKER), b"{}");
+    let duplicate = scan_registered_finalization_markers(&repository, None)
+        .expect_err("both marker names must be rejected");
+    assert!(duplicate
+        .to_string()
+        .contains("ambiguous finalization marker"));
+    fs::remove_file(run.path().join(FINALIZATION_MARKER))?;
+    assert_eq!(scan_registered_finalization_markers(&repository, None)?, 1);
+
+    let quarantine = open_or_create_named_quarantine(&retained_root, QUARANTINE_DIRECTORY)?;
+    let coordinate = base_retention_coordinate(run_id.as_str(), run.identity())?;
+    rename_bound_directory(
+        &retained_root,
+        OsStr::new(run_id.as_str()),
+        run.identity(),
+        &quarantine,
+        OsStr::new(&coordinate),
+    )?;
+    assert_eq!(
+        scan_registered_finalization_markers(&repository, Some(&key))?,
+        1
+    );
+
+    let state = repository.common_dir.join("maco/state");
+    assert!(!state.join(crate::state_journal::JOURNAL_ROOT_NAME).exists());
+    let key_path = state.join(authentication_key_file_name());
+    fs::rename(&key_path, state.join("key.fixture-backup"))?;
+    let error = open_artifact_auth_writer(&repository)
+        .err()
+        .context("retained marker must block replacement of a missing key")?;
+    assert!(error
+        .to_string()
+        .contains("existing final marker is present"));
+    assert!(!key_path.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn move_to_retained_payload_root(
+    repo: &Path,
+    family: RunArtifactFamily,
+    current_root: &SafeRoot,
+) -> Result<SafeRoot> {
+    let retained = repo
+        .join(".maco")
+        .join(family.run_root().strip_prefix(".mars")?);
+    SafeRoot::open_or_create(retained.parent().context("retained family directory")?)?;
+    fs::rename(current_root.path(), &retained)?;
+    let retained_root = SafeRoot::open_existing(retained)?;
+    assert_eq!(retained_root.identity(), current_root.identity());
+    Ok(retained_root)
+}
+
+#[cfg(target_os = "linux")]
+fn write_base_finalization_marker(
+    root: &SafeRoot,
+    private: bool,
+    key: &RepositoryAuthenticator,
+) -> Result<ArtifactFinalization> {
+    let (mut marker, _, _) = read_finalization_marker(root, private)?;
+    let suffix = marker
+        .writer_evidence
+        .reservation_id
+        .strip_prefix("mars-reservation-v1-")
+        .context("current reservation id")?;
+    marker.writer_evidence.reservation_id = format!("maco-reservation-v1-{suffix}");
+    marker.checksum = finalization_checksum(&marker)?;
+    marker.hmac_sha256 = finalization_hmac(key, &marker)?;
+    let path = root.path().join(RETAINED_FINALIZATION_MARKER);
+    fs::rename(root.path().join(FINALIZATION_MARKER), &path)?;
+    write_private(&path, &serde_json::to_vec(&marker)?);
+    Ok(marker)
+}
+
+#[cfg(target_os = "linux")]
+fn base_retention_coordinate(run_id: &str, payload: &FileIdentity) -> Result<String> {
+    let binding = serde_json::to_vec(&("artifact-retention-quarantine-v1", run_id, payload))?;
+    Ok(format!(".maco-retention-{}", sha256_hex(&binding)))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn external_retention_recovers_base_intent_from_retained_payload_root() -> Result<()> {
+    use crate::machine_global::{
+        with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+    };
+    use crate::repository_state::eligible_control_tempdir;
+
+    let Some(temp) = eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let base = fs::canonicalize(temp.path())?;
+    let repo = base.join("repo");
+    Repository::init(&repo)?;
+    let control = SafeRoot::open_or_create(base.join("control"))?;
+    let config = base.join("machine-global.json");
+    write_private(
+        &config,
+        &serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: base.join("machine-state"),
+            repository_state_root: Some(control.path().to_path_buf()),
+            supervisor_worktree_root: None,
+            roots: Vec::new(),
+        })?,
+    );
+    let selection =
+        RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+    with_test_repository_state_selection(selection, || -> Result<()> {
+        let family = RunArtifactFamily::Consult;
+        let run_id = RunId::new("retained-external")?;
+        finalize_private_test_run(&repo, family, &run_id, "consult");
+        let repository = discover_artifact_repository(&repo)?;
+        let key = repository_authenticator_key_only_for(&repository)?;
+        let control = open_artifact_control(&repository, family, run_id.as_str(), false)?
+            .context("private artifact control")?;
+        let current_root = open_existing_run_root(&repository, family)?;
+        let retained_root = move_to_retained_payload_root(&repo, family, &current_root)?;
+        let marker = write_base_finalization_marker(&control.run, true, &key)?;
+        assert_eq!(scan_registered_finalization_markers(&repository, None)?, 1);
+        assert_eq!(
+            scan_registered_finalization_markers(&repository, Some(&key))?,
+            1
+        );
+
+        let payload = retained_root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let mut intent = ArtifactRetentionIntent {
+            run_id: run_id.as_str().to_string(),
+            payload_root: retained_root.identity().clone(),
+            payload: payload.identity().clone(),
+            control_runs: control.runs.identity().clone(),
+            control_run: control.run.identity().clone(),
+            quarantine: base_retention_coordinate(run_id.as_str(), payload.identity())?,
+        };
+        assert_eq!(intent.payload, marker.writer_evidence.run_identity);
+        let canonical = intent.quarantine.clone();
+        intent.quarantine = format!("{canonical}0");
+        AtomicStateWriter::write_direct(
+            &control.root,
+            RETENTION_INTENT,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        assert!(scan_registered_finalization_markers(&repository, Some(&key)).is_err());
+        assert!(prune_runs(&repo, family, 0, false).is_err());
+        assert!(retained_root.direct_child_exists(run_id.as_str())?);
+        assert!(control.runs.direct_child_exists(run_id.as_str())?);
+
+        intent.quarantine = canonical;
+        intent.payload_root = control.root.identity().clone();
+        AtomicStateWriter::write_direct(
+            &control.root,
+            RETENTION_INTENT,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        assert!(scan_registered_finalization_markers(&repository, Some(&key)).is_err());
+        assert!(prune_runs(&repo, family, 0, false).is_err());
+        assert!(retained_root.direct_child_exists(run_id.as_str())?);
+
+        intent.payload_root = retained_root.identity().clone();
+        AtomicStateWriter::write_direct(
+            &control.root,
+            RETENTION_INTENT,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        let quarantine = open_or_create_named_quarantine(&retained_root, QUARANTINE_DIRECTORY)?;
+        rename_bound_directory(
+            &retained_root,
+            OsStr::new(run_id.as_str()),
+            &intent.payload,
+            &quarantine,
+            OsStr::new(&intent.quarantine),
+        )?;
+        assert_eq!(
+            scan_registered_finalization_markers(&repository, Some(&key))?,
+            1
+        );
+        prune_runs(&repo, family, 0, false)?;
+        assert!(read_retention_intent(&control.root)?.is_none());
+        assert!(!control.runs.direct_child_exists(run_id.as_str())?);
+        assert!(quarantine.is_empty()?);
+        assert!(!current_root.path().exists());
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn retention_intent_recovers_orphan_proofs_in_payload_and_control_roots() -> Result<()> {
     for control_crash in [false, true] {
         let temp = TempDir::new()?;
@@ -2968,7 +3184,9 @@ fn retention_intent_recovers_orphan_proofs_in_payload_and_control_roots() -> Res
             payload: payload.identity().clone(),
             control_runs: controls.identity().clone(),
             control_run: control.identity().clone(),
-            quarantine: "quarantined-run".to_string(),
+            quarantine: retention_item_quarantine_name("retention-run", payload.identity())?
+                .into_string()
+                .expect("UTF-8 quarantine coordinate"),
         };
         let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
         if control_crash {

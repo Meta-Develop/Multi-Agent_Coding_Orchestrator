@@ -21,7 +21,7 @@ fn commit_snapshot(root: &Path) -> Result<()> {
 }
 
 fn fixture(root: &Path) -> Result<LoadedSupervisorPlan> {
-    fs::write(root.join(".gitignore"), ".maco/\n")?;
+    fs::write(root.join(".gitignore"), ".mars/\n")?;
     fs::create_dir(root.join("src"))?;
     fs::create_dir(root.join("checks"))?;
     let python = ["/usr/bin/python3", "/bin/python3"]

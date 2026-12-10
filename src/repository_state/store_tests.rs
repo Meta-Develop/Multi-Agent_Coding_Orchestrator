@@ -163,7 +163,7 @@ fn external_control_stores_round_trip_without_repository_local_state() -> Result
             assert!(shared.join(name).is_dir(), "missing control store {name}");
         }
         assert!(!fixture.repo.commondir().join("maco").exists());
-        assert!(!path.join(".maco").exists());
+        assert!(!path.join(".mars").exists());
         let before = inventory(fixture.temp.path())?;
         assert!(DecisionStore::open_existing(path)?.is_some());
         assert!(FieldGuideStore::open_existing(path, FieldGuideLimits::default())?.is_some());
@@ -225,8 +225,8 @@ fn shared_stores_cross_linked_worktrees_but_isolate_other_repositories() -> Resu
         record_lane_rebuild_cost(linked_path, 20)?;
         assert_eq!(load_lane_rebuild_cost(primary), Some(10));
         assert_eq!(load_lane_rebuild_cost(linked_path), Some(20));
-        assert!(!primary.join(".maco").exists());
-        assert!(!linked_path.join(".maco").exists());
+        assert!(!primary.join(".mars").exists());
+        assert!(!linked_path.join(".mars").exists());
         Ok(())
     })
 }
@@ -312,7 +312,7 @@ fn external_key_loss_and_unmigrated_payload_operations_fail_closed() -> Result<(
         assert!(manager.list().is_err());
         assert!(!key.try_exists()?);
         assert!(!epoch.try_exists()?);
-        assert!(!path.join(".maco").exists());
+        assert!(!path.join(".mars").exists());
         assert!(!fixture.repo.commondir().join("maco").exists());
         Ok(())
     })
@@ -340,7 +340,7 @@ fn external_live_claim_projection_round_trip_and_tampering_refusal() -> Result<(
             let projection = fixture.path().join(".agents/live/claims");
             let projected = projection.join("external-claim.md");
             assert!(control.join(".maco-live-claims.lock").is_file());
-            assert!(control.join(".maco-live-projection-v1.json").is_file());
+            assert!(control.join(".mars-live-projection-v1.json").is_file());
             assert!(!projection.join(".maco-live-claims.lock").exists());
             assert_eq!(fs::read(&projected)?, fs::read(control.join("external-claim.md"))?);
             let before = inventory(fixture.temp.path())?;
@@ -399,7 +399,7 @@ fn external_artifacts_keep_control_off_payload_and_bind_file_identities() -> Res
         let reader = ArtifactRunReader::open(fixture.path(), family, &run_id)?;
         assert_eq!(reader.read(&report)?, b"{}");
         assert!(!payload.join(".artifact.lock").exists());
-        assert!(!payload.join(".maco-artifact-final.json").exists());
+        assert!(!payload.join(".mars-artifact-final.json").exists());
         assert!(!payload
             .parent()
             .context("payload root")?
@@ -412,7 +412,7 @@ fn external_artifacts_keep_control_off_payload_and_bind_file_identities() -> Res
             .context("worktree state")?
             .join("artifacts-control-v1/consult/runs/external-artifact");
         assert!(control.join(".artifact.lock").is_file());
-        assert!(control.join(".maco-artifact-final.json").is_file());
+        assert!(control.join(".mars-artifact-final.json").is_file());
         let before = inventory(fixture.temp.path())?;
         ArtifactRunReader::open(fixture.path(), family, &run_id)?;
         assert_eq!(inventory(fixture.temp.path())?, before);
@@ -456,12 +456,12 @@ fn external_artifact_control_authority_never_falls_back_to_a_planted_marker() ->
             .join("artifacts-control-v1/consult/runs/authority-selection");
         AtomicStateWriter::write_direct(
             &SafeRoot::open_existing(&payload)?,
-            ".maco-artifact-final.json",
+            ".mars-artifact-final.json",
             &serde_json::to_vec(&marker)?,
         )?;
         assert!(ArtifactRunReader::open(fixture.path(), family, &run_id).is_err());
         fs::rename(
-            control.join(".maco-artifact-final.json"),
+            control.join(".mars-artifact-final.json"),
             control.join("retained-marker"),
         )?;
         let error = ArtifactRunReader::open(fixture.path(), family, &run_id)
@@ -494,8 +494,10 @@ fn external_artifact_retention_recovers_after_payload_deletion_before_control_de
         let control_run = SafeRoot::open_existing(control_runs.path().join(run_id.as_str()))?;
         let root = SafeRoot::open_existing(payload.parent().context("payload parent")?)?;
         let identity = crate::safe_state::identity_for_path(&payload)?;
+        let binding = serde_json::to_vec(&("artifact-retention-quarantine-v1", run_id.as_str(), &identity))?;
+        let quarantine = format!(".mars-retention-{}", sha256_hex(&binding));
         let pending = serde_json::json!({ "run_id": run_id.as_str(), "payload_root": root.identity(), "payload": identity,
-            "control_runs": control_runs.identity(), "control_run": control_run.identity(), "quarantine": "retention-slot" });
+            "control_runs": control_runs.identity(), "control_run": control_run.identity(), "quarantine": quarantine });
         AtomicStateWriter::write_direct(&SafeRoot::open_existing(control_runs.path().parent().context("control family")?)?, ".artifact-retention-pending-v1.json", &serde_json::to_vec(&pending)?)?;
         crate::safe_state::remove_direct_child_tree(&root, run_id.as_str(), Some(&identity), crate::safe_state::TreeLinkPolicy::RejectLinksAndSpecialFiles)?;
         crate::artifacts::prune_runs(fixture.path(), family, 0, false)?;
@@ -532,11 +534,11 @@ fn unconfigured_stores_preserve_legacy_locations_and_round_trips() -> Result<()>
         registry.list(&AgentListFilter::default())?;
         assert_eq!(
             registry.registry_path(),
-            path.join(".maco/agents/registry.json")
+            path.join(".mars/agents/registry.json")
         );
         record_lane_rebuild_cost(path, 30)?;
         assert_eq!(load_lane_rebuild_cost(path), Some(30));
-        assert!(path.join(".maco/lane-rebuild-cost.json").is_file());
+        assert!(path.join(".mars/lane-rebuild-cost.json").is_file());
         assert!(fixture.repo.commondir().join("maco/state").is_dir());
         assert!(!fixture.selection.registry_path()?.exists());
         Ok(())
@@ -638,7 +640,7 @@ fn authenticated_legacy_stores_migrate_to_a_new_external_epoch_idempotently() ->
         let next = SyncStore::open(fixture.path())?.claim_paths("next", ["next.rs"])?;
         assert!(next.token > expected_claims[0].token);
         assert_eq!(fs::read(retired.join(key_name))?, source_key);
-        assert!(!fixture.path().join(".maco").exists());
+        assert!(!fixture.path().join(".mars").exists());
         Ok(())
     })
 }
@@ -901,7 +903,7 @@ fn legacy_process_registry_is_never_silently_replaced_by_an_empty_external_one()
     let Some(fixture) = Fixture::new(true) else {
         return Ok(());
     };
-    fs::create_dir_all(fixture.path().join(".maco/agents"))?;
+    fs::create_dir_all(fixture.path().join(".mars/agents"))?;
     let before = inventory(fixture.temp.path())?;
     fixture.run(|| assert!(AgentRegistry::open(fixture.path()).is_err()));
     assert_eq!(inventory(fixture.temp.path())?, before);
@@ -1084,7 +1086,7 @@ fn migrated_cli_commands_use_external_stores_and_keep_execution_gated() -> Resul
         let before = inventory(fixture.temp.path())?;
         run_cli(&fixture, &["supervise", "status", "run"])?;
         assert_eq!(inventory(fixture.temp.path())?, before);
-        assert!(!fixture.path().join(".maco").exists());
+        assert!(!fixture.path().join(".mars").exists());
         assert!(!fixture.repo.commondir().join("maco").exists());
         Ok(())
     })
@@ -1167,7 +1169,7 @@ fn supervisor_state_dir_mismatch_is_refused_before_any_state_writes() -> Result<
     fixture.run(|| -> Result<()> {
         let before = inventory(fixture.temp.path())?;
         let argv = vec![
-            std::ffi::OsString::from("maco"),
+            std::ffi::OsString::from("mars"),
             "supervise".into(),
             "run".into(),
             "--literal-goal".into(),
@@ -1275,7 +1277,7 @@ fn external_supervisor_and_machine_global_store_reject_tmpfs_durable_claims() ->
         return Ok(());
     };
     let Ok(volatile) = tempfile::Builder::new()
-        .prefix("maco-claims-test-")
+        .prefix("mars-claims-test-")
         .tempdir_in("/dev/shm")
     else {
         eprintln!("SKIP: tmpfs fixture is unavailable");

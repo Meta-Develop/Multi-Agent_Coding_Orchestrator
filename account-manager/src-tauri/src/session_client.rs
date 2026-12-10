@@ -19,7 +19,7 @@ const MAX_INPUT: usize = 1024 * 1024;
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_STDERR: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(45);
-pub(crate) const SESSION_PROGRAM: &str = "maco-workbench-session";
+pub(crate) const SESSION_PROGRAM: &str = "mars-workbench-session";
 pub(crate) const SSH_ARGS: &[&str] = &[
     "-T",
     "-o",
@@ -36,7 +36,7 @@ pub(crate) const SSH_ARGS: &[&str] = &[
     "ClearAllForwardings=yes",
     "-o",
     "PermitLocalCommand=no",
-    "maco-workbench",
+    "mars-workbench",
     SESSION_PROGRAM,
 ];
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -298,7 +298,7 @@ pub enum Lifecycle {
     Finalized,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MacoStatus {
+pub struct MarsStatus {
     pub available: bool,
     pub lifecycle: Option<Lifecycle>,
     pub command_exit_code: Option<i32>,
@@ -325,7 +325,7 @@ pub struct SessionRun {
     pub correction_target: Option<CorrectionTarget>,
     pub correction: Option<CorrectionAvailability>,
     pub observed_at: Option<f64>,
-    pub maco_observed_at: Option<f64>,
+    pub mars_observed_at: Option<f64>,
     pub enrichment_discarded: Option<String>,
     pub persistence: Option<Persistence>,
     pub issue: Option<IssueSnapshot>,
@@ -340,7 +340,7 @@ pub struct SessionRun {
     pub exec_main_status: Option<String>,
     pub submission_exit_code: Option<i32>,
     pub stop_confirmed: Option<bool>,
-    pub maco: MacoStatus,
+    pub mars: MarsStatus,
     pub created_at: Option<String>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
@@ -725,7 +725,7 @@ fn decode(
                 .enrichment_discarded
                 .as_ref()
                 .is_some_and(|s| s != "observation_changed")
-            || [run.observed_at, run.maco_observed_at]
+            || [run.observed_at, run.mars_observed_at]
                 .iter()
                 .flatten()
                 .any(|n| !n.is_finite() || *n < 0.0 || *n > 253402300799.0)
@@ -737,7 +737,7 @@ fn decode(
                 &run.service_result,
                 &run.exec_main_code,
                 &run.exec_main_status,
-                &run.maco.runtime,
+                &run.mars.runtime,
             ]
             .iter()
             .any(|s| s.as_ref().is_some_and(|v| !token(v)))
@@ -947,8 +947,8 @@ mod operator_tests {
             ] {
                 assert_eq!(safe["runs"][0][key], raw["result"][key], "{name}: {key}");
             }
-            for (key, value) in raw["result"]["maco"].as_object().unwrap() {
-                assert_eq!(&safe["runs"][0]["maco"][key], value, "{name}: maco.{key}");
+            for (key, value) in raw["result"]["mars"].as_object().unwrap() {
+                assert_eq!(&safe["runs"][0]["mars"][key], value, "{name}: mars.{key}");
             }
         }
         let decoded = decode(
@@ -1023,17 +1023,17 @@ mod operator_tests {
             run_id: f["reviews"]["result"]["run_id"].as_str().unwrap().into(),
         };
         for (pointer, value) in [
-            ("/result/maco/operator_evidence/version", json!(2)),
+            ("/result/mars/operator_evidence/version", json!(2)),
             (
-                "/result/maco/operator_evidence/progress/source",
+                "/result/mars/operator_evidence/progress/source",
                 json!("text_log"),
             ),
             (
-                "/result/maco/operator_evidence/independent_review/0/qualified",
+                "/result/mars/operator_evidence/independent_review/0/qualified",
                 json!(false),
             ),
             (
-                "/result/maco/operator_evidence/independent_review/0/auditor_id",
+                "/result/mars/operator_evidence/independent_review/0/auditor_id",
                 json!("a".repeat(513)),
             ),
             ("/result/correction_target/attempt", json!(2)),
@@ -1042,7 +1042,7 @@ mod operator_tests {
                 json!("a".repeat(64)),
             ),
             (
-                "/result/maco/resume_gate_denial/retryability",
+                "/result/mars/resume_gate_denial/retryability",
                 json!("retryable"),
             ),
         ] {
@@ -1054,13 +1054,13 @@ mod operator_tests {
             );
         }
         let mut too_many = f["bounded"].clone();
-        let rows = too_many["result"]["maco"]["operator_evidence"]["independent_review"]
+        let rows = too_many["result"]["mars"]["operator_evidence"]["independent_review"]
             .as_array_mut()
             .unwrap();
         rows.push(rows[0].clone());
         assert!(decode(&serde_json::to_vec(&too_many).unwrap(), Some(0), &request).is_err());
         let mut raw = f["reviews"].clone();
-        raw["result"]["maco"]["operator_evidence"]["reviewer_prose"] = json!("PRIVATE");
+        raw["result"]["mars"]["operator_evidence"]["reviewer_prose"] = json!("PRIVATE");
         let safe = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
         assert!(!serde_json::to_string(&safe).unwrap().contains("PRIVATE"));
     }
@@ -1080,16 +1080,16 @@ mod operator_tests {
             "resume_gate_denial",
             "supported_next_action",
         ] {
-            raw["result"]["maco"].as_object_mut().unwrap().remove(key);
+            raw["result"]["mars"].as_object_mut().unwrap().remove(key);
         }
         let old = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
-        assert!(serde_json::to_value(old).unwrap()["runs"][0]["maco"]
+        assert!(serde_json::to_value(old).unwrap()["runs"][0]["mars"]
             .get("operator_evidence")
             .is_none());
-        raw["result"]["maco"]["operator_evidence"] = serde_json::Value::Null;
+        raw["result"]["mars"]["operator_evidence"] = serde_json::Value::Null;
         let native = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
         assert_eq!(
-            serde_json::to_value(native).unwrap()["runs"][0]["maco"]["operator_evidence"],
+            serde_json::to_value(native).unwrap()["runs"][0]["mars"]["operator_evidence"],
             serde_json::Value::Null
         );
     }
@@ -1281,7 +1281,7 @@ mod tests {
         }
     }
     fn response() -> serde_json::Value {
-        json!({"version":1,"ok":true,"result":{"run_id":"wb-0123456789abcdef0123456789abcdef","kind":"task","attempt":1,"state":"failed","terminal":true,"exec_main_code":"1","exec_main_status":"2","maco":{"available":false,"command_exit_code":1},"task":"private","raw_report":"private"},"capabilities":{"start":"operator_task_or_scoped_github_issue","publication":false}})
+        json!({"version":1,"ok":true,"result":{"run_id":"wb-0123456789abcdef0123456789abcdef","kind":"task","attempt":1,"state":"failed","terminal":true,"exec_main_code":"1","exec_main_status":"2","mars":{"available":false,"command_exit_code":1},"task":"private","raw_report":"private"},"capabilities":{"start":"operator_task_or_scoped_github_issue","publication":false}})
     }
     #[test]
     fn outcome_is_not_ack_and_output_is_projected() {
@@ -1532,9 +1532,9 @@ mod tests {
         };
         let response = decode(&serde_json::to_vec(&raw).unwrap(), Some(0), &request).unwrap();
         assert!(response.runs[0].terminal);
-        assert_eq!(response.runs[0].maco.final_report_exists, Some(false));
+        assert_eq!(response.runs[0].mars.final_report_exists, Some(false));
         assert!(!matches!(
-            response.runs[0].maco.lifecycle,
+            response.runs[0].mars.lifecycle,
             Some(Lifecycle::Resumable)
         ));
         let safe = serde_json::to_string(&response).unwrap();
@@ -1677,7 +1677,7 @@ mod tests {
         assert_eq!(read_capped(&b"1234"[..], 4).unwrap(), b"1234");
         assert_eq!(
             &SSH_ARGS[SSH_ARGS.len() - 2..],
-            &["maco-workbench", "maco-workbench-session"]
+            &["mars-workbench", "mars-workbench-session"]
         );
         assert!(SSH_ARGS.contains(&"BatchMode=yes"));
         assert!(SSH_ARGS.contains(&"StrictHostKeyChecking=yes"));
@@ -1891,7 +1891,7 @@ mod inbox_revision_tests {
         let good = json!({"version":1,"ok":true,"capabilities":{},"result":{
             "project_path":"/repo","observation_id":observation,"state":"submitted_unconfirmed",
             "run":{"run_id":format!("wb-{}", "1".repeat(32)),"native_run_id":format!("wb-{}", "2".repeat(32)),
-                "kind":"task","attempt":1,"state":"running","terminal":false,"maco":{"available":false}}
+                "kind":"task","attempt":1,"state":"running","terminal":false,"mars":{"available":false}}
         }});
         let response = decode(&serde_json::to_vec(&good).unwrap(), Some(0), &request).unwrap();
         assert_eq!(response.inbox_revision.unwrap().observation_id, observation);

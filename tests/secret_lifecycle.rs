@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 
 const PLACEHOLDER: &str = "placeholder.lifecycle.test-value.v1";
 const PLACEHOLDER_ROTATED: &str = "placeholder.lifecycle.test-value.v2";
-const ENV_KEY: &str = "MACO_PLACEHOLDER_TOKEN";
+const ENV_KEY: &str = "MARS_PLACEHOLDER_TOKEN";
 
 fn parent_scope() -> SecretScope {
     SecretScope::try_new(
@@ -179,7 +179,7 @@ fn reports_events_and_error_paths_round_trip_without_raw_material() {
 fn fixture_plan_binding_rejects_unknown_fields_and_has_no_material_slot() {
     let fixture = r#"{
         "reference": {"name": "forge.placeholder.token", "generation": 1},
-        "env_key": "MACO_PLACEHOLDER_TOKEN",
+        "env_key": "MARS_PLACEHOLDER_TOKEN",
         "scope": {"assignment_id": "assign-parent"},
         "persistence": "reference_only",
         "delegation": "explicit_scopes",
@@ -191,7 +191,7 @@ fn fixture_plan_binding_rejects_unknown_fields_and_has_no_material_slot() {
 
     let valid = r#"{
         "reference": {"name": "forge.placeholder.token", "generation": 1},
-        "env_key": "MACO_PLACEHOLDER_TOKEN",
+        "env_key": "MARS_PLACEHOLDER_TOKEN",
         "scope": {"assignment_id": "assign-parent"},
         "persistence": "reference_only",
         "delegation": "explicit_scopes"

@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn steer_subcommands_parse_operator_shapes() {
         let submit = steer_submit_args(&[
-            "maco",
+            "mars",
             "steer",
             "submit",
             "request.json",
@@ -256,12 +256,12 @@ mod tests {
         assert!(submit.json);
 
         let evidence =
-            steer_evidence_args(&["maco", "steer", "evidence", "run-335", "--repo", "."]);
+            steer_evidence_args(&["mars", "steer", "evidence", "run-335", "--repo", "."]);
         assert_eq!(evidence.run_id, "run-335");
         assert_eq!(evidence.repo, PathBuf::from("."));
         assert!(!evidence.json);
 
-        let sweep = steer_sweep_args(&["maco", "steer", "sweep", "run-335"]);
+        let sweep = steer_sweep_args(&["mars", "steer", "sweep", "run-335"]);
         assert_eq!(sweep.run_id, "run-335");
         assert_eq!(sweep.repo, PathBuf::from("."));
     }

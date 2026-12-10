@@ -52,7 +52,7 @@ exact name and system executable path, then executes only:
 
 The fixed dispatch preserves an existing trusted legacy wrapper, including its
 nonzero result. With no wrapper it opens the private passwd-home
-`~/.local/share/maco/workbench/entry.pyz` without symlinks and executes its verified
+`~/.local/share/mars/workbench/entry.pyz` without symlinks and executes its verified
 open file with fixed Python. There is no shell or renderer-selected guest program. Distribution names, paths, and
 execution selection stay in native state; the renderer receives display labels,
 opaque handles, and a non-secret verified binding. It sends the handle, binding,
@@ -109,8 +109,7 @@ The application embeds the first-party package builder, preparer, current combin
 service and checked-in SOURCE manifest. No temporary checkout, user PATH change,
 arbitrary executable/flags, account secret, or extra download is needed for GUI
 preparation. MARS itself must already be installed: fixed locations are checked in
-order `~/.local/bin/mars`, `/usr/local/bin/mars`, `/usr/bin/mars`, then legacy
-`~/.local/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`; the preview names
+order `~/.local/bin/mars`, `/usr/local/bin/mars`, `/usr/bin/mars`; the preview names
 the exact selected executable. An existing default machine-global config with one
 runtime root is validated and pinned in place. An ambiguous config requires the
 explicit operator package workflow in [the service guide](../../docs/WORKBENCH_SESSIONS.md).
@@ -126,16 +125,14 @@ no network or model service and never searches `PATH`. It reports `[boot]
 systemd=true` in `/etc/wsl.conf`, the systemd user manager, `Linger=yes`, a
 private `0700` `/run/user/<uid>`, the fixed tools `/usr/bin/{python3,git,bwrap,
 systemctl,systemd-run,loginctl}`, a tmpfs (`/run/user/…`) `state_root` in
-`~/.config/maco/machine-global.json`, and whether a prepared Sessions entry
+`~/.config/mars/machine-global.json`, and whether a prepared Sessions entry
 already exists.
 
 MARS candidates are inspected first at `~/.local/bin/mars`,
 `~/.nix-profile/bin/mars`, `/usr/local/bin/mars`, `/usr/bin/mars`,
-`/nix/var/nix/profiles/default/bin/mars`, then legacy `~/.local/bin/maco`,
-`~/.nix-profile/bin/maco`, `/usr/local/bin/maco`, `/usr/bin/maco`,
-`/nix/var/nix/profiles/default/bin/maco` and up to 32
-`/nix/store/*-{mars,maco}-*/bin/{mars,maco}`. Symlinks are resolved without executing
-anything; only a physical regular executable named `mars` or `maco`, owned by root or you,
+`/nix/var/nix/profiles/default/bin/mars` and up to 32
+`/nix/store/*-mars-*/bin/mars`. Symlinks are resolved without executing
+anything; only a physical regular executable named `mars`, owned by root or you,
 with no group/world write bits and owner-controlled ancestors, is run with
 bounded (10-second) `--version`, `--help`, `supervise run --help` and
 `merge apply --help` under a scrubbed `LC_ALL=C.UTF-8` environment. A candidate
@@ -153,7 +150,7 @@ Existing legacy routes keep precedence. Different private installation bytes or
 project bindings are retained and refused, never overwritten or rebound. Setup
 does not install tools, enable systemd/linger, change user-manager environment,
 select accounts, publish, or start work. See the [prerequisites and package
-layout](../../docs/WORKBENCH_SESSIONS.md#first-use-on-an-already-installed-linux--wsl-maco).
+layout](../../docs/WORKBENCH_SESSIONS.md#first-use-on-an-already-installed-linux--wsl-mars).
 
 ## Operator preparation
 
@@ -164,7 +161,7 @@ The existing systemd user manager must have the reviewed MARS environment and
 Logout/window-close persistence depends on that manager. Host reboot persistence
 is not provided.
 
-Configure the existing OS SSH alias **`maco-workbench`** outside this app to reach
+Configure the existing OS SSH alias **`mars-workbench`** outside this app to reach
 that operator account. Host keys must already be verified in the operator's SSH
 configuration; noninteractive authentication must already work. The app never
 reads/copies credentials or supplies passwords. On Unix it invokes `/usr/bin/ssh`;
@@ -174,19 +171,19 @@ the local route uses the trusted system WSL path resolver already used by the ac
 transport configuration.
 
 The SSH route requires the existing noninteractive trusted Linux PATH to resolve
-**`maco-workbench-session`** to an operator-reviewed wrapper (for example in
+**`mars-workbench-session`** to an operator-reviewed wrapper (for example in
 `/usr/local/bin`). This fixed program accepts no desktop arguments and
 executes the installed v1 adapter with **fixed approved configuration**, for
 example (paths are examples for an already prepared installation):
 
 ```sh
 #!/bin/sh
-exec /usr/bin/python3 /opt/maco/scripts/workbench-session.py \
+exec /usr/bin/python3 /opt/mars/scripts/workbench-session.py \
   --repo /srv/operator/project \
   --github-repo Example/Project \
-  --maco /opt/maco/bin/maco \
+  --mars /opt/mars/bin/mars \
   --state-dir /srv/operator/workbench-state \
-  --machine-global-config /srv/operator/maco/machine-global.json \
+  --machine-global-config /srv/operator/mars/machine-global.json \
   --machine-global-runtime-root-id runtime
 ```
 
@@ -201,7 +198,7 @@ Do not replace them or delete the registry to bypass an uncertain dispatch.
 
 See the existing [packaging guide](../../docs/PACKAGING.md),
 [operator quickstart](../../docs/OPERATOR_QUICKSTART.md), and
-[MARS integration notes](MACO_INTEGRATION.md) for installation and supported Linux
+[MARS integration notes](MARS_INTEGRATION.md) for installation and supported Linux
 runtime prerequisites. The wrapper and its fixed approved configuration must be
 installed independently by the operator. This screen does not prepare a host.
 
@@ -369,7 +366,7 @@ is never displayed as applied.
 
 **Retry safe finalization** is enabled only when the service advertises the exact
 safe-finalization capability and current terminal status reports an authenticated
-`maco.lifecycle:resumable` checkpoint. The service independently rechecks native
+`mars.lifecycle:resumable` checkpoint. The service independently rechecks native
 admission. There is no generic worker rerun or checkpoint-integrity override.
 
 Before every answer/correction/re-audit/retry/apply dispatch, a bounded local
@@ -443,8 +440,10 @@ python3 account-manager/src/lib/sessions.operator.fixture.py /path/to/read-only/
 
 The script imports only the pinned producer's controlled Host fixtures in a
 temporary directory and captures service status, list, correction delivery/ack,
-staleness, denial, bounded progress/reviews and ordinary scoped issue start. The
-native contract tests decode these actual envelopes and reject target swaps,
+staleness, denial, bounded progress/reviews and ordinary scoped issue start. Both
+pinned generators project renamed fields, unit names, and service wording to the
+current wire contract while retaining the producer commit, opaque IDs and digests.
+Native contract tests decode these envelopes and reject target swaps,
 malformed qualification, oversized arrays/IDs, unknown evidence versions and
 forged steering success. React tests cover confirmation invalidation, exact replay
 after remount/attempt change, route/service mismatch, old servers, UTF-8 limits,
@@ -460,7 +459,7 @@ python3 account-manager/src/lib/sessions.fixture.py /path/to/canonical/read-only
 The generator reads only the pinned commit via `git show` and imports its
 controlled fixture package in a temporary directory.
 
-The checked-in `src/lib/sessions.fixture.json` was captured from the exact
+The checked-in `src/lib/sessions.fixture.json` is based on captures from the pinned
 producer using its controlled `Host`, `ActionTests.prepare`, and
 `QuestionTests.prepare` fixtures. The fake worker's real command schema is
 `commands_run[].command:["python3","-m","unittest"]` with successful exit,

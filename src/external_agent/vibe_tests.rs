@@ -908,7 +908,7 @@ fn vibe_adapter_argv_carries_export_dir_and_never_the_credential() {
     for argument in &rendered {
         assert!(!argument.contains("MISTRAL_API_KEY"), "{argument}");
         assert!(
-            !argument.contains("MACO_VIBE_CREDENTIAL_FILE"),
+            !argument.contains("MARS_VIBE_CREDENTIAL_FILE"),
             "{argument}"
         );
     }
@@ -1124,7 +1124,7 @@ fn vibe_read_only_profile_and_missing_selection_are_refused() {
 
 fn vibe_temp_root(tag: &str) -> (PathBuf, SecureOutputRoot) {
     use std::os::unix::fs::DirBuilderExt;
-    let dir = std::env::temp_dir().join(format!("maco-vibe-test-{}-{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mars-vibe-test-{}-{}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1489,7 +1489,7 @@ printf '%s\n' '{"outcome":"finished","usage":{"input_tokens":11,"output_tokens":
             assert!(!argument.contains(synthetic_key), "{argument}");
             assert!(!argument.contains("MISTRAL_API_KEY"), "{argument}");
             assert!(
-                !argument.contains("MACO_VIBE_CREDENTIAL_FILE"),
+                !argument.contains("MARS_VIBE_CREDENTIAL_FILE"),
                 "{argument}"
             );
         }

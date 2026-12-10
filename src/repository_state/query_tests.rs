@@ -150,7 +150,7 @@ fn every_migrated_cli_query_leaves_a_fresh_external_repository_unbound() -> Resu
             }
             fixture.run(|| -> Result<()> {
                 let before = inventory(fixture.temp.path())?;
-                let mut argv = vec![std::ffi::OsString::from("maco")];
+                let mut argv = vec![std::ffi::OsString::from("mars")];
                 argv.extend(args.iter().map(|arg| std::ffi::OsString::from(*arg)));
                 argv.push("--repo".into());
                 argv.push(fixture.path().as_os_str().to_owned());

@@ -79,8 +79,8 @@ The inventory command builds and lists tests without running their bodies. Use
 CI wrapper's equivalent doctest execution.
 
 The `rest` shard's main-helper preflight also needs a Nix package from the same
-source and its verified helper digests. Set `MACO_SOURCE_MANIFEST_SHA256` before
-compiling, and supply the three `MACO_CURSOR_MAIN_HELPER_*FOR_TEST` values from
+source and its verified helper digests. Set `MARS_SOURCE_MANIFEST_SHA256` before
+compiling, and supply the three `MARS_CURSOR_MAIN_HELPER_*FOR_TEST` values from
 the package qualification in [the CI workflow](../.github/workflows/ci.yml).
 The development shell supplies build tools; package qualification is a separate
 step. Keep a missing-package preflight failure visible when that setup is absent.
@@ -103,7 +103,7 @@ filter for a focused edit and a complete shard for the corresponding review gate
 
 The Linux `normal_intake_cursor_checks_bound_node_before_account_scoring` test
 requires the exact pinned Cursor vendor sources and is ignored by default. Set
-`MACO_CURSOR_PINNED_ROOT_FOR_TEST` to their `share/cursor-agent` directory when
+`MARS_CURSOR_PINNED_ROOT_FOR_TEST` to their `share/cursor-agent` directory when
 it differs from the test's default Nix store path, then run:
 
 ```sh

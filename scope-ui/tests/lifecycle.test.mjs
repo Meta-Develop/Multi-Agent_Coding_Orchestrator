@@ -44,7 +44,7 @@ test("gateStatus fails closed on blockers", () => {
   assert.equal(gateStatus({}), "pending");
 });
 
-test("displayRole projects MACO roles onto the live canvas vocabulary", () => {
+test("displayRole projects MARS roles onto the live canvas vocabulary", () => {
   assert.equal(displayRole({ role: "supervisor" }), "o2");
   assert.equal(displayRole({ role: "orchestrator" }), "o1");
   assert.equal(displayRole({ role: "auditor" }), "auditor");

@@ -25,7 +25,7 @@ const HARD_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const HARD_MAX_MESSAGES: usize = 16_384;
 const HARD_MAX_PROMPT_BYTES: usize = 1024 * 1024;
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const EXTERNAL_CODEX_PERMISSION_PROFILE: &str = "maco_external_codex";
+const EXTERNAL_CODEX_PERMISSION_PROFILE: &str = "mars_external_codex";
 const STARTUP_INFORMATION_MAX_MESSAGES: usize = 8;
 const STARTUP_INFORMATION_MAX_BYTES: usize = 16 * 1024;
 const THREAD_STATUS_MAX_MESSAGES: usize = 32;
@@ -36,7 +36,7 @@ const MODERATION_METADATA_MAX_MESSAGES: usize = 4096;
 const WARNING_MAX_MESSAGES: usize = 64;
 const RETRY_NOTICE_MAX_MESSAGES: usize = 16;
 const RETRY_NOTICE_MAX_BYTES: usize = 16 * 1024;
-const WORKER_REQUEST_TOOL: &str = "maco_worker_request";
+const WORKER_REQUEST_TOOL: &str = "mars_worker_request";
 const WORKER_REQUEST_ID_MAX_BYTES: usize = 128;
 const WORKER_REQUEST_RESULT_MAX_BYTES: usize = 64 * 1024;
 
@@ -689,6 +689,11 @@ pub(crate) trait JsonLineTransport {
     ) -> Result<TransportRead, String>;
 
     fn send(&mut self, line: &[u8]) -> Result<(), String>;
+
+    #[cfg(test)]
+    fn expected_permission_profile<'a>(&self, requested: &'a str) -> &'a str {
+        requested
+    }
 }
 
 /// App-server JSONL over the process runner's borrowed, already-contained session.
@@ -2065,8 +2070,8 @@ where
             "method": "initialize",
             "params": {
                 "clientInfo": {
-                    "name": "maco",
-                    "title": "Multi-Agent Coding Orchestrator",
+                    "name": "mars",
+                    "title": "Multi-Agent Runtime System",
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 "capabilities": {
@@ -2131,7 +2136,7 @@ where
             "approvalPolicy".to_string(),
             Value::from(turn.approval_policy.as_str()),
         ),
-        // Production routes every surfaced request through the client-owned MACO callback.
+        // Production routes every surfaced request through the client-owned MARS callback.
         // Upstream auto_review remains experiment-only evidence because it does not review
         // actions already allowed inside the active sandbox.
         ("approvalsReviewer".to_string(), Value::from("user")),
@@ -2185,10 +2190,14 @@ where
         "user",
         "thread/start",
     )?;
+    let expected_permission_profile = turn.permission_profile.as_str();
+    #[cfg(test)]
+    let expected_permission_profile =
+        transport.expected_permission_profile(expected_permission_profile);
     require_exact_text(
         &thread_response,
         &["result", "activePermissionProfile", "id"],
-        &turn.permission_profile,
+        expected_permission_profile,
         "thread/start",
     )?;
     require_exact_text(
@@ -2992,7 +3001,7 @@ where
                                 "expectedTurnId": turn_id,
                                 "input": [{
                                     "type": "text",
-                                    "text": format!("MACO_GATE_DENIAL_V1\n{payload}"),
+                                    "text": format!("MARS_GATE_DENIAL_V1\n{payload}"),
                                     "text_elements": []
                                 }]
                             }
@@ -3116,7 +3125,7 @@ where
                                 "expectedTurnId": turn_id,
                                 "input": [{
                                     "type": "text",
-                                    "text": format!("MACO_GATE_DENIAL_V1\n{payload}"),
+                                    "text": format!("MARS_GATE_DENIAL_V1\n{payload}"),
                                     "text_elements": []
                                 }]
                             }
@@ -4297,7 +4306,7 @@ mod tests {
                     "reasoningEffort": "xhigh",
                     "approvalPolicy": "on-request",
                     "approvalsReviewer": "user",
-                    "activePermissionProfile": {"id": "maco_external_codex"},
+                    "activePermissionProfile": {"id": "mars_external_codex"},
                     "cwd": "/workspace"
                 }
             }),
@@ -4318,7 +4327,7 @@ mod tests {
     fn test_turn() -> AppServerTurn {
         AppServerTurn {
             cwd: "/workspace".to_string(),
-            permission_profile: "maco_external_codex".to_string(),
+            permission_profile: "mars_external_codex".to_string(),
             approval_policy: AppServerApprovalPolicy::OnRequest,
             prompt: "perform the bounded task".to_string(),
             model: None,
@@ -4382,6 +4391,41 @@ mod tests {
         include_str!("../tests/fixtures/codex-0.162.0/auditor-turn.jsonl");
     const CODEX_0162_WORKER_TURN: &str =
         include_str!("../tests/fixtures/codex-0.162.0/worker-turn.jsonl");
+    const CODEX_0162_PERMISSION_PROFILE: &str = "maco_external_codex";
+
+    // Compare against the exact profile recorded in the historical response.
+    // Forward the original wire bytes and use the ordinary MARS request builder.
+    struct Captured0162Transport<'a, T>(&'a mut T);
+
+    impl<T: JsonLineTransport> JsonLineTransport for Captured0162Transport<'_, T> {
+        fn receive(
+            &mut self,
+            wait: Duration,
+            max_line_bytes: usize,
+            destination: &mut Vec<u8>,
+        ) -> Result<TransportRead, String> {
+            self.0.receive(wait, max_line_bytes, destination)
+        }
+
+        fn send(&mut self, line: &[u8]) -> Result<(), String> {
+            self.0.send(line)
+        }
+
+        fn expected_permission_profile<'a>(&self, _requested: &'a str) -> &'a str {
+            CODEX_0162_PERMISSION_PROFILE
+        }
+    }
+
+    fn assert_mars_start_requests(transport: &FakeTransport) {
+        for method in ["thread/start", "turn/start"] {
+            let request = transport
+                .sent
+                .iter()
+                .find(|message| message["method"] == method)
+                .unwrap_or_else(|| panic!("missing {method} request"));
+            assert_eq!(request["params"]["permissions"], "mars_external_codex");
+        }
+    }
 
     fn captured_0162_values(capture: &str) -> Vec<Value> {
         capture
@@ -4397,7 +4441,7 @@ mod tests {
         turn.model = Some("gpt-6.1-sol".to_string());
         turn.minimum_effort = Some("xhigh".to_string());
         run_app_server_turn(
-            transport,
+            &mut Captured0162Transport(transport),
             &turn,
             AppServerLimits::default(),
             &mut |request: ApprovalRequest| {
@@ -4407,6 +4451,63 @@ mod tests {
             },
             || false,
         )
+    }
+
+    #[test]
+    fn captured_profile_is_replay_only_and_mismatches_stop_before_turn_start() {
+        for (replay, echoed_profile) in [
+            (false, Some(CODEX_0162_PERMISSION_PROFILE)),
+            (false, Some("broader_profile")),
+            (false, None),
+            (true, Some("mars_external_codex")),
+            (true, Some("broader_profile")),
+            (true, None),
+        ] {
+            let mut messages = base_messages();
+            if let Some(id) = echoed_profile {
+                messages[1]["result"]["activePermissionProfile"]["id"] = json!(id);
+            } else {
+                messages[1]["result"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("activePermissionProfile");
+            }
+            let mut transport = FakeTransport::from_values(messages);
+            let result = if replay {
+                run_captured_0162_transport(&mut transport)
+            } else {
+                run_app_server_turn(
+                    &mut transport,
+                    &test_turn(),
+                    AppServerLimits::default(),
+                    &mut |_: ApprovalRequest| panic!("invalid profile grants no approval"),
+                    || false,
+                )
+            };
+            let error = result.expect_err("invalid profile must stop the turn");
+            if echoed_profile.is_some() {
+                assert!(matches!(
+                    error,
+                    AppServerError::Unexpected {
+                        phase: "thread/start",
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    AppServerError::Malformed {
+                        phase: "thread/start",
+                        ..
+                    }
+                ));
+            }
+            assert_eq!(
+                thread_start_message(&transport)["params"]["permissions"],
+                "mars_external_codex"
+            );
+            assert_eq!(transport.sent.last().unwrap()["method"], "thread/start");
+        }
     }
 
     #[test]
@@ -4545,7 +4646,7 @@ mod tests {
             turn.model = Some("gpt-6.1-sol".to_string());
             turn.minimum_effort = Some("xhigh".to_string());
             let outcome = run_app_server_turn(
-                &mut transport,
+                &mut Captured0162Transport(&mut transport),
                 &turn,
                 AppServerLimits::default(),
                 &mut |request: ApprovalRequest| {
@@ -4555,6 +4656,7 @@ mod tests {
                 || false,
             )
             .expect("terminal evidence is independent of redundant progress");
+            assert_mars_start_requests(&transport.inner);
             assert_eq!(transport.emitted, expected);
             assert!(transport.inner.incoming.is_empty());
             assert_eq!(outcome.messages_received, expected.len());
@@ -4630,12 +4732,13 @@ mod tests {
         let mut reviewed = 0;
         let mut partial = None;
         let error = run_app_server_turn_observed(
-            &mut transport,
+            &mut Captured0162Transport(&mut transport),
             &turn,
             AppServerLimits::default(),
             &mut |request: ApprovalRequest| {
                 reviewed += 1;
                 assert_eq!(request.kind, ApprovalKind::CommandExecution);
+                assert!(!request.ceiling_expansion_requested);
                 assert!(request
                     .command
                     .as_deref()
@@ -4653,6 +4756,7 @@ mod tests {
             AppServerError::Cancelled { phase: "approval" }
         ));
         assert_eq!(reviewed, 1);
+        assert_mars_start_requests(&transport);
         assert!(transport.incoming.is_empty());
         assert!(transport
             .sent
@@ -4689,6 +4793,7 @@ mod tests {
                 ..FakeTransport::default()
             };
             let outcome = run_captured_0162_transport(&mut transport).expect("full captured turn");
+            assert_mars_start_requests(&transport);
             assert_eq!(outcome.status, TurnTerminalStatus::Completed);
             assert_eq!(outcome.resolved_model, "gpt-6.1-sol");
             assert_eq!(outcome.resolved_effort.as_deref(), Some("xhigh"));
@@ -4811,8 +4916,9 @@ mod tests {
             // The same prefixes without a continuation must remain incomplete;
             // account metadata alone conveys neither tokens nor completion.
             let mut partial = None;
+            let mut truncated = FakeTransport::from_values(captured_0162_values(capture));
             let error = run_app_server_turn_observed(
-                &mut FakeTransport::from_values(captured_0162_values(capture)),
+                &mut Captured0162Transport(&mut truncated),
                 &test_turn(),
                 AppServerLimits::default(),
                 &mut |_: ApprovalRequest| panic!("no approval"),
@@ -5275,11 +5381,17 @@ mod tests {
         ));
         assert_eq!(start["result"]["model"], "gpt-6.1-sol");
         assert_eq!(start["result"]["reasoningEffort"], "xhigh");
+        assert_eq!(
+            start["result"]["activePermissionProfile"]["id"],
+            CODEX_0162_PERMISSION_PROFILE
+        );
         let mut messages = command_observation_messages();
         messages[0] = capture[0].clone();
         messages[1] = start.clone();
         messages.insert(1, notice.clone());
-        let outcome = run_command_observation_messages(messages).unwrap();
+        let mut transport = FakeTransport::from_values(messages);
+        let outcome = run_captured_0162_transport(&mut transport).unwrap();
+        assert_mars_start_requests(&transport);
         assert_eq!(outcome.resolved_model, "gpt-6.1-sol");
         assert_eq!(outcome.resolved_effort.as_deref(), Some("xhigh"));
         for field in ["emittedAtMs", "unexpected"] {
@@ -7292,7 +7404,7 @@ mod tests {
 
     #[test]
     fn app_server_rejects_duplicate_provider_start_settings_in_original_response() {
-        let duplicate = br#"{"id":2,"result":{"thread":{"id":"thread-1"},"model":"gpt-5.6-sol","model":"gpt-5.6-luna","reasoningEffort":"xhigh","approvalPolicy":"on-request","approvalsReviewer":"user","activePermissionProfile":{"id":"maco_external_codex"},"cwd":"/workspace"}}"#;
+        let duplicate = br#"{"id":2,"result":{"thread":{"id":"thread-1"},"model":"gpt-5.6-sol","model":"gpt-5.6-luna","reasoningEffort":"xhigh","approvalPolicy":"on-request","approvalsReviewer":"user","activePermissionProfile":{"id":"mars_external_codex"},"cwd":"/workspace"}}"#;
         assert!(!valid_thread_start_settings_response(duplicate));
         let mut transport = FakeTransport::from_values(command_observation_messages());
         let response_index = transport.incoming.len() - 2;

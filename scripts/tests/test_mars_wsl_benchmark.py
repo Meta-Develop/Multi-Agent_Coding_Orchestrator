@@ -49,7 +49,7 @@ class PlanningTests(unittest.TestCase):
 
     def test_invalid_paths(self):
         for path in ("/", "relative", "/a/../b", "/a/./b", "/a//b", "/a/",
-                     "//server/path", "/repo/.git/private", "/repo/.maco/state", "/a\n/b", "C:\\bench"):
+                     "//server/path", "/repo/.git/private", "/repo/.mars/state", "/a\n/b", "C:\\bench"):
             with self.subTest(path=path), self.assertRaises(BENCH.Refusal):
                 BENCH.plan(path, "/scratch/bench")
 

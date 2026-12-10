@@ -9,7 +9,7 @@ pub(super) fn discover_repo_root(repo_path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn run_dir(repo: &Path, run_id: &RunId) -> PathBuf {
-    repo.join(".maco")
+    repo.join(".mars")
         .join("o2")
         .join("runs")
         .join(run_id.as_str())

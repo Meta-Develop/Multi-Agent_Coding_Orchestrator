@@ -45,7 +45,7 @@ const COMMENT_EFFECT_PREFIX: &str = "coord-comment:";
 const CAS_EFFECT_PREFIX: &str = "coord-cas:";
 const GITHUB_CREATE_COMMIT_ON_BRANCH: &str =
     "mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}";
-const CAS_COMMIT_HEADLINE: &str = "maco coordination journal CAS";
+const CAS_COMMIT_HEADLINE: &str = "mars coordination journal CAS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoordinationGithubAdapterConfig {
@@ -2132,7 +2132,7 @@ fn validate_pointer_path(value: &str) -> Result<()> {
         || value.contains('\\')
         || value.contains("..")
         || value.starts_with(".agents/")
-        || value.starts_with(".maco/")
+        || value.starts_with(".mars/")
     {
         bail!("coordination pointer path must be one top-level repository-relative filename");
     }
@@ -2542,8 +2542,8 @@ mod tests {
     const CHILD_TREE: &str = "dddddddddddddddddddddddddddddddddddddddd";
     const GRANDCHILD_TREE: &str = "2222222222222222222222222222222222222222";
     const POINTER_BLOB: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    const ISSUE_HTML_URL: &str = "https://github.com/meta-develop/maco/issues/89";
-    const ISSUE_API_URL: &str = "https://api.github.com/repos/meta-develop/maco/issues/89";
+    const ISSUE_HTML_URL: &str = "https://github.com/meta-develop/mars/issues/89";
+    const ISSUE_API_URL: &str = "https://api.github.com/repos/meta-develop/mars/issues/89";
 
     struct ScriptedCoordinationRunner {
         responses: Mutex<VecDeque<String>>,
@@ -2628,7 +2628,7 @@ mod tests {
     fn item() -> ForgeItem {
         let repository = super::super::forge_transport::ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             github_node_object_id(ProviderObjectKind::Repository, "R_repo").expect("repo id"),
         )
         .expect("repository");
@@ -2647,9 +2647,9 @@ mod tests {
     fn sample_adapter_open(worktree: PathBuf) -> CoordinationGithubAdapterOpenInput {
         CoordinationGithubAdapterOpenInput {
             worktree,
-            repository_selector: "github.com/meta-develop/maco".to_string(),
+            repository_selector: "github.com/meta-develop/mars".to_string(),
             anchor_item: item(),
-            journal_ref: "refs/heads/maco/coordination/journal".to_string(),
+            journal_ref: "refs/heads/mars/coordination/journal".to_string(),
             anchor_commit_oid: ANCHOR_OID.to_string(),
             pointer_path: None,
             trusted_actors: vec![actor("trusted-a")],
@@ -2659,7 +2659,7 @@ mod tests {
 
     fn identity_responses() -> [String; 3] {
         [
-            serde_json::json!({"node_id":"R_repo","full_name":"meta-develop/maco"}).to_string(),
+            serde_json::json!({"node_id":"R_repo","full_name":"meta-develop/mars"}).to_string(),
             serde_json::json!({
                 "node_id":"I_issue","number":89,
                 "url":ISSUE_API_URL,"html_url":ISSUE_HTML_URL,
@@ -2696,7 +2696,7 @@ mod tests {
         serde_json::json!({
             "id": database_id,
             "node_id": node_id,
-            "html_url": format!("https://github.com/meta-develop/maco/issues/89#issuecomment-{database_id}"),
+            "html_url": format!("https://github.com/meta-develop/mars/issues/89#issuecomment-{database_id}"),
             "issue_url": ISSUE_API_URL,
             "body": body,
             "created_at": "2026-08-16T00:00:00Z",
@@ -2707,10 +2707,10 @@ mod tests {
 
     #[test]
     fn create_commit_on_branch_graphql_uses_commit_message_object() {
-        let repository = github_repository_identity_from_selector("github.com/meta-develop/maco")
+        let repository = github_repository_identity_from_selector("github.com/meta-develop/mars")
             .expect("repository");
         let (_, stdin) = CoordinationGithubOperation::CreateCommitOnBranch {
-            branch_name: "maco/coordination/journal".to_string(),
+            branch_name: "mars/coordination/journal".to_string(),
             expected_head_oid: ANCHOR_OID.to_string(),
             pointer_path: "maco-coordination.json".to_string(),
             pointer_contents: "{}".to_string(),
@@ -2730,21 +2730,21 @@ mod tests {
         assert_eq!(message["headline"], CAS_COMMIT_HEADLINE);
         assert_eq!(
             payload["variables"]["input"]["branch"]["repositoryNameWithOwner"],
-            "meta-develop/maco"
+            "meta-develop/mars"
         );
     }
 
     #[test]
     fn branch_path_segments_are_url_encoded_in_protection_request() {
-        let repository = github_repository_identity_from_selector("github.com/meta-develop/maco")
+        let repository = github_repository_identity_from_selector("github.com/meta-develop/mars")
             .expect("repository");
         let (args, _) = CoordinationGithubOperation::JournalBranchProtection {
-            branch_name: "maco/coord#1".to_string(),
+            branch_name: "mars/coord#1".to_string(),
         }
         .command(&repository)
         .expect("command");
         let endpoint = args.last().expect("endpoint").to_str().expect("utf8");
-        assert!(endpoint.contains("maco%2Fcoord%231"));
+        assert!(endpoint.contains("mars%2Fcoord%231"));
     }
 
     #[test]
@@ -2777,7 +2777,7 @@ mod tests {
         let comment = GithubCommentWire {
             id: 101,
             node_id: "IC_comment".to_string(),
-            html_url: "https://github.com/meta-develop/maco/issues/89#issuecomment-101".to_string(),
+            html_url: "https://github.com/meta-develop/mars/issues/89#issuecomment-101".to_string(),
             issue_url: ISSUE_API_URL.to_string(),
             body: "body".to_string(),
             created_at: "2026-08-16T00:00:00Z".to_string(),
@@ -2905,7 +2905,7 @@ mod tests {
         (oid, json)
     }
 
-    const JOURNAL_BRANCH_REF: &str = "refs/heads/maco/coordination/journal";
+    const JOURNAL_BRANCH_REF: &str = "refs/heads/mars/coordination/journal";
 
     fn json_ref_head(oid: &str) -> String {
         serde_json::json!({ "object": { "sha": oid } }).to_string()
@@ -3256,7 +3256,7 @@ mod tests {
             mutation_plan(&intent, &author);
         let comment_receipt = CoordinationCommentReceipt {
             provider_comment_id: 101,
-            url: "https://github.com/meta-develop/maco/issues/89#issuecomment-101".to_string(),
+            url: "https://github.com/meta-develop/mars/issues/89#issuecomment-101".to_string(),
             author_login: "trusted-a".to_string(),
         };
         let mut wal: DefaultEffectWal = EffectWal::open_or_create_planned(
@@ -3417,7 +3417,7 @@ mod tests {
         let (pointer_blob_oid, pointer_blob_json) = blob_wire(&pointer_file);
         let comment_receipt = CoordinationCommentReceipt {
             provider_comment_id: 101,
-            url: "https://github.com/meta-develop/maco/issues/89#issuecomment-101".to_string(),
+            url: "https://github.com/meta-develop/mars/issues/89#issuecomment-101".to_string(),
             author_login: "trusted-a".to_string(),
         };
         let (logical_id, comment_effect_id, cas_effect_id, planned) =
@@ -3550,7 +3550,7 @@ mod tests {
             mutation_plan(&intent, &author);
         let comment_receipt = CoordinationCommentReceipt {
             provider_comment_id: 101,
-            url: "https://github.com/meta-develop/maco/issues/89#issuecomment-101".to_string(),
+            url: "https://github.com/meta-develop/mars/issues/89#issuecomment-101".to_string(),
             author_login: "trusted-a".to_string(),
         };
         let cas_receipt = CoordinationCasReceipt {

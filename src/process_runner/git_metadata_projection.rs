@@ -1,5 +1,6 @@
 //! Preserve public paths without a live host carrier for absent private state.
 use super::*;
+use crate::machine_global::REPOSITORY_STATE_REGISTRY_BASENAME;
 use crate::safe_state::SafeRoot;
 
 pub(super) struct GitMetadataProjection {
@@ -60,14 +61,11 @@ pub(super) fn prepare(
         .collect::<Vec<_>>();
     let mut carriers = BTreeMap::new();
     for path in hidden {
-        let registry = path.file_name().and_then(OsStr::to_str)
-            == Some(".maco-repository-state-registrations-v1");
+        let basename = path.file_name().and_then(OsStr::to_str);
+        let registry = basename == Some(REPOSITORY_STATE_REGISTRY_BASENAME);
         // These absent children require a private carrier instead of hiding
         // their parent, which may contain the repository itself.
-        if !matches!(
-            path.file_name().and_then(OsStr::to_str),
-            Some("maco" | "maco-state-migration-v1" | ".maco-repository-state-registrations-v1")
-        ) {
+        if !registry && !matches!(basename, Some("maco" | "maco-state-migration-v1")) {
             continue;
         }
         match fs::symlink_metadata(path) {
@@ -372,7 +370,7 @@ mod tests {
         let hidden = vec![
             common.join("maco"),
             common.join("maco-state-migration-v1"),
-            home.join(".maco-repository-state-registrations-v1"),
+            home.join(REPOSITORY_STATE_REGISTRY_BASENAME),
         ];
         let mut roots = vec![common.join("objects")];
         let mut files = vec![common.join("HEAD")];
@@ -421,7 +419,7 @@ mod tests {
                 let public = home.join("public");
                 fs::create_dir(&public)?;
                 fs::write(public.join("sentinel"), "public")?;
-                let registry = home.join(".maco-repository-state-registrations-v1");
+                let registry = home.join(REPOSITORY_STATE_REGISTRY_BASENAME);
                 let profile = if writable {
                     StrictOfflineWorkspaceProfile::read_write(&workspace)
                 } else {

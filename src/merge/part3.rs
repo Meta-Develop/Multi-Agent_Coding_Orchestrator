@@ -1456,7 +1456,7 @@ fn disabled_git_path(runtime_root: &Path, label: &str) -> PathBuf {
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     runtime_root.join(format!(
-        "maco-disabled-{label}-{}-{nanos}",
+        "mars-disabled-{label}-{}-{nanos}",
         std::process::id()
     ))
 }
@@ -1518,7 +1518,7 @@ fn private_unix_runtime_root() -> Result<PathBuf> {
             temporary
         }
     };
-    let directory = parent.join(format!("maco-runtime-{uid}"));
+    let directory = parent.join(format!("mars-runtime-{uid}"));
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     match builder.create(&directory) {

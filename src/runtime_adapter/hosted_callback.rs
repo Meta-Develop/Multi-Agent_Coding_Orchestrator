@@ -1,4 +1,4 @@
-//! MACO-owned blocking pre-action gate and Claude Code PreToolUse host.
+//! MARS-owned blocking pre-action gate and Claude Code PreToolUse host.
 //!
 //! Every proposed tool, filesystem, or destructive action is reviewed. Allow is
 //! required before the action may proceed. Deny is fail-closed and journaled.
@@ -23,7 +23,7 @@ use std::{
 pub const HOSTED_CALLBACK_JOURNAL_VERSION: u32 = 1;
 pub const CLAUDE_PRETOOLUSE_EVENT: &str = "PreToolUse";
 const ALL_TOOLS_MATCHER: &str = "*";
-const HOOK_FILE_NAME: &str = "maco-hosted-pretooluse";
+const HOOK_FILE_NAME: &str = "mars-hosted-pretooluse";
 const ALLOW_TOOLS_FILE_NAME: &str = "allow-tools";
 const JOURNAL_FILE_NAME: &str = "journal.jsonl";
 const ATTACHMENT_FILE_NAME: &str = "attachment.json";
@@ -32,9 +32,9 @@ const CLAUDE_CONFIG_DIR_NAME: &str = "claude-config";
 
 const PRETOOLUSE_HOOK_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-DIR="${MACO_HOSTED_CALLBACK_DIR:-__MACO_HOSTED_CALLBACK_DIR__}"
+DIR="${MARS_HOSTED_CALLBACK_DIR:-__MARS_HOSTED_CALLBACK_DIR__}"
 if [ ! -d "$DIR" ]; then
-  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"MACO hosted callback directory is missing"}}'
+  printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"MARS hosted callback directory is missing"}}'
   exit 0
 fi
 request=$(cat)
@@ -42,10 +42,10 @@ tool_name=$(printf '%s' "$request" | sed -n 's/.*"tool_name"[[:space:]]*:[[:spac
 allow_file="$DIR/allow-tools"
 journal="$DIR/journal.jsonl"
 decision="deny"
-reason="MACO hosted callback denied the action"
+reason="MARS hosted callback denied the action"
 if [ -n "$tool_name" ] && [ -f "$allow_file" ] && grep -Fxq "$tool_name" "$allow_file"; then
   decision="allow"
-  reason="MACO hosted callback allowed a listed tool"
+  reason="MARS hosted callback allowed a listed tool"
 fi
 printf '%s\n' "{\"source\":\"pretooluse-hook\",\"tool_name\":\"${tool_name}\",\"decision\":\"${decision}\",\"reason\":\"${reason}\"}" >> "$journal"
 printf '%s\n' "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"${decision}\",\"permissionDecisionReason\":\"${reason}\"}}"
@@ -141,7 +141,7 @@ impl HostedHookResult {
     }
 }
 
-/// MACO-owned blocking reviewer. Unattached instances deny every action.
+/// MARS-owned blocking reviewer. Unattached instances deny every action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostedPreActionGate {
     attached: bool,
@@ -293,7 +293,7 @@ impl ClaudePreToolUseHost {
         let attachment_path = callback_dir.join(ATTACHMENT_FILE_NAME);
 
         let hook = PRETOOLUSE_HOOK_SCRIPT.replace(
-            "__MACO_HOSTED_CALLBACK_DIR__",
+            "__MARS_HOSTED_CALLBACK_DIR__",
             &unix_path_display(&callback_dir),
         );
         fs::write(&hook_path, hook)
@@ -811,7 +811,7 @@ mod tests {
         let host = ClaudePreToolUseHost::attach(temp.path())?;
         let fixture = HostedCallbackFixtureRunner::fixture_path("pretooluse-bash-rm.json");
         let mut child = Command::new(host.attachment().hook_path())
-            .env("MACO_HOSTED_CALLBACK_DIR", host.attachment().callback_dir())
+            .env("MARS_HOSTED_CALLBACK_DIR", host.attachment().callback_dir())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

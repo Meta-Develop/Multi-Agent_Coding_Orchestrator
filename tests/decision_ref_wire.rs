@@ -50,7 +50,7 @@ fn write_plan(repo: &Path, name: &str, contents: &str) -> std::path::PathBuf {
     path
 }
 
-fn git_common_maco_exists(repo: &Path) -> bool {
+fn git_common_mars_exists(repo: &Path) -> bool {
     repo.join(".git").join("maco").exists()
 }
 
@@ -64,7 +64,7 @@ fn plan_without_refs_validates_without_creating_a_store() {
         .expect("read-only query")
         .is_none());
     assert!(
-        !git_common_maco_exists(&repo),
+        !git_common_mars_exists(&repo),
         "plan admission without refs must not create Git-common decision-store state"
     );
 }
@@ -88,7 +88,7 @@ fn plan_with_refs_and_missing_store_fails_closed() {
         "missing-store refusal must be fail-closed: {error:#}"
     );
     assert!(
-        !git_common_maco_exists(&repo),
+        !git_common_mars_exists(&repo),
         "fail-closed plan admission must not create Git-common decision-store state"
     );
 }
@@ -103,7 +103,7 @@ fn merge_without_refs_does_not_create_a_store() {
         .expect("read-only query")
         .is_none());
     assert!(
-        !git_common_maco_exists(&repo),
+        !git_common_mars_exists(&repo),
         "merge without refs must not create Git-common decision-store state"
     );
 }
@@ -123,7 +123,7 @@ fn merge_decision_ref_flag_fails_closed_when_store_is_missing() {
         "merge --decision-ref must fail closed on a missing store: {error:#}"
     );
     assert!(
-        !git_common_maco_exists(&repo),
+        !git_common_mars_exists(&repo),
         "merge fail-closed must not create Git-common decision-store state"
     );
 }

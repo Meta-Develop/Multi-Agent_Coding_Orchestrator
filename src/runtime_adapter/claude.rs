@@ -65,7 +65,7 @@ pub(crate) const CLAUDE_MANAGED_AUXILIARY_MODEL: &str = "claude-haiku-4-5-202510
 const LOCAL_HEAD_RESPONSE: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 #[cfg(target_os = "linux")]
-const HELPER_REGISTRATION_PREFIX: &str = "MACO-CLAUDE-HELPER-V1";
+const HELPER_REGISTRATION_PREFIX: &str = "MARS-CLAUDE-HELPER-V1";
 
 pub(crate) fn admitted_native_executable(path: &Path, sha256: &str) -> bool {
     path == Path::new(CLAUDE_NATIVE_EXECUTABLE) && sha256 == CLAUDE_NATIVE_SHA256
@@ -855,7 +855,7 @@ impl ClaudeManagedRelay {
         let rear_token = local_relay_token.clone();
         let rear_deadline = binding.deadline_unix_millis;
         let rear = std::thread::Builder::new()
-            .name("maco-claude-upstream-relay".to_string())
+            .name("mars-claude-upstream-relay".to_string())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -967,7 +967,7 @@ impl ClaudeManagedRelay {
         let front_containment_owner = containment_owner;
         let deadline = binding.deadline_unix_millis;
         let front = match std::thread::Builder::new()
-            .name("maco-claude-capture-relay".to_string())
+            .name("mars-claude-capture-relay".to_string())
             .spawn(move || {
                 let mut broker = ClaudeParentBroker::new(broker_grant);
                 let mut helper_identity = None;
@@ -1378,7 +1378,7 @@ fn register_helper_connection(
     verify_registered_helper_peer(peer, &identity)?;
     write_with_shutdown(
         stream,
-        b"MACO-CLAUDE-HELPER-ACK-V1\n",
+        b"MARS-CLAUDE-HELPER-ACK-V1\n",
         shutdown,
         deadline_unix_millis,
         "Claude helper registration acknowledgement",
@@ -3871,7 +3871,7 @@ mod tests {
         let owner = crate::process_runner::ClaudeContainmentOwnerBinding::new();
         owner
             .bind(crate::process_runner::ClaudeContainmentOwnerIdentity {
-                unit: "maco-process-test.service".to_string(),
+                unit: "mars-process-test.service".to_string(),
                 cgroup: cgroup.clone(),
             })
             .unwrap();
@@ -3882,7 +3882,7 @@ mod tests {
         let start = process_start_ticks(peer.pid).unwrap();
         writeln!(
             helper,
-            "{HELPER_REGISTRATION_PREFIX}\t{nonce}\t{}\t{start}\tmaco-process-test.service\t{cgroup}",
+            "{HELPER_REGISTRATION_PREFIX}\t{nonce}\t{}\t{start}\tmars-process-test.service\t{cgroup}",
             peer.pid
         )
         .unwrap();
@@ -3899,7 +3899,7 @@ mod tests {
         assert_eq!(identity.pid, peer.pid);
         assert_eq!(identity.start_ticks, start);
         assert_eq!(identity.cgroup, cgroup);
-        let expected_acknowledgement = b"MACO-CLAUDE-HELPER-ACK-V1\n";
+        let expected_acknowledgement = b"MARS-CLAUDE-HELPER-ACK-V1\n";
         let mut acknowledgement = vec![0; expected_acknowledgement.len()];
         helper.read_exact(&mut acknowledgement).unwrap();
         assert_eq!(acknowledgement.as_slice(), expected_acknowledgement);
@@ -3908,7 +3908,7 @@ mod tests {
         let peer = unix_peer_credentials(&parent).unwrap();
         writeln!(
             helper,
-            "{HELPER_REGISTRATION_PREFIX}\t{nonce}\t{}\t{}\tmaco-process-test.service\t{cgroup}",
+            "{HELPER_REGISTRATION_PREFIX}\t{nonce}\t{}\t{}\tmars-process-test.service\t{cgroup}",
             peer.pid,
             start.saturating_add(1)
         )

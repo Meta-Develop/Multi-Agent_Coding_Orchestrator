@@ -1693,7 +1693,7 @@ mod tests {
     fn item_with_id(provider_id: &str, number: u64) -> ForgeItem {
         let repository = ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             object(ProviderObjectKind::Repository, "R_repo"),
         )
         .expect("valid repository");
@@ -1728,7 +1728,7 @@ mod tests {
             object(ProviderObjectKind::Comment, id),
             author.clone(),
             body,
-            format!("https://github.com/meta-develop/maco/issues/89#issuecomment-{id}"),
+            format!("https://github.com/meta-develop/mars/issues/89#issuecomment-{id}"),
             ForgeTimestamp::new(timestamp).expect("valid timestamp"),
         )
         .expect("valid comment")

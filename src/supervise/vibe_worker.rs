@@ -303,7 +303,7 @@ pub(super) fn validate_assignment(
 /// A runtime-native bridge launches its terminal workers inside the enclosing
 /// child session and cannot run Vibe, so the refusal is explicit rather than a
 /// silent fallthrough into another runtime arm. Managed parent cycles launch
-/// Vibe Workers through MACO's contained terminal Worker runner instead (#1051).
+/// Vibe Workers through MARS's contained terminal Worker runner instead (#1051).
 pub(super) fn refuse_nested_worker_launch() -> Result<()> {
     bail!("Vibe is not admitted for Worker assignments under a runtime-native child bridge")
 }

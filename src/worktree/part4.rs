@@ -629,10 +629,14 @@ where
                     "--others",
                     "--ignored",
                     "--exclude-standard",
-                    "--exclude=!.maco",
-                    "--exclude=!.maco/**",
-                    "--exclude=!.maco-cache",
-                    "--exclude=!.maco-cache/**",
+                    "--exclude=!.mars",
+                    "--exclude=!.mars/**",
+                    "--exclude=!.mars-cache",
+                    "--exclude=!.mars-cache/**",
+                    "--exclude=!/.maco",
+                    "--exclude=!/.maco/**",
+                    "--exclude=!/.maco-cache",
+                    "--exclude=!/.maco-cache/**",
                     "--exclude=!target",
                     "--exclude=!target/**",
                     "--exclude=!.agent/temp",
@@ -1235,10 +1239,12 @@ pub(crate) fn parse_bounded_local_git_config(
     })
 }
 
-const MACO_STATUS_EXCLUDES: &[u8] = b"\n.maco/\n.maco-cache/\n.agent/temp/\n.agent/storage/\n.agents/live/\n.agents/temp/\n.agents/storage/\ntarget/\n.worktrees/\n.worktrees-quarantine-*/\n";
+const MARS_STATUS_EXCLUDES: &[u8] = b"\n.mars/\n.mars-cache/\n/.maco/\n/.maco-cache/\n.agent/temp/\n.agent/storage/\n.agents/live/\n.agents/temp/\n.agents/storage/\ntarget/\n.worktrees/\n.worktrees-quarantine-*/\n";
 
 fn is_bounded_status_runtime_path(path: &Path) -> bool {
-    path.starts_with(".maco")
+    path.starts_with(".mars")
+        || path.starts_with(".mars-cache")
+        || path.starts_with(".maco")
         || path.starts_with(".maco-cache")
         || path.starts_with("target")
         || path.starts_with(".agent/temp")
@@ -1247,6 +1253,17 @@ fn is_bounded_status_runtime_path(path: &Path) -> bool {
         || path.starts_with(".agents/temp")
         || path.starts_with(".agents/storage")
         || crate::repo_map::is_ignored_worktree_store_path(path)
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_status_excludes_only_retained_runtime_root_components() {
+    for path in [".maco", ".maco/state", ".maco-cache", ".maco-cache/blob"] {
+        assert!(is_bounded_status_runtime_path(Path::new(path)), "{path}");
+    }
+    for path in [".maco-cache-docs/blob", "src/.maco/state", ".maco.rs"] {
+        assert!(!is_bounded_status_runtime_path(Path::new(path)), "{path}");
+    }
 }
 
 fn append_nested_repository_excludes(excludes: &mut Vec<u8>, boundaries: &[PathBuf]) -> Result<()> {
@@ -1445,7 +1462,7 @@ fn validate_bounded_git_text_inputs_bound(
     }
     ensure_worktree_status_deadline(deadline, "after Git metadata prevalidation")?;
     let mut effective_exclude = info_exclude.unwrap_or_default();
-    effective_exclude.extend_from_slice(MACO_STATUS_EXCLUDES);
+    effective_exclude.extend_from_slice(MARS_STATUS_EXCLUDES);
     let generated_exclude_start = effective_exclude.len();
     append_nested_repository_excludes(
         &mut effective_exclude,
@@ -1797,7 +1814,7 @@ fn external_bounded_status_runtime_root(
     let parent = SafeRoot::open_existing(crate::process_runner::trusted_linux_runtime_root()?)?;
     let mount = parent.linux_mount_id()?;
     let name = format!(
-        "maco-worktree-status-external-{}",
+        "mars-worktree-status-external-{}",
         crate::artifacts::state_auth::sha256_hex(namespace.as_os_str().as_bytes())
     );
     let root = SafeRoot::open_or_create(parent.direct_child(&name)?)?;
@@ -1820,7 +1837,7 @@ fn external_bounded_status_runtime_root(
 }
 
 #[cfg(target_os = "linux")]
-const BOUNDED_STATUS_RUNTIME_ROOT_ENV: &str = "MACO_BOUNDED_STATUS_RUNTIME_ROOT";
+const BOUNDED_STATUS_RUNTIME_ROOT_ENV: &str = "MARS_BOUNDED_STATUS_RUNTIME_ROOT";
 
 #[cfg(target_os = "linux")]
 struct BoundedStatusRuntimeRootConfig {
@@ -1892,7 +1909,7 @@ fn shared_bounded_status_runtime_root_name(worktree: &Path) -> String {
     // beneath sticky /tmp; the checksum is a namespace, not a security proof.
     let binding = stable_checksum(worktree.as_os_str().as_bytes());
     format!(
-        "maco-worktree-status-{}-{binding}",
+        "mars-worktree-status-{}-{binding}",
         bounded_status_runtime_user_id()
     )
 }
@@ -1970,10 +1987,10 @@ fn worktree_local_bounded_status_runtime_root(
     };
     let binding = stable_checksum(location.as_os_str().as_bytes());
     let directory_name = if cfg!(test) {
-        format!(".maco-test-worktree-status-{binding}")
+        format!(".mars-test-worktree-status-{binding}")
     } else {
         format!(
-            ".maco-worktree-status-{}-{binding}",
+            ".mars-worktree-status-{}-{binding}",
             bounded_status_runtime_user_id()
         )
     };

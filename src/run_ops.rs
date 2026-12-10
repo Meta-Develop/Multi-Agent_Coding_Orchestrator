@@ -574,7 +574,7 @@ fn capture_runtime_probe(spec: &LaunchPreflightSpec) -> Result<Value> {
 fn supervisor_process_argv() -> Vec<String> {
     let args = std::env::args().collect::<Vec<_>>();
     if args.is_empty() {
-        vec!["maco".to_string()]
+        vec!["mars".to_string()]
     } else {
         args
     }
@@ -627,7 +627,7 @@ mod tests {
         let tree_id = index.write_tree().expect("tree");
         let tree = repo.find_tree(tree_id).expect("find tree");
         let signature =
-            Signature::now("maco test", "maco-test@example.invalid").expect("signature");
+            Signature::now("mars test", "mars-test@example.invalid").expect("signature");
         repo.commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
             .expect("commit");
         (temp, path)

@@ -66,7 +66,7 @@ function projected(runs: SessionRun[] = []): SessionResponse {
 }
 // Render the production hash entry with its existing cold lazy-route budget.
 async function boot(id = ID) {
-  localStorage.setItem('maco.sessions.v1.selected', id)
+  localStorage.setItem('mars.sessions.v1.selected', id)
   container = document.createElement('div')
   container.id = 'root'
   document.body.append(container)
@@ -623,7 +623,7 @@ it.each([
     })
     expect(calls().filter((r) => r.command === 'start')).toEqual([request])
     expect(readPending()).toEqual(request)
-    const pending = localStorage.getItem('maco.sessions.v1.pending')
+    const pending = localStorage.getItem('mars.sessions.v1.pending')
     expect(JSON.parse(pending!)).toEqual({ ...request, binding })
     expect(
       screen.getByRole('textbox', { name: 'Issue implementation task' }),
@@ -642,10 +642,10 @@ it.each([
       'service_mismatch',
     )
     expect(readPending()).toEqual(request)
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(pending)
     await reopenSessions(user)
     expect(readPending()).toEqual(request)
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(pending)
     expect(calls().filter((r) => r.command === 'start')).toEqual([
       request,
       request,
@@ -686,7 +686,7 @@ it('carries actual session evidence to Overview and reconnects the offered run d
   expect(screen.getByText(/Remote fixture/)).toHaveTextContent(
     'Not refreshed on this page',
   )
-  localStorage.setItem('maco.sessions.v1.selected', PLAN)
+  localStorage.setItem('mars.sessions.v1.selected', PLAN)
   const before = calls().length
   await user.click(screen.getByRole('link', { name: `Open run ${ID}` }))
   await screen.findByRole('heading', { name: 'Sessions' })
@@ -777,8 +777,8 @@ it('uses the real app entry for exact preview confirmation, candidate changes, d
   await screen.findByRole('heading', { name: 'Sessions' }, { timeout: 15000 })
   expect(calls().filter((r) => r.command === 'apply')).toHaveLength(1)
   await connect()
-  expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
-  expect(JSON.parse(localStorage.getItem('maco.sessions.v1.attempt')!)).toEqual(
+  expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(ID)
+  expect(JSON.parse(localStorage.getItem('mars.sessions.v1.attempt')!)).toEqual(
     { run_id: ID, attempt: 1, native_run_id: ID },
   )
   await user.type(
@@ -865,7 +865,7 @@ it('answers only the current planning question with bounded typed scope and pres
       new RegExp(`Native attempt: ${fixture.answer.result.native_run_id}`),
     ),
   ).toBeVisible()
-  expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(PLAN)
+  expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(PLAN)
   expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
 }, 30000)
 
@@ -1022,7 +1022,7 @@ it('shows the producer-verified immutable public issue identity and fingerprint 
   await waitFor(() =>
     expect(calls().filter((r) => r.command === 'status')).toHaveLength(2),
   )
-  expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(status.run_id)
+  expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(status.run_id)
   expect(calls().some((r) => r.command === 'start')).toBe(false)
 })
 
@@ -1069,7 +1069,7 @@ it('reports re-audit submission separately from review authority and keeps the s
       new RegExp(`Evidence-only re-audit run: ${fixture.review.result.run_id}`),
     ),
   ).toHaveTextContent('submission is not independent approval')
-  expect(localStorage.getItem('maco.sessions.v1.selected')).toBe(ID)
+  expect(localStorage.getItem('mars.sessions.v1.selected')).toBe(ID)
   expect(calls().filter((r) => r.command === 'review')).toEqual([
     {
       command: 'review',
@@ -1131,7 +1131,7 @@ it('preserves the verified issue fingerprint when a stale list and status substi
   )
   expect(screen.getByText(new RegExp(`SHA-256 ${originalHash}`))).toBeVisible()
   expect(
-    JSON.parse(localStorage.getItem('maco.sessions.v1.attempt')!).issue.sha256,
+    JSON.parse(localStorage.getItem('mars.sessions.v1.attempt')!).issue.sha256,
   ).toBe(originalHash)
 })
 
@@ -1176,7 +1176,7 @@ it.each(['repository_mismatch', 'issue_is_pull_request', 'issue_too_large'])(
     await screen.findByRole('alert')
     const first = calls().filter((r) => r.command === 'start')
     expect(first).toHaveLength(1)
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBeNull()
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBeNull()
     expect(screen.getByRole('textbox', { name: 'GitHub owner' })).toBeEnabled()
     expect(
       screen.queryByText('Start acknowledgement pending'),
@@ -1263,11 +1263,11 @@ it.each([
     await user.click(screen.getByRole('button', { name: 'Start session' }))
     await screen.findByRole('alert')
     const first = calls().find((r) => r.command === 'start')!
-    const pending = localStorage.getItem('maco.sessions.v1.pending')
+    const pending = localStorage.getItem('mars.sessions.v1.pending')
     expect(JSON.parse(pending!)).toEqual({ ...first, binding })
     expect(screen.getByRole('button', { name: 'Start session' })).toBeDisabled()
     await reloadEntry()
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(pending)
     expect(calls().some((r) => r.command === 'start')).toBe(false)
     // The producer also emits repository_mismatch during repository validation,
     // before it can reconcile an older reservation. That refusal cannot release
@@ -1285,14 +1285,14 @@ it.each([
       screen.getByRole('button', { name: 'Reconnect pending start' }),
     )
     await screen.findByRole('alert')
-    expect(localStorage.getItem('maco.sessions.v1.pending')).toBe(pending)
+    expect(localStorage.getItem('mars.sessions.v1.pending')).toBe(pending)
     expect(calls().filter((r) => r.command === 'start')).toEqual([first])
     handler = original
     await user.click(
       screen.getByRole('button', { name: 'Reconnect pending start' }),
     )
     await waitFor(() =>
-      expect(localStorage.getItem('maco.sessions.v1.pending')).toBeNull(),
+      expect(localStorage.getItem('mars.sessions.v1.pending')).toBeNull(),
     )
     expect(calls().filter((r) => r.command === 'start')).toEqual([first, first])
   },
@@ -1331,7 +1331,7 @@ it.each([
       screen.getByRole('checkbox', { name: /^Confirm this scope/ }),
     ).not.toBeChecked()
     expect(
-      JSON.parse(localStorage.getItem('maco.sessions.v1.action.sent')!),
+      JSON.parse(localStorage.getItem('mars.sessions.v1.action.sent')!),
     ).toEqual([])
     await reloadEntry()
     expect(calls().some((r) => r.command === 'answer')).toBe(false)
@@ -1356,7 +1356,7 @@ it.each([
     expect(next.question_id).toBe(first.question_id)
     expect(next.answer.task).toBe(`${first.answer.task} corrected`)
     expect(
-      JSON.parse(localStorage.getItem('maco.sessions.v1.action.sent')!),
+      JSON.parse(localStorage.getItem('mars.sessions.v1.action.sent')!),
     ).toHaveLength(1)
   },
 )
@@ -1384,14 +1384,14 @@ it.each([
   )
   await screen.findByRole('alert')
   expect(calls().filter((r) => r.command === 'answer')).toHaveLength(1)
-  const sent = localStorage.getItem('maco.sessions.v1.action.sent')
-  const journal = localStorage.getItem('maco.sessions.v1.action')
+  const sent = localStorage.getItem('mars.sessions.v1.action.sent')
+  const journal = localStorage.getItem('mars.sessions.v1.action')
   // A transport error can remove the disconnected action panel entirely.
   if (screen.queryByRole('textbox', { name: 'Bounded task' }))
     expect(screen.getByRole('textbox', { name: 'Bounded task' })).toBeDisabled()
   await reloadEntry()
-  expect(localStorage.getItem('maco.sessions.v1.action.sent')).toBe(sent)
-  expect(localStorage.getItem('maco.sessions.v1.action')).toBe(journal)
+  expect(localStorage.getItem('mars.sessions.v1.action.sent')).toBe(sent)
+  expect(localStorage.getItem('mars.sessions.v1.action')).toBe(journal)
   await user.click(
     screen.getByRole('button', { name: 'Load next planning question' }),
   )

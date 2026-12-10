@@ -66,7 +66,7 @@ fn separated_supervisor_run_status_collect_share_external_authority() -> Result<
         for command in ["status", "collect"] {
             use clap::Parser;
             crate::cli::Cli::try_parse_from(vec![
-                std::ffi::OsString::from("maco"),
+                std::ffi::OsString::from("mars"),
                 "supervise".into(),
                 command.into(),
                 run_id.as_str().into(),
@@ -2125,7 +2125,7 @@ fn direct_worker_fake_output_and_journal_are_first_class_and_non_delegating() {
     assert_eq!(normalized, parsed.report);
 
     let binding = WorkerJournalCommandBinding {
-        executable: PathBuf::from("/parent/provided/maco"),
+        executable: PathBuf::from("/parent/provided/mars"),
         journal: journal_paths[0].clone(),
         device: 123,
         inode: 456,
@@ -4836,7 +4836,7 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
     options.machine_global_retention = Some(crate::machine_global::MachineGlobalRetentionBinding {
         config: machine_global_config,
         root_id: "runtime".to_string(),
-        owner: "maco-supervise".to_string(),
+        owner: "mars-supervise".to_string(),
         correction_correlation_id: options.run_id.as_str().to_string(),
     });
     let run_id = options.run_id.clone();
@@ -4975,7 +4975,7 @@ fn verified_run_entry_creates_and_materializes_assignment_worktree() {
         .expect("list verified assignment worktree");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].name, "child-a");
-    assert_eq!(records[0].branch, "maco/child-a");
+    assert_eq!(records[0].branch, "mars/child-a");
     let primary_head = current_head_oid(&repo_path).expect("read primary HEAD");
     let child_head = current_head_oid(&records[0].path).expect("read assignment HEAD");
     assert_eq!(child_head, primary_head);
@@ -5015,13 +5015,13 @@ fn verified_run_entry_refuses_dirty_repository_before_assignment_creation() {
 
     assert!(format!("{error:#}").contains("primary repository is dirty"));
     assert!(!repo_path
-        .join(".maco/o2/runs/verified-capability-dirty-primary")
+        .join(".mars/o2/runs/verified-capability-dirty-primary")
         .exists());
-    assert!(!temp.path().join(".maco/worktrees/repo/child-a").exists());
-    assert!(!repo_path.join(".maco/worktrees/repo/child-a").exists());
+    assert!(!temp.path().join(".mars/worktrees/repo/child-a").exists());
+    assert!(!repo_path.join(".mars/worktrees/repo/child-a").exists());
     assert!(crate::git_repository::open(&repo_path)
         .expect("reopen dirty primary")
-        .find_branch("maco/child-a", git2::BranchType::Local)
+        .find_branch("mars/child-a", git2::BranchType::Local)
         .is_err());
 }
 
@@ -5427,11 +5427,11 @@ fn fake_supervise_run_finalizes_manifested_report_tree_events() {
     );
     assert!(review_auditor_cacheable_prefix()
         .contains("You are not an O1 child orchestrator, O2 supervisor"));
-    assert!(parent_review_auditor_cacheable_prefix().contains("Your parent is MACO/O2"));
+    assert!(parent_review_auditor_cacheable_prefix().contains("Your parent is MARS/O2"));
     assert!(parent_review_auditor_cacheable_prefix()
-        .contains("read-only maco_external_codex permission profile"));
+        .contains("read-only mars_external_codex permission profile"));
     assert!(parent_review_auditor_cacheable_prefix()
-        .contains("An outer MACO systemd boundary independently verifies"));
+        .contains("An outer MARS systemd boundary independently verifies"));
     assert!(events.iter().any(|event| {
         event.node == "worker-a"
             && event.parent.as_deref() == Some(assignment.id.as_str())
@@ -5612,9 +5612,9 @@ fn accepted_audited_suggestions_append_with_trusted_provenance_and_redacted_jour
             orchestrator: &assignment,
             worker,
             metadata: &WorkerAssignmentMetadata::default(),
-            run_dir: Path::new("/tmp/maco-run"),
-            incoming_root: Path::new("/tmp/maco-run/incoming"),
-            schema_path: Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
+            run_dir: Path::new("/tmp/mars-run"),
+            incoming_root: Path::new("/tmp/mars-run/incoming"),
+            schema_path: Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
         },
         &field_guide,
     )
@@ -5902,7 +5902,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
         machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
             config: temp.path().join("unused-machine-global.json"),
             root_id: "runtime".to_string(),
-            owner: "maco-supervise".to_string(),
+            owner: "mars-supervise".to_string(),
             correction_correlation_id: "unverified-containment-stops-followups".to_string(),
         }),
     };
@@ -6018,7 +6018,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
                 codex_permissions: (!first_attempt).then_some(CodexPermissionEvidence {
                     codex_version: "0.142.3".to_string(),
                     minimum_version: "0.138.0".to_string(),
-                    permission_profile: "maco_external_codex".to_string(),
+                    permission_profile: "mars_external_codex".to_string(),
                     workspace_access: command.workspace_access,
                     network_enabled: false,
                     argv_digest: "digest".to_string(),
@@ -6065,7 +6065,7 @@ fn unverified_child_attempt_launches_neither_retry_nor_parent_auditor() {
         "unverified attempt launched a parent auditor"
     );
     assert!(error.to_string().contains("outstanding scratch"));
-    let run_root = repo_path.join(".maco/o2/runs/unverified-containment-stops-followups");
+    let run_root = repo_path.join(".mars/o2/runs/unverified-containment-stops-followups");
     assert!(run_root.join("incoming").exists());
     assert!(run_root.join("capture").exists());
     assert!(!run_root.join(ARTIFACT_FINALIZATION_MARKER).exists());
@@ -6277,7 +6277,7 @@ fn injected_runner_retries_structural_report_once_then_runs_parent_auditor() {
         finding_messages(&report.orchestrator_reports[0]).contains("corrective retry attempt 2")
     );
 
-    let run_root = repo_path.join(".maco/o2/runs/injected-retry");
+    let run_root = repo_path.join(".mars/o2/runs/injected-retry");
     for relative in [
         "assignments/child-a.attempt-1.prompt.md",
         "assignments/child-a.attempt-1.prompt.md.measurements.json",

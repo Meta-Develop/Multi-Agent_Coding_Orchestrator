@@ -488,7 +488,7 @@ fn secure_machine_global_retention(
     crate::machine_global::MachineGlobalRetentionBinding {
         config,
         root_id: "runtime".to_string(),
-        owner: "maco-supervise-test".to_string(),
+        owner: "mars-supervise-test".to_string(),
         correction_correlation_id: correlation_id.to_string(),
     }
 }
@@ -1575,7 +1575,7 @@ fn licensed_repaired_command_requires_clean_rerun() {
                 .push(EnvironmentFailure::probe_failed("fixture failure".into())),
             "sandbox" => unclean.sandbox_denials.push(denial_fixture(
                 SandboxDenialBoundary::InnerCodex,
-                "maco_external_codex_inner_v1",
+                "mars_external_codex_inner_v1",
                 Some("AGENTS.md"),
                 SandboxDenialRetryability::RequiresDeclaredException,
             )),
@@ -1613,7 +1613,7 @@ fn licensed_repaired_command_does_not_excuse_error_environment_or_sandbox_failur
                 .push(EnvironmentFailure::probe_failed("fixture failure".into())),
             "sandbox" => failed.sandbox_denials.push(denial_fixture(
                 SandboxDenialBoundary::InnerCodex,
-                "maco_external_codex_inner_v1",
+                "mars_external_codex_inner_v1",
                 Some("AGENTS.md"),
                 SandboxDenialRetryability::RequiresDeclaredException,
             )),
@@ -1958,7 +1958,7 @@ fn license_is_content_bound_into_checkpoint_plan_and_evidence_only_prompt() {
         &WorktreeRecord {
             name: assignment.id.clone(),
             path: PathBuf::from("/tmp/licensed-re-audit"),
-            branch: "maco/licensed-re-audit".to_string(),
+            branch: "mars/licensed-re-audit".to_string(),
         },
         Path::new("/tmp/licensed-report.json"),
         Path::new("/tmp/licensed-schema.json"),

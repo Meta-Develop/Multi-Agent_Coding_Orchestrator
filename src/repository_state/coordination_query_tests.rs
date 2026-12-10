@@ -60,7 +60,7 @@ impl Fixture {
 
     fn command(&self, command: &str) -> Result<()> {
         let argv = [
-            std::ffi::OsString::from("maco"),
+            std::ffi::OsString::from("mars"),
             "sync".into(),
             "coordination".into(),
             command.into(),

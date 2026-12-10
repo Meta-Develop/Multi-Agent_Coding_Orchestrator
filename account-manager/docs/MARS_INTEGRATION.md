@@ -1,6 +1,6 @@
 # MARS integration: manual account authority
 
-Status: proposed version 1 contract tracked in [MARS issue #409](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/409).
+Status: proposed version 1 contract tracked in [MARS issue #409](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/409).
 The original design discussion is [CAM issue #16](https://github.com/Meta-Develop/Coding-Agent-Manager/issues/16).
 This document specifies work to implement and review. It does not advertise a
 working headless service, Codex launch adapter, or reset scheduler.
@@ -16,7 +16,7 @@ lock only; desktop-only advisories stay on the documented desktop baseline
 ([DEPENDENCY_AUDIT.md](DEPENDENCY_AUDIT.md)), not root suppressions.
 
 MARS Workbench owns accounts, login, and credential use.
-[Multi-Agent Runtime System (MARS)](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator)
+[Multi-Agent Runtime System (MARS)](https://github.com/Meta-Develop/Multi-Agent_Runtime_System)
 owns task execution, resource admission, proposal validation, and review. The
 integration lets MARS request an operation using one explicitly selected account.
 It does not choose another account when that operation cannot proceed.
@@ -36,7 +36,7 @@ confidence markers in [the research notes](research/README.md).
 | `providers/gemini_oauth.rs` and `providers/gemini_cli.rs`  | Native Google loopback OAuth and managed Gemini launch selection.                                                                                                                                    | Integration lifecycle projections and verified subscription/model evidence. OAuth alone does not establish Google AI Pro entitlement.                              |
 | `commands.rs` and the Accounts UI                          | Manual account actions and asynchronous waiting for blocking login.                                                                                                                                  | Shared authority service calls and recoverable login progress. No common login status/cancel operation exists.                                                     |
 | `model.rs`, `ProviderAdapter::quota`, and Dashboard        | Sourced snapshots and distinct available/no-signal/failed outcomes.                                                                                                                                  | Every current adapter returns no numeric quota. Model discovery, quota persistence, and reset scheduling are absent.                                               |
-| `main.rs`, `lib.rs`, and `Cargo.toml`                      | Core logic lives in `account-manager/core` (`--no-default-features`); the desktop shell adds Tauri commands and the `coding-agent-manager` binary; core ships the `account-authority` listen binary. | A shared service entry point beyond the socket listen loop; MACO-side wiring remains separate.                                                                     |
+| `main.rs`, `lib.rs`, and `Cargo.toml`                      | Core logic lives in `account-manager/core` (`--no-default-features`); the desktop shell adds Tauri commands and the `coding-agent-manager` binary; core ships the `account-authority` listen binary. | A shared service entry point beyond the socket listen loop; MARS-side wiring remains separate.                                                                     |
 
 The relay is a separate interface. Its runtime targets do not consume managed
 account selection, and its ordered rules can advance after HTTP 429. The MARS

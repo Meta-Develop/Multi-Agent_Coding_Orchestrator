@@ -1719,7 +1719,7 @@ fn test_options(repo: &Path, run_id: &str) -> SupervisorRunOptions {
         machine_global_retention: Some(crate::machine_global::MachineGlobalRetentionBinding {
             config: repo.join("unused-machine-global.json"),
             root_id: "runtime".to_string(),
-            owner: "maco-supervise-test".to_string(),
+            owner: "mars-supervise-test".to_string(),
             correction_correlation_id: run_id.to_string(),
         }),
     }
@@ -1732,10 +1732,10 @@ fn test_repository() -> (tempfile::TempDir, PathBuf) {
     let mut local = git2::Config::open(&repository.path().join("config"))
         .expect("open scheduler fixture config");
     local
-        .set_str("user.name", "maco test")
+        .set_str("user.name", "mars test")
         .expect("set scheduler fixture user.name");
     local
-        .set_str("user.email", "maco-test@example.invalid")
+        .set_str("user.email", "mars-test@example.invalid")
         .expect("set scheduler fixture user.email");
     fs::write(repo.join("README.md"), "scheduler fixture\n")
         .expect("write scheduler repository fixture");
@@ -1765,7 +1765,7 @@ fn test_repository() -> (tempfile::TempDir, PathBuf) {
         .find_tree(tree_id)
         .expect("find scheduler fixture tree");
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").expect("fixture signature");
+        Signature::now("mars test", "mars-test@example.invalid").expect("fixture signature");
     repository
         .commit(Some("HEAD"), &signature, &signature, "baseline", &tree, &[])
         .expect("commit scheduler fixture");
@@ -2590,7 +2590,7 @@ pub(super) fn test_report_construction(
         has_multiple_independent_assignment_scopes: false,
         run_id,
         report_plan_file: PathBuf::from("plan.json"),
-        report_run_dir: PathBuf::from(".maco/o2/runs/test"),
+        report_run_dir: PathBuf::from(".mars/o2/runs/test"),
         runtime: SupervisorRuntime::Fake,
         execution_runtime: SupervisorExecutionRuntime::NonpublishableSimulation,
         success: true,
@@ -3178,7 +3178,7 @@ fn preclaim_viable_assignment_passes_unchanged_and_completes_normally() {
 }
 
 fn requested_preclaim_directive(json: &str) -> String {
-    format!("maco-preclaim-v1:{json}")
+    format!("mars-preclaim-v1:{json}")
 }
 
 fn read_recorded_preclaim_decisions(run_dir: &Path) -> Vec<preclaim::PreclaimDecision> {
@@ -4376,7 +4376,7 @@ fn verified_acquire_without_evidence_still_fails_closed() {
 #[test]
 fn literal_new_file_lowering_preclaims_only_direct_execution_worker() {
     let (_temp, repo) = test_repository();
-    let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MACO literal routing reached the terminal worker.";
+    let task = "Create a new file named LITERAL_E2E.md containing exactly one line: MARS literal routing reached the terminal worker.";
     let (plan, document) = supervisor_plan_and_document_from_goal_spec(&repo, "", task)
         .expect("lower authoritative literal new-file directive");
     let [execution] = plan.assignments.as_slice() else {
@@ -4466,7 +4466,7 @@ fn literal_new_file_lowering_preclaims_only_direct_execution_worker() {
 #[test]
 fn literal_existing_file_edit_preclaims_only_direct_execution_worker() {
     let (_temp, repo) = test_repository();
-    let task = "In README.md, replace scheduler fixture with exactly: MACO literal routing reached the terminal worker. Verify the result with git diff --check and confirm README.md contains exactly that line.";
+    let task = "In README.md, replace scheduler fixture with exactly: MARS literal routing reached the terminal worker. Verify the result with git diff --check and confirm README.md contains exactly that line.";
     let (plan, document) = supervisor_plan_and_document_from_goal_spec(&repo, "", task)
         .expect("lower authoritative literal existing-file directive");
     let [execution] = plan.assignments.as_slice() else {
@@ -5203,7 +5203,7 @@ fn preflight_cli_only_ceilings_refuse_before_run_artifacts_or_selection() {
             "{error:#}"
         );
         assert!(
-            !repo.join(".maco").exists(),
+            !repo.join(".mars").exists(),
             "invalid effective budget must refuse before artifacts, selection or claims"
         );
 

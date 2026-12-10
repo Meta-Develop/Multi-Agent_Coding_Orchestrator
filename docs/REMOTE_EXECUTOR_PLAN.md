@@ -4,7 +4,7 @@
 
 ## Motivation
 
-MACO currently launches and observes external agents as local processes operating on local worktrees. The next architecture should let the MACO control plane summon an agent on another host without weakening the safety properties that already exist at the coordinator: isolated worktrees, path claims, bounded artifacts, candidate inspection, review evidence, and human-controlled merge/apply gates.
+MARS currently launches and observes external agents as local processes operating on local worktrees. The next architecture should let the MARS control plane summon an agent on another host without weakening the safety properties that already exist at the coordinator: isolated worktrees, path claims, bounded artifacts, candidate inspection, review evidence, and human-controlled merge/apply gates.
 
 The target is an executor abstraction, not a second orchestration system. The coordinator prepares an assignment and a staged workspace, records its lifecycle, asks an executor to run it, collects a patch and declared evidence, and then evaluates those results through the existing local safety path. Remote execution must not make a remote worktree authoritative for claims or integration.
 
@@ -87,7 +87,7 @@ All phases preserve these invariants:
 
 ## Phase A: zero-Rust wrapper protocol spike
 
-Phase A tests the wire and lifecycle protocol without changing Rust. It is deliberately not a production MACO execution path.
+Phase A tests the wire and lifecycle protocol without changing Rust. It is deliberately not a production MARS execution path.
 
 ### Scope
 
@@ -106,7 +106,7 @@ The optional schema stage exists so prompt/report contracts can be tested withou
 
 ### Critical limitation
 
-The verified custom `--codex-bin` path cannot launch an alternate executable today: it is diagnostic-only and explicitly refused. Therefore Phase A must be run manually/out-of-band, or as a nonpublishable simulation using test inputs. It is not a verified `maco supervise` run, and its acceptance evidence must not be presented as proof that current supervise execution is remotely enabled or production-safe.
+The verified custom `--codex-bin` path cannot launch an alternate executable today: it is diagnostic-only and explicitly refused. Therefore Phase A must be run manually/out-of-band, or as a nonpublishable simulation using test inputs. It is not a verified `mars supervise` run, and its acceptance evidence must not be presented as proof that current supervise execution is remotely enabled or production-safe.
 
 ### Phase A acceptance checklist
 
@@ -116,7 +116,7 @@ The verified custom `--codex-bin` path cannot launch an alternate executable tod
 - [ ] The remote helper returns checksummed, bounded final-message, log, and declared-output artifacts; an undeclared output is rejected.
 - [ ] A timeout demonstrates the remote `TERM` grace period followed by `KILL`, with a receipt tied to the same host/session/nonce/process identity.
 - [ ] A lost SSH response produces an uncertain state and a status-only reconciliation attempt, never an automatic launch resend.
-- [ ] All evidence is labeled protocol-spike or nonpublishable, and no result claims successful `maco supervise` execution.
+- [ ] All evidence is labeled protocol-spike or nonpublishable, and no result claims successful `mars supervise` execution.
 
 These criteria prove only the protocol mechanics and failure behavior.
 
@@ -156,7 +156,7 @@ Implementation must bump `CHECKPOINT_STATE_VERSION` for the orchestration checkp
 
 ### Patch-first collection
 
-The executor first returns a bounded, checksummed patch plus its declared changed-path manifest. MACO imports that patch into a fresh isolated child worktree on the coordinator. It then recaptures the candidate locally and reuses the existing supervise diff inspection, path-boundary checks, worker/auditor evidence checks, validation binding, merge preview, and human apply gates. A remote report cannot substitute for this local recapture.
+The executor first returns a bounded, checksummed patch plus its declared changed-path manifest. MARS imports that patch into a fresh isolated child worktree on the coordinator. It then recaptures the candidate locally and reuses the existing supervise diff inspection, path-boundary checks, worker/auditor evidence checks, validation binding, merge preview, and human apply gates. A remote report cannot substitute for this local recapture.
 
 Non-patch output is allowed only through declared bundles. Each bundle has a schema, media/type declaration, path allowlist, per-file and aggregate limits, and checksums. General remote filesystem synchronization is not part of collection.
 
@@ -178,7 +178,7 @@ Phase C selects an executor host from operator-reviewed inventory instead of req
 
 Before dispatch, the selector filters hosts by required platform/capability/access, excludes hosts without available concurrency, and applies the configured cost preference. It records the selected opaque host ID and the inventory revision/digest used for the decision.
 
-Pre-dispatch power-on and post-collection power-off hooks integrate with WS2 through a narrow provider boundary rather than implementing Proxmox lifecycle logic inside MACO. Both hooks are idempotent and return receipts. The run records the environment state observed before power-on and whether this run's receipt proves that it started the environment. Safe stop is permitted only for an environment recorded as started by this run; a previously running environment, unknown start result, foreign receipt, active dependent lease, or uncertain ownership blocks automatic power-off.
+Pre-dispatch power-on and post-collection power-off hooks integrate with WS2 through a narrow provider boundary rather than implementing Proxmox lifecycle logic inside MARS. Both hooks are idempotent and return receipts. The run records the environment state observed before power-on and whether this run's receipt proves that it started the environment. Safe stop is permitted only for an environment recorded as started by this run; a previously running environment, unknown start result, foreign receipt, active dependent lease, or uncertain ownership blocks automatic power-off.
 
 The coordinator updates `live_claim` heartbeat evidence while selection, power transition, execution, collection, and cleanup are in progress, and it writes durable run artifacts for each state transition. Those heartbeats communicate liveness only. Claims remain the single coordinator's local Git common-directory authority. A claim RPC or distributed claim service is documented future work only and is not introduced in Phase C.
 
@@ -208,7 +208,7 @@ Remote execution adds external effects whose result can become uncertain even wh
 - No Rust implementation is included now.
 - No claim RPC or distributed lock is included now.
 - No executor, SSH helper, inventory service, or power hook is publicly exposed.
-- No Proxmox lifecycle implementation is added inside MACO; WS2 remains an adapter boundary.
+- No Proxmox lifecycle implementation is added inside MARS; WS2 remains an adapter boundary.
 - No automatic merge or apply is introduced.
 - No general filesystem synchronization is supported outside patches and declared bounded output bundles.
 - No laptop pilot begins until the owner's NixOS laptop is repaired.

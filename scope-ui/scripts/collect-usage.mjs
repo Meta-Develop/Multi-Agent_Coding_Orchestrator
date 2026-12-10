@@ -1016,7 +1016,7 @@ export function renderSvg(invocations, runOutcomes = []) {
   );
   parts.push('<rect x="0" y="0" width="' + SVG_WIDTH + '" height="' + height + '" fill="#ffffff"/>');
   y += 28;
-  parts.push(svgText(SVG_TEXT_X, y, "MACO token usage shares", ' font-size="18" font-weight="bold"'));
+  parts.push(svgText(SVG_TEXT_X, y, "MARS token usage shares", ' font-size="18" font-weight="bold"'));
   y += 20;
   parts.push(
     svgText(

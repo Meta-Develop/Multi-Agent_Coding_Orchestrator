@@ -1645,7 +1645,7 @@ impl IsolatedSuperviseState {
             machine_global_retention: Some(MachineGlobalRetentionBinding {
                 config: self.repo.join("unused-machine-global.json"),
                 root_id: "runtime".to_string(),
-                owner: "maco-evaluation-experiment".to_string(),
+                owner: "mars-evaluation-experiment".to_string(),
                 correction_correlation_id: self.run_id.as_str().to_string(),
             }),
         }
@@ -1965,8 +1965,8 @@ fn configure_isolated_repository_identity(repo: &Repository) -> Result<(), Evalu
         }
     })?;
     for (key, value) in [
-        ("user.name", "maco-eval"),
-        ("user.email", "maco-eval@example.invalid"),
+        ("user.name", "mars-eval"),
+        ("user.email", "mars-eval@example.invalid"),
     ] {
         local
             .set_str(key, value)
@@ -2008,8 +2008,8 @@ fn commit_isolated(
                 message: format!("failed to load isolated tree: {error}"),
             })?;
     let signature = match baseline_time {
-        Some(time) => Signature::new("maco-eval", "maco-eval@example.invalid", &time),
-        None => Signature::now("maco-eval", "maco-eval@example.invalid"),
+        Some(time) => Signature::new("mars-eval", "mars-eval@example.invalid", &time),
+        None => Signature::now("mars-eval", "mars-eval@example.invalid"),
     }
     .map_err(|error| EvaluationError::FakeSuperviseExperiment {
         message: format!("failed to create isolated git signature: {error}"),

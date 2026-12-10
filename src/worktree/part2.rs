@@ -167,7 +167,7 @@ fn reconcile_managed_worktree_lifecycle(
                 detail: if claimed {
                     "unregistered on-disk lane is protected by an active durable claim".to_string()
                 } else if registered {
-                    "Git-registered lane lacks authenticated MACO ownership; startup reconciliation will not adopt or remove it".to_string()
+                    "Git-registered lane lacks authenticated MARS ownership; startup reconciliation will not adopt or remove it".to_string()
                 } else if apply && destructive_reconciliation {
                     "unregistered on-disk lane is eligible only for machine-global quarantine".to_string()
                 } else {
@@ -755,7 +755,7 @@ pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathB
 fn discover_workspace_managed_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {
-    let metadata_root = workspace.join(".maco");
+    let metadata_root = workspace.join(".mars");
     let worktrees_root = metadata_root.join("worktrees");
     let group_entries = match fs::symlink_metadata(&metadata_root) {
         Ok(_) => {
@@ -818,7 +818,7 @@ fn discover_repository_local_sweep_roots(
     for child in
         bounded_workspace_sweep_group_entries(workspace, MAX_WORKSPACE_SWEEP_CHILDREN, "workspace")?
     {
-        if !child.plain_directory || matches!(child.name.to_str(), Some(".maco" | ".worktrees")) {
+        if !child.plain_directory || matches!(child.name.to_str(), Some(".mars" | ".worktrees")) {
             continue;
         }
         let repository = workspace.join(&child.name);
@@ -1003,7 +1003,7 @@ struct RegisteredWorktreePreviewCandidate {
 }
 
 /// Classifies Git-registered repository-local lanes that predate the
-/// authenticated MACO registry. This path is deliberately preview-only: it
+/// authenticated MARS registry. This path is deliberately preview-only: it
 /// makes legacy disk usage visible without granting destructive authority from
 /// pathnames alone. Apply mode continues to require an authenticated binding.
 fn preview_registered_repository_local_worktrees(
@@ -1498,7 +1498,7 @@ fn resolve_sweep_repository_from_workspace(
         .map(sanitize_path_segment)
         .as_deref()
         == Some(group)
-        && group_root == workspace.join(".maco").join("worktrees").join(group)
+        && group_root == workspace.join(".mars").join("worktrees").join(group)
     {
         match fs::symlink_metadata(workspace.join(".git")) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -1516,7 +1516,7 @@ fn resolve_sweep_repository_from_workspace(
         }
     }
     for child_name in child_names {
-        if child_name == OsStr::new(".maco") {
+        if child_name == OsStr::new(".mars") {
             continue;
         }
         let candidate_group = match child_name.to_str() {
@@ -1714,7 +1714,7 @@ fn validate_primary_sweep_association(
             anyhow::Error::new(error).context("failed to resolve workspace worktree group"),
         )
     })?;
-    let project_managed_root = canonical_primary.join(".maco").join("worktrees").join(
+    let project_managed_root = canonical_primary.join(".mars").join("worktrees").join(
         canonical_primary
             .file_name()
             .and_then(OsStr::to_str)
@@ -1971,13 +1971,13 @@ fn remove_gc_candidate(
         branch: binding.branch.clone(),
         base_oid: binding.base_oid.clone(),
         branch_preexisting_oid: None,
-        branch_ownership: if binding.branch_created_by_maco {
-            ManagedBranchOwnership::CreatedByMaco
+        branch_ownership: if binding.branch_created_by_mars {
+            ManagedBranchOwnership::CreatedByMars
         } else {
             ManagedBranchOwnership::Preexisting
         },
         owned_branch_oid: binding
-            .branch_created_by_maco
+            .branch_created_by_mars
             .then(|| binding.created_branch_oid.clone()),
         binding: Some(binding.clone()),
         delete_branch: false,
@@ -2288,7 +2288,7 @@ fn gc_created_at(binding: &ManagedWorktreeBinding) -> i64 {
     binding.created_at_unix_nanos.unwrap_or(0)
 }
 
-const LANE_REBUILD_COST_RELATIVE: &str = ".maco/lane-rebuild-cost.json";
+const LANE_REBUILD_COST_RELATIVE: &str = ".mars/lane-rebuild-cost.json";
 const MAX_LANE_REBUILD_COST_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -2300,7 +2300,7 @@ struct LaneRebuildCostRecord {
 /// Records the measured wall-clock of the build that produced a lane `target/`.
 ///
 /// External state uses the bound worktree namespace. Legacy state keeps its
-/// `.maco/` sidecar, which worktree status excludes from lane dirtiness.
+/// `.mars/` sidecar, which worktree status excludes from lane dirtiness.
 pub fn record_lane_rebuild_cost(worktree_path: &Path, rebuild_cost_ms: u64) -> Result<()> {
     if let Some(context) = lane_control_context(worktree_path, true)? {
         let root = SafeRoot::open_existing(

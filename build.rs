@@ -1,7 +1,7 @@
 //! Records a bounded source revision and cleanliness for compile-time identity.
 //!
-//! An explicit packager state (`MACO_SOURCE_STATE`) is used with
-//! `MACO_SOURCE_REVISION` and skips git. Otherwise git is probed only at
+//! An explicit packager state (`MARS_SOURCE_STATE`) is used with
+//! `MARS_SOURCE_REVISION` and skips git. Otherwise git is probed only at
 //! `CARGO_MANIFEST_DIR`. A missing git binary, a failed probe, or a revision
 //! that is not 40 hexadecimal digits records `unknown` and an empty revision.
 //! A dirty packager revision may also use the Nix form `{40-hex}-dirty`; the
@@ -34,8 +34,8 @@ const PACKAGE_INPUTS: &[&str] = &[
 ];
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=MACO_SOURCE_REVISION");
-    println!("cargo:rerun-if-env-changed=MACO_SOURCE_STATE");
+    println!("cargo:rerun-if-env-changed=MARS_SOURCE_REVISION");
+    println!("cargo:rerun-if-env-changed=MARS_SOURCE_STATE");
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         emit_package_rerun_directives(&manifest_dir);
         emit_git_rerun_directives(&manifest_dir);
@@ -46,19 +46,19 @@ fn main() {
         None => probe_git(),
     };
     let (revision, state) = normalize_recorded(&revision, &state);
-    println!("cargo:rustc-env=MACO_SOURCE_REVISION={revision}");
-    println!("cargo:rustc-env=MACO_SOURCE_STATE={state}");
+    println!("cargo:rustc-env=MARS_SOURCE_REVISION={revision}");
+    println!("cargo:rustc-env=MARS_SOURCE_STATE={state}");
 }
 
-/// Non-empty `MACO_SOURCE_STATE` is an explicit packager input. Empty or
+/// Non-empty `MARS_SOURCE_STATE` is an explicit packager input. Empty or
 /// absent state falls through to the git probe.
 fn packager_override() -> Option<(String, String)> {
-    let state = std::env::var_os("MACO_SOURCE_STATE")?;
+    let state = std::env::var_os("MARS_SOURCE_STATE")?;
     if state.is_empty() {
         return None;
     }
     let state = state.to_str().unwrap_or("").to_string();
-    let revision = std::env::var("MACO_SOURCE_REVISION").unwrap_or_default();
+    let revision = std::env::var("MARS_SOURCE_REVISION").unwrap_or_default();
     Some((revision, state))
 }
 

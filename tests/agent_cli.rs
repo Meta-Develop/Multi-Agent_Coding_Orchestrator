@@ -110,7 +110,7 @@ fn cli_agent_run_rejects_unconfigured_real_provider_without_network() -> Result<
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).context("parse failure json")?;
@@ -146,7 +146,7 @@ fn cli_agent_run_missing_fake_proposal_emits_json_failure() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).context("parse failure json")?;
@@ -205,7 +205,7 @@ fn cli_agent_run_disables_provider_commands_by_default_json() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).context("parse agent json")?;
@@ -271,7 +271,7 @@ fn cli_agent_run_failed_json_keep_claims_leaves_claim_active() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).context("parse agent json")?;
@@ -405,10 +405,10 @@ fn cli_agent_run_allows_provider_command_to_edit_claimed_path() -> Result<()> {
 }
 
 fn run_success_json<const N: usize>(args: [&str; N]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -461,7 +461,7 @@ fn cli_agent_run_refuses_dirty_primary_with_actionable_error() -> Result<()> {
 }
 
 fn run_agent_json<const N: usize>(args: [&str; N]) -> Result<(Value, bool)> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     let report: Value = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "parse agent json from stdout: {} stderr: {}",
@@ -535,8 +535,8 @@ fn create_committed_repo(root: &Path) -> Result<std::path::PathBuf> {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index().context("open index")?;
     index
         .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
@@ -545,7 +545,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
         .context("commit")
 }

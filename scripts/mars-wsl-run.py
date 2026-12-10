@@ -125,7 +125,7 @@ def version_identity(value):
     semver = (r'[0-9]+\.[0-9]+\.[0-9]+'
               r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
               r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
-    match = re.fullmatch(r'(?:mars|maco) (' + semver + ')', lines[0])
+    match = re.fullmatch(r'mars (' + semver + ')', lines[0])
     require(match is not None, 'Unrecognized MARS version output')
     header = match[1]
     package = re.fullmatch(r'package_version=(' + semver + ')', lines[1])

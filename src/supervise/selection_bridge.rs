@@ -133,9 +133,9 @@ fn cursor_catalog_optional_unavailability(error: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
-const TEST_CURSOR_CATALOG_FIXTURE_ENV: &str = "MACO_TEST_CURSOR_CATALOG_FIXTURE";
+const TEST_CURSOR_CATALOG_FIXTURE_ENV: &str = "MARS_TEST_CURSOR_CATALOG_FIXTURE";
 #[cfg(test)]
-const TEST_CURSOR_CATALOG_OBSERVED_AT_ENV: &str = "MACO_TEST_CURSOR_CATALOG_OBSERVED_AT";
+const TEST_CURSOR_CATALOG_OBSERVED_AT_ENV: &str = "MARS_TEST_CURSOR_CATALOG_OBSERVED_AT";
 #[cfg(test)]
 const TEST_SELECTOR_TRIPLE_RUNNER_UP_MODEL: &str = "gpt-5.6-sol-selector-triple-runner-up";
 #[cfg(test)]
@@ -355,7 +355,7 @@ fn advertised_catalogs_from_live_runtimes(repo: &Path) -> Result<AdvertisedCatal
     let grok_program = match &grok_binding {
         Some(Some(path)) => Some(path.as_os_str().to_os_string()),
         Some(None) => None,
-        None => std::env::var_os("MACO_GROK_BIN"),
+        None => std::env::var_os("MARS_GROK_BIN"),
     };
     #[cfg(target_os = "linux")]
     let grok = if grok_binding.as_ref().is_some_and(Option::is_none) {
@@ -471,10 +471,10 @@ fn observe_live_cursor_catalog(
     let mut spec = crate::runtime_adapter::cursor::CursorCatalogCommandSpec::new(repo);
     if let Some(program) = explicit_program {
         spec = spec.with_program(program);
-    } else if let Some(program) = std::env::var_os("MACO_CURSOR_BIN") {
+    } else if let Some(program) = std::env::var_os("MARS_CURSOR_BIN") {
         spec = spec.with_program(program);
     }
-    spec = apply_cursor_catalog_env_setting(spec, std::env::var("MACO_CURSOR_ENV"))?;
+    spec = apply_cursor_catalog_env_setting(spec, std::env::var("MARS_CURSOR_ENV"))?;
     crate::runtime_adapter::cursor::discover_cursor_model_catalog(
         &ScreenedCursorCatalogRunner { repo },
         &spec,
@@ -9832,7 +9832,7 @@ pub(super) mod tests {
         assert!(observation.catalog().contains("composer-2.5"));
         assert!(observation.catalog().contains("composer-2.5-fast"));
         let missing = observe_cursor_catalog_from_fixture(Path::new(
-            "/tmp/maco-missing-cursor-catalog-fixture.txt",
+            "/tmp/mars-missing-cursor-catalog-fixture.txt",
         ))
         .expect_err("missing fixture must fail closed");
         assert!(
@@ -9879,7 +9879,7 @@ pub(super) mod tests {
     #[test]
     fn live_grok_catalog_bridge_applies_the_explicit_program_override() -> Result<()> {
         let runner = FakeGrokRunner::successful(CAPTURED_GROK_CATALOG);
-        let program = std::ffi::OsStr::new("/opt/maco/bin/grok-pinned");
+        let program = std::ffi::OsStr::new("/opt/mars/bin/grok-pinned");
         let observation = observe_optional_live_grok_catalog(
             &runner,
             Path::new("/workspace"),
@@ -9904,11 +9904,11 @@ pub(super) mod tests {
             CAPTURED_CURSOR_AT_UNIX_MILLIS,
             Some(std::ffi::OsStr::new("relative/grok")),
         )
-        .expect_err("a relative MACO_GROK_BIN must fail closed");
+        .expect_err("a relative MARS_GROK_BIN must fail closed");
 
         let message = format!("{error:#}");
         assert!(
-            message.contains("MACO_GROK_BIN must be an absolute path"),
+            message.contains("MARS_GROK_BIN must be an absolute path"),
             "{message}"
         );
         assert!(message.contains("ambient PATH"), "{message}");
@@ -10461,7 +10461,7 @@ pub(super) mod tests {
             "grok-4.6",
             &["  * grok-4.6 (default)"],
         ))?);
-        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MACO`. Do not change any other file.";
+        let goal = "Update `README.md`: append one final line that reads exactly `Hello from MARS`. Do not change any other file.";
         let session = crate::planning::task_planning_session_with_test_inventory(
             &repo,
             "",

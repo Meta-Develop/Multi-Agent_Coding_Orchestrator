@@ -17,12 +17,12 @@ fn vibe_operator_overrides_keep_only_the_binary() -> anyhow::Result<()> {
     let config = RuntimeAdapterConfig::try_from_adapter_environment_vars(
         AdapterId::Vibe,
         &[
-            ("MACO_VIBE_BIN", "/operator/bin/vibe"),
-            ("MACO_VIBE_ARGS", "--enabled-tools task --resume owner"),
-            ("MACO_VIBE_ENV", "HOME,MISTRAL_API_KEY,VIBE_HOME"),
-            ("MACO_VIBE_CWD_FLAG", "--add-dir"),
-            ("MACO_VIBE_OUTPUT_CAPTURE", "stdout_and_stderr"),
-            ("MACO_VIBE_STDIN_PROMPT", "true"),
+            ("MARS_VIBE_BIN", "/operator/bin/vibe"),
+            ("MARS_VIBE_ARGS", "--enabled-tools task --resume owner"),
+            ("MARS_VIBE_ENV", "HOME,MISTRAL_API_KEY,VIBE_HOME"),
+            ("MARS_VIBE_CWD_FLAG", "--add-dir"),
+            ("MARS_VIBE_OUTPUT_CAPTURE", "stdout_and_stderr"),
+            ("MARS_VIBE_STDIN_PROMPT", "true"),
         ],
     )?;
     let mut expected = RuntimeAdapterConfig::defaults_for(AdapterId::Vibe);
@@ -570,7 +570,7 @@ fn vibe_stop_message_names_each_limit_outcome_with_the_template_numbers() {
     };
     let expected = |outcome: &str| {
         format!(
-            "Vibe stopped without finishing: run outcome {outcome}; MACO launches Vibe with --max-turns {}, --max-tokens {} and --time-limit {}",
+            "Vibe stopped without finishing: run outcome {outcome}; MARS launches Vibe with --max-turns {}, --max-tokens {} and --time-limit {}",
             value("--max-turns"),
             value("--max-tokens"),
             value("--time-limit")

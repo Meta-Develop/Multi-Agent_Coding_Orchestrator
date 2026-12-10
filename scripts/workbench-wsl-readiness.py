@@ -1,7 +1,7 @@
 """Read-only WSL readiness probe, embedded by session_prepared.rs.
 
 Runs under isolated Python with injected Host access for tests. No writes,
-network or PATH search; only trusted fixed tools and installed MACO candidates
+network or PATH search; only trusted fixed tools and installed MARS candidates
 with read-only identity/help/doctor arguments. Prints one JSON envelope.
 """
 import configparser
@@ -24,7 +24,7 @@ MAX_FILE = 1024 * 1024
 MAX_LINKS = 40
 MAX_STORE_CANDIDATES = 32
 NIX_STORE = "/nix/store"
-STORE_NAME = re.compile(r"^[0-9a-z]{32}-(?:mars|maco)-([A-Za-z0-9._+-]+)$")
+STORE_NAME = re.compile(r"^[0-9a-z]{32}-mars-([A-Za-z0-9._+-]+)$")
 REVISION = re.compile(r"^[0-9a-f]{40}$")
 SUBCOMMAND = re.compile(r"^  ([a-z][a-z-]+)\s", re.M)
 TOOLS = (
@@ -306,7 +306,7 @@ def printable(value, limit):
     return value
 
 
-def inspect_maco(host, physical, env):
+def inspect_mars(host, physical, env):
     """Execute only documented read-only identity/help arguments."""
     facts = {"version": None, "source_revision": None, "has_supervise": False,
              "has_machine_global": False, "has_steer": False, "has_merge_preview": False}
@@ -353,12 +353,8 @@ def store_candidates(host):
     paths = []
     for name in names:
         mars = posixpath.join(NIX_STORE, name, "bin", "mars")
-        maco = posixpath.join(NIX_STORE, name, "bin", "maco")
-        mars_exists = host.lstat(mars) is not None
-        if mars_exists:
+        if host.lstat(mars) is not None:
             paths.append(mars)
-        if host.lstat(maco) is not None or not mars_exists:
-            paths.append(maco)
         if len(paths) >= MAX_STORE_CANDIDATES:
             break
     return paths[:MAX_STORE_CANDIDATES]
@@ -366,9 +362,7 @@ def store_candidates(host):
 
 def candidate_paths(host, home):
     fixed = [posixpath.join(home, ".local/bin/mars"), posixpath.join(home, ".nix-profile/bin/mars"),
-             "/usr/local/bin/mars", "/usr/bin/mars", "/nix/var/nix/profiles/default/bin/mars",
-             posixpath.join(home, ".local/bin/maco"), posixpath.join(home, ".nix-profile/bin/maco"),
-             "/usr/local/bin/maco", "/usr/bin/maco", "/nix/var/nix/profiles/default/bin/maco"]
+             "/usr/local/bin/mars", "/usr/bin/mars", "/nix/var/nix/profiles/default/bin/mars"]
     seen, paths = set(), []
     for path in fixed + store_candidates(host):
         if path not in seen and clean_path(path):
@@ -377,7 +371,7 @@ def candidate_paths(host, home):
     return paths
 
 
-def maco_candidates(host, home, uid):
+def mars_candidates(host, home, uid):
     env = scrubbed_env(home, uid)
     candidates, cache = [], {}
     for path in candidate_paths(host, home):
@@ -385,12 +379,12 @@ def maco_candidates(host, home, uid):
         if info is None:
             continue
         physical = resolve(host, path)
-        # Setup pins a single-link regular file named mars or maco; report exactly that.
+        # Setup pins a single-link regular file named mars; report exactly that.
         trusted = (trusted_executable(host, physical, uid)
-                   and posixpath.basename(physical) in ("mars", "maco")
+                   and posixpath.basename(physical) == "mars"
                    and host.lstat(physical).st_nlink == 1)
         if trusted and physical not in cache:
-            cache[physical] = inspect_maco(host, physical, env)
+            cache[physical] = inspect_mars(host, physical, env)
         facts = cache.get(physical) if trusted else None
         facts = facts or {"version": None, "source_revision": None, "has_supervise": False,
                           "has_machine_global": False, "has_steer": False,
@@ -457,7 +451,7 @@ def trusted_config_file(host, path, uid):
 
 
 def tmpfs_state_root(host, home, uid):
-    path = posixpath.join(home, ".config/maco/machine-global.json")
+    path = posixpath.join(home, ".config/mars/machine-global.json")
     if not trusted_config_file(host, path, uid):
         return False
     raw = host.read(path)
@@ -535,7 +529,7 @@ def probe(host, repo=None):
         linger = (text or "").strip() == "yes"
     systemd = wsl_conf_systemd(host)
     runtime = runtime_dir_private(host, uid)
-    candidates = maco_candidates(host, home, uid)
+    candidates = mars_candidates(host, home, uid)
     recommended = recommend(candidates)
     storage_repo = repo if clean_path(repo) else home
     diagnostics = inspect_doctor(host, recommended, env, storage_repo)
@@ -545,7 +539,7 @@ def probe(host, repo=None):
                                      ("runtime_dir_private", runtime)) if not ok]
     missing += [name for name, ok in tools.items() if not ok]
     if recommended is None:
-        missing.append("maco")
+        missing.append("mars")
     result = {
         "ready": not missing,
         "user": user,
@@ -555,11 +549,11 @@ def probe(host, repo=None):
         "linger": linger,
         "runtime_dir_private": runtime,
         "tools": tools,
-        "recommended_maco": recommended,
-        "maco_candidates": candidates,
+        "recommended_mars": recommended,
+        "mars_candidates": candidates,
         "machine_global_tmpfs_warning": tmpfs_state_root(host, home, uid),
         "workbench_prepared": private_file(
-            host, posixpath.join(home, ".local/share/maco/workbench/prepared.json"), uid),
+            host, posixpath.join(home, ".local/share/mars/workbench/prepared.json"), uid),
         "missing": missing,
         "storage_repo": storage_repo,
         "live_execution": {"status": "unknown", "reason": "not tested by read-only readiness"},

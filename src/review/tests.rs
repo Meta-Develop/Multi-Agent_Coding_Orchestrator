@@ -1454,7 +1454,7 @@ fn sanitized_view_contains_only_selected_content_modes_and_internal_symlinks() -
 
     let temp = tempfile::tempdir()?;
     let repository = git2::Repository::init(temp.path())?;
-    std::fs::write(temp.path().join(".gitignore"), "ignored/\n.maco/\n")?;
+    std::fs::write(temp.path().join(".gitignore"), "ignored/\n.mars/\n")?;
     std::fs::create_dir(temp.path().join("docs"))?;
     std::fs::set_permissions(
         temp.path().join("docs"),
@@ -1478,8 +1478,8 @@ fn sanitized_view_contains_only_selected_content_modes_and_internal_symlinks() -
     std::fs::write(temp.path().join("untracked.txt"), "untracked\n")?;
     std::fs::create_dir(temp.path().join("ignored"))?;
     std::fs::write(temp.path().join("ignored/secret.txt"), "ignored-secret\n")?;
-    std::fs::create_dir(temp.path().join(".maco"))?;
-    std::fs::write(temp.path().join(".maco/auth-key"), "must-not-copy\n")?;
+    std::fs::create_dir(temp.path().join(".mars"))?;
+    std::fs::write(temp.path().join(".mars/auth-key"), "must-not-copy\n")?;
 
     let binding = ReviewRepositoryBinding::bind(temp.path())?;
     let view = SanitizedReviewerView::create(&binding)?;
@@ -1511,7 +1511,7 @@ fn sanitized_view_contains_only_selected_content_modes_and_internal_symlinks() -
     );
     assert!(!view_path.join("ignored").exists());
     assert!(!view_path.join(".git").exists());
-    assert!(!view_path.join(".maco").exists());
+    assert!(!view_path.join(".mars").exists());
     view.verify(&binding)?;
     drop(view);
     assert!(!view_path.exists());
@@ -1567,17 +1567,17 @@ fn sanitized_view_binding_changes_with_content_mode_and_path() -> Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sanitized_view_rejects_tracked_or_changed_maco_paths() -> Result<()> {
+fn sanitized_view_rejects_tracked_or_changed_mars_paths() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let repository = git2::Repository::init(temp.path())?;
-    std::fs::create_dir(temp.path().join(".maco"))?;
-    std::fs::write(temp.path().join(".maco/tracked"), "tracked runtime")?;
+    std::fs::create_dir(temp.path().join(".mars"))?;
+    std::fs::write(temp.path().join(".mars/tracked"), "tracked runtime")?;
     let mut index = repository.index()?;
-    index.add_path(Path::new(".maco/tracked"))?;
+    index.add_path(Path::new(".mars/tracked"))?;
     index.write()?;
     let binding = ReviewRepositoryBinding::bind(temp.path())?;
     assert!(SanitizedReviewerView::create(&binding).is_err());
-    assert!(validate_sanitized_changed_paths(&[PathBuf::from(".maco/report.json")]).is_err());
+    assert!(validate_sanitized_changed_paths(&[PathBuf::from(".mars/report.json")]).is_err());
     Ok(())
 }
 
@@ -1757,10 +1757,10 @@ fn sanitized_confinement_exposes_only_view_store_and_materialized_reviewer() -> 
 
     let temp = tempfile::tempdir()?;
     let repository = git2::Repository::init(temp.path())?;
-    let maco = repository.path().join("maco");
-    let state = maco.join("state");
+    let mars = repository.commondir().join("maco");
+    let state = mars.join("state");
     std::fs::create_dir_all(&state)?;
-    std::fs::set_permissions(&maco, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&mars, std::fs::Permissions::from_mode(0o700))?;
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
     std::fs::write(state.join("auth.key"), "never-read-or-copied")?;
     let binding = ReviewRepositoryBinding::bind(temp.path())?;

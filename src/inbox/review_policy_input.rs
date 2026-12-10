@@ -564,7 +564,7 @@ mod tests {
         })
         .expect_err("missing policy path must refuse before run reservation");
         assert!(run_error.is::<ReviewPolicyFileMissing>());
-        assert!(!repo.join(".maco/inbox/runs").join(run_id.as_str()).exists());
+        assert!(!repo.join(".mars/inbox/runs").join(run_id.as_str()).exists());
     }
 
     #[test]
@@ -598,7 +598,7 @@ mod tests {
         })
         .expect_err("foreign selector must fail before provider and run reservation");
         assert!(format!("{error:#}").contains("repository selector"));
-        assert!(!repo.join(".maco/inbox/runs").join(run_id.as_str()).exists());
+        assert!(!repo.join(".mars/inbox/runs").join(run_id.as_str()).exists());
         assert!(scan_inbox(InboxScanOptions {
             repo: repo.clone(),
             github: true,
@@ -701,7 +701,7 @@ mod tests {
                 "wrong authenticated provider repository ID must refuse before reservation",
             );
             assert!(error.is::<ReviewPolicyRepositoryMismatch>());
-            assert!(!repo.join(".maco/inbox/runs").join(run_id.as_str()).exists());
+            assert!(!repo.join(".mars/inbox/runs").join(run_id.as_str()).exists());
         }
     }
 

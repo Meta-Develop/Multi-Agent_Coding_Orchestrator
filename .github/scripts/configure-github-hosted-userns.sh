@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GitHub-hosted Ubuntu only: ADD a unique maco-ci AppArmor userns profile for
+# GitHub-hosted Ubuntu only: ADD a unique mars-ci AppArmor userns profile for
 # /usr/lib/systemd/systemd-executor. Do not run on developer or self-hosted hosts.
 set -euo pipefail
 
@@ -11,7 +11,7 @@ fi
 readonly EXECUTABLE=/usr/lib/systemd/systemd-executor
 readonly PARSER=/usr/sbin/apparmor_parser
 readonly ABI_FILE=/etc/apparmor.d/abi/4.0
-readonly PROFILE_NAME=maco-ci-github-hosted-systemd-executor
+readonly PROFILE_NAME=mars-ci-github-hosted-systemd-executor
 readonly PROFILES_FS=/sys/kernel/security/apparmor/profiles
 
 die() {
@@ -66,13 +66,13 @@ dpkg_owner="$(dpkg-query -S "${EXECUTABLE}")"
 [[ -n "${RUNNER_TEMP:-}" && -d "${RUNNER_TEMP}" ]] || \
   die "refusing: RUNNER_TEMP is not a usable directory"
 
-profile_file="$(mktemp "${RUNNER_TEMP}/maco-ci-userns.XXXXXX")"
+profile_file="$(mktemp "${RUNNER_TEMP}/mars-ci-userns.XXXXXX")"
 trap 'rm -f -- "${profile_file}"' EXIT
 
 cat >"${profile_file}" <<'EOF'
 abi <abi/4.0>,
 
-profile maco-ci-github-hosted-systemd-executor /usr/lib/systemd/systemd-executor flags=(default_allow) {
+profile mars-ci-github-hosted-systemd-executor /usr/lib/systemd/systemd-executor flags=(default_allow) {
   userns,
 }
 EOF

@@ -163,7 +163,7 @@ observers parse these bounded shapes, including the installed Windows 0.27.3
 stream variant without per-model stats. Their model labels are configuration or
 ambiguous telemetry keys, not verified served identity. Upstream missing-counter
 defaults prevent these telemetry documents from proving provider billing.
-Neither observer grants MACO usage custody, pricing or confinement. The private
+Neither observer grants MARS usage custody, pricing or confinement. The private
 managed bootstrap/wire route is the accounting path.
 
 See [bootstrap contract](../../src/runtime_adapter/gemini_managed_bootstrap.md)
@@ -199,7 +199,7 @@ fixtures are not provider receipts.
 The manager must run coordinated compilation and applicable offline suites,
 including Linux-only receivers/containment cases. This integration worker did
 not run Cargo or tests. For this task, the manager's Windows build uses
-`--target-dir D:\home\repos\github.com\Meta-Develop\Multi-Agent_Coding_Orchestrator\.agents\temp\win-target-o1-3`
+`--target-dir .agents/temp/runtime-confinement/windows-target`
 with two jobs; Windows results cannot substitute for Linux checks.
 
 Production acceptance still needs an actual admitted selected-account run on

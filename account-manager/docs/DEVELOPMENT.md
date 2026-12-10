@@ -34,9 +34,9 @@ file that has never been `git add`ed produces
 The inherited flake package is a wrapper around a previously built binary with
 a configured hash. It does not build this integrated source, and intentionally
 fails if that binary is absent from the Nix store. Its existing hash is not a
-release of MACO's account manager. A source-built MACO installation package is
+release of MARS's account manager. A source-built MARS installation package is
 separate pending work; use the local source build in
-[`MACO_SOURCE.md`](MACO_SOURCE.md) for development.
+[`MARS_SOURCE.md`](MARS_SOURCE.md) for development.
 
 Official GitHub release installers are not published yet (`FR-10` / M7). The
 Linux flake package wraps the release binary from the documented Tauri build
@@ -88,7 +88,7 @@ The flake package wraps the binary, not the AppImage.
 Run the Rust commands inside `nix develop` on NixOS.
 
 The native core also builds without the desktop dependencies. See
-[`MACO_SOURCE.md`](MACO_SOURCE.md) for locked headless and desktop commands and
+[`MARS_SOURCE.md`](MARS_SOURCE.md) for locked headless and desktop commands and
 the distinction between a library build and a running account service.
 
 ## 3. Project layout

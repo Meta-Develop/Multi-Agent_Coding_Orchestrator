@@ -185,7 +185,7 @@ fn prepare_cargo_inputs(
     // JSON strings are also valid TOML strings; paths cannot become config text.
     let config = environment_root.join("cargo-config.toml");
     write_private_file(&config, format!(
-        "[source.crates-io]\nreplace-with = \"maco-vendored\"\n[source.maco-vendored]\ndirectory = {}\n[net]\noffline = true\n",
+        "[source.crates-io]\nreplace-with = \"mars-vendored\"\n[source.mars-vendored]\ndirectory = {}\n[net]\noffline = true\n",
         serde_json::to_string(&path_environment_value(&inputs.join("vendor"))?)?
     ).as_bytes())?;
     for (key, path) in [
@@ -411,7 +411,7 @@ mod tests {
             assert!(!environment.contains_key(key), "{key}");
         }
         let config = fs::read_to_string(&command[7])?;
-        assert!(config.contains("replace-with = \"maco-vendored\""));
+        assert!(config.contains("replace-with = \"mars-vendored\""));
         assert!(config.contains("offline = true"));
         // The copied bytes are independent of later operator pathname mutation.
         fs::write(deps.root.join("vendor/demo/Cargo.toml"), b"later change")?;

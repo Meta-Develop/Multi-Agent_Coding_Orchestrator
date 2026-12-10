@@ -12,7 +12,7 @@ use super::evaluation_fn::{EvaluatedPolicy, EvaluationFunction, EvaluationOutcom
 use super::ids::PolicyId;
 
 /// Schema tag for serialized fan-out decision records.
-pub const FANOUT_DECISION_SCHEMA: &str = "maco.fanout_decision.v1";
+pub const FANOUT_DECISION_SCHEMA: &str = "mars.fanout_decision.v1";
 
 /// Authority boundary whose capability floor must be checked before competition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -59,7 +59,7 @@ async function entry(search = '', projects = [{id: 'repo / 日本', path: '/fixt
 
 test('normal shipped Scope entry uses only the read-only API and preserves exact identity', async () => {
   const e = await entry('?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
-  assert.equal(e.document.body.dataset.macoPage, 'live');
+  assert.equal(e.document.body.dataset.marsPage, 'live');
   assert.deepEqual(e.calls.map(c=>c.url), ['/api/projects']);
   assert.equal(e.streams[0].url, '/api/stream?repo=repo+%2F+%E6%97%A5%E6%9C%AC&family=o2&run=durable+%26+exact');
   assert.equal(e.nodes.get('exactRunLink').hidden, false);

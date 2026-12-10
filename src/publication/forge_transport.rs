@@ -3953,7 +3953,7 @@ mod tests {
     fn repository() -> ForgeRepository {
         ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             object(ProviderObjectKind::Repository, "R_repo"),
         )
         .expect("valid repository")
@@ -3998,8 +3998,8 @@ mod tests {
     fn repository_json() -> Value {
         json!({
             "id": "R_repo",
-            "nameWithOwner": "meta-develop/maco",
-            "url": "https://github.com/meta-develop/maco"
+            "nameWithOwner": "meta-develop/mars",
+            "url": "https://github.com/meta-develop/mars"
         })
     }
 
@@ -4016,7 +4016,7 @@ mod tests {
                 ForgeItemKind::PullRequest => "pull_request",
             },
             "revisionId": item.revision(),
-            "url": format!("https://github.com/meta-develop/maco/{segment}/{}", item.number()),
+            "url": format!("https://github.com/meta-develop/mars/{segment}/{}", item.number()),
             "headOid": item.head_oid(),
             "baseOid": item.base_oid(),
         })
@@ -4035,7 +4035,7 @@ mod tests {
             "id": id,
             "databaseId": database_id,
             "url": format!(
-                "https://github.com/meta-develop/maco/issues/89#issuecomment-{database_id}"
+                "https://github.com/meta-develop/mars/issues/89#issuecomment-{database_id}"
             ),
             "body": body,
             "createdAt": CREATED_AT,
@@ -4048,7 +4048,7 @@ mod tests {
             "id": id,
             "databaseId": database_id,
             "url": format!(
-                "https://github.com/meta-develop/maco/pull/90#discussion_r{database_id}"
+                "https://github.com/meta-develop/mars/pull/90#discussion_r{database_id}"
             ),
             "body": body,
             "createdAt": CREATED_AT,
@@ -4061,7 +4061,7 @@ mod tests {
             "id": id,
             "databaseId": database_id,
             "url": format!(
-                "https://github.com/meta-develop/maco/pull/90#issuecomment-{database_id}"
+                "https://github.com/meta-develop/mars/pull/90#issuecomment-{database_id}"
             ),
             "body": body,
             "createdAt": CREATED_AT,
@@ -4693,7 +4693,7 @@ mod tests {
 
         let wrong = ForgeRepository::new(
             "github",
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
             ProviderObjectId::new("gitlab", ProviderObjectKind::Repository, "R_repo")
                 .expect("valid isolated id"),
         );
@@ -4751,7 +4751,7 @@ mod tests {
                     object(ProviderObjectKind::Comment, &format!("IC_{index}")),
                     author.clone(),
                     "x",
-                    format!("https://github.com/meta-develop/maco/issues/89#issuecomment-{index}"),
+                    format!("https://github.com/meta-develop/mars/issues/89#issuecomment-{index}"),
                     ForgeTimestamp::new(CREATED_AT).expect("timestamp"),
                 )
                 .expect("comment")
@@ -5113,7 +5113,7 @@ mod tests {
 
         let production = GithubProductionRunner::for_repository(
             std::path::Path::new("."),
-            "github.com/meta-develop/maco",
+            "github.com/meta-develop/mars",
         )
         .expect("bound production runner");
         let error = production

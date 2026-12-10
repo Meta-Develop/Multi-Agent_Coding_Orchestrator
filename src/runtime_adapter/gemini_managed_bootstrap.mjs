@@ -31,7 +31,7 @@ export const CLOSURE = Object.freeze({
   "core-3VUBXSSG.js": "edd5b5ba72c989cb052718fe68792e354a54c1a1b81fbebc22a772a63e86e995",
 });
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-const guardKey = "__MACO_CODE_ASSIST_0412_PHASE_J__";
+const guardKey = "__MARS_CODE_ASSIST_0412_PHASE_J__";
 const guard = `globalThis.${guardKey}`;
 const zName = "chunk-ZP3RCUP6.js";
 const xName = "chunk-XRLFHCHC.js";
@@ -55,7 +55,7 @@ export function instrumentVendor(name, bytes) {
     source = once(source, "    this.paidTier = paidTier;\n    this.config = config2;\n  }\n  async generateContentStream",
       `    this.paidTier = paidTier;\n    this.config = config2;\n    ${guard}.server(this);\n  }\n  async generateContentStream`);
     // Owned test seam, NOT an original vendor export. Never call auth factories.
-    source += "\nexport const MACO_TEST_ONLY_OAuth2Client = import_google_auth_library2.OAuth2Client;\n";
+    source += "\nexport const MARS_TEST_ONLY_OAuth2Client = import_google_auth_library2.OAuth2Client;\n";
   }
   if (name === xName) {
     source = once(source, "var GoogleGenAI = class {\n  constructor(options) {",
@@ -300,7 +300,7 @@ async function loadGuardedCodeAssist({
   core = await import(pathToFileURL(`${VENDOR_ROOT}/core-3VUBXSSG.js`).href);
   const extensions = await import(pathToFileURL(`${VENDOR_ROOT}/chunk-NWPRPA5T.js`).href);
   const z = await import(pathToFileURL(`${VENDOR_ROOT}/${zName}`).href);
-  actualOAuth2Client = z.MACO_TEST_ONLY_OAuth2Client;
+  actualOAuth2Client = z.MARS_TEST_ONLY_OAuth2Client;
   const sdk = await import(pathToFileURL(`${VENDOR_ROOT}/${xName}`).href);
   if (receipts.size !== Object.keys(CLOSURE).length) deny("prior_evaluation_or_closure_loss");
   for (const name of Object.keys(CLOSURE)) if (!receipts.has(name)) deny("prior_evaluation");
@@ -403,7 +403,7 @@ async function loadGuardedCodeAssist({
     if (!Tool || tool.name !== Tool.Name || tool.build !== Tool.prototype.build) deny("tool_not_authorized");
     return Reflect.apply(register, this, [tool]);
   });
-  return Object.freeze({ core, extensions, sdk, OAuth2Client: z.MACO_TEST_ONLY_OAuth2Client,
+  return Object.freeze({ core, extensions, sdk, OAuth2Client: z.MARS_TEST_ONLY_OAuth2Client,
     registerClient: client, unit, profile, closure: Object.freeze([...receipts.values()]),
     deniedOptionalImports: Object.freeze([...deniedOptionalImports]),
     toolMutationObserved: () => toolMutationObserved,
@@ -480,7 +480,7 @@ function requirePrivatePath(filename, { directory = false, maxBytes = 65536, emp
 
 export function managedEnvironmentKeysAllowed(environment, cwd, personalOAuth = false) {
   const allowedEnv = new Set(["HOME", "GEMINI_CLI_HOME", "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
-    "GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "PATH", "LANG", "MACO_RUN_ID", "MACO_TASK_ID"]);
+    "GEMINI_CLI_SYSTEM_DEFAULTS_PATH", "PATH", "LANG", "MARS_RUN_ID", "MARS_TASK_ID"]);
   if (personalOAuth === true) allowedEnv.add("GOOGLE_GENAI_USE_GCA");
   return Object.keys(environment).every((key) => {
     if (key === "PWD") return environment.PWD === cwd;
@@ -606,7 +606,7 @@ async function managedEntry(manifestPath) {
       const loaded = await loadGuardedCodeAssist({ parent: offlineParent, candidate: m.candidate,
         profile: Object.freeze({ productionEvidence: false, network: "parent_verified_offline" }) });
       offlineUnit = loaded.unit;
-      new loaded.core.Config({ sessionId: "maco-private-bootstrap", model: m.model,
+      new loaded.core.Config({ sessionId: "mars-private-bootstrap", model: m.model,
         targetDir: m.candidate, cwd: m.candidate, debugMode: false });
       await offlineParent.send({ type: "ready", closure: loaded.closure });
       await offlineParent.send({ type: "refused", reason: "auth_not_authorized" });
@@ -627,17 +627,17 @@ async function managedEntry(manifestPath) {
     const loaded = await loadGuardedCodeAssist({ parent, candidate: m.candidate,
       profile, authorizedPersonalOAuth: true, writableWorker: m.workspaceAccess === "read_write" });
     unit = loaded.unit;
-    const config = new loaded.core.Config({ sessionId: "maco-private-bootstrap", model: m.model,
+    const config = new loaded.core.Config({ sessionId: "mars-private-bootstrap", model: m.model,
       targetDir: m.candidate, cwd: m.candidate, debugMode: false });
     await parent.send({ type: "ready", closure: loaded.closure });
     await config.initialize();
     await config.refreshAuth("oauth-personal");
-    const session = new loaded.core.LegacyAgentSession({ config, promptId: `maco-${m.promptSha256.slice(0, 16)}` });
+    const session = new loaded.core.LegacyAgentSession({ config, promptId: `mars-${m.promptSha256.slice(0, 16)}` });
     const output = [];
     let terminalReason;
     for await (const event of session.sendStream({ message: {
       content: [{ type: "text", text: prompt.toString("utf8") }],
-      displayContent: "MACO managed assignment",
+      displayContent: "MARS managed assignment",
     } })) {
       if (parent.budgetStopped()) return;
       if (event?.type === "message" && event.role === "agent" && Array.isArray(event.content)) {
@@ -660,7 +660,7 @@ async function managedEntry(manifestPath) {
   } finally { parent.close(); }
 }
 
-if (process.argv[2] === "--maco-managed") {
+if (process.argv[2] === "--mars-managed") {
   if (process.argv.length !== 4) throw new Error("bootstrap: fixed_argv");
   try { await managedEntry(process.argv[3]); } catch {
     process.stderr.write(`bootstrap: ${privateHandshakeAcknowledged ? "post_handshake" : `pre_handshake_${managedStartupStage}`}\n`);

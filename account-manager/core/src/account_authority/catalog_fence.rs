@@ -27,7 +27,7 @@ fn refuse_legacy_registry(repo: &Path) -> Result<()> {
         .ancestors()
         .find(|path| path.join(".git").exists())
         .unwrap_or(&repo);
-    let path = root.join(".maco/agents/registry.json");
+    let path = root.join(".mars/agents/registry.json");
     let bytes = match read_existing(&path, 8 * 1024 * 1024)? {
         Some(bytes) => bytes,
         None => return Ok(()),
@@ -114,7 +114,7 @@ fn refuse_live_supervise_processes(proc_root: &Path) -> Result<()> {
         let name = Path::new(program)
             .file_name()
             .and_then(|name| name.to_str());
-        if !matches!(name, Some("mars" | "maco" | "multi-agent-runtime-system")) {
+        if !matches!(name, Some("mars" | "multi-agent-runtime-system")) {
             continue;
         }
         if args
@@ -229,7 +229,7 @@ pub(crate) fn seed_live_registry(repo: &Path) -> std::path::PathBuf {
         .nth(19)
         .unwrap();
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-    let path = repo.join(".maco/agents/registry.json");
+    let path = repo.join(".mars/agents/registry.json");
     crate::fsx::create_dir_all_private(path.parent().unwrap()).unwrap();
     fs::write(
         &path,
@@ -265,7 +265,7 @@ mod tests {
         let cmdline = process.join("cmdline");
         for command in [
             b"/usr/bin/mars\0supervise\0run\0--repo\0/other\0".as_slice(),
-            b"/usr/bin/maco\0autopilot\0run\0".as_slice(),
+            b"/usr/bin/mars\0autopilot\0run\0".as_slice(),
         ] {
             fs::write(&cmdline, command).unwrap();
             assert!(refuse_live_supervise_processes(root.path()).is_err());

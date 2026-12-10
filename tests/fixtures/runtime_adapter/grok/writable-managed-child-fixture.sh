@@ -69,7 +69,7 @@ while [ "$#" -gt 0 ]; do
         --sandbox)
             [ "$#" -ge 2 ] || exit 1
             [ "$2" = "off" ] || {
-                printf '%s\n' "inner sandbox must be off under MACO containment" >&2
+                printf '%s\n' "inner sandbox must be off under MARS containment" >&2
                 exit 1
             }
             sandbox=$((sandbox + 1))

@@ -84,7 +84,7 @@ fn child_spec(directory: &Path, environment: BTreeMap<String, String>) -> Proces
 // It exercises lifecycle mapping without claiming strict backend qualification.
 #[test]
 fn lifecycle_child_fixture() {
-    let Some(directory) = std::env::var_os("MACO_LIFECYCLE_CHILD_DIRECTORY") else {
+    let Some(directory) = std::env::var_os("MARS_LIFECYCLE_CHILD_DIRECTORY") else {
         return;
     };
     assert!(std::env::var_os("XAI_API_KEY").is_none());
@@ -111,7 +111,7 @@ fn run_fixture_child(spec: ProcessSpec, cancellation: &ProcessCancellation) -> P
         panic!("fixture requires an explicit environment");
     };
     environment.insert(
-        "MACO_LIFECYCLE_CHILD_DIRECTORY".into(),
+        "MARS_LIFECYCLE_CHILD_DIRECTORY".into(),
         spec.current_dir.to_string_lossy().into_owned(),
     );
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())

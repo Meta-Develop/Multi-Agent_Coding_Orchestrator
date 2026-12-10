@@ -16,7 +16,7 @@ of `0x33`; repository, run, journal, and temporary-file identifiers are SHA-256
 digests of labels beginning with `MACO Issue 33 synthetic fixture`; and the
 device/file values are the conspicuous reserved test constants `33333333` and
 `33000001` through `33000003`. They were not read from a filesystem, Git
-repository, MACO run, or operator environment.
+repository, runtime run, or operator environment.
 
 The generator implements the v1 repository-authentication frame and the
 authenticated-claims record/head domains. It constructs four canonical
@@ -48,27 +48,14 @@ inventory recognizes the physical identity as logically anchored and the
 test's exact unanchored-error assertion must fail. Running the generator again
 without the flag restores the publishable fixture.
 
-## Same-state asymmetry regression
+## Historical MACO reproduction
 
-The operator-provided registry-backed wrapper is deliberately not a default
-test dependency. Run the ignored effectful regression explicitly:
+The retired same-state regression used the registry-backed
+`.agents/scripts/maco` wrapper at SHA-256
+`93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814` and
+package checkout `66f59aa253868d1dd909b012e04c548e7b669d2f`.
 
-```bash
-MACO_ISSUE33_PINNED_WRAPPER=/absolute/path/to/project/.agents/scripts/maco \
-  cargo test --test cli_smoke \
-  cli_issue33_same_installed_state_proves_dev_pinned_asymmetry_and_gc_failure \
-  -- --ignored --exact
-```
-
-The environment variable is mandatory: an absent, relative, non-file, or
-non-executable wrapper is a test failure, never a skip. The test installs the
-generated state once in a temporary repository, runs the pinned wrapper first,
-then asserts the development `sync status` and pre-recovery dry-run `worktree
-gc` failures against that same repository. It also asserts that the claims and
-physical-journal bytes remain unchanged across all three observations. The
-wrapper must have SHA-256
-`93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814`
-and resolve its attached package to clean Git checkout
-`66f59aa253868d1dd909b012e04c548e7b669d2f`; both bindings are rechecked after
-the pinned invocation. Its nested Cargo build runs offline and writes its
-target only inside the test temporary directory.
+The MARS regression uses this pinned journal in the MARS state directory.
+Repository authentication retains the original v1 frame and claim domain bytes.
+The attested import still uses the pinned `agent-files-claims-v1.json` bytes,
+including the original `.maco` claim.

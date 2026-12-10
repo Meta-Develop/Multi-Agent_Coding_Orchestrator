@@ -37,9 +37,7 @@ It waits up to 20 seconds for the user manager and reports remaining requirement
 and the recommended physical MARS path. Supply a reviewed runtime closure with
 `-RuntimeClosureDir`, or a Linux binary with `-MarsBinary` and `-MarsSha256`;
 replacement of an existing `/usr/local/bin/mars` requires
-`-ReplaceExistingMars`. The legacy `-MacoBinary`, `-MacoSha256` and
-`-ReplaceExistingMaco` parameter aliases remain supported. Existing `bin/maco`
-installations remain usable. Closure import requires an existing Nix installation.
+`-ReplaceExistingMars`. Closure import requires an existing Nix installation.
 Payload hashes are checked before import/installation; obtain artifacts and
 hashes from a trusted reviewed build. Apply preserves user repositories,
 `machine-global.json`, `prepared.json`, and `/etc/nix/nix.conf`.
@@ -47,20 +45,20 @@ hashes from a trusted reviewed build. Apply preserves user repositories,
 This establishes prerequisites only. Continue with the explicit project
 preparation below; existing preparation symlink refusals still apply.
 
-## First use on an already installed Linux / WSL MACO
+## First use on an already installed Linux / WSL MARS
 
-Use the first-party `mars-workbench.pyz` package from a reviewed MACO build,
+Use the first-party `mars-workbench.pyz` package from a reviewed MARS build,
 stored **outside the project you intend to bind**. It contains the service and
 preparation entry, uses only Python's standard library, and needs no global
 wrapper, shell profile edit, `~/.local/bin` PATH change or sudo. Preparation is
 an explicit operator action; connecting or listing in Sessions never prepares a
 project. This initial route binds one exact project per Linux user.
 
-Package maintainers can produce the reproducible artifact from a trusted MACO
+Package maintainers can produce the reproducible artifact from a trusted MARS
 source checkout with:
 
 ```bash
-/usr/bin/python3 -I /trusted/maco/scripts/workbench-package.py /home/operator/downloads/mars-workbench.pyz
+/usr/bin/python3 -I /trusted/mars/scripts/workbench-package.py /home/operator/downloads/mars-workbench.pyz
 ```
 
 This is a build operation, not installation. `scripts/workbench-SOURCE.json`
@@ -74,7 +72,7 @@ reviewed and updated. UTF-8 source is normalized from CRLF to LF before packagin
 so clean Windows checkouts reproduce the exact canonical Git service bytes.
 The package has no runtime dependency on Git, a checkout, or a patch file for its
 own code. These hashes are provenance rather than signatures; obtain the artifact
-through the same trusted distribution channel as MACO.
+through the same trusted distribution channel as MARS.
 
 In the existing ordinary Linux user session, inspect the exact project and
 installed executable (replace all example paths and scope):
@@ -82,21 +80,21 @@ installed executable (replace all example paths and scope):
 ```bash
 /usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare \
   --repo /home/operator/projects/project \
-  --github-repo Example/Project --maco /usr/local/bin/mars
+  --github-repo Example/Project --mars /usr/local/bin/mars
 ```
 
 This is an actual **read-only dry setup**. It verifies an exact physical Git
 worktree root and its Git directory, every configured/effective `origin` URL
-against the explicit GitHub scope, the installed MACO identity and help contract,
+against the explicit GitHub scope, the installed MARS identity and help contract,
 fixed distro tools, private `/run/user/<uid>`, reachable systemd user manager,
 and existing `Linger=yes`. Remote verification is local Git configuration
 verification, with no network/authentication attempt. It executes only fixed Git
-queries, installed MACO help, and existing systemd/login queries. Git receives a
+queries, installed MARS help, and existing systemd/login queries. Git receives a
 clean environment, disabled hooks/fsmonitor, and no optional locks. Project
 scripts, hooks, filters, startup files and project copies of the entry are never
 run by preparation.
 
-The JSON preview gives the exact repo, GitHub scope, installed MACO, user entry,
+The JSON preview gives the exact repo, GitHub scope, installed MARS, user entry,
 configuration, persistent data/runtime paths and a `prepare-<digest>` preview ID.
 Review those values, then repeat the **same command** with
 `--confirm prepare-<the exact digest>`. Only this explicit matching confirmation
@@ -107,10 +105,10 @@ returns `prepared:true,writes:false`, preserving existing files and identities.
 Confirmation creates the following under the **passwd account's physical home**
 (not an arbitrary HOME/XDG or webview-supplied install directory):
 
-| Path under `~/.local/share/maco/workbench/` | Purpose |
+| Path under `~/.local/share/mars/workbench/` | Purpose |
 | --- | --- |
 | `entry.pyz` | Private copy of the verified first-party package; invoked with fixed system Python. |
-| `prepared.json` | Private exact repository, UID, directory, installed MACO, config and package binding. |
+| `prepared.json` | Private exact repository, UID, directory, installed MARS, config and package binding. |
 | `machine-global.json` | Generated private version 1 config, unless an existing config was explicitly selected. |
 | `state/` | Persistent Sessions registry and receipts, initialized against the verified repository. |
 | `claims/` | Persistent machine-global claims state for the generated config. |
@@ -118,22 +116,22 @@ Confirmation creates the following under the **passwd account's physical home**
 
 New directories are `0700`; files are single-link `0600` regular files. All are
 outside the selected worktree, survive client disconnects and retain their paths
-across logins. MACO's native process containment also requires the existing
+across logins. MARS's native process containment also requires the existing
 private `/run/user/<uid>`; this entry does not create or manage that OS directory.
 The generated runtime root is a declared machine-global staging root, separate
 from systemd's own runtime directory. Setup neither starts a model nor promises
-provider admission: existing MACO account, containment, runtime and branch gates
+provider admission: existing MARS account, containment, runtime and branch gates
 still decide subsequent task execution. Guarded apply remains unconfigured.
 
-If a default `~/.config/maco/machine-global.json` (or configured XDG default)
+If a default `~/.config/mars/machine-global.json` (or configured XDG default)
 already exists, preparation refuses to silently establish another domain. Select
 the reviewed installed config and its exact declared runtime root explicitly:
 
 ```bash
 /usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare \
   --repo /home/operator/projects/project \
-  --github-repo Example/Project --maco /usr/local/bin/mars \
-  --machine-global-config /home/operator/.config/maco/machine-global.json \
+  --github-repo Example/Project --mars /usr/local/bin/mars \
+  --machine-global-config /home/operator/.config/mars/machine-global.json \
   --machine-global-runtime-root-id runtime
 ```
 
@@ -141,7 +139,7 @@ Review and confirm this preview in the same way. The existing config is pinned
 in place, never copied, rewritten or reformatted. Its declared roots must already
 exist privately, without symlinks, outside and non-overlapping with the project
 or each other. Preparation checks the config schema and filesystem layout;
-native MACO still authenticates its durable claim state when used. The adapter's
+native MARS still authenticates its durable claim state when used. The adapter's
 own state remains in its user directory. Replacements, alternate bindings,
 unsafe existing permissions, hardlinks, symlinks and incomplete data fail closed;
 setup never fixes their permissions or deletes state to force a retry. An
@@ -152,20 +150,20 @@ all receipts and existing units. There is no implicit rebind or upgrade command.
 The Windows Sessions WSL transport invokes the selected registered distro via
 the system `wsl.exe`, then fixed `/usr/bin/python3 -I` with the first-party native
 dispatch source. It first preserves an existing trusted
-`maco-workbench-session` wrapper in that distro's installed PATH. Its result,
+`mars-workbench-session` wrapper in that distro's installed PATH. Its result,
 including a nonzero exit, is final; a broken or unsafe wrapper does not fall back
 to a different binding. With no wrapper, dispatch opens the fixed private
 passwd-home `entry.pyz` without following symlinks and executes that exact open
 file. This works when `~/.local/bin` is absent from `wsl --exec` PATH. No login
 shell, default-distro fallback, renderer executable, or arbitrary setup flags are
-used. SSH continues to use the existing `maco-workbench` alias and wrapper with
+used. SSH continues to use the existing `mars-workbench` alias and wrapper with
 its existing strict SSH options.
 
 For a terminal-based operator workflow, the dry setup above can also be requested
 directly from Windows using an independently obtained persistent package:
 
 ```text
-wsl.exe --distribution MACO --exec /usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare --repo /home/operator/projects/project --github-repo Example/Project --maco /usr/local/bin/mars
+wsl.exe --distribution MARS --exec /usr/bin/python3 -I /home/operator/downloads/mars-workbench.pyz prepare --repo /home/operator/projects/project --github-repo Example/Project --mars /usr/local/bin/mars
 ```
 
 Explicit confirmation must run in that same distro as the same ordinary user.
@@ -174,7 +172,7 @@ check in its Linux terminal:
 
 ```bash
 printf '%s\n' '{"version":1,"command":"list"}' | \
-  /usr/bin/python3 -I "$HOME/.local/share/maco/workbench/entry.pyz"
+  /usr/bin/python3 -I "$HOME/.local/share/mars/workbench/entry.pyz"
 ```
 
 Confirmation initializes the persistent service nonce as well as the registry.
@@ -182,7 +180,7 @@ The first real list returns the same service ID as confirmation. A request with 
 different `expected_service_id` is refused before dispatch.
 
 List reads the configured repository's saved filesystem identities and existing
-snapshots, without Git, systemd, MACO, a network call or model launch. It neither
+snapshots, without Git, systemd, MARS, a network call or model launch. It neither
 initializes a different project nor updates repository contents. Missing tools,
 missing user manager/runtime directory, disabled linger, inaccessible files and
 changed bindings are refusals. Preparation does not enable linger, reconfigure
@@ -196,7 +194,7 @@ Use Python 3.9+ on Linux with installed `/usr/bin/git`, `/usr/bin/systemctl`,
 worktree root with `origin` naming the configured GitHub owner/repository over
 HTTPS or GitHub SSH. No network request is used to validate that mapping.
 
-Use a reviewed, installed absolute executable named `mars` or legacy `maco` and the existing
+Use a reviewed, installed absolute executable named `mars` and the existing
 reviewed machine-global config described in [OPERATOR_QUICKSTART.md](OPERATOR_QUICKSTART.md).
 Both files must be owner-controlled, regular, single-link, non-symlink files;
 no group/world write permission. The executable, config, and service state must
@@ -209,9 +207,9 @@ to prevent systemd expansion. Choose an operator-controlled installation hierarc
 An existing systemd user manager and `Linger=yes` are required before a start or
 retry. Without lingering, the last logout can tear down the manager. This script
 checks lingering but does not install software, enable lingering, create a login
-session, configure CAM, or read/copy credentials. MACO uses its existing admission,
+session, configure CAM, or read/copy credentials. MARS uses its existing admission,
 account-authority, runtime selection, protected-branch, and containment rules.
-The systemd user manager must already have the reviewed MACO environment.
+The systemd user manager must already have the reviewed MARS environment.
 The script does not copy the calling client's environment into the service.
 
 
@@ -221,7 +219,7 @@ does not meet native containment requirements. For these commands the entrypoint
 checks the existing login/linger/identity prerequisites, then uses fixed argv
 `/usr/bin/systemd-run --user --scope --quiet --expand-environment=no
 --unit=<generated>.scope
---property=Delegate=yes --property=RuntimeMaxSec=<bounded>s -- <pinned-maco> ...`.
+--property=Delegate=yes --property=RuntimeMaxSec=<bounded>s -- <pinned-mars> ...`.
 It disables systemd argument environment expansion so the pinned command policy
 is passed intact. It does not alter delegation policy, enable linger or install
 a wrapper. A user manager/client lacking these options refuses truthfully. The
@@ -232,12 +230,12 @@ not become a successful receipt. Status/list do not create scopes.
 Example configuration, using paths prepared by the operator:
 
 ```bash
-workbench=(python3 /opt/maco/scripts/workbench-session.py
+workbench=(python3 /opt/mars/scripts/workbench-session.py
   --repo /srv/operator/project
   --github-repo Example/Project
-  --maco /opt/maco/bin/mars
+  --mars /opt/mars/bin/mars
   --state-dir /srv/operator/workbench-state
-  --machine-global-config /srv/operator/maco/machine-global.json
+  --machine-global-config /srv/operator/mars/machine-global.json
   --machine-global-runtime-root-id runtime)
 printf '%s\n' '{"version":1,"command":"start","request_id":"task-42","task":"Fix the parser regression"}' | "${workbench[@]}"
 ```
@@ -246,10 +244,10 @@ The state directory's parent must exist. The adapter creates only its final
 private directory when absent. Keep this state directory for reconnection; do
 not delete it or swap configurations to bypass an uncertain dispatch.
 The registry pins UID, repository and Git directory device/inode, GitHub scope,
-MACO file path/inode/hash, config path/inode/hash, configured apply branch, and
+MARS file path/inode/hash, config path/inode/hash, configured apply branch, and
 validation-policy path/inode/hash when configured.
 A mismatch refuses access as `stale_identity`, including after an installation
-replacement. Resolve any existing units using the operator's normal systemd/MACO tools before deliberately
+replacement. Resolve any existing units using the operator's normal systemd/MARS tools before deliberately
 establishing a new state domain. An executable replacement does not authorize a
 new attempt of the previous task.
 
@@ -263,24 +261,24 @@ All objects require integer `version: 1` and `command`. Unknown fields and dupli
 JSON keys are refused. Input is limited to 1 MiB. IDs use letters, numbers, dot,
 underscore, or hyphen, start with a letter/number, and contain at most 128
 characters. `run_id` is generated by the service as `wb-<32 hex digits>` and is the
-durable logical workbench identity. The first attempt uses that native MACO ID.
+durable logical workbench identity. The first attempt uses that native MARS ID.
 Planning answers create distinct native IDs under that same logical run;
-`native_run_id` identifies the exact observed MACO attempt. Historical state
+`native_run_id` identifies the exact observed MARS attempt. Historical state
 without per-attempt native IDs continues to use its original run ID.
 
 | Command | Additional fields | Behavior |
 | --- | --- | --- |
-| `start` | `request_id`, exactly one of `task` or `issue`, optional issue-only `scope` | Tasks (1–65536 UTF-8 bytes), or verified public issue snapshots, submit one persistent service through the existing MACO gates. |
+| `start` | `request_id`, exactly one of `task` or `issue`, optional issue-only `scope` | Tasks (1–65536 UTF-8 bytes), or verified public issue snapshots, submit one persistent service through the existing MARS gates. |
 | `list` | optional `limit`, `after` | Return a bounded page of saved snapshots, without invoking any subprocess. |
-| `status` | `run_id` | Return actual systemd execution state and a bounded projection of native MACO status. |
+| `status` | `run_id` | Return actual systemd execution state and a bounded projection of native MARS status. |
 | `cancel` | `run_id` | Stop only the verified run unit and its cgroup; preserve artifacts. |
 | `questions` | `run_id` | Expose an authenticated preclaim planning clarification when eligible. Native running-agent questions remain unavailable. |
 | `answer` | `run_id`, `question_id`, `request_id`, `answer` | Confirm a bounded replacement task and tracked files, obtain a native authored plan, and submit one new native attempt under this logical run. |
-| `correction` | `run_id`, `assignment_id`, `request_id`, `text`, `target` | Submit bounded corrective input using `maco steer submit` for an exact native registered live Grok ACP Worker. Legacy `answer` requests with these fields retain corrective-input semantics, without question or HITL authority. |
+| `correction` | `run_id`, `assignment_id`, `request_id`, `text`, `target` | Submit bounded corrective input using `mars steer submit` for an exact native registered live Grok ACP Worker. Legacy `answer` requests with these fields retain corrective-input semantics, without question or HITL authority. |
 | `preview` | `run_id`, `assignment_id` | Return a stored preview ID, bounded native candidate diff, source/candidate bindings, historical command facts, and pending/unavailable candidate validation. |
 | `apply` | `run_id`, `preview_id`, `request_id` | Validate and conditionally apply the exact stored preview through native `--validation-command`, `--reviewed-watermark`, `--require-validation`, and `--block-megafiles`. Requires operator branch and validation policy. |
-| `retry` | `run_id`, `request_id` | Invoke `maco supervise resume` only when the previous service is terminal and native MACO status is `resumable`. |
-| `review` | `run_id`, `assignment_id`, `request_id` | Create a new run using `maco supervise re-audit SOURCE_RUN ASSIGNMENT`; reuse the runtime reported by the authenticated finalized source. |
+| `retry` | `run_id`, `request_id` | Invoke `mars supervise resume` only when the previous service is terminal and native MARS status is `resumable`. |
+| `review` | `run_id`, `assignment_id`, `request_id` | Create a new run using `mars supervise re-audit SOURCE_RUN ASSIGNMENT`; reuse the runtime reported by the authenticated finalized source. |
 
 Issue input is a structured reference, scoped to the configured repository:
 
@@ -303,7 +301,7 @@ response cap, and a combined title/body cap of 65536 UTF-8 bytes. It refuses
 compression and all redirects, including repository transfers and redirects to
 the same host. No cookies, proxy environment, auth stores, token values, `gh`,
 login prompts, or authentication fallback are used. Private issues are not
-supported by this reader; provider-controlled MACO authentication and actual
+supported by this reader; provider-controlled MARS authentication and actual
 account/repository authority remain unchanged.
 
 The response must identify the exact integer issue number, canonical HTTPS
@@ -336,22 +334,22 @@ next page; `next_after:null` means the end. Pages also have a 512 KiB snapshot
 budget, leaving space for the response envelope within 1 MiB. Pagination reads
 the current registry on each call; new runs can sort before an existing cursor.
 `freshness:"saved_snapshot"` explicitly means no live observation was made.
-`observed_at` and `maco_observed_at` are Unix timestamps for the last execution
-observation and MACO query, or `null` when not yet queried. Use `status` with the
+`observed_at` and `mars_observed_at` are Unix timestamps for the last execution
+observation and MARS query, or `null` when not yet queried. Use `status` with the
 exact run ID to refresh that run (`freshness:"refreshed"`). On list, installed
 inputs and saved repository/Git-directory filesystem identities are rechecked;
-Git/origin and manager/MACO probes run only on other commands.
+Git/origin and manager/MARS probes run only on other commands.
 
 An ineligible planning query returns `available:false`,
 `native_agent_questions_available:false` and the reason
 `native_agent_questions_unavailable_no_eligible_preclaim_planning_evidence`.
 It does not pretend there is an authenticated empty agent-question queue.
 
-`ok` means the request was handled, **not** that the MACO task succeeded. Failure
+`ok` means the request was handled, **not** that the MARS task succeeded. Failure
 responses contain `ok:false` and `error:{code,message}` and exit 1. Successful
 requests exit 0, even when the observed run failed. Command diagnostics and raw
-MACO reports are not echoed into stdout, nor are task text/config bytes. Unit
-stdout/stderr go to `/dev/null`; inspect authenticated MACO artifacts with the
+MARS reports are not echoed into stdout, nor are task text/config bytes. Unit
+stdout/stderr go to `/dev/null`; inspect authenticated MARS artifacts with the
 existing operator tools for detailed diagnostics. The JSON includes native
 command exit codes when available. Startup CLI usage errors are argparse errors.
 Local command stdout is capped at 1 MiB while reading, with a total deadline
@@ -372,7 +370,7 @@ and fsynced **before** submission. Repeating a `request_id` returns its run; usi
 that ID for different input returns `idempotency_conflict`. Identical
 task/issue/review starts deduplicate
 even with different request IDs. There is intentionally no generic fresh-rerun
-command. A retry preserves the MACO run ID but has a separately identified systemd
+command. A retry preserves the MARS run ID but has a separately identified systemd
 attempt. Repeating its request ID never submits that attempt again.
 
 Issue start identity is the bound repository and issue number, independent of
@@ -444,11 +442,11 @@ or repeat the original start request to reconnect.
 systemd stop, or a previously persisted terminal observation. `exec_main_code`
 and `exec_main_status` are raw systemd wait-code/status fields (code 1 means normal
 exit; 2/3 indicate a signal). A successful `systemd-run` submission is not task
-completion. `maco.source_report_success` describes only the authenticated source
+completion. `mars.source_report_success` describes only the authenticated source
 final report; it does not replace the service exit status for the complete
-follow-up cascade. A missing, failed, timed-out, oversized, or invalid MACO status
+follow-up cascade. A missing, failed, timed-out, oversized, or invalid MARS status
 query is reported as unavailable. Execution observations are saved before this
-optional query; cancellation verifies and stops the unit before querying MACO.
+optional query; cancellation verifies and stops the unit before querying MARS.
 Successfully persisted terminal systemd facts remain durable after unit garbage
 collection. If the manager/reboot loses an unobserved or unsaved terminal result,
 the adapter reports `unknown`, never guessed success.
@@ -480,19 +478,19 @@ replays it.
 
 Cancellation confirms the unit stopped, not a successful task or a rollback.
 It does not delete worktrees, reports, or another session's units. An interrupted
-run may have side effects that require MACO/operator reconciliation. Retry is
-safe finalization only; MACO may refuse its authenticated checkpoint. It does
+run may have side effects that require MARS/operator reconciliation. Retry is
+safe finalization only; MARS may refuse its authenticated checkpoint. It does
 not implement arbitrary failed-worker retry or accept a modified goal.
 
-The `review` command uses MACO's **evidence-only re-audit**: an
+The `review` command uses MARS's **evidence-only re-audit**: an
 immutable authenticated source run plus its exact assignment selects the
-preserved candidate, and MACO verifies its evidence/diff binding. MACO refuses
+preserved candidate, and MARS verifies its evidence/diff binding. MARS refuses
 unsupported rejection types, missing preserved evidence, and candidate changes.
 There is no arbitrary SHA/PR approval, fake reviewer, or publication operation.
 Re-audit requires a finalized non-Fake source runtime; the adapter
-replays MACO's reported runtime because this native command requires an explicit
+replays MARS's reported runtime because this native command requires an explicit
 runtime argument. It never accepts runtime/model/executable overrides in JSON.
-An installed MACO lacking the native subcommand fails with its real service exit
+An installed MARS lacking the native subcommand fails with its real service exit
 status; no compatibility fallback fabricates a review.
 
 ## Steering and validation trust boundary
@@ -505,7 +503,7 @@ described below; they cannot supply plan documents or verification commands.
 Unknown fields are refused. Installation/configuration flags are trusted local
 operator configuration and must never be exposed as remote request parameters.
 
-Corrections are 1–4096 UTF-8 bytes. The helper queries `maco agents list --run-id`
+Corrections are 1–4096 UTF-8 bytes. The helper queries `mars agents list --run-id`
 and requires one exact Worker with native terminal-Worker launch authority and
 the supported Grok ACP `grok ... agent ... stdio` argv. This query does not export
 PIDs, argv, or session data. Codex/Claude/Gemini headless Workers, reviewers,
@@ -527,8 +525,8 @@ flag before submission instead of silently ignoring an unfamiliar JSON field.
 The helper creates an owner-private typed request, fixes the actor to the
 operator UID, generates the native action ID, and sets a 60-second deadline
 (native maximum: 300 seconds). It records dispatch uncertainty before submitting.
-The returned `outcome` and `steered` come from `maco steer evidence`, which verifies
-MACO's authenticated steering journal. `delivered` means mailbox delivery only.
+The returned `outcome` and `steered` come from `mars steer evidence`, which verifies
+MARS's authenticated steering journal. `delivered` means mailbox delivery only.
 Only an authenticated `ack` event with `outcome:acknowledged, steered:true` is
 reported as applied steering. A successful submit response alone is insufficient.
 Identical corrections/answers deduplicate even with different request IDs;
@@ -554,7 +552,7 @@ recovers the case where a real native plan selected too many files, or lacked a
 verifiable bounded scope, and the scheduler parked before starting any assignment.
 It is a new scoped attempt, not a resumption or replay of the parked job.
 
-The current service must be observably terminal, and `maco supervise status
+The current service must be observably terminal, and `mars supervise status
 NATIVE_RUN --repo REPO --json` must authenticate a finalized unsuccessful,
 nonpublishable, non-Fake report. Explicit scheduler `started_assignment_count`
 and `completed_assignment_count` must both be integer zero. Missing historical
@@ -636,7 +634,7 @@ target, and an explicitly confirmed bounded task. A reply has this shape:
 
 `verification_target` is an existing filename among `paths`, never command argv.
 Paths must be canonical repository-relative tracked regular files, without
-traversal, symlinks, submodules, Git conflicts or `.git`/`.maco` components.
+traversal, symlinks, submodules, Git conflicts or `.git`/`.mars` components.
 The repository must be clean, attached to a branch and have a verifiable HEAD.
 The service does not evaluate, compile, import or execute answer text. The task
 is bounded goal data; JSON has no program, command, runtime or model field.
@@ -651,7 +649,7 @@ input returns `already_answered`; reusing a request ID for different input retur
 `idempotency_conflict`.
 
 The adapter probes only help before using the native planning commands. When
-`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `maco supervise plan
+`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `mars supervise plan
 --from-goal GOAL --repo REPO --json`, and retains that native authored JSON intact.
 Paths and the verification target remain separate confirmation checks; no scope
 or gate suffix is appended to the task. Every authored assignment must stay
@@ -674,10 +672,10 @@ separately for that goal. Capability reflection reports
 claim that arbitrary confirmed tasks have a native verification contract.
 Oversized scope, environment requirements,
 licensed breakage, primary-worktree targets and re-audit plans are refused.
-The service then submits `maco supervise run PLAN --repo REPO --run-id NEW_ID
+The service then submits `mars supervise run PLAN --repo REPO --run-id NEW_ID
 --machine-global-config CONFIG --machine-global-runtime-root-id ROOT --json`.
 It supplies no runtime or model, claim override, admission bypass, dirty-primary
-or protected-branch exception. MACO's native plan/runtime defaults, selection,
+or protected-branch exception. MARS's native plan/runtime defaults, selection,
 verification, account, containment and branch gates determine the real outcome.
 Planning failure/denial is returned truthfully and never changed into approval.
 
@@ -698,7 +696,7 @@ attempt identity. Keep the same state directory to reconnect.
 For preview, the native `supervise status` reader verifies the finalized artifact
 manifest. The exact assignment must appear once in `assignment_traceability`,
 with assigned paths and a `produced_diff_binding`. The helper derives claims from
-those paths and asks `maco merge preview` to collect the actual managed candidate.
+those paths and asks `mars merge preview` to collect the actual managed candidate.
 No caller-supplied path, SHA, validation report, or command can substitute for it.
 Native merge must identify the configured repository as its **primary** root;
 a linked worktree that would redirect mutation to another primary is refused.
@@ -733,13 +731,13 @@ There must be 1–8 nonempty commands, each at most 4096 UTF-8 bytes without NUL
 unknown fields, duplicate keys, and non-integer versions are refused. The operator
 must choose known commands appropriate to the repository. This is trusted local
 policy, never a webview/request field or a command extracted from a Worker report.
-MACO interprets these strings using its existing native shell runner and isolated
+MARS interprets these strings using its existing native shell runner and isolated
 candidate-validation sandbox, with its environment clearing, strict offline
 confinement, process containment, timeout, and candidate-integrity safeguards.
 The adapter does not run an extra local shell or relax any native gate.
 
 The native facility in `src/cli/part2.rs` is
-`maco merge preview/apply --validation-command ...` (`CandidateValidationCommand`).
+`mars merge preview/apply --validation-command ...` (`CandidateValidationCommand`).
 Preview binds the exact configured command list into the native review intent;
 **it does not execute validation**. The response therefore shows
 `candidate_validation_status:pending`. With no trusted policy it shows
@@ -747,7 +745,7 @@ Preview binds the exact configured command list into the native review intent;
 request native validation followed by conditional apply; it does not mean the
 candidate has passed. The reason is `native_validation_pending_before_mutation`.
 
-On apply, native MACO materializes the reviewed merged candidate in its isolated
+On apply, native MARS materializes the reviewed merged candidate in its isolated
 runner, executes the exact policy commands, binds their real results to that
 snapshot, and rechecks candidate/primary freshness before mutation. Failure,
 unavailable containment, changed candidate state, or unproven validation cannot
@@ -759,7 +757,7 @@ with its original fields in a private attempt-specific file and referenced by th
 action registry. No passed validation envelope is generated by Python.
 
 The candidate binding must equal the authenticated source binding, including
-primary/agent HEAD, merge base, and diff OID. MACO must report safe preview
+primary/agent HEAD, merge base, and diff OID. MARS must report safe preview
 readiness. Diffs are limited to 65536 UTF-8 bytes and 256 changed paths; a truncated
 preview cannot apply. Native responses larger than 1 MiB fail closed. The caller
 reviews the returned diff and submits **that preview ID**, never a replacement
@@ -788,11 +786,11 @@ After reviewing an eligible preview, use its returned `p-<64 hex>` ID:
 The helper re-reads authenticated source evidence, checks exact branch/HEAD, and
 holds Git's standard `HEAD.lock` across check and apply to prevent a cooperating
 checkout from switching to a protected branch at the same commit. Existing lock
-files cause refusal. MACO's normal mutation/lease gates and exact reviewed v2
+files cause refusal. MARS's normal mutation/lease gates and exact reviewed v2
 watermark protect primary state and candidate freshness during apply. The helper
 does not generate a new preview at apply time, force a gate, rebase, commit, reap,
 push, or publish. Native merge apply changes primary worktree/index contents;
-it does not advance HEAD. As with native MACO, do not run non-cooperating external
+it does not advance HEAD. As with native MARS, do not run non-cooperating external
 Git writers against the repository during mutation. A crash can leave HEAD.lock;
 a timeout, missing JSON, or inconsistent apply report deliberately retains it
 because native Git descendants may still be active. Reconcile the recorded
@@ -825,7 +823,7 @@ Run-specific availability appears in `questions`/`preview` results, and a
 correction returns native evidence for its exact action. Global capability
 strings describe conditional routes, not a claim that every run supports them.
 The helper probes native `--help` contracts before using new action commands;
-older MACO executables that interpret unknown commands as goals are refused.
+older MARS executables that interpret unknown commands as goals are refused.
 
 ## Verification
 
@@ -850,7 +848,7 @@ failure tests inject explicit I/O errors without replacing other fsync calls.
 
 Real-provider and native observations are separate and opt-in. No native fixture
 is enabled by the ordinary CI step. To use an already installed binary for the
-non-provider native component checks, explicitly set `WORKBENCH_TEST_MACO` and run
+non-provider native component checks, explicitly set `WORKBENCH_TEST_MARS` and run
 `scripts.tests.test_workbench_actions.RealCliTests` and
 `scripts.tests.test_workbench_questions.NativeCommandShapeTests`. The former can
 perform a real validation/apply only inside its disposable Git fixture. A native

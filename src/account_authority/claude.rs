@@ -314,7 +314,7 @@ fn acquire_from_registry(
 
 fn create_child_oauth_home(deadline_unix_millis: u64) -> Result<(tempfile::TempDir, Secret)> {
     let home = tempfile::Builder::new()
-        .prefix("maco-claude-child-config-")
+        .prefix("mars-claude-child-config-")
         .tempdir()
         .context("failed to create the private Claude child config home")?;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -326,7 +326,7 @@ fn create_child_oauth_home(deadline_unix_millis: u64) -> Result<(tempfile::TempD
         .context("failed to open the kernel random source for the Claude child grant")?
         .read_exact(&mut random)
         .context("failed to read the Claude child grant")?;
-    let token = format!("maco-child-oauth-{}", sha256_hex(&random));
+    let token = format!("mars-child-oauth-{}", sha256_hex(&random));
     random.fill(0);
     let expires_at = deadline_unix_millis
         .checked_add(60_000)
@@ -334,11 +334,11 @@ fn create_child_oauth_home(deadline_unix_millis: u64) -> Result<(tempfile::TempD
     let mut encoded = serde_json::to_vec(&serde_json::json!({
         "claudeAiOauth": {
             "accessToken": token.as_str(),
-            "refreshToken": "maco-child-refresh-disabled",
+            "refreshToken": "mars-child-refresh-disabled",
             "expiresAt": expires_at,
             "scopes": ["user:inference"]
         },
-        "organizationUuid": "maco-child-isolated"
+        "organizationUuid": "mars-child-isolated"
     }))?;
     let credential_path = home.path().join(".credentials.json");
     let mut credential = OpenOptions::new()

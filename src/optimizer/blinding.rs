@@ -577,9 +577,9 @@ mod tests {
         assert!(assert_reviewer_view_is_blind(&handoff(), &lexicon, &banners).is_err());
 
         let branches = SideChannelSet {
-            branch_names: vec!["maco/family-one-fix".to_string()],
+            branch_names: vec!["mars/family-one-fix".to_string()],
             worktree_names: vec!["wt-family-one".to_string()],
-            run_paths: vec![".maco/runs/worker-alpha-slug/1".to_string()],
+            run_paths: vec![".mars/runs/worker-alpha-slug/1".to_string()],
             user_agents: vec!["agent/runtime-alpha".to_string()],
             ..SideChannelSet::default()
         };

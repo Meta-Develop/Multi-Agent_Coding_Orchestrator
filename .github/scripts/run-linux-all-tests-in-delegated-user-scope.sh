@@ -33,7 +33,7 @@ capture_probe_sysctls() {
     user.max_user_namespaces \
     kernel.apparmor_restrict_unprivileged_userns
   do
-    printf 'maco-ci-inner-probe sysctl %s=%s\n' "${key}" "$(read_readonly_sysctl "${key}")"
+    printf 'mars-ci-inner-probe sysctl %s=%s\n' "${key}" "$(read_readonly_sysctl "${key}")"
   done
 }
 
@@ -50,47 +50,47 @@ capture_probe_apparmor_denied() {
   start_ts="$(systemctl --user --timestamp=us show "${unit}" -p ExecMainStartTimestamp --value 2>/dev/null || true)"
   end_ts="$(systemctl --user --timestamp=us show "${unit}" -p ExecMainExitTimestamp --value 2>/dev/null || true)"
   invocation="$(systemctl --user show "${unit}" -p InvocationID --value 2>/dev/null || true)"
-  printf 'maco-ci-inner-probe ExecMainPID=%s\n' "${pid}"
-  printf 'maco-ci-inner-probe ExecMainStartTimestamp=%s\n' "${start_ts}"
-  printf 'maco-ci-inner-probe ExecMainExitTimestamp=%s\n' "${end_ts}"
-  printf 'maco-ci-inner-probe InvocationID=%s\n' "${invocation}"
+  printf 'mars-ci-inner-probe ExecMainPID=%s\n' "${pid}"
+  printf 'mars-ci-inner-probe ExecMainStartTimestamp=%s\n' "${start_ts}"
+  printf 'mars-ci-inner-probe ExecMainExitTimestamp=%s\n' "${end_ts}"
+  printf 'mars-ci-inner-probe InvocationID=%s\n' "${invocation}"
   if [[ ! "${pid}" =~ ^[1-9][0-9]*$ ]]; then
-    printf 'maco-ci-inner-probe apparmor denied mapping unavailable: ExecMainPID not a positive numeric PID\n'
+    printf 'mars-ci-inner-probe apparmor denied mapping unavailable: ExecMainPID not a positive numeric PID\n'
     return 0
   fi
   case "${start_ts}" in
     ''|n/a|N/A|-)
-      printf 'maco-ci-inner-probe apparmor denied mapping unavailable: execution interval not recorded\n'
+      printf 'mars-ci-inner-probe apparmor denied mapping unavailable: execution interval not recorded\n'
       return 0
       ;;
   esac
   case "${end_ts}" in
     ''|n/a|N/A|-)
-      printf 'maco-ci-inner-probe apparmor denied mapping unavailable: execution interval not recorded\n'
+      printf 'mars-ci-inner-probe apparmor denied mapping unavailable: execution interval not recorded\n'
       return 0
       ;;
   esac
   start_epoch="$(date -u -d "${start_ts}" +%s%6N 2>/dev/null || true)"
   end_epoch="$(date -u -d "${end_ts}" +%s%6N 2>/dev/null || true)"
   if [[ -z "${start_epoch}" || -z "${end_epoch}" ]]; then
-    printf 'maco-ci-inner-probe apparmor denied mapping unavailable: timestamps not parseable\n'
+    printf 'mars-ci-inner-probe apparmor denied mapping unavailable: timestamps not parseable\n'
     return 0
   fi
   if [[ "${start_epoch}" -gt "${end_epoch}" ]]; then
-    printf 'maco-ci-inner-probe apparmor denied mapping unavailable: execution interval not bounded\n'
+    printf 'mars-ci-inner-probe apparmor denied mapping unavailable: execution interval not bounded\n'
     return 0
   fi
-  printf 'maco-ci-inner-probe apparmor denied pid=%s since=%s until=%s\n' \
+  printf 'mars-ci-inner-probe apparmor denied pid=%s since=%s until=%s\n' \
     "${pid}" "${start_ts}" "${end_ts}"
   if ! denied_output="$(sudo -n journalctl --no-pager --quiet -o short-iso -n 80 \
       -k --since="${start_ts}" --until="${end_ts}" \
       -g 'apparmor="DENIED"' 2>&1)"; then
-    printf 'maco-ci-inner-probe apparmor denied unavailable for pid=%s\n' "${pid}"
+    printf 'mars-ci-inner-probe apparmor denied unavailable for pid=%s\n' "${pid}"
     return 0
   fi
   denied_output="$(printf '%s\n' "${denied_output}" | grep -E "(^|[[:space:]])pid=${pid}([[:space:]]|$)" || true)"
   if [[ -z "${denied_output}" ]]; then
-    printf 'maco-ci-inner-probe apparmor denied unavailable: no matching records\n'
+    printf 'mars-ci-inner-probe apparmor denied unavailable: no matching records\n'
   else
     printf '%s\n' "${denied_output}" | head -c 4096 || true
     printf '\n'
@@ -102,17 +102,17 @@ capture_probe_unit_journal() {
   local probe_uid
   local journal_output=""
   probe_uid="$(id -u)"
-  printf 'maco-ci-inner-probe journal unit=%s uid=%s\n' "${unit}" "${probe_uid}"
+  printf 'mars-ci-inner-probe journal unit=%s uid=%s\n' "${unit}" "${probe_uid}"
   # Include executor and user-manager records for this exact probe only.
   # Extra invocation matches can exclude the manager's startup error.
   if ! journal_output="$(sudo -n journalctl --no-pager --quiet -o short-iso -n 80 \
       "_UID=${probe_uid}" "_SYSTEMD_USER_UNIT=${unit}" + \
       "_UID=${probe_uid}" "USER_UNIT=${unit}" 2>&1)"; then
-    printf 'maco-ci-inner-probe journal unavailable for unit=%s uid=%s\n' "${unit}" "${probe_uid}"
+    printf 'mars-ci-inner-probe journal unavailable for unit=%s uid=%s\n' "${unit}" "${probe_uid}"
     return 0
   fi
   if [[ -z "${journal_output}" ]]; then
-    printf 'maco-ci-inner-probe journal unavailable: no matching records\n'
+    printf 'mars-ci-inner-probe journal unavailable: no matching records\n'
   else
     printf '%s\n' "${journal_output}" | head -c 4096 || true
     printf '\n'
@@ -120,21 +120,21 @@ capture_probe_unit_journal() {
 }
 
 run_inner_transient_probe() {
-  local unit="maco-ci-inner-probe-$$.service"
+  local unit="mars-ci-inner-probe-$$.service"
   local true_bin=""
   local status=0
   local controllers=""
   local load_state=""
-  printf 'maco-ci-inner-probe unit=%s uid=%s\n' "${unit}" "$(id -u)"
-  printf 'maco-ci-inner-probe cgroup=%s\n' "$(sed -n 's/^0:://p' /proc/self/cgroup)"
+  printf 'mars-ci-inner-probe unit=%s uid=%s\n' "${unit}" "$(id -u)"
+  printf 'mars-ci-inner-probe cgroup=%s\n' "$(sed -n 's/^0:://p' /proc/self/cgroup)"
   controllers="$(tr '\n' ' ' <"/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers" 2>/dev/null || true)"
-  printf 'maco-ci-inner-probe user-manager-cgroup.controllers=%s\n' "${controllers}"
+  printf 'mars-ci-inner-probe user-manager-cgroup.controllers=%s\n' "${controllers}"
   if [[ -x /usr/bin/true ]]; then
     true_bin=/usr/bin/true
   elif [[ -x /bin/true ]]; then
     true_bin=/bin/true
   else
-    printf 'maco-ci-inner-probe missing /usr/bin/true\n' >&2
+    printf 'mars-ci-inner-probe missing /usr/bin/true\n' >&2
     return 1
   fi
   set +e
@@ -184,16 +184,16 @@ run_inner_transient_probe() {
     -- "${true_bin}" >"/tmp/${unit}.out" 2>"/tmp/${unit}.err"
   status=$?
   set -e
-  printf 'maco-ci-inner-probe systemd-run-exit=%s\n' "${status}"
-  printf 'maco-ci-inner-probe stdout-bytes=%s stderr-bytes=%s\n' \
+  printf 'mars-ci-inner-probe systemd-run-exit=%s\n' "${status}"
+  printf 'mars-ci-inner-probe stdout-bytes=%s stderr-bytes=%s\n' \
     "$(wc -c <"/tmp/${unit}.out" | tr -d ' ')" \
     "$(wc -c <"/tmp/${unit}.err" | tr -d ' ')"
-  printf 'maco-ci-inner-probe stdout-head=\n'
+  printf 'mars-ci-inner-probe stdout-head=\n'
   head -c 4096 "/tmp/${unit}.out" || true
-  printf '\nmaco-ci-inner-probe stderr-head=\n'
+  printf '\nmars-ci-inner-probe stderr-head=\n'
   head -c 4096 "/tmp/${unit}.err" || true
   load_state="$(systemctl --user show "${unit}" -p LoadState --value 2>/dev/null || true)"
-  printf '\nmaco-ci-inner-probe LoadState=%s\n' "${load_state}"
+  printf '\nmars-ci-inner-probe LoadState=%s\n' "${load_state}"
   if [[ "${load_state}" == loaded ]]; then
     systemctl --user show "${unit}" \
       -p Id -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainCode \
@@ -202,10 +202,10 @@ run_inner_transient_probe() {
       -p ProtectControlGroups -p CapabilityBoundingSet -p AmbientCapabilities \
       -p RestrictNamespaces -p ProtectSystem -p PrivateTmp || true
   else
-    printf 'maco-ci-inner-probe unit properties unavailable after collection\n'
+    printf 'mars-ci-inner-probe unit properties unavailable after collection\n'
   fi
   if command -v systemd-analyze >/dev/null && [[ "${status}" -ne 0 ]]; then
-    printf 'maco-ci-inner-probe systemd-analyze-exit-status=\n'
+    printf 'mars-ci-inner-probe systemd-analyze-exit-status=\n'
     systemd-analyze exit-status "${status}" || true
   fi
   if [[ "${status}" -ne 0 ]]; then

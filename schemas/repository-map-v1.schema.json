@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/main/schemas/repository-map-v1.schema.json",
-  "title": "MACO Repository Map v1",
-  "description": "Contract for `maco repo map --json`. The schema version is carried by this schema identity because the runtime artifact has no version member.",
+  "$id": "https://raw.githubusercontent.com/Meta-Develop/Multi-Agent_Runtime_System/main/schemas/repository-map-v1.schema.json",
+  "title": "MARS Repository Map v1",
+  "description": "Contract for `mars repo map --json`. The schema version is carried by this schema identity because the runtime artifact has no version member.",
   "type": "object",
   "additionalProperties": false,
   "required": [

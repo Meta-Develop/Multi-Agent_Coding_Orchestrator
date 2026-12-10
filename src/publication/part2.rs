@@ -482,7 +482,7 @@ fn refuse_legacy_publication_journals(repository: &Repository) -> Result<()> {
             return Ok(());
         }
         bail!(
-            "legacy publication journals require explicit signed migration before authenticated external effects can run; run `maco state migrate --repo <repo> --apply`"
+            "legacy publication journals require explicit signed migration before authenticated external effects can run; run `mars state migrate --repo <repo> --apply`"
         );
     }
     Ok(())
@@ -2247,7 +2247,7 @@ impl PublicationGitContext {
             merge::create_private_directory(&directory.join("disabled-hooks"))?;
             merge::write_private_file(
                 &directory.join("HEAD"),
-                b"ref: refs/heads/maco-publication\n",
+                b"ref: refs/heads/mars-publication\n",
             )?;
             let config_path = directory.join("config");
             merge::write_private_file(&config_path, b"")?;
@@ -2340,7 +2340,7 @@ impl PublicationGitContext {
                 .context("failed to disable publication askpass helpers")?;
             let command_url = command_url.clone();
             config
-                .set_str("remote.maco-publication.url", &command_url)
+                .set_str("remote.mars-publication.url", &command_url)
                 .context("failed to bind the validated publication remote")?;
             drop(config);
             harden_private_config_mode(&config_path)?;
@@ -2996,10 +2996,10 @@ fn validate_publication_git_operation(operation: &[OsString]) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     match operation.as_slice() {
-        ["ls-remote", "--refs", "maco-publication", remote_ref] => {
+        ["ls-remote", "--refs", "mars-publication", remote_ref] => {
             validate_publication_ref(remote_ref)
         }
-        ["push", "--no-verify", lease, "maco-publication", refspec] => {
+        ["push", "--no-verify", lease, "mars-publication", refspec] => {
             let (leased_ref, old_oid) = lease
                 .strip_prefix("--force-with-lease=")
                 .and_then(|value| value.split_once(':'))

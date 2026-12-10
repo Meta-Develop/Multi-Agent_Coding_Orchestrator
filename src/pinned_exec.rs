@@ -38,18 +38,18 @@ type RawFd = i32;
 
 #[cfg(target_os = "linux")]
 pub(crate) const PINNED_EXEC_REQUEST_VERSION: u8 = 1;
-pub(crate) const HIDDEN_PINNED_EXEC_ARGUMENT: &str = "--maco-internal-pinned-exec-v1";
+pub(crate) const HIDDEN_PINNED_EXEC_ARGUMENT: &str = "--mars-internal-pinned-exec-v1";
 #[cfg(target_os = "linux")]
 pub(crate) const PINNED_EXEC_DESCRIPTOR_NAME: &str = "pinned-exec-request-v1";
 // v1 remains byte-identical for implicit-current-helper callers. v2 adds the
 // source-bound main helper to the same digest-protected request.
 #[cfg(target_os = "linux")]
 const SOURCE_BOUND_REQUEST_VERSION: u8 = 2;
-const SOURCE_BOUND_HELPER_ARGUMENT: &str = "--maco-internal-source-bound-pinned-exec-v1";
+const SOURCE_BOUND_HELPER_ARGUMENT: &str = "--mars-internal-source-bound-pinned-exec-v1";
 // Unprivileged FD execution only. This mode cannot attest host-root provenance.
-pub(crate) const SEALED_NATIVE_HELPER_ARGUMENT: &str = "--maco-internal-sealed-native-exec-v1";
+pub(crate) const SEALED_NATIVE_HELPER_ARGUMENT: &str = "--mars-internal-sealed-native-exec-v1";
 #[cfg(target_os = "linux")]
-const REQUEST_MAGIC: &[u8] = b"MACO-PINNED-EXEC\0";
+const REQUEST_MAGIC: &[u8] = b"MARS-PINNED-EXEC\0";
 const SHA256_BYTES: usize = 32;
 #[cfg(target_os = "linux")]
 const SHA256_HEX_BYTES: usize = SHA256_BYTES * 2;
@@ -69,37 +69,6 @@ const MAX_PINNED_ARGUMENT_TOTAL_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTOR_BYTES: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MainHelperEntrypoint {
-    Maco,
-    Mars,
-}
-
-#[cfg(target_os = "linux")]
-impl MainHelperEntrypoint {
-    fn declaration_relpath(self) -> &'static str {
-        match self {
-            Self::Maco => "share/maco/main-helper.json",
-            Self::Mars => "share/maco/mars-helper.json",
-        }
-    }
-
-    fn schema(self) -> &'static str {
-        match self {
-            Self::Maco => "maco-source-bound-main-helper-v1",
-            Self::Mars => "maco-source-bound-mars-helper-v1",
-        }
-    }
-
-    fn entry_source_bytes(self) -> &'static [u8] {
-        match self {
-            Self::Maco => include_bytes!("bin/maco.rs"),
-            Self::Mars => include_bytes!("bin/mars.rs"),
-        }
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PinnedDirectExecutable {
@@ -195,15 +164,15 @@ impl HostRootCustody {
         let namespace = File::open("/proc/self/ns/user")?;
         let namespace_identity = metadata_identity(&namespace.metadata()?);
         let executable = PathBuf::from(OsString::from_vec(helper.executable.path.clone()));
-        let entrypoint = validate_source_bound_helper_layout(&executable)?;
+        validate_source_bound_helper_layout(&executable)?;
         let prefix = executable
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| invalid_input("main helper package omitted its prefix"))?;
         let paths = [
             executable.clone(),
-            prefix.join(entrypoint.declaration_relpath()),
-            prefix.join("share/maco/source-manifest.json"),
+            prefix.join("share/mars/mars-helper.json"),
+            prefix.join("share/mars/source-manifest.json"),
         ];
         let root = OpenOptions::new()
             .read(true)
@@ -559,11 +528,11 @@ impl SourceBoundMainHelper {
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn capture_qualification_environment() -> io::Result<Self> {
-        let path = env::var_os("MACO_CURSOR_MAIN_HELPER_FOR_TEST")
+        let path = env::var_os("MARS_CURSOR_MAIN_HELPER_FOR_TEST")
             .ok_or_else(|| invalid_input("qualification omitted its packaged main helper"))?;
-        let binary = env::var("MACO_CURSOR_MAIN_HELPER_SHA256_FOR_TEST")
+        let binary = env::var("MARS_CURSOR_MAIN_HELPER_SHA256_FOR_TEST")
             .map_err(|_| invalid_input("qualification omitted its reviewed main binary digest"))?;
-        let source = env::var("MACO_CURSOR_MAIN_HELPER_SOURCE_SHA256_FOR_TEST")
+        let source = env::var("MARS_CURSOR_MAIN_HELPER_SOURCE_SHA256_FOR_TEST")
             .map_err(|_| invalid_input("qualification omitted its frozen main source digest"))?;
         Self::capture(Path::new(&path), &binary, &source)
     }
@@ -581,16 +550,16 @@ impl SourceBoundMainHelper {
 
     #[cfg(target_os = "linux")]
     fn capture_packaged(path: &Path) -> io::Result<Self> {
-        let entrypoint = validate_source_bound_helper_path(path)?;
+        validate_source_bound_helper_path(path)?;
         let prefix = path
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| invalid_input("source-bound main helper omitted its package"))?;
-        let declaration_path = prefix.join(entrypoint.declaration_relpath());
-        let manifest_path = prefix.join("share/maco/source-manifest.json");
+        let declaration_path = prefix.join("share/mars/mars-helper.json");
+        let manifest_path = prefix.join("share/mars/source-manifest.json");
         let (declaration_bytes, declaration_identity) =
             read_helper_package_file(&declaration_path)?;
-        let declaration = validate_main_helper_declaration_for(&declaration_bytes, entrypoint)?;
+        let declaration = validate_main_helper_declaration(&declaration_bytes)?;
         let source_sha256 = decode_sha256_hex(declaration.source_manifest_sha256.as_bytes())?;
         validate_compiled_source_binding(&source_sha256)?;
         let (manifest_bytes, manifest_identity) = read_helper_package_file(&manifest_path)?;
@@ -609,9 +578,7 @@ impl SourceBoundMainHelper {
                 "source-bound main helper binary did not match its package",
             ));
         }
-        if validate_source_bound_helper_path(path)? != entrypoint {
-            return Err(invalid_data("source-bound main helper entrypoint changed"));
-        }
+        validate_source_bound_helper_path(path)?;
         Ok(Self {
             executable,
             source_sha256,
@@ -665,19 +632,11 @@ impl SourceBoundMainHelper {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-fn validate_main_helper_declaration(bytes: &[u8]) -> io::Result<MainHelperDeclaration> {
-    validate_main_helper_declaration_for(bytes, MainHelperEntrypoint::Maco)
-}
-
 #[cfg(target_os = "linux")]
-fn validate_main_helper_declaration_for(
-    bytes: &[u8],
-    entrypoint: MainHelperEntrypoint,
-) -> io::Result<MainHelperDeclaration> {
+fn validate_main_helper_declaration(bytes: &[u8]) -> io::Result<MainHelperDeclaration> {
     let declaration: MainHelperDeclaration = serde_json::from_slice(bytes)
         .map_err(|_| invalid_data("main helper package declaration was malformed"))?;
-    if declaration.schema != entrypoint.schema() {
+    if declaration.schema != "mars-source-bound-mars-helper-v1" {
         return Err(invalid_data(
             "main helper package declaration schema was unsupported",
         ));
@@ -685,7 +644,7 @@ fn validate_main_helper_declaration_for(
     decode_sha256_hex(declaration.binary_sha256.as_bytes())?;
     decode_sha256_hex(declaration.source_manifest_sha256.as_bytes())?;
     let entry_digest = decode_sha256_hex(declaration.main_entry_sha256.as_bytes())?;
-    if !constant_time_eq(&entry_digest, &sha256(entrypoint.entry_source_bytes())?) {
+    if !constant_time_eq(&entry_digest, &sha256(include_bytes!("bin/mars.rs"))?) {
         return Err(invalid_data(
             "main helper entry source did not match its controller",
         ));
@@ -753,7 +712,7 @@ fn read_helper_package_file(path: &Path) -> io::Result<(Vec<u8>, [u64; 4])> {
 
 #[cfg(target_os = "linux")]
 fn validate_compiled_source_binding(expected: &[u8; SHA256_BYTES]) -> io::Result<()> {
-    validate_source_binding(expected, option_env!("MACO_SOURCE_MANIFEST_SHA256"))
+    validate_source_binding(expected, option_env!("MARS_SOURCE_MANIFEST_SHA256"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1864,7 +1823,7 @@ fn materialize_sealed_checked(
         .map_err(|error| opaque_io(error, "could not open pinned executable source"))?;
     verify_open_binding(&source, binding)?;
 
-    let name = b"maco-pinned-exec\0";
+    let name = b"mars-pinned-exec\0";
     // SAFETY: `name` is NUL-terminated and points to immutable storage for the duration of the
     // syscall; the flags are the documented memfd_create bit set.
     let fd = unsafe {
@@ -2055,10 +2014,9 @@ fn permission_mode(metadata: &fs::Metadata) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn validate_source_bound_helper_path(path: &Path) -> io::Result<MainHelperEntrypoint> {
-    let entrypoint = validate_source_bound_helper_layout(path)?;
-    validate_source_bound_package_path(path, true)?;
-    Ok(entrypoint)
+fn validate_source_bound_helper_path(path: &Path) -> io::Result<()> {
+    validate_source_bound_helper_layout(path)?;
+    validate_source_bound_package_path(path, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -2130,7 +2088,7 @@ fn validate_source_bound_package_path(path: &Path, executable: bool) -> io::Resu
 }
 
 #[cfg(target_os = "linux")]
-fn validate_source_bound_helper_layout(path: &Path) -> io::Result<MainHelperEntrypoint> {
+fn validate_source_bound_helper_layout(path: &Path) -> io::Result<()> {
     validate_path_bytes(path.as_os_str().as_bytes())?;
     let relative = path
         .strip_prefix("/nix/store")
@@ -2139,7 +2097,7 @@ fn validate_source_bound_helper_layout(path: &Path) -> io::Result<MainHelperEntr
     if components.len() != 3
         || !matches!(components[0], std::path::Component::Normal(_))
         || components[1] != std::path::Component::Normal(OsStr::new("bin"))
-        || !matches!(components[2], std::path::Component::Normal(name) if name == "maco" || name == "mars")
+        || components[2] != std::path::Component::Normal(OsStr::new("mars"))
         || Path::new("/nix/store").join(relative).as_os_str() != path.as_os_str()
         || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
     {
@@ -2147,11 +2105,7 @@ fn validate_source_bound_helper_layout(path: &Path) -> io::Result<MainHelperEntr
             "source-bound main helper did not have the exact package layout",
         ));
     }
-    if components[2] == std::path::Component::Normal(OsStr::new("mars")) {
-        Ok(MainHelperEntrypoint::Mars)
-    } else {
-        Ok(MainHelperEntrypoint::Maco)
-    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -2254,13 +2208,13 @@ fn source_bound_helper_component_role(path: &Path) -> Option<ProtectedHelperComp
         }
         [Component::Normal(_), kind, leaf]
             if *kind == Component::Normal(OsStr::new("bin"))
-                && *leaf == Component::Normal(OsStr::new("maco")) =>
+                && *leaf == Component::Normal(OsStr::new("mars")) =>
         {
             Some(PackageExecutable)
         }
         [Component::Normal(_), kind, leaf]
             if *kind == Component::Normal(OsStr::new("share"))
-                && *leaf == Component::Normal(OsStr::new("maco")) =>
+                && *leaf == Component::Normal(OsStr::new("mars")) =>
         {
             Some(PackageMetadataDirectory)
         }
@@ -3360,12 +3314,12 @@ mod tests {
     #[test]
     fn mechanical_native_data_refuses_unsealed_drift_scripts_and_false_host_maps() {
         const TEST: &str = "pinned_exec::tests::mechanical_native_data_refuses_unsealed_drift_scripts_and_false_host_maps";
-        const CHILD_ARGV0: &str = "/maco-proc-substitution-fixture";
+        const CHILD_ARGV0: &str = "/mars-proc-substitution-fixture";
         let child_argv0 = env::args_os().next() == Some(OsString::from(CHILD_ARGV0));
-        if child_argv0 || env::var_os("MACO_PROC_SUBSTITUTION_CHILD").is_some() {
+        if child_argv0 || env::var_os("MARS_PROC_SUBSTITUTION_CHILD").is_some() {
             assert!(child_argv0);
             assert_eq!(
-                env::var_os("MACO_PROC_SUBSTITUTION_CHILD"),
+                env::var_os("MARS_PROC_SUBSTITUTION_CHILD"),
                 Some(OsString::from("1"))
             );
             exercise_proc_substitution_fixture();
@@ -3396,7 +3350,7 @@ mod tests {
             .arg0(CHILD_ARGV0)
             .args(["--exact", TEST, "--nocapture"])
             .env_clear()
-            .env("MACO_PROC_SUBSTITUTION_CHILD", "1")
+            .env("MARS_PROC_SUBSTITUTION_CHILD", "1")
             .stdin(std::process::Stdio::null());
         let (stage_read, stage_write) =
             open_proc_fixture_stage_pipe().expect("owned diagnostic pipe");
@@ -3530,14 +3484,14 @@ mod tests {
     #[test]
     fn mechanical_native_exec_preserves_argv_env_null_stdin_and_closes_relay_fds() {
         const TEST: &str = "pinned_exec::tests::mechanical_native_exec_preserves_argv_env_null_stdin_and_closes_relay_fds";
-        if let Some(path) = env::var_os("MACO_NATIVE_CONTRACT_CHILD") {
+        if let Some(path) = env::var_os("MARS_NATIVE_CONTRACT_CHILD") {
             // Reproduce the guardian's non-CLOEXEC stdin copy and an extra
             // relayed copy. Both must disappear in the final native image.
             // SAFETY: only this owned isolated test child is affected; stdin is
             // the relayed image and the named FD slots are synthetic copies.
             assert_eq!(unsafe { libc::dup2(0, 4) }, 4);
             assert_eq!(unsafe { libc::dup2(0, 51) }, 51);
-            let digest = env::var_os("MACO_NATIVE_CONTRACT_DIGEST").expect("exact digest");
+            let digest = env::var_os("MARS_NATIVE_CONTRACT_DIGEST").expect("exact digest");
             let request = load_verified_descriptor_and_remove(Path::new(&path), &digest)
                 .expect("private descriptor");
             execute_mechanical_native(request)
@@ -3576,15 +3530,15 @@ mod tests {
         let relay_metadata = image.file.metadata().expect("test image metadata");
         let environment = [
             (
-                OsString::from("MACO_NATIVE_CONTRACT_RELAY"),
+                OsString::from("MARS_NATIVE_CONTRACT_RELAY"),
                 OsString::from(format!("{}:{}", relay_metadata.dev(), relay_metadata.ino())),
             ),
             (
-                OsString::from("MACO_NATIVE_CONTRACT_TARGET"),
+                OsString::from("MARS_NATIVE_CONTRACT_TARGET"),
                 OsString::from("1"),
             ),
             (
-                OsString::from("MACO_NATIVE_CONTRACT_VALUE"),
+                OsString::from("MARS_NATIVE_CONTRACT_VALUE"),
                 OsString::from("bounded value"),
             ),
         ];
@@ -3607,8 +3561,8 @@ mod tests {
         let result = std::process::Command::new(env::current_exe().expect("libtest executable"))
             .args(["--exact", TEST, "--nocapture"])
             .env_clear()
-            .env("MACO_NATIVE_CONTRACT_CHILD", &path)
-            .env("MACO_NATIVE_CONTRACT_DIGEST", encoded.digest_hex())
+            .env("MARS_NATIVE_CONTRACT_CHILD", &path)
+            .env("MARS_NATIVE_CONTRACT_DIGEST", encoded.digest_hex())
             .stdin(std::process::Stdio::from(
                 image.file.try_clone().expect("relay image"),
             ))
@@ -3647,12 +3601,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn source_bound_main_helper_declaration_requires_exact_schema_and_main_entry() {
+    fn source_bound_mars_helper_declaration_requires_exact_schema_and_entry() {
         let source = hex_encode(&sha256(b"frozen manifest").expect("source digest"));
         let binary = hex_encode(&sha256(b"binary digest parser fixture").expect("binary digest"));
-        let entry = hex_encode(&sha256(include_bytes!("bin/maco.rs")).expect("entry digest"));
+        let entry = hex_encode(&sha256(include_bytes!("bin/mars.rs")).expect("entry digest"));
         let declaration = serde_json::json!({
-            "schema": "maco-source-bound-main-helper-v1", "binary_sha256": binary,
+            "schema": "mars-source-bound-mars-helper-v1", "binary_sha256": binary,
             "source_manifest_sha256": source, "main_entry_sha256": entry,
         });
         validate_main_helper_declaration(&serde_json::to_vec(&declaration).expect("json"))
@@ -3681,13 +3635,15 @@ mod tests {
             validate_main_helper_declaration(&serde_json::to_vec(&unknown).expect("json")).is_err()
         );
         let mut wrong_schema = declaration.clone();
-        wrong_schema["schema"] = serde_json::json!("unsupported");
+        wrong_schema["schema"] = serde_json::json!("mars-source-bound-main-helper-v1");
         assert!(validate_main_helper_declaration(
             &serde_json::to_vec(&wrong_schema).expect("json")
         )
         .is_err());
         let mut wrong_entry = declaration;
-        wrong_entry["main_entry_sha256"] = serde_json::json!(source);
+        wrong_entry["main_entry_sha256"] = serde_json::json!(hex_encode(
+            &sha256(include_bytes!("main.rs")).expect("long-name entry digest")
+        ));
         assert!(
             validate_main_helper_declaration(&serde_json::to_vec(&wrong_entry).expect("json"))
                 .is_err()
@@ -3697,62 +3653,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn source_bound_mars_helper_declaration_requires_its_schema_and_entry() {
-        let source = hex_encode(&sha256(b"frozen manifest").expect("source digest"));
-        let binary = hex_encode(&sha256(b"binary digest parser fixture").expect("binary digest"));
-        let entry = hex_encode(&sha256(include_bytes!("bin/mars.rs")).expect("Mars entry digest"));
-        let declaration = serde_json::json!({
-            "schema": "maco-source-bound-mars-helper-v1", "binary_sha256": binary,
-            "source_manifest_sha256": source, "main_entry_sha256": entry,
-        });
-        validate_main_helper_declaration_for(
-            &serde_json::to_vec(&declaration).expect("json"),
-            MainHelperEntrypoint::Mars,
-        )
-        .expect("exact Mars declaration");
-
-        let mut wrong_schema = declaration.clone();
-        wrong_schema["schema"] = serde_json::json!(MainHelperEntrypoint::Maco.schema());
-        assert!(validate_main_helper_declaration_for(
-            &serde_json::to_vec(&wrong_schema).expect("json"),
-            MainHelperEntrypoint::Mars,
-        )
-        .is_err());
-
-        let mut wrong_entry = declaration;
-        wrong_entry["main_entry_sha256"] = serde_json::json!(hex_encode(
-            &sha256(include_bytes!("bin/maco.rs")).expect("Maco entry digest")
-        ));
-        assert!(validate_main_helper_declaration_for(
-            &serde_json::to_vec(&wrong_entry).expect("json"),
-            MainHelperEntrypoint::Mars,
-        )
-        .is_err());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn source_bound_main_helper_store_rule_is_exact_and_root_owned() {
-        let correct = Path::new("/nix/store/package/bin/maco");
-        assert_eq!(
-            validate_source_bound_helper_layout(correct).expect("exact layout"),
-            MainHelperEntrypoint::Maco,
-        );
-        assert_eq!(
-            validate_source_bound_helper_layout(Path::new("/nix/store/pkg/bin/mars"))
-                .expect("exact Mars layout"),
-            MainHelperEntrypoint::Mars,
-        );
+        let correct = Path::new("/nix/store/package/bin/mars");
+        validate_source_bound_helper_layout(correct).expect("exact Mars layout");
         for wrong in [
-            "/home/example/bin/maco",
-            "/nix/store-other/package/bin/maco",
-            "/nix/store/package/bin/libtest",
-            "/nix/store/package/nested/bin/maco",
-            "/nix/store/package/../other/bin/maco",
-            "/nix/store/package/./bin/maco",
-            "/nix//store/package/bin/maco",
-            "/nix/store/package/bin/maco/",
             "/home/example/bin/mars",
+            "/nix/store-other/package/bin/mars",
+            "/nix/store/package/bin/libtest",
+            "/nix/store/package/bin/multi-agent-runtime-system",
             "/nix/store/package/nested/bin/mars",
             "/nix/store/package/../other/bin/mars",
             "/nix/store/package/./bin/mars",
@@ -3783,7 +3691,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let anchor = temp.path().join("anchor");
         fs::create_dir(&anchor).expect("anchor");
-        let helper = anchor.join("maco");
+        let helper = anchor.join("mars");
         executable(&helper, b"test-only path metadata");
         fs::set_permissions(&anchor, fs::Permissions::from_mode(0o1775)).expect("sticky anchor");
         let owner = fs::symlink_metadata(&anchor).expect("metadata").uid();
@@ -3868,7 +3776,7 @@ mod tests {
         // Exercise the same no-follow/hash/metadata primitive used during
         // helper revalidation, without granting root trust to a fixture.
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("maco");
+        let path = temp.path().join("mars");
         executable(&path, b"original executable");
         let (binding, _) = capture_executable_binding(&path).expect("capture identity");
         let mut file = OpenOptions::new()
@@ -4054,9 +3962,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sealed_script_fexecve_runs_with_retained_proc_fd() {
-        const CHILD: &str = "MACO_TEST_PINNED_SCRIPT_FEXECVE_CHILD";
-        const SCRIPT: &str = "MACO_TEST_PINNED_SCRIPT_PATH";
-        const MARKER: &str = "MACO_TEST_PINNED_SCRIPT_MARKER";
+        const CHILD: &str = "MARS_TEST_PINNED_SCRIPT_FEXECVE_CHILD";
+        const SCRIPT: &str = "MARS_TEST_PINNED_SCRIPT_PATH";
+        const MARKER: &str = "MARS_TEST_PINNED_SCRIPT_MARKER";
         if let (Some(script), Some(marker)) = (env::var_os(SCRIPT), env::var_os(MARKER)) {
             if env::var_os(CHILD).is_some() {
                 let pinned = PinnedDirectExecutable::capture_for_test(Path::new(&script))
@@ -4097,7 +4005,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sealed_native_fexecve_runs_from_memfd() {
-        const CHILD: &str = "MACO_TEST_PINNED_NATIVE_FEXECVE_CHILD";
+        const CHILD: &str = "MARS_TEST_PINNED_NATIVE_FEXECVE_CHILD";
         if env::var_os(CHILD).is_some() {
             let true_path = [
                 Path::new("/usr/bin/true"),
@@ -4223,7 +4131,7 @@ mod tests {
         let bin = anchor.join("bin");
         fs::create_dir(&bin).expect("create bin");
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod bin");
-        let helper = bin.join("maco");
+        let helper = bin.join("mars");
         executable(&helper, b"helper fixture");
         // SAFETY: geteuid has no preconditions and does not access Rust memory.
         let owner = unsafe { libc::geteuid() };

@@ -13,8 +13,8 @@ on:
         value: ${{ jobs.linux-package.outputs.source_revision }}
       lock_sha256:
         value: ${{ jobs.linux-package.outputs.lock_sha256 }}
-      maco_root:
-        value: ${{ jobs.linux-package.outputs.maco_root }}
+      mars_root:
+        value: ${{ jobs.linux-package.outputs.mars_root }}
       helpers_root:
         value: ${{ jobs.linux-package.outputs.helpers_root }}
       source_manifest_sha256:
@@ -45,7 +45,7 @@ jobs:
       payload_sha256: ${{ steps.export.outputs.payload_sha256 }}
       source_revision: ${{ steps.export.outputs.source_revision }}
       lock_sha256: ${{ steps.export.outputs.lock_sha256 }}
-      maco_root: ${{ steps.export.outputs.maco_root }}
+      mars_root: ${{ steps.export.outputs.mars_root }}
       helpers_root: ${{ steps.export.outputs.helpers_root }}
       source_manifest_sha256: ${{ steps.export.outputs.source_manifest_sha256 }}
       binary_sha256: ${{ steps.export.outputs.binary_sha256 }}
@@ -88,7 +88,7 @@ jobs:
             printf '\n'
           done
           nix eval --no-update-lock-file --no-write-lock-file --raw \
-            .#packages.x86_64-linux.mars.drvPath > "$LANE/maco.drv"
+            .#packages.x86_64-linux.mars.drvPath > "$LANE/mars.drv"
           nix eval --no-update-lock-file --no-write-lock-file --raw \
             .#packages.x86_64-linux.runtime-test-helpers.drvPath > "$LANE/helpers.drv"
           nix build --no-update-lock-file --no-write-lock-file --no-link --print-build-logs --json \
@@ -134,48 +134,34 @@ jobs:
               root = matches[0]["outputs"]["out"]
               assert re.fullmatch(r"/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+", root)
               return pathlib.Path(root)
-          maco, helpers = output("maco"), output("helpers")
-          manifest_path = maco / "share/maco/source-manifest.json"
-          declaration_path = maco / "share/maco/main-helper.json"
-          mars_declaration_path = maco / "share/maco/mars-helper.json"
-          for path in (manifest_path, declaration_path, mars_declaration_path, maco / "source-manifest.json"):
+          mars, helpers = output("mars"), output("helpers")
+          manifest_path = mars / "share/mars/source-manifest.json"
+          declaration_path = mars / "share/mars/mars-helper.json"
+          for path in (manifest_path, declaration_path, mars / "source-manifest.json"):
               meta = path.lstat()
               assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
               assert 0 < meta.st_size <= 1024 * 1024 and meta.st_mode & 0o6022 == 0
           manifest = json.loads(manifest_path.read_text())
           assert manifest["source_revision"] == revision and manifest["source_state"] == "clean"
-          assert (maco / "source-manifest.json").read_bytes() == manifest_path.read_bytes()
-          primary = maco / "bin/mars"
-          meta = primary.lstat()
-          assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
-          assert 0 < meta.st_size <= 256 * 1024 * 1024 and meta.st_mode & 0o6022 == 0
-          assert meta.st_mode & 0o111
-          with primary.open("rb") as source:
-              assert source.read(4) == b"\x7fELF"
-          binary = maco / "bin/maco"
+          assert (mars / "source-manifest.json").read_bytes() == manifest_path.read_bytes()
+          binary = mars / "bin/mars"
           meta = binary.lstat()
           assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
           assert 0 < meta.st_size <= 256 * 1024 * 1024 and meta.st_mode & 0o6022 == 0
+          assert meta.st_mode & 0o111
           with binary.open("rb") as source:
               assert source.read(4) == b"\x7fELF"
           manifest_sha = digest(manifest_path)
           binary_sha = digest(binary)
-          entry_sha = digest(pathlib.Path("src/bin/maco.rs"))
+          entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
           assert json.loads(declaration_path.read_text()) == {
-              "schema": "maco-source-bound-main-helper-v1",
+              "schema": "mars-source-bound-mars-helper-v1",
               "binary_sha256": binary_sha,
               "source_manifest_sha256": manifest_sha,
               "main_entry_sha256": entry_sha,
           }
-          mars_entry_sha = digest(pathlib.Path("src/bin/mars.rs"))
-          assert json.loads(mars_declaration_path.read_text()) == {
-              "schema": "maco-source-bound-mars-helper-v1",
-              "binary_sha256": digest(maco / "bin/mars"),
-              "source_manifest_sha256": manifest_sha,
-              "main_entry_sha256": mars_entry_sha,
-          }
-          setup = maco / "bin/cam-grok-setup"
-          setup_declaration = maco / "share/maco/grok-setup-helper.json"
+          setup = mars / "bin/cam-grok-setup"
+          setup_declaration = mars / "share/mars/grok-setup-helper.json"
           for path, limit in ((setup, 256 * 1024 * 1024), (setup_declaration, 1024 * 1024)):
               meta = path.lstat()
               assert stat.S_ISREG(meta.st_mode) and meta.st_uid == 0
@@ -185,23 +171,23 @@ jobs:
               assert source.read(4) == b"\x7fELF"
           setup_sha = digest(setup)
           assert json.loads(setup_declaration.read_text()) == {
-              "schema": "maco-source-bound-grok-setup-helper-v1",
+              "schema": "mars-source-bound-grok-setup-helper-v1",
               "binary_sha256": setup_sha,
               "source_manifest_sha256": manifest_sha,
               "setup_entry_sha256": digest(pathlib.Path("account-manager/core/src/bin/grok_setup.rs")),
           }
-          closure = sorted(set(command("nix-store", "--query", "--requisites", str(maco), str(helpers)).splitlines()))
-          assert str(maco) in closure and str(helpers) in closure
+          closure = sorted(set(command("nix-store", "--query", "--requisites", str(mars), str(helpers)).splitlines()))
+          assert str(mars) in closure and str(helpers) in closure
           assert all(re.fullmatch(r"/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+", path)
                      and not path.endswith(".drv") for path in closure)
           payload = lane / "runtime-closure.export"
           with payload.open("xb") as target:
               subprocess.run(["nix-store", "--export", *closure], stdout=target, check=True)
           receipt = {
-              "schema": "maco-ci-runtime-closure-v1",
+              "schema": "mars-ci-runtime-closure-v1",
               "source_revision": revision,
               "lock_sha256": digest(pathlib.Path("flake.lock")),
-              "maco_root": str(maco),
+              "mars_root": str(mars),
               "helpers_root": str(helpers),
               "source_manifest_sha256": manifest_sha,
               "binary_sha256": binary_sha,
@@ -227,7 +213,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: maco-runtime-${{ steps.export.outputs.source_revision }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: mars-runtime-${{ steps.export.outputs.source_revision }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ steps.install_nix.outputs.lane }}/runtime-closure.export
             ${{ steps.install_nix.outputs.lane }}/runtime-closure.json

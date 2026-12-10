@@ -41,7 +41,7 @@ impl Scope {
         }
         let parent = Path::new("/sys/fs/cgroup").join(relative);
         let path = parent.join(format!(
-            "maco-ssh-{}-{}",
+            "mars-ssh-{}-{}",
             std::process::id(),
             NEXT_GROUP.fetch_add(1, Ordering::Relaxed)
         ));

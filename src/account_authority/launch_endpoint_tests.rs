@@ -14,7 +14,7 @@ pub(super) fn assert_endpoint_changes_refused<A>(
 ) -> Result<()> {
     for entry in ["parent", "socket", "file", "dangling-symlink"] {
         let root = tempfile::tempdir()?;
-        let socket = root.path().join("maco/account-authority.sock");
+        let socket = root.path().join("mars/account-authority.sock");
         let _default = CamAuthoritySocketTestGuard::install_default(socket.clone());
         assert!(super::cam_socket_for_frozen_selection(None)?.is_none());
         let mut authority = acquire(None)?;

@@ -58,7 +58,7 @@ impl WritablePrivateGitProjection {
         validate_systemd_path_syntax(source.path(), "private Git projection source")?;
         validate_systemd_path_syntax(target.path(), "private Git projection target")?;
         // Never accept a whole authority parent as the writable capability.
-        if source.path().file_name() != Some(OsStr::new("maco-private-git-v1"))
+        if source.path().file_name() != Some(OsStr::new("mars-private-git-v1"))
             || overlaps(source.path(), target.path())
         {
             return Err(denied(
@@ -325,14 +325,14 @@ mod tests {
             let base = fs::canonicalize(temp.path())?;
             let runtime = base.join("runtime");
             let authority = base.join("authority");
-            let source = authority.join("maco-private-git-v1");
+            let source = authority.join("mars-private-git-v1");
             let carrier = runtime.join("view");
             let target = carrier.join("git");
             let workspace = base.join("workspace");
             for path in [&runtime, &authority, &source, &carrier, &target, &workspace] {
                 private_dir(path)?;
             }
-            private_file(&source.join("HEAD"), "ref: refs/heads/maco-managed-child\n")?;
+            private_file(&source.join("HEAD"), "ref: refs/heads/mars-managed-child\n")?;
             private_file(&source.join("config"), "[core]\n\tbare = false\n")?;
             private_file(&source.join("index"), "private index")?;
             private_dir(&source.join("objects"))?;
@@ -623,7 +623,7 @@ mod tests {
         .is_err());
         let parent = fixture.authority.join("other");
         private_dir(&parent)?;
-        let other_source = parent.join("maco-private-git-v1");
+        let other_source = parent.join("mars-private-git-v1");
         private_dir(&other_source)?;
         for name in ["HEAD", "config"] {
             private_file(&other_source.join(name), "fixed")?;

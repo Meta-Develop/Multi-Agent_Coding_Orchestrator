@@ -4,7 +4,7 @@
   "role": "supervisor",
   "repo": ".",
   "plan_file": "plans/schema-fixture.json",
-  "run_dir": ".maco/o2/runs/schema-fixture",
+  "run_dir": ".mars/o2/runs/schema-fixture",
   "runtime": "fake",
   "publishable": false,
   "success": true,
@@ -39,9 +39,9 @@
     "model_catalog_observation": "not_consulted",
     "resolved_objective_profile": {
       "profile": {
-        "id": "maco-default-objective-v1",
+        "id": "mars-default-objective-v1",
         "version": 1,
-        "content_hash": "64a1962f8f603c668ecb15713baf7541b3f33899a4f8159026dafa3004c092c8",
+        "content_hash": "bafb5b68f497e6f08710e19ce82f2d042b46caff299ea24cd3e85959b87586a6",
         "quality": {
           "held_out_percent": 50,
           "breadth_percent": 25,

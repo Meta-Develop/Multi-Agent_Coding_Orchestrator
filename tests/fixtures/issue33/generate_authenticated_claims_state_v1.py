@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
+# Repository-auth v1 retains its original framing and claim domain bytes.
 AUTH_FRAME_MAGIC = b"MACO\0repository-auth\0hmac-sha256\0v1\0"
 RECORD_DOMAIN = b"MACO\0authenticated-claims-record\0v1\0"
 HEAD_DOMAIN = b"MACO\0authenticated-claims-head\0v1\0"
@@ -268,8 +269,8 @@ def write_fixture(output_root: Path, anchor_synthetic_identity: bool) -> None:
             Path(FIXTURE_NAMESPACE_DIRECTORY) / FIXTURE_JOURNAL_DIRECTORY / name
         )
         manifest_lines.append(f"{hashlib.sha256(contents).hexdigest()}  {relative.as_posix()}\n")
-    (output_root / "authenticated-claims-state-v1.sha256").write_text(
-        "".join(manifest_lines), encoding="ascii"
+    (output_root / "authenticated-claims-state-v1.sha256").write_bytes(
+        "".join(manifest_lines).encode("ascii")
     )
 
 

@@ -21,7 +21,7 @@ use crate::{
 
 pub const TURN_PROTOCOL_STATE_VERSION: u32 = 1;
 
-const TURN_PROTOCOL_LOCK_FILE: &str = ".maco-turn-protocol.lock";
+const TURN_PROTOCOL_LOCK_FILE: &str = ".mars-turn-protocol.lock";
 const TURN_STATE_CHECKSUM_DOMAIN: &[u8] = b"MACO\0turn-protocol-state\0v1\0";
 const HARD_MAX_PARTICIPANTS: usize = 4_096;
 const HARD_MAX_GRAPH_EDGES: usize = 262_144;

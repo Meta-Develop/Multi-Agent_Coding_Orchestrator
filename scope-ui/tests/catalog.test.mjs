@@ -574,12 +574,12 @@ let viewModulePromise = null;
 async function loadView(document) {
   globalThis.document = document;
   // Keep one stable namespace object: the view IIFE captures it at load time.
-  globalThis.MacoScope = globalThis.MacoScope || {};
-  globalThis.MacoScope.catalog = await import("../src/catalog.mjs");
-  globalThis.MacoScope.api = { fetchProjects: async () => [] };
+  globalThis.MarsScope = globalThis.MarsScope || {};
+  globalThis.MarsScope.catalog = await import("../src/catalog.mjs");
+  globalThis.MarsScope.api = { fetchProjects: async () => [] };
   if (!viewModulePromise) viewModulePromise = import("../src/views/catalog-view.js");
   await viewModulePromise;
-  const view = globalThis.MacoScope.catalogView;
+  const view = globalThis.MarsScope.catalogView;
   view.clearEvidence();
   document.nodes.get("evidenceGrouping").value = "resolved";
   document.nodes.get("evidenceGrouping").dispatchEvent({ type: "change" });
@@ -865,7 +865,7 @@ test("evidenceGroups outcome mode labels runs and keeps token handling unchanged
   ];
   const groups = evidenceGroups(records, "outcome", outcomes);
   assert.equal(groups.grouping, "outcome");
-  assert.equal(groups.groupingLabel, "Run outcome (MACO native result)");
+  assert.equal(groups.groupingLabel, "Run outcome (MARS native result)");
   assert.deepEqual(
     groups.rows.map((row) => row.label).sort(),
     ["Accepted run", "Not accepted run", "Unknown outcome"],
@@ -927,9 +927,9 @@ test("headless view switches the grouping to outcome with collected run_outcomes
   assert.equal(view.evidenceState.grouping, "outcome");
   assert.equal(
     document.nodes.get("evidenceGroupHeading").textContent,
-    "Run outcome (MACO native result)",
+    "Run outcome (MARS native result)",
   );
-  assert.match(document.nodes.get("invocationChartTitle").textContent, /run outcome \(maco native result\)/);
+  assert.match(document.nodes.get("invocationChartTitle").textContent, /run outcome \(mars native result\)/);
   const rows = document.nodes.get("invocationChart").children;
   assert.equal(rows.length, 3);
   for (const label of ["Accepted run", "Not accepted run", "Unknown outcome"]) {

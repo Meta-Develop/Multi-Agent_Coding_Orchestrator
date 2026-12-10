@@ -88,7 +88,7 @@ fn init_git_abc_candidate() -> (TempDir, Oid, Oid, Oid, CandidateValidationBindi
     let repo_path = temp.path().join("repo");
     WorktreeManager::init_repository(&repo_path, "main").expect("init");
     let repo = Repository::open(&repo_path).expect("open");
-    let sig = Signature::now("maco test", "maco-test@example.invalid").expect("sig");
+    let sig = Signature::now("mars test", "mars-test@example.invalid").expect("sig");
     fs::write(repo_path.join("base.txt"), "base\n").expect("write base");
     let mut index = repo.index().expect("index");
     index.add_path(Path::new("base.txt")).expect("add");
@@ -597,7 +597,7 @@ fn supervisor_report(run_id: &RunId, repo: &Path) -> SupervisorFinalReport {
         role: AgentRole::Supervisor,
         repo: repo.to_path_buf(),
         plan_file: PathBuf::from("plan.json"),
-        run_dir: PathBuf::from(".maco/supervise/runs").join(run_id.as_str()),
+        run_dir: PathBuf::from(".mars/supervise/runs").join(run_id.as_str()),
         runtime: SupervisorRuntime::Fake,
         publishable: true,
         success: true,
@@ -1738,7 +1738,7 @@ fn parameterized_refusals_do_not_fabricate_passed_evidence_or_identities() {
         run_phase1(&fixture, &run_id),
         RepairConsumerOutcome::AwaitingGrant { .. }
     ));
-    let reader_dir = fixture.repo.join(".maco/inbox/runs").join(run_id.as_str());
+    let reader_dir = fixture.repo.join(".mars/inbox/runs").join(run_id.as_str());
     let pending_path = reader_dir.join("item-1-pending-repair.json");
     if pending_path.exists() {
         let mut value: serde_json::Value =

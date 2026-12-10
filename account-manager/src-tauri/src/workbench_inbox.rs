@@ -1,5 +1,5 @@
 //! Project-scoped stored references from the pinned native CLI.
-//! Attachment and agent presence confer no MACO assignment or provider authority.
+//! Attachment and agent presence confer no MARS assignment or provider authority.
 use super::*;
 use serde_json::Value;
 

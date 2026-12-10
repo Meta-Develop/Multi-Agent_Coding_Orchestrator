@@ -177,7 +177,7 @@ impl ClaimLinkIntent {
         let checksum = compact_claim_checksum(&generation.bytes);
         let identity = generation.identity.clone();
         let name = OsString::from(format!(
-            ".maco-live-link-v1.{source}.{target}.{:016x}.{:016x}.{checksum}.txn",
+            ".mars-live-link-v1.{source}.{target}.{:016x}.{:016x}.{checksum}.txn",
             identity.device, identity.file
         ));
         Self {
@@ -192,7 +192,7 @@ impl ClaimLinkIntent {
     fn parse(name: &OsStr) -> Result<Option<Self>> {
         let Some(text) = name
             .to_str()
-            .and_then(|s| s.strip_prefix(".maco-live-link-v1."))
+            .and_then(|s| s.strip_prefix(".mars-live-link-v1."))
         else {
             return Ok(None);
         };
@@ -276,7 +276,7 @@ fn recover_linked_claim_moves(root: &SafeRoot, lock: &KernelStateLock) -> Result
         };
         let source = find(&intent.source)?;
         let target = find(&intent.target)?;
-        lock.verify_direct_binding(root)?;
+        verify_claim_board_lock(root, lock)?;
         match (source, target) {
             (Some(source), Some(target)) => {
                 let generation = read_linked_claim(&directory, source, 2)?;

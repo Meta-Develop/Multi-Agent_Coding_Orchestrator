@@ -190,8 +190,8 @@
         commit_readme(&repo).expect("initial commit");
         let manager = WorktreeManager::new(&repo_path);
         let old = create_gc_worktree(&manager, "size-create-old", &worktree_root);
-        fs::create_dir(old.path.join(".maco")).expect("old runtime directory");
-        fs::write(old.path.join(".maco/cache"), vec![b'o'; 1024]).expect("old runtime artifact");
+        fs::create_dir(old.path.join(".mars")).expect("old runtime directory");
+        fs::write(old.path.join(".mars/cache"), vec![b'o'; 1024]).expect("old runtime artifact");
 
         let new = manager
             .create_for_test_with_retention(
@@ -462,7 +462,7 @@
             .contains("active cooperative execution lease"));
         assert!(created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-leased", BranchType::Local)
+            .find_branch("mars/agent-leased", BranchType::Local)
             .is_ok());
         let store = ManagedWorktreeRegistryStore::open(&repo).expect("registry store");
         let lock = store.lock().expect("registry lock");
@@ -923,7 +923,7 @@
             .expect("recover pending removal after lease release");
         assert!(!created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-pending-lease", BranchType::Local)
+            .find_branch("mars/agent-pending-lease", BranchType::Local)
             .is_err());
     }
 
@@ -931,7 +931,7 @@
     #[test]
     fn persisted_paths_round_trip_non_utf8_and_reject_noncanonical_wire_values() {
         let path = PathBuf::from(std::ffi::OsString::from_vec(
-            b"/tmp/maco-path-\xff".to_vec(),
+            b"/tmp/mars-path-\xff".to_vec(),
         ));
         let wire = encode_persisted_path(&path).expect("encode non-UTF-8 path");
         assert_eq!(
@@ -1365,8 +1365,8 @@
         skip_without_containment!();
         use std::os::unix::fs::PermissionsExt;
 
-        const CHILD_ENV: &str = "MACO_TEST_BOUNDED_STATUS_HELPERS_CHILD";
-        const RECEIPT_ENV: &str = "MACO_TEST_BOUNDED_STATUS_HELPERS_RECEIPT";
+        const CHILD_ENV: &str = "MARS_TEST_BOUNDED_STATUS_HELPERS_CHILD";
+        const RECEIPT_ENV: &str = "MARS_TEST_BOUNDED_STATUS_HELPERS_RECEIPT";
         const COMPLETED: &[u8] = b"bounded status helper assertions completed\n";
 
         if std::env::var_os(CHILD_ENV).is_none() {
@@ -2640,7 +2640,7 @@
         assert!(!worktree_root.exists());
         let reopened = crate::git_repository::open(&repo_path).expect("reopen repo");
         assert!(reopened
-            .find_branch("maco/agent-separated", BranchType::Local)
+            .find_branch("mars/agent-separated", BranchType::Local)
             .is_err());
     }
 
@@ -2671,7 +2671,7 @@
         assert!(error.to_string().contains("capability-bound"));
         assert!(created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-dirty", BranchType::Local)
+            .find_branch("mars/agent-dirty", BranchType::Local)
             .is_ok());
     }
 
@@ -2702,7 +2702,7 @@
         assert_eq!(removed.name, "agent-force");
         assert!(!removed.path.exists());
         assert!(repo
-            .find_branch("maco/agent-force", BranchType::Local)
+            .find_branch("mars/agent-force", BranchType::Local)
             .is_err());
     }
 
@@ -2735,7 +2735,7 @@
         assert_eq!(removed.name, "agent-residue");
         assert!(!removed.path.exists());
         assert!(repo
-            .find_branch("maco/agent-residue", BranchType::Local)
+            .find_branch("mars/agent-residue", BranchType::Local)
             .is_err());
     }
 
@@ -2769,7 +2769,7 @@
         assert!(message.contains("without following links"));
         assert!(created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-repeat", BranchType::Local)
+            .find_branch("mars/agent-repeat", BranchType::Local)
             .is_ok());
     }
 
@@ -2811,7 +2811,7 @@
         assert!(error.to_string().contains("no create-time managed binding"));
         assert!(created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-unbound-delete", BranchType::Local)
+            .find_branch("mars/agent-unbound-delete", BranchType::Local)
             .is_ok());
     }
 
@@ -2886,7 +2886,7 @@
         assert!(victim.join("keep").exists());
         assert!(created.path.exists());
         assert!(repo
-            .find_branch("maco/agent-forged", BranchType::Local)
+            .find_branch("mars/agent-forged", BranchType::Local)
             .is_ok());
     }
 
@@ -2921,7 +2921,7 @@
         assert!(created.path.exists());
         assert!(repo.find_branch("main", BranchType::Local).is_ok());
         assert!(repo
-            .find_branch("maco/agent-head", BranchType::Local)
+            .find_branch("mars/agent-head", BranchType::Local)
             .is_ok());
     }
 
@@ -3050,10 +3050,10 @@
                 staging_path: Some(staging.path().join(&name)),
                 staged_path_identity: None,
                 staged_metadata: None,
-                branch: "maco/agent-crash".to_string(),
+                branch: "mars/agent-crash".to_string(),
                 base_oid: oid.to_string(),
                 branch_preexisting_oid: None,
-                branch_ownership: ManagedBranchOwnership::CreatedByMaco,
+                branch_ownership: ManagedBranchOwnership::CreatedByMars,
                 owned_branch_oid: Some(oid.to_string()),
                 binding: None,
                 delete_branch: false,
@@ -3069,14 +3069,14 @@
         );
         store.save(&lock, &mut registry).expect("save prepare");
         let commit = repo.find_commit(oid).expect("commit");
-        repo.branch("maco/agent-crash", &commit, false)
+        repo.branch("mars/agent-crash", &commit, false)
             .expect("create branch before crash");
 
         recover_pending_operations(&repo, &store, &lock, &mut registry).expect("recover create");
         assert!(registry.operations.is_empty());
         assert!(registry.records.is_empty());
         assert!(repo
-            .find_branch("maco/agent-crash", BranchType::Local)
+            .find_branch("mars/agent-crash", BranchType::Local)
             .is_err());
     }
 
@@ -3119,7 +3119,7 @@
                 staging_path: Some(staging.path().join(&name)),
                 staged_path_identity: None,
                 staged_metadata: None,
-                branch: "maco/agent-prepared-foreign".to_string(),
+                branch: "mars/agent-prepared-foreign".to_string(),
                 base_oid: oid.to_string(),
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::Unknown,
@@ -3185,7 +3185,7 @@
                     staging_path: Some(staging_root_path.join(&name)),
                     staged_path_identity: None,
                     staged_metadata: None,
-                    branch: "maco/agent-intent".to_string(),
+                    branch: "mars/agent-intent".to_string(),
                     base_oid: oid.to_string(),
                     branch_preexisting_oid: None,
                     branch_ownership: ManagedBranchOwnership::Unknown,
@@ -3249,7 +3249,7 @@
                 staging_path: Some(staging_root_path.join(&name)),
                 staged_path_identity: None,
                 staged_metadata: None,
-                branch: "maco/agent-branch-race".to_string(),
+                branch: "mars/agent-branch-race".to_string(),
                 base_oid: oid.to_string(),
                 branch_preexisting_oid: None,
                 branch_ownership: ManagedBranchOwnership::Unknown,
@@ -3268,14 +3268,14 @@
         );
         store.save(&lock, &mut registry).expect("save intent");
         let commit = repo.find_commit(oid).expect("commit");
-        repo.branch("maco/agent-branch-race", &commit, false)
+        repo.branch("mars/agent-branch-race", &commit, false)
             .expect("external branch creation");
 
         let error = recover_pending_operations(&repo, &store, &lock, &mut registry)
             .expect_err("unknown ownership must not be inferred");
         assert!(error.to_string().contains("unexpectedly created branch"));
         assert!(repo
-            .find_branch("maco/agent-branch-race", BranchType::Local)
+            .find_branch("mars/agent-branch-race", BranchType::Local)
             .is_ok());
         assert!(registry.operations.contains_key(&name));
     }
@@ -3315,7 +3315,7 @@
 
         let advanced =
             commit_descendant(&repo, "README.md", "# Advanced\n").expect("descendant commit");
-        repo.find_branch("maco/agent-advanced", BranchType::Local)
+        repo.find_branch("mars/agent-advanced", BranchType::Local)
             .expect("managed branch")
             .into_reference()
             .set_target(advanced, "simulate concurrent update-ref")
@@ -3471,8 +3471,8 @@
     #[cfg(unix)]
     #[test]
     fn registry_lock_rebind_after_precheck_preserves_newer_record_and_live_temp() {
-        const CHILD_ENV: &str = "MACO_TEST_REGISTRY_LOCK_REBIND_CHILD";
-        const REPO_ENV: &str = "MACO_TEST_REGISTRY_LOCK_REBIND_REPO";
+        const CHILD_ENV: &str = "MARS_TEST_REGISTRY_LOCK_REBIND_CHILD";
+        const REPO_ENV: &str = "MARS_TEST_REGISTRY_LOCK_REBIND_REPO";
 
         // The child models an out-of-band writer with independent admission state.
         if std::env::var_os(CHILD_ENV).is_some() {
@@ -3498,7 +3498,7 @@
                 .cloned()
                 .expect("initial binding");
             newer_binding.name = "agent-b".to_string();
-            newer_binding.branch = "maco/agent-b".to_string();
+            newer_binding.branch = "mars/agent-b".to_string();
             newer_registry
                 .records
                 .insert("agent-b".to_string(), newer_binding);
@@ -3667,7 +3667,7 @@
             staging_path: None,
             staged_path_identity: None,
             staged_metadata: None,
-            branch: "maco/template".to_string(),
+            branch: "mars/template".to_string(),
             base_oid: binding.base_oid.clone(),
             branch_preexisting_oid: None,
             branch_ownership: ManagedBranchOwnership::Unknown,
@@ -3776,13 +3776,13 @@
                 branch: binding.branch.clone(),
                 base_oid: binding.base_oid.clone(),
                 branch_preexisting_oid: None,
-                branch_ownership: if binding.branch_created_by_maco {
-                    ManagedBranchOwnership::CreatedByMaco
+                branch_ownership: if binding.branch_created_by_mars {
+                    ManagedBranchOwnership::CreatedByMars
                 } else {
                     ManagedBranchOwnership::Preexisting
                 },
                 owned_branch_oid: binding
-                    .branch_created_by_maco
+                    .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
                 binding: Some(binding.clone()),
                 delete_branch: true,
@@ -3812,7 +3812,7 @@
         assert!(!created.path.exists());
         assert!(!binding.metadata_dir.exists());
         assert!(repo
-            .find_branch("maco/agent-remove-crash", BranchType::Local)
+            .find_branch("mars/agent-remove-crash", BranchType::Local)
             .is_err());
         assert!(registry.records.is_empty());
         assert!(registry.operations.is_empty());
@@ -4141,13 +4141,13 @@
                 branch: binding.branch.clone(),
                 base_oid: binding.base_oid.clone(),
                 branch_preexisting_oid: None,
-                branch_ownership: if binding.branch_created_by_maco {
-                    ManagedBranchOwnership::CreatedByMaco
+                branch_ownership: if binding.branch_created_by_mars {
+                    ManagedBranchOwnership::CreatedByMars
                 } else {
                     ManagedBranchOwnership::Preexisting
                 },
                 owned_branch_oid: binding
-                    .branch_created_by_maco
+                    .branch_created_by_mars
                     .then(|| binding.created_branch_oid.clone()),
                 binding: Some(binding.clone()),
                 delete_branch: true,
@@ -4332,7 +4332,7 @@
         MachineGlobalRetentionBinding {
             config,
             root_id: "worktrees".to_string(),
-            owner: "maco-worktree-gc".to_string(),
+            owner: "mars-worktree-gc".to_string(),
             correction_correlation_id: correlation.to_string(),
         }
     }
@@ -4478,7 +4478,7 @@
         assert!(!predecessor.path.exists());
         assert!(successor.path.exists());
         assert!(repo
-            .find_branch("maco/retry-task-r2", BranchType::Local)
+            .find_branch("mars/retry-task-r2", BranchType::Local)
             .is_ok());
     }
 
@@ -4564,10 +4564,10 @@
         commit_readme(&repo).expect("initial commit");
         let manager = WorktreeManager::new(&repo_path);
         let lane = create_gc_worktree(&manager, "aggregate-lane", &root);
-        let run = repo_path.join(".maco/o2-autopilot/runs/run-a");
+        let run = repo_path.join(".mars/o2-autopilot/runs/run-a");
         fs::create_dir_all(&run).expect("O2 run");
         fs::set_permissions(
-            repo_path.join(".maco/o2-autopilot/runs"),
+            repo_path.join(".mars/o2-autopilot/runs"),
             fs::Permissions::from_mode(0o700),
         )
         .expect("private O2 root");

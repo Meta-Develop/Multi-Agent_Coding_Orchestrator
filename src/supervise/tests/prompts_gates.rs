@@ -1,7 +1,7 @@
 use super::*;
 
 const EXPECTED_PARENT_DELEGATED_VALIDATION_RULE: &str = "- Validation the assignment objective explicitly delegates to the parent or hosted CI because it cannot run in the Worker sandbox is not missing Worker evidence: do not reject its absence; record it once in remaining_risk as a parent follow-up. Undelegated validation the Worker skipped, excluded or failed is still missing evidence.";
-const EXPECTED_ATTEMPT_SCOPED_EVIDENCE_RULE: &str = "- Worker command evidence is attempt-scoped: each WorkerReport covers the execution journal of its own attempt. Do not reject a correction attempt only because its commands_run omits commands recorded by an earlier attempt of the same assignment; MACO retains those journals. When the worktree of a correction attempt already holds the earlier candidate, empty git status or git diff --numstat output is expected: judge scope from the supplied diff and changed paths. MACO appends a commands_run entry, with its journal_record reference, for each completed or failed journal command of the current attempt that a WorkerReport omitted and records an info finding; do not reject a report only because its Worker omitted such a command.";
+const EXPECTED_ATTEMPT_SCOPED_EVIDENCE_RULE: &str = "- Worker command evidence is attempt-scoped: each WorkerReport covers the execution journal of its own attempt. Do not reject a correction attempt only because its commands_run omits commands recorded by an earlier attempt of the same assignment; MARS retains those journals. When the worktree of a correction attempt already holds the earlier candidate, empty git status or git diff --numstat output is expected: judge scope from the supplied diff and changed paths. MARS appends a commands_run entry, with its journal_record reference, for each completed or failed journal command of the current attempt that a WorkerReport omitted and records an info finding; do not reject a report only because its Worker omitted such a command.";
 
 #[test]
 fn auditor_prefixes_include_parent_delegated_validation_exactly_once() {
@@ -429,7 +429,7 @@ fn evidence_correction_block_scopes_commands_to_the_current_attempt() {
     let prompt = prompt_with_gate_correction("assigned task", &denial, &findings).expect("prompt");
     assert!(prompt.contains("match this attempt's execution journal"));
     assert!(prompt.contains(
-        "Commands of earlier attempts are retained by MACO and do not belong in this report."
+        "Commands of earlier attempts are retained by MARS and do not belong in this report."
     ));
     assert!(!prompt.contains("including each earlier failed run"));
 }
@@ -773,8 +773,8 @@ fn o1_worker_and_auditor_production_prompts_place_the_nonce_frame_after_role_met
     let plan = injected_plan(assignment.clone(), 0);
     let worktree = WorktreeRecord {
         name: assignment.id.clone(),
-        path: PathBuf::from("/tmp/maco-child-a"),
-        branch: "maco/child-a".to_string(),
+        path: PathBuf::from("/tmp/mars-child-a"),
+        branch: "mars/child-a".to_string(),
     };
     let claim = PathClaim {
         token: ClaimToken::from_u64(9),
@@ -787,19 +787,19 @@ fn o1_worker_and_auditor_production_prompts_place_the_nonce_frame_after_role_met
             plan: &plan,
             execution_target: None,
             assignment: &assignment,
-            run_dir: Path::new("/tmp/maco-run"),
+            run_dir: Path::new("/tmp/mars-run"),
             worktree: &worktree,
-            report_path: Path::new("/tmp/maco-run/incoming/child-a.json"),
-            schema_path: Path::new("/tmp/maco-run/schemas/orchestrator-review-report.schema.json"),
-            worker_schema_path: Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
-            auditor_schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+            report_path: Path::new("/tmp/mars-run/incoming/child-a.json"),
+            schema_path: Path::new("/tmp/mars-run/schemas/orchestrator-review-report.schema.json"),
+            worker_schema_path: Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
+            auditor_schema_path: Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
             consultant: &consultant,
             claim_context: ChildPromptClaimContext {
                 claim: &claim,
                 semantic_intent_token: None,
             },
         },
-        Path::new("/tmp/maco-run/incoming"),
+        Path::new("/tmp/mars-run/incoming"),
         &AssignmentMetadata::new(),
         &field_guide,
     )
@@ -831,9 +831,9 @@ fn o1_worker_and_auditor_production_prompts_place_the_nonce_frame_after_role_met
             orchestrator: &assignment,
             worker,
             metadata: &worker_metadata,
-            run_dir: Path::new("/tmp/maco-run"),
-            incoming_root: Path::new("/tmp/maco-run/incoming"),
-            schema_path: Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
+            run_dir: Path::new("/tmp/mars-run"),
+            incoming_root: Path::new("/tmp/mars-run/incoming"),
+            schema_path: Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
         },
         &field_guide,
     )
@@ -852,8 +852,8 @@ fn o1_worker_and_auditor_production_prompts_place_the_nonce_frame_after_role_met
         &plan,
         &assignment,
         &AssignmentMetadata::new(),
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
         &field_guide,
     )
     .expect("render child auditor prompt");
@@ -874,11 +874,11 @@ fn o1_worker_and_auditor_production_prompts_place_the_nonce_frame_after_role_met
             plan: &plan,
             assignment: &assignment,
             assignment_metadata: &AssignmentMetadata::new(),
-            run_dir: Path::new("/tmp/maco-run"),
+            run_dir: Path::new("/tmp/mars-run"),
             worktree_path: &worktree.path,
-            child_report_path: Path::new("/tmp/maco-run/reports/child-a.json"),
-            auditor_report_path: Path::new("/tmp/maco-run/incoming/child-a-review-auditor.json"),
-            schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+            child_report_path: Path::new("/tmp/mars-run/reports/child-a.json"),
+            auditor_report_path: Path::new("/tmp/mars-run/incoming/child-a-review-auditor.json"),
+            schema_path: Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
             child_report: &child_report,
         },
         &field_guide,
@@ -939,14 +939,14 @@ fn worker_prompt_includes_execution_journal_contract() {
         &plan,
         &assignment,
         worker,
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
     )
     .expect("render worker prompt");
     assert_native_edit_journal_reporting_contract(&prompt);
 
     assert!(prompt
-        .contains("Execution journal path: /tmp/maco-run/incoming/worker-journals/worker-a.jsonl"));
+        .contains("Execution journal path: /tmp/mars-run/incoming/worker-journals/worker-a.jsonl"));
     assert!(prompt.contains("executes the command ONCE"));
     assert!(
         prompt.contains("Run journal-append commands one at a time; never in parallel tool calls")
@@ -993,7 +993,7 @@ fn worker_prompt_includes_execution_journal_contract() {
     assert!(prompt.contains("Do not wrap it in Markdown, a code fence, or prose"));
     assert!(prompt.contains("Worker model: worker-model"));
     assert!(prompt.contains("Worker reasoning effort: low"));
-    assert!(prompt.contains("Only MACO launches this terminal worker template"));
+    assert!(prompt.contains("Only MARS launches this terminal worker template"));
     assert!(!prompt.contains("runtime-native SubAgent"));
 }
 
@@ -1085,8 +1085,8 @@ fn admitted_direct_worker_prompt_has_leaf_authority_and_exact_scope() {
     );
     let worktree = WorktreeRecord {
         name: assignment.id.clone(),
-        path: PathBuf::from("/tmp/maco-direct-worker"),
-        branch: "maco/direct-worker".to_string(),
+        path: PathBuf::from("/tmp/mars-direct-worker"),
+        branch: "mars/direct-worker".to_string(),
     };
     let claim = PathClaim {
         token: ClaimToken::from_u64(7),
@@ -1097,12 +1097,12 @@ fn admitted_direct_worker_prompt_has_leaf_authority_and_exact_scope() {
         plan: &plan,
         execution_target: None,
         assignment: &assignment,
-        run_dir: Path::new("/tmp/maco-run"),
+        run_dir: Path::new("/tmp/mars-run"),
         worktree: &worktree,
-        report_path: Path::new("/tmp/maco-run/reports/direct-worker-a.json"),
-        schema_path: Path::new("/tmp/maco-run/schemas/orchestrator-review-report.schema.json"),
-        worker_schema_path: Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
-        auditor_schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+        report_path: Path::new("/tmp/mars-run/reports/direct-worker-a.json"),
+        schema_path: Path::new("/tmp/mars-run/schemas/orchestrator-review-report.schema.json"),
+        worker_schema_path: Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
+        auditor_schema_path: Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
         consultant: &SupervisorConsultantPlan::default(),
         claim_context: ChildPromptClaimContext {
             claim: &claim,
@@ -1220,8 +1220,8 @@ fn auditor_prompts_explain_repo_relative_coverage_and_absolute_evidence() {
     let child_prompt = review_auditor_prompt(
         &plan,
         &assignment,
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
     )
     .expect("render child review auditor prompt");
     let field_guide = SupervisorFieldGuidePrompt::empty().expect("empty field guide");
@@ -1230,11 +1230,11 @@ fn auditor_prompts_explain_repo_relative_coverage_and_absolute_evidence() {
             plan: &plan,
             assignment: &assignment,
             assignment_metadata: &AssignmentMetadata::new(),
-            run_dir: Path::new("/tmp/maco-run"),
-            worktree_path: Path::new("/tmp/maco-worktree"),
-            child_report_path: Path::new("/tmp/maco-run/reports/child-a.json"),
-            auditor_report_path: Path::new("/tmp/maco-run/reports/child-a-review-auditor.json"),
-            schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+            run_dir: Path::new("/tmp/mars-run"),
+            worktree_path: Path::new("/tmp/mars-worktree"),
+            child_report_path: Path::new("/tmp/mars-run/reports/child-a.json"),
+            auditor_report_path: Path::new("/tmp/mars-run/reports/child-a-review-auditor.json"),
+            schema_path: Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
             child_report: &child,
         },
         &field_guide,
@@ -1255,11 +1255,11 @@ fn auditor_prompts_explain_repo_relative_coverage_and_absolute_evidence() {
             plan: &plan,
             assignment: &assignment,
             assignment_metadata: &AssignmentMetadata::new(),
-            run_dir: Path::new("/tmp/maco-run"),
-            worktree_path: Path::new("/tmp/maco-worktree"),
-            child_report_path: Path::new("/tmp/maco-run/reports/child-a.json"),
-            auditor_report_path: Path::new("/tmp/maco-run/reports/child-a-review-auditor.json"),
-            schema_path: Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+            run_dir: Path::new("/tmp/mars-run"),
+            worktree_path: Path::new("/tmp/mars-worktree"),
+            child_report_path: Path::new("/tmp/mars-run/reports/child-a.json"),
+            auditor_report_path: Path::new("/tmp/mars-run/reports/child-a-review-auditor.json"),
+            schema_path: Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
             child_report: &child,
         },
         &field_guide,
@@ -3372,7 +3372,7 @@ fn sandbox_denial_evidence_is_carried_without_retry() {
         let mut encoded = serde_json::to_value(&run).expect("serialize injected run");
         encoded["sandbox_denials"] = serde_json::to_value(vec![denial_fixture(
             SandboxDenialBoundary::InnerCodex,
-            "maco_external_codex_inner_v1",
+            "mars_external_codex_inner_v1",
             Some("AGENTS.md"),
             SandboxDenialRetryability::RequiresDeclaredException,
         )])
@@ -3461,12 +3461,12 @@ fn weak_model_mechanical_worker_prompt_contains_lite_constraints() {
         &plan,
         &assignment,
         worker,
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
     )
     .expect("render weak mechanical worker prompt");
 
-    assert!(prompt.contains("INSTRUCTION_PROFILE: maco-weak-mechanical-lite-v1"));
+    assert!(prompt.contains("INSTRUCTION_PROFILE: mars-weak-mechanical-lite-v1"));
     assert!(prompt.contains("Execute only the assigned mechanical steps"));
     assert!(prompt.contains("stop and report the block"));
     assert!(prompt.contains("Discovery, triage, merge, and acceptance decisions are out of scope"));
@@ -3494,8 +3494,8 @@ fn judgment_and_auditor_prompts_do_not_receive_lite_profile() {
     let auditor = review_auditor_prompt(
         &plan,
         &assignment,
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/schemas/auditor-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/schemas/auditor-report.schema.json"),
     )
     .expect("render auditor prompt");
     assert!(
@@ -3579,7 +3579,7 @@ fn generated_direct_worker_prompt_binds_exact_attempt_journal_path_and_contract(
         let worktree = WorktreeRecord {
             name: assignment.id.clone(),
             path: PathBuf::from("/worktree"),
-            branch: "maco/alpha".to_string(),
+            branch: "mars/alpha".to_string(),
         };
         let claim = PathClaim {
             token: ClaimToken::from_u64(41),
@@ -3659,7 +3659,7 @@ fn worker_prompt_carries_cargo_build_script_race_rule() {
 #[test]
 fn worker_prompt_offers_journal_record_references() {
     let prefix = worker_cacheable_prefix().expect("render worker cacheable prefix");
-    let reference_rule = "- For a long, multi-line or quoted command you may report a reference instead of retyping it: set that commands_run entry's command to [] and its journal_record to {\"line\": N, \"start_timestamp\": \"T\"}, where N is the 1-based line of the command's completed or failed record in the journal (cat -n shows line numbers) and T is that record's start_timestamp; keep cwd exact. MACO fills command from that record. A reference to any other record, a different timestamp or a non-empty command fails the report.";
+    let reference_rule = "- For a long, multi-line or quoted command you may report a reference instead of retyping it: set that commands_run entry's command to [] and its journal_record to {\"line\": N, \"start_timestamp\": \"T\"}, where N is the 1-based line of the command's completed or failed record in the journal (cat -n shows line numbers) and T is that record's start_timestamp; keep cwd exact. MARS fills command from that record. A reference to any other record, a different timestamp or a non-empty command fails the report.";
     assert_eq!(prefix.matches(reference_rule).count(), 1);
     let cwd_rule =
         "- WorkerReport.commands_run cwd is the exact absolute worktree from the journal";

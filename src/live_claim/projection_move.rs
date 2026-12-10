@@ -224,7 +224,11 @@ fn publish_projection_generation(
             .as_mut()
             .context("missing projection intent")?
             .stage = Some(ProjectionStage {
-            directory: format!(".maco-projection-v1.{}-{nonce}.txn", std::process::id()),
+            directory: format!(
+                "{}{}-{nonce}.txn",
+                manifest.namespace.stage_prefix(),
+                std::process::id()
+            ),
             directory_identity: None,
             identity: None,
             cleanup_authorized: false,

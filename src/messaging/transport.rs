@@ -30,11 +30,11 @@ use serde_json::{json, Value};
 
 use crate::artifacts::state_auth::random_identifier;
 
-pub(crate) const ENV_MESSAGE_ENDPOINT: &str = "MACO_MESSAGE_ENDPOINT";
-pub(crate) const ENV_MESSAGE_TOKEN: &str = "MACO_MESSAGE_TOKEN";
+pub(crate) const ENV_MESSAGE_ENDPOINT: &str = "MARS_MESSAGE_ENDPOINT";
+pub(crate) const ENV_MESSAGE_TOKEN: &str = "MARS_MESSAGE_TOKEN";
 #[cfg(test)]
-pub(crate) const MACO_MESSAGE_ENDPOINT_ENV: &str = ENV_MESSAGE_ENDPOINT;
-pub(crate) const MACO_MESSAGE_TOKEN_ENV: &str = ENV_MESSAGE_TOKEN;
+pub(crate) const MARS_MESSAGE_ENDPOINT_ENV: &str = ENV_MESSAGE_ENDPOINT;
+pub(crate) const MARS_MESSAGE_TOKEN_ENV: &str = ENV_MESSAGE_TOKEN;
 
 const LOOPBACK_BIND: &str = "127.0.0.1:0";
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -190,7 +190,7 @@ impl AssignmentMessagingServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = Arc::clone(&shutdown);
         let worker = thread::Builder::new()
-            .name("maco-assignment-messaging".to_string())
+            .name("mars-assignment-messaging".to_string())
             .spawn(move || {
                 serve_listener(listener, expected_bearer, handler, worker_shutdown);
             })
@@ -1103,8 +1103,8 @@ mod tests {
             }
         }
         Ok((
-            endpoint.context("missing MACO_MESSAGE_ENDPOINT")?,
-            bearer.context("missing MACO_MESSAGE_TOKEN")?,
+            endpoint.context("missing MARS_MESSAGE_ENDPOINT")?,
+            bearer.context("missing MARS_MESSAGE_TOKEN")?,
         ))
     }
 }

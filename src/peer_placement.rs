@@ -805,7 +805,7 @@ pub(crate) fn valid_repo_path(path: &str) -> bool {
             !part.is_empty()
                 && !matches!(part, "." | "..")
                 && !part.ends_with('.')
-                && !matches!(lower.as_str(), ".git" | ".agents" | ".maco")
+                && !matches!(lower.as_str(), ".git" | ".agents" | ".mars")
                 && !matches!(stem, "con" | "prn" | "aux" | "nul")
                 && !(stem.len() == 4
                     && (stem.starts_with("com") || stem.starts_with("lpt"))

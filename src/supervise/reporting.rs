@@ -2419,7 +2419,7 @@ pub(super) fn deterministic_fake_run(
     output: Vec<u8>,
 ) -> ExternalAgentRun {
     ExternalAgentRun {
-        command: vec!["maco-internal-deterministic-fake".to_string()],
+        command: vec!["mars-internal-deterministic-fake".to_string()],
         cwd: command.cwd.clone(),
         timeout_seconds: command.timeout.as_secs(),
         exit_code: Some(0),
@@ -2940,7 +2940,7 @@ pub(super) fn role_usage_report(
             cost_usd: None,
             observation: RoleUsageObservation::NotProcessObservable,
             unavailable_reason: Some(
-                "nested-worker delegation is requested through the child-orchestrator contract, but MACO does not separately observe a worker process or runtime identity; runtime-side role-tagged usage reporting is required before worker usage or cost can be reported"
+                "nested-worker delegation is requested through the child-orchestrator contract, but MARS does not separately observe a worker process or runtime identity; runtime-side role-tagged usage reporting is required before worker usage or cost can be reported"
                     .to_string(),
             ),
         });
@@ -3042,7 +3042,7 @@ pub(super) fn role_usage_report(
             cost_usd: total_cost_usd,
             observation: RoleUsageObservation::SupervisorAggregate,
             unavailable_reason: total_usage.is_none().then(|| {
-                "no MACO-launched worker, child-orchestrator, or auditor process usage was observed"
+                "no MARS-launched worker, child-orchestrator, or auditor process usage was observed"
                     .to_string()
             }),
         },
@@ -3068,7 +3068,7 @@ pub(super) fn finalize_supervisor_cost(
     if let Some(supervisor_usage) = role_usage.get_mut(&AgentRole::Supervisor) {
         supervisor_usage.cost_usd = None;
         supervisor_usage.unavailable_reason = Some(
-            "supervisor aggregate cost is unavailable because at least one MACO-launched process usage sample is missing, incomplete, or unreliable"
+            "supervisor aggregate cost is unavailable because at least one MARS-launched process usage sample is missing, incomplete, or unreliable"
                 .to_string(),
         );
     }
@@ -3166,7 +3166,7 @@ fn command_report_round_trip_preserves_nested_sandbox_denial_wire_path() {
         .expect("serialize external run fixture");
     run_wire["sandbox_denials"] = serde_json::json!([{
         "boundary": "inner_codex",
-        "policy_id": "maco_external_codex_inner_v1",
+        "policy_id": "mars_external_codex_inner_v1",
         "operation": "write",
         "path": ".agents/docs/policy.md",
         "retryability": "requires_declared_exception",

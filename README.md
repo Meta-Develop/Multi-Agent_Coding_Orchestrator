@@ -1,12 +1,11 @@
 # Multi-Agent Runtime System (MARS)
 
 Rust CLI and runtime foundation for local-first multi-agent work across coding,
-research, documents, and operations. The primary CLI is now `mars`; `maco` remains
-available as a compatibility alias during the transition.
+research, documents, and operations. The CLI is `mars`.
 
 The owned [MARS Workbench source](account-manager/) is included with its
 desktop application and a native core build. Its separate lockfiles and
-[build instructions](account-manager/docs/MACO_SOURCE.md) keep it independent of
+[build instructions](account-manager/docs/MARS_SOURCE.md) keep it independent of
 the orchestrator's Cargo package. Account-backed MARS execution and a shared
 account authority are still being integrated.
 
@@ -34,7 +33,7 @@ reviewable and recoverable:
 
 ### Quickstart: one supervised Codex task on Linux
 
-`maco init`, `maco repo`, `maco llm`, and `maco supervise plan` stay local, including on Windows. `maco supervise run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
+`mars init`, `mars repo`, `mars llm`, and `mars supervise plan` stay local, including on Windows. `mars supervise run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
 
 Operator command sequence for that host, including Codex and Grok: [operator quickstart](docs/OPERATOR_QUICKSTART.md).
 
@@ -47,20 +46,20 @@ That Linux host also needs:
 - an owner-private `/run/user/<uid>` directory (current uid, mode `0700`)
 - root-owned, non-writable, executable `systemd-run`, `systemctl`, `sh`, `env`, `sleep`, `stat`, and `findmnt` at `/usr/bin`, `/bin`, or `/run/current-system/sw/bin`
 - logical `codex` at `/usr/bin/codex`, `/bin/codex`, or `/run/current-system/sw/bin/codex` (root-owned, executable, not group- or world-writable, not a symlink). Catalog preflight runs `codex debug models` with a 30-second limit
-- `MACO_CAM_AUTHORITY_SOCKET` left unset for default CAM discovery
+- `MARS_CAM_AUTHORITY_SOCKET` left unset for default CAM discovery
 
-Without a CAM authority service (both the implicit socket and its `maco` parent absent), MACO uses the local CAM registry selection if one exists; otherwise Codex uses `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (a non-symlink regular file). An installed CAM authority service at `/run/user/<uid>/maco/account-authority.sock` is used and must be healthy; see [packaging](docs/PACKAGING.md).
+Without a CAM authority service (both the implicit socket and its `mars` parent absent), MARS uses the local CAM registry selection if one exists; otherwise Codex uses `$CODEX_HOME/auth.json` or `~/.codex/auth.json` (a non-symlink regular file). An installed CAM authority service at `/run/user/<uid>/mars/account-authority.sock` is used and must be healthy; see [packaging](docs/PACKAGING.md).
 
 Reviewed `machine-global.json` (version 1). The root named by `--machine-global-runtime-root-id` is an existing canonical directory inside `/run/user/<uid>`. `state_root` is a different owner-private `0700` directory and does not overlap that root. The config file is current-user-owned, has one hard link, and is not group- or world-writable.
 
 ```json
 {
   "version": 1,
-  "state_root": "/run/user/1000/maco-task/state",
+  "state_root": "/run/user/1000/mars-task/state",
   "roots": [
     {
       "id": "runtime",
-      "path": "/run/user/1000/maco-task/runtime",
+      "path": "/run/user/1000/mars-task/runtime",
       "protected_paths": [],
       "quarantine_grace_seconds": 86400
     }
@@ -71,53 +70,53 @@ Reviewed `machine-global.json` (version 1). The root named by `--machine-global-
 `1000` is the operator uid. Create both directories before launch. `goal.md` is the goal file read by `--from-goal`.
 
 ```bash
-maco supervise run --runtime codex --repo . --run-id one-task \
+mars supervise run --runtime codex --repo . --run-id one-task \
   --from-goal goal.md --codex-bin codex \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
-maco supervise collect one-task --repo . --json
+mars supervise collect one-task --repo . --json
 ```
 
-The durable report is `.maco/o2/runs/one-task/reports/supervisor-final.json`. `supervise run` exits successfully only when its printed cascade has `follow_up_cascade_success` set to true; otherwise it exits with `supervise run failed`.
+The durable report is `.mars/o2/runs/one-task/reports/supervisor-final.json`. `supervise run` exits successfully only when its printed cascade has `follow_up_cascade_success` set to true; otherwise it exits with `supervise run failed`.
 
 The current implementation covers a local-first command-line slice:
 
-- `maco init` initializes a Git repository.
-- `maco worktree create <agent-id>` derives the capability-bound repository cleanliness input at command start: creation proceeds only when the primary repository is observed clean, and a dirty primary fails with the required remedy.
-- `maco worktree list` lists verified registered agent worktrees. `maco worktree pending` is a strict existing-only authenticated reader: absent state returns an empty list, while transitional or invalid state is refused without creating locks, migrating, scavenging, recovering, or writing.
-- `maco worktree remove <agent-id> --force` performs explicitly authorized cleanup of authenticated managed state; non-force removal is temporarily disabled.
-- `maco worktree gc` removes clean, inactive managed worktrees while retaining branch refs, protects tracked changes and unapproved untracked-only lanes plus active leases/claims, supports an exact repeatable untracked-path allowlist for reviewed full-lane cleanup, offers a liveness-checked target-only mode that retains lanes and branches, removes retained `target/` build artifacts by default, supports dry-run and max-age/max-count/apparent-byte retention filters, reports estimated reclaimable and reclaimed bytes, and routes unregistered leftover directories through recoverable machine-global quarantine.
-- `maco worktree sweep --workspace <path>` discovers both workspace-managed `.maco/worktrees/<repo>` roots and exact repository-local `<repo>/.worktrees` roots, then aggregates the existing per-root GC reports. It is dry-run by default; removal requires `--apply`, an unresolved repository is reported as a typed per-root failure without aborting later roots, and a total discovery miss is reported separately from an inspected root with nothing to reclaim.
+- `mars init` initializes a Git repository.
+- `mars worktree create <agent-id>` derives the capability-bound repository cleanliness input at command start: creation proceeds only when the primary repository is observed clean, and a dirty primary fails with the required remedy.
+- `mars worktree list` lists verified registered agent worktrees. `mars worktree pending` is a strict existing-only authenticated reader: absent state returns an empty list, while transitional or invalid state is refused without creating locks, migrating, scavenging, recovering, or writing.
+- `mars worktree remove <agent-id> --force` performs explicitly authorized cleanup of authenticated managed state; non-force removal is temporarily disabled.
+- `mars worktree gc` removes clean, inactive managed worktrees while retaining branch refs, protects tracked changes and unapproved untracked-only lanes plus active leases/claims, supports an exact repeatable untracked-path allowlist for reviewed full-lane cleanup, offers a liveness-checked target-only mode that retains lanes and branches, removes retained `target/` build artifacts by default, supports dry-run and max-age/max-count/apparent-byte retention filters, reports estimated reclaimable and reclaimed bytes, and routes unregistered leftover directories through recoverable machine-global quarantine.
+- `mars worktree sweep --workspace <path>` discovers both workspace-managed `.mars/worktrees/<repo>` roots and exact repository-local `<repo>/.worktrees` roots, then aggregates the existing per-root GC reports. It is dry-run by default; removal requires `--apply`, an unresolved repository is reported as a typed per-root failure without aborting later roots, and a total discovery miss is reported separately from an inspected root with nothing to reclaim.
 - `SyncCoordinator` provides an in-memory exclusive path-claim layer for local agent coordination.
-- `maco sync claim <agent-id> <path>...` records durable exclusive path claims.
-- `maco sync release <token>` releases one durable claim.
-- `maco sync release-agent <agent-id>` releases all claims for an agent.
-- `maco sync owner <path>` reports the owner of a path, if one exists.
-- `maco sync status` lists active durable claims.
-- Remote GitHub CAS coordination is opt-in: without `maco sync coordination configure`, sync claims stay local-only. `maco sync coordination configure <repo-relative-config>` validates live GitHub repository/issue identity and journal-branch protection, then persists a frozen authenticated selection (not raw operator JSON). `maco sync coordination status` is read-only. `maco sync coordination disable` clears the selection and refuses while local claims, pending coordination operations, or remote active owners/reservations exist. Shared-effect journal reconciliation still requires a separate production verifier; configuring remote mode does not enable it.
-- `maco repo map` prints a read-only repository file map with coarse file
-  categories and Git status while excluding runtime-only `.maco` output and
+- `mars sync claim <agent-id> <path>...` records durable exclusive path claims.
+- `mars sync release <token>` releases one durable claim.
+- `mars sync release-agent <agent-id>` releases all claims for an agent.
+- `mars sync owner <path>` reports the owner of a path, if one exists.
+- `mars sync status` lists active durable claims.
+- Remote GitHub CAS coordination is opt-in: without `mars sync coordination configure`, sync claims stay local-only. `mars sync coordination configure <repo-relative-config>` validates live GitHub repository/issue identity and journal-branch protection, then persists a frozen authenticated selection (not raw operator JSON). `mars sync coordination status` is read-only. `mars sync coordination disable` clears the selection and refuses while local claims, pending coordination operations, or remote active owners/reservations exist. Shared-effect journal reconciliation still requires a separate production verifier; configuring remote mode does not enable it.
+- `mars repo map` prints a read-only repository file map with coarse file
+  categories and Git status while excluding runtime-only `.mars` output and
   local `.agents/temp`, `.agents/storage`, and `.agents/live` coordination data.
-- `maco repo map --semantic` builds a parser-backed Rust semantic map for modules, symbols, impls, imports, public re-exports, module declarations, import dependencies, and parse errors.
-- `maco repo map --allow-incomplete` (not with `--semantic`) still prints the
+- `mars repo map --semantic` builds a parser-backed Rust semantic map for modules, symbols, impls, imports, public re-exports, module declarations, import dependencies, and parse errors.
+- `mars repo map --allow-incomplete` (not with `--semantic`) still prints the
   map when an ordinary repository directory cannot be opened or listed because
   of a permission error: the directory itself is listed, its contents are
   omitted, and the result reports `complete: false` with one
   `permission_denied` warning per unreadable directory. The default map and
   every cleanliness, containment and admission check stay strict.
-- `maco repo query symbol <name>` and `maco repo query path <path>` search the semantic Rust map.
-- `maco repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed Rust paths.
-- `maco coord preview/claim/status/release/release-agent` provides standalone
+- `mars repo query symbol <name>` and `mars repo query path <path>` search the semantic Rust map.
+- `mars repo query risk --path <path> --json` reports touched symbols, dependency impacts, and impacted files for changed Rust paths.
+- `mars coord preview/claim/status/release/release-agent` provides standalone
   repo-local semantic intent coordination for paths, modules, and symbols
   without automatic task planning.
-- `maco orchestrate validate <plan-file>` validates a local JSON orchestration plan.
-- `maco orchestrate run <plan-file>` runs a local JSON orchestration plan. Verified assignment creation derives the capability-bound repository cleanliness input before creating managed worktrees; a dirty primary repository fails with the required remedy.
-- `maco orchestrate resume <checkpoint-file>` authenticates the repository-bound v3 journal, validates repository HEAD, plan snapshot, worktree metadata, path boundaries, and claims, then reruns validation/capture for completed commands without rerunning those commands.
-- `maco worktree diff` collects a registered agent worktree diff and uses active sync claims when `--claim` is omitted.
-- `maco orchestrate collect` reads a prior JSON run summary and builds merge candidates with validation reports from agent summaries.
-- `maco merge preview --json` captures the review artifact required before
+- `mars orchestrate validate <plan-file>` validates a local JSON orchestration plan.
+- `mars orchestrate run <plan-file>` runs a local JSON orchestration plan. Verified assignment creation derives the capability-bound repository cleanliness input before creating managed worktrees; a dirty primary repository fails with the required remedy.
+- `mars orchestrate resume <checkpoint-file>` authenticates the repository-bound v3 journal, validates repository HEAD, plan snapshot, worktree metadata, path boundaries, and claims, then reruns validation/capture for completed commands without rerunning those commands.
+- `mars worktree diff` collects a registered agent worktree diff and uses active sync claims when `--claim` is omitted.
+- `mars orchestrate collect` reads a prior JSON run summary and builds merge candidates with validation reports from agent summaries.
+- `mars merge preview --json` captures the review artifact required before
   primary-worktree integration. After that complete preview receives authority
-  review, `maco merge apply` accepts either the unchanged full preview JSON or an
+  review, `mars merge apply` accepts either the unchanged full preview JSON or an
   extracted one-field `freshness_watermark` JSON object through
   `--reviewed-watermark`; it otherwise refuses before primary mutation. Both
   commands retain the dirty-primary,
@@ -128,30 +127,30 @@ The current implementation covers a local-first command-line slice:
   `--require-validation` accepts passed reports only when their envelope contains
   the exact current `candidate.validation_binding` (or a passed
   `merge apply --validation-command`).
-- After the required preview review, `maco merge apply` with
+- After the required preview review, `mars merge apply` with
   `--validation-command <command>` and
   `--reviewed-watermark <unchanged-preview.json>` validates a temporary merged
   candidate before mutating the primary worktree. A command failure or a
   recursive candidate-state change, including an initialized or uninitialized
   submodule change, blocks the apply and leaves the primary worktree unchanged.
-- `maco pr preview` checks whether an agent worktree or `--from-branch` task branch is ready to publish without contacting a forge.
-- `maco pr publish --forge fake|github` turns a safe agent worktree result into a local agent-worktree commit when validation is not required, or publishes a committed `--from-branch` task branch through the same gates. `--squash-onto <base>` builds a deterministic import commit on a disjoint base lineage, and `--exclude <path>` refuses referenced-but-missing exclusions. Publication re-previews the exact candidate before either emitting a deterministic fake PR URL or, with explicit `--forge github`, publishing an OID-bound remote ref and verifying the resulting GitHub receipt. A durable transaction journal reconciles a lost push or `gh` response when the same command is rerun. With `--require-validation`, publication is a two-stage workflow: commit or preview first, validate that exact binding, then publish with the bound envelope.
-- `maco issue preview` redacts issue bodies without creating anything.
-- `maco issue create --forge fake|github` creates a deterministic fake issue URL locally or, with explicit `--forge github`, shells out to `gh issue create`.
-- `maco supervise feedback --run-id <ID> --forge fake|github` files a redacted defect issue when a finished supervise run did not succeed. A succeeded run is a no-op. `--dry-run` prints the redacted title, body, and fingerprint without contacting a forge. `--forge fake` reads `.maco/feedback/fake-open-issues.json` when that file is present.
-- `maco live status`, `maco live validate`, `maco live apply`,
-  `maco live heartbeat`, `maco live release`, and `maco live override-release`
+- `mars pr preview` checks whether an agent worktree or `--from-branch` task branch is ready to publish without contacting a forge.
+- `mars pr publish --forge fake|github` turns a safe agent worktree result into a local agent-worktree commit when validation is not required, or publishes a committed `--from-branch` task branch through the same gates. `--squash-onto <base>` builds a deterministic import commit on a disjoint base lineage, and `--exclude <path>` refuses referenced-but-missing exclusions. Publication re-previews the exact candidate before either emitting a deterministic fake PR URL or, with explicit `--forge github`, publishing an OID-bound remote ref and verifying the resulting GitHub receipt. A durable transaction journal reconciles a lost push or `gh` response when the same command is rerun. With `--require-validation`, publication is a two-stage workflow: commit or preview first, validate that exact binding, then publish with the bound envelope.
+- `mars issue preview` redacts issue bodies without creating anything.
+- `mars issue create --forge fake|github` creates a deterministic fake issue URL locally or, with explicit `--forge github`, shells out to `gh issue create`.
+- `mars supervise feedback --run-id <ID> --forge fake|github` files a redacted defect issue when a finished supervise run did not succeed. A succeeded run is a no-op. `--dry-run` prints the redacted title, body, and fingerprint without contacting a forge. `--forge fake` reads `.mars/feedback/fake-open-issues.json` when that file is present.
+- `mars live status`, `mars live validate`, `mars live apply`,
+  `mars live heartbeat`, `mars live release`, and `mars live override-release`
   expose and safely mutate repo-local Markdown claim liveness for active,
   blocked, ready-for-review, handoff, and done work.
-- `maco llm providers` and `maco llm prompt-preview` expose the provider-neutral prompt boundary without network calls.
+- `mars llm providers` and `mars llm prompt-preview` expose the provider-neutral prompt boundary without network calls.
 
-- `maco agent run` executes one agent assignment in an isolated managed worktree. Verified assignment creation derives the capability-bound repository cleanliness input before creating the worktree; a dirty primary repository fails with the required remedy.
-- `maco supervise plan <task-or-plan-file>` normalizes the existing plain-text
-  task or JSON plan form, while `maco supervise plan --from-goal <file>`
+- `mars agent run` executes one agent assignment in an isolated managed worktree. Verified assignment creation derives the capability-bound repository cleanliness input before creating the worktree; a dirty primary repository fails with the required remedy.
+- `mars supervise plan <task-or-plan-file>` normalizes the existing plain-text
+  task or JSON plan form, while `mars supervise plan --from-goal <file>`
   explicitly decomposes a high-level goal/spec into a validated full supervisor
   plan.
-- `maco supervise run <task-or-plan-file>` and
-  `maco supervise run --from-goal <file>` accept the same mutually exclusive
+- `mars supervise run <task-or-plan-file>` and
+  `mars supervise run --from-goal <file>` accept the same mutually exclusive
   positional-plan or high-level-goal inputs as `supervise plan`, then execute
   the resulting validated plan through the live supervisor gates. Optional
   `--role-category` stamps every assignment (and nested worker assignment) as
@@ -159,7 +158,7 @@ The current implementation covers a local-first command-line slice:
   derived from the plan role. Resume of an existing run refuses a new
   `--role-category`. A loadable plan sniffs `assignment.runtime` and otherwise
   defaults to Codex; `--from-goal`, `--literal-goal`, missing, and unparsable
-  plans require explicit `--runtime`. Bare `maco <instruction>` injects
+  plans require explicit `--runtime`. Bare `mars <instruction>` injects
   `--runtime codex`. Normalized planning-phase Codex
   children receive a read-only workspace and read-only access to their own Git
   worktree metadata in both the outer systemd containment and inner Codex
@@ -174,7 +173,7 @@ The current implementation covers a local-first command-line slice:
   further delegation; reported or observed changes are rejected. Other runtimes
   and primary-worktree execution are refused. Codex Researcher command arrays contain
   one string: the exact command submitted to the tool, including its whitespace and
-  quoting, without the host-added shell wrapper. MACO decodes one literal
+  quoting, without the host-added shell wrapper. MARS decodes one literal
   `/bin/bash -lc` or `/bin/bash -c` wrapper from each correlated native execution;
   unknown wrappers fail closed. Every claim must match a distinct completed execution
   with the same inner command, cwd, status and exit code; every execution must be claimed.
@@ -219,7 +218,7 @@ The current implementation covers a local-first command-line slice:
   sessions receive only the auditor contract. The in-process Fake runtime executes the same depth, claim,
   journal, review-lens, economics, KPI, and final primary-integrity gates
   without launching an external executable; its successful output is always
-  non-publishable. `maco supervise plan/status/collect` remain available. The
+  non-publishable. `mars supervise plan/status/collect` remain available. The
   supervisor scheduler launches opt-in O1 child orchestrators through the
   Codex CLI in isolated child worktrees under an O2 supervisor, with
   conservative network-bound fan-out as the default. Admission composes that
@@ -232,109 +231,109 @@ The current implementation covers a local-first command-line slice:
   active assignments without weakening the resource or claim gates. Each child
   is instructed to read `AGENTS.md` and project-local `.agents` guidance before
   acting, never launch terminal worker or researcher assignments itself
-  (only MACO launches authored Workers, on its managed parent route),
+  (only MARS launches authored Workers, on its managed parent route),
   preserve the O1/O2 subprocess
-  launch boundary of the outer verified MACO sandbox with verified systemd
-  cgroup ownership evidence plus the fixed `maco_external_codex` inner
+  launch boundary of the outer verified MARS sandbox with verified systemd
+  cgroup ownership evidence plus the fixed `mars_external_codex` inner
   permission profile, enable goals and multi-agent support only for the
-  supervisor role, leave O1/O2 hierarchy and enforced audit gates to MACO/Codex
+  supervisor role, leave O1/O2 hierarchy and enforced audit gates to MARS/Codex
   CLI subprocess workflows, report peer-O2 escalation candidates instead of
   taking them over, and preserve structured reporting without applying worker
   changes to the primary worktree automatically.
-- `maco supervise status` reports durable supervisor run artifact state without
+- `mars supervise status` reports durable supervisor run artifact state without
   launching workers or applying changes.
-- `maco supervise collect` emits the versioned lifecycle-aware
+- `mars supervise collect` emits the versioned lifecycle-aware
   `supervisor_collect_report` contract and preserves the same
   no-automatic-primary-apply boundary. Finalized output flattens the complete
   supervisor-final fields for compatibility; active, resumable, uncertain,
   interrupted, and inconsistent-finalized snapshots explicitly advertise
   `final_report_available: false` and use
   `<unavailable-until-finalized>` instead of an empty or invented plan path.
-- `maco supervise artifacts list/latest/prune` inspects or prunes durable
+- `mars supervise artifacts list/latest/prune` inspects or prunes durable
   supervisor run artifacts.
-- `maco consult ask` asks a terminal read-only cross-runtime consultant for
+- `mars consult ask` asks a terminal read-only cross-runtime consultant for
   advisory help, using deterministic fake mode by default or an explicit
   Codex/Claude-compatible executable when selected. Consultant runs write local
-  artifacts under `.maco/consult/runs/<run-id>/`: parent-owned files live in
+  artifacts under `.mars/consult/runs/<run-id>/`: parent-owned files live in
   `trusted/`, while a real external result is isolated under `incoming/`.
-- `maco consult artifacts list/latest/prune` inspects or prunes durable
+- `mars consult artifacts list/latest/prune` inspects or prunes durable
   consultant run artifacts.
 - User-directed / out-of-band O2 roots may write durable run state under
-  `.maco/o2-autopilot/runs/<run-id>/` (`STATE.tsv`, `HEARTBEAT.tsv`,
+  `.mars/o2-autopilot/runs/<run-id>/` (`STATE.tsv`, `HEARTBEAT.tsv`,
   `NEXT_O2_TASKS.tsv`, event streams, and `SUMMARY.md`). The root O2 is
   out-of-band and is not counted against autonomous depth. That path is a
   run store, not a shipped launcher; in-repo agents must not add
   `.agents/scripts/o2-autopilot`.
-- `maco <instruction>` is the live local-first entrypoint: a bare instruction
+- `mars <instruction>` is the live local-first entrypoint: a bare instruction
   routes into supervised goal/spec (`supervise run --literal-goal`). Use
-  `maco -- <instruction>` when its first word matches a subcommand or starts
-  with `-`; for example, `maco -- review the parser`. Literal routing starts
+  `mars -- <instruction>` when its first word matches a subcommand or starts
+  with `-`; for example, `mars -- review the parser`. Literal routing starts
   a live supervised run with normal account, model, and admission requirements.
   Explicit subcommands and top-level options keep their normal meaning. Use
-  `maco supervise plan/run/status/collect` for authored plans or `--from-goal`
-  files, and `maco inbox scan/run/status/collect/watch` for the fake-first
+  `mars supervise plan/run/status/collect` for authored plans or `--from-goal`
+  files, and `mars inbox scan/run/status/collect/watch` for the fake-first
   reaction loop. Inbox still uses the autopilot library path; it does not
   restore the retired CLI.
-- `maco autopilot plan` and `maco autopilot run` are retired and fail closed
-  with `autopilot plan/run is retired; use literal instruction routing: maco
+- `mars autopilot plan` and `mars autopilot run` are retired and fail closed
+  with `autopilot plan/run is retired; use literal instruction routing: mars
 <instruction>`. Remaining query and artifact commands are
-  `maco autopilot status/collect` and
-  `maco autopilot artifacts list/latest/prune`. Historical reports remain
-  under `.maco/autopilot/runs/<run-id>/`. Autopilot never publishes, merges,
+  `mars autopilot status/collect` and
+  `mars autopilot artifacts list/latest/prune`. Historical reports remain
+  under `.mars/autopilot/runs/<run-id>/`. Autopilot never publishes, merges,
   or applies a result to the primary worktree.
-- `maco artifacts prune --family <family>` applies one retention policy to any
+- `mars artifacts prune --family <family>` applies one retention policy to any
   authenticated run store, the external O2 driver store, legacy workspace
-  inbox runs, or direct `.maco/program-*` logs. Policies can combine count,
+  inbox runs, or direct `.mars/program-*` logs. Policies can combine count,
   age, and apparent-byte ceilings and always report byte totals.
-- `maco review pr <number|url>` emits an independent fake structured review
+- `mars review pr <number|url>` emits an independent fake structured review
   report by default, with `ci_reaction_supported=false`.
-- `maco inbox scan/run/status/collect/watch` provides a fake-first reaction
+- `mars inbox scan/run/status/collect/watch` provides a fake-first reaction
   loop for issue intake, pull request review feedback, and failing CI checks,
   converting safe inbox items into Autopilot repair plans without network access
   or automatic merge by default. `inbox run` accepts optional rolling-quota
   ceilings `--max-rolling-tokens`, `--max-rolling-cost-usd`, and
   `--rolling-window-seconds`.
-- `maco inbox intake --pr <positive-u64>` invokes the authenticated production
+- `mars inbox intake --pr <positive-u64>` invokes the authenticated production
   producer for one exact provider-observed GitHub pull request. The command
   accepts only the PR number, repository path, optional Codex executable, and
   the conventional JSON-output flag; provider and trust evidence are resolved
   internally.
-- `maco inbox workspace scan/run/watch` supervises the same inbox loop across
+- `mars inbox workspace scan/run/watch` supervises the same inbox loop across
   a workspace JSON of repositories. `scan` reports per-repository intake
   without launching Autopilot; `run` and `watch` execute the same per-repository
-  inbox path used by `maco inbox run`.
-- `maco inbox artifacts list/latest/prune` inspects or prunes durable inbox run
+  inbox path used by `mars inbox run`.
+- `mars inbox artifacts list/latest/prune` inspects or prunes durable inbox run
   artifacts.
-- Bounded GitHub PR repair under operator review policy is two-phase: `maco inbox
+- Bounded GitHub PR repair under operator review policy is two-phase: `mars inbox
 run` may finish with `awaiting_original_pr_update_grant` after autopilot
   produces a validated candidate **C**, an independent per-feedback disposition
   audit, and durable pending repair artifacts. It does not update the original
   PR or imply feedback is addressed. Phase two is explicit:
-  `maco inbox resume-repair --run-id <id> --item-index <n> --grant <file>` loads
-  the authenticated pending bundle, applies `maco pr update-existing` with the
+  `mars inbox resume-repair --run-id <id> --item-index <n> --grant <file>` loads
+  the authenticated pending bundle, applies `mars pr update-existing` with the
   operator grant, observes head **C** on the provider, and advances the
   review-state journal.
-- `maco evaluation run` generates deterministic fake model-mix fixture results
-  from a versioned manifest and digest-bound plan. `maco evaluation experiment`
+- `mars evaluation run` generates deterministic fake model-mix fixture results
+  from a versioned manifest and digest-bound plan. `mars evaluation experiment`
   runs the same goal/spec under multiple profiles through isolated Fake
-  supervise. `maco evaluation rescore` re-scores a stored results document
+  supervise. `mars evaluation rescore` re-scores a stored results document
   under a named objective profile without overwriting the stored file. Real
   providers remain refused.
-- `maco eval-harness run` completes a declared role mix through the local fake
+- `mars eval-harness run` completes a declared role mix through the local fake
   provider. Version 2 manifests are routed to the Issue #26 v2 operator path;
-  `maco eval-harness run-v2` always parses that version-2 manifest schema, and
+  `mars eval-harness run-v2` always parses that version-2 manifest schema, and
   the current version-2 run path emits result/schema v3. Result/schema v1 and
   v2 remain historical; v3 was necessary because fully closing the permissive
   v2 schema would be breaking. Real network providers are refused; current v3
   output is not production-eligible.
-- `maco optimizer library|preference|replay` inspects the starter policy
+- `mars optimizer library|preference|replay` inspects the starter policy
   library, operator preference profiles, and stored decision replay snapshots.
   It does not launch supervise or change production model defaults.
-- `maco scope serve` is a localhost-only observability backend. `maco scope
+- `mars scope serve` is a localhost-only observability backend. `mars scope
 event` appends one disclosure-safe external orchestration event. Neither
   command launches supervise or mutates source trees.
-- `maco agents list` inspects live MACO-launched agent process records.
-  `maco agents stop` stops one unambiguous process or every process in one
+- `mars agents list` inspects live MARS-launched agent process records.
+  `mars agents stop` stops one unambiguous process or every process in one
   explicitly selected run.
 
 ## Live assignment steering
@@ -365,9 +364,9 @@ Unix millisecond timestamp plus the requested timeout, at most 300,000 milliseco
 Examples:
 
 ```bash
-maco steer submit steer-request.json --repo .
-maco steer evidence run-supervise-001 --repo . --json
-maco steer sweep run-supervise-001 --repo .
+mars steer submit steer-request.json --repo .
+mars steer evidence run-supervise-001 --repo . --json
+mars steer sweep run-supervise-001 --repo .
 ```
 
 **Delivered** means the action was authenticated and queued. For Grok ACP corrective
@@ -407,9 +406,9 @@ tracks provider-specific work.
 
 ### Runtime foundations and limitations
 
-The current capabilities are listed above. `maco agent run` remains a local
+The current capabilities are listed above. `mars agent run` remains a local
 `fake`-only runner in an isolated managed worktree; real CLI runtimes use
-`maco supervise run` under the documented host-capability and role gates.
+`mars supervise run` under the documented host-capability and role gates.
 Applying collected patches still requires an authorized review of the exact
 merge preview.
 
@@ -426,7 +425,7 @@ uses local `git` and `gh`. Push, PR creation, and receipt verification are not
 globally atomic; durable receipts support detection and retry reconciliation.
 Issue triage metadata remains minimal.
 
-`maco autopilot plan/run` are retired; status, collection, and artifact commands
+`mars autopilot plan/run` are retired; status, collection, and artifact commands
 remain for historical reports. Inbox defaults to fake intake, with GitHub
 scanning explicitly selected, and still dispatches work through the Autopilot
 library. That supervise-backed path does not apply results to primary, publish,
@@ -445,8 +444,8 @@ retirement tombstone that makes legacy version-2 writers fail closed.
 
 ### Authenticated state migration and foundations
 
-`maco state migrate --repo . --json` is a non-mutating dry-run for legacy
-`maco/state` data. `maco state migrate --repo . --apply --json` is the explicit
+`mars state migrate --repo . --json` is a non-mutating dry-run for legacy
+`maco/state` data. `mars state migrate --repo . --apply --json` is the explicit
 offline apply path. Migration refuses active known kernel locks, unexpected
 entries, links, non-owner files, oversized state, malformed JSON, or invalid
 legacy checksums before changing anything. Apply holds all legacy consumer
@@ -458,11 +457,11 @@ and manifest publication forward-recoverable; ordinary pre-publication errors
 restore original modes, and successful apply writes an idempotent audit
 receipt.
 
-Checksum-less version-1 `claims.json` has no cryptographic provenance that MACO
+Checksum-less version-1 `claims.json` has no cryptographic provenance that MARS
 can verify. Recover it only after taking the repository offline and independently
 verifying both the file's origin and its exact bytes. The digest pins the
 operator-reviewed bytes; it does not authenticate who created them or make
-untrusted claims trustworthy. MACO still validates the strict claims-v1
+untrusted claims trustworthy. MARS still validates the strict claims-v1
 structure and repository-relative paths, rejects a digest mismatch, and records
 the operator-attested unauthenticated-import provenance in the signed migration
 manifest.
@@ -473,7 +472,7 @@ Use the [full offline recovery procedure](docs/STATE_RECOVERY.md#offline-recover
 only when the reviewed current development binary reports an authenticated
 claims physical journal not anchored by any signed logical state and the
 legacy `claims.json` is checksum-less version-1 state independently reviewed
-by the operator. Every MACO writer must remain stopped and unable to restart
+by the operator. Every MARS writer must remain stopped and unable to restart
 throughout recovery. Other inventory, authentication, rollback, or incomplete
 initialization errors are outside this procedure.
 
@@ -510,7 +509,7 @@ and retained physical journals; the external-effect namespace permits 4,096
 logical source-action stores within its larger finite root budget. Capacity is
 checked before a new logical store or rollover candidate is created. Reaching a
 quota fails closed and requires operator archival or other explicit manual
-intervention; MACO does not auto-delete exactly-once receipts or retry the
+intervention; MARS does not auto-delete exactly-once receipts or retry the
 external effect to recover capacity.
 Managed-worktree snapshots retain only active incarnations. Retired nonce lease
 files are queued with signed inode identities and scavenged only after an
@@ -544,18 +543,18 @@ intent from being claimed, while advisory conflicts can warn about likely
 overlap without reserving files. MVP semantic analysis is Rust-only.
 
 ```bash
-maco coord preview agent-a --path src/lib.rs --symbol WorktreeManager --repo . --json
-maco coord claim agent-a --path src/lib.rs --module crate::worktree --repo . --json
-maco coord status --repo . --json
-maco coord release <token> --repo . --json
-maco coord release-agent agent-a --repo . --json
+mars coord preview agent-a --path src/lib.rs --symbol WorktreeManager --repo . --json
+mars coord claim agent-a --path src/lib.rs --module crate::worktree --repo . --json
+mars coord status --repo . --json
+mars coord release <token> --repo . --json
+mars coord release-agent agent-a --repo . --json
 ```
 
 Orchestration opts in with `--semantic-coordination off|warn|block`; the
 default is `off`.
 
 Orchestration commands, validation commands, and opt-in provider-proposed shell
-commands are trusted local shell commands. `maco` isolates work with Git
+commands are trusted local shell commands. `mars` isolates work with Git
 worktrees and path-claim checks, but it is not an OS or filesystem sandbox.
 Path claims enforce Git-visible repository changes; they do not prevent a
 trusted command from reading or writing arbitrary local filesystem paths.
@@ -571,9 +570,9 @@ claim scope, but neither is read as prompt content.
 
 ## Machine-global claims and recoverable retention
 
-`maco machine-global` coordinates paths outside Git repositories without making
+`mars machine-global` coordinates paths outside Git repositories without making
 arbitrary absolute paths claimable. Every invocation requires an explicit
-`--config` file; MACO never infers a root from `HOME`, repository location,
+`--config` file; MARS never infers a root from `HOME`, repository location,
 pathname spelling, or process environment. The config file is bounded, strict
 version-1 JSON opened without following links in any path component. Its own
 path, `state_root`, and every declared root must be existing, exact canonical
@@ -592,11 +591,11 @@ crosses away from its declared root's mount is refused.
 ```json
 {
   "version": 1,
-  "state_root": "/srv/maco-machine-global-state",
+  "state_root": "/srv/mars-machine-global-state",
   "roots": [
     {
       "id": "runtime-sessions",
-      "path": "/run/user/1000/maco/runtime-sessions",
+      "path": "/run/user/1000/mars/runtime-sessions",
       "protected_paths": [
         {
           "coordinate": {
@@ -624,25 +623,25 @@ denied `--json` command emits the typed `GateDenial` object on standard output
 and exits unsuccessfully.
 
 ```bash
-maco machine-global claim repair-agent \
+mars machine-global claim repair-agent \
   --root-id runtime-sessions \
   --path active/session-42 \
   --correlation repair-42 \
-  --config /etc/maco/machine-global.json \
+  --config /etc/mars/machine-global.json \
   --json
 
-maco machine-global owner \
+mars machine-global owner \
   --root-id runtime-sessions \
   --path active/session-42/cache \
-  --config /etc/maco/machine-global.json \
+  --config /etc/mars/machine-global.json \
   --json
 
-maco machine-global status \
-  --config /etc/maco/machine-global.json \
+mars machine-global status \
+  --config /etc/mars/machine-global.json \
   --json
 
-maco machine-global release repair-agent <claim-token> \
-  --config /etc/maco/machine-global.json \
+mars machine-global release repair-agent <claim-token> \
+  --config /etc/mars/machine-global.json \
   --json
 ```
 
@@ -660,31 +659,31 @@ hidden quarantine sibling against active claims, configured protected paths,
 and other active retention reservations before the first rename. Current
 retention targets are existing directories on Linux. Each accepted target is
 atomically renamed beside its original pathname to a hidden
-`.maco-quarantine-v1-*` sibling, which keeps the move on the same filesystem.
+`.mars-quarantine-v1-*` sibling, which keeps the move on the same filesystem.
 The returned operation records the root-relative source, hidden sibling name,
-deterministic `.maco-delete-v2-*` purge-cleanup sibling, inode identity,
+deterministic `.mars-delete-v2-*` purge-cleanup sibling, inode identity,
 quarantine time, purge deadline, and a random operation token. The source,
 quarantine, and cleanup coordinates are all reserved and preflighted. Status
 reports omit the token.
 
 ```bash
-maco machine-global retention quarantine cleanup-agent \
+mars machine-global retention quarantine cleanup-agent \
   --root-id runtime-sessions \
   --path expired/session-17 \
   --path expired/session-18 \
   --correlation retention-2026-07-30 \
-  --config /etc/maco/machine-global.json \
+  --config /etc/mars/machine-global.json \
   --json
 
-maco machine-global retention restore cleanup-agent <operation-id> \
+mars machine-global retention restore cleanup-agent <operation-id> \
   --correlation restore-session-17 \
-  --config /etc/maco/machine-global.json \
+  --config /etc/mars/machine-global.json \
   --json
 
-maco machine-global retention purge cleanup-agent <operation-id> \
+mars machine-global retention purge cleanup-agent <operation-id> \
   --token <operation-token> \
   --correlation purge-session-17 \
-  --config /etc/maco/machine-global.json \
+  --config /etc/mars/machine-global.json \
   --json
 ```
 
@@ -692,7 +691,7 @@ Restore uses an atomic no-replace rename and refuses an occupied or rebound
 original path. Restore intentionally requires the recorded owner but not the
 purge bearer token, so an operator can recover after a crash that occurred
 before the token was returned; the full live-claim and protected-path preflight
-still applies. Purge requires the operation owner and bearer token, uses MACO's
+still applies. Purge requires the operation owner and bearer token, uses MARS's
 trusted system clock, refuses before the configured positive grace period, and
 reruns the complete claim/protected-path preflight before permanent removal.
 Purge completes a mount-confined link/special-file audit while the tree still
@@ -701,7 +700,7 @@ cleanup sibling, repeats the identity- and mount-confined audit, and only then
 deletes the verified tree. Resuming an already-renamed cleanup residue starts
 with the same audit at that cleanup name. If a quarantine or cleanup pathname
 is unavailable, collides, cannot be renamed, is full, or cannot be safely
-inspected, the operation fails closed. MACO never falls back to direct deletion
+inspected, the operation fails closed. MARS never falls back to direct deletion
 or a cross-filesystem copy. A multi-target I/O failure can leave an explicitly
 recorded partially quarantined operation. Quarantine does not resume such an
 operation: restore it to a consistent source layout, then start a fresh
@@ -714,7 +713,7 @@ the caller opens the same reviewed configuration and state root, declares the ta
 under the correct root ID, and performs the mutation through the gate. This is not
 syscall interposition and is not a host-wide guarantee: a hand-run shell command, a
 directly launched agent, or an arbitrary child process can still modify or delete data
-without consulting MACO.
+without consulting MARS.
 
 `merge arbitrate` requires `--machine-global-config` and
 `--machine-global-runtime-root-id`. Its external-agent output staging cleanup is routed
@@ -761,15 +760,15 @@ The current cleanup/retention audit is:
 
 | Path                                                                                                                                                            | Gate status                              | Reason and attribution boundary                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Unregistered direct-child directories found by `worktree gc`                                                                                                    | Routed                                   | These may be nonempty arbitrary external directories and therefore match the destructive incident shape; treating routing as optional would be unjustified. GC requires an explicit reviewed binding when such targets exist, preflights the complete orphan set, quarantines allowed targets, and reports a typed denial plus logical actor `maco-worktree-gc` when refused.                                                                                                                                                                                                                                                                                                                                                                                              |
-| Pre-worktree final reservation and staging setup rollback/recovery/finalization                                                                                 | Known transactional bypass, attributed   | These paths exist before the child is a repository worktree, but they are not adopted retention targets: MACO creates the exclusive reservation and authenticated create intent, binds the exact inode, removes only a still-empty reservation/staging root, and preserves changed, nonempty, or unbound paths for manual recovery. Final replacement accepts only the verified clean staged worktree. Routing these transaction-internal names into retention quarantine would break the idempotent create protocol rather than protect pre-existing data. While retained, the authenticated operation records agent, phase, root/path identity, and branch; each direct mutation also emits its fixed operation label with `process_attribution=not_process_observable`. |
+| Unregistered direct-child directories found by `worktree gc`                                                                                                    | Routed                                   | These may be nonempty arbitrary external directories and therefore match the destructive incident shape; treating routing as optional would be unjustified. GC requires an explicit reviewed binding when such targets exist, preflights the complete orphan set, quarantines allowed targets, and reports a typed denial plus logical actor `mars-worktree-gc` when refused.                                                                                                                                                                                                                                                                                                                                                                                              |
+| Pre-worktree final reservation and staging setup rollback/recovery/finalization                                                                                 | Known transactional bypass, attributed   | These paths exist before the child is a repository worktree, but they are not adopted retention targets: MARS creates the exclusive reservation and authenticated create intent, binds the exact inode, removes only a still-empty reservation/staging root, and preserves changed, nonempty, or unbound paths for manual recovery. Final replacement accepts only the verified clean staged worktree. Routing these transaction-internal names into retention quarantine would break the idempotent create protocol rather than protect pre-existing data. While retained, the authenticated operation records agent, phase, root/path identity, and branch; each direct mutation also emits its fixed operation label with `process_attribution=not_process_observable`. |
 | Machine-global state-root lock/state/temp maintenance                                                                                                           | Known infrastructure bypass              | The state root is deliberately disjoint from declared data roots: the gate must lock and replace its own bounded authenticated state before it can evaluate a claim, so recursively gating that state is ill-founded. State writes and temp cleanup are identity-bound, bounded, and lock-fenced. The fixed private state root and filenames identify the machine-global subsystem, but successful bootstrap/temp cleanup is not durably process-observable. Retention purge is not included in this bypass: it rechecks the gate and retains its owner, operation ID, coordinates, identities, and final `purged` phase.                                                                                                                                                  |
 | External-agent output staging used by `merge arbitrate` or `supervise run`                                                                                      | Routed                                   | Creation resolves the explicitly declared root ID first and places the private staging directory beneath that exact reviewed machine-global runtime root. Cleanup revalidates the same directory/root binding. Supervise applies the binding to child-orchestrator and parent review-lens auditor launches; review-lens temporary Git workspaces therefore reach this same runtime-staging cleanup path. Refusals use `GateDenial`; allowed operations use the existing retention record.                                                                                                                                                                                                                                                                                  |
-| Parent review-lens isolated Git workspaces under `/tmp/maco-review-lens-*`                                                                                      | Known process-owned ephemeral bypass     | `tempfile` creates an unpredictable, exclusively owned directory for one lens; no operator, sibling agent, or caller supplies or adopts its path. `TempDir::drop` recursively removes that leaf, so this is a distinct deletion from the routed `/run/user/<uid>` output staging. Its hazard is materially weaker than shared staging, while routing it through the runtime-root binding would misrepresent an independently created `/tmp` leaf as part of that reviewed root. The supervisor run and lens identity provide logical context while their artifacts remain, but successful `Drop` cleanup is not durably process-observable. Any change that accepts a caller path or permits adoption must route the cleanup instead of relying on this exception.         |
-| External-agent output staging used without a machine-global binding by other entrypoints                                                                        | Known bypass, attributed                 | `supervise run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=maco-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation.                                                                                                                                                                                                                                                                                                      |
-| External-agent staging setup rollback                                                                                                                           | Known empty-directory bypass, attributed | If exclusive output reservation fails, setup emits `actor=maco-external-agent`, `operation=delete_empty_output_staging_setup_rollback`, and `process_attribution=not_process_observable` before removing only the newly created, still-empty staging directory. No external data was accepted into that directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Bounded worktree-status crash scavenging under `/tmp/maco-worktree-status-<uid>`                                                                                | Known bypass                             | It removes only identity-bound, bounded files from MACO's per-user status root, but no reviewed root configuration is available at that call site. The call site and per-user root identify the subsystem; the deleting process is not durably observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Merge private-runtime orphan scavenging and close cleanup under `/run/user/<uid>` or `/tmp/maco-runtime-<uid>`                                                  | Known bypass                             | Runtime teardown and orphan recovery must also work before a repository/configuration is available. Owner records carry PID, process start time, boot ID, and runtime kind while present, but successful deletion removes those records; this is not durable deletion attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Parent review-lens isolated Git workspaces under `/tmp/mars-review-lens-*`                                                                                      | Known process-owned ephemeral bypass     | `tempfile` creates an unpredictable, exclusively owned directory for one lens; no operator, sibling agent, or caller supplies or adopts its path. `TempDir::drop` recursively removes that leaf, so this is a distinct deletion from the routed `/run/user/<uid>` output staging. Its hazard is materially weaker than shared staging, while routing it through the runtime-root binding would misrepresent an independently created `/tmp` leaf as part of that reviewed root. The supervisor run and lens identity provide logical context while their artifacts remain, but successful `Drop` cleanup is not durably process-observable. Any change that accepts a caller path or permits adoption must route the cleanup instead of relying on this exception.         |
+| External-agent output staging used without a machine-global binding by other entrypoints                                                                        | Known bypass, attributed                 | `supervise run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=mars-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation.                                                                                                                                                                                                                                                                                                      |
+| External-agent staging setup rollback                                                                                                                           | Known empty-directory bypass, attributed | If exclusive output reservation fails, setup emits `actor=mars-external-agent`, `operation=delete_empty_output_staging_setup_rollback`, and `process_attribution=not_process_observable` before removing only the newly created, still-empty staging directory. No external data was accepted into that directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Bounded worktree-status crash scavenging under `/tmp/mars-worktree-status-<uid>`                                                                                | Known bypass                             | It removes only identity-bound, bounded files from MARS's per-user status root, but no reviewed root configuration is available at that call site. The call site and per-user root identify the subsystem; the deleting process is not durably observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Merge private-runtime orphan scavenging and close cleanup under `/run/user/<uid>` or `/tmp/mars-runtime-<uid>`                                                  | Known bypass                             | Runtime teardown and orphan recovery must also work before a repository/configuration is available. Owner records carry PID, process start time, boot ID, and runtime kind while present, but successful deletion removes those records; this is not durable deletion attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Orchestrator cleanup of user-selected `--patch-dir` and `--checkpoint-dir` reservations                                                                         | Known bypass                             | Exclusive leaf reservation prevents overwrite, but cleanup is still direct because these optional roots are not declared machine-global roots. The enclosing run, agent, and reservation identify the logical actor while present; process-level deletion attribution is not durable.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Reviewer program/view cleanup in the private runtime root                                                                                                       | Known bypass                             | These are current-run private runtime files and cleanup must work without a reviewed machine-global configuration. The run/reviewer context identifies the logical actor while records remain; successful `Drop` cleanup is not durably attributed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | Process-runner and pinned-exec systemd unit/runtime/descriptor cleanup                                                                                          | Known bypass                             | systemd can remove `RuntimeDirectory` content outside the Rust cleanup path, so the machine-global API cannot wrap every deletion without changing the runtime ceiling. Unit, runtime, and actor metadata provide operational context, not universal process-observable attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
@@ -778,7 +777,7 @@ The current cleanup/retention audit is:
 | Process-runner tee destinations                                                                                                                                 | Conditional capability surface           | Current production callers use repository/run-local destinations. Any future caller that supplies an external destination must route it through the gate or add it here as a reasoned, attributable bypass.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 Repository-local retention is outside this machine-global audit: artifact pruning under
-`.maco`, live-claim cleanup under `.agents`, supervise reporting artifacts, and deletion
+`.mars`, live-claim cleanup under `.agents`, supervise reporting artifacts, and deletion
 of a managed worktree's own files operate inside a repository worktree. Git-common
 metadata for those operations is covered separately above because it may use a separate
 Git directory.
@@ -790,27 +789,27 @@ The mount policy is intentionally conservative and does not claim to detect ever
 conceivable physical alias.
 
 Default linked worktrees are created inside the repository at the stable path
-`.maco/worktrees/<sanitized-repo-name>/<agent-id>`. This keeps generated lanes and
+`.mars/worktrees/<sanitized-repo-name>/<agent-id>`. This keeps generated lanes and
 their Cargo config in the existing runtime-owned area without exempting manual
 `.worktrees` content from primary integrity checks. An explicit `--worktree-root`
 still overrides the root. Implicit default creation registers only
-`/.maco/worktrees/<sanitized-repo-name>/` in checkout-local Git `info/exclude`
+`/.mars/worktrees/<sanitized-repo-name>/` in checkout-local Git `info/exclude`
 before creating lanes. Conflicting operator negations and unadmitted local Git
 config indirection are refused without changing the exclude file. Explicit
 `--worktree-root` paths remain caller-controlled and receive no automatic ignore.
 Existing lanes are not moved or migrated: to keep creating lanes in the old
-layout, pass `--worktree-root ../.maco/worktrees/<repo-name>` with the original
+layout, pass `--worktree-root ../.mars/worktrees/<repo-name>` with the original
 sanitized repository group name. Pass that same root to GC or lifecycle commands
 when selecting the old root explicitly. Without an explicit root, GC still
 considers authenticated registered lanes across roots, but searches for
 unregistered leftovers only under the new default. Completed task branches can be
-cleaned with `maco worktree gc`; branch refs remain available for later
+cleaned with `mars worktree gc`; branch refs remain available for later
 recreation, while dirty, claimed, or leased worktrees are left in place.
 
 ## Local Artifact Boundaries
 
 Runtime artifacts are local operator evidence, not source files. Autopilot,
-inbox, and supervisor runs write under `.maco/.../runs/<run-id>/`; generated run
+inbox, and supervisor runs write under `.mars/.../runs/<run-id>/`; generated run
 ids are collision checked, and an explicit `--run-id` is refused when that run
 directory already exists. Use each command family's nested artifact helpers to
 inspect or prune that family's run directories:
@@ -831,13 +830,13 @@ command. Its accepted families and roots are:
 
 | `--family`        | retained items                                                 |
 | ----------------- | -------------------------------------------------------------- |
-| `autopilot`       | `.maco/autopilot/runs/<run-id>`                                |
-| `consult`         | `.maco/consult/runs/<run-id>`                                  |
-| `inbox`           | `.maco/inbox/runs/<run-id>`                                    |
-| `supervise`       | `.maco/o2/runs/<run-id>`                                       |
-| `o2-autopilot`    | `.maco/o2-autopilot/runs/<run-id>`                             |
-| `inbox-workspace` | `.maco/inbox-workspace/runs/<run-id>` legacy residue           |
-| `program`         | each direct `.maco/program-*` directory, including its `logs/` |
+| `autopilot`       | `.mars/autopilot/runs/<run-id>`                                |
+| `consult`         | `.mars/consult/runs/<run-id>`                                  |
+| `inbox`           | `.mars/inbox/runs/<run-id>`                                    |
+| `supervise`       | `.mars/o2/runs/<run-id>`                                       |
+| `o2-autopilot`    | `.mars/o2-autopilot/runs/<run-id>`                             |
+| `inbox-workspace` | `.mars/inbox-workspace/runs/<run-id>` legacy residue           |
+| `program`         | each direct `.mars/program-*` directory, including its `logs/` |
 
 For example, preview program-log retention without touching the real store:
 
@@ -893,7 +892,7 @@ reclamation together before either store is changed.
 
 ## Cross-runtime consultant
 
-`maco consult ask` is a read-only second-opinion path for stuck agents. It does
+`mars consult ask` is a read-only second-opinion path for stuck agents. It does
 not create worktrees, claim paths, apply patches, or mutate repository files.
 The fake runtime is the default and needs no network or external binaries:
 
@@ -919,7 +918,7 @@ cargo run -- consult ask \
   --json
 ```
 
-Claude consultant mode is currently refused before launch because MACO cannot
+Claude consultant mode is currently refused before launch because MARS cannot
 enforce an equivalent inner read-only permission contract. Supplying an
 executable does not weaken that refusal. Selecting `runtime: claude-code`
 on a supervise assignment is accepted, but writable
@@ -949,19 +948,19 @@ cargo run -- consult ask \
   --json
 ```
 
-For execution-phase Codex launches in a managed linked worktree, MACO grants
+For execution-phase Codex launches in a managed linked worktree, MARS grants
 read-write access only to that worktree's own per-worktree Git directory.
 Planning-phase launches bind that same directory read-only. The common Git
 allowlist is read-only: `objects/`, `refs/`, `config`, `packed-refs`,
 `info/exclude`, and optional `shallow`. The primary `HEAD`, `index`, and
-`config.worktree`, MACO common state, and peer worktree entries are not exposed.
+`config.worktree`, MARS common state, and peer worktree entries are not exposed.
 The same exact allowlist applies to the outer process confinement and the inner
 Codex filesystem policy; primary merge, apply, and publish gates remain in force.
 
 Launch fails closed when Git markers or allowlisted metadata contain symlinks,
 hard-link aliases, special files, or object alternates. Recreate the launch
 repository with `git clone --no-hardlinks` and without `--reference` before
-retrying; MACO does not repack the primary repository as remediation.
+retrying; MARS does not repack the primary repository as remediation.
 
 Consultant advice is advisory evidence only. It does not override project
 rules, assigned ownership, validation requirements, review gates, or merge
@@ -974,18 +973,18 @@ from repository maps, semantic maps, and task-path proposal helpers.
 
 ## Install
 
-Local read/plan commands such as `maco repo map` (including `--semantic`),
-`maco llm`, and `maco supervise plan` have portable implementations and do not
+Local read/plan commands such as `mars repo map` (including `--semantic`),
+`mars llm`, and `mars supervise plan` have portable implementations and do not
 require Linux containment. Live supervised execution, including
-`maco <instruction>` and `maco supervise run`, requires Linux with a delegated
+`mars <instruction>` and `mars supervise run`, requires Linux with a delegated
 systemd user manager on unified cgroup v2. Commands using Linux-only primitives
 fail explicitly on other platforms; see [Platform boundary](#platform-boundary).
 Native Windows and macOS builds are compile-portability targets; full native
 command runtime qualification remains unverified. On Windows, use a configured
-WSL2 Linux environment for contained execution; the native `maco scope serve`
+WSL2 Linux environment for contained execution; the native `mars scope serve`
 command can serve the local monitoring UI at `http://127.0.0.1:7878`.
 
-Install `maco` once as a machine-global binary. Do not invoke it through a
+Install `mars` once as a machine-global binary. Do not invoke it through a
 per-repository `cargo run` wrapper around a pinned checkout. See
 [`docs/PACKAGING.md`](docs/PACKAGING.md) for the install, update, and version
 contract.
@@ -993,15 +992,15 @@ contract.
 On Nix:
 
 ```bash
-nix profile install path:$PWD#maco
-maco --version
+nix profile install path:$PWD#mars
+mars --version
 ```
 
 On hosts without Nix:
 
 ```bash
-cargo install --locked --path . --bin maco
-maco --version
+cargo install --locked --path . --bin mars
+mars --version
 ```
 
 ### Vibe terminal Workers
@@ -1030,11 +1029,11 @@ Worker `role_models` entry still decides the Worker model, other roles never
 receive a Vibe candidate, and a run without a bound Vibe executable or without
 Vibe prior rows selects as before.
 
-MACO launches every Vibe Worker turn with `--max-turns 200`, `--max-tokens 10000000`
+MARS launches every Vibe Worker turn with `--max-turns 200`, `--max-tokens 10000000`
 and `--time-limit 3600`. The token limit counts Vibe's cumulative session tokens,
 including the context resent on every turn, so a Worker that makes many tool
 calls can reach it within minutes. When Vibe stops on one of its limits it exits
-with status 3 and still writes its export: MACO charges the export's exact token
+with status 3 and still writes its export: MARS charges the export's exact token
 counts to the run budget, records the stop in the attempt's error (for example
 `run outcome token_limit`), and treats the attempt as failed. A missing,
 malformed or timed-out export is still charged conservatively.
@@ -1114,11 +1113,11 @@ nix develop path:$PWD -c cargo deny --locked check -D warnings advisories bans l
 ```
 
 The `path:$PWD` flake reference addresses the current worktree explicitly. The
-flake exports the installable `maco` package and `apps` outputs documented in
+flake exports the installable `mars` package and `apps` outputs documented in
 [`docs/PACKAGING.md`](docs/PACKAGING.md), plus the development shell used by
 these gates. Release contents of the Cargo package remain selected
 independently by Cargo, whose package manifest excludes `.agents`, `.github`,
-`.maco`, and `AGENTS.md`.
+`.mars`, and `AGENTS.md`.
 
 `cargo fetch --locked` is the explicit online boundary for Rust dependencies in
 a fresh checkout. Once that checksum-verified closure is present in the Cargo
@@ -1191,7 +1190,7 @@ requires n≥100; otherwise the tail is UNAVAILABLE. A Criterion bootstrap
 confidence bound is not an operation-latency percentile and is not used as
 p95/p99. Those host numbers document one local run; they are not universal CI
 timing thresholds. Success and failure counts are printed on stderr for
-envelope cells (including warmup). Optional post-hoc `.git/maco` byte totals
+envelope cells (including warmup). Optional post-hoc `.git/mars` byte totals
 may be printed after lifecycle probes. Lock wait/hold time is UNAVAILABLE (no
 public `KernelStateLock` hooks). Each run prints OS, architecture,
 `rustc --version`, and a best-effort filesystem identity; keep those host
@@ -1214,13 +1213,13 @@ preview/review/apply and quiescent list completed with zero failures.
 Observed operation latencies (nearest-rank; p95/p99 UNAVAILABLE when n is too
 small):
 
-- lifecycle S workers=1: success=12 failure=0; post-probe `.git/maco` 65432
+- lifecycle S workers=1: success=12 failure=0; post-probe `.git/mars` 65432
   bytes; Criterion wall `[5.9822 s, 7.0107 s, 8.1983 s]`, throughput
   `[0.1220, 0.1426, 0.1672]` elem/s. create n=12 p50_ms=5232.062
   p95_ms=UNAVAILABLE p99_ms=UNAVAILABLE; list_managed_verified n=12
   p50_ms=18.748 p95_ms=UNAVAILABLE p99_ms=UNAVAILABLE; remove n=12
   p50_ms=652.780 p95_ms=UNAVAILABLE p99_ms=UNAVAILABLE.
-- lifecycle S workers=4: success=48 failure=0; post-probe `.git/maco` 360107
+- lifecycle S workers=4: success=48 failure=0; post-probe `.git/mars` 360107
   bytes; Criterion wall `[24.631 s, 27.628 s, 31.779 s]`, throughput
   `[0.1259, 0.1448, 0.1624]` elem/s. create n=48 p50_ms=16569.574
   p95_ms=24741.802 p99_ms=UNAVAILABLE; list_managed_verified n=48
@@ -1323,7 +1322,7 @@ legacy):
 Results schema v3 added a separate `execution_telemetry_comparability` value
 on each same-repetition dispatch comparison. Schema v4 is the current scored
 wire: it requires canonical `objective_scoring` provenance and is the family
-`maco evaluation rescore --family evaluation` accepts. Resolved model/effort
+`mars evaluation rescore --family evaluation` accepts. Resolved model/effort
 differences remain dispatch-selection evidence; assignment, fan-out, and usage
 differences remain execution-telemetry evidence and do not masquerade as a
 model-selection difference. A report without economics schema v2, complete
@@ -1368,18 +1367,18 @@ cargo test evaluation::tests::regenerate_committed_evaluation_fixtures \
   -- --ignored --exact
 ```
 
-The same fixture generator is also the `maco evaluation run` CLI. It still
+The same fixture generator is also the `mars evaluation run` CLI. It still
 generates deterministic fake evidence from a versioned manifest and a
 digest-bound hand-authored plan; it does not inspect the repository or execute
 a provider, supervisor, or held-out command. `--execution` defaults to
 `deterministic-fake`. `--allow-real-provider` acknowledges a future real
 provider path and is still refused by the current runner.
-`maco evaluation experiment` runs the same goal/spec under multiple profiles
+`mars evaluation experiment` runs the same goal/spec under multiple profiles
 through isolated Fake supervise by default. Real-provider execution is a
 separate opt-in tuple described below; omitting any required input still
 refuses before artifact reservation or provider calls.
 
-`maco evaluation experiment <manifest.json> --execute-held-out --repo <artifact-owner> --json`
+`mars evaluation experiment <manifest.json> --execute-held-out --repo <artifact-owner> --json`
 explicitly opts into executing each declared held-out argv against a separate
 contained copy of each candidate. The parent holds the existing candidate write
 lease, checks the captured candidate before and after validation, and binds the
@@ -1397,7 +1396,7 @@ materialize each profile/repetition from that exact commit/tree in a private
 temporary repository; the flags are refused without `--execute-held-out` and
 never infer evaluated source from `--repo`. `--repo` owns evidence storage and
 is not the evaluated source. The existing owner-private
-`.maco/o2/runs/<unique-run-id>` artifact store retains the full manifest, exact
+`.mars/o2/runs/<unique-run-id>` artifact store retains the full manifest, exact
 profile/repetition/run/baseline/candidate/argv bindings, dispatch admissions,
 observations and authenticated review/report copies before temporary repositories
 are removed. Existing artifact size/file limits apply. Finalization authenticates
@@ -1418,7 +1417,7 @@ retention roots, and the executable are never inferred from `--source-repo`.
 `--repo` remains the artifact owner.
 
 ```bash
-maco evaluation experiment <manifest.json> \
+mars evaluation experiment <manifest.json> \
   --execute-held-out \
   --execution real-provider \
   --allow-real-provider \
@@ -1449,16 +1448,16 @@ still require two). Profile `unavailable_model_fallback` must not be
 contained candidates and retains authenticated evidence.
 
 `--runtime-bin` must exactly match the configured operator adapter executable
-for the requested runtime (`options.codex_bin` for Codex; `MACO_GROK_BIN` for
-Grok; `MACO_<RUNTIME>_BIN` for other adapter subprocess runtimes). Mismatch is
+for the requested runtime (`options.codex_bin` for Codex; `MARS_GROK_BIN` for
+Grok; `MARS_<RUNTIME>_BIN` for other adapter subprocess runtimes). Mismatch is
 refused before artifact reservation and rechecked before every external launch
 (including auditors).
 
 Grok parent interaction protocol is selected only by the operator environment
-variable `MACO_GROK_INTERACTION_PROTOCOL`. Exact values are
+variable `MARS_GROK_INTERACTION_PROTOCOL`. Exact values are
 `headless_streaming_json` (default when unset) and `acp_stdio`. Any other value
 is refused while the supervisor loads worker and auditor adapter config, before
-usable launch; it is not coerced to the default. `MACO_GROK_ARGS` cannot replace
+usable launch; it is not coerced to the default. `MARS_GROK_ARGS` cannot replace
 Grok's immutable safety argv. `acp_stdio` renders contained
 `grok agent --no-leader … stdio`. Its model and effort acknowledgement is
 client-resolved session configuration, not backend attestation. Headless writable
@@ -1500,7 +1499,7 @@ set-model ack and from `currentValue` on the `session/set_config_option`
 response. The source wire contract is `_meta.outputSchema`. A corrected native
 Windows CLI 1.0.40 check returned `structuredOutput` `{"accepted":true}`; the
 earlier `_meta.jsonSchema` key was a client defect, not a provider limitation.
-That receipt is not MACO Linux containment proof, and choosing `acp_stdio`
+That receipt is not MARS Linux containment proof, and choosing `acp_stdio`
 does not elevate 4.7 capabilities, with or without an output schema. Select 4.7 explicitly with a `role_models` entry whose
 `model` is `grok-4.7` and whose `reasoning_effort` is `xhigh`. That selection
 also requires `--prior-data` containing a dated admissible 4.7 prior and an
@@ -1510,13 +1509,13 @@ closed. Runtime catalogue membership alone does not bypass dated selector
 quality/cost gates. The advertised `grok-4.7-build-fast` CLI slug has no typed
 writable contract, is not treated as a public-API model, and is not selected
 automatically. The standard 4.7 release documents low through xhigh effort and
-a 500k context window, but MACO's writable boundary remains the narrower xhigh
+a 500k context window, but MARS's writable boundary remains the narrower xhigh
 streaming-JSON contract. See the [Grok 4.7 announcement](https://x.ai/news/grok-4-7)
 and [developer documentation](https://docs.x.ai/developers/grok-4-7).
 Known native cost is a repository microunit equivalent of provider
 `costUsdTicks` (100000 microunits per USD), not a billed quota. Live writable
 ExternalGrok credential confinement and remaining compatibility gates stay
-unproven. No live managed MACO 4.7 acceptance is claimed. No benchmark,
+unproven. No live managed MARS 4.7 acceptance is claimed. No benchmark,
 pricing inference, quality prior, or default-model migration is claimed; the
 historical 4.6 terminal seed remains unchanged. This is not production economics and does not close issue 149.
 
@@ -1533,7 +1532,7 @@ reservation. Declared executables are canonicalized and frozen before
 reservation; later launches must match that frozen path and invocation shape.
 This is not unrestricted runtime substitution and is not live acceptance of
 mixed-runtime quality, cost, or named-default evidence. Actual runtime admission
-(catalog, account, confinement, and the matching operator `MACO_*_BIN`
+(catalog, account, confinement, and the matching operator `MARS_*_BIN`
 configuration) remains required.
 
 Example: parent Codex auditor with an explicit Grok worker executable. Replace
@@ -1541,7 +1540,7 @@ the placeholders with reviewed local paths; do not infer them from
 `--source-repo`.
 
 ```bash
-maco evaluation experiment <manifest.json> \
+mars evaluation experiment <manifest.json> \
   --execute-held-out \
   --execution real-provider \
   --allow-real-provider \
@@ -1574,10 +1573,10 @@ cargo run -- evaluation run tests/fixtures/model_mix_evaluation/manifest-v1.json
 
 ### Local fake eval-harness
 
-`maco eval-harness run <manifest.json>` completes each declared role mix
+`mars eval-harness run <manifest.json>` completes each declared role mix
 through the local fake provider and records mix plus per-role outcomes. Version
 1 manifests use the v1 local-fake path. Version 2 manifests are routed to the
-Issue #26 v2 operator path. `maco eval-harness run-v2 <manifest.json>` always
+Issue #26 v2 operator path. `mars eval-harness run-v2 <manifest.json>` always
 parses the version-2 manifest schema and refuses a v1 document. Both commands
 accept `--json`. Their current version-2 run output uses result/schema v3;
 result/schema v1 and v2 remain historical. Version 3 was necessary because
@@ -1616,7 +1615,7 @@ Issue #28 production broker path.
 ### Operator objective profiles
 
 Supervisor routing accepts a named, versioned objective profile. The built-in
-`maco-default-objective-v2` profile (version 2) preserves the existing quality
+`mars-default-objective-v2` profile (version 2) preserves the existing quality
 weighting exactly: held-out validation 50%, breadth 25%, and anti-shortcut
 quality 25%. Its tradeoff weights preserve the current cost-first selector
 behavior. It also sets the default same-run context-switch costs: 10,000
@@ -1624,15 +1623,15 @@ microunits for a model change on the same runtime and 25,000 microunits for a
 runtime change, as described under Same-run context-switch cost below.
 
 Repository-specific profiles may be declared only in the fixed repository-root
-file `maco-objective-profiles.json`. MACO opens that file through its bounded,
+file `mars-objective-profiles.json`. MARS opens that file through its bounded,
 no-follow repository-local reader and rejects symlinks, path aliases, unsupported
 schema versions, unknown fields, duplicate profile IDs, invalid names, and
 weights that are out of range or do not sum to 100. The CLI never accepts an
 alternate profile-file path.
 
 Selection precedence is `--objective-profile NAME` over the authored
-`objective_profile` plan field over the built-in default. Both `maco supervise
-plan` and `maco supervise run` expose the flag; the plan command records the
+`objective_profile` plan field over the built-in default. Both `mars supervise
+plan` and `mars supervise run` expose the flag; the plan command records the
 request in its normalized output, while the run command resolves the effective
 profile once against the discovered repository before selector initialization.
 Unknown profile names and invalid override files fail before child dispatch.
@@ -1669,12 +1668,12 @@ The 50/25/25 quality decomposition is frozen for evaluation-side consumers;
 supervisor selector hard quality and authority gates remain unchanged and
 non-weightable. Operator profile selection and immutable review evidence are
 live. Historical rescoring of stored evaluation documents is available as
-`maco evaluation rescore` and does not overwrite the stored results file. The
+`mars evaluation rescore` and does not overwrite the stored results file. The
 GUI tracked by #152 remains planned.
 
 ### Historical evaluation rescoring
 
-`maco evaluation rescore` re-scores a validated stored results document under a
+`mars evaluation rescore` re-scores a validated stored results document under a
 different named objective profile. The stored file is never overwritten. The
 command requires:
 
@@ -1698,12 +1697,12 @@ recomputed from the stored preference-free Pareto evidence.
 ```bash
 cargo run -- evaluation rescore tests/fixtures/model_mix_evaluation/manifest-v1.json \
   --results tests/fixtures/model_mix_evaluation/runs-v1.json \
-  --family evaluation --objective-profile maco-default-objective-v2 --json
+  --family evaluation --objective-profile mars-default-objective-v2 --json
 ```
 
 ### Provisional named effort default
 
-When a supervisor plan supplies no `role_models` override, MACO selects the
+When a supervisor plan supplies no `role_models` override, MARS selects the
 named `provisional-phase-a-hybrid-effort-v1` profile. Every role's ordinary
 default model binding is the single standard slug `gpt-5.6-sol`; cheaper model
 tiers are not availability substitutes in the default profile. The effort
@@ -1716,7 +1715,7 @@ Each default role selection retains the ordered-catalog data shape and typed
 resolution observations. Its ordinary availability `models` list is empty, so
 the default path never silently substitutes a cheaper slug. The separately
 named `budget_degrade_models` list remains available only to the typed
-mechanical-Worker degradation ladder. MACO consults the authenticated runtime
+mechanical-Worker degradation ladder. MARS consults the authenticated runtime
 catalog once; when `gpt-5.6-sol` is present, every default role resolves to it.
 
 The chain is ordinary plan/profile data and round-trips without a code-shape
@@ -1793,7 +1792,7 @@ run.
 
 ### CLI run ceilings
 
-`maco supervise run` accepts the same per-supervisor-run
+`mars supervise run` accepts the same per-supervisor-run
 hard ceilings:
 
 - `--max-tokens` (`--max-total-tokens` alias)
@@ -1825,7 +1824,7 @@ token usage separate from complete priced cost (`usage_complete` and
 unavailable, including when token usage is already complete. See
 [Operator pricing](docs/OPERATOR_PRICING.md).
 
-`maco supervise run` and `maco inbox run` also accept optional workspace rolling-quota ceilings:
+`mars supervise run` and `mars inbox run` also accept optional workspace rolling-quota ceilings:
 
 - `--max-rolling-tokens`
 - `--max-rolling-cost-usd`
@@ -1837,24 +1836,24 @@ create a quota. Values must be finite and positive. When a ceiling is set and
 the window is omitted, the window defaults to 86400 seconds (24 hours). These
 ceilings apply across supervise/autopilot runs in the workspace rolling
 ledger; they are distinct from the per-run `--max-tokens` / `--max-cost-usd` /
-`--max-duration-seconds` flags. `maco inbox run` exposes the same three rolling
+`--max-duration-seconds` flags. `mars inbox run` exposes the same three rolling
 flags for inbox Autopilot dispatches and rejects the per-run supervise
 ceilings.
 
 Inbox item work that still uses the autopilot library path propagates the
 per-run limits to its source and generated follow-up supervise dispatches.
-Completed run-budget results also update MACO's authenticated rolling workspace
+Completed run-budget results also update MARS's authenticated rolling workspace
 ledger; in-flight reservations remain local to the run.
 
 ### Repository-local quota pools
 
-`maco supervise run` accepts an optional
+`mars supervise run` accepts an optional
 `--quota-config REPO_RELATIVE_FILE`. The path is resolved inside `--repo` with
 no symlink traversal, and the bounded JSON file is parsed with unknown fields
 denied. When the flag is omitted, admission and selection retain their existing
 behavior.
 
-The file declares operator-known entitlements. MACO does not call provider
+The file declares operator-known entitlements. MARS does not call provider
 billing, quota, rate-limit, or pricing endpoints: availability and marginal
 cost come only from this config plus completed results in the authenticated
 workspace ledger. For example, this source pool may degrade only to the exact
@@ -1907,7 +1906,7 @@ resolved scheduler fan-out.
 
 ### Operator prior data for a supervise run
 
-`maco supervise run --prior-data REPO_RELATIVE_FILE` accepts one bounded,
+`mars supervise run --prior-data REPO_RELATIVE_FILE` accepts one bounded,
 strict JSON snapshot owned by the operator. Its top-level fields are
 `schema_version: 1`, `dataset_id`, `revision`, `published_on`, `models`, and
 `capability_policy`. Each `models` entry uses the `ModelPrior` shape shown in
@@ -1925,8 +1924,8 @@ calibration, model prohibitions, role and long-context vetoes, and judgment
 effort floors remain binding. A newly advertised model needs both a dated
 prior and an eligible operator capability row before execution admission;
 unknown models receive no inferred quality, cost, or authority. This source is
-operator-declared prior evidence, distinct from MACO's authenticated
-parent-reviewed attempt outcomes. MACO archives the exact source and effective
+operator-declared prior evidence, distinct from MARS's authenticated
+parent-reviewed attempt outcomes. MARS archives the exact source and effective
 policy with each run, records their digests in selector provenance, and uses
 that same policy in selection and dispatch. A finalized continuation reuses
 its authenticated snapshot and refuses changed `--prior-data`; an unfinalized
@@ -1942,7 +1941,7 @@ the running supervisor launches itself. The `gate_classifier` entry currently
 has only the deterministic-fake evaluation boundary described above; Issue
 #28's writable production gate remains deferred.
 
-Before a verified Codex run schedules any assignment, MACO invokes the trusted
+Before a verified Codex run schedules any assignment, MARS invokes the trusted
 system Codex CLI's non-bundled `codex debug models` command exactly once. The
 preflight runs in the contained parent-Codex network profile with a private
 `HOME` and `CODEX_HOME`, bounds and validates the JSON catalog, and rechecks the
@@ -1974,7 +1973,7 @@ models as unavailable, so its declared local fallback remains local. The Codex
 CLI can return an in-memory or cached catalog when an online refresh fails;
 therefore membership is runtime-advertised availability at preflight time, not
 proof of a fresh entitlement check or a guarantee that a later provider launch
-will succeed. MACO does not retry by cycling model names.
+will succeed. MARS does not retry by cycling model names.
 
 The single-slug model binding follows the evidence-backed cost-per-accepted-task
 decision. Assignment-level effort matching is operationally selected but has
@@ -2034,9 +2033,9 @@ human-authorship `pre-push` dispatcher is present in Git's default hooks
 directory:
 
 ```bash
-maco worktree guard install --repo .
-maco worktree guard verify --repo .
-maco worktree guard uninstall --repo .
+mars worktree guard install --repo .
+mars worktree guard verify --repo .
+mars worktree guard uninstall --repo .
 ```
 
 Install and verify require the active outer dispatcher to match the canonical
@@ -2055,7 +2054,7 @@ replaced by an executable script that omits the nested invocation, Git runs
 only that replacement; the nested guard and all other checks normally reached
 through the dispatcher are bypassed for that push.
 
-`maco worktree guard verify` detects either form of outer drift. Another
+`mars worktree guard verify` detects either form of outer drift. Another
 installed guard hook that Git still executes, such as `pre-commit` or
 `pre-merge-commit`, also detects it. These checks provide defense in depth
 against accidental or partial drift, not tamper-proof enforcement by local
@@ -2147,8 +2146,8 @@ eligible only when every such path exactly matches a repeatable
 not a glob or blanket ignore, and is bounded to 128 entries and 64 KiB in
 aggregate because a workspace sweep copies it into each per-root report.
 Repository-ignored files are included in this classification and need the same
-exact authorization. Only documented MACO runtime categories (`target/`,
-`.maco/`, `.maco-cache/`, and the `.agent[s]` temp/storage/live roots) remain
+exact authorization. Only documented MARS runtime categories (`target/`,
+`.mars/`, `.mars-cache/`, and the `.agent[s]` temp/storage/live roots) remain
 separately disposable. An
 untracked file may be a worker's only copy of real output. Apply mode repeats
 the bounded status classification immediately before journaling full-lane
@@ -2163,7 +2162,7 @@ the operator reruns the explicit force-removal command to reauthorize it. That
 command replaces the pending branch-deletion choice with its current explicit
 choice rather than inheriting a stale journal value. GC also keeps
 worktrees with
-active MACO execution leases or active path claims for the same agent id.
+active MARS execution leases or active path claims for the same agent id.
 Without retention filters, every eligible inactive managed worktree is selected
 for removal. `--max-total-bytes` adds a size dimension to `--max-count` and
 `--max-age-seconds`: after age/count exclusions, GC walks eligible lanes from
@@ -2262,8 +2261,8 @@ cargo run -- worktree sweep --workspace /exact/path/to/workspace \
 ```
 
 The sweep authenticates grouped roots at the exact creation default
-`<repo>/.maco/worktrees/<sanitized-repo-name>` and the legacy parent-workspace
-`<repo-parent>/.maco/worktrees/<sanitized-repo-name>` layout. It also recognizes
+`<repo>/.mars/worktrees/<sanitized-repo-name>` and the legacy parent-workspace
+`<repo-parent>/.mars/worktrees/<sanitized-repo-name>` layout. It also recognizes
 the exact canonical manual `.worktrees` child of either the workspace repository
 itself or a direct repository child; custom per-creation roots have no persisted
 repository-level configuration to discover. The aggregate report identifies
@@ -2281,19 +2280,19 @@ also remain in force; the sweep does not weaken them. A workspace-managed group
 is associated only with one of those exact grouped roots. A primary that is the
 workspace itself is admitted only for its exact new default group; the parent
 workspace still discovers legacy groups and each direct child's new default.
-`<repo>/.maco/worktrees` itself is not adopted as a lane root, and the sweep does
+`<repo>/.mars/worktrees` itself is not adopted as a lane root, and the sweep does
 not search deeper repository descendants.
 
 Repository-local dry-runs also preview healthy Git-registered lanes that predate
-the authenticated MACO worktree registry. A stale linked-worktree child cannot
+the authenticated MARS worktree registry. A stale linked-worktree child cannot
 override the exact primary-repository association used to discover that root.
-When the host cannot open legacy MACO state safely, the root remains a typed
+When the host cannot open legacy MARS state safely, the root remains a typed
 `failed` result, but the nested dry-run report still classifies registered lanes
 and exposes exact untracked paths, byte estimates, merge state, and target
 liveness. The fallback status probe is read-only and ignores ignored files, like
 ordinary `git status`; it exists only to make legacy lanes visible. It never
 grants apply-mode removal authority: destructive sweep still requires a valid
-authenticated MACO binding and safe private state.
+authenticated MARS binding and safe private state.
 
 Run the repository-local lifecycle scheduler only with the automation features
 that the operator intends to inspect. The scheduler is dry-run by default, and
@@ -2372,7 +2371,7 @@ quarantine. Unauthenticated Git registrations, duplicate names across roots,
 and other unverifiable findings fail closed and remain visible in the aggregate
 report.
 
-Perform explicitly authorized force cleanup and delete a MACO-owned branch:
+Perform explicitly authorized force cleanup and delete a MARS-owned branch:
 
 ```bash
 cargo run -- worktree remove agent-a --repo . --force --delete-branch
@@ -2461,8 +2460,8 @@ Run a local orchestration plan:
 
 ```bash
 cargo run -- orchestrate validate plan.json --json
-cargo run -- orchestrate run plan.json --repo . --jobs 2 --patch-dir .maco/patches --reuse clean --run-id demo --checkpoint-dir .maco/checkpoints --json
-cargo run -- orchestrate resume .maco/checkpoints/demo.json --repo . --plan-file plan.json --jobs 2 --patch-dir .maco/patches --json
+cargo run -- orchestrate run plan.json --repo . --jobs 2 --patch-dir .mars/patches --reuse clean --run-id demo --checkpoint-dir .mars/checkpoints --json
+cargo run -- orchestrate resume .mars/checkpoints/demo.json --repo . --plan-file plan.json --jobs 2 --patch-dir .mars/patches --json
 ```
 
 The orchestrator validator checks that plan paths do not overlap, dependencies
@@ -2505,7 +2504,7 @@ are `0600`, single-link regular files. Roots overlapping a child worktree are
 refused, and patch/checkpoint writes retain descriptor capabilities instead of
 reopening post-child paths.
 
-`maco orchestrate resume <checkpoint-file>` treats the external JSON file only
+`mars orchestrate resume <checkpoint-file>` treats the external JSON file only
 as a bounded repository-locator/reference envelope. Its repository binding and
 MAC are verified before the journal run id, plan path, or saved state becomes
 authoritative. The owner-private v3 journal lives under the repository common
@@ -2905,7 +2904,7 @@ executes the sealed descriptor instead of reopening the source pathname. Script
 launches pin and seal both the script and its native shebang interpreter.
 Dispatcher shebangs such as `env`/`env -S`, native loader hooks, and common
 shell/language startup hooks are refused. Bootstrap requires the currently running
-`maco` executable and every path ancestor to be root-owned and non-writable to
+`mars` executable and every path ancestor to be root-owned and non-writable to
 the invoking user, so `cargo run`, development outputs, and user-local installs
 fail closed for this authority. Ordinary shell and direct commands do not opt in
 and retain their existing behavior. This pins the entry images, not their
@@ -3074,11 +3073,11 @@ cargo run -- pr publish --from-branch task/docs --repo . --forge fake --require-
 cargo run -- pr publish --from-branch task/docs --squash-onto main --exclude .agents --repo . --forge fake --json
 ```
 
-`maco pr preview` uses the same merge-preview gates as `merge apply` and never
+`mars pr preview` uses the same merge-preview gates as `merge apply` and never
 pushes or creates a pull request.
-`maco pr publish --forge fake|github` refuses dirty-primary, stale-base,
+`mars pr publish --forge fake|github` refuses dirty-primary, stale-base,
 unclaimed-edit, validation, and apply-check blockers.
-`maco pr preview|publish --from-branch <task-branch>` uses the same gates for a
+`mars pr preview|publish --from-branch <task-branch>` uses the same gates for a
 committed primary task branch instead of a managed agent worktree. When
 `--claim` is omitted in branch mode, all changed paths in the branch candidate
 are treated as the reviewed publication scope; pass `--claim` to keep the
@@ -3137,8 +3136,8 @@ per candidate and per invocation; changing it requires a fresh preview and
 validation.
 
 ```text
-maco pr preview-update --repo . --from-branch task/fix --grant-file /private/pr-update.json --json
-maco pr update-existing --repo . --from-branch task/fix --grant-file /private/pr-update.json --validation-report /private/validation.json --json
+mars pr preview-update --repo . --from-branch task/fix --grant-file /private/pr-update.json --json
+mars pr update-existing --repo . --from-branch task/fix --grant-file /private/pr-update.json --validation-report /private/validation.json --json
 ```
 
 `preview-update` is local and read-only. Copy its
@@ -3167,10 +3166,10 @@ the remaining tree still refers to an excluded path, for example from
 With `--require-validation`, use this exact two-stage workflow:
 
 1. Commit the candidate in the agent worktree and leave it clean.
-2. Run `maco pr preview ... --json` and validate that exact committed snapshot.
+2. Run `mars pr preview ... --json` and validate that exact committed snapshot.
 3. Copy `preview.candidate.validation_binding` verbatim into the envelope shown
    above and add the passed validation report.
-4. Run `maco pr publish ... --require-validation --validation-report <envelope>`.
+4. Run `mars pr publish ... --require-validation --validation-report <envelope>`.
 
 Required worktree publication never creates an internal commit, because doing so
 would change the binding after review. A dirty required worktree candidate is
@@ -3194,8 +3193,8 @@ cargo run -- issue create --title "Bug title" --body-file issue.md --label bug -
 cargo run -- issue create --title "Bug title" --body-file issue.md --label bug --forge github --json
 ```
 
-`maco issue preview` redacts secret-looking body assignments and reports
-`created=false`. `maco issue create --forge fake|github` uses the deterministic
+`mars issue preview` redacts secret-looking body assignments and reports
+`created=false`. `mars issue create --forge fake|github` uses the deterministic
 local-only fake forge or, with explicit `--forge github`, shells out to
 `gh issue create` through the same contained, allowlisted process boundary.
 Issue triage is intentionally minimal: title, body, and labels. Unlike PR
@@ -3212,7 +3211,7 @@ cargo run -- supervise feedback --run-id <ID> --repo . --forge fake --json
 cargo run -- supervise feedback --run-id <ID> --repo . --forge github --json
 ```
 
-`maco supervise feedback` reads that run's finished `supervisor-final.json` and
+`mars supervise feedback` reads that run's finished `supervisor-final.json` and
 the gate or finding records it references. A succeeded run returns
 `created=false` with reason `run_succeeded`. An unfinished run is refused. A
 failed or refused run builds a neutral defect record with Summary, Expected
@@ -3230,11 +3229,11 @@ cannot be distinguished from ordinary prose. The body ends with a hidden
 `<!-- maco-feedback:<fingerprint> -->` marker. An open issue that already
 contains that marker is returned with `created=false` and reason `duplicate`.
 A new issue uses the label `beta-feedback` through the same issue-create path.
-`--forge fake` searches `.maco/feedback/fake-open-issues.json` when that file
+`--forge fake` searches `.mars/feedback/fake-open-issues.json` when that file
 exists and otherwise creates a deterministic local URL. `--dry-run` prints the
 redacted title, body, and fingerprint and does not contact a forge. `--forge
 github` searches and creates through the same contained, allowlisted `gh`
-boundary as `maco issue create`.
+boundary as `mars issue create`.
 
 Inspect and refresh live work claims:
 
@@ -3247,13 +3246,13 @@ cargo run -- live release claim-id --repo . --by owner-id --status done --reason
 cargo run -- live override-release claim-id --repo . --by project-owner --reason "stale claim owner unavailable" --json
 ```
 
-`maco live status` reports each claim's owner, status, owned files, lock state,
+`mars live status` reports each claim's owner, status, owned files, lock state,
 and liveness. `active` and `blocked` claims are treated as locks. A claim is
 stale when its heartbeat, updated timestamp, or date fallback is older than its
-configured stale-after window. `maco live validate` reports missing or malformed
+configured stale-after window. `mars live validate` reports missing or malformed
 claim fields. The existing claim directory is bound without changing its
 permissions. It accepts at most 256 entries: canonical `.md` claim files plus
-the optional `CLAIM_TEMPLATE.md` and empty `.maco-live-claims.lock` control
+the optional `CLAIM_TEMPLATE.md` and empty `.mars-live-claims.lock` control
 files. Every entry is read without following links, with a 64 KiB per-file
 limit, strict UTF-8 and bounded filename, line, field, timestamp, owner, path,
 and item-count grammar. Links, hard links, special files, nested directories,
@@ -3533,8 +3532,8 @@ not execute a primary-worktree target.
 Goal/spec planning fragments the source and emits one nested subtree per
 disjoint workstream: a depth-2 read-only planning root followed by a depth-3
 execution child with a real `parent_assignment_id`. Generated execution children
-are direct, non-delegating MACO `Worker` assignments with no nested
-`worker_assignments`; the MACO parent schedules them through the existing terminal
+are direct, non-delegating MARS `Worker` assignments with no nested
+`worker_assignments`; the MARS parent schedules them through the existing terminal
 worker execution and review path. Every normalized assignment
 carries a required typed `phase`; schedule identity and flattened index are
 validated before that authority is consumed at launch. Every recursive
@@ -3611,7 +3610,7 @@ surface: supervisor plan validation already rejected an empty `assignments`
 array. The run path continues to use that library validation and does not
 reimplement a second empty-plan check.
 
-`maco supervise run` has a default Codex runtime and admits writable production
+`mars supervise run` has a default Codex runtime and admits writable production
 execution only inside a verified managed child worktree. Its file-entry path
 acquires the repository-cleanliness capability used to create that worktree,
 claims each assignment's paths, records semantic coordination metadata when the
@@ -3688,22 +3687,22 @@ never in `ROLE`. O1 child orchestrators must not spawn peer O2 supervisors;
 when they discover newly large cross-cutting problems, they report peer-O2
 escalation candidates upward in their structured report instead of taking those
 scopes over. The user-root O2 or an autonomous O2 durable queue may then launch
-bounded peer O2 supervisors as separate MACO/Codex CLI subprocess scopes.
+bounded peer O2 supervisors as separate MARS/Codex CLI subprocess scopes.
 
 Long-running O2 supervision is durable run state, not one expanding LLM context.
 Autonomous O2 runs carry context through `STATE.tsv`, `HEARTBEAT.tsv`,
 `queue.tsv`, `NEXT_O2_TASKS.tsv`, task prompts, captured final messages,
-event streams, and `SUMMARY.md` under `.maco/o2-autopilot/runs/<run-id>/`.
+event streams, and `SUMMARY.md` under `.mars/o2-autopilot/runs/<run-id>/`.
 
-O1/O2 subprocess orchestration uses MACO's verified outer process-tree and
+O1/O2 subprocess orchestration uses MARS's verified outer process-tree and
 side-effect boundary plus verified systemd cgroup ownership evidence and the
-fixed `maco_external_codex` inner permission profile. Goals and multi-agent
+fixed `mars_external_codex` inner permission profile. Goals and multi-agent
 features are enabled only for the supervisor role; inner model-generated
 network access remains disabled. Nested O2/O1 subprocess chains must go through
-the same validated MACO launch path instead of invoking a raw Codex process or
+the same validated MARS launch path instead of invoking a raw Codex process or
 selecting a broader sandbox mode. Within that boundary, an O1 assigned a
 managed child worktree uses native workspace-write and never launches the
-supplied terminal worker templates itself; only MACO launches authored
+supplied terminal worker templates itself; only MARS launches authored
 Workers, on its managed parent route. It does not
 switch to app-server merely because an optional duplex reviewer is present.
 Before each such writable launch, the parent revalidates the managed disposable
@@ -3734,7 +3733,7 @@ in-sandbox read, write, destructive operation, or tool action through the
 client. Consequently, approval callbacks alone cannot prove universal
 review-before-action, including for sensitive reads, and a static filesystem
 sandbox cannot distinguish an allowed claimed write from a forbidden delete
-of that same path. MACO therefore refuses writable primary-checkout release
+of that same path. MARS therefore refuses writable primary-checkout release
 before starting the child. This callback limitation is not a managed-worktree
 admission condition: that narrower target is disposable, claim-bound, and
 validated before any later publication. Removing the primary-target gate
@@ -3768,16 +3767,16 @@ primary-review path; managed-worktree coverage instead exercises native
 workspace-write launch and does not claim universal action interception.
 
 For worker assignments, child orchestrators never launch the supplied terminal
-worker templates themselves: only MACO launches authored Workers, on its
+worker templates themselves: only MARS launches authored Workers, on its
 managed parent route, and a plan that combines authored Workers with a
-`primary_worktree` execution target is refused at plan validation. If MACO
+`primary_worktree` execution target is refused at plan validation. If MARS
 supplied no Worker results, the child stops before mutation and reports the
 exact blocked worker task. For child assignments with workers,
 the retained supervisor runner requires structured terminal audit evidence before
 accepting the child report: the parent launches a read-only `REVIEW_AUDITOR`
 subprocess and requires an accepted AuditorReport with `role=auditor`,
 `no_further_delegation=true`, `read_only=true`, and coverage for all assigned
-worker ids. A child-side review auditor is advisory unless the parent MACO/O2
+worker ids. A child-side review auditor is advisory unless the parent MARS/O2
 acceptance gate collects and accepts it. The accepted parent-launched
 AuditorReport is appended to the child `audit_reports` field.
 If a child declares worker assignments but returns zero `worker_reports`, the
@@ -3891,17 +3890,17 @@ credentials, or a real Codex login.
 
 Run the fake-first autonomous workflow:
 
-The shipped spine is `maco <instruction>`, `maco supervise run`, and
-`maco inbox run`. A bare instruction routes into supervised goal/spec.
-Use `maco -- <instruction>` if its first word matches a subcommand or starts
-with `-`, for example `maco -- review the parser`. Literal routing starts a
+The shipped spine is `mars <instruction>`, `mars supervise run`, and
+`mars inbox run`. A bare instruction routes into supervised goal/spec.
+Use `mars -- <instruction>` if its first word matches a subcommand or starts
+with `-`, for example `mars -- review the parser`. Literal routing starts a
 live supervised run with normal account, model, and admission requirements;
 explicit subcommands and top-level options retain their normal meaning.
 `supervise run` accepts a positional task/plan or decomposes
 `--from-goal <file>` through the same planner as `supervise plan`, then
 executes the validated plan through the live supervisor gates. Pass
 `--runtime fake` for the deterministic in-process Fake runtime. A bare
-`maco <instruction>` routes through `--literal-goal`, with extra words kept
+`mars <instruction>` routes through `--literal-goal`, with extra words kept
 as goal text. New goal/spec runs without `--runtime` use provider-neutral,
 account-bound normal intake and the loaded routing policy before dispatch;
 required account, model, and admission evidence must pass the existing gates.
@@ -3911,15 +3910,15 @@ runs retain plan-runtime sniffing when it is omitted. Omitting
 `supervise run --literal-goal ... --runtime fake`.
 Explicit `supervise run` must name the reviewed machine-global
 configuration and runtime root used by supervise output-staging cleanup;
-`maco <instruction>` resolves the default machine-global binding when those
+`mars <instruction>` resolves the default machine-global binding when those
 flags are omitted. `inbox run` remains the fake-first reaction loop and
 still dispatches selected item work through the autopilot library path.
 
-`maco autopilot plan` and `maco autopilot run` are retired and fail closed
+`mars autopilot plan` and `mars autopilot run` are retired and fail closed
 before side effects with
-`autopilot plan/run is retired; use literal instruction routing: maco <instruction>`.
-Remaining `maco autopilot status/collect/artifacts` inspect leftover
-`.maco/autopilot/runs/<run-id>/` reports.
+`autopilot plan/run is retired; use literal instruction routing: mars <instruction>`.
+Remaining `mars autopilot status/collect/artifacts` inspect leftover
+`.mars/autopilot/runs/<run-id>/` reports.
 
 This increment does not revive the legacy Autopilot repair/publication loop.
 Leftover plan fields for outer validation, reviewer, forge, repair count,
@@ -3960,12 +3959,12 @@ a live `autopilot run` recipe:
 cargo run -- supervise run --literal-goal "Update the README without touching Rust code." \
   --repo . \
   --runtime fake \
-  --machine-global-config /etc/maco/machine-global.json \
+  --machine-global-config /etc/mars/machine-global.json \
   --machine-global-runtime-root-id runtime --json
 cargo run -- supervise run --from-goal goal.md --repo . \
   --run-id readme-goal-demo \
   --runtime fake \
-  --machine-global-config /etc/maco/machine-global.json \
+  --machine-global-config /etc/mars/machine-global.json \
   --machine-global-runtime-root-id runtime --json
 cargo run -- inbox run --repo . --run-id inbox-demo --json
 cargo run -- autopilot status readme-demo --repo . --json
@@ -3984,7 +3983,7 @@ safety gates remain authoritative, and ambiguous tasks are kept conservative.
 Autopilot stores
 `plan.json`, `supervisor-plan.json`, `supervisor-report.json`, `pr-report.json`,
 `review-report.json`, and `final-report.json` under
-`.maco/autopilot/runs/<run-id>/`. The final report embeds the exact typed
+`.mars/autopilot/runs/<run-id>/`. The final report embeds the exact typed
 `SupervisorFinalReport`: `GateDenial`, `EnvironmentFailure` (including
 `runtime_model_catalog_unavailable`), role economics/usage attribution, and
 autonomy KPIs are composed rather than translated into a second vocabulary.
@@ -4035,7 +4034,7 @@ file, and executes by descriptor rather than reopening the launch pathname.
 The source pathname is not passed to the process runner. This closes the
 same-UID pathname-replacement gap for the entry images, but does not pin their
 dynamic-library or language-module dependency closure. The authority path also
-requires the running `maco` helper and all of its ancestors to be root-owned and
+requires the running `mars` helper and all of its ancestors to be root-owned and
 non-writable, so development and user-local binaries fail closed. Test-only
 nonpublishable simulation remains unpinned and cannot create an authority
 receipt. The parent derives the reviewer identity from the copied bytes and
@@ -4056,8 +4055,8 @@ the source repository. Its descriptor-stable manifest contains existing tracked
 entries plus untracked non-ignored entries, their ordinary permission and
 executable bits, and internal relative symlinks only when the lexical target is
 a selected regular file or directory. `.git`, ignored content, and untracked or
-ignored `.maco` runtime data are absent. A tracked `.maco` entry or a requested
-changed path below `.maco` fails closed because an authoritative reviewer may
+ignored `.mars` runtime data are absent. A tracked `.mars` entry or a requested
+changed path below `.mars` fails closed because an authoritative reviewer may
 not pass content it was not shown. Gitlinks, sparse-missing or unmerged index
 entries, case and file/directory collisions, hard links, special mode bits,
 special files, escaping or dangling links, and bounded path/depth/count/byte
@@ -4072,7 +4071,7 @@ tracked, untracked, and ignored content, modes, link targets, file generations,
 Git HEAD/ref/index/packed-ref state, and linked-worktree identities. Hard links,
 special files, external links, and gitlinks fail closed. Concurrent changes to
 those enumerated worktree entries, bound program/interpreter files, HEAD and its
-bound ref, packed refs, index, worktree backlink, or bound MACO-state identity
+bound ref, packed refs, index, worktree backlink, or bound MARS-state identity
 invalidate the result; unrelated Git administrative files are not claimed as
 part of this snapshot. Sensitive output is redacted and converted into a
 blocking failed review.
@@ -4085,7 +4084,7 @@ the sealing helper, `/nix/store`, exact root-owned guardian/helper executable
 aliases, and the identity-bound unit runtime. The policy also requests
 systemd-managed private `/proc` and `/dev` views under the existing `Protect*`,
 `ProcSubset`, and `PrivateDevices` checks. The original worktree, Git
-directory and common directory (including MACO state and authentication keys),
+directory and common directory (including MARS state and authentication keys),
 and their parent data roots must have effective `InaccessiblePaths` properties
 and verified systemd inaccessible-placeholder mounts before the start gate is
 released. The authentication key is neither read for view construction nor
@@ -4126,7 +4125,7 @@ requested, but `auto_merge_performed` is always `false`.
 | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Repository-cleanliness capability and primary isolation                     | Issue #11 (`42f51aa`) capability-binds managed worktree creation. Autopilot checks dirty primary and repository bindings twice; supervise compares its final primary snapshot and fails the run on drift. The E2E independently compares complete HEAD identity/tree, exact index storage/entries, every HEAD- or index-tracked worktree path's content or link target, mode, missing/type state, and raw porcelain-v2 status flags. No result is applied to primary.                                                                                                                                                                                                                         | `autopilot_rechecks_dirty_primary_immediately_before_supervisor_dispatch`, `dirty_primary_refusal_emits_public_json`, and `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` fail if the pre-dispatch guard, typed dirty denial, or complete before/after snapshot equality regresses. `primary_git_snapshot_detects_complete_state_drift` independently fails unless otherwise omitted tracked content, mode, index storage/entries, status flags, and HEAD/tree changes are observable.                            |
 | Typed path ownership                                                        | Issue #29 (`a38d6bc`) provides `GateDenial`. Overlapping durable sync claims, semantic intents, and live locks all become `claim_conflict`; the command finalizes a refusal without starting supervise.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `active_sync_claim_is_a_typed_preflight_refusal`, `active_semantic_intent_is_a_typed_preflight_refusal`, and `active_live_lock_is_a_typed_preflight_refusal` independently seed each store and fail if its guard is bypassed.                                                                                                                                                                                                                                                                                                           |
-| Depth, scheduling, journal, and breaker gates                               | Issues #9 (`1a9642e`, `6bc7e44`), #10 (`9b87d2d` through `61d1179`), and #24 (`d5b46ee`) made these live supervise gates. Autopilot accepts only the fixed depth-2, non-recursive assignment spine and calls that public path; other integer depths and non-empty recursive assignments become a typed `approval_review`/`permission_expansion` refusal before supervise dispatch, while malformed depth is invalid. Goal decomposition now uses the same validated in-tool planner from both live run entrypoints. Accepted publishable licensed-breakage follow-ups may add one command-level generated batch; evidence for a further batch becomes a typed `permission_expansion` refusal. | `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` requires a terminal worker, read-only auditor, review-lens aggregate, and durable supervise report. `autopilot_run_refuses_max_depth_three_with_typed_permission_expansion` and `autopilot_run_refuses_recursive_assignments_with_typed_permission_expansion` require a nonzero CLI result, the exact typed denial, a null embedded supervisor result, and no `.maco/o2` dispatch artifacts. Existing supervise journal/scheduler/breaker tests remain unchanged. |
+| Depth, scheduling, journal, and breaker gates                               | Issues #9 (`1a9642e`, `6bc7e44`), #10 (`9b87d2d` through `61d1179`), and #24 (`d5b46ee`) made these live supervise gates. Autopilot accepts only the fixed depth-2, non-recursive assignment spine and calls that public path; other integer depths and non-empty recursive assignments become a typed `approval_review`/`permission_expansion` refusal before supervise dispatch, while malformed depth is invalid. Goal decomposition now uses the same validated in-tool planner from both live run entrypoints. Accepted publishable licensed-breakage follow-ups may add one command-level generated batch; evidence for a further batch becomes a typed `permission_expansion` refusal. | `fake_autopilot_depth_two_e2e_is_gated_durable_and_primary_untouched` requires a terminal worker, read-only auditor, review-lens aggregate, and durable supervise report. `autopilot_run_refuses_max_depth_three_with_typed_permission_expansion` and `autopilot_run_refuses_recursive_assignments_with_typed_permission_expansion` require a nonzero CLI result, the exact typed denial, a null embedded supervisor result, and no `.mars/o2` dispatch artifacts. Existing supervise journal/scheduler/breaker tests remain unchanged. |
 | Writable-child containment boundary                                         | Managed-worktree Codex uses native workspace-write under the verified outer boundary and does not require an app-server `All` callback. The primary-writable target still fails closed when universal callback coverage is absent, and Autopilot does not bypass that refusal. Fake executes in process and never invokes `codex_bin` or task text.                                                                                                                                                                                                                                                                                                                                           | Managed-worktree launch tests require native execution and retained child-worktree isolation; the primary-target coverage test retains the containment refusal; `fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable` fails if Fake launches an executable or becomes publishable.                                                                                                                                                                                                                              |
 | Acceptance lenses, megafile evidence, re-audit, claim lifecycle, and timing | Issues #16 (`9a88d44`), #19 (`098eb6a`), #30 (`80cce22`), structural extractions #45 (`bfb59ba`) and #49 (`8399ad8`, merged by `8bda772`), #50 (`f9b4b33`), #51 (`76bc21c`), and #53 (`469e3a6`) are consumed through the complete supervisor report rather than reimplemented. Their own failure paths continue to make the supervisor non-successful/non-publishable.                                                                                                                                                                                                                                                                                                                       | The depth-2 E2E requires worker, auditor, and `review_lens_aggregate` output. Existing focused supervise tests for each gate remain load-bearing and unchanged by the Autopilot wrapper.                                                                                                                                                                                                                                                                                                                                                |
 | Typed environment failures                                                  | Issues #31 (`5655419`) and #47 (`74369ac`) provide `EnvironmentFailure`, including `runtime_model_catalog_unavailable`. Autopilot embeds the supervisor report unchanged and performs no dispatch/publication after catalog failure.                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `runtime_catalog_failure_composes_typed_environment_failure_without_dispatch` uses a missing Codex runtime and fails unless the exact typed category is nested in the Autopilot report.                                                                                                                                                                                                                                                                                                                                                 |
@@ -4134,8 +4133,8 @@ requested, but `auto_merge_performed` is always `false`.
 | Machine-global destructive staging cleanup                                  | Issues #44 (`0217cfb`), #48 (`5b3d8ba`), and #54 (`4491bf3`, merged by `a76a4b9`) bind both child-orchestrator and parent review-lens auditor staging cleanup through `SupervisorRunOptions`. CLI omission fails in argument parsing; programmatic omission fails before repository/plan effects; missing/partial or denied binding refuses cleanup and preserves staging. Fake creates no external staging and therefore records no fabricated cleanup.                                                                                                                                                                                                                                      | `autopilot_run_cli_requires_machine_global_binding_before_effect_artifacts`, `autopilot_missing_retention_binding_fails_before_any_repository_or_runtime_side_effect`, and existing `supervise_dispatch_refuses_a_missing_staging_cleanup_binding` plus child/auditor binding tests fail if any reached destructive launch loses its binding.                                                                                                                                                                                           |
 | Human-only integration                                                      | Issue #17 (`9f92b3e`) exposes arbitration only as an opt-in proposal. Generated follow-ups can run only as isolated ordinary supervisor work; Autopilot never calls publication, arbitration, or the merge preview/review/apply workflow, and legacy `auto_merge` is recorded only.                                                                                                                                                                                                                                                                                                                                                                                                           | `auto_merge_request_is_recorded_but_never_performed` asserts the false capability fields and exact primary HEAD/index/files; `legacy_reviewer_command_refuses_before_autopilot_artifacts` and the legacy validation/reviewer plan tests fail if the legacy publication loop becomes reachable.                                                                                                                                                                                                                                          |
 
-`maco autopilot plan` and `maco autopilot run` are retired and fail closed
-before side effects. Effectful `maco inbox run` and `maco inbox watch`
+`mars autopilot plan` and `mars autopilot run` are retired and fail closed
+before side effects. Effectful `mars inbox run` and `mars inbox watch`
 remain live: they dispatch selected item work through the autopilot
 library path, so they inherit its machine-global binding requirement
 whenever item work launches that path.
@@ -4184,7 +4183,7 @@ closed version-1 shape is `{ "version": 1, "repository": <ForgeRepository>,
 "policy": <ReviewLoopPolicy> }`: `repository` binds the exact canonical
 GitHub locator and provider repository ID; `policy` names independently
 trusted actor IDs, roles, required checks, approval count, and attempt limit.
-For every repository or actor `stable_id`, use MACO's canonical
+For every repository or actor `stable_id`, use MARS's canonical
 `node:sha256:<lowercase SHA-256 of the raw GitHub node ID UTF-8 bytes>` form.
 The raw `node_id` from GitHub is not itself a matching `stable_id`. Bind actor
 handles in lowercase and kinds to the provider's `User` (human) or `Bot`
@@ -4281,7 +4280,7 @@ refuses model dispatch.
 This repair path still does not update the original PR branch or grant comment
 or merge permission.
 
-`maco-inbox.json` is optional. Without it, `maco inbox scan` uses deterministic
+`mars-inbox.json` is optional. Without it, `mars inbox scan` uses deterministic
 fake local data: one safe issue candidate, one PR candidate with requested review
 changes and failing CI context, one unsafe item that is skipped, and duplicate
 skipping evidence. Public JSON uses the typed schema fields `version`, `repo`,
@@ -4311,17 +4310,17 @@ item is used. Duplicate detection remains stable by repository, kind, and number
 while the snapshot digest separately identifies the observed source revision.
 Fake fixtures use fixed timestamps and canonical fake OIDs for reproducibility.
 
-`maco inbox run` and `maco inbox watch` execute effectfully. Items that need
+`mars inbox run` and `mars inbox watch` execute effectfully. Items that need
 repair remain on the ordinary Autopilot repair path, whose supervisor cascade
 derives the capability-bound repository cleanliness input before creating
 managed worktrees. Watch also offers bounded, source-bound open-PR tasks to the
-authenticated intake lane; `maco inbox intake --pr <number>` re-observes the
+authenticated intake lane; `mars inbox intake --pr <number>` re-observes the
 exact provider-owned PR before admitting that lane. `scan`, `status`, `collect`,
 and read-only artifact inspection remain available. The fake-first reaction
 flow described below is the executable behavior; the unbound Fake reviewer
 still stops as nonpublishable before real publication effects.
 
-`maco inbox run` accepts optional workspace rolling-quota ceilings
+`mars inbox run` accepts optional workspace rolling-quota ceilings
 `--max-rolling-tokens`, `--max-rolling-cost-usd`, and
 `--rolling-window-seconds`. A quota is bound only when at least one of
 `--max-rolling-tokens` or `--max-rolling-cost-usd` is set; `--rolling-window-seconds`
@@ -4340,7 +4339,7 @@ an explicit versioned contract applies. An explicit zero-price contract remains
 valid with recorded provenance. See
 [Operator pricing](docs/OPERATOR_PRICING.md).
 
-Inbox runs write public-safe artifacts under `.maco/inbox/runs/<run-id>/`,
+Inbox runs write public-safe artifacts under `.mars/inbox/runs/<run-id>/`,
 including `scan-report.json`, `selected-items.json`, `item-<n>-plan.json`,
 `item-<n>-autopilot-report.json`, `item-<n>-github-report.json`, and
 `final-report.json`. Reports use repository-relative paths and do not include
@@ -4362,7 +4361,7 @@ assigned paths, reasons, and validation expectations. Inbox also preserves the
 same path-scoped safety boundary as autopilot: it refuses dirty primary worktree
 files, active local locks, active sync claims, active semantic intents, and
 active/blocked live claim locks only when they overlap selected target paths,
-while ignoring its own `.maco/**` and `.maco-cache/**` runtime artifacts.
+while ignoring its own `.mars/**` and `.mars-cache/**` runtime artifacts.
 Refusal JSON includes paths and lock details. Ordinary repair does not merge.
 Only the authenticated clean-PR intake lane may merge, and only under
 `github_full` after fresh provider ground truth, approved-actor binding,
@@ -4393,7 +4392,7 @@ Run the cross-repository inbox workspace supervisor:
     {
       "version": 1,
       "id": "orchestrator",
-      "path": "../Multi-Agent_Coding_Orchestrator",
+      "path": "../Multi-Agent_Runtime_System",
       "enabled": true,
       "permission_mode": "github_local",
       "max_items": 1,
@@ -4427,20 +4426,20 @@ cargo run -- inbox workspace run --config workspace-inbox.json --run-id workspac
 cargo run -- inbox workspace watch --config workspace-inbox.json --poll-seconds 60 --once --json
 ```
 
-`maco inbox workspace scan`, `run`, and `watch` are implemented. `scan` reads
+`mars inbox workspace scan`, `run`, and `watch` are implemented. `scan` reads
 the workspace config and reports per-repository intake without launching
 Autopilot. `run` writes aggregate artifacts under
-`.maco/inbox-workspace/runs/<run-id>/` and then executes each enabled
-repository through the same inbox run path used by `maco inbox run`. `watch`
+`.mars/inbox-workspace/runs/<run-id>/` and then executes each enabled
+repository through the same inbox run path used by `mars inbox run`. `watch`
 polls that run path; `--once` performs a single iteration and returns. `--dry-run`
 plans item work and writes reports without launching Autopilot. Workspace
 run/watch do not accept the inbox rolling-quota flags; those apply only to
-`maco inbox run`.
+`mars inbox run`.
 The retained aggregate design reports `version`, a public-safe `config_path`,
 `strict`, repo counts, and one entry per repository with `id`, `enabled`,
 `permission_mode`, `status`, `success`, `refused`, optional `message`, and an
 embedded `scan_report` or `run_report`. Per-repo repair artifacts remain under
-each repository's `.maco/inbox/runs/<run-id>/` tree. Public reports must not
+each repository's `.mars/inbox/runs/<run-id>/` tree. Public reports must not
 expose local temp paths, credentials, raw secrets, or private bodies.
 Workspace configs use the same 256 KiB bounded, no-follow UTF-8 loading and
 strict unknown-field/version rules. They support at most 64 uniquely identified

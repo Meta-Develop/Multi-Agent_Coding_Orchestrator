@@ -692,7 +692,7 @@ fn real_publication_mode_fails_closed_before_intake_or_artifacts() {
         error.contains("explicitly bound external reviewer"),
         "expected external-reviewer refusal: {error}"
     );
-    assert!(!repo.join(".maco/inbox/runs/reviewer-refusal").exists());
+    assert!(!repo.join(".mars/inbox/runs/reviewer-refusal").exists());
 }
 
 #[test]
@@ -1351,14 +1351,14 @@ fn selected_target_paths_include_only_selected_items() {
 #[test]
 fn preflight_ignores_dirty_runtime_artifacts() {
     let (_temp, repo) = temp_repo();
-    fs::create_dir_all(repo.join(".maco/inbox/runs/run-1")).expect("create .maco");
+    fs::create_dir_all(repo.join(".mars/inbox/runs/run-1")).expect("create .mars");
     fs::write(
-        repo.join(".maco/inbox/runs/run-1/final-report.json"),
+        repo.join(".mars/inbox/runs/run-1/final-report.json"),
         "{}\n",
     )
-    .expect("write .maco artifact");
-    fs::create_dir_all(repo.join(".maco-cache")).expect("create cache");
-    fs::write(repo.join(".maco-cache/state.json"), "{}\n").expect("write cache artifact");
+    .expect("write .mars artifact");
+    fs::create_dir_all(repo.join(".mars-cache")).expect("create cache");
+    fs::write(repo.join(".mars-cache/state.json"), "{}\n").expect("write cache artifact");
 
     let refusals = preflight_refusals(&repo, &[PathBuf::from("src/inbox.rs")]).expect("preflight");
 
@@ -1390,12 +1390,12 @@ fn preflight_ignores_runtime_artifact_sync_claims() {
     let (_temp, repo) = temp_repo();
     SyncStore::open(&repo)
         .expect("open store")
-        .claim_paths("agent-a", [".maco/inbox/runs/run-1"])
+        .claim_paths("agent-a", [".mars/inbox/runs/run-1"])
         .expect("claim runtime path");
 
     let refusals = preflight_refusals(
         &repo,
-        &[PathBuf::from(".maco/inbox/runs/run-1/final-report.json")],
+        &[PathBuf::from(".mars/inbox/runs/run-1/final-report.json")],
     )
     .expect("preflight");
 
@@ -1856,10 +1856,10 @@ fn blank_review_decision_with_pending_checks_parses_but_blocks_pr_intake() {
 
 #[test]
 fn validate_candidate_repository_url_accepts_api_mixed_case_owner_and_name() {
-    let selector = "github.com/meta-develop/multi-agent_coding_orchestrator";
+    let selector = "github.com/meta-develop/multi-agent_runtime_system";
     validate_candidate_repository_url(
         InboxSourceProvider::Github,
-        Some("https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444"),
+        Some("https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444"),
         selector,
         InboxItemKind::PullRequest,
         444,
@@ -1869,7 +1869,7 @@ fn validate_candidate_repository_url_accepts_api_mixed_case_owner_and_name() {
 
 #[test]
 fn validate_candidate_repository_url_rejects_adversarial_url_forms() {
-    let selector = "github.com/meta-develop/multi-agent_coding_orchestrator";
+    let selector = "github.com/meta-develop/multi-agent_runtime_system";
     let reject = |url: &str, kind: InboxItemKind, number: u64| {
         validate_candidate_repository_url(
             InboxSourceProvider::Github,
@@ -1881,42 +1881,42 @@ fn validate_candidate_repository_url_rejects_adversarial_url_forms() {
         .is_err()
     };
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/444",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444?ref=main",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444?ref=main",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444#discussion",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444#discussion",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://user@github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444",
+        "https://user@github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com:443/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444",
+        "https://github.com:443/Meta-Develop/Multi-Agent_Runtime_System/pull/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "http://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444",
+        "http://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/0444",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/0444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444/extra",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444/extra",
         InboxItemKind::PullRequest,
         444
     ));
@@ -1926,27 +1926,27 @@ fn validate_candidate_repository_url_rejects_adversarial_url_forms() {
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop//Multi-Agent_Coding_Orchestrator/pull/444",
+        "https://github.com/Meta-Develop//Multi-Agent_Runtime_System/pull/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444/",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/pull/444/",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/PULL/444",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/PULL/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com.evil.example/Meta-Develop/Multi-Agent_Coding_Orchestrator/pull/444",
+        "https://github.com.evil.example/Meta-Develop/Multi-Agent_Runtime_System/pull/444",
         InboxItemKind::PullRequest,
         444
     ));
     assert!(reject(
-        "https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/%70ull/444",
+        "https://github.com/Meta-Develop/Multi-Agent_Runtime_System/%70ull/444",
         InboxItemKind::PullRequest,
         444
     ));

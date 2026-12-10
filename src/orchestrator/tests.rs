@@ -1595,7 +1595,7 @@ fn load_plan_accepts_dependencies_env_working_directory_and_timeout() {
                   "paths": ["README.md"],
                   "depends_on": ["agent-a"],
                   "working_directory": "src",
-                  "env": {"MACO_TEST": "ok"},
+                  "env": {"MARS_TEST": "ok"},
                   "timeout_seconds": 5,
                   "command": "echo b"
                 }
@@ -1613,7 +1613,7 @@ fn load_plan_accepts_dependencies_env_working_directory_and_timeout() {
     assert_eq!(plan.agents[1].depends_on, vec!["agent-a"]);
     assert_eq!(plan.agents[1].working_directory, Some(PathBuf::from("src")));
     assert_eq!(
-        plan.agents[1].env.get("MACO_TEST").map(String::as_str),
+        plan.agents[1].env.get("MARS_TEST").map(String::as_str),
         Some("ok")
     );
     assert_eq!(plan.agents[1].timeout, Some(Duration::from_secs(5)));
@@ -2111,7 +2111,7 @@ fn orchestration_created_lane_removal_deletes_its_authenticated_branch() {
 
     assert!(!removed.path.exists());
     assert!(repo
-        .find_branch("maco/orchestrated-delete", git2::BranchType::Local)
+        .find_branch("mars/orchestrated-delete", git2::BranchType::Local)
         .is_err());
     assert!(manager.list().expect("list after removal").is_empty());
 }
@@ -4026,18 +4026,18 @@ fn authenticated_checkpoint_reference_tamper_is_rejected() {
     let path = write_run_checkpoint(&checkpoint_dir, &checkpoint).expect("write checkpoint");
     let malformed_run = temp
         .path()
-        .join("repo/.maco/autopilot/runs/malformed-marker");
+        .join("repo/.mars/autopilot/runs/malformed-marker");
     fs::create_dir_all(&malformed_run).expect("create malformed marker run");
     for directory in [
-        temp.path().join("repo/.maco"),
-        temp.path().join("repo/.maco/autopilot"),
-        temp.path().join("repo/.maco/autopilot/runs"),
+        temp.path().join("repo/.mars"),
+        temp.path().join("repo/.mars/autopilot"),
+        temp.path().join("repo/.mars/autopilot/runs"),
         malformed_run.clone(),
     ] {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .expect("private artifact directory");
     }
-    let malformed_marker = malformed_run.join(".maco-artifact-final.json");
+    let malformed_marker = malformed_run.join(".mars-artifact-final.json");
     fs::write(&malformed_marker, b"not-json").expect("write malformed marker");
     fs::set_permissions(&malformed_marker, fs::Permissions::from_mode(0o600))
         .expect("private malformed marker");
@@ -4189,18 +4189,18 @@ fn checkpoint_writer_refuses_rekey_when_artifact_marker_exists() {
     let temp = TempDir::new().expect("tempdir");
     let repo_path = temp.path().join("repo");
     Repository::init(&repo_path).expect("init repo");
-    let run = repo_path.join(".maco/autopilot/runs/legacy");
+    let run = repo_path.join(".mars/autopilot/runs/legacy");
     fs::create_dir_all(&run).expect("create legacy artifact run");
     for directory in [
-        repo_path.join(".maco"),
-        repo_path.join(".maco/autopilot"),
-        repo_path.join(".maco/autopilot/runs"),
+        repo_path.join(".mars"),
+        repo_path.join(".mars/autopilot"),
+        repo_path.join(".mars/autopilot/runs"),
         run.clone(),
     ] {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .expect("private artifact directory");
     }
-    let marker = run.join(".maco-artifact-final.json");
+    let marker = run.join(".mars-artifact-final.json");
     fs::write(&marker, b"existing marker").expect("write marker");
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).expect("private marker");
     let checkpoint = RunCheckpoint {
@@ -4244,11 +4244,11 @@ fn checkpoint_writer_refuses_first_key_when_checkpoint_journals_exist() {
     let repo_path = temp.path().join("repo");
     Repository::init(&repo_path).expect("init repo");
     let repo = crate::git_repository::open(&repo_path).expect("open repo");
-    let maco = repo.commondir().join("maco");
-    let state = maco.join("state");
+    let mars = repo.commondir().join("maco");
+    let state = mars.join("state");
     let journals = state.join(crate::state_journal::JOURNAL_ROOT_NAME);
     fs::create_dir_all(&journals).expect("create prior journal root");
-    for directory in [&maco, &state, &journals] {
+    for directory in [&mars, &state, &journals] {
         fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .expect("private journal directory");
     }
@@ -4364,7 +4364,7 @@ fn checkpoint_helpers_round_trip_serialized_state() {
             worktree: Some(CheckpointWorktreeRecord {
                 name: "agent-a".to_string(),
                 path: PathBuf::from("worktrees/agent-a"),
-                branch: "maco/agent-a".to_string(),
+                branch: "mars/agent-a".to_string(),
             }),
             claim: None,
             semantic_intent: None,
@@ -4482,7 +4482,7 @@ fn checkpoint_round_trips_non_utf8_repo_and_completed_candidate_paths() {
             worktree: Some(CheckpointWorktreeRecord {
                 name: "lossless".to_string(),
                 path: repo_path.join(std::ffi::OsString::from_vec(b"worktree-\xfc".to_vec())),
-                branch: "maco/lossless".to_string(),
+                branch: "mars/lossless".to_string(),
             }),
             claim: None,
             semantic_intent: None,
@@ -5786,7 +5786,7 @@ fn ready_wave_hooks_isolate_concurrent_repos_sharing_agent_a() {
     let owner_a = isolated_owner_repo_with_blocking_agent_a();
     let owner_b = isolated_owner_repo_with_blocking_agent_a();
     let owner_c = isolated_owner_repo_with_blocking_agent_a();
-    let unrelated = PathBuf::from("/tmp/maco-ready-wave-unrelated-owner");
+    let unrelated = PathBuf::from("/tmp/mars-ready-wave-unrelated-owner");
 
     let (a_drift_rx, a_drift_rel, a_drift_id) =
         install_ready_wave_identity_drift_hook(&owner_a.repo_path);
@@ -5956,7 +5956,7 @@ fn ready_wave_spawn_panic_hook_isolates_owner_repo_from_same_agent_id() {
     let owner_a = isolated_panic_owner_repo();
     let owner_b = isolated_panic_owner_repo();
     let owner_c = isolated_panic_owner_repo();
-    let unrelated = PathBuf::from("/tmp/maco-ready-wave-unrelated-panic-owner");
+    let unrelated = PathBuf::from("/tmp/mars-ready-wave-unrelated-panic-owner");
 
     let a_panic_id = set_ready_agent_spawn_panic(&owner_a.repo_path, "agent-a");
     let b_panic_id = set_ready_agent_spawn_panic(&owner_b.repo_path, "agent-a");
@@ -6065,8 +6065,8 @@ fn ready_wave_spawn_panic_hook_isolates_owner_repo_from_same_agent_id() {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index().context("open index")?;
     index
         .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
@@ -6075,7 +6075,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents = parent.iter().collect::<Vec<_>>();
     repo.commit(

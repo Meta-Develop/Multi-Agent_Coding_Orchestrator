@@ -85,7 +85,7 @@ fn preflight_tee(
             })?;
     }
     #[cfg(test)]
-    if created && env::var_os("MACO_TEST_FAIL_NEW_TEE_PREFLIGHT").is_some() {
+    if created && env::var_os("MARS_TEST_FAIL_NEW_TEE_PREFLIGHT").is_some() {
         return Err(ProcessRunError::OpenTee {
             label: label.to_string(),
             stream,
@@ -230,7 +230,7 @@ impl TeeBackup {
         for _ in 0..32 {
             let id = NEXT_TEE_BACKUP_ID.fetch_add(1, Ordering::Relaxed);
             let directory = source_path.parent().unwrap_or_else(|| Path::new("."));
-            let path = directory.join(format!(".maco-tee-backup-{}-{id}.tmp", std::process::id()));
+            let path = directory.join(format!(".mars-tee-backup-{}-{id}.tmp", std::process::id()));
             let mut options = OpenOptions::new();
             options.read(true).write(true).create_new(true);
             #[cfg(unix)]
@@ -269,7 +269,7 @@ impl TeeBackup {
 
     fn restore(&self, destination: &mut File) -> std::io::Result<()> {
         #[cfg(test)]
-        if env::var_os("MACO_TEST_FAIL_TEE_RESTORE").is_some() {
+        if env::var_os("MARS_TEST_FAIL_TEE_RESTORE").is_some() {
             return Err(std::io::Error::other(
                 "synthetic tee backup restore failure",
             ));
@@ -601,8 +601,8 @@ fn stamp_agent_lifecycle_environment(
         EnvironmentMode::InheritAndSet(values) | EnvironmentMode::ClearAndSet(values) => values,
         EnvironmentMode::Inherit => return,
     };
-    values.insert(MACO_RUN_ID_ENV.to_string(), metadata.run_id().to_string());
-    values.insert(MACO_TASK_ID_ENV.to_string(), metadata.task_id().to_string());
+    values.insert(MARS_RUN_ID_ENV.to_string(), metadata.run_id().to_string());
+    values.insert(MARS_TASK_ID_ENV.to_string(), metadata.task_id().to_string());
 }
 
 fn configure_environment(command: &mut Command, environment: &EnvironmentMode) {
@@ -2120,7 +2120,7 @@ fn minimize_sandbox_roots(roots: &mut Vec<PathBuf>) {
 /// `lstat` one entry of a sandbox tree scan.
 ///
 /// Returns `Ok(None)` for a child entry that disappeared between `read_dir` and `lstat`,
-/// such as the temporary file of an atomic rename performed by a concurrent MACO
+/// such as the temporary file of an atomic rename performed by a concurrent MARS
 /// process (`.registry.json.<nonce>.tmp`). An entry that no longer exists cannot be
 /// mounted into or inherited by the sandbox, so refusing the launch for it would only
 /// turn unrelated concurrent activity into a spurious containment failure. The scan

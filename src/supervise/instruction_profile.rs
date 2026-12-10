@@ -6,7 +6,7 @@
 
 use super::{current_model_capability_policy, ModelCapabilityClass};
 
-pub const WEAK_MECHANICAL_INSTRUCTION_PROFILE_ID: &str = "maco-weak-mechanical-lite-v1";
+pub const WEAK_MECHANICAL_INSTRUCTION_PROFILE_ID: &str = "mars-weak-mechanical-lite-v1";
 
 const WEAK_MECHANICAL_INSTRUCTION_PROFILE_BODY: &str = "\
 This session uses the weak-mechanical instruction profile.
@@ -134,7 +134,7 @@ mod tests {
         );
         let section =
             instruction_profile_prompt_section(Some(BALANCED_PROFILE_MODEL), Some("medium"));
-        assert!(section.contains("INSTRUCTION_PROFILE: maco-weak-mechanical-lite-v1"));
+        assert!(section.contains("INSTRUCTION_PROFILE: mars-weak-mechanical-lite-v1"));
         assert!(section.contains("Reason: low_tier_capability"));
         assert!(section.contains("stop and report the block"));
         assert!(

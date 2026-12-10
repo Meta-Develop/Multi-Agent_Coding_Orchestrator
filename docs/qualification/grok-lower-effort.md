@@ -37,7 +37,7 @@ Model matching uses only two explicit label pairs: `grok-4.6` / `grok-4.6-build`
 and `grok-4.7` / `grok-4.7-build`. The first is backed by the retained accepted
 `e2e-mixed-main-ba41-c30b` headless Worker log (SHA-256
 `ef06c217147682fb3e1d8e29bc4c511b8bd401fb29c916cde06c0f6af8d5a3a2`).
-The second is backed by the [#616 CLI 1.0.41 native headless receipt](https://github.com/Meta-Develop/Multi-Agent_Coding_Orchestrator/issues/616#issuecomment-5827977323):
+The second is backed by the [#616 CLI 1.0.41 native headless receipt](https://github.com/Meta-Develop/Multi-Agent_Runtime_System/issues/616#issuecomment-5827977323):
 request `grok-4.7`, terminal `modelUsage` key `grok-4.7-build`.
 These mappings establish label compatibility only, without pricing, billing,
 effort or ACP qualification claims. Unknown labels never match; no suffix or
@@ -78,29 +78,29 @@ Offline validation (does not evaluate those account/prior gates):
 ```bash
 fixture=examples/supervise/qualification-grok-lower-effort.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$maco" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After the exact eligibility gates pass, run with the existing managed account:
 
 ```bash
-export MACO_GROK_BIN="$(readlink -f "$(command -v grok)")"
-test -f "$MACO_GROK_BIN" && test ! -L "$MACO_GROK_BIN" || exit 1
+export MARS_GROK_BIN="$(readlink -f "$(command -v grok)")"
+test -f "$MARS_GROK_BIN" && test ! -L "$MARS_GROK_BIN" || exit 1
 test -n "$prior" && test -f "$repo/$prior" || exit 1
-unset MACO_GROK_INTERACTION_PROTOCOL
-"$MACO_GROK_BIN" --version > "$OUT/grok-version.txt"
-sha256sum "$MACO_GROK_BIN" > "$OUT/grok-sha256.txt"
+unset MARS_GROK_INTERACTION_PROTOCOL
+"$MARS_GROK_BIN" --version > "$OUT/grok-version.txt"
+sha256sum "$MARS_GROK_BIN" > "$OUT/grok-sha256.txt"
 sha256sum "$repo/$prior" > "$OUT/prior-sha256.txt"
 run_id=qualification-grok-low-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- env MACO_GROK_BIN="$MACO_GROK_BIN" \
-  "$maco" supervise run "$fixture" --runtime codex --repo "$repo" \
+  --working-directory="$repo" -- env MARS_GROK_BIN="$MARS_GROK_BIN" \
+  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --codex-bin codex --prior-data "$prior" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$maco" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" supervise collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

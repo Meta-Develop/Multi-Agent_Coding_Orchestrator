@@ -5,7 +5,7 @@ use super::*;
 fn deepseek_cited_capture_to_researcher_acceptance_requires_successful_exact_read() {
     use crate::external_agent::deepseek_tests::{capture, command, fixture_events, stream};
     let (temp, repo_path) = injected_repository();
-    for root in [".maco", ".maco-cache", ".codex", ".agents"] {
+    for root in [".mars", ".mars-cache", ".codex", ".agents"] {
         fs::create_dir_all(repo_path.join(root)).unwrap();
     }
     let mut assignment = injected_assignment(false);
@@ -554,7 +554,7 @@ fn worker_command_supersession_requires_clean_evidence() {
         match cause {
             "sandbox" => unclean.sandbox_denials.push(denial_fixture(
                 SandboxDenialBoundary::InnerCodex,
-                "maco_external_codex_inner_v1",
+                "mars_external_codex_inner_v1",
                 Some("AGENTS.md"),
                 SandboxDenialRetryability::RequiresDeclaredException,
             )),
@@ -1398,9 +1398,9 @@ fn typed_decomposition_prompt_report_and_final_evidence_remain_gated() {
         &assignment,
         worker,
         &metadata,
-        Path::new("/tmp/maco-run"),
-        Path::new("/tmp/maco-run/incoming"),
-        Path::new("/tmp/maco-run/schemas/worker-report.schema.json"),
+        Path::new("/tmp/mars-run"),
+        Path::new("/tmp/mars-run/incoming"),
+        Path::new("/tmp/mars-run/schemas/worker-report.schema.json"),
     )
     .expect("render typed worker prompt");
     assert!(prompt.contains("Assignment kind: megafile_decomposition"));
@@ -2051,11 +2051,11 @@ fn observed_worker_journal_parent_rejects_forged_delta_worktree_and_base() {
 fn worker_journal_reconciliation_accepts_exact_multiline_and_failed_command_identities() {
     let assignment = injected_assignment(true);
     let report_path = Path::new("worker-journal-exact-command-identities.json");
-    let cwd = PathBuf::from("/native/local/tmp/c6/a1/.maco/worktrees/r/assignment-001");
+    let cwd = PathBuf::from("/native/local/tmp/c6/a1/.mars/worktrees/r/assignment-001");
     let multiline_command = vec![
         "bash".to_string(),
         "-lc".to_string(),
-        "set -euo pipefail\nprivate_git=/native/local/tmp/c6/a1/r/.git/worktrees/assignment-001/maco-private-git-v1\ncommon_objects=/native/local/tmp/c6/a1/r/.git/objects\nGIT_ALTERNATE_OBJECT_DIRECTORIES=\"$common_objects\" git --git-dir=\"$private_git\" --work-tree=/native/local/tmp/c6/a1/.maco/worktrees/r/assignment-001 status --short".to_string(),
+        "set -euo pipefail\nprivate_git=/native/local/tmp/c6/a1/r/.git/worktrees/assignment-001/mars-private-git-v1\ncommon_objects=/native/local/tmp/c6/a1/r/.git/objects\nGIT_ALTERNATE_OBJECT_DIRECTORIES=\"$common_objects\" git --git-dir=\"$private_git\" --work-tree=/native/local/tmp/c6/a1/.mars/worktrees/r/assignment-001 status --short".to_string(),
     ];
     let failed_command = vec![
         "bash".to_string(),
@@ -2111,7 +2111,7 @@ fn worker_journal_reconciliation_accepts_exact_multiline_and_failed_command_iden
     for wrong_cwd in [
         ".",
         "/private/other-worker",
-        " /native/local/tmp/c6/a1/.maco/worktrees/r/assignment-001",
+        " /native/local/tmp/c6/a1/.mars/worktrees/r/assignment-001",
     ] {
         let mut wrong = injected_child_report(&assignment);
         wrong.worker_reports[0].commands_run = exact.worker_reports[0].commands_run.clone();
@@ -2174,7 +2174,7 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             observation: None,
         };
         let patch = format!(
-            "*** Begin Patch\n*** Update File: {}/README.md\n@@\n original\n+Hello from MACO\n*** End Patch",
+            "*** Begin Patch\n*** Update File: {}/README.md\n@@\n original\n+Hello from MARS\n*** End Patch",
             worktree.display()
         );
         let native_argv = vec!["apply_patch".to_string(), patch];
@@ -2182,7 +2182,7 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             "wrapped_shell" => vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "printf 'Hello from MACO\\n' >> README.md".into(),
+                "printf 'Hello from MARS\\n' >> README.md".into(),
             ],
             "native_payload" => native_argv.clone(),
             _ => vec!["true".into()],
@@ -2198,12 +2198,12 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
             .unwrap();
             // Stand in for the runtime's native edit; observation must not
             // launch apply_patch or apply its payload a second time.
-            fs::write(worktree.join("README.md"), "original\nHello from MACO\n").unwrap();
+            fs::write(worktree.join("README.md"), "original\nHello from MARS\n").unwrap();
         }
         let verify_argv = vec![
             "/bin/sh".into(),
             "-c".into(),
-            "test \"$(cat README.md)\" = \"$(printf 'original\\nHello from MACO')\"".into(),
+            "test \"$(cat README.md)\" = \"$(printf 'original\\nHello from MARS')\"".into(),
         ];
         if matches!(mode, "native_pending" | "native_relaunch") {
             if mode == "native_relaunch" {
@@ -2308,7 +2308,7 @@ fn worker_journal_native_and_wrapped_edit_reports_require_exact_observed_command
         assert_eq!(finalized.status, ReviewStatus::Succeeded);
         assert_eq!(
             fs::read_to_string(worktree.join("README.md")).unwrap(),
-            "original\nHello from MACO\n"
+            "original\nHello from MARS\n"
         );
 
         if matches!(mode, "native_pending" | "native_relaunch") {
@@ -2362,7 +2362,7 @@ fn wrapper_journal_fixture(
     let journal = temp.path().canonicalize().unwrap().join("worker.jsonl");
     let metadata = fs::metadata(&journal).unwrap();
     let binding = WorkerJournalCommandBinding {
-        executable: PathBuf::from("/run/provided MACO/maco"),
+        executable: PathBuf::from("/run/provided MARS/mars"),
         journal: journal.clone(),
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -2834,7 +2834,7 @@ fn journal_record_reference_fixture(
     let mut journals =
         injected_worker_journal_evidence(WorkerExecutionJournalStatus::Loaded(entries));
     journals.get_mut("worker-a").unwrap().command_binding = Some(WorkerJournalCommandBinding {
-        executable: PathBuf::from("/run/provided MACO/maco"),
+        executable: PathBuf::from("/run/provided MARS/mars"),
         journal,
         device: metadata.dev(),
         inode: metadata.ino(),
@@ -2968,7 +2968,7 @@ fn journal_record_reference_completes_omitted_journal_commands() {
         finding.severity == FindingSeverity::Info
             && finding
                 .message
-                .contains("MACO appended 1 commands_run entries")
+                .contains("MARS appended 1 commands_run entries")
     }));
 }
 
@@ -3003,7 +3003,7 @@ fn journal_record_reference_binds_complete_commands_run() {
     assert!(!report.worker_reports[0]
         .findings
         .iter()
-        .any(|finding| finding.message.contains("MACO appended")));
+        .any(|finding| finding.message.contains("MARS appended")));
 }
 
 #[cfg(target_os = "linux")]
@@ -3666,7 +3666,7 @@ fn primary_integrity_matrix_covers_index_flags_split_sparse_submodule_non_utf8_a
 
     let mut before = base.clone();
     before.status.insert(
-        b".maco-cache/tracked.txt".to_vec(),
+        b".mars-cache/tracked.txt".to_vec(),
         PrimaryStatusState {
             code: *b" M",
             original_path: None,
@@ -3675,7 +3675,7 @@ fn primary_integrity_matrix_covers_index_flags_split_sparse_submodule_non_utf8_a
     let mut after = before.clone();
     after
         .status
-        .get_mut(b".maco-cache/tracked.txt".as_slice())
+        .get_mut(b".mars-cache/tracked.txt".as_slice())
         .unwrap()
         .code = *b"MM";
     cases.push((
@@ -3683,7 +3683,7 @@ fn primary_integrity_matrix_covers_index_flags_split_sparse_submodule_non_utf8_a
         before,
         after,
         "Git status changed",
-        PathBuf::from(".maco-cache/tracked.txt"),
+        PathBuf::from(".mars-cache/tracked.txt"),
     ));
 
     for (name, before, after, detail, path) in cases {
@@ -3708,13 +3708,13 @@ fn primary_integrity_matrix_covers_index_flags_split_sparse_submodule_non_utf8_a
         .tag = b'h';
     assert!(primary_integrity_changes(&stable_flagged, &stable_flagged).is_empty());
     for path in [
-        b".maco/run.json".as_slice(),
-        b".maco-cache/state.json".as_slice(),
+        b".mars/run.json".as_slice(),
+        b".mars-cache/state.json".as_slice(),
         b".agents/live/claims/test.md".as_slice(),
     ] {
         assert!(is_untracked_runtime_artifact_bytes(path));
     }
-    assert!(!is_untracked_runtime_artifact_bytes(b".maco-visible"));
+    assert!(!is_untracked_runtime_artifact_bytes(b".mars-visible"));
     assert!(!is_untracked_runtime_artifact_bytes(b".agents/config.json"));
 }
 
@@ -3777,8 +3777,8 @@ fn primary_snapshot_captures_real_index_flags_split_storage_and_ignores_untracke
     .expect("repeat stable split-index snapshot");
     assert!(primary_integrity_changes(&split, &split_stable).is_empty());
 
-    fs::create_dir_all(repo_path.join(".maco-cache")).expect("create runtime root");
-    fs::write(repo_path.join(".maco-cache/runtime.json"), "{}\n").expect("write runtime artifact");
+    fs::create_dir_all(repo_path.join(".mars-cache")).expect("create runtime root");
+    fs::write(repo_path.join(".mars-cache/runtime.json"), "{}\n").expect("write runtime artifact");
     let runtime = primary_worktree_snapshot(
         &repo_path,
         SupervisorExecutionRuntime::NonpublishableSimulation,
@@ -3786,16 +3786,16 @@ fn primary_snapshot_captures_real_index_flags_split_storage_and_ignores_untracke
     .expect("snapshot runtime artifact");
     assert!(!runtime
         .status
-        .contains_key(b".maco-cache/runtime.json".as_slice()));
+        .contains_key(b".mars-cache/runtime.json".as_slice()));
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn primary_snapshot_verified_traverses_submodule_without_maco_state() {
+fn primary_snapshot_verified_traverses_submodule_without_mars_state() {
     let (_temp, repo_path) = injected_repository();
     let (_source_temp, source_path) = injected_repository();
     crate::safe_state::SafeRoot::open_or_create(repo_path.join(".git/maco/state"))
-        .expect("parent has existing MACO state");
+        .expect("parent has existing MARS state");
     run_injected_git(
         &repo_path,
         &[
@@ -3810,11 +3810,11 @@ fn primary_snapshot_verified_traverses_submodule_without_maco_state() {
     commit_injected_repository(&repo_path, "track ordinary submodule");
     let submodule_path = repo_path.join("ordinary");
     let submodule = crate::git_repository::open(&submodule_path).expect("open submodule");
-    let maco_path = submodule.commondir().join("maco");
-    assert!(!maco_path.exists());
+    let mars_path = submodule.commondir().join("maco");
+    assert!(!mars_path.exists());
 
     let before = primary_worktree_snapshot(&repo_path, SupervisorExecutionRuntime::Verified)
-        .expect("Verified baseline must traverse ordinary submodule without MACO state");
+        .expect("Verified baseline must traverse ordinary submodule without MARS state");
     assert!(before.inspection_problem().is_none());
     let PrimaryPathState::Directory {
         nested_repository: Some(nested),
@@ -3825,8 +3825,8 @@ fn primary_snapshot_verified_traverses_submodule_without_maco_state() {
     };
     assert!(nested.index.contains_key(&injected_index_key("README.md")));
     assert!(
-        !maco_path.exists(),
-        "snapshot must not initialize MACO state"
+        !mars_path.exists(),
+        "snapshot must not initialize MARS state"
     );
 
     fs::write(submodule_path.join("README.md"), "submodule edit\n").expect("edit submodule");
@@ -3836,13 +3836,13 @@ fn primary_snapshot_verified_traverses_submodule_without_maco_state() {
         .paths
         .contains(&PathBuf::from("ordinary")));
 
-    crate::safe_state::SafeRoot::open_or_create(&maco_path).expect("empty MACO directory");
+    crate::safe_state::SafeRoot::open_or_create(&mars_path).expect("empty MARS directory");
     let partial = primary_worktree_snapshot(&repo_path, SupervisorExecutionRuntime::Verified)
-        .expect("safely absent state below existing MACO directory");
+        .expect("safely absent state below existing MARS directory");
     assert!(partial.inspection_problem().is_none());
-    assert!(!maco_path.join("state").exists());
+    assert!(!mars_path.join("state").exists());
 
-    crate::safe_state::SafeRoot::open_or_create(maco_path.join("state"))
+    crate::safe_state::SafeRoot::open_or_create(mars_path.join("state"))
         .expect("existing submodule state");
     let existing = primary_worktree_snapshot(&repo_path, SupervisorExecutionRuntime::Verified)
         .expect("existing submodule state remains supported");
@@ -3913,8 +3913,8 @@ fn primary_snapshot_verified_rejects_unsafe_or_inaccessible_state_paths() {
 fn primary_snapshot_allows_managed_default_creation_and_still_detects_primary_edits() {
     skip_without_containment!();
     let (_temp, repo_path) = injected_repository();
-    fs::create_dir_all(repo_path.join(".maco")).expect("runtime directory");
-    fs::write(repo_path.join(".maco/tracked.txt"), "tracked runtime\n")
+    fs::create_dir_all(repo_path.join(".mars")).expect("runtime directory");
+    fs::write(repo_path.join(".mars/tracked.txt"), "tracked runtime\n")
         .expect("tracked runtime file");
     commit_injected_repository(&repo_path, "track runtime file");
     fs::write(repo_path.join(".gitignore"), "ignored.txt\n").expect("ignore ordinary primary file");
@@ -3942,10 +3942,10 @@ fn primary_snapshot_allows_managed_default_creation_and_still_detects_primary_ed
         .expect("create authenticated managed lane");
     assert_eq!(
         lane.path,
-        repo_path.join(".maco/worktrees/repo/integrity-child")
+        repo_path.join(".mars/worktrees/repo/integrity-child")
     );
     assert!(repo_path
-        .join(".maco/worktrees/repo/.cargo/config.toml")
+        .join(".mars/worktrees/repo/.cargo/config.toml")
         .is_file());
     let generated = primary_worktree_snapshot(
         &repo_path,
@@ -3959,7 +3959,7 @@ fn primary_snapshot_allows_managed_default_creation_and_still_detects_primary_ed
     )
     .expect("primary edit");
     fs::write(
-        repo_path.join(".maco/tracked.txt"),
+        repo_path.join(".mars/tracked.txt"),
         "changed tracked runtime\n",
     )
     .expect("tracked runtime edit");
@@ -3979,7 +3979,7 @@ fn primary_snapshot_allows_managed_default_creation_and_still_detects_primary_ed
     let changes = primary_integrity_changes(&generated, &after);
     for path in [
         "README.md",
-        ".maco/tracked.txt",
+        ".mars/tracked.txt",
         "ignored.txt",
         ".worktrees/foreign.txt",
     ] {
@@ -3993,9 +3993,9 @@ fn primary_snapshot_allows_managed_default_creation_and_still_detects_primary_ed
 #[test]
 fn primary_snapshot_detects_changes_to_preexisting_dirty_untracked_and_tracked_runtime_paths() {
     let (_temp, repo_path) = injected_repository();
-    fs::create_dir_all(repo_path.join(".maco-cache")).expect("create tracked runtime root");
+    fs::create_dir_all(repo_path.join(".mars-cache")).expect("create tracked runtime root");
     fs::write(
-        repo_path.join(".maco-cache/tracked.txt"),
+        repo_path.join(".mars-cache/tracked.txt"),
         "tracked runtime\n",
     )
     .expect("write tracked runtime file");
@@ -4028,7 +4028,7 @@ fn primary_snapshot_detects_changes_to_preexisting_dirty_untracked_and_tracked_r
     )
     .expect("mutate untracked path");
     fs::write(
-        repo_path.join(".maco-cache/tracked.txt"),
+        repo_path.join(".mars-cache/tracked.txt"),
         "changed tracked runtime\n",
     )
     .expect("mutate tracked runtime path");
@@ -4041,7 +4041,7 @@ fn primary_snapshot_detects_changes_to_preexisting_dirty_untracked_and_tracked_r
     for path in [
         PathBuf::from("README.md"),
         PathBuf::from("operator-notes.txt"),
-        PathBuf::from(".maco-cache/tracked.txt"),
+        PathBuf::from(".mars-cache/tracked.txt"),
     ] {
         assert!(
             changes.paths.contains(&path),

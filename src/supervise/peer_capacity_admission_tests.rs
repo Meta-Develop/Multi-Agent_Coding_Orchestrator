@@ -89,7 +89,7 @@ fn fixture() -> (SupervisedSshHost, Arc<DispatchSeam>) {
     let at = now();
     let target: SshTargetConfig = serde_json::from_value(serde_json::json!({
         "host_id": "capacity-fixture", "endpoint": "fixture.invalid", "user": "runner",
-        "port": 22, "root": "/srv/maco", "helper": "/usr/bin/maco",
+        "port": 22, "root": "/srv/mars", "helper": "/usr/bin/mars",
     }))
     .unwrap();
     let seam = Arc::new(DispatchSeam::default());

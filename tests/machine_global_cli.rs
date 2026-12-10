@@ -243,7 +243,7 @@ fn machine_global_cli_quarantines_restores_and_purges_after_grace() -> Result<()
         .as_str()
         .context("first cleanup name")?;
     assert_eq!(first["targets"][0]["state"], "quarantined");
-    assert!(first_cleanup.starts_with(".maco-delete-v2-"));
+    assert!(first_cleanup.starts_with(".mars-delete-v2-"));
     assert_eq!(Path::new(first_cleanup).components().count(), 1);
     assert!(!target.exists());
     assert!(fixture.root.join(first_quarantine).is_dir());
@@ -401,14 +401,14 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 fn run(args: &[&str]) -> Result<Output> {
-    Command::new(BIN).args(args).output().context("run maco")
+    Command::new(BIN).args(args).output().context("run mars")
 }
 
 fn success_json(args: &[&str]) -> Result<Value> {
     let output = run(args)?;
     if !output.status.success() {
         bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -418,7 +418,7 @@ fn success_json(args: &[&str]) -> Result<Value> {
 fn denied_json(args: &[&str]) -> Result<Value> {
     let output = run(args)?;
     if output.status.success() {
-        bail!("expected maco command denial");
+        bail!("expected mars command denial");
     }
     serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
@@ -435,7 +435,7 @@ fn quarantine_entries(root: &Path) -> Result<Vec<PathBuf>> {
         if entry
             .file_name()
             .to_string_lossy()
-            .starts_with(".maco-quarantine-v1-")
+            .starts_with(".mars-quarantine-v1-")
         {
             entries.push(entry.path());
         }

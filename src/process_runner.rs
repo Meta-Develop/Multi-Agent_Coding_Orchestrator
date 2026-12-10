@@ -52,8 +52,8 @@ use crate::pinned_exec::PINNED_EXEC_DESCRIPTOR_NAME;
 
 use crate::{
     agent_lifecycle::{
-        authorize_process_launch_before_spawn, AgentLaunchMetadata, AgentRegistry, MACO_RUN_ID_ENV,
-        MACO_TASK_ID_ENV,
+        authorize_process_launch_before_spawn, AgentLaunchMetadata, AgentRegistry, MARS_RUN_ID_ENV,
+        MARS_TASK_ID_ENV,
     },
     external_agent::EnvironmentFailure,
     mutation_taxonomy::ConsumedMechanicalExecutorProof,
@@ -65,8 +65,8 @@ pub use nested_usage::{
     encode_nested_usage_record, harvest_nested_usage_journal, parent_span_id,
     prepare_nested_usage_journal, reconcile_nested_usage, stamp_nested_usage_environment,
     NestedUsageCompleteness, NestedUsageObservation, NestedUsageReconciliation, NestedUsageRequest,
-    NestedUsageRuntimeKind, NestedWorkerUsageRecord, MACO_NESTED_USAGE_JOURNAL_ENV,
-    MACO_PARENT_SPAN_ID_ENV, NESTED_USAGE_SCHEMA_V1,
+    NestedUsageRuntimeKind, NestedWorkerUsageRecord, MARS_NESTED_USAGE_JOURNAL_ENV,
+    MARS_PARENT_SPAN_ID_ENV, NESTED_USAGE_SCHEMA_V1,
 };
 
 const PIPE_READ_CHUNK_SIZE: usize = 8 * 1024;
@@ -478,13 +478,13 @@ child_running() {
 }
 
 fail_guardian() {
-    printf 'maco containment guardian: %s\n' "$1" >&2
+    printf 'mars containment guardian: %s\n' "$1" >&2
     exit 125
 }
 
 # Root rejection metadata never includes source, options, paths or arguments.
 fail_isolated_root() {
-    printf 'maco containment guardian root: results=%s shape=%s fstype=%s kernel_type=%s ro=%s\n' "$isolated_result_count" "$isolated_shape" "$isolated_fstype_metadata" "$isolated_kernel_metadata" "$isolated_read_only" >&2
+    printf 'mars containment guardian root: results=%s shape=%s fstype=%s kernel_type=%s ro=%s\n' "$isolated_result_count" "$isolated_shape" "$isolated_fstype_metadata" "$isolated_kernel_metadata" "$isolated_read_only" >&2
     fail_guardian "$1"
 }
 
@@ -2446,7 +2446,7 @@ pub struct ProcessSpec {
     pub command: ProcessCommand,
     pub current_dir: PathBuf,
     pub environment: EnvironmentMode,
-    /// Explicit MACO lifecycle identity for a provider-backed agent process. When present, the
+    /// Explicit MARS lifecycle identity for a provider-backed agent process. When present, the
     /// shared runner stamps its run/task environment and registers the exact launched PID.
     pub agent_lifecycle: Option<AgentLaunchMetadata>,
     /// Required by default. Use [`ProcessSpec::with_containment`] to make a trusted compatibility
@@ -2489,7 +2489,7 @@ pub struct ProcessSpec {
     pub stdout: StreamCapture,
     pub stderr: StreamCapture,
     /// Optional nested-worker usage journal harvested after the child returns. When set, the
-    /// runner stamps [`MACO_NESTED_USAGE_JOURNAL_ENV`] and [`MACO_PARENT_SPAN_ID_ENV`] so a nested
+    /// runner stamps [`MARS_NESTED_USAGE_JOURNAL_ENV`] and [`MARS_PARENT_SPAN_ID_ENV`] so a nested
     /// Fake or CLI worker can emit role-tagged usage across the process boundary.
     pub nested_usage: Option<NestedUsageRequest>,
     /// Opaque consumed mechanical-executor proof. Public constructors cannot set
@@ -2629,7 +2629,7 @@ impl ProcessSpec {
         self
     }
 
-    /// Marks this spec as a MACO-managed agent launch.
+    /// Marks this spec as a MARS-managed agent launch.
     ///
     /// Environment stamping is applied both here for inspectable built-spec evidence and again at
     /// [`run_process`] entry so later builder calls cannot accidentally discard the identifiers.
@@ -3707,11 +3707,11 @@ fn run_process_cancellable_with_interaction(
     )?;
 
     #[cfg(test)]
-    if env::var_os("MACO_TEST_ABORT_BEFORE_CHILD_SPAWN").is_some() {
+    if env::var_os("MARS_TEST_ABORT_BEFORE_CHILD_SPAWN").is_some() {
         std::process::abort();
     }
     #[cfg(test)]
-    if env::var_os("MACO_TEST_FAIL_BEFORE_CHILD_SPAWN").is_some() {
+    if env::var_os("MARS_TEST_FAIL_BEFORE_CHILD_SPAWN").is_some() {
         return Err(ProcessRunError::Spawn {
             label: spec.label.clone(),
             command: command_display.clone(),
@@ -3734,7 +3734,7 @@ fn run_process_cancellable_with_interaction(
         source: with_phase_diagnostics(source, timings.snapshot(Instant::now())),
     })?;
     #[cfg(test)]
-    if let Some(marker) = env::var_os("MACO_TEST_AFTER_CHILD_SPAWN_MARKER") {
+    if let Some(marker) = env::var_os("MARS_TEST_AFTER_CHILD_SPAWN_MARKER") {
         if let Err(source) = fs::write(marker, b"spawned") {
             let error = ProcessRunError::IoSetup {
                 label: spec.label.clone(),
@@ -3744,7 +3744,7 @@ fn run_process_cancellable_with_interaction(
             let cleanup = terminate_unowned_child(&mut child, &spec.label);
             return Err(append_process_run_error_cleanup(error, cleanup));
         }
-        while env::var_os("MACO_TEST_HOLD_AFTER_CHILD_SPAWN").is_some() {
+        while env::var_os("MARS_TEST_HOLD_AFTER_CHILD_SPAWN").is_some() {
             thread::sleep(POLL_INTERVAL);
         }
     }
@@ -3773,7 +3773,7 @@ fn run_process_cancellable_with_interaction(
     }
     let prepared_io_result = {
         #[cfg(test)]
-        if env::var_os("MACO_TEST_FAIL_PRE_RELEASE_IO_SETUP").is_some() {
+        if env::var_os("MARS_TEST_FAIL_PRE_RELEASE_IO_SETUP").is_some() {
             Err(std::io::Error::other(
                 "synthetic pre-release child I/O setup failure",
             ))
@@ -5531,7 +5531,7 @@ fn prepare_tees(
         ));
     }
     #[cfg(all(test, unix))]
-    if let Some(pid_path) = env::var_os("MACO_TEST_TEE_HELPER_PID_FILE") {
+    if let Some(pid_path) = env::var_os("MARS_TEST_TEE_HELPER_PID_FILE") {
         let pids = [&transaction.stdout, &transaction.stderr]
             .into_iter()
             .flatten()
@@ -5737,7 +5737,7 @@ impl PreparedTee {
         #[cfg(not(test))]
         let _ = stream;
         #[cfg(test)]
-        if env::var_os("MACO_TEST_FAIL_TEE_HELPER_STREAM").as_deref() == Some(OsStr::new(stream)) {
+        if env::var_os("MARS_TEST_FAIL_TEE_HELPER_STREAM").as_deref() == Some(OsStr::new(stream)) {
             return Err(std::io::Error::other(format!(
                 "synthetic {stream} tee helper startup failure"
             )));
@@ -5759,7 +5759,7 @@ impl PreparedTee {
         #[cfg(not(test))]
         let _ = stream;
         #[cfg(test)]
-        if env::var_os("MACO_TEST_FAIL_TEE_TRUNCATE_STREAM").as_deref() == Some(OsStr::new(stream))
+        if env::var_os("MARS_TEST_FAIL_TEE_TRUNCATE_STREAM").as_deref() == Some(OsStr::new(stream))
         {
             return Err(std::io::Error::other(format!(
                 "synthetic {stream} tee truncate failure"
@@ -5842,7 +5842,7 @@ pub(crate) fn cursor_providerless_offline_uds_systemd_properties_for_test(
         io::Error::other("providerless Cursor test profile did not resolve a systemd sandbox")
     })?;
     let mut command = Command::new("systemd-run");
-    let runtime_dir = Path::new("/run/user/1000/maco-test-runtime");
+    let runtime_dir = Path::new("/run/user/1000/mars-test-runtime");
     apply_systemd_sandbox_properties(&mut command, &sandbox, runtime_dir);
     command
         .arg(systemd_path_property("BindPaths=", runtime_dir, false))
@@ -5901,7 +5901,7 @@ pub(crate) fn external_codex_systemd_properties_for_test(
     apply_systemd_sandbox_properties(
         &mut command,
         &sandbox,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     Ok(command
         .get_args()
@@ -5931,7 +5931,7 @@ pub(crate) fn external_claude_systemd_properties_for_test(
     apply_systemd_sandbox_properties(
         &mut command,
         &sandbox,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     Ok(command
         .get_args()
@@ -5960,7 +5960,7 @@ pub(crate) fn external_grok_systemd_properties_for_test(
     apply_systemd_sandbox_properties(
         &mut command,
         &sandbox,
-        Path::new("/run/user/1000/maco-test-runtime"),
+        Path::new("/run/user/1000/mars-test-runtime"),
     );
     Ok(command
         .get_args()

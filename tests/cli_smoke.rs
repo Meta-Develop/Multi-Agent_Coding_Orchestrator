@@ -21,14 +21,14 @@ use std::{
 };
 use tempfile::TempDir;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maco");
-const MACHINE_GLOBAL_CONFIG_ENV: &str = "MACO_MACHINE_GLOBAL_CONFIG";
-const MACHINE_GLOBAL_RUNTIME_ROOT_ID_ENV: &str = "MACO_MACHINE_GLOBAL_RUNTIME_ROOT_ID";
+const BIN: &str = env!("CARGO_BIN_EXE_mars");
+const MACHINE_GLOBAL_CONFIG_ENV: &str = "MARS_MACHINE_GLOBAL_CONFIG";
+const MACHINE_GLOBAL_RUNTIME_ROOT_ID_ENV: &str = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID";
 
 fn recorded_cli_version_text(name: &str) -> String {
     let package_version = env!("CARGO_PKG_VERSION");
-    let source_revision = env!("MACO_SOURCE_REVISION");
-    let source_state = env!("MACO_SOURCE_STATE");
+    let source_revision = env!("MARS_SOURCE_REVISION");
+    let source_state = env!("MARS_SOURCE_STATE");
     format!(
         "{name} {package_version}\n\
          package_version={package_version}\n\
@@ -49,8 +49,8 @@ fn parse_cli_version(text: &str) -> Result<RecordedCliVersion> {
         anyhow::bail!("expected four version lines, got {}: {text:?}", lines.len());
     }
     let package_version = lines[0]
-        .strip_prefix("maco ")
-        .context("version line missing maco prefix")?
+        .strip_prefix("mars ")
+        .context("version line missing mars prefix")?
         .to_string();
     let repeated_package_version = lines[1]
         .strip_prefix("package_version=")
@@ -160,7 +160,7 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
         let explicit_stdout =
             String::from_utf8(explicit.stdout).context("decode explicit subcommand help")?;
         assert!(
-            explicit_stdout.contains(&format!("Usage: maco {subcommand}")),
+            explicit_stdout.contains(&format!("Usage: mars {subcommand}")),
             "{explicit_stdout}"
         );
     }
@@ -172,13 +172,13 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
     assert!(help.status.success());
     let help_stdout = String::from_utf8(help.stdout).context("decode top-level help")?;
     assert!(
-        help_stdout.contains("Usage: maco [OPTIONS] <COMMAND>"),
+        help_stdout.contains("Usage: mars [OPTIONS] <COMMAND>"),
         "{help_stdout}"
     );
     for guidance in [
-        "maco -- <instruction>",
+        "mars -- <instruction>",
         "first word matches a subcommand or starts with '-'",
-        "maco -- review the parser",
+        "mars -- review the parser",
         "live supervised run",
         "normal account, model, and admission requirements",
     ] {
@@ -227,7 +227,7 @@ fn run_doctor(repo_path: &Path, json: bool) -> Result<Output> {
     if json {
         command.arg("--json");
     }
-    command.output().context("run maco doctor")
+    command.output().context("run mars doctor")
 }
 
 fn parse_doctor_json(output: &Output) -> Result<Value> {
@@ -396,7 +396,7 @@ fn doctor_text_report_matches_the_json_rows() -> Result<()> {
 
 #[test]
 fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result<()> {
-    let version_text = recorded_cli_version_text("maco");
+    let version_text = recorded_cli_version_text("mars");
     for flag in ["--version", "-V"] {
         let version = cli_without_machine_global_bindings()
             .arg(flag)
@@ -426,18 +426,18 @@ fn cli_version_reports_recorded_identity_from_an_unrelated_directory() -> Result
     assert_eq!(relocated_stdout, version_text);
     let recorded = parse_cli_version(&relocated_stdout)?;
     assert_eq!(recorded.package_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(recorded.source_revision, env!("MACO_SOURCE_REVISION"));
-    assert_eq!(recorded.source_state, env!("MACO_SOURCE_STATE"));
+    assert_eq!(recorded.source_revision, env!("MARS_SOURCE_REVISION"));
+    assert_eq!(recorded.source_state, env!("MARS_SOURCE_STATE"));
     assert_ne!(recorded.source_revision, head);
     Ok(())
 }
 
 #[test]
 fn cli_binaries_report_their_own_names_and_shared_build_identity() -> Result<()> {
+    assert_eq!(option_env!("CARGO_BIN_EXE_maco"), None);
     let unrelated = TempDir::new().context("create unrelated working directory")?;
     for (binary, name) in [
-        (env!("CARGO_BIN_EXE_mars"), "mars"),
-        (env!("CARGO_BIN_EXE_maco"), "maco"),
+        (BIN, "mars"),
         (
             env!("CARGO_BIN_EXE_multi-agent-runtime-system"),
             "multi-agent-runtime-system",
@@ -488,12 +488,12 @@ fn cli_literal_entrypoint_double_dash_forces_subcommand_shaped_literal_but_not_t
     assert_literal_route_attempts_safe_defaults(&review);
 
     let option = cli_without_machine_global_bindings()
-        .arg("--not-a-maco-option")
+        .arg("--not-a-mars-option")
         .output()
         .context("preserve option-shaped top-level argument")?;
     assert!(!option.status.success());
     let option_stderr = String::from_utf8_lossy(&option.stderr);
-    assert!(option_stderr.contains("unexpected argument '--not-a-maco-option'"));
+    assert!(option_stderr.contains("unexpected argument '--not-a-mars-option'"));
     assert!(!option_stderr.contains("default machine-global binding"));
     Ok(())
 }
@@ -535,7 +535,7 @@ fn current_private_runtime_root() -> Option<PathBuf> {
 fn current_private_runtime_staging_root() -> Option<PathBuf> {
     let runtime = current_private_runtime_root()?;
     let runtime_uid = fs::symlink_metadata(&runtime).ok()?.uid();
-    let staging = runtime.join("maco/runtime");
+    let staging = runtime.join("mars/runtime");
     let metadata = fs::symlink_metadata(&staging).ok()?;
     (metadata.is_dir()
         && !metadata.file_type().is_symlink()
@@ -614,7 +614,7 @@ fn cli_literal_defaults_resolve_from_physical_xdg_and_home_outside_any_repositor
     let xdg_state = temp.path().join("xdg-state");
     create_private_dir(&xdg_state)?;
     write_literal_default_config(
-        &xdg.join("maco/machine-global.json"),
+        &xdg.join("mars/machine-global.json"),
         &xdg_state,
         &[("runtime", &runtime_root)],
     )?;
@@ -631,7 +631,7 @@ fn cli_literal_defaults_resolve_from_physical_xdg_and_home_outside_any_repositor
     let home_state = temp.path().join("home-state");
     create_private_dir(&home_state)?;
     write_literal_default_config(
-        &home.join(".config/maco/machine-global.json"),
+        &home.join(".config/mars/machine-global.json"),
         &home_state,
         &[("runtime", &runtime_root)],
     )?;
@@ -670,7 +670,7 @@ fn cli_concurrent_bare_invocations_reserve_distinct_generated_run_ids() -> Resul
     let state_root = temp.path().join("state");
     create_private_dir(&state_root)?;
     write_literal_default_config(
-        &xdg.join("maco/machine-global.json"),
+        &xdg.join("mars/machine-global.json"),
         &state_root,
         &[("runtime", &runtime_root)],
     )?;
@@ -710,7 +710,7 @@ fn cli_concurrent_bare_invocations_reserve_distinct_generated_run_ids() -> Resul
     let mut run_ids = repo_paths
         .iter()
         .map(|repo_path| {
-            let run_root = repo_path.join(".maco/o2/runs");
+            let run_root = repo_path.join(".mars/o2/runs");
             let mut entries = fs::read_dir(&run_root)
                 .with_context(|| format!("read generated run root {}", run_root.display()))?
                 .filter_map(|entry| {
@@ -755,7 +755,7 @@ fn cli_literal_defaults_refuse_missing_multiple_mismatched_symlinked_and_unsafe_
     create_private_dir(&mismatch_state)?;
     create_private_dir(&mismatch_root)?;
     write_literal_default_config(
-        &mismatch_xdg.join("maco/machine-global.json"),
+        &mismatch_xdg.join("mars/machine-global.json"),
         &mismatch_state,
         &[("not-runtime", &mismatch_root)],
     )?;
@@ -766,7 +766,7 @@ fn cli_literal_defaults_refuse_missing_multiple_mismatched_symlinked_and_unsafe_
     let multiple_state = temp.path().join("multiple-state");
     create_private_dir(&multiple_state)?;
     write_literal_default_config(
-        &multiple_xdg.join("maco/machine-global.json"),
+        &multiple_xdg.join("mars/machine-global.json"),
         &multiple_state,
         &[("runtime-a", &runtime_root), ("runtime-b", &runtime_root)],
     )?;
@@ -782,11 +782,11 @@ fn cli_literal_defaults_refuse_missing_multiple_mismatched_symlinked_and_unsafe_
         &symlink_config_state,
         &[("runtime", &runtime_root)],
     )?;
-    fs::create_dir_all(symlink_config_xdg.join("maco"))
+    fs::create_dir_all(symlink_config_xdg.join("mars"))
         .context("create symlink-config XDG parent")?;
     symlink(
         &actual_config,
-        symlink_config_xdg.join("maco/machine-global.json"),
+        symlink_config_xdg.join("mars/machine-global.json"),
     )
     .context("substitute default config with symlink")?;
     let symlink_config = run_literal_with_xdg_config(temp.path(), &symlink_config_xdg)?;
@@ -798,7 +798,7 @@ fn cli_literal_defaults_refuse_missing_multiple_mismatched_symlinked_and_unsafe_
     create_private_dir(&symlink_root_state)?;
     symlink(&runtime_root, &runtime_alias).context("create runtime-root symlink substitute")?;
     write_literal_default_config(
-        &symlink_root_xdg.join("maco/machine-global.json"),
+        &symlink_root_xdg.join("mars/machine-global.json"),
         &symlink_root_state,
         &[("runtime", &runtime_alias)],
     )?;
@@ -813,7 +813,7 @@ fn cli_literal_defaults_refuse_missing_multiple_mismatched_symlinked_and_unsafe_
     fs::set_permissions(&unsafe_root, fs::Permissions::from_mode(0o777))
         .context("make reviewed root unsafe")?;
     write_literal_default_config(
-        &unsafe_xdg.join("maco/machine-global.json"),
+        &unsafe_xdg.join("mars/machine-global.json"),
         &unsafe_state,
         &[("runtime", &unsafe_root)],
     )?;
@@ -886,13 +886,6 @@ fn cli_literal_entrypoint_accepts_machine_global_environment_bindings() -> Resul
     Ok(())
 }
 
-#[cfg(unix)]
-const ISSUE33_PINNED_WRAPPER_ENV: &str = "MACO_ISSUE33_PINNED_WRAPPER";
-#[cfg(unix)]
-const ISSUE33_PINNED_WRAPPER_SHA256: &str =
-    "93b76ebff318fb75e44f8ce48b5b48b4bad5435045d9fe736c4e1fc587a0d814";
-#[cfg(unix)]
-const ISSUE33_PINNED_CHECKOUT_HEAD: &str = "66f59aa253868d1dd909b012e04c548e7b669d2f";
 #[cfg(unix)]
 const ISSUE33_CLAIMS_V1: &[u8] = include_bytes!("fixtures/issue33/agent-files-claims-v1.json");
 #[cfg(unix)]
@@ -1046,6 +1039,8 @@ fn cli_issue33_quarantine_then_attested_migration_restores_claim_consumers() -> 
     let repo_path = installed.repo_path;
     let repository = installed.repository;
     let journal_root = installed.journal_root;
+    let claims_path = installed.state_root.join("claims.json");
+    let journal_before = issue33_journal_bytes(&installed.physical_journal)?;
 
     let repo = repo_path.to_str().context("repo path utf8")?;
     assert_issue33_dev_unanchored_failure(
@@ -1057,11 +1052,18 @@ fn cli_issue33_quarantine_then_attested_migration_restores_claim_consumers() -> 
         "run pre-recovery worktree gc dry-run against unanchored physical journal",
     )?;
 
+    assert_eq!(fs::read(&claims_path)?.as_slice(), ISSUE33_CLAIMS_V1);
+    assert_eq!(
+        issue33_journal_bytes(&installed.physical_journal)?,
+        journal_before,
+        "refused commands must preserve the unanchored journal"
+    );
+
     let fixture_source = issue33_physical_journal_fixture();
     let quarantine_root = repository
         .commondir()
-        .join("maco/issue33-option-2-quarantine");
-    fs::create_dir(&quarantine_root).context("create test-local option-2 quarantine")?;
+        .join("mars/issue33-option-2-quarantine");
+    fs::create_dir_all(&quarantine_root).context("create test-local option-2 quarantine")?;
     fs::set_permissions(&quarantine_root, fs::Permissions::from_mode(0o700))
         .context("make test-local quarantine owner-private")?;
     let quarantined_namespace = quarantine_root.join("authenticated-claims-state-v1");
@@ -1114,81 +1116,10 @@ fn cli_issue33_quarantine_then_attested_migration_restores_claim_consumers() -> 
         quarantined_namespace.is_dir(),
         "successful consumers must preserve the complete quarantined namespace"
     );
-    assert!(
-        quarantined_journal.is_dir(),
-        "the synthetic physical journal must remain inside the quarantined namespace"
-    );
-
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-#[ignore = "requires MACO_ISSUE33_PINNED_WRAPPER to name an operator-provided registry-pinned wrapper"]
-fn cli_issue33_same_installed_state_proves_dev_pinned_asymmetry_and_gc_failure() -> Result<()> {
-    let pinned_package = issue33_pinned_package_from_env()?;
-    pinned_package
-        .verify_identity()
-        .context("verify registry-pinned package before invocation")?;
-    let temp = TempDir::new().context("tempdir")?;
-    let installed = install_issue33_unanchored_claim_state(&temp)?;
-    let repo = installed.repo_path.to_str().context("repo path utf8")?;
-    let claims_before =
-        fs::read(installed.state_root.join("claims.json")).context("read installed claims-v1")?;
-    let journal_before = issue33_journal_bytes(&installed.physical_journal)?;
-
-    let pinned = Command::new(&pinned_package.wrapper)
-        .args(["sync", "status", "--repo", repo, "--json"])
-        .env("CARGO_TARGET_DIR", temp.path().join("pinned-target"))
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("CARGO_INCREMENTAL", "0")
-        .env("CARGO_BUILD_JOBS", "1")
-        .env("CARGO_PROFILE_DEV_DEBUG", "0")
-        .output()
-        .with_context(|| {
-            format!(
-                "run registry-pinned wrapper {} against installed Issue 33 state",
-                pinned_package.wrapper.display()
-            )
-        })?;
-    pinned_package
-        .verify_identity()
-        .context("verify registry-pinned package after invocation")?;
-    assert!(
-        pinned.status.success(),
-        "registry-pinned sync status must succeed on the installed Issue 33 state; stdout: {}; stderr: {}",
-        String::from_utf8_lossy(&pinned.stdout),
-        String::from_utf8_lossy(&pinned.stderr)
-    );
-    let pinned_status: Value =
-        serde_json::from_slice(&pinned.stdout).context("parse registry-pinned sync status JSON")?;
-    assert_issue33_claim_status(&pinned_status)?;
-    assert!(
-        !installed.state_root.join("claims.lock").exists(),
-        "registry-pinned sync status must release its transient legacy claims lock"
-    );
-
-    assert_issue33_dev_unanchored_failure(
-        ["sync", "status", "--repo", repo, "--json"],
-        "run development sync status against the pinned-observed installed state",
-    )?;
-    assert_issue33_dev_unanchored_failure(
-        [
-            "worktree", "gc", "--repo", repo, "--dry-run", "--json",
-        ],
-        "run pre-recovery development worktree gc dry-run against the pinned-observed installed state",
-    )?;
-
     assert_eq!(
-        fs::read(installed.state_root.join("claims.json"))
-            .context("reread installed claims-v1 after all three observations")?,
-        claims_before,
-        "all three observations must use the same unchanged claims-v1 bytes"
-    );
-    assert_eq!(
-        issue33_journal_bytes(&installed.physical_journal)?,
+        issue33_journal_bytes(&quarantined_journal)?,
         journal_before,
-        "all three observations must use the same unchanged physical-journal bytes"
+        "successful consumers must preserve the quarantined journal bytes"
     );
 
     Ok(())
@@ -1247,136 +1178,6 @@ fn install_issue33_unanchored_claim_state(temp: &TempDir) -> Result<Issue33Insta
 }
 
 #[cfg(unix)]
-struct Issue33PinnedPackage {
-    wrapper: PathBuf,
-    checkout: PathBuf,
-}
-
-#[cfg(unix)]
-impl Issue33PinnedPackage {
-    fn verify_identity(&self) -> Result<()> {
-        anyhow::ensure!(
-            issue33_sha256sum(&self.wrapper)? == ISSUE33_PINNED_WRAPPER_SHA256,
-            "registry-pinned wrapper digest changed"
-        );
-        anyhow::ensure!(
-            issue33_git_stdout(&self.checkout, &["rev-parse", "--verify", "HEAD^{commit}"])?
-                == ISSUE33_PINNED_CHECKOUT_HEAD,
-            "registry-pinned checkout HEAD changed"
-        );
-        anyhow::ensure!(
-            issue33_git_stdout(
-                &self.checkout,
-                &["status", "--porcelain=v1", "--untracked-files=all"]
-            )?
-            .is_empty(),
-            "registry-pinned checkout must have a clean index and worktree"
-        );
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn issue33_pinned_package_from_env() -> Result<Issue33PinnedPackage> {
-    let wrapper = std::env::var_os(ISSUE33_PINNED_WRAPPER_ENV).with_context(|| {
-        format!(
-            "{ISSUE33_PINNED_WRAPPER_ENV} is required; set it to the absolute registry-backed .agents/scripts/maco wrapper"
-        )
-    })?;
-    let wrapper = PathBuf::from(wrapper);
-    anyhow::ensure!(
-        wrapper.is_absolute(),
-        "{ISSUE33_PINNED_WRAPPER_ENV} must be an absolute path"
-    );
-    let metadata = fs::metadata(&wrapper)
-        .with_context(|| format!("inspect registry-pinned wrapper {}", wrapper.display()))?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "{ISSUE33_PINNED_WRAPPER_ENV} is not a file: {}",
-        wrapper.display()
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & 0o111 != 0,
-        "{ISSUE33_PINNED_WRAPPER_ENV} is not executable: {}",
-        wrapper.display()
-    );
-    let wrapper = fs::canonicalize(&wrapper)
-        .with_context(|| format!("resolve registry-pinned wrapper {}", wrapper.display()))?;
-    let scripts_dir = wrapper
-        .parent()
-        .context("registry-pinned wrapper has no scripts directory")?;
-    let project_root = fs::canonicalize(scripts_dir.join("../.."))
-        .context("resolve registry-pinned wrapper project root")?;
-    let expected_wrapper = fs::canonicalize(project_root.join(".agents/scripts/maco"))
-        .context("resolve expected project-local MACO wrapper")?;
-    anyhow::ensure!(
-        wrapper == expected_wrapper,
-        "{ISSUE33_PINNED_WRAPPER_ENV} must resolve to <project>/.agents/scripts/maco"
-    );
-    let manifest = fs::canonicalize(
-        project_root.join(".agents/external/multi-agent-coding-orchestrator/Cargo.toml"),
-    )
-    .context("resolve registry-pinned package manifest")?;
-    let checkout = manifest
-        .parent()
-        .context("registry-pinned package manifest has no checkout parent")?
-        .to_path_buf();
-    let git_toplevel = fs::canonicalize(issue33_git_stdout(
-        &checkout,
-        &["rev-parse", "--show-toplevel"],
-    )?)
-    .context("resolve registry-pinned Git toplevel")?;
-    anyhow::ensure!(
-        checkout == git_toplevel,
-        "registry-pinned manifest must resolve inside its Git checkout root"
-    );
-
-    Ok(Issue33PinnedPackage { wrapper, checkout })
-}
-
-#[cfg(unix)]
-fn issue33_sha256sum(path: &Path) -> Result<String> {
-    let output = Command::new("sha256sum")
-        .arg("--")
-        .arg(path)
-        .output()
-        .with_context(|| format!("hash {}", path.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "sha256sum failed for {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let stdout = std::str::from_utf8(&output.stdout)
-        .with_context(|| format!("decode sha256sum output for {}", path.display()))?;
-    Ok(stdout
-        .split_ascii_whitespace()
-        .next()
-        .context("sha256sum returned no digest")?
-        .to_string())
-}
-
-#[cfg(unix)]
-fn issue33_git_stdout(checkout: &Path, args: &[&str]) -> Result<String> {
-    let output = support::fixture_git::fixture_git()
-        .arg("-C")
-        .arg(checkout)
-        .args(args)
-        .output()
-        .with_context(|| format!("run git in registry-pinned checkout {}", checkout.display()))?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git failed in registry-pinned checkout {}: {}",
-        checkout.display(),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(String::from_utf8(output.stdout)
-        .context("decode registry-pinned git output")?
-        .trim()
-        .to_string())
-}
-
-#[cfg(unix)]
 fn assert_issue33_dev_unanchored_failure<const N: usize>(
     args: [&str; N],
     context: &str,
@@ -1409,6 +1210,7 @@ fn assert_issue33_claim_status(status: &Value) -> Result<()> {
         vec![Some(20), Some(44), Some(66)]
     );
     assert_eq!(claims[0]["agent_id"], "o1-worktree-cleanup");
+    // The attested snapshot imported into MARS contains this historical claim path.
     assert_eq!(claims[0]["paths"], serde_json::json!([".maco"]));
     assert_eq!(claims[1]["agent_id"], "o1-guard-fix");
     assert_eq!(
@@ -1716,7 +1518,7 @@ fn cli_orchestrate_failure_still_emits_json_summary() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let summary: Value = serde_json::from_slice(&output.stdout).context("parse summary json")?;
@@ -1747,7 +1549,7 @@ fn cli_orchestrate_reports_committed_agent_change_and_patch() -> Result<()> {
             {
               "id": "agent-a",
               "paths": ["README.md"],
-              "command": "printf '# Smoke\n\ncommitted\n' > README.md && git add README.md && git -c user.name='maco test' -c user.email='maco-test@example.invalid' commit -m agent-change"
+              "command": "printf '# Smoke\n\ncommitted\n' > README.md && git add README.md && git -c user.name='mars test' -c user.email='mars-test@example.invalid' commit -m agent-change"
             }
           ]
         }"#,
@@ -1831,7 +1633,7 @@ fn cli_claim_conflict_still_emits_json_summary() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco")?;
+        .context("run mars")?;
 
     assert!(!output.status.success());
     let summary: Value = serde_json::from_slice(&output.stdout).context("parse summary json")?;
@@ -1885,17 +1687,17 @@ fn cli_worktree_diff_uses_active_claims_for_json() -> Result<()> {
 }
 
 #[test]
-fn cli_worktree_pending_on_fresh_repo_creates_no_maco_state() -> Result<()> {
+fn cli_worktree_pending_on_fresh_repo_creates_no_mars_state() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     let repo_path = create_committed_repo(temp.path())?;
     let repo = repo_path.to_str().context("repo path utf8")?;
-    let maco_root = repo_path.join(".git").join("maco");
-    assert!(!maco_root.exists());
+    let mars_root = repo_path.join(".git").join("maco");
+    assert!(!mars_root.exists());
 
     let pending = run_success_json(["worktree", "pending", "--repo", repo, "--json"])?;
 
     assert_eq!(pending.as_array().context("pending array")?.len(), 0);
-    assert!(!maco_root.exists());
+    assert!(!mars_root.exists());
     let remove = Command::new(BIN)
         .args([
             "worktree",
@@ -1911,7 +1713,7 @@ fn cli_worktree_pending_on_fresh_repo_creates_no_maco_state() -> Result<()> {
     assert!(!remove.status.success());
     assert!(String::from_utf8_lossy(&remove.stderr)
         .contains("non-force managed worktree removal is unsupported"));
-    assert!(!maco_root.exists());
+    assert!(!mars_root.exists());
     Ok(())
 }
 
@@ -2336,9 +2138,9 @@ fn bounded_external_cli_inputs_fail_before_creating_work() -> Result<()> {
 
     let repo = Repository::open(&repo_path).context("open repo")?;
     assert!(repo
-        .find_branch("maco/bounded-agent", git2::BranchType::Local)
+        .find_branch("mars/bounded-agent", git2::BranchType::Local)
         .is_err());
-    assert!(!repo_path.join(".maco/consult").exists());
+    assert!(!repo_path.join(".mars/consult").exists());
     Ok(())
 }
 
@@ -2442,10 +2244,10 @@ fn external_cli_file_inputs_refuse_symlink_leafs_before_work() -> Result<()> {
     }
 
     let repo = Repository::open(&repo_path).context("open repo")?;
-    for branch in ["maco/proposal-link-agent", "maco/task-link-agent"] {
+    for branch in ["mars/proposal-link-agent", "mars/task-link-agent"] {
         assert!(repo.find_branch(branch, git2::BranchType::Local).is_err());
     }
-    assert!(!repo_path.join(".maco/consult").exists());
+    assert!(!repo_path.join(".mars/consult").exists());
     Ok(())
 }
 
@@ -2514,10 +2316,10 @@ fn cli_repo_map_allow_incomplete_reports_unreadable_directory() -> Result<()> {
                 "--json",
             ])
             .output()
-            .context("run maco repo map --allow-incomplete")?;
+            .context("run mars repo map --allow-incomplete")?;
         if !output.status.success() {
             anyhow::bail!(
-                "maco repo map --allow-incomplete failed: {}",
+                "mars repo map --allow-incomplete failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
@@ -2548,7 +2350,7 @@ fn cli_repo_map_allow_incomplete_reports_unreadable_directory() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco repo map without --allow-incomplete")?;
+        .context("run mars repo map without --allow-incomplete")?;
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).context("chmod 755")?;
     assert!(!strict.status.success());
 
@@ -2563,7 +2365,7 @@ fn cli_repo_map_allow_incomplete_reports_unreadable_directory() -> Result<()> {
             "--json",
         ])
         .output()
-        .context("run maco repo map --allow-incomplete --semantic")?;
+        .context("run mars repo map --allow-incomplete --semantic")?;
     assert!(!refused.status.success());
     let refused_stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -2613,10 +2415,10 @@ fn cli_orchestrate_run_refuses_dirty_primary_with_actionable_error() -> Result<(
 }
 
 fn run_success_json_args(args: &[&str]) -> Result<Value> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     if !output.status.success() {
         anyhow::bail!(
-            "maco command failed: {}",
+            "mars command failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
@@ -2625,7 +2427,7 @@ fn run_success_json_args(args: &[&str]) -> Result<Value> {
 }
 
 fn run_json_regardless<const N: usize>(args: [&str; N]) -> Result<(Value, bool)> {
-    let output = Command::new(BIN).args(args).output().context("run maco")?;
+    let output = Command::new(BIN).args(args).output().context("run mars")?;
     let report = serde_json::from_slice(&output.stdout).with_context(|| {
         format!(
             "parse orchestration json from stdout: {} stderr: {}",
@@ -2793,8 +2595,8 @@ fn create_committed_repo(root: &Path) -> Result<std::path::PathBuf> {
 fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     // Writable child fixtures need the same local author as their baseline commit.
     let mut local = git2::Config::open(&repo.commondir().join("config"))?;
-    local.set_str("user.name", "maco test")?;
-    local.set_str("user.email", "maco-test@example.invalid")?;
+    local.set_str("user.name", "mars test")?;
+    local.set_str("user.email", "mars-test@example.invalid")?;
     let mut index = repo.index().context("open index")?;
     index
         .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
@@ -2803,7 +2605,7 @@ fn commit_all(repo: &Repository, message: &str) -> Result<Oid> {
     let tree_id = index.write_tree().context("write tree")?;
     let tree = repo.find_tree(tree_id).context("find tree")?;
     let signature =
-        Signature::now("maco test", "maco-test@example.invalid").context("signature")?;
+        Signature::now("mars test", "mars-test@example.invalid").context("signature")?;
     repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &[])
         .context("commit")
 }

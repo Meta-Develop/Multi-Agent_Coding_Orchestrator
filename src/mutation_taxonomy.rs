@@ -42,7 +42,7 @@ pub const MUTATION_TAXONOMY_VERSION: u32 = 9;
 /// Gate identity returned for an unlisted, empty, or internally inconsistent row.
 pub const TAXONOMY_REVIEW_REQUIRED_GATE_ID: &str = "taxonomy-review-required";
 
-/// Whether MACO can restore the pre-operation state under the policy in
+/// Whether MARS can restore the pre-operation state under the policy in
 /// `docs/MUTATION_REVERSIBILITY.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MutationReversibility {
@@ -133,7 +133,7 @@ impl ExplicitMutationGate {
     }
 }
 
-/// Typed inventory of reviewed MACO operation boundaries.
+/// Typed inventory of reviewed MARS operation boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MutationOperation {
     RepositoryInitialize,
@@ -335,7 +335,7 @@ const fn irreversible(
 const ENTRIES: &[MutationClassification] = &[
     irreversible(
         MutationOperation::RepositoryInitialize,
-        "Establishes repository identity without retaining a MACO rollback bundle for prior filesystem and Git state.",
+        "Establishes repository identity without retaining a MARS rollback bundle for prior filesystem and Git state.",
         ExplicitMutationGate::ExplicitInitCli,
     ),
     irreversible(
@@ -377,7 +377,7 @@ const ENTRIES: &[MutationClassification] = &[
     ),
     irreversible(
         MutationOperation::WorktreeBranchDelete,
-        "Deletes a Git reference and MACO does not promise a retained, lossless ref restoration path.",
+        "Deletes a Git reference and MARS does not promise a retained, lossless ref restoration path.",
         ExplicitMutationGate::WorktreeDeleteBranch,
     ),
     reversible(
@@ -477,7 +477,7 @@ const ENTRIES: &[MutationClassification] = &[
     ),
     reversible(
         MutationOperation::HookInstall,
-        "Adds only verified MACO-owned conditional hook state, leaves prior hook bytes untouched and chained, and can remove that exact owned state.",
+        "Adds only verified MARS-owned conditional hook state, leaves prior hook bytes untouched and chained, and can remove that exact owned state.",
     ),
     reversible(
         MutationOperation::HookVerify,
@@ -505,32 +505,32 @@ const ENTRIES: &[MutationClassification] = &[
     ),
     irreversible(
         MutationOperation::SupervisorCatalogCodexPreflight,
-        "Spawns a trusted Codex catalog probe whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted Codex catalog probe whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitSupervisorCatalogCodexPreflightGrant,
     ),
     irreversible(
         MutationOperation::InboxPrIntakeCatalogCodexPreflight,
-        "Spawns a trusted Codex catalog probe for Inbox independent-audit or PR-intake whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted Codex catalog probe for Inbox independent-audit or PR-intake whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitInboxPrIntakeCatalogCodexPreflightGrant,
     ),
     irreversible(
         MutationOperation::AssignmentParentAuditorProcessLaunch,
-        "Spawns a trusted assignment-child or parent-auditor process whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted assignment-child or parent-auditor process whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitAssignmentParentAuditorProcessLaunchGrant,
     ),
     irreversible(
         MutationOperation::InboxIndependentAuditorProcessLaunch,
-        "Spawns a trusted Inbox independent-auditor process whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted Inbox independent-auditor process whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitInboxIndependentAuditorProcessLaunchGrant,
     ),
     irreversible(
         MutationOperation::ConsultProcessLaunch,
-        "Spawns a trusted consult Codex or Claude consultant process whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted consult Codex or Claude consultant process whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitConsultProcessLaunchGrant,
     ),
     irreversible(
         MutationOperation::MergeArbiterProcessLaunch,
-        "Spawns a trusted merge-arbiter process whose process, network, and captured output cannot be restored from retained MACO state.",
+        "Spawns a trusted merge-arbiter process whose process, network, and captured output cannot be restored from retained MARS state.",
         ExplicitMutationGate::ExplicitMergeArbiterProcessLaunchGrant,
     ),
 ];
@@ -3039,7 +3039,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/repos/inbox-audit");
-        let staging = Path::new("/run/maco/output/auditor-output.json");
+        let staging = Path::new("/run/mars/output/auditor-output.json");
         let argv = ["exec", "--sandbox", "read-only"];
         let spec = ProcessSpec::direct("inbox independent auditor binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3114,7 +3114,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/repos/inbox-audit");
-        let staging = Path::new("/run/maco/output/auditor-output.json");
+        let staging = Path::new("/run/mars/output/auditor-output.json");
         let argv = ["exec"];
         let spec = ProcessSpec::direct("inbox kind mismatch", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3293,7 +3293,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/repos/consult");
-        let staging = Path::new("/run/maco/output/consultant-report.json");
+        let staging = Path::new("/run/mars/output/consultant-report.json");
         let argv = ["exec", "--sandbox", "read-only"];
         let spec = ProcessSpec::direct("consult Codex binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3506,7 +3506,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/neutral-arbiter");
-        let staging = Path::new("/run/maco/output/proposal.json");
+        let staging = Path::new("/run/mars/output/proposal.json");
         let argv = ["exec", "--sandbox", "read-only"];
         let spec = ProcessSpec::direct("merge arbiter binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3579,7 +3579,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/repos/consult");
-        let staging = Path::new("/run/maco/output/consultant-report.json");
+        let staging = Path::new("/run/mars/output/consultant-report.json");
         let argv = ["exec"];
         let spec = ProcessSpec::direct("consult kind mismatch", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3830,7 +3830,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec", "--sandbox", "workspace-write"];
         let spec = ProcessSpec::direct("assignment child binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -3901,7 +3901,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec"];
         let spec = ProcessSpec::direct("assignment identity", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -4089,7 +4089,7 @@ mod tests {
         let independently_verified_canonical = Path::new("/usr/bin/codex");
         let wrong_program = Path::new("/tmp/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec"];
         assert_eq!(
             wrong_program.file_name(),
@@ -4171,7 +4171,7 @@ mod tests {
         let independently_verified_canonical = Path::new("/opt/codex-lib/codex.js");
         let sealed_parent = Path::new("/opt/codex-lib");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec", "--json"];
         assert_ne!(
             independently_verified_canonical.file_name(),
@@ -4234,7 +4234,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec"];
         let spec = ProcessSpec::direct("assignment staging parent", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -4261,7 +4261,7 @@ mod tests {
                 spec_program,
                 &spec.current_dir,
                 spec_argv,
-                Path::new("/run/maco/output/other-staging.raw"),
+                Path::new("/run/mars/output/other-staging.raw"),
                 "run-assignment-staging",
                 "assignment-a",
                 1,
@@ -4314,7 +4314,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec", "-m", "fixture-weak-mechanical"];
         let spec = ProcessSpec::direct("mechanical child binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -4416,7 +4416,7 @@ mod tests {
     fn parent_auditor_grant_refuses_mechanical_executor_seal() {
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/parent-auditor");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec"];
         let error = AssignmentProcessGrantFixture {
             run_id: "run-auditor-mechanical",
@@ -4445,7 +4445,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec", "-m", "fixture-weak-mechanical"];
         let spec = ProcessSpec::direct("mechanical reservation", program, argv, cwd, 64);
         let ProcessCommand::Direct {
@@ -4514,7 +4514,7 @@ mod tests {
 
         let program = Path::new("/usr/bin/codex");
         let cwd = Path::new("/worktrees/assignment-child");
-        let staging = Path::new("/run/maco/output/last-message.raw");
+        let staging = Path::new("/run/mars/output/last-message.raw");
         let argv = ["exec", "-m", "fixture-weak-mechanical"];
         let spec = ProcessSpec::direct("mechanical live binding", program, argv, cwd, 64);
         let ProcessCommand::Direct {
