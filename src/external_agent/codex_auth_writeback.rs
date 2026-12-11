@@ -1458,7 +1458,7 @@ if IFS= read -r message; then exit 19; fi
     }
 
     #[test]
-    fn refresh_fence_clears_only_after_verified_pre_release_io_rollback() -> Result<()> {
+    fn refresh_fence_clears_only_for_proven_pre_release_refusals() -> Result<()> {
         let _socket = CamAuthoritySocketTestGuard::install(None);
         let backend = ContainmentBackend::SystemdUserService;
         let profile = SideEffectConfinementProfileKind::ExternalCodex;
@@ -1470,6 +1470,25 @@ if IFS= read -r message; then exit 19; fi
             process_error: None,
             stdin_error: None,
         };
+        let pre_spawn_timeout = run_process(
+            ProcessSpec::direct(
+                "expired fixture budget",
+                std::env::current_exe()?,
+                [] as [&str; 0],
+                ".",
+                128,
+            )
+            .with_active_session_low_load()
+            .with_timeout(Some(Duration::ZERO)),
+        )
+        .expect_err("the fixture budget must expire before spawn");
+        assert!(matches!(
+            &pre_spawn_timeout,
+            ProcessRunError::SetupTimeout {
+                phase: "preflight",
+                ..
+            }
+        ));
         for (error, clears_fence) in [
             (
                 ProcessRunError::pre_release_io_setup_for_test(verified.clone()),
@@ -1492,7 +1511,7 @@ if IFS= read -r message; then exit 19; fi
             (
                 ProcessRunError::pre_release_io_setup_for_test(ProcessFailureEvidence {
                     process_error: Some("fixture cleanup failure".to_string()),
-                    ..verified
+                    ..verified.clone()
                 }),
                 false,
             ),
@@ -1501,6 +1520,34 @@ if IFS= read -r message; then exit 19; fi
                     label: "fixture target".to_string(),
                     command: "fixture".to_string(),
                     source: std::io::Error::other("fixture pre-release refusal"),
+                },
+                false,
+            ),
+            (pre_spawn_timeout, true),
+            (
+                ProcessRunError::pre_release_setup_timeout_for_test(verified.clone()),
+                true,
+            ),
+            (
+                ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                    process_tree: ProcessTreeEvidence::Unverified(backend),
+                    ..verified.clone()
+                }),
+                false,
+            ),
+            (
+                ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                    process_error: Some("fixture launcher cleanup failure".to_string()),
+                    ..verified
+                }),
+                false,
+            ),
+            (
+                ProcessRunError::SetupTimeout {
+                    label: "fixture target".to_string(),
+                    command: "fixture".to_string(),
+                    phase: "agent lifecycle PID capture",
+                    source: std::io::ErrorKind::TimedOut.into(),
                 },
                 false,
             ),

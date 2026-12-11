@@ -13918,6 +13918,12 @@ fn environment_preflight_process_errors_retain_fail_closed_containment_evidence(
             command: "codex --version".to_string(),
             source: std::io::Error::other("injected post-spawn I/O failure"),
         },
+        ProcessRunError::SetupTimeout {
+            label: "codex version preflight".to_string(),
+            command: "codex --version".to_string(),
+            phase: "agent lifecycle PID capture",
+            source: std::io::ErrorKind::TimedOut.into(),
+        },
     ];
 
     for error in errors {
@@ -13964,12 +13970,18 @@ fn environment_preflight_process_errors_retain_fail_closed_containment_evidence(
             stdout: PathBuf::from("injected-stdout"),
             stderr: PathBuf::from("injected-stderr"),
         },
-        ProcessRunError::SetupTimeout {
-            label: "codex version preflight".to_string(),
-            command: "codex --version".to_string(),
-            phase: "injected pre-release setup",
-            source: std::io::Error::other("injected setup timeout"),
-        },
+        crate::process_runner::run_process(
+            ProcessSpec::direct(
+                "expired preflight budget",
+                std::env::current_exe().expect("test executable"),
+                [] as [&str; 0],
+                ".",
+                128,
+            )
+            .with_active_session_low_load()
+            .with_timeout(Some(Duration::ZERO)),
+        )
+        .expect_err("the test budget must expire before spawn"),
     ];
     for error in pre_release_errors {
         assert!(process_run_error_definitely_before_process_start(&error));

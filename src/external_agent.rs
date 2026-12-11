@@ -14397,6 +14397,10 @@ impl EnvironmentPreflightProcessEvidence {
     fn record_error(&mut self, error: &ProcessRunError) {
         if let Some(evidence) = error.pre_release_rollback_evidence() {
             let verified = evidence.rollback_verified();
+            if error.setup_timeout_definitely_before_process_start() {
+                self.record_containment(evidence.process_tree, evidence.side_effects, verified);
+                return;
+            }
             self.record(
                 if verified {
                     evidence.process_tree
@@ -14438,8 +14442,8 @@ impl EnvironmentPreflightProcessEvidence {
                 false,
             ),
             ProcessRunError::SetupTimeout { .. } | ProcessRunError::TeeConflict { .. } => {
-                // Preserve the attempted containment in reports without implying
-                // that this pre-release refusal created a possibly live child.
+                self.unconfirmed_child |= matches!(error, ProcessRunError::SetupTimeout { .. })
+                    && !error.setup_timeout_definitely_before_process_start();
                 self.record_containment(
                     ProcessTreeEvidence::Unverified(ContainmentBackend::SystemdUserService),
                     SideEffectConfinementEvidence::Unverified(
@@ -14490,6 +14494,9 @@ impl EnvironmentPreflightProcessEvidence {
 }
 
 fn process_run_error_definitely_before_process_start(error: &ProcessRunError) -> bool {
+    if matches!(error, ProcessRunError::SetupTimeout { .. }) {
+        return error.setup_timeout_definitely_before_process_start();
+    }
     if matches!(error, ProcessRunError::IoSetup { .. }) {
         return error
             .pre_release_rollback_evidence()
@@ -14498,7 +14505,6 @@ fn process_run_error_definitely_before_process_start(error: &ProcessRunError) ->
     matches!(
         error,
         ProcessRunError::Cancelled { evidence: None, .. }
-            | ProcessRunError::SetupTimeout { .. }
             | ProcessRunError::TeeConflict { .. }
             | ProcessRunError::Spawn { .. }
             | ProcessRunError::ContainmentUnavailable { .. }

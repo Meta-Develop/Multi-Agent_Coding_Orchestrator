@@ -2849,6 +2849,7 @@ impl ProcessSpec {
                         "timeout validation",
                         "requested duration exceeds the platform Instant range",
                     )
+                    .mark_setup_timeout_before_spawn()
                 })
             })
             .transpose()
@@ -3092,8 +3093,11 @@ pub struct ProcessFailureEvidence {
 
 impl ProcessFailureEvidence {
     pub(crate) fn rollback_verified(&self) -> bool {
+        self.process_rollback_verified() && self.side_effects.is_verified()
+    }
+
+    fn process_rollback_verified(&self) -> bool {
         self.process_tree.is_verified_empty()
-            && self.side_effects.is_verified()
             && self.process_error.is_none()
             && self.stdin_error.is_none()
     }
@@ -3106,6 +3110,10 @@ struct PreReleaseRollbackFailure {
     message: String,
     evidence: ProcessFailureEvidence,
 }
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct PreSpawnSetupTimeout(#[source] io::Error);
 
 impl fmt::Display for ProcessFailureEvidence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3194,7 +3202,7 @@ pub enum ProcessRunError {
         source: std::io::Error,
     },
     /// The total operation budget expired while the requested command was still behind its start
-    /// gate. Any spawned containment wrapper has been rolled back before this error is returned.
+    /// gate. A spawned containment wrapper can carry verified or uncertain rollback evidence.
     #[error("{label} ({command}) timed out before command start during {phase}: {source}")]
     SetupTimeout {
         label: String,
@@ -3289,6 +3297,45 @@ impl ProcessRunError {
             .map(|failure| &failure.evidence)
     }
 
+    pub(crate) fn setup_timeout_definitely_before_process_start(&self) -> bool {
+        let Self::SetupTimeout { source, .. } = self else {
+            return false;
+        };
+        if let Some(evidence) = self.pre_release_rollback_evidence() {
+            // The gate had not released the target. Proving the wrapper is gone
+            // does not require attesting to a sandbox the target never entered.
+            return evidence.process_rollback_verified();
+        }
+        source
+            .get_ref()
+            .is_some_and(|source| source.is::<PreSpawnSetupTimeout>())
+    }
+
+    fn mark_setup_timeout_before_spawn(mut self) -> Self {
+        if let Self::SetupTimeout { source, .. } = &mut self {
+            let original = std::mem::replace(source, io::ErrorKind::TimedOut.into());
+            *source = io::Error::new(original.kind(), PreSpawnSetupTimeout(original));
+        }
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn with_setup_timeout_rollback(mut self, child: &mut Child, cleanup: TreeCleanup) -> Self {
+        if let Self::SetupTimeout {
+            label,
+            phase,
+            source,
+            ..
+        } = &mut self
+        {
+            *source = io::Error::new(
+                source.kind(),
+                pre_release_rollback_failure(child, label, phase, source.to_string(), cleanup),
+            );
+        }
+        self
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn pre_release_io_setup_for_test(evidence: ProcessFailureEvidence) -> Self {
         Self::IoSetup {
@@ -3296,6 +3343,19 @@ impl ProcessRunError {
             command: "fixture".to_string(),
             source: std::io::Error::other(PreReleaseRollbackFailure {
                 message: "fixture pre-release refusal".to_string(),
+                evidence,
+            }),
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pre_release_setup_timeout_for_test(evidence: ProcessFailureEvidence) -> Self {
+        Self::SetupTimeout {
+            label: "fixture target".to_string(),
+            command: "fixture".to_string(),
+            phase: "agent lifecycle PID capture",
+            source: io::Error::other(PreReleaseRollbackFailure {
+                message: "fixture PID capture timeout".to_string(),
                 evidence,
             }),
         }
@@ -3567,7 +3627,7 @@ impl PhaseTimings {
         self.frozen = Some(self.snapshot(now));
     }
 
-    fn timeout_context(&self, error: ProcessRunError) -> ProcessRunError {
+    fn pre_spawn_timeout_context(&self, error: ProcessRunError) -> ProcessRunError {
         match error {
             ProcessRunError::SetupTimeout {
                 label,
@@ -3583,6 +3643,7 @@ impl PhaseTimings {
                     phase,
                     source: with_phase_diagnostics(source, summary),
                 }
+                .mark_setup_timeout_before_spawn()
             }
             other => other,
         }
@@ -3765,7 +3826,7 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         "preflight",
     )
-    .map_err(|error| timings.timeout_context(error))?;
+    .map_err(|error| timings.pre_spawn_timeout_context(error))?;
     timings.enter("io_preparation", Instant::now());
     let prepared_tees = prepare_tees(
         &spec.label,
@@ -3774,7 +3835,8 @@ fn run_process_cancellable_with_interaction(
         spec.containment == ContainmentPolicy::Required,
         operation_deadline,
         &command_display,
-    )?;
+    )
+    .map_err(ProcessRunError::mark_setup_timeout_before_spawn)?;
     timings.enter("containment_preflight", Instant::now());
     let mut prepared_process_tree = PreparedProcessTree::prepare(
         spec.containment,
@@ -3784,7 +3846,8 @@ fn run_process_cancellable_with_interaction(
         operation_deadline,
         cancellation,
         &mut timings,
-    )?;
+    )
+    .map_err(ProcessRunError::mark_setup_timeout_before_spawn)?;
     timings.enter("native_preparation", Instant::now());
     if let Err(source) =
         prepared_process_tree.prepare_native_entry(&spec, operation_deadline, cancellation)
@@ -3802,7 +3865,7 @@ fn run_process_cancellable_with_interaction(
             &command_display,
             "sealed native preparation",
         )
-        .map_err(|error| timings.timeout_context(error))?;
+        .map_err(|error| timings.pre_spawn_timeout_context(error))?;
         return Err(containment_setup_error(
             spec.label.clone(),
             command_display.clone(),
@@ -3828,7 +3891,7 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         "containment and I/O setup",
     )
-    .map_err(|error| timings.timeout_context(error))?;
+    .map_err(|error| timings.pre_spawn_timeout_context(error))?;
     prepared_process_tree
         .configure_stdin(&mut command, &spec.stdin)
         .map_err(|source| {
@@ -3841,7 +3904,7 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         "stdin relay setup",
     )
-    .map_err(|error| timings.timeout_context(error))?;
+    .map_err(|error| timings.pre_spawn_timeout_context(error))?;
     ensure_not_cancelled(
         cancellation,
         &spec.label,
@@ -3878,11 +3941,11 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         "child spawn gate",
     )
-    .map_err(|error| timings.timeout_context(error))?;
+    .map_err(|error| timings.pre_spawn_timeout_context(error))?;
     deadlines
         .fixed
         .ensure_budget(&spec.label, &command_display, "child spawn gate")
-        .map_err(|error| timings.timeout_context(error))?;
+        .map_err(|error| timings.pre_spawn_timeout_context(error))?;
     let mut child = command.spawn().map_err(|source| ProcessRunError::Spawn {
         label: spec.label.clone(),
         command: command_display.clone(),
@@ -3913,6 +3976,11 @@ fn run_process_cancellable_with_interaction(
         &mut timings,
     ) {
         Ok(process_tree) => process_tree,
+        Err(error @ ProcessRunError::SetupTimeout { .. })
+            if error.pre_release_rollback_evidence().is_some() =>
+        {
+            return Err(error);
+        }
         Err(error) => {
             let cleanup = terminate_unowned_child(&mut child, &spec.label);
             return Err(append_process_run_error_cleanup(error, cleanup));
@@ -4219,6 +4287,11 @@ fn run_process_cancellable_with_interaction(
         start_gate.validate,
     ) {
         Ok(process_tree) => process_tree,
+        Err(error @ ProcessRunError::SetupTimeout { .. })
+            if error.pre_release_rollback_evidence().is_some() =>
+        {
+            return Err(error);
+        }
         Err(error) => {
             let cleanup = terminate_unowned_child(&mut child, &spec.label);
             return Err(append_process_run_error_cleanup(error, cleanup));
@@ -4598,11 +4671,14 @@ fn await_active_session_admission(
     deadlines: &mut ProcessDeadlines,
 ) -> Result<(), ProcessRunError> {
     if let Some(admission) = admission {
-        admission.wait(cancellation, &spec.label, command, deadlines)?;
+        admission
+            .wait(cancellation, &spec.label, command, deadlines)
+            .map_err(ProcessRunError::mark_setup_timeout_before_spawn)?;
     } else if deadlines.fixed.unix_millis.is_some() {
         deadlines
             .fixed
-            .ensure_budget(&spec.label, command, "preflight")?;
+            .ensure_budget(&spec.label, command, "preflight")
+            .map_err(ProcessRunError::mark_setup_timeout_before_spawn)?;
     }
     Ok(())
 }
@@ -5454,6 +5530,18 @@ fn pre_release_rollback_source(
     error: String,
     cleanup: TreeCleanup,
 ) -> std::io::Error {
+    io::Error::other(pre_release_rollback_failure(
+        child, label, phase, error, cleanup,
+    ))
+}
+
+fn pre_release_rollback_failure(
+    child: &mut Child,
+    label: &str,
+    phase: &str,
+    error: String,
+    cleanup: TreeCleanup,
+) -> PreReleaseRollbackFailure {
     let wait_error = wait_for_child_cleanup(child, label, phase);
     let reaped = child.try_wait().ok().flatten().is_some();
     #[cfg(all(test, target_os = "linux"))]
@@ -5468,7 +5556,7 @@ fn pre_release_rollback_source(
         ) => ProcessTreeEvidence::Unverified(backend),
     };
     let cleanup_error = append_error(cleanup.error, wait_error);
-    std::io::Error::other(PreReleaseRollbackFailure {
+    PreReleaseRollbackFailure {
         message: append_error(Some(error), cleanup_error.clone())
             .unwrap_or_else(|| format!("{phase} failed")),
         evidence: ProcessFailureEvidence {
@@ -5479,7 +5567,7 @@ fn pre_release_rollback_source(
             process_error: cleanup_error,
             stdin_error: None,
         },
-    })
+    }
 }
 
 fn wait_for_child_cleanup(child: &mut Child, label: &str, context: &str) -> Option<String> {
