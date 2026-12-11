@@ -1157,7 +1157,7 @@ fn prepare_codex_runtime_model_catalog_process(
             .context(CodexRuntimeModelCatalogFailureCause::ExecutableIdentityFailed)?;
         let cam_managed = codex_launch_credentials_are_cam_managed()
             .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?;
-        let auth = codex_runtime_model_catalog_auth(cam_managed)?;
+        let auth = codex_runtime_model_catalog_auth(cam_managed, timeout)?;
 
         let (spec_program, spec_parent, grant) = match grant {
             Some(grant) => {
@@ -1234,25 +1234,6 @@ fn codex_launch_credentials_are_cam_managed() -> Result<bool> {
         .selected_binding(crate::account_authority::CODEX_CLI_PROVIDER_ID)
         .context("failed to read selected Coding Agent Manager Codex account")?;
     Ok(selected.is_some())
-}
-
-/// Credential for the Codex runtime model catalog preflight (#1022).
-///
-/// Under CAM the preflight runs `codex debug models` without any credential, so
-/// it neither requires an unused ambient `auth.json` nor rotates its refresh
-/// token in a discarded copy. Otherwise the validated ambient credential is
-/// still required.
-#[cfg(target_os = "linux")]
-fn codex_runtime_model_catalog_auth(cam_managed: bool) -> Result<Option<ValidatedCodexAuth>> {
-    if cam_managed {
-        return Ok(None);
-    }
-    let auth = ValidatedCodexAuth::load()
-        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?
-        .context(CodexAuthValidationFailureCause::AuthFileMissing)?;
-    auth.verify_source_unchanged()
-        .context(CodexRuntimeModelCatalogFailureCause::AuthRevalidationFailed)?;
-    Ok(Some(auth))
 }
 
 fn bind_catalog_preflight_grant(
@@ -7950,8 +7931,8 @@ impl ValidatedCodexAuth {
         Self::load_for_command_with_admission(
             spec,
             Instant::now() + Duration::from_secs(120),
-            #[cfg(target_os = "linux")]
             &mut None,
+            |_| Ok(true),
         )
     }
 
@@ -7959,6 +7940,7 @@ impl ValidatedCodexAuth {
         spec: &ExternalAgentCommand,
         deadline: Instant,
         #[cfg(target_os = "linux")] lifecycle: &mut Option<LaunchLifecycleHandle>,
+        #[cfg(target_os = "linux")] lock_source: impl FnOnce(&Path) -> Result<bool>,
     ) -> Result<Option<Self>> {
         #[cfg(not(target_os = "linux"))]
         let _ = deadline;
@@ -7983,6 +7965,13 @@ impl ValidatedCodexAuth {
                             )
                         })
                         .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+                    authority
+                        .verify_binding_unchanged()
+                        .context(CodexAuthValidationFailureCause::ManagedAuthorityUnavailable)?;
+                    ensure_trusted_codex_auth_home(authority.managed_codex_home())?;
+                    if !lock_source(authority.managed_codex_home())? {
+                        return Err(CodexAuthValidationFailureCause::AuthFileMissing.into());
+                    }
                     Self::load_for_managed_authority(authority).map(Some)
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -7996,7 +7985,16 @@ impl ValidatedCodexAuth {
             {
                 Err(CodexAuthValidationFailureCause::ManagedSelectionNotCarried.into())
             }
-            None | Some(CodexRunAccountBinding::LocalAuth) => Self::load(),
+            None | Some(CodexRunAccountBinding::LocalAuth) => {
+                let Some(home) = configured_codex_auth_home() else {
+                    return Ok(None);
+                };
+                #[cfg(target_os = "linux")]
+                if !lock_source(&home)? {
+                    return Ok(None);
+                }
+                Self::load_from_home(&home)
+            }
         }
     }
 
@@ -8015,23 +8013,13 @@ impl ValidatedCodexAuth {
                 .context(CodexAuthValidationFailureCause::AuthFileMissing)
         })?;
         auth.managed_authority = Some(authority);
-        // The launch lease revalidates the source after any concurrent rotation.
+        auth.verify_source_unchanged()?;
         Ok(auth)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     fn load() -> Result<Option<Self>> {
-        #[cfg(test)]
-        if let Some(home) = INJECTED_CODEX_AUTH_HOME.with(|injected| injected.borrow().clone()) {
-            return Self::load_from_home(&home);
-        }
-        let Some(home) = env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|home| home.join(".codex"))
-        }) else {
-            return Ok(None);
-        };
-        Self::load_from_home(&home)
+        configured_codex_auth_home().map_or(Ok(None), |home| Self::load_from_home(&home))
     }
 
     fn load_from_home(home: &Path) -> Result<Option<Self>> {
@@ -9561,7 +9549,7 @@ mod runtime_model_catalog_auth_tests {
     fn cam_managed_catalog_preflight_reads_no_credential() -> Result<()> {
         let previous =
             set_injected_codex_auth_home_for_test(Some(PathBuf::from("synthetic-relative-home")));
-        let auth = codex_runtime_model_catalog_auth(true);
+        let auth = codex_runtime_model_catalog_auth(true, Duration::from_secs(1));
         set_injected_codex_auth_home_for_test(previous);
         assert!(auth?.is_none());
         Ok(())
@@ -9571,7 +9559,7 @@ mod runtime_model_catalog_auth_tests {
     fn unmanaged_catalog_preflight_still_requires_validated_ambient_auth() {
         let previous =
             set_injected_codex_auth_home_for_test(Some(PathBuf::from("synthetic-relative-home")));
-        let auth = codex_runtime_model_catalog_auth(false);
+        let auth = codex_runtime_model_catalog_auth(false, Duration::from_secs(1));
         set_injected_codex_auth_home_for_test(previous);
         let error = auth.unwrap_err();
         assert_eq!(

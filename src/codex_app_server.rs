@@ -938,6 +938,7 @@ pub(crate) struct AppServerTurn {
     /// Requests a proactive ChatGPT token refresh (`account/read` with
     /// `refreshToken: true`) before `thread/start`; set only when this
     /// invocation's auth lease claimed the single-flight refresh (#1039).
+    /// This flag controls only the client request. Codex can refresh on its own.
     pub(crate) refresh_account: bool,
 }
 
@@ -2098,7 +2099,7 @@ where
     if turn.refresh_account {
         // This invocation's auth lease claimed the proactive single-flight refresh (#1039).
         // Codex rotates the staged ChatGPT tokens; the lease writes them back afterwards.
-        // A refused refresh leaves the still-valid access token in use.
+        // Stop before thread/start if the refresh outcome is uncertain.
         let account_read_id = state.allocate_request_id()?;
         state.send(
             transport,
@@ -2108,17 +2109,21 @@ where
                 "params": {"refreshToken": true}
             }),
         )?;
-        match wait_for_response(
+        wait_for_response(
             &mut state,
             transport,
             &account_read_id,
             "account/read",
             &cancelled,
             None,
-        ) {
-            Ok(_) | Err(AppServerError::Remote { .. }) => {}
-            Err(error) => return Err(error),
-        }
+        )
+        .map_err(|error| match error {
+            AppServerError::Remote { phase, .. } => AppServerError::Remote {
+                phase,
+                message: "Codex refused the proactive account refresh".to_string(),
+            },
+            error => error,
+        })?;
     }
 
     // An empty environment selection disables execution access. Select only the
@@ -4996,11 +5001,17 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_account_refresh_keeps_the_turn_and_a_malformed_one_fails() {
+    fn refused_and_malformed_account_refreshes_stop_before_thread_start() {
         let refused = json!({"id": 2, "error": {"code": -32603, "message": "refresh failed"}});
         let mut transport = FakeTransport::from_values(refresh_account_messages(refused));
-        let outcome = run_refresh_account_turn(&mut transport, true).unwrap();
-        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert!(matches!(
+            run_refresh_account_turn(&mut transport, true),
+            Err(AppServerError::Remote { .. })
+        ));
+        assert!(transport
+            .sent
+            .iter()
+            .all(|message| message["method"] != "thread/start"));
         let malformed = json!({"id": 2, "result": "not an object"});
         let mut transport = FakeTransport::from_values(refresh_account_messages(malformed));
         assert!(matches!(
