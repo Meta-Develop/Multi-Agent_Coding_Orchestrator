@@ -7231,12 +7231,15 @@ fn clear_monitor_honors_worker_cancellation_when_a_hold_begins() {
         assert_eq!(line, b"ready");
         protected.store(true, Ordering::Release);
         assert!(!coordinator.refresh(false).unwrap().permitted);
-        // The monitor may close the pipe while the first read is waiting.
-        assert_eq!(
-            session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line)?,
-            InteractiveProcessRead::Eof
-        );
-        session.receive_line(Duration::ZERO, 128, &mut line)
+        // Cancellation is latched before the tree is killed, so the first read
+        // may return the cancellation error directly or observe pipe EOF first.
+        match session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line) {
+            Err(error) => Err(error),
+            Ok(InteractiveProcessRead::Eof) => {
+                session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line)
+            }
+            Ok(other) => panic!("expected cancellation or EOF after hold, got {other:?}"),
+        }
     })
     .unwrap();
     assert!(result
