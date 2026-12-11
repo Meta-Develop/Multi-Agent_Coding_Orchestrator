@@ -2844,7 +2844,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
     };
     assert_eq!(reaudit.runtime, None);
 
-    let error = run_supervise_command(supervise.command, None)
+    let error = run_supervise_command(supervise.command, None, None)
         .expect_err("omitted --runtime must fail closed");
     assert_eq!(error.to_string(), SUPERVISE_REAUDIT_RUNTIME_REQUIRED);
     assert!(
@@ -2959,7 +2959,7 @@ fn sniff_loads_without_local_identity_and_plan_command_refuses() {
         "--json",
     ])
     .expect("parse supervise plan");
-    let error = run_supervise_command(expect_supervise_command(parsed.command).command, None)
+    let error = run_supervise_command(expect_supervise_command(parsed.command).command, None, None)
         .expect_err("plan --repo refuses a writable plan without local identity");
     let diagnostic = format!("{error:#}");
     assert!(
