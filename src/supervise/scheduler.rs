@@ -10547,6 +10547,13 @@ mod selection_policy_tests {
         let (temporary, repo) = initialized_repository();
         let mut options = predispatch_options(&repo, temporary.path(), "active-session-scheduler");
         options.runtime = SupervisorRuntime::Fake;
+        options.machine_global_retention =
+            Some(crate::machine_global::MachineGlobalRetentionBinding {
+                config: temporary.path().join("unused-machine-global.json"),
+                root_id: "runtime".to_string(),
+                owner: "mars-supervise-test".to_string(),
+                correction_correlation_id: "active-session-scheduler".to_string(),
+            });
         let mut plan = test_plan();
         plan.max_child_assignments = 2;
         plan.assignments = [("first", SELECTOR_TEST_TARGET), ("second", "README.md")]
@@ -10568,6 +10575,7 @@ mod selection_policy_tests {
                 depth: MIN_SUPERVISOR_DEPTH,
             })
             .collect::<Vec<_>>();
+        drop(crate::artifacts::repository_auth_writer(&repo)?);
         let mut writer = ArtifactRunWriter::reserve(
             &repo,
             RunArtifactFamily::Supervise,
@@ -10581,6 +10589,7 @@ mod selection_policy_tests {
             &options.run_id,
             options.parent_node.as_deref(),
         );
+        assert!(journal.is_some());
         let mut kpis = AutonomyKpiCollector::default();
         let mut progress = SchedulerProgress::new(2, 2);
         let protected = Arc::new(AtomicBool::new(false));
