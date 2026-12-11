@@ -58,6 +58,8 @@ provenance. It binds only the selected model to the command before issuing
 writable selection, process intent and the live token grant. An explicit
 role or assignment effort request is refused before launch authority is
 acquired. Applied and served effort remain unknown.
+The same handoff applies to automatically resolved parent review lenses.
+Gemini refuses an authored Auditor role or lens effort.
 
 Supervised settlement reports complete private input/output/total usage and the
 observed model. Only successful, safe, identity-matching completion settles as

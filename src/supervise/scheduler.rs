@@ -4452,11 +4452,9 @@ fn prepare_supervisor_run(
     let LoadedSupervisorPlan {
         mut plan,
         consultant,
-        mut assignment_metadata,
+        assignment_metadata,
         mut plan_metadata,
     } = loaded;
-    // Selection replaces role_models with resolved routing triples.
-    assignment_metadata.capture_authored_role_efforts(&plan);
     validate_max_concurrent_children(max_concurrent_children)?;
     super::plan_validation::validate_effective_run_budget_reservations(
         &plan,

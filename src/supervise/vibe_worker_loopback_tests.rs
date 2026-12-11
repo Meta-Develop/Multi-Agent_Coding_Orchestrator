@@ -271,6 +271,8 @@ fn vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage() -> Re
         assert_eq!(usage.total_tokens, expected_usage);
         run
     };
+    let manager = WorktreeManager::new(&repo);
+    let cleanliness = manager.acquire_repository_cleanliness()?;
     let context = AssignmentExecutionContext {
         index: 0,
         concurrent_mode: false,
@@ -287,8 +289,8 @@ fn vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage() -> Re
         run_dir: &run_dir,
         dirs: &dirs,
         execution_runtime: SupervisorExecutionRuntime::Verified,
-        worktree_creation: SupervisorWorktreeCreation::VerifiedTestOnly,
-        manager: &WorktreeManager::new(&repo),
+        worktree_creation: SupervisorWorktreeCreation::Bound(&cleanliness),
+        manager: &manager,
         reused: false,
         sync_store: &SyncStore::open(&repo)?,
         semantic_store: &SemanticIntentStore::open(&repo)?,

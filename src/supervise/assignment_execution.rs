@@ -3549,7 +3549,11 @@ fn prepare_child_attempt_with_purpose<'a>(
         options,
         launch_runtime,
         &launch_catalog,
-        assignment_metadata.effort_was_requested(assignment.role, &assignment.id),
+        assignment_metadata.effort_was_requested(
+            context.requested_plan,
+            assignment.role,
+            &assignment.id,
+        ),
         mechanical_duty,
         &purpose,
     )?;
@@ -7526,14 +7530,23 @@ fn bind_active_review_lens_command(
     assignment_reasoning_effort: Option<ReasoningEffort>,
     launch_runtime: SupervisorRuntime,
     runtime_model_catalog: &RuntimeModelCatalog,
+    effort_was_requested: bool,
 ) -> Result<ExternalAgentCommand> {
-    apply_review_lens_model_selection(
+    let gemini_model_only = launch_runtime == SupervisorRuntime::GeminiCli;
+    if gemini_model_only && (effort_was_requested || command.reasoning_effort.is_some()) {
+        bail!(crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT);
+    }
+    let mut command = apply_review_lens_model_selection(
         command,
         lens,
         assignment_reasoning_effort,
         launch_runtime,
         runtime_model_catalog,
-    )
+    )?;
+    if gemini_model_only {
+        command.reasoning_effort = None;
+    }
+    Ok(command)
 }
 
 fn parent_auditor_spawn_payload(
@@ -7790,6 +7803,18 @@ fn prepare_parent_auditor<'a>(
         assignment_reasoning_effort,
         launch_runtime,
         runtime_model_catalog,
+        context
+            .requested_plan
+            .role_models
+            .get(&AgentRole::Auditor)
+            .is_some_and(|selection| selection.reasoning_effort.is_some())
+            || context
+                .requested_plan
+                .review_lenses
+                .iter()
+                .any(|requested| {
+                    requested.id == lens.id && requested.backend.reasoning_effort().is_some()
+                }),
     )?;
     auditor_command =
         bind_runtime_output_schema(auditor_command, launch_runtime, &auditor_schema_input)?;
@@ -17774,7 +17799,7 @@ done
         assignment.runtime = Some(runtime);
         plan.assignments = vec![assignment.clone()];
         let mut metadata = AssignmentMetadata::new();
-        metadata.capture_authored_role_efforts(&plan);
+        let requested_plan = plan.clone();
 
         // Give the selector a synthetic Gemini menu alongside the existing
         // Codex menu. No CLI, account, provider or live capability is implied.
@@ -17852,15 +17877,25 @@ done
         );
 
         let options = launch_fixture_options(SupervisorRuntime::Codex);
+        let workspace = tempfile::tempdir()?;
+        let prompt = workspace.path().join("prompt.txt");
+        fs::write(&prompt, "Update the test fixture.")?;
         let bind = |metadata: &AssignmentMetadata| {
             bind_selected_runtime_launch(
-                launch_fixture_command(),
+                ExternalAgentCommand::codex(
+                    &options.codex_bin,
+                    workspace.path(),
+                    &prompt,
+                    workspace.path().join("log.jsonl"),
+                    workspace.path().join("result.json"),
+                    Duration::from_secs(1),
+                ),
                 &assignment,
                 &budget_plan,
                 &options,
                 runtime,
                 &RuntimeModelCatalog::OperatorDeclared,
-                metadata.effort_was_requested(assignment.role, &assignment.id),
+                metadata.effort_was_requested(&requested_plan, assignment.role, &assignment.id),
                 None,
                 &ChildAttemptPurpose::Ordinary,
             )
@@ -17869,7 +17904,7 @@ done
             bind(&metadata)?.command,
             &assignment,
             runtime,
-            Path::new("/tmp/work"),
+            workspace.path(),
             true,
         )?;
         assert!(command.uses_gemini_bridge());
@@ -17881,6 +17916,41 @@ done
             .err()
             .context("explicit assignment effort must refuse")?;
         assert_eq!(error.to_string(), UNSUPPORTED_EFFORT);
+        Ok(())
+    }
+
+    #[test]
+    fn gemini_auditor_launch_omits_routing_effort_and_refuses_authored_effort() -> Result<()> {
+        use crate::external_agent::gemini_bridge::{managed_model, UNSUPPORTED_EFFORT};
+
+        const MODEL: &str = "gemini-auditor-binding-fixture";
+        let _models =
+            install_test_fixture_models(&[(MODEL, ModelCapabilityClass::CriticalJudgment)])?;
+        let mut lens = default_supervisor_review_lenses().remove(0);
+        let ReviewLensBackendConfig::Model {
+            model,
+            reasoning_effort,
+            ..
+        } = &mut lens.backend
+        else {
+            bail!("expected a model-backed default lens");
+        };
+        *model = MODEL.to_string();
+        *reasoning_effort = Some("xhigh".to_string());
+        let bind = |effort_was_requested| {
+            bind_active_review_lens_command(
+                launch_fixture_command(),
+                &lens,
+                None,
+                SupervisorRuntime::GeminiCli,
+                &RuntimeModelCatalog::OperatorDeclared,
+                effort_was_requested,
+            )
+        };
+        let command = bind(false)?;
+        assert!(command.reasoning_effort.is_none());
+        assert_eq!(managed_model(&command)?, MODEL);
+        assert_eq!(bind(true).unwrap_err().to_string(), UNSUPPORTED_EFFORT);
         Ok(())
     }
 
@@ -18782,6 +18852,7 @@ done
                     .selected_runtime_for(AgentRole::Auditor)
                     .context("active auditor runtime override")?,
                 &catalog,
+                false,
             )?;
             assert!(rendered
                 .prompt

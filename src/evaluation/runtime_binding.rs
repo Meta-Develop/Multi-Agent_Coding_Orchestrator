@@ -95,6 +95,13 @@ pub(super) type AppliedRoleSelections<'a> =
     BTreeMap<AgentRole, (SupervisorRuntime, &'a str, Option<&'a str>)>;
 
 impl ObservedProfileBinding {
+    pub(super) fn worker_uses_secondary_runtime(&self) -> bool {
+        self.roles
+            .get(&AgentRole::Worker)
+            .zip(self.roles.get(&AgentRole::Auditor))
+            .is_some_and(|(worker, auditor)| worker.requested_runtime != auditor.requested_runtime)
+    }
+
     /// A direct Worker and its independent review must both dispatch. Other
     /// declared roles participate only when the parent observed or charged work.
     pub(super) fn applied_role_selections(
@@ -189,11 +196,7 @@ pub(super) fn validate_observed_bindings(
     manifest: &ExperimentManifest,
     runs: &[super::ObservedExperimentRun],
 ) -> Result<()> {
-    if !manifest
-        .profiles
-        .iter()
-        .any(|profile| profile.worker_runtime.is_some())
-    {
+    if !requires_runtime_bound_evidence(manifest, runs) {
         return Ok(());
     }
     manifest.validate_for_observation()?;
@@ -228,7 +231,9 @@ pub(super) fn validate_observed_bindings(
             if identity.requested_model != selection.model
                 || identity.requested_effort != selection.reasoning_effort
                 || (*role == AgentRole::Worker
-                    && Some(identity.requested_runtime) != profile.worker_runtime)
+                    && profile
+                        .worker_runtime
+                        .is_some_and(|runtime| identity.requested_runtime != runtime))
             {
                 bail!("requested role identity differs from manifest");
             }
@@ -264,6 +269,21 @@ pub(super) fn validate_observed_bindings(
         }
     }
     Ok(())
+}
+
+pub(super) fn requires_runtime_bound_evidence(
+    manifest: &ExperimentManifest,
+    runs: &[super::ObservedExperimentRun],
+) -> bool {
+    manifest
+        .profiles
+        .iter()
+        .any(|profile| profile.worker_runtime.is_some())
+        || runs.iter().any(|run| {
+            run.profile_binding
+                .as_ref()
+                .is_some_and(ObservedProfileBinding::worker_uses_secondary_runtime)
+        })
 }
 
 pub(super) fn validate_profile_runtime_bindings(

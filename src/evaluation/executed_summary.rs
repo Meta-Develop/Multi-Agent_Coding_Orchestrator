@@ -262,6 +262,7 @@ fn compare_executed_runs(
     manifest: &ExperimentManifest,
     runs: &[ObservedExperimentRun],
 ) -> Result<Vec<DispatchComparison>> {
+    let runtime_bound = super::runtime_binding::requires_runtime_bound_evidence(manifest, runs);
     let mut comparisons = Vec::new();
     for repetition in 0..manifest.repetitions {
         for left_index in 0..manifest.profiles.len() {
@@ -290,10 +291,7 @@ fn compare_executed_runs(
                     .measurements
                     .as_ref()
                     .and_then(|measurements| measurements.observed_dispatch.as_ref());
-                let (comparability, execution_telemetry_comparability) = if left_profile
-                    .worker_runtime
-                    .is_some()
-                {
+                let (comparability, execution_telemetry_comparability) = if runtime_bound {
                     compare_runtime_bound_runs(left, right)
                 } else {
                     (
@@ -403,6 +401,7 @@ fn aggregate_profiles(
     manifest: &ExperimentManifest,
     runs: &[ObservedExperimentRun],
 ) -> Result<Vec<ExecutedProfileSummary>> {
+    let runtime_bound = super::runtime_binding::requires_runtime_bound_evidence(manifest, runs);
     let mut summaries = Vec::with_capacity(manifest.profiles.len());
     for profile in &manifest.profiles {
         let profile_sha256 = sha256_hex(&serde_json::to_vec(profile)?);
@@ -544,7 +543,7 @@ fn aggregate_profiles(
                     unknown_reason = reason;
                 }
             }
-            match classify_accepted_quality(profile, run) {
+            match classify_accepted_quality(profile, run, runtime_bound) {
                 AcceptedQualityCell::Qualified { accepted_outcome } => {
                     qualified_total += 1;
                     if accepted_outcome {
@@ -758,8 +757,9 @@ fn observed_role_models_match_profile(
 fn classify_accepted_quality(
     profile: &EvaluationProfile,
     run: &ObservedExperimentRun,
+    runtime_bound: bool,
 ) -> AcceptedQualityCell {
-    if profile.worker_runtime.is_some() {
+    if runtime_bound {
         return match run.require_paid_cell_evidence() {
             Ok(()) => AcceptedQualityCell::Qualified {
                 accepted_outcome: true,
@@ -1432,6 +1432,36 @@ mod tests {
                 RequirementFourComparability::Incomparable,
                 ExecutionTelemetryComparability::Incomparable,
             )
+        );
+
+        let mut inherited = replay.clone();
+        inherited
+            .profile_binding
+            .as_mut()
+            .unwrap()
+            .roles
+            .get_mut(&AgentRole::Worker)
+            .unwrap()
+            .requested_runtime = SupervisorRuntime::Grok;
+        assert!(manifest.profiles[0].worker_runtime.is_none());
+        let runtime_bound = super::super::runtime_binding::requires_runtime_bound_evidence(
+            &manifest,
+            std::slice::from_ref(&inherited),
+        );
+        assert!(matches!(
+            classify_accepted_quality(&manifest.profiles[0], &inherited, runtime_bound),
+            AcceptedQualityCell::OutcomeUnknown { .. }
+        ));
+        let mut inherited_peer = inherited.clone();
+        inherited_peer.held_out.run.profile_id = manifest.profiles[1].id.clone();
+        let comparison = compare_executed_runs(&manifest, &[inherited, inherited_peer])?;
+        assert_eq!(
+            comparison[0].comparability,
+            RequirementFourComparability::Incomparable
+        );
+        assert_eq!(
+            comparison[0].execution_telemetry_comparability,
+            ExecutionTelemetryComparability::Incomparable
         );
 
         measurements.bind_captured_role_identity(&binding)?;
