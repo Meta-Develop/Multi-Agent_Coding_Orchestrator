@@ -3606,8 +3606,12 @@ surface: supervisor plan validation already rejected an empty `assignments`
 array. The run path continues to use that library validation and does not
 reimplement a second empty-plan check.
 
-`mars run` has a default Codex runtime and admits writable production
-execution only inside a verified managed child worktree. Its file-entry path
+`mars run <plan.json>` uses the first assignment's runtime when `--runtime`
+is omitted and defaults to Codex if that assignment has no runtime. A fresh
+`mars run --from-goal <file>` uses account-bound selection when `--runtime` is
+omitted. A bare instruction injects Codex unless it supplies a runtime
+override. Writable production execution requires a verified managed child
+worktree. The file-entry path
 acquires the repository-cleanliness capability used to create that worktree,
 claims each assignment's paths, records semantic coordination metadata when the
 plan requests it, and writes structured logs and reports under the run

@@ -319,7 +319,7 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
                               'version_parity': 'unchecked; execute probes before launch'},
                              sort_keys=True), file=stdout)
             return 0
-        if arguments[0] in FLAT_COMMANDS and args.wsl_mars is None:
+        if args.wsl_mars is None:
             wsl_mars = resolve_guest_mars(args.distro, path, run)
         native, guest = parity_probe(args.distro, windows_mars, wsl_mars, run)
         native_identity, guest_identity = version_identity(native), version_identity(guest)

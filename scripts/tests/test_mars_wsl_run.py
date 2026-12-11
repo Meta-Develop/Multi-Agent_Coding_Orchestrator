@@ -40,8 +40,11 @@ class LauncherTests(unittest.TestCase):
         self.parity = Mock(return_value=(version_output('mars'), version_output('mars')))
 
     def cli(self, repo='/srv/projects/example', mode='--execute', arguments=None,
-            extra=(), run=None, translator=None, parity_probe=None):
+            extra=(), run=None, translator=None, parity_probe=None, resolve_default=False):
         stdout, stderr = io.StringIO(), io.StringIO()
+        if mode == '--execute' and not resolve_default and not any(
+                flag == '--wsl-mars' or flag.startswith('--wsl-mars=') for flag in extra):
+            extra = [*extra, '--wsl-mars', GUEST_MARS]
         argv = ['--distro', 'ExampleLinux', '--repo', repo, mode] + list(extra)
         argv += ['--'] + (['doctor', '--repo', '.', '--json'] if arguments is None else arguments)
         code = RUN.main(argv, run=self.run if run is None else run,
@@ -265,7 +268,7 @@ class LauncherTests(unittest.TestCase):
                 patch.object(RUN.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True):
             code, _, _ = self.cli(repo=r'C:\example', extra=['--state-dir', state],
                 arguments=arguments, run=RUN.command, translator=RUN.translate_windows,
-                parity_probe=RUN.probe_parity)
+                parity_probe=RUN.probe_parity, resolve_default=True)
         self.assertEqual(code, 23)
         calls = self.process_mock.call_args_list
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
@@ -555,9 +558,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_hidden_supervise_does_not_require_advertisement(self):
         arguments = ['supervise', 'run', 'plan.json', '--runtime', 'fake']
-        self.assertEqual(self.cli(arguments=arguments)[0], 0)
-        self.run.assert_called_once()
-        self.assertEqual(self.run.call_args.args[0][-len(arguments):], arguments)
+        runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
+                                   SimpleNamespace(returncode=0)])
+        self.assertEqual(self.cli(arguments=arguments, run=runner, resolve_default=True)[0], 0)
+        self.parity.assert_called_once_with('ExampleLinux', 'mars.exe', GUEST_MARS, runner)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_args.args[0][11:], [GUEST_MARS] + arguments)
 
     def test_failed_guest_help_probe_refuses_launch(self):
         runner = Mock(return_value=SimpleNamespace(returncode=1, stdout=MODERN_HELP))
@@ -571,7 +577,8 @@ class LauncherTests(unittest.TestCase):
         for output in ('bin/mars\n', '/opt/mars\n/other/mars\n', ''):
             with self.subTest(output=output):
                 runner = Mock(return_value=SimpleNamespace(returncode=0, stdout=output))
-                self.assertEqual(self.cli(arguments=['run', 'plan.json'], run=runner)[0], 1)
+                self.assertEqual(self.cli(arguments=['run', 'plan.json'], run=runner,
+                                          resolve_default=True)[0], 1)
                 runner.assert_called_once()
                 self.parity.assert_not_called()
 
@@ -603,20 +610,23 @@ class LauncherTests(unittest.TestCase):
 
     def test_default_probe_sequence_and_actual_distro_translation(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='/mnt/q/custom repo\n'),
+                                   SimpleNamespace(returncode=0, stdout=GUEST_MARS + '\n'),
                                    SimpleNamespace(returncode=0,
                                                    stdout=version_output('mars').replace('\n', '\r\n') + '\r\n'),
                                    SimpleNamespace(returncode=0, stdout=version_output('mars') + '\n'),
                                    SimpleNamespace(returncode=0)])
         self.assertEqual(self.cli(repo=r'C:\projects\example', run=runner,
-                                  translator=RUN.translate_windows, parity_probe=RUN.probe_parity)[0], 0)
+                                  translator=RUN.translate_windows, parity_probe=RUN.probe_parity,
+                                  resolve_default=True)[0], 0)
         calls = runner.call_args_list
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
                                            '--exec', '/usr/bin/wslpath', '-a', '-u',
                                            r'C:\projects\example'])
-        self.assertEqual(calls[1].args[0], ['mars.exe', '--version'])
-        self.assertEqual(calls[2].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
-                                           '--exec', 'mars', '--version'])
-        self.assertEqual(calls[3].args[0][4], '/mnt/q/custom repo')
+        self.assertEqual(calls[1].args[0][4], '/mnt/q/custom repo')
+        self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
+        self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+                                           '--exec', GUEST_MARS, '--version'])
+        self.assertEqual(calls[4].args[0][4:7], ['/mnt/q/custom repo', '--exec', GUEST_MARS])
 
     def test_probe_does_not_hide_extra_version_line_endings(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=version_output() + '\n\n'),

@@ -7912,7 +7912,7 @@ pub fn collect_supervisor_run(
         ),
         SupervisorRunLifecycle::Resumable => (
             "the authenticated checkpoint can safely resume artifact finalization only".to_string(),
-            format!("run `mars supervise resume {}`", run_id.as_str()),
+            format!("run `mars resume {}`", run_id.as_str()),
         ),
         SupervisorRunLifecycle::Uncertain => (
             "an authenticated dispatch start lacks durable completion; repeating it could duplicate side effects".to_string(),
