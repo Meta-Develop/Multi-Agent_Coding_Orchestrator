@@ -1865,12 +1865,17 @@ impl ExternalAgentCommand {
             || should_use_duplex_review(self, ExternalExecutionRuntime::Verified, true)
     }
 
-    pub(crate) fn consult_codex_app_server_shape(&self) -> bool {
+    pub(crate) fn codex_consultant_app_server_shape(&self) -> bool {
         cfg!(target_os = "linux")
             && self.invocation == ExternalAgentInvocation::CodexConsultant
             && self.workspace_access == WorkspaceAccess::ReadOnly
-            && self.assignment_process_launch_kind
-                == Some(AssignmentProcessLaunchKind::ConsultCodex)
+            && matches!(
+                self.assignment_process_launch_kind,
+                Some(
+                    AssignmentProcessLaunchKind::ConsultCodex
+                        | AssignmentProcessLaunchKind::InboxIndependentAuditor
+                )
+            )
     }
 
     pub(crate) fn uses_live_claude_managed_worker_budget(&self) -> bool {
@@ -8355,10 +8360,10 @@ fn run_external_agent_runtime_inner(
         }
     };
     let program_trust = external_program_trust_for_resolved_executable(spec, &resolved_program);
-    let consult_app_server = runtime == ExternalExecutionRuntime::Verified
+    #[cfg(target_os = "linux")]
+    let consultant_refresh_app_server = runtime == ExternalExecutionRuntime::Verified
         && program_trust == ExternalProgramTrust::TrustedSystemCodex
-        && spec.consult_codex_app_server_shape();
-    let read_only_codex_app_server = read_only_codex_app_server || consult_app_server;
+        && spec.codex_consultant_app_server_shape();
     let app_server_required =
         duplex_review_required || read_only_codex_app_server || managed_worker_app_server;
     if (read_only_codex_app_server || managed_worker_app_server)
@@ -8496,7 +8501,35 @@ fn run_external_agent_runtime_inner(
             && spec.invocation == ExternalAgentInvocation::CodexConsultant);
     let staged_codex_home = if stage_codex_home {
         match output_staging.stage_codex_home() {
-            Ok(path) => Some(path.to_path_buf()),
+            Ok(path) => {
+                #[cfg(target_os = "linux")]
+                if runtime == ExternalExecutionRuntime::Verified {
+                    // The outer unit needs the home. Codex tool subprocesses
+                    // must not inherit readable credentials through the artifact root.
+                    let private_path =
+                        if spec.invocation == ExternalAgentInvocation::CodexConsultant {
+                            path.to_path_buf()
+                        } else {
+                            path.join("auth.json")
+                        };
+                    let Some(literal_path) = private_path
+                        .to_str()
+                        .filter(|path| !path.contains(['*', '?', '[', ']', '{', '}']))
+                    else {
+                        return failed_external_environment_run(
+                            spec,
+                            started,
+                            command_display(&resolved_program, &[]),
+                            false,
+                            EnvironmentFailureCategory::SandboxUnavailable,
+                            Some(external_sandbox_requirement(spec.invocation)),
+                            "cannot express the private Codex credential path as an exact sandbox denial".to_string(),
+                        );
+                    };
+                    target_controls.codex_private_credential_path = Some(literal_path.to_string());
+                }
+                Some(path.to_path_buf())
+            }
             Err(error) => {
                 return failed_external_run(
                     spec,
@@ -8821,7 +8854,7 @@ fn run_external_agent_runtime_inner(
         admit_codex_launch_auth(
             spec,
             staged_codex_home.as_deref(),
-            app_server_required,
+            app_server_required || consultant_refresh_app_server,
             codex_launch_deadline,
             cancellation,
             &mut report.stdout.run_metadata.launch_lifecycle_handle,
@@ -9641,6 +9674,39 @@ fn run_external_agent_runtime_inner(
             return report;
         }
     }
+    #[cfg(target_os = "linux")]
+    let (codex_auth_lease, codex_auth_refresh, app_server_required, read_only_codex_app_server) = {
+        let mut lease = codex_auth_lease;
+        let mut refresh = codex_auth_refresh;
+        let mut consultant_app_server = false;
+        if let (true, Some(auth), Some(lease)) = (
+            consultant_refresh_app_server && refresh,
+            &codex_auth,
+            &mut lease,
+        ) {
+            consultant_app_server = codex_version
+                .is_some_and(|version| CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version));
+            if !consultant_app_server {
+                if let Err(error) = lease.defer_refresh(auth, codex_launch_deadline) {
+                    record_environment_failure(
+                        &mut report,
+                        EnvironmentFailureCategory::VersionMismatch,
+                        Some(codex_environment_requirement()),
+                        error.to_string(),
+                    );
+                    report.duration_ms = duration_millis(started.elapsed());
+                    return report;
+                }
+                refresh = false;
+            }
+        }
+        (
+            lease,
+            refresh,
+            app_server_required || consultant_app_server,
+            read_only_codex_app_server || consultant_app_server,
+        )
+    };
     if app_server_required {
         let Some(version) =
             codex_version.map(|(major, minor, patch)| EnvironmentVersion::new(major, minor, patch))
@@ -12202,7 +12268,7 @@ fn run_read_only_terminal_app_server_process_with_auth(
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
         permission_profile: "mars_external_codex".to_string(),
-        approval_policy: if spec.consult_codex_app_server_shape() {
+        approval_policy: if spec.codex_consultant_app_server_shape() {
             codex_app_server::AppServerApprovalPolicy::Never
         } else {
             codex_app_server::AppServerApprovalPolicy::OnRequest

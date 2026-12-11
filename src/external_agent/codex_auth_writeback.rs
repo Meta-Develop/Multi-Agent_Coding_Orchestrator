@@ -576,13 +576,27 @@ impl CodexAuthLease {
         if staged_home.is_none() {
             return Err(CodexAuthLeaseFailure::MissingCustody.into());
         }
-        if refresh_account && !proactive_refresh_supported {
-            return Err(CodexAuthLeaseFailure::RefreshUnsupported.into());
-        }
-        Ok(Some(Self {
+        let mut lease = Self {
             source,
             refresh_account,
-        }))
+        };
+        if refresh_account && !proactive_refresh_supported {
+            lease.defer_refresh(auth, deadline)?;
+        }
+        Ok(Some(lease))
+    }
+
+    pub(super) fn defer_refresh(
+        &mut self,
+        auth: &ValidatedCodexAuth,
+        deadline: Instant,
+    ) -> Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !access_token_valid_through(&auth.bytes, SystemTime::now(), remaining) {
+            return Err(CodexAuthLeaseFailure::RefreshUnsupported.into());
+        }
+        self.refresh_account = false;
+        Ok(())
     }
 
     /// Release access-only custody once the caller accepts the verified payload.
@@ -660,6 +674,12 @@ impl CodexAuthLease {
         }
         self.source.clear_pending_refresh()
     }
+}
+
+fn access_token_valid_through(bytes: &[u8], now: SystemTime, remaining: Duration) -> bool {
+    now.checked_add(remaining)
+        .zip(access_token_expiry(bytes))
+        .is_some_and(|(end, expiry)| end < expiry)
 }
 
 fn refresh_token(bytes: &[u8]) -> Option<String> {
@@ -1029,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn due_auth_on_a_channel_without_proactive_refresh_is_refused() -> Result<()> {
+    fn expired_auth_on_a_channel_without_proactive_refresh_is_refused() -> Result<()> {
         let _socket = CamAuthoritySocketTestGuard::install(None);
         let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
         let (dir, source) = trusted_source_fixture(&launch)?;
@@ -1048,7 +1068,7 @@ mod tests {
             &cancellation,
         )
         .err()
-        .context("a channel without proactive refresh must refuse a due credential")?;
+        .context("a channel without proactive refresh must refuse an expired credential")?;
         assert!(matches!(
             error.downcast_ref::<CodexAuthLeaseFailure>(),
             Some(CodexAuthLeaseFailure::RefreshUnsupported)
@@ -1056,6 +1076,27 @@ mod tests {
         assert!(!staged_home.path().join("auth.json").exists());
         assert_eq!(read_source(&source), launch);
         Ok(())
+    }
+
+    #[test]
+    fn access_only_fallback_requires_validity_beyond_the_launch_deadline() {
+        let due = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
+        let now = SystemTime::UNIX_EPOCH;
+        assert!(codex_auth_refresh_due(
+            &due,
+            now,
+            CODEX_AUTH_PROACTIVE_REFRESH_MARGIN
+        ));
+        assert!(access_token_valid_through(
+            &due,
+            now,
+            Duration::from_millis(999)
+        ));
+        assert!(!access_token_valid_through(
+            &due,
+            now,
+            Duration::from_secs(1)
+        ));
     }
 
     #[test]

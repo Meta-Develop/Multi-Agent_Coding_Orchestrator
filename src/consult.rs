@@ -1919,7 +1919,7 @@ mod tests {
                 Some(AssignmentProcessLaunchKind::ConsultCodex)
             );
             assert_eq!(
-                command.consult_codex_app_server_shape(),
+                command.codex_consultant_app_server_shape(),
                 cfg!(target_os = "linux")
             );
             let grant = command
@@ -1960,7 +1960,7 @@ mod tests {
                 command.assignment_process_launch_kind,
                 Some(AssignmentProcessLaunchKind::ConsultClaude)
             );
-            assert!(!command.consult_codex_app_server_shape());
+            assert!(!command.codex_consultant_app_server_shape());
             let grant = command
                 .assignment_process_launch_grant
                 .as_ref()

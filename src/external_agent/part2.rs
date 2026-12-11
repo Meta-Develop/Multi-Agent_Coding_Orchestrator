@@ -2449,6 +2449,7 @@ struct ProtectedWorktreeControls {
     exact_read_only_input_files: Vec<PathBuf>,
     exact_writable_artifact_files: Vec<ExactWritableArtifactFile>,
     writable_artifact_root: Option<PathBuf>,
+    codex_private_credential_path: Option<String>,
     worker_read_only_roots: Vec<PathBuf>,
     worker_memory_max_bytes: Option<u64>,
     worker_tasks_max: Option<u32>,
@@ -9025,6 +9026,9 @@ fn codex_filesystem_permissions(
         if let Some(path) = parent.to_str() {
             path_permissions.insert(path.to_string(), "write");
         }
+    }
+    if let Some(path) = &controls.codex_private_credential_path {
+        path_permissions.insert(path.clone(), "deny");
     }
 
     let workspace_access = match spec.workspace_access {

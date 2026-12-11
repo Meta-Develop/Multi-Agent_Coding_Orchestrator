@@ -1118,6 +1118,13 @@ fn read_only_researcher_app_server_selection_is_narrow_and_uses_read_permissions
     let argv = codex_app_server_argv(&spec, &controls);
     assert_eq!(argv[0], "app-server");
     assert!(argv.iter().any(|arg| arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\"}"));
+    let protected = ProtectedWorktreeControls {
+        codex_private_credential_path: Some("/run/private-output/codex-home".into()),
+        ..controls.clone()
+    };
+    assert!(codex_app_server_argv(&spec, &protected).iter().any(|arg| {
+        arg == "permissions.mars_external_codex.filesystem={\":minimal\"=\"read\",\":workspace_roots\"={\".\"=\"read\"},\"/run/private-output\"=\"write\",\"/run/private-output/codex-home\"=\"deny\"}"
+    }));
     assert!(argv
         .iter()
         .any(|arg| arg == "permissions.mars_external_codex.network={enabled=false}"));
