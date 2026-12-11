@@ -8846,7 +8846,7 @@ fn run_external_agent_runtime_inner(
         );
         return report;
     }
-    let codex_launch_deadline = started.checked_add(spec.timeout).unwrap_or(started);
+    let launch_deadline = started.checked_add(spec.timeout).unwrap_or(started);
     let trusted_codex_auth = runtime == ExternalExecutionRuntime::Verified
         && program_trust == ExternalProgramTrust::TrustedSystemCodex;
     #[cfg(target_os = "linux")]
@@ -8855,7 +8855,7 @@ fn run_external_agent_runtime_inner(
             spec,
             staged_codex_home.as_deref(),
             app_server_required || consultant_refresh_app_server,
-            codex_launch_deadline,
+            launch_deadline,
             cancellation,
             &mut report.stdout.run_metadata.launch_lifecycle_handle,
         )
@@ -8864,7 +8864,7 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(not(target_os = "linux"))]
     let auth_result = if trusted_codex_auth {
-        ValidatedCodexAuth::load_for_command_with_admission(spec, codex_launch_deadline)
+        ValidatedCodexAuth::load_for_command_with_admission(spec, launch_deadline)
             .map(|auth| (auth, ()))
     } else {
         Ok((None, ()))
@@ -9687,7 +9687,7 @@ fn run_external_agent_runtime_inner(
             consultant_app_server = codex_version
                 .is_some_and(|version| CODEX_DUPLEX_AUDITED_VERSIONS.contains(&version));
             if !consultant_app_server {
-                if let Err(error) = lease.defer_refresh(auth, codex_launch_deadline) {
+                if let Err(error) = lease.defer_refresh(auth, launch_deadline) {
                     record_environment_failure(
                         &mut report,
                         EnvironmentFailureCategory::VersionMismatch,
@@ -10166,13 +10166,14 @@ fn run_external_agent_runtime_inner(
     .with_stdin_limit(MAX_PROMPT_BYTES)
     .with_timeout(Some(timeout))
     .with_stdout(StreamCapture::bounded(OUTPUT_TEE_LIMIT_BYTES));
-    let process_spec = if target_spec.invocation == ExternalAgentInvocation::Grok {
-        // The runner carries this same admission deadline through containment
-        // setup and the paused start gate, including time spent before dispatch.
-        process_spec.with_absolute_deadline(started.checked_add(spec.timeout).unwrap_or(started))
-    } else {
-        process_spec
-    };
+    let process_spec =
+        if trusted_codex_auth || target_spec.invocation == ExternalAgentInvocation::Grok {
+            // Apply the admission deadline to containment and execution so time
+            // spent preparing the target cannot extend its credential validity window.
+            process_spec.with_absolute_deadline(launch_deadline)
+        } else {
+            process_spec
+        };
     let mut process_spec = match runtime {
         ExternalExecutionRuntime::Verified => {
             let Some(side_effect_profile) = side_effect_profile else {
@@ -10483,18 +10484,19 @@ fn run_external_agent_runtime_inner(
 
         let staged_home = staged_codex_home.as_deref();
         let handoff = match (codex_auth_lease, staged_home) {
-            (Some(lease), Some(_)) => lease.prepare_target(auth, codex_launch_deadline, |bytes| {
+            (Some(lease), Some(_)) => lease.prepare_target(auth, launch_deadline, |bytes| {
                 // The runner publishes this owner-private file before opening the start gate.
                 Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
             }),
             (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
-            (None, _) => access_only_codex_auth_for_deadline(&auth.bytes, codex_launch_deadline)
-                .map(|bytes| {
+            (None, _) => {
+                access_only_codex_auth_for_deadline(&auth.bytes, launch_deadline).map(|bytes| {
                     (
                         with_codex_runtime_auth_file(process_spec, bytes, staged_home),
                         None,
                     )
-                }),
+                })
+            }
         };
         match handoff {
             Ok(prepared) => prepared,
