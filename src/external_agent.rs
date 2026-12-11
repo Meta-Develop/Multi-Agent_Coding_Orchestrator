@@ -10479,21 +10479,22 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(target_os = "linux")]
     let (process_spec, codex_auth_lease) = if let Some(auth) = &codex_auth {
-        use codex_auth_writeback::{access_only_codex_auth, CodexAuthLeaseFailure};
+        use codex_auth_writeback::{access_only_codex_auth_for_deadline, CodexAuthLeaseFailure};
 
         let staged_home = staged_codex_home.as_deref();
         let handoff = match (codex_auth_lease, staged_home) {
-            (Some(lease), Some(_)) => lease.prepare_target(auth, |bytes| {
+            (Some(lease), Some(_)) => lease.prepare_target(auth, codex_launch_deadline, |bytes| {
                 // The runner publishes this owner-private file before opening the start gate.
                 Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
             }),
             (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
-            (None, _) => access_only_codex_auth(&auth.bytes).map(|bytes| {
-                (
-                    with_codex_runtime_auth_file(process_spec, bytes, staged_home),
-                    None,
-                )
-            }),
+            (None, _) => access_only_codex_auth_for_deadline(&auth.bytes, codex_launch_deadline)
+                .map(|bytes| {
+                    (
+                        with_codex_runtime_auth_file(process_spec, bytes, staged_home),
+                        None,
+                    )
+                }),
         };
         match handoff {
             Ok(prepared) => prepared,

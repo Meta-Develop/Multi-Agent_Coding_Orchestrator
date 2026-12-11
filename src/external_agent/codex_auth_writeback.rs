@@ -194,6 +194,8 @@ pub(super) enum CodexAuthLeaseFailure {
     MissingCustody,
     #[error("this Codex launch path cannot proactively refresh the due credential")]
     RefreshUnsupported,
+    #[error("the Codex access token expires by the launch deadline")]
+    AccessTokenExpiresBeforeDeadline,
     #[error("refreshable Codex auth has no verified ChatGPT account identity")]
     MissingAccount,
     #[error("Codex auth could not be prepared for access-only staging")]
@@ -250,6 +252,17 @@ pub(super) fn access_only_codex_auth(bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     Ok(staged.into_bytes())
+}
+
+pub(super) fn access_only_codex_auth_for_deadline(
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !access_token_valid_through(bytes, SystemTime::now(), remaining) {
+        return Err(CodexAuthLeaseFailure::AccessTokenExpiresBeforeDeadline.into());
+    }
+    access_only_codex_auth(bytes)
 }
 
 fn check_auth_admission(
@@ -568,10 +581,11 @@ impl CodexAuthLease {
         if chatgpt_account(&auth.bytes).is_none() {
             return Err(CodexAuthLeaseFailure::MissingAccount.into());
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let refresh_account = codex_auth_refresh_due(
             &auth.bytes,
             SystemTime::now(),
-            CODEX_AUTH_PROACTIVE_REFRESH_MARGIN,
+            CODEX_AUTH_PROACTIVE_REFRESH_MARGIN.max(remaining),
         );
         if staged_home.is_none() {
             return Err(CodexAuthLeaseFailure::MissingCustody.into());
@@ -604,13 +618,14 @@ impl CodexAuthLease {
     pub(super) fn prepare_target<T>(
         self,
         auth: &ValidatedCodexAuth,
+        deadline: Instant,
         handoff: impl FnOnce(Vec<u8>) -> Result<T>,
     ) -> Result<(T, Option<Self>)> {
         if self.refresh_account {
             self.arm(auth)?;
             return Ok((handoff(auth.bytes.clone())?, Some(self)));
         }
-        let bytes = access_only_codex_auth(&auth.bytes)?;
+        let bytes = access_only_codex_auth_for_deadline(&auth.bytes, deadline)?;
         self.source.verify_auth(auth)?;
         self.source.require_settled()?;
         let staged = handoff(bytes)?;
@@ -677,9 +692,8 @@ impl CodexAuthLease {
 }
 
 fn access_token_valid_through(bytes: &[u8], now: SystemTime, remaining: Duration) -> bool {
-    now.checked_add(remaining)
-        .zip(access_token_expiry(bytes))
-        .is_some_and(|(end, expiry)| end < expiry)
+    access_token_expiry(bytes)
+        .is_none_or(|expiry| now.checked_add(remaining).is_some_and(|end| end < expiry))
 }
 
 fn refresh_token(bytes: &[u8]) -> Option<String> {
@@ -1100,6 +1114,23 @@ mod tests {
     }
 
     #[test]
+    fn access_only_handoff_rejects_known_expiry_even_without_a_refresh_token() -> Result<()> {
+        let mut auth: serde_json::Value =
+            serde_json::from_slice(&jwt_auth_bytes("acct-1", "eyJleHAiOjF9"))?;
+        auth["tokens"]["refresh_token"] = serde_json::json!("");
+        let error = access_only_codex_auth_for_deadline(
+            &serde_json::to_vec(&auth)?,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect_err("known expired access token must be refused before staging");
+        assert!(matches!(
+            error.downcast_ref::<CodexAuthLeaseFailure>(),
+            Some(CodexAuthLeaseFailure::AccessTokenExpiresBeforeDeadline)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn access_only_staging_preserves_api_keys_and_auth_metadata() -> Result<()> {
         let api = br#"{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-api-key","tokens":null}"#;
         assert_eq!(
@@ -1140,7 +1171,7 @@ mod tests {
         assert!(!lease.refresh_account);
         assert!(!format!("{auth:?}").contains("synthetic-rotating-credential"));
         let error = lease
-            .prepare_target(&auth, |bytes| {
+            .prepare_target(&auth, deadline, |bytes| {
                 write_fixture_auth(&staged_home.path().join("auth.json"), &bytes)
             })
             .err()
@@ -1360,7 +1391,7 @@ if IFS= read -r message; then exit 19; fi
         let auth = auth.context("fixture auth missing")?;
         let lease = lease.context("fixture lease missing")?;
         let refresh_account = lease.refresh_account;
-        let ((), lease) = lease.prepare_target(&auth, |bytes| {
+        let ((), lease) = lease.prepare_target(&auth, deadline, |bytes| {
             write_fixture_auth(&staged_home.path().join("auth.json"), &bytes)
         })?;
         assert_eq!(lease.is_some(), refresh_account);
