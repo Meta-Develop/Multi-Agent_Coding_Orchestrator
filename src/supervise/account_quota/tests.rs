@@ -193,13 +193,15 @@ fn terminal_run_reconciles_authority_usage_even_when_token_capture_is_missing() 
     };
     held.claim_for_runtime(SupervisorRuntime::Codex, true)
         .unwrap();
+    let shared = ledger.shared_account.as_ref().unwrap();
+    assert_eq!(shared.finish(held.reservation.id.get()).unwrap(), None);
     let request = {
-        let reservations = ledger.shared_account.as_ref().unwrap().lock().unwrap();
-        let (_, DispatchClaim::Claimed(reservation)) = &reservations[&held.reservation.id.get()]
+        let reservations = shared.lock().unwrap();
+        let (_, DispatchClaim::Attempted(request)) = &reservations[&held.reservation.id.get()]
         else {
             panic!("expected a durable claim")
         };
-        reservation.request()
+        *request
     };
     let now = crate::budget_ledger::unix_now().unwrap();
     store
@@ -259,6 +261,60 @@ fn placed_model_dispatch_requires_authority_for_the_exact_runtime() {
         held.mark_invoked_for_runtime(SupervisorRuntime::Codex)
             .unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_preparation_leaves_shared_claim_pending_until_the_launch_hook() {
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let mut metadata = AssignmentMetadata::new();
+    metadata.executors.insert(
+        ("assignment".into(), None),
+        serde_json::from_value(serde_json::json!({
+            "kind": "ssh",
+            "target": {"host_id": "test-host", "endpoint": "test.invalid", "user": "runner",
+                       "port": 22, "helper": "/opt/test/helper", "root": "/srv/test/workspaces"}
+        }))
+        .unwrap(),
+    );
+    let plan = plan();
+    let budget = budget();
+    let command = command(directory.path());
+    let identity = remote_execution::SshDispatchIdentity {
+        run_id: "fixture".into(),
+        assignment_id: "assignment".into(),
+        worker_id: None,
+        attempt: std::num::NonZeroU32::new(1).unwrap(),
+    };
+    let key = crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity).unwrap());
+    for crosses_launch_boundary in [false, true] {
+        let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+            &plan,
+            &budget,
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Codex),
+            &command,
+        )
+        .unwrap() else {
+            panic!("an earlier prelaunch refusal must release the unclaimed hold");
+        };
+        held.mark_invoked_for_placement(SupervisorRuntime::Codex, &metadata, "assignment", None)
+            .unwrap();
+        assert_eq!(store.claimed_attempt(1, 11, key).unwrap(), None);
+        if crosses_launch_boundary {
+            held.claim_before_ssh_launch(&identity).unwrap();
+            assert!(store.claimed_attempt(1, 11, key).unwrap().is_some());
+        } else {
+            held.settle_not_started().unwrap();
+        }
+    }
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
 }
 
 #[cfg(unix)]
@@ -327,16 +383,16 @@ fn runtime_change_or_replayed_claim_cannot_bypass_original_account_hold() {
     let dispatch = capture().unwrap().unwrap();
     dispatch.reserve(1, "fake").unwrap();
     assert_eq!(
-        dispatch.claim(1, "codex"),
+        dispatch.claim(1, "codex", None),
         Err(PeerQuotaError::ReservationConflict)
     );
-    dispatch.claim(1, "fake").unwrap();
+    dispatch.claim(1, "fake", None).unwrap();
     assert_eq!(
-        dispatch.claim(1, "fake"),
+        dispatch.claim(1, "fake", None),
         Err(PeerQuotaError::AlreadyClaimed)
     );
     assert_eq!(
-        dispatch.claim(1, "codex"),
+        dispatch.claim(1, "codex", None),
         Err(PeerQuotaError::ReservationConflict)
     );
     assert_eq!(dispatch.finish(1).unwrap(), None);

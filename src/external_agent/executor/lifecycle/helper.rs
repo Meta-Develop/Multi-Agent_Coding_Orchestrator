@@ -380,14 +380,34 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             private_dir(&dir)?;
             let state: StageState = read(&dir.join("stage.json"))?;
-            if state.request != request || entry_exists(&dir.join("launch-intent.json"))? {
-                bail!("stage cleanup refuses mismatched or possibly launched assignment");
+            if state.request != request {
+                bail!("stage cleanup refuses mismatched assignment");
             }
-            // Keep the tombstone even if removal loses its reply. Launch checks
-            // this intent before spawning, under the same helper lock.
-            atomic(&dir.join("discard-stage.json"), &receipt)?;
-            remove_assignment_files(&dir)?;
-            Ok(Reply::DiscardStage(receipt))
+            discard_unlaunched_stage(&dir, receipt)
+        }
+        Request::DiscardConfirmedStage(request) => {
+            let dir = session(root, request.staged.session_id())?;
+            let state: StageState = read(&dir.join("stage.json"))?;
+            if state.request.target != request.target
+                || request.stage_key != *state.request.stage.key()
+                || request.stage_key != *state.receipt.key()
+                || request.stage_key.as_str() != request.staged.session_id().as_str()
+                || state.receipt.protocol_version() != EXECUTOR_PROTOCOL_VERSION
+                || state.receipt.identity() != request.staged.assignment()
+                || state.receipt.staged_digest() != state.request.stage.manifest().digest()
+                || request.staged != submitted(&state)
+            {
+                bail!("confirmed stage cleanup refuses mismatched assignment");
+            }
+            discard_unlaunched_stage(
+                &dir,
+                DiscardStageReceipt {
+                    protocol_version: EXECUTOR_PROTOCOL_VERSION,
+                    stage_key: request.stage_key,
+                    identity: request.staged.assignment().clone(),
+                    workspace_removed: true,
+                },
+            )
         }
         Request::Launch(request) => {
             let dir = session(root, request.submitted.session_id())?;
@@ -514,9 +534,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
         }
         Request::Collect(request) => {
             let dir = checked_identity(root, &request.identity)?;
-            if matches!(
+            if !matches!(
                 status(&dir, &request.identity)?,
-                ExecutionStatus::Running(_)
+                ExecutionStatus::Exited { .. } | ExecutionStatus::Signaled { .. }
             ) {
                 bail!("collection requires terminal custody");
             }
@@ -587,7 +607,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 &paths,
                 &outputs,
             );
-            let receipt = CollectionReceipt::from_wire_bounded(
+            let mut receipt = CollectionReceipt::from_wire_bounded(
                 EXECUTOR_PROTOCOL_VERSION,
                 request.key,
                 request.identity.clone(),
@@ -598,7 +618,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 digest,
                 &request.read_limits,
             )?;
-            super::super::ssh::restore_collection_receipt(&request.identity, receipt.clone())?;
+            if super::super::ssh::collection_is_outside_scope(&request.identity, receipt.clone())? {
+                receipt = CollectionReceipt::outside_scope_rejection(request.identity)?;
+            }
             atomic(&path, &receipt)?;
             Ok(Reply::Collect(receipt))
         }
@@ -608,12 +630,21 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             if request.workspace_id != *request.identity.workspace_id()
                 || request.key != expected
                 || !dir.join("collection.json").exists()
-                || matches!(
+                || !matches!(
                     status(&dir, &request.identity)?,
-                    ExecutionStatus::Running(_)
+                    ExecutionStatus::Exited { .. } | ExecutionStatus::Signaled { .. }
                 )
             {
                 bail!("cleanup authority or terminal collection missing");
+            }
+            let collection: CollectionReceipt = read(&dir.join("collection.json"))?;
+            if collection.rejection.is_some() {
+                super::super::ssh::validate_terminal_collection_rejection(
+                    &request.identity,
+                    &collection,
+                )?;
+            } else {
+                super::super::ssh::validate_receipt_for_identity(&request.identity, &collection)?;
             }
             let receipt = CleanupReceipt::from_wire(
                 EXECUTOR_PROTOCOL_VERSION,
@@ -629,6 +660,16 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             Ok(Reply::Cleanup(receipt))
         }
     }
+}
+
+fn discard_unlaunched_stage(dir: &Path, receipt: DiscardStageReceipt) -> Result<Reply> {
+    if entry_exists(&dir.join("launch-intent.json"))? {
+        bail!("stage cleanup refuses possibly launched assignment");
+    }
+    // Keep the tombstone across a lost reply. Launch checks it under the same lock.
+    atomic(&dir.join("discard-stage.json"), &receipt)?;
+    remove_assignment_files(dir)?;
+    Ok(Reply::DiscardStage(receipt))
 }
 
 fn submitted(state: &StageState) -> SubmittedLaunchIdentity {
@@ -1273,10 +1314,22 @@ mod bound_tests {
         let request = stage_fixture(&root, source_bundle()?)?;
         dispatch(&root, Request::Stage(request.clone()))?;
         let dir = root.join(request.stage.key().as_str());
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let discard = ConfirmedStageDiscardRequest {
+            target: request.target.clone(),
+            stage_key: request.stage.key().clone(),
+            staged: submitted(&state),
+        };
+        let mismatched = ConfirmedStageDiscardRequest {
+            stage_key: IdempotencyKey::new(Digest::for_bytes(b"different-stage").as_str())?,
+            ..discard.clone()
+        };
+        assert!(dispatch(&root, Request::DiscardConfirmedStage(mismatched)).is_err());
         // A durable launch intent without a reply is uncertain custody, even
         // with no PID/terminal receipt. Never remove this workspace.
         fs::write(dir.join("launch-intent.json"), b"unresolved launch")?;
         assert!(dispatch(&root, Request::DiscardStage(request)).is_err());
+        assert!(dispatch(&root, Request::DiscardConfirmedStage(discard)).is_err());
         assert_eq!(fs::read(dir.join("files/workspace/a.txt"))?, b"pinned\n");
         Ok(())
     }

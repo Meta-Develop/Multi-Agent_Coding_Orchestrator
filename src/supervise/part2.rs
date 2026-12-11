@@ -243,10 +243,55 @@ impl DispatchBudgetReservation<'_> {
                 && host.peer_assignment().is_some()
                 && host.matches_assignment(assignment_id, worker_id)
         });
-        self.claim_for_runtime(launch_runtime, placed)
+        if selection == ExecutorSelection::Local {
+            return self.mark_invoked_for_runtime(launch_runtime);
+        }
+        self.validate_before_invocation(launch_runtime, placed)?;
+        // Keep run-budget custody armed for reconciliation of existing SSH
+        // attempts. A new shared claim belongs to the transport launch boundary.
+        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
+        Ok(())
     }
 
     fn claim_for_runtime(&mut self, launch_runtime: SupervisorRuntime, placed: bool) -> Result<()> {
+        self.validate_before_invocation(launch_runtime, placed)?;
+        self.claim_shared_account(launch_runtime, None)?;
+        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
+        Ok(())
+    }
+
+    fn claim_before_ssh_launch(
+        &self,
+        identity: &remote_execution::SshDispatchIdentity,
+    ) -> Result<()> {
+        let DispatchBudgetReservationState::Invoked(runtime) = self.state else {
+            bail!("SSH launch has no matching dispatch budget reservation");
+        };
+        if self.ledger.dispatch_stopped() {
+            bail!("run budget stopped before SSH provider invocation");
+        }
+        let attempt = crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(identity)?);
+        self.claim_shared_account(runtime, Some(attempt))
+    }
+
+    fn claim_shared_account(
+        &self,
+        runtime: SupervisorRuntime,
+        attempt: Option<crate::peer_quota::authority::QuotaAttempt>,
+    ) -> Result<()> {
+        if let Some(shared) = &self.ledger.shared_account {
+            shared
+                .claim(self.reservation.id.get(), runtime_name(runtime), attempt)
+                .context("shared account dispatch claim refused before provider invocation")?;
+        }
+        Ok(())
+    }
+
+    fn validate_before_invocation(
+        &self,
+        launch_runtime: SupervisorRuntime,
+        placed: bool,
+    ) -> Result<()> {
         if self.state != DispatchBudgetReservationState::Reserved(launch_runtime) {
             bail!("budget reservation was invoked outside its reserved runtime or state");
         }
@@ -284,12 +329,6 @@ impl DispatchBudgetReservation<'_> {
                 "peer placement requires a configured shared account authority for its runtime",
             );
         }
-        if let Some(shared) = shared {
-            shared
-                .claim(self.reservation.id.get(), runtime)
-                .context("shared account dispatch claim refused before provider invocation")?;
-        }
-        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
 

@@ -552,8 +552,8 @@ impl remote_execution::SupervisedSshCoordinator for CandidateCoordinator {
     }
 
     fn cleanup_after_candidate_import(&self) -> bool {
-        // Durable collection and completed/refused import permit terminal
-        // cleanup only. They never establish native acceptance authority.
+        // Durable candidate disposition or a terminal collection rejection
+        // authorizes cleanup of the exact workspace.
         true
     }
 

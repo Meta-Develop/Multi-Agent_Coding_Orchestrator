@@ -142,6 +142,82 @@ fn forced_account_binding_and_closed_schema_refuse_untrusted_fields() {
 }
 
 #[test]
+fn bound_attempt_survives_lost_ack_and_reconciles_before_next_reserve() {
+    let (directory, store) = fixture();
+    let start = |host, operation: Value| {
+        spawn(
+            directory.path(),
+            host,
+            &json!({"authority": {"authority_id": 7, "generation": 1}, "operation": operation}),
+        )
+    };
+    let call = |host, operation| reply(start(host, operation))["result"].clone();
+    let time = now();
+    let request = store.reserve(1, 11, 20, time).unwrap();
+    let attempt = [33_u8; 32];
+    let claim = json!({"ClaimAttempt": [request, attempt]});
+    assert_eq!(call(12, claim.clone())["Err"], "AuthorityMismatch");
+    assert_eq!(
+        call(
+            11,
+            json!({"ClaimAttempt": [PeerAdmissionRequest { account_id: 2, ..request }, attempt]})
+        )["Err"],
+        "AuthorityMismatch"
+    );
+    let mut first_claim = start(11, claim.clone());
+    assert!(first_claim.wait().unwrap().success());
+    drop(first_claim); // the dispatch never receives its claim acknowledgement
+    assert_eq!(call(11, claim)["Err"], "AlreadyClaimed");
+    assert_eq!(
+        call(11, json!({"Cancel": request}))["Err"],
+        "AlreadyClaimed"
+    );
+    assert_eq!(
+        call(11, json!({"Settle": request})),
+        json!({"Ok": {"Settlement": null}})
+    );
+    assert_eq!(
+        store.claimed_attempt(1, 11, attempt).unwrap(),
+        Some(request)
+    );
+    assert_eq!(store.claimed_attempt(1, 12, attempt).unwrap(), None);
+
+    let fresh_hold = store.reserve(1, 11, 5, now()).unwrap();
+    assert_eq!(
+        call(11, json!({"ClaimAttempt": [fresh_hold, attempt]}))["Err"],
+        "AlreadyClaimed"
+    );
+    assert_eq!(call(11, json!({"Cancel": fresh_hold}))["Ok"], "Done");
+    assert_eq!(call(11, json!({"Cancel": fresh_hold}))["Ok"], "Done");
+    assert_eq!(
+        store.reserve(1, 12, 6, now()),
+        Err(multi_agent_runtime_system::peer_quota::PeerQuotaError::QuotaExhausted)
+    );
+
+    store
+        .record_observed_usage(
+            PeerUsageSettlement {
+                account_id: request.account_id,
+                host_id: request.host_id,
+                reservation_id: request.reservation_id,
+                actual_units: 4,
+            },
+            now(),
+        )
+        .unwrap();
+    let result = call(12, json!({"Reserve": {"account_id": 1, "units": 21}}));
+    assert!(result["Ok"]["Reserved"].is_object());
+    assert_eq!(
+        store.claimed_attempt(1, 11, attempt).unwrap(),
+        Some(request)
+    );
+    let settlement = json!({"Settle": request});
+    let original = call(11, settlement.clone());
+    assert_eq!(original["Ok"]["Settlement"]["combined_used_units"], 4);
+    assert_eq!(call(11, settlement), original);
+}
+
+#[test]
 fn forced_command_settles_trusted_usage_against_one_account_and_replays_original_receipt() {
     let (directory, store) = fixture();
     let call = |host, operation: Value| {

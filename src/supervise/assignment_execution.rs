@@ -4637,6 +4637,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     cancellation,
                     None,
                     *external_runner,
+                    &|identity| budget_reservation.claim_before_ssh_launch(identity),
                 )
             }));
             match result {

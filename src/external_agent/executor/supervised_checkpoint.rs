@@ -123,21 +123,43 @@ impl SupervisedCheckpoint {
         binding: &CollectionBinding,
         collection: &DurableCollection,
     ) -> ExecutorResult<IdempotencyKey> {
+        let ResumeState::Collected(process) = &self.state else {
+            return Err(invalid("cleanup key requires a collected checkpoint"));
+        };
         let identity =
-            self.collected_execution_identity(intent_host_id, staged_manifest_digest, binding)?;
+            self.execution_identity(process, intent_host_id, staged_manifest_digest, binding)?;
         collection.restore(&identity)?;
         Ok(CleanupRequest::key_for(&identity))
     }
 
-    fn collected_execution_identity(
+    pub(crate) fn validate_terminal_collection_rejection(
         &self,
+        intent_host_id: &HostId,
+        receipt: &CollectionReceipt,
+    ) -> ExecutorResult<IdempotencyKey> {
+        let ResumeState::Terminal(process) = &self.state else {
+            return Err(invalid(
+                "collection rejection requires a terminal checkpoint",
+            ));
+        };
+        let claimed = receipt.identity();
+        let identity = self.execution_identity(
+            process,
+            intent_host_id,
+            claimed.staged_digest(),
+            claimed.collection_authority(),
+        )?;
+        super::ssh::validate_terminal_collection_rejection(&identity, receipt)?;
+        Ok(CleanupRequest::key_for(&identity))
+    }
+
+    fn execution_identity(
+        &self,
+        process: &Process,
         intent_host_id: &HostId,
         staged_manifest_digest: &Digest,
         collection: &CollectionBinding,
     ) -> ExecutorResult<ExecutionIdentity> {
-        let ResumeState::Collected(process) = &self.state else {
-            return Err(invalid("cleanup key requires a collected checkpoint"));
-        };
         let assignment = self.binding.assignment_identity(intent_host_id)?;
         let expected_stage_key =
             derive_assignment_key("stage", &assignment, staged_manifest_digest, collection);
@@ -171,6 +193,10 @@ impl SupervisedCheckpoint {
                 | ResumeState::Terminal(_)
                 | ResumeState::Collected(_)
         )
+    }
+
+    pub(crate) fn has_confirmed_unlaunched_stage(&self) -> bool {
+        matches!(self.state, ResumeState::Staged(_))
     }
 
     pub(crate) fn may_start_collection(&self) -> bool {

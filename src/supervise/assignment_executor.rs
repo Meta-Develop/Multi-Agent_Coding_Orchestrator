@@ -175,6 +175,7 @@ pub(super) fn dispatch_assignment_external(
     cancellation: &ProcessCancellation,
     review: Option<ExternalPreActionReviewRuntime<'_>>,
     local: &CancellableExternalRunner<'_>,
+    before_ssh_launch: &dyn Fn(&remote_execution::SshDispatchIdentity) -> Result<()>,
 ) -> Result<ExternalAgentRun> {
     let selection = metadata.executor(assignment_id, worker_id);
     if selection == ExecutorSelection::Local {
@@ -197,17 +198,19 @@ pub(super) fn dispatch_assignment_external(
     if review.is_some() {
         bail!("SSH dispatch cannot substitute for hosted pre-action review authority");
     }
-    host.dispatch(
+    let identity = remote_execution::SshDispatchIdentity {
+        run_id: run_id.as_str().into(),
+        assignment_id: assignment_id.into(),
+        worker_id: worker_id.map(str::to_string),
+        attempt: std::num::NonZeroU32::new(u32::try_from(attempt)?)
+            .context("SSH attempt must be nonzero")?,
+    };
+    host.dispatch_with_launch_admission(
         repo,
-        remote_execution::SshDispatchIdentity {
-            run_id: run_id.as_str().into(),
-            assignment_id: assignment_id.into(),
-            worker_id: worker_id.map(str::to_string),
-            attempt: std::num::NonZeroU32::new(u32::try_from(attempt)?)
-                .context("SSH attempt must be nonzero")?,
-        },
+        identity.clone(),
         assigned_paths,
         command,
         cancellation,
+        &|| before_ssh_launch(&identity),
     )
 }

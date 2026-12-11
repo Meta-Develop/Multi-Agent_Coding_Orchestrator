@@ -329,6 +329,119 @@ fn completion_and_exact_cleanup_over_real_local_helper() {
 }
 
 #[test]
+fn confirmed_stage_discard_uses_the_exact_identity_without_inputs() {
+    if skip_without_host_ownership("confirmed_stage_discard_uses_the_exact_identity_without_inputs")
+    {
+        return;
+    }
+    let f = Fixture::new("exit 0", "discard_confirmed_stage");
+    let (manifest, launch, policy) = f.payload();
+    let executor = f.executor();
+    let mut attempt = executor
+        .prepare(
+            f.binding(),
+            manifest,
+            launch,
+            policy,
+            ProcessCancellation::new(),
+            TerminationPolicy::new(
+                BoundedMillis::new(200).unwrap(),
+                BoundedMillis::new(200).unwrap(),
+            ),
+        )
+        .unwrap();
+    let SupervisedEvent::Staged(Effect::Confirmed(staged)) = attempt.advance().unwrap() else {
+        panic!("expected confirmed stage");
+    };
+    let remote = f
+        .temp
+        .path()
+        .join("remote")
+        .join(staged.session_id().as_str());
+    let discard = ConfirmedStageDiscardRequest {
+        target: f.target.clone(),
+        stage_key: attempt.stage_request().key().clone(),
+        staged,
+    };
+    assert!(remote.join("files").is_dir());
+    assert!(matches!(
+        f.client.discard_confirmed_stage(discard.clone()),
+        TransportCall::LostResponse { .. }
+    ));
+    assert!(!remote.join("files").exists());
+    assert!(matches!(
+        f.client.discard_confirmed_stage(discard),
+        TransportCall::Response(receipt) if receipt.workspace_removed
+    ));
+    assert!(remote.join("discard-stage.json").is_file());
+    assert_eq!(f.count_requests("\"operation\":\"stage\""), 1);
+    assert_eq!(f.count_requests("\"operation\":\"launch\""), 0);
+}
+
+#[test]
+fn helper_replays_terminal_scope_rejection_and_cleans_only_the_exact_workspace() {
+    if skip_without_host_ownership(
+        "helper_replays_terminal_scope_rejection_and_cleans_only_the_exact_workspace",
+    ) {
+        return;
+    }
+    let f = Fixture::new("printf 'outside scope\\n' > unrelated.txt", "none");
+    let (manifest, launch, policy) = f.payload();
+    let executor = f.executor();
+    let mut attempt = executor
+        .prepare(
+            f.binding(),
+            manifest,
+            launch,
+            policy,
+            ProcessCancellation::new(),
+            TerminationPolicy::new(
+                BoundedMillis::new(200).unwrap(),
+                BoundedMillis::new(200).unwrap(),
+            ),
+        )
+        .unwrap();
+    let start = Instant::now();
+    let rejection = loop {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        match attempt.advance() {
+            Err(ExecutorError::TerminalCollectionRejected(receipt)) => break receipt,
+            Err(e) => panic!("{e:?}; {}", f.diagnostics()),
+            Ok(SupervisedEvent::Collected(_)) => panic!("outside-scope candidate was returned"),
+            Ok(_) => {}
+        }
+    };
+    assert!(rejection.patch().bytes().is_empty());
+    assert!(rejection.changed_paths().is_empty() && rejection.outputs().is_empty());
+    let Err(ExecutorError::TerminalCollectionRejected(replayed)) = attempt.advance() else {
+        panic!("expected retained terminal rejection");
+    };
+    assert_eq!(rejection, replayed);
+    let remote = f
+        .temp
+        .path()
+        .join("remote")
+        .join(rejection.identity().session_id().as_str());
+    let receipt_path = remote.join("collection.json");
+    let persisted = fs::read(&receipt_path).unwrap();
+    let mut mismatched: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+    mismatched["manifest_digest"] = serde_json::json!("0".repeat(64));
+    fs::write(&receipt_path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+    let ssh = SshExecutor::new(f.target.clone(), f.client.clone());
+    let cleanup = || ssh.cleanup(CleanupRequest::new(rejection.identity().clone()));
+    assert!(matches!(cleanup().unwrap(), Effect::Uncertain(_)));
+    assert!(remote.join("files/workspace/unrelated.txt").is_file());
+
+    fs::write(&receipt_path, persisted).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(cleanup().unwrap(), Effect::Confirmed(r) if r.workspace_removed()));
+    }
+    assert!(!remote.join("files").exists());
+    assert!(remote.join("cleanup.json").is_file());
+    assert_eq!(f.count_requests("\"operation\":\"launch\""), 1);
+}
+
+#[test]
 fn failed_worker_returns_only_declared_journal_and_usage_bytes() {
     if skip_without_host_ownership("failed_worker_returns_only_declared_journal_and_usage_bytes") {
         return;

@@ -82,6 +82,8 @@ struct Observed {
     cleanups: usize,
     cleanup_keys: Vec<IdempotencyKey>,
     discards: Vec<StageTransportRequest>,
+    confirmed_discards: Vec<ConfirmedStageDiscardRequest>,
+    fail_launch_intent_after_stage: bool,
     lost_discard: bool,
     fail_discard_receipt_write: bool,
     lost_cleanup: bool,
@@ -114,6 +116,7 @@ struct Observed {
     lost_wait: bool,
     not_found: usize,
     outside_scope: bool,
+    terminal_scope_rejection: bool,
     invalid_patch: bool,
     delete_absent_path: bool,
     collection_patch: Option<(Vec<u8>, Vec<String>)>,
@@ -229,6 +232,9 @@ impl SshTransport for FakeTransport {
             state.unacknowledged_stage = Some(request);
             return lost();
         }
+        if std::mem::take(&mut state.fail_launch_intent_after_stage) {
+            FAIL_PHASE.with(|slot| slot.replace(Some("before_effect".into())));
+        }
         let (session, workspace) = state.stage_identity.clone().unwrap_or_else(|| {
             (
                 SessionId::new("session-3").unwrap(),
@@ -261,6 +267,23 @@ impl SshTransport for FakeTransport {
             protocol_version: EXECUTOR_PROTOCOL_VERSION,
             stage_key: request.stage.key().clone(),
             identity: request.stage.identity().clone(),
+            workspace_removed: true,
+        })
+    }
+
+    fn discard_confirmed_stage(
+        &self,
+        request: ConfirmedStageDiscardRequest,
+    ) -> TransportCall<DiscardStageReceipt> {
+        let mut state = self.0.lock().unwrap();
+        state.confirmed_discards.push(request.clone());
+        if std::mem::take(&mut state.lost_discard) {
+            return lost();
+        }
+        TransportCall::Response(DiscardStageReceipt {
+            protocol_version: EXECUTOR_PROTOCOL_VERSION,
+            stage_key: request.stage_key,
+            identity: request.staged.assignment().clone(),
             workspace_removed: true,
         })
     }
@@ -379,6 +402,11 @@ impl SshTransport for FakeTransport {
         state.collections.push(request.clone());
         if std::mem::take(&mut state.lost_collect) {
             return lost();
+        }
+        if state.terminal_scope_rejection {
+            return TransportCall::Response(
+                CollectionReceipt::outside_scope_rejection(request.identity).unwrap(),
+            );
         }
         let path = if state.delete_absent_path {
             "workspace/src/absent.rs"
@@ -992,6 +1020,64 @@ fn unsubmitted_canonical_predecessor_never_resends_staging_bytes() -> Result<()>
 
 #[cfg(target_os = "linux")]
 #[test]
+fn confirmed_predecessor_discards_after_crash_before_launch_intent() -> Result<()> {
+    let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
+    let scopes = [PathBuf::from("src")];
+    let dispatch = |host: &SupervisedSshHost| {
+        host.dispatch(
+            &fixture.repo,
+            fixture.identity(),
+            &scopes,
+            &fixture.command,
+            &ProcessCancellation::new(),
+        )
+        .unwrap_err()
+    };
+    fixture
+        .transport
+        .0
+        .lock()
+        .unwrap()
+        .fail_launch_intent_after_stage = true;
+    assert!(format!("{:#}", dispatch(&predecessor)).contains("before_effect"));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.checkpoint.unwrap().has_confirmed_unlaunched_stage());
+
+    let source = fixture.command.cwd.join("src/lib.rs");
+    fs::write(&source, b"drift\n")?;
+    assert!(format!("{:#}", dispatch(&current)).contains("exact attempt"));
+    assert!(fixture
+        .transport
+        .0
+        .lock()
+        .unwrap()
+        .confirmed_discards
+        .is_empty());
+    fs::write(&source, b"old\n")?;
+
+    fixture.transport.0.lock().unwrap().lost_discard = true;
+    assert!(format!("{:#}", dispatch(&current)).contains("cleanup uncertain"));
+    for _ in 0..2 {
+        let error = dispatch(&current);
+        assert!(!launch_may_have_started(&error));
+        assert!(format!("{error:#}").contains("predecessor stage discarded"));
+    }
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.stage_discarded);
+    let state = fixture.transport.0.lock().unwrap();
+    assert_eq!(state.stages.len(), 1);
+    assert!(state.launches.is_empty() && state.discards.is_empty());
+    assert_eq!(state.confirmed_discards.len(), 2);
+    assert_eq!(state.confirmed_discards[0], state.confirmed_discards[1]);
+    assert_eq!(
+        state.confirmed_discards[0].stage_key,
+        *state.stages[0].stage.key()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn fresh_candidate_sync_rollback_preserves_collection_until_retry() -> Result<()> {
     let (fixture, host) = candidate_fixture()?;
     let candidate_dir = Repository::open(&fixture.repo)?
@@ -1007,6 +1093,7 @@ fn fresh_candidate_sync_rollback_preserves_collection_until_retry() -> Result<()
             &fixture.command,
             &ProcessCancellation::new(),
             admission,
+            &|| Ok(()),
             custody,
         )
     };
@@ -1101,6 +1188,7 @@ fn candidate_staging_cleanup_sync_failure_preserves_submitted_custody() -> Resul
             &fixture.command,
             &ProcessCancellation::new(),
             admission,
+            &|| Ok(()),
             &custody,
         )
     };
@@ -1193,6 +1281,7 @@ fn current_candidate_resume_refuses_new_environment_requirements() -> Result<()>
             command,
             &cancellation,
             admission,
+            &|| Ok(()),
             &custody,
         )
     };
@@ -2223,6 +2312,7 @@ impl Fixture {
             &self.command,
             cancellation,
             admission,
+            &|| Ok(()),
             &custody,
         );
         (result, custody.get())
@@ -2284,6 +2374,75 @@ fn admission_refusal_after_stage_discards_without_launch_and_retains_refusal() {
         assert_eq!(observed.discards.len(), 1);
         assert!(observed.launches.is_empty());
     }
+}
+
+#[test]
+fn final_launch_admission_refusal_recovers_discard_without_replaying_admission() {
+    let fixture = Fixture::new();
+    fixture.transport.0.lock().unwrap().lost_discard = true;
+    let admission_calls = std::cell::Cell::new(0);
+    let dispatch = |before_launch: &dyn Fn() -> Result<()>| {
+        fixture.host.dispatch_with_launch_admission(
+            &fixture.repo,
+            fixture.identity(),
+            &[PathBuf::from("src")],
+            &fixture.command,
+            &ProcessCancellation::new(),
+            before_launch,
+        )
+    };
+    let error = dispatch(&|| {
+        admission_calls.set(admission_calls.get() + 1);
+        let observed = fixture.transport.0.lock().unwrap();
+        assert_eq!(observed.stages.len(), 1);
+        assert_eq!(observed.staged_preflights, 2);
+        assert!(observed.launches.is_empty());
+        bail!("quota claim refused")
+    })
+    .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ExecutorError>(),
+        Some(ExecutorError::NotStarted(_))
+    ));
+    assert!(format!("{error:#}").contains("quota claim refused"));
+    assert!(format!("{error:#}").contains("cleanup requires identical-attempt reconciliation"));
+    assert!(!launch_may_have_started(&error));
+    assert_eq!(admission_calls.get(), 1);
+    {
+        let journal = fixture.journal();
+        let rollback_index = journal
+            .records()
+            .iter()
+            .position(|record| record.phase == "not_started")
+            .unwrap();
+        let rollback = &journal.records()[rollback_index];
+        let intent = &journal.records()[rollback_index - 1];
+        assert_eq!(intent.phase, "before_effect");
+        assert_eq!(
+            rollback.payload["checkpoint"]["state"]["Staged"],
+            intent.payload["checkpoint"]["state"]["Submitted"]
+        );
+        assert_eq!(rollback.payload["cancelled"], true);
+        let (_, replay) = replay_journal(&journal).unwrap();
+        assert!(replay.discard_required && !replay.stage_discarded);
+    }
+
+    let error =
+        dispatch(&|| panic!("refused launch must not reenter final admission")).unwrap_err();
+    assert!(error.to_string().contains("quota claim refused"));
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.discards.len(), 2);
+    assert_eq!(observed.discards[0], observed.stages[0]);
+    assert_eq!(observed.discards[1], observed.stages[0]);
+    assert!(observed.launches.is_empty());
+    assert!(observed.statuses.is_empty());
+    assert!(
+        replay_journal(&fixture.journal())
+            .unwrap()
+            .1
+            .stage_discarded
+    );
 }
 
 #[test]
@@ -4397,6 +4556,7 @@ fn placement_mismatch_with_uninspectable_key_fails_closed() -> Result<()> {
             _: &ExternalAgentCommand,
             _: &ProcessCancellation,
             _: &dyn Fn() -> Result<()>,
+            _: &dyn Fn() -> Result<()>,
             _: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
             panic!("placement mismatch reached the transport dispatch");
@@ -6456,6 +6616,48 @@ fn candidate_collection_outside_scope_refuses_import_and_cleanup() -> Result<()>
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_scope_rejection_is_durable_before_exact_cleanup() -> Result<()> {
+    let (mut fixture, host) = candidate_fixture()?;
+    fixture.host = host;
+    fixture.transport.0.lock().unwrap().terminal_scope_rejection = true;
+    let dispatch = || fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+
+    FAIL_PHASE.with(|slot| slot.replace(Some("terminal_collection_rejected".into())));
+    assert!(format!("{:#}", dispatch()).contains("publication failure"));
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
+
+    fixture.transport.0.lock().unwrap().lost_cleanup = true;
+    let error = dispatch();
+    assert!(launch_may_have_started(&error) && !terminal_cleanup_confirmed(&error));
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    let rejection = replay
+        .terminal_rejection
+        .context("durable terminal rejection")?;
+    assert!(replay.rejected && replay.before_cleanup && !replay.cleaned);
+    assert!(rejection.patch().bytes().is_empty() && rejection.outputs().is_empty());
+    assert!(rejection.changed_paths().is_empty());
+
+    for _ in 0..2 {
+        let error = dispatch();
+        assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("outside assignment scope"));
+    }
+    let phases = phases(&fixture.repo);
+    assert!(!phases.iter().any(|phase| phase == "before_import"));
+    assert!(!phases.iter().any(|phase| phase == "collection_started"));
+    let state = fixture.transport.0.lock().unwrap();
+    assert_eq!(state.launches.len(), 1);
+    assert_eq!(state.collections.len(), 2);
+    assert_eq!(state.collections[0], state.collections[1]);
+    assert_eq!(
+        state.cleanup_keys,
+        vec![CleanupRequest::key_for(rejection.identity()); 2]
+    );
+    Ok(())
+}
+
 #[test]
 fn import_receipt_failure_and_lost_cleanup_preserve_output() {
     let fixture = Fixture::new();
@@ -6543,6 +6745,7 @@ fn cost_only_budget_stop_cancels_active_ssh_dispatch() -> Result<()> {
             _: &[PathBuf],
             _: &ExternalAgentCommand,
             cancellation: &ProcessCancellation,
+            _: &dyn Fn() -> Result<()>,
             _: &dyn Fn() -> Result<()>,
             _: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
@@ -6650,6 +6853,7 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
     };
     let mut metadata = AssignmentMetadata::new();
     let run_id = crate::orchestrator::RunId::new("run-7").unwrap();
+    let launch_admissions = std::cell::Cell::new(0);
     let dispatch = |metadata: &AssignmentMetadata, runner: &CancellableExternalRunner<'_>| {
         assignment_executor::dispatch_assignment_external(
             metadata,
@@ -6663,6 +6867,11 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
             &ProcessCancellation::new(),
             None,
             runner,
+            &|identity| {
+                assert_eq!(identity, &fixture.identity());
+                launch_admissions.set(launch_admissions.get() + 1);
+                Ok(())
+            },
         )
     };
     assert!(dispatch(&metadata, &local)
@@ -6680,6 +6889,7 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
                        _: Option<ExternalPreActionReviewRuntime<'_>>|
      -> ExternalAgentRun { panic!("SSH must never fall back to Local") };
     assert!(dispatch(&metadata, &never_local).is_err());
+    assert_eq!(launch_admissions.get(), 0);
     let _binding = bind_supervised_ssh_hosts(vec![fixture.host.clone()]).unwrap();
     assignment_executor::parse_assignment_executor(
         &json!({"executor": fixture.host.selection()}),
@@ -6691,6 +6901,7 @@ fn selected_supervisor_dispatch_requires_explicit_trust_and_keeps_local_default(
     assignment_executor::validate_assignment_executors_pre_dispatch(&metadata).unwrap();
     let run = dispatch(&metadata, &never_local).unwrap();
     assert!(!run.publishable);
+    assert_eq!(launch_admissions.get(), 1);
     assert_eq!(fixture.transport.0.lock().unwrap().launches.len(), 1);
     assert!(SupervisedSshHost::configure::<FakeTransport>(
         ExecutorSelection::ssh(target()),

@@ -100,6 +100,9 @@ Fresh snapshots allow 2 MiB per file, 2,048 regular files and 48 MiB of decoded
 source, with an 8 MiB packed bundle cap and a 64 MiB protocol frame cap. Reviewed
 SSH transport limits can tighten those bounds. Recovery uses predecessor
 staging only when it reproduces the authenticated checkpoint request.
+An updated helper can discard a confirmed predecessor stage by its exact
+identity without receiving the old input bytes. A launch intent prevents
+this discard.
 
 The helper atomically reserves a fresh mode-0700 assignment directory keyed by
 the immutable stage identity. It initializes an independent ODB, fetches only the
@@ -159,6 +162,9 @@ replies remain uncertain and are reconciled with the identical attempt. Unknown
 launch/native cancellation custody always retains the workspace. A collection
 failure also retains remote files until a bounded collection can be persisted;
 it is never treated as successful cleanup.
+For a terminal scope violation, the updated helper can return an identity-bound
+rejection with no artifact payload. The coordinator persists the rejection before
+requesting cleanup and refuses candidate import.
 
 A failed attempt with confirmed terminal removal remains a launched attempt.
 The supervisor releases its local scratch and records missing native provider
