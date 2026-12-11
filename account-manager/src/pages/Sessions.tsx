@@ -672,11 +672,11 @@ function SessionsPage({
         )}
         <p className="mt-2 text-sm">
           Connecting may start the selected WSL distribution. The operator must
-          already have a compatible MARS installation and Linux prerequisites. Use project
-          setup below the route controls to preview and confirm an existing
-          project. For recovery through the original route, connect its verified
-          operator installation, repository, and state directory. Pending starts
-          cannot be replayed through another route.
+          already have a compatible MARS installation and Linux prerequisites.
+          Use project setup below the route controls to preview and confirm an
+          existing project. For recovery through the original route, connect its
+          verified operator installation, repository, and state directory.
+          Pending starts cannot be replayed through another route.
         </p>
         <p className="mt-2 text-sm">
           Setup:{' '}
