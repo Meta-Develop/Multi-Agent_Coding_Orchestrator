@@ -4,8 +4,8 @@
 //! Never copy it to peers or put it on a network filesystem. Independent hosts
 //! contact the same authority; transport failure never creates a local ledger.
 //! SSH forced-command wrappers bind the authenticated principal to a numeric
-//! host reference. Only the local trusted observer can settle claimed work or
-//! refresh capacity. Neither endpoint accepts credentials or quota ceilings.
+//! host and account reference. Only the local trusted observer supplies final
+//! usage; SSH can apply that observation without supplying an amount.
 
 use super::*;
 use crate::safe_state::{AtomicStateWriter, KernelStateLock, SafeRoot};
@@ -39,12 +39,40 @@ impl AuthorityIdentity {
     }
 }
 
+/// Digest of the coordinator's stable, authenticated SSH journal identity.
+pub type QuotaAttempt = [u8; 32];
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttemptClaim {
+    attempt: QuotaAttempt,
+    request: PeerAdmissionRequest,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     authority: AuthorityIdentity,
     next_reservation_id: u64,
     claimed: BTreeSet<u64>,
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    attempts: BTreeMap<u64, AttemptClaim>,
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    cancelled: BTreeMap<u64, PeerAdmissionRequest>,
+    #[serde(
+        default,
+        deserialize_with = "unique_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    observations: BTreeMap<u64, PeerUsageSettlement>,
     ledger: SharedQuotaLedger,
 }
 
@@ -68,6 +96,92 @@ impl Snapshot {
         }
         if !self.claimed.is_subset(&seen) {
             return Err(PeerQuotaError::LedgerCorrupt);
+        }
+        let mut attempts = BTreeSet::new();
+        for (&id, claim) in &self.attempts {
+            let request = claim.request;
+            let bound = self
+                .ledger
+                .account(request.account_id)
+                .is_some_and(|account| {
+                    account.reservations.get(&id) == Some(&request)
+                        || account.settlements.get(&id).is_some_and(|receipt| {
+                            receipt.settlement.host_id == request.host_id
+                                && receipt.reserved_units == request.reserved_units
+                        })
+                });
+            if request.reservation_id != id
+                || claim.attempt == [0; 32]
+                || !self.claimed.contains(&id)
+                || !bound
+                || !attempts.insert((request.host_id, claim.attempt))
+            {
+                return Err(PeerQuotaError::LedgerCorrupt);
+            }
+        }
+        for (&id, request) in &self.cancelled {
+            if request.reservation_id != id
+                || !valid_request(*request)
+                || !self.ledger.accounts.contains_key(&request.account_id)
+                || id > self.next_reservation_id
+                || !seen.insert(id)
+            {
+                return Err(PeerQuotaError::LedgerCorrupt);
+            }
+        }
+        for (&id, usage) in &self.observations {
+            let bound = self
+                .ledger
+                .account(usage.account_id)
+                .and_then(|account| account.reservations.get(&id));
+            if usage.reservation_id != id
+                || !self.claimed.contains(&id)
+                || bound.is_none_or(|request| request.host_id != usage.host_id)
+            {
+                return Err(PeerQuotaError::LedgerCorrupt);
+            }
+        }
+        Ok(())
+    }
+
+    fn attempt_claim(&self, host_id: u64, attempt: QuotaAttempt) -> Option<PeerAdmissionRequest> {
+        self.attempts.values().find_map(|saved| {
+            (saved.request.host_id == host_id && saved.attempt == attempt).then_some(saved.request)
+        })
+    }
+
+    fn reconcile_observed_attempts(
+        &mut self,
+        account_id: u64,
+        now: u64,
+    ) -> Result<bool, PeerQuotaError> {
+        let mut changed = false;
+        for (&id, usage) in &self.observations {
+            if usage.account_id == account_id && self.attempts.contains_key(&id) {
+                self.ledger.settle(*usage, now)?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.observations.retain(|id, usage| {
+                usage.account_id != account_id || !self.attempts.contains_key(id)
+            });
+        }
+        Ok(changed)
+    }
+
+    fn check_observed_overrun(&self, account_id: u64) -> Result<(), PeerQuotaError> {
+        let Some(account) = self.ledger.account(account_id) else {
+            return Err(PeerQuotaError::AccountUnknown);
+        };
+        // If exact accounting overflows, the durable observation still stops
+        // subsequent dispatches while the original reservation stays charged.
+        if account.reservations.values().any(|request| {
+            self.observations
+                .get(&request.reservation_id)
+                .is_some_and(|usage| usage.actual_units > request.reserved_units)
+        }) {
+            return Err(PeerQuotaError::QuotaExhausted);
         }
         Ok(())
     }
@@ -131,6 +245,9 @@ impl PeerQuotaStore {
                     authority: self.identity,
                     next_reservation_id: 0,
                     claimed: BTreeSet::new(),
+                    attempts: BTreeMap::new(),
+                    cancelled: BTreeMap::new(),
+                    observations: BTreeMap::new(),
                     ledger,
                 },
             )
@@ -187,8 +304,14 @@ impl PeerQuotaStore {
 
     fn access<T>(
         &self,
-        write: bool,
         operation: impl FnOnce(&mut Snapshot) -> Result<T, PeerQuotaError>,
+    ) -> Result<T, PeerQuotaError> {
+        self.access_mutation(|snapshot| operation(snapshot).map(|result| (result, true)))
+    }
+
+    fn access_mutation<T>(
+        &self,
+        operation: impl FnOnce(&mut Snapshot) -> Result<(T, bool), PeerQuotaError>,
     ) -> Result<T, PeerQuotaError> {
         self.with_lock(|root, lock| {
             let bytes = Self::read_snapshot(root)?;
@@ -197,7 +320,7 @@ impl PeerQuotaStore {
             snapshot.validate(self.identity)?;
             lock.verify_direct_binding(root)
                 .map_err(|_| PeerQuotaError::LedgerUnavailable)?;
-            let result = operation(&mut snapshot)?;
+            let (result, write) = operation(&mut snapshot)?;
             if write {
                 self.publish(root, lock, &snapshot)?;
             }
@@ -238,49 +361,105 @@ impl PeerQuotaStore {
         units: u64,
         now: u64,
     ) -> Result<PeerAdmissionRequest, PeerQuotaError> {
-        self.access(true, |snapshot| {
-            let id = snapshot
-                .next_reservation_id
-                .checked_add(1)
-                .ok_or(PeerQuotaError::ArithmeticOverflow)?;
-            let request = PeerAdmissionRequest {
-                account_id,
-                host_id,
-                reservation_id: id,
-                reserved_units: units,
-            };
-            let result = snapshot.ledger.admit(request, now)?;
-            snapshot.next_reservation_id = id;
-            Ok(result)
-        })
+        self.access_mutation(|snapshot| {
+            // A restarted coordinator may no longer have its local reservation ID.
+            // Retry final, trusted observations before testing the shared ceiling.
+            let reconciled = snapshot.reconcile_observed_attempts(account_id, now)?;
+            let result = (|| {
+                snapshot.check_observed_overrun(account_id)?;
+                let id = snapshot
+                    .next_reservation_id
+                    .checked_add(1)
+                    .ok_or(PeerQuotaError::ArithmeticOverflow)?;
+                let request = PeerAdmissionRequest {
+                    account_id,
+                    host_id,
+                    reservation_id: id,
+                    reserved_units: units,
+                };
+                let result = snapshot.ledger.admit(request, now)?;
+                snapshot.next_reservation_id = id;
+                Ok(result)
+            })();
+            let changed = reconciled || result.is_ok();
+            Ok((result, changed))
+        })?
     }
 
     /// The durable claim is the at-most-once dispatch fence. A lost reply keeps
     /// the reservation charged and cannot be replayed into another launch.
     pub fn claim(&self, request: PeerAdmissionRequest, now: u64) -> Result<(), PeerQuotaError> {
-        self.access(true, |snapshot| {
-            if snapshot.claimed.contains(&request.reservation_id) {
+        self.claim_inner(request, None, now)
+    }
+
+    fn claim_inner(
+        &self,
+        request: PeerAdmissionRequest,
+        attempt: Option<QuotaAttempt>,
+        now: u64,
+    ) -> Result<(), PeerQuotaError> {
+        self.access(|snapshot| {
+            if attempt == Some([0; 32]) {
+                return Err(PeerQuotaError::InvalidRequest);
+            }
+            if snapshot.claimed.contains(&request.reservation_id)
+                || attempt.is_some_and(|key| snapshot.attempt_claim(request.host_id, key).is_some())
+            {
                 return Err(PeerQuotaError::AlreadyClaimed);
             }
             require_pending(snapshot, request)?;
+            snapshot.check_observed_overrun(request.account_id)?;
             // The admission replay checks freshness and clock without minting a
             // reservation. Never let a replay recreate a missing reservation.
             snapshot.ledger.admit(request, now)?;
             snapshot.claimed.insert(request.reservation_id);
+            if let Some(attempt) = attempt {
+                snapshot
+                    .attempts
+                    .insert(request.reservation_id, AttemptClaim { attempt, request });
+            }
             Ok(())
+        })
+    }
+
+    /// Local authority lookup for an independently measured attempt. The hash
+    /// is a correlation key. A match does not establish final usage.
+    pub fn claimed_attempt(
+        &self,
+        account_id: u64,
+        host_id: u64,
+        attempt: QuotaAttempt,
+    ) -> Result<Option<PeerAdmissionRequest>, PeerQuotaError> {
+        if account_id == 0 || host_id == 0 || attempt == [0; 32] {
+            return Err(PeerQuotaError::InvalidRequest);
+        }
+        self.access_mutation(|snapshot| {
+            let request = snapshot
+                .attempt_claim(host_id, attempt)
+                .filter(|request| request.account_id == account_id);
+            Ok((request, false))
         })
     }
 
     pub fn cancel_unclaimed(
         &self,
         request: PeerAdmissionRequest,
-        now: u64,
+        _now: u64,
     ) -> Result<(), PeerQuotaError> {
-        self.access(true, |snapshot| {
+        self.access_mutation(|snapshot| {
             if snapshot.claimed.contains(&request.reservation_id) {
                 return Err(PeerQuotaError::AlreadyClaimed);
             }
             // Identical cancellations can be retried after an uncertain reply.
+            if let Some(saved) = snapshot.cancelled.get(&request.reservation_id) {
+                return if saved == &request {
+                    Ok(((), false))
+                } else {
+                    Err(PeerQuotaError::SettlementConflict)
+                };
+            }
+            // Predecessor snapshots encoded never-claimed cancellation as a
+            // zero settlement. Accept its replay while writing a cancellation.
             if let Some(receipt) = snapshot
                 .ledger
                 .account(request.account_id)
@@ -290,33 +469,127 @@ impl PeerQuotaStore {
                     && receipt.reserved_units == request.reserved_units
                     && receipt.settlement.actual_units == 0
                 {
-                    return Ok(());
+                    return Ok(((), false));
                 }
                 return Err(PeerQuotaError::SettlementConflict);
             }
             require_pending(snapshot, request)?;
-            snapshot.ledger.settle(
-                PeerUsageSettlement {
-                    account_id: request.account_id,
-                    host_id: request.host_id,
-                    reservation_id: request.reservation_id,
-                    actual_units: 0,
-                },
-                now,
-            )?;
-            Ok(())
+            let account = snapshot
+                .ledger
+                .accounts
+                .get_mut(&request.account_id)
+                .ok_or(PeerQuotaError::AccountUnknown)?;
+            account.reservations.remove(&request.reservation_id);
+            snapshot.cancelled.insert(request.reservation_id, request);
+            Ok(((), true))
         })
     }
 
-    /// Trusted local observer only: no SSH wire operation exposes settlement.
-    /// Unknown/partial counters retain the hold; never estimate allowance units
-    /// from tokens or assume that timeout/process exit proves zero usage.
+    /// Trusted authority-side observer only. Record final allowance units
+    /// tied to one durable claim, including verified success, failure or
+    /// cancellation. Partial counters and peer journals cannot supply this.
+    /// Staging keeps the hold until the coordinator reconciles it.
+    pub fn record_observed_usage(
+        &self,
+        usage: PeerUsageSettlement,
+        now: u64,
+    ) -> Result<PeerAdmissionRequest, PeerQuotaError> {
+        self.access_mutation(|snapshot| {
+            if usage.account_id == 0 || usage.host_id == 0 || usage.reservation_id == 0 {
+                return Err(PeerQuotaError::InvalidRequest);
+            }
+            let state = snapshot
+                .ledger
+                .account(usage.account_id)
+                .ok_or(PeerQuotaError::AccountUnknown)?;
+            let (request, existing) =
+                if let Some(receipt) = state.settlements.get(&usage.reservation_id) {
+                    (
+                        PeerAdmissionRequest {
+                            account_id: receipt.settlement.account_id,
+                            host_id: receipt.settlement.host_id,
+                            reservation_id: receipt.settlement.reservation_id,
+                            reserved_units: receipt.reserved_units,
+                        },
+                        Some(receipt.settlement),
+                    )
+                } else {
+                    let request = *state
+                        .reservations
+                        .get(&usage.reservation_id)
+                        .ok_or(PeerQuotaError::ReservationUnknown)?;
+                    (
+                        request,
+                        snapshot.observations.get(&usage.reservation_id).copied(),
+                    )
+                };
+            if request.host_id != usage.host_id || existing.is_some_and(|saved| saved != usage) {
+                return Err(PeerQuotaError::SettlementConflict);
+            }
+            if !snapshot.claimed.contains(&usage.reservation_id) {
+                return Err(PeerQuotaError::ReservationNotClaimed);
+            }
+            if existing.is_none() {
+                snapshot.ledger.check_clock(state, now)?;
+                snapshot.observations.insert(usage.reservation_id, usage);
+            }
+            Ok((request, existing.is_none()))
+        })
+    }
+
+    /// Immediate settlement for the trusted authority-side observer.
     pub fn settle_observed(
         &self,
         usage: PeerUsageSettlement,
         now: u64,
     ) -> Result<PeerUsageReceipt, PeerQuotaError> {
-        self.access(true, |snapshot| snapshot.ledger.settle(usage, now))
+        let request = self.record_observed_usage(usage, now)?;
+        self.reconcile_claim(request, now)?
+            .ok_or(PeerQuotaError::LedgerCorrupt)
+    }
+
+    fn reconcile_claim(
+        &self,
+        request: PeerAdmissionRequest,
+        now: u64,
+    ) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        self.access_mutation(|snapshot| {
+            if !valid_request(request) {
+                return Err(PeerQuotaError::InvalidRequest);
+            }
+            if let Some(cancelled) = snapshot.cancelled.get(&request.reservation_id) {
+                return Err(if cancelled == &request {
+                    PeerQuotaError::ReservationNotClaimed
+                } else {
+                    PeerQuotaError::SettlementConflict
+                });
+            }
+            let state = snapshot
+                .ledger
+                .account(request.account_id)
+                .ok_or(PeerQuotaError::AccountUnknown)?;
+            if let Some(receipt) = state.settlements.get(&request.reservation_id) {
+                if receipt.settlement.host_id != request.host_id
+                    || receipt.reserved_units != request.reserved_units
+                {
+                    return Err(PeerQuotaError::SettlementConflict);
+                }
+                if !snapshot.claimed.contains(&request.reservation_id) {
+                    return Err(PeerQuotaError::ReservationNotClaimed);
+                }
+                return Ok((Some(*receipt), false));
+            }
+            require_pending(snapshot, request)?;
+            if !snapshot.claimed.contains(&request.reservation_id) {
+                return Err(PeerQuotaError::ReservationNotClaimed);
+            }
+            let Some(usage) = snapshot.observations.get(&request.reservation_id).copied() else {
+                return Ok((None, false));
+            };
+            let receipt = snapshot.ledger.settle(usage, now)?;
+            snapshot.observations.remove(&request.reservation_id);
+            Ok((Some(receipt), true))
+        })
     }
 
     pub fn reconcile_account(
@@ -326,7 +599,7 @@ impl PeerQuotaStore {
         used: u64,
         observed_at: u64,
     ) -> Result<(), PeerQuotaError> {
-        self.access(true, |snapshot| {
+        self.access(|snapshot| {
             snapshot
                 .ledger
                 .reconcile_account(account, ceiling, used, observed_at)
@@ -390,7 +663,9 @@ fn require_pending(
 enum Operation {
     Reserve { account_id: u64, units: u64 },
     Claim(PeerAdmissionRequest),
+    ClaimAttempt(PeerAdmissionRequest, QuotaAttempt),
     Cancel(PeerAdmissionRequest),
+    Settle(PeerAdmissionRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -405,6 +680,7 @@ struct Request {
 enum Receipt {
     Reserved(PeerAdmissionRequest),
     Done,
+    Settlement(Option<PeerUsageReceipt>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -478,9 +754,49 @@ impl PeerQuotaClient {
         }
     }
 
+    pub(crate) fn claim_attempt(
+        &self,
+        request: PeerAdmissionRequest,
+        attempt: QuotaAttempt,
+    ) -> Result<(), PeerQuotaError> {
+        match self.call(request.host_id, Operation::ClaimAttempt(request, attempt))? {
+            Receipt::Done => Ok(()),
+            _ => Err(PeerQuotaError::LedgerCorrupt),
+        }
+    }
+
     pub fn cancel_unclaimed(&self, request: PeerAdmissionRequest) -> Result<(), PeerQuotaError> {
         match self.call(request.host_id, Operation::Cancel(request))? {
             Receipt::Done => Ok(()),
+            _ => Err(PeerQuotaError::LedgerCorrupt),
+        }
+    }
+
+    /// Apply authority-observed final usage, if available. No usage amount
+    /// comes from the client. Retry the same admission receipt after a lost
+    /// response or once the authority has received a trusted observation.
+    pub fn settle_claim(
+        &self,
+        request: PeerAdmissionRequest,
+    ) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        if !valid_request(request) {
+            return Err(PeerQuotaError::InvalidRequest);
+        }
+        match self.call(request.host_id, Operation::Settle(request))? {
+            Receipt::Settlement(None) => Ok(None),
+            Receipt::Settlement(Some(receipt))
+                if receipt.settlement.account_id == request.account_id
+                    && receipt.settlement.host_id == request.host_id
+                    && receipt.settlement.reservation_id == request.reservation_id
+                    && receipt.reserved_units == request.reserved_units
+                    && receipt.combined_used_units >= receipt.settlement.actual_units
+                    && receipt
+                        .combined_used_units
+                        .checked_add(receipt.remaining_reserved_units)
+                        .is_some() =>
+            {
+                Ok(Some(receipt))
+            }
             _ => Err(PeerQuotaError::LedgerCorrupt),
         }
     }
@@ -516,8 +832,14 @@ fn execute(
         Operation::Claim(request) if request.host_id == trusted_host => {
             store.claim(request, now).map(|_| Receipt::Done)
         }
+        Operation::ClaimAttempt(request, attempt) if request.host_id == trusted_host => store
+            .claim_inner(request, Some(attempt), now)
+            .map(|_| Receipt::Done),
         Operation::Cancel(request) if request.host_id == trusted_host => {
             store.cancel_unclaimed(request, now).map(|_| Receipt::Done)
+        }
+        Operation::Settle(request) if request.host_id == trusted_host => {
+            store.reconcile_claim(request, now).map(Receipt::Settlement)
         }
         _ => Err(PeerQuotaError::AuthorityMismatch),
     }
@@ -716,7 +1038,10 @@ pub fn serve_stdio_once(
     let request: Request = decode_frame(&frame)?;
     let account = match request.operation {
         Operation::Reserve { account_id, .. } => account_id,
-        Operation::Claim(r) | Operation::Cancel(r) => r.account_id,
+        Operation::Claim(r)
+        | Operation::ClaimAttempt(r, _)
+        | Operation::Cancel(r)
+        | Operation::Settle(r) => r.account_id,
     };
     let result = if request.authority != store.identity()
         || account != trusted_account

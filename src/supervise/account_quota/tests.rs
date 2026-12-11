@@ -2,7 +2,7 @@ use super::*;
 use crate::supervise::*;
 
 #[cfg(unix)]
-fn fixture(
+pub(in crate::supervise) fn fixture(
     limit: u64,
 ) -> (
     tempfile::TempDir,
@@ -96,6 +96,45 @@ fn command(path: &std::path::Path) -> ExternalAgentCommand {
 }
 
 #[cfg(unix)]
+fn ssh_metadata(worker_id: Option<&str>) -> AssignmentMetadata {
+    let mut metadata = AssignmentMetadata::new();
+    metadata.executors.insert(
+        ("assignment".into(), worker_id.map(str::to_string)),
+        serde_json::from_value(serde_json::json!({
+            "kind": "ssh",
+            "target": {"host_id": "test-host", "endpoint": "test.invalid", "user": "runner",
+                       "port": 22, "helper": "/opt/test/helper", "root": "/srv/test/workspaces"}
+        }))
+        .unwrap(),
+    );
+    metadata
+}
+
+#[cfg(unix)]
+pub(in crate::supervise) fn prepare_ssh_budget<'a>(
+    ledger: &'a RunBudgetLedger,
+    command: &ExternalAgentCommand,
+    metadata: &AssignmentMetadata,
+    worker_id: Option<&str>,
+) -> DispatchBudgetReservation<'a> {
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget_cancellable(
+        &plan(),
+        &budget(),
+        ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        command,
+        &metadata.executor("assignment", worker_id),
+        &ProcessCancellation::new(),
+    )
+    .unwrap() else {
+        panic!("run budget must permit entry into SSH dispatch")
+    };
+    held.mark_invoked_for_executor(SupervisorRuntime::Codex, metadata, "assignment", worker_id)
+        .unwrap();
+    held
+}
+
+#[cfg(unix)]
 #[test]
 fn production_dispatch_reserves_claims_and_exhausts_same_account_after_run_restart() {
     let (directory, store, route) = fixture(10);
@@ -174,6 +213,162 @@ fn invoked_missing_usage_charges_budget_and_keeps_shared_account_claim() {
 
 #[cfg(unix)]
 #[test]
+fn terminal_run_reconciles_authority_usage_even_when_token_capture_is_missing() {
+    use crate::peer_quota::PeerUsageSettlement;
+
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("dispatch must be admitted")
+    };
+    held.mark_invoked_for_runtime(SupervisorRuntime::Codex)
+        .unwrap();
+    let shared = ledger.shared_account.as_ref().unwrap();
+    assert_eq!(shared.finish(held.reservation.id.get()).unwrap(), None);
+    let request = {
+        let reservations = shared.lock().unwrap();
+        let (_, DispatchClaim::Attempted(request)) = &reservations[&held.reservation.id.get()]
+        else {
+            panic!("expected a durable claim")
+        };
+        *request
+    };
+    let now = crate::budget_ledger::unix_now().unwrap();
+    store
+        .record_observed_usage(
+            PeerUsageSettlement {
+                account_id: request.account_id,
+                host_id: request.host_id,
+                reservation_id: request.reservation_id,
+                actual_units: 3,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        store.reserve(1, 12, 1, now),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+    held.settle_invoked_without_usage().unwrap();
+    drop(held);
+    assert!(!ledger.report().unwrap().usage_complete);
+    let now = crate::budget_ledger::unix_now().unwrap();
+    store.reserve(1, 12, 7, now).unwrap();
+    assert_eq!(
+        store.reserve(1, 12, 1, now),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn placed_model_dispatch_requires_authority_for_the_exact_runtime() {
+    let (directory, _store, route) = fixture(10);
+    for routes in [Vec::new(), vec![route]] {
+        let _guard = bind_shared_account_routes(routes).unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let mut held = prepare_ssh_budget(
+            &ledger,
+            &command(directory.path()),
+            &ssh_metadata(None),
+            None,
+        );
+        let key = [1; 32];
+        assert!(held
+            .claim_before_ssh_launch(key, Some("fake"))
+            .unwrap_err()
+            .to_string()
+            .contains("runtime does not match"));
+        let error = held
+            .claim_before_ssh_launch(key, Some("codex"))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<PeerQuotaError>(),
+            Some(&PeerQuotaError::LedgerUnavailable)
+        );
+        held.settle_not_started().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_ssh_reserves_shared_quota_only_at_the_launch_hook() {
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let metadata = ssh_metadata(None);
+    let command = command(directory.path());
+    let key = [1; 32];
+    let mut held = prepare_ssh_budget(&ledger, &command, &metadata, None);
+    assert!(ledger
+        .shared_account
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.claimed_attempt(1, 11, key).unwrap(), None);
+    held.claim_before_ssh_launch(key, None).unwrap();
+    assert!(store.claimed_attempt(1, 11, key).unwrap().is_some());
+    held.settle_invoked_without_usage().unwrap();
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_ssh_can_launch_without_a_shared_route_for_its_runtime() {
+    let (directory, _store, other_runtime_route) = fixture(10);
+    let command = command(directory.path());
+    let metadata = ssh_metadata(None);
+    for routes in [Vec::new(), vec![other_runtime_route]] {
+        let _guard = bind_shared_account_routes(routes).unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let mut held = prepare_ssh_budget(&ledger, &command, &metadata, None);
+        held.claim_before_ssh_launch([1; 32], None).unwrap();
+        held.settle_invoked_without_usage().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn placed_ssh_rollback_after_claim_keeps_authority_hold_without_observation() {
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let mut held = prepare_ssh_budget(
+        &ledger,
+        &command(directory.path()),
+        &ssh_metadata(None),
+        None,
+    );
+    let key = [1; 32];
+    held.claim_before_ssh_launch(key, Some("codex")).unwrap();
+    held.settle_not_started().unwrap();
+    drop(held);
+    assert_eq!(ledger.report().unwrap().active_reservations, 0);
+    assert!(store.claimed_attempt(1, 11, key).unwrap().is_some());
+    assert_eq!(
+        store.reserve(1, 12, 1, crate::budget_ledger::unix_now().unwrap()),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn preparation_failure_refunds_only_never_claimed_shared_reservation() {
     let (directory, _store, route) = fixture(10);
     let _guard = bind_shared_account_routes(vec![route]).unwrap();
@@ -238,19 +433,19 @@ fn runtime_change_or_replayed_claim_cannot_bypass_original_account_hold() {
     let dispatch = capture().unwrap().unwrap();
     dispatch.reserve(1, "fake").unwrap();
     assert_eq!(
-        dispatch.claim(1, "codex"),
+        dispatch.claim(1, "codex", None),
         Err(PeerQuotaError::ReservationConflict)
     );
-    dispatch.claim(1, "fake").unwrap();
+    dispatch.claim(1, "fake", None).unwrap();
     assert_eq!(
-        dispatch.claim(1, "fake"),
+        dispatch.claim(1, "fake", None),
         Err(PeerQuotaError::AlreadyClaimed)
     );
     assert_eq!(
-        dispatch.claim(1, "codex"),
+        dispatch.claim(1, "codex", None),
         Err(PeerQuotaError::ReservationConflict)
     );
-    dispatch.finish(1);
+    assert_eq!(dispatch.finish(1).unwrap(), None);
 }
 
 #[cfg(unix)]

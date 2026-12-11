@@ -526,12 +526,19 @@ fn execute_nested_worker_dispatch(
                 .timeout
                 .min(validation.admit(&preflight.assignment.id, cancellation)?);
         }
-        let mut reservation = match reserve_dispatch_budget(
+        let placed_runtime = context
+            .assignment_metadata
+            .placed_ssh_runtime(&preflight.assignment.id, Some(worker_id));
+        let mut reservation = match reserve_dispatch_budget_cancellable(
             &budget_plan,
             context.budget_config,
             context.budget_ledger,
             (AgentRole::Worker, runtime),
             &command,
+            &context
+                .assignment_metadata
+                .executor(&preflight.assignment.id, Some(worker_id)),
+            &ProcessCancellation::default(),
         )? {
             DispatchBudgetAdmission::Admitted(reservation) => reservation,
             DispatchBudgetAdmission::Refused(refusal) => {
@@ -592,7 +599,12 @@ fn execute_nested_worker_dispatch(
         permit.revalidate(preflight, parent_attempt)?;
         super::runtime_executables::validate_launch(&command)?;
         record_live_budget_admission(context.artifacts, &reservation, &command)?;
-        reservation.mark_invoked_for_runtime(runtime)?;
+        reservation.mark_invoked_for_executor(
+            runtime,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+            Some(worker_id),
+        )?;
         invoked = true;
         let mut review_journal = SupervisorPreActionJournalSink {
             artifacts: context.artifacts,
@@ -617,6 +629,7 @@ fn execute_nested_worker_dispatch(
                     },
                 ),
                 context.external_runner,
+                &|quota_attempt| reservation.claim_before_ssh_launch(quota_attempt, placed_runtime),
             )
         })) {
             Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
