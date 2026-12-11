@@ -262,21 +262,26 @@ impl DispatchBudgetReservation<'_> {
         if self.ledger.dispatch_stopped() {
             bail!("run budget stopped before SSH provider invocation");
         }
-        let attempt = crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(identity)?);
-        let Some(placed_runtime) = placed_runtime else {
-            return self.claim_shared_account(runtime, Some(attempt));
-        };
-        if placed_runtime != runtime_name(runtime) {
+        let runtime = runtime_name(runtime);
+        if placed_runtime.is_some_and(|placed| placed != runtime) {
             bail!("peer placement runtime does not match the dispatch budget runtime");
         }
-        self.ledger
-            .shared_account
-            .as_ref()
-            .ok_or(crate::peer_quota::PeerQuotaError::LedgerUnavailable)
-            .and_then(|shared| {
-                shared.reserve_and_claim_for_ssh(self.reservation.id.get(), placed_runtime, attempt)
-            })
-            .context("shared account admission refused before SSH provider invocation")
+        let required = placed_runtime.is_some();
+        let admission = match &self.ledger.shared_account {
+            Some(shared) => {
+                let attempt =
+                    crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(identity)?);
+                shared.reserve_and_claim_for_ssh(
+                    self.reservation.id.get(),
+                    runtime,
+                    attempt,
+                    required,
+                )
+            }
+            None if required => Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable),
+            None => Ok(()),
+        };
+        admission.context("shared account admission refused before SSH provider invocation")
     }
 
     fn claim_shared_account(

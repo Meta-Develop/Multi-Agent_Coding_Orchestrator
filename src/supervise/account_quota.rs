@@ -147,8 +147,9 @@ impl SharedAccountDispatch {
         id: u64,
         runtime: &str,
         attempt: QuotaAttempt,
+        require_route: bool,
     ) -> Result<(), PeerQuotaError> {
-        if !self.routes.contains_key(runtime) {
+        if require_route && !self.routes.contains_key(runtime) {
             return Err(PeerQuotaError::LedgerUnavailable);
         }
         self.reserve(id, runtime)?;

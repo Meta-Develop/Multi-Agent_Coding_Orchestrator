@@ -530,7 +530,9 @@ fn execute_nested_worker_dispatch(
             context.budget_ledger,
             (AgentRole::Worker, runtime),
             &command,
-            placed_runtime,
+            &context
+                .assignment_metadata
+                .executor(&preflight.assignment.id, Some(worker_id)),
             &ProcessCancellation::default(),
         )? {
             DispatchBudgetAdmission::Admitted(reservation) => reservation,

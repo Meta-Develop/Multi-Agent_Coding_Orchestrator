@@ -1079,6 +1079,17 @@ fn confirmed_predecessor_discards_after_crash_before_launch_intent() -> Result<(
 #[cfg(target_os = "linux")]
 #[test]
 fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> Result<()> {
+    assert_cancelled_predecessor_discard_recovery(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_predecessor_recovers_after_crash_before_discard_intent() -> Result<()> {
+    assert_cancelled_predecessor_discard_recovery(true)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_cancelled_predecessor_discard_recovery(crash_before_intent: bool) -> Result<()> {
     let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
     // The predecessor staged the worktree, while the updated route pins HEAD.
     fs::write(
@@ -1109,8 +1120,11 @@ fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> 
     let workspace = WorkspaceId::new("predecessor-workspace")?;
     {
         let mut observed = fixture.transport.0.lock().unwrap();
-        observed.lost_discard = true;
+        observed.lost_discard = !crash_before_intent;
         observed.stage_identity = Some((session.clone(), workspace.clone()));
+    }
+    if crash_before_intent {
+        FAIL_PHASE.with(|slot| slot.replace(Some("stage_discard_intent".into())));
     }
     let error = dispatch(&predecessor, &|| {
         if !fixture.transport.0.lock().unwrap().stages.is_empty() {
@@ -1119,9 +1133,26 @@ fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> 
         Ok(())
     });
     assert!(format!("{error:#}").contains("cleanup requires identical-attempt reconciliation"));
-    let (_, replay) = replay_journal(&fixture.journal())?;
-    assert!(replay.checkpoint.unwrap().is_cancelled_before_launch());
-    assert!(replay.cancelled && replay.discard_required && !replay.stage_discarded);
+    {
+        let journal = fixture.journal();
+        if crash_before_intent {
+            assert!(format!("{error:#}").contains("publication failure: before_effect"));
+            let last = journal.records().last().context("cancellation receipt")?;
+            assert_eq!(last.phase, "receipt");
+            assert_eq!(
+                last.payload["receipt"],
+                "prelaunch refusal: peer capacity refused after staging"
+            );
+            assert!(journal
+                .records()
+                .iter()
+                .all(|record| { record.payload["receipt"] != "cancelled stage cleanup intent" }));
+            assert!(fixture.transport.0.lock().unwrap().discards.is_empty());
+        }
+        let (_, replay) = replay_journal(&journal)?;
+        assert!(replay.checkpoint.unwrap().is_cancelled_before_launch());
+        assert!(replay.cancelled && replay.discard_required && !replay.stage_discarded);
+    }
 
     for _ in 0..2 {
         let error = dispatch(&current, &|| panic!("discard must not readmit the attempt"));
@@ -1132,7 +1163,11 @@ fn cancelled_predecessor_recovers_lost_discard_by_confirmed_stage_identity() -> 
     assert!(replay.stage_discarded);
     let observed = fixture.transport.0.lock().unwrap();
     assert_eq!(observed.stages.len(), 1);
-    assert_eq!(observed.discards, observed.stages);
+    if crash_before_intent {
+        assert!(observed.discards.is_empty());
+    } else {
+        assert_eq!(observed.discards, observed.stages);
+    }
     let [discard] = observed.confirmed_discards.as_slice() else {
         panic!("expected one identity-only discard");
     };
@@ -4271,6 +4306,11 @@ fn legacy_prelaunch_cancellation_replay_requires_submitted_and_eligible_progress
         assert_eq!(replay.launch_custody(&intent), LaunchCustody::NotStarted);
         assert!(replay.cancelled);
         assert_eq!(replay.last_receipt, receipt);
+        assert_eq!(
+            replay.discard_required,
+            receipt == "cancelled stage cleanup intent"
+        );
+        assert!(replay.predecessor_stage_for_discard().is_none());
         assert_eq!(
             replay.stage_discarded,
             receipt == "cancelled stage cleanup confirmed: removed"

@@ -62,8 +62,9 @@ SSH authentication remains host-local; the ledger stores numeric references,
 allowance units and timestamps only.
 
 Admission reserves under one stable kernel lock and publishes an fsynced atomic
-snapshot before returning. Explicit SSH placement reserves and claims shared
-allowance immediately before a fresh launch, after staging and preflight.
+snapshot before returning. Placed and direct SSH with a configured shared-account
+route reserve and claim allowance immediately before a fresh launch, after staging
+and preflight.
 The authority binds the claim to the supervisor's SSH attempt digest.
 Authenticated recovery of a submitted or launched attempt reuses its original
 custody without reserving fresh shared allowance. A claim is one-shot across

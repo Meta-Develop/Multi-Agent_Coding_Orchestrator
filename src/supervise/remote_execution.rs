@@ -1217,6 +1217,12 @@ fn replay_ssh_history<'a>(
             }
             if checkpoint.has_confirmed_unlaunched_stage() {
                 replay.confirmed_stage = Some(checkpoint.clone());
+            } else if progress_is_prelaunch_cancellation
+                && checkpoint.is_cancelled_before_launch()
+                && replay.confirmed_stage.is_some()
+            {
+                // A crash can leave cancellation durable before the cleanup intent.
+                replay.discard_required = true;
             }
             if let Some(key) = checkpoint.cleanup_key() {
                 observed_checkpoint_cleanup_key = Some(key.clone());
@@ -2363,8 +2369,12 @@ fn append_remote<T: Serialize>(
     FAIL_PHASE.with(|slot| -> Result<()> {
         let cancelled_receipt = phase == "receipt"
             && serde_json::to_value(payload)?["receipt"] == "CancelledBeforeLaunch";
+        let discard_intent = slot.borrow().as_deref() == Some("stage_discard_intent")
+            && phase == "before_effect"
+            && serde_json::to_value(payload)?["receipt"] == "cancelled stage cleanup intent";
         if slot.borrow().as_deref() == Some(phase)
             || (cancelled_receipt && slot.borrow().as_deref() == Some("cancelled_receipt"))
+            || discard_intent
         {
             slot.replace(None);
             bail!("injected SSH checkpoint publication failure: {phase}");

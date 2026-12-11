@@ -3709,7 +3709,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         budget_ledger,
         (assignment.role, launch_runtime),
         &command,
-        assignment_metadata.placed_ssh_runtime(&assignment.id, None),
+        &assignment_metadata.executor(&assignment.id, None),
         &context.cancellation,
     )? {
         DispatchBudgetAdmission::Admitted(reservation) => reservation,
@@ -7887,7 +7887,7 @@ fn prepare_parent_auditor<'a>(
         budget_ledger,
         (AgentRole::Auditor, launch_runtime),
         &auditor_command,
-        None,
+        &ExecutorSelection::Local,
         &context.cancellation,
     )? {
         DispatchBudgetAdmission::Admitted(reservation) => reservation,
