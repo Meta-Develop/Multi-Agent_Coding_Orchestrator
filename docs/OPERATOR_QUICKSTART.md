@@ -336,7 +336,7 @@ records without a supported lifecycle prune remain retained indefinitely.
 The supported run-artifact prune interface is family-scoped, for example:
 
 ```bash
-mars artifacts prune --repo /mnt/c/projects/example \
+mars artifacts prune --family supervise --repo /mnt/c/projects/example \
   --keep 10 --max-age-seconds 2592000 --dry-run --json
 ```
 

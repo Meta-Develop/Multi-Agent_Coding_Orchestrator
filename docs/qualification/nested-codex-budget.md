@@ -84,7 +84,9 @@ turn IDs do not exist at admission and are reconciled from the trusted runner,
 never from Worker JSON. A restored public report cannot supply live authority.
 
 Admission checkpoints also retain the complete budget snapshot and reservation.
-If the process dies before usage arrives, `mars resume` journals one
+Before using `mars resume` for recovery, check that `mars --help` on the
+selected binary lists `resume` as a top-level command. If the process dies
+before usage arrives, `mars resume` journals one
 `live_budget_recovered` disposition at the existing reservation estimate floor,
 marks usage incomplete, and keeps dispatch blocked; repeated resume does not
 charge again. Collect exposes the authenticated budget before and after that
