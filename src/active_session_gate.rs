@@ -52,6 +52,40 @@ impl GateObservation {
     };
 }
 
+#[derive(Default)]
+pub(crate) struct ObservationHistory {
+    active: bool,
+    detector_failed: bool,
+}
+
+impl ObservationHistory {
+    pub(crate) fn transitions(
+        &mut self,
+        observation: GateObservation,
+    ) -> impl Iterator<Item = &'static str> {
+        let failed = !observation.permitted && observation.match_count == 0;
+        let detector_event = match (self.detector_failed, failed) {
+            (false, true) => Some("active_session_detector_failed"),
+            (true, false) => Some("active_session_detector_recovered"),
+            _ => None,
+        };
+        self.detector_failed = failed;
+        let session_event = if failed {
+            None
+        } else {
+            let active = observation.match_count > 0;
+            let event = match (self.active, active) {
+                (false, true) => Some("active_session_detected"),
+                (true, false) => Some("active_session_cleared"),
+                _ => None,
+            };
+            self.active = active;
+            event
+        };
+        [detector_event, session_event].into_iter().flatten()
+    }
+}
+
 /// Choose one observation source. The first hook argument is the executable.
 #[derive(Clone, PartialEq, Eq)]
 pub enum DetectorConfig {
@@ -305,18 +339,12 @@ enum HookState {
 }
 
 #[derive(Deserialize)]
-struct HookDiagnostic {
-    pid: Option<u32>,
-    reason: String,
-}
-
-#[derive(Deserialize)]
 struct HookOutput {
     schema_version: u32,
     state: HookState,
     matches: Vec<serde::de::IgnoredAny>,
     #[serde(default)]
-    errors: Vec<HookDiagnostic>,
+    errors: Vec<serde::de::IgnoredAny>,
     #[serde(default, deserialize_with = "optional_field")]
     process_count: Option<usize>,
     #[serde(default, deserialize_with = "optional_field")]
@@ -337,23 +365,14 @@ fn inspect_hook_output(exit_code: i32, bytes: &[u8]) -> GateObservation {
         return GateObservation::FAILED;
     }
     let match_count = output.matches.len();
-    let permitted = match_count == 0
+    // An incomplete snapshot may authorize low-load work in the registry helper,
+    // but it cannot establish clearance for this heavy launch or resume.
+    let permitted = matches!(output.state, HookState::Idle)
+        && match_count == 0
         && output.process_count != Some(0)
-        && match output.state {
-            HookState::Active => false,
-            HookState::Idle => {
-                exit_code == 0 && output.permitted != Some(false) && output.errors.is_empty()
-            }
-            HookState::DetectionError => {
-                // Apply the campaign's unreadable-PID exception for either hook
-                // exit code. Compatible hooks may omit the optional diagnostics.
-                matches!(exit_code, 0 | 20)
-                    && output.errors.iter().all(|error| {
-                        error.reason == "process-metadata-unreadable"
-                            && error.pid.is_some_and(|pid| pid != 0)
-                    })
-            }
-        };
+        && exit_code == 0
+        && output.permitted != Some(false)
+        && output.errors.is_empty();
     GateObservation {
         permitted,
         match_count,
@@ -417,6 +436,8 @@ pub fn record_event(
         kind,
         "active_session_detected"
             | "active_session_cleared"
+            | "active_session_detector_failed"
+            | "active_session_detector_recovered"
             | "spawn_held"
             | "workers_paused"
             | "workers_resumed"
@@ -1246,6 +1267,39 @@ mod tests {
     use std::collections::VecDeque;
 
     #[test]
+    fn failed_observations_do_not_invent_or_clear_a_session() {
+        let failed = GateObservation::FAILED;
+        let active = GateObservation {
+            permitted: false,
+            match_count: 1,
+        };
+        let idle = GateObservation {
+            permitted: true,
+            match_count: 0,
+        };
+        let mut history = ObservationHistory::default();
+        for (observation, expected) in [
+            (failed, &["active_session_detector_failed"][..]),
+            (failed, &[][..]),
+            (idle, &["active_session_detector_recovered"][..]),
+            (active, &["active_session_detected"][..]),
+            (failed, &["active_session_detector_failed"][..]),
+            (
+                idle,
+                &[
+                    "active_session_detector_recovered",
+                    "active_session_cleared",
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                history.transitions(observation).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn accepts_only_compatible_clear_hook_observations() {
         let decide = |code, value: serde_json::Value| {
             inspect_hook_output(code, &serde_json::to_vec(&value).unwrap())
@@ -1275,10 +1329,7 @@ mod tests {
                 if let Some(permitted) = permitted {
                     observation["permitted"] = permitted.into();
                 }
-                for exit in [0, 20] {
-                    assert_eq!(decide(exit, observation.clone()), clear);
-                }
-                for exit in [-1, 1, 10, 30, 130] {
+                for exit in [-1, 0, 1, 10, 20, 30, 130] {
                     assert_eq!(decide(exit, observation.clone()), GateObservation::FAILED);
                 }
             }

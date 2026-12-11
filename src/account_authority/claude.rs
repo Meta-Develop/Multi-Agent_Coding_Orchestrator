@@ -136,7 +136,7 @@ impl ClaudeLaunchAuthority {
         );
     }
 
-    pub(crate) fn verify_binding_unchanged(&mut self) -> Result<()> {
+    pub(crate) fn verify_binding_unchanged(&self) -> Result<()> {
         if super::cam_socket_for_frozen_selection(self.socket_path.as_deref())? != self.socket_path
         {
             return Err(anyhow!(
@@ -163,7 +163,7 @@ impl ClaudeLaunchAuthority {
             }
         }
         verify_credential_source(
-            &mut self.credential_file,
+            &self.credential_file,
             &self.credential_path,
             &self.credential_identity,
         )?;
@@ -539,7 +539,7 @@ fn zero_json_string_values(value: &mut Value) {
 }
 
 fn verify_credential_source(
-    held: &mut File,
+    mut held: &File,
     path: &Path,
     expected: &CredentialIdentity,
 ) -> Result<()> {

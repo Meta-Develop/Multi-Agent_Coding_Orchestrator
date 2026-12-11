@@ -6,7 +6,7 @@ use super::{
 use crate::active_session_gate::coordinator::{ActiveSessionWorker, WorkerDirective};
 use crate::active_session_gate::{
     coordinator::{current_worker_coordinator, ActiveSessionCoordinator},
-    record_event, ActiveSessionGate, GateObservation,
+    record_event, ActiveSessionGate, GateObservation, ObservationHistory,
 };
 use std::{
     io,
@@ -29,6 +29,7 @@ pub(super) enum ActiveSessionAdmission {
 
 pub(super) struct Receipt {
     run_dir: Option<PathBuf>,
+    history: Mutex<ObservationHistory>,
 }
 
 impl Receipt {
@@ -41,15 +42,11 @@ impl Receipt {
         }
     }
 
-    fn observe_hold(&self, observation: GateObservation, spawn: bool) {
-        self.record("active_session_detected", observation, 0);
-        if spawn {
-            self.record("spawn_held", observation, 0);
+    fn observe(&self, observation: GateObservation) {
+        let mut history = self.history.lock().unwrap_or_else(|err| err.into_inner());
+        for kind in history.transitions(observation) {
+            self.record(kind, observation, 0);
         }
-    }
-
-    fn observe_clear(&self, observation: GateObservation) {
-        self.record("active_session_cleared", observation, 0);
     }
 }
 
@@ -72,6 +69,7 @@ impl ActiveSessionAdmission {
             gate,
             receipt: Receipt {
                 run_dir: spec.active_session_gate_run_dir.clone(),
+                history: Mutex::default(),
             },
         }))
     }
@@ -101,7 +99,7 @@ impl ActiveSessionAdmission {
         label: &str,
         command: &str,
         revalidate_entry: impl Fn() -> io::Result<()>,
-        mut validate_authority: impl FnMut() -> io::Result<()>,
+        mut validate_authority: Option<impl FnMut() -> io::Result<()>>,
         mut release: impl FnMut(&ProcessDeadlines) -> io::Result<()>,
     ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
@@ -120,10 +118,27 @@ impl ActiveSessionAdmission {
             {
                 continue;
             }
-            // Authority can change during observation. Validate it after fresh clear
-            // evidence, outside the coordinator lock, then recheck admission at release.
-            if let Err(error) = validate_authority() {
-                return Ok(Err(error));
+            if let Some(validate) = validate_authority.as_mut() {
+                if let Err(error) = validate() {
+                    return Ok(Err(error));
+                }
+                // The authority check can include a CAM round trip. Observe again
+                // before signalling, and start over after any resulting hold.
+                if !self
+                    .wait(cancellation, label, command, deadlines)?
+                    .is_zero()
+                {
+                    continue;
+                }
+                let observed = Instant::now();
+                // Also catch authority changes during that final observation. Do
+                // not release if this confirmation outlasts the polling cadence.
+                if let Err(error) = validate() {
+                    return Ok(Err(error));
+                }
+                if observed.elapsed() >= self.poll_interval() {
+                    continue;
+                }
             }
             let mut signal = || {
                 ensure_not_cancelled(cancellation, label, command, phase)?;
@@ -179,10 +194,9 @@ impl ActiveSessionAdmission {
                     .and_then(|_| coordinator.permits_dispatch()),
                 Self::Standalone { gate, receipt } => {
                     gate.check_interruptible(&interrupted).map(|observation| {
-                        if observation.permitted && held_at.is_some() {
-                            receipt.observe_clear(observation);
-                        } else if !observation.permitted && held_at.is_none() {
-                            receipt.observe_hold(observation, true);
+                        receipt.observe(observation);
+                        if !observation.permitted && held_at.is_none() {
+                            receipt.record("spawn_held", observation, 0);
                         }
                         observation.permitted
                     })
@@ -258,13 +272,13 @@ fn start_gate_revalidates_authority_after_an_admission_hold() {
             package_checks.set(package_checks.get() + 1);
             Ok(())
         },
-        || {
+        Some(|| {
             assert_eq!(package_checks.get(), 2);
             assert!(coordinator.permits_dispatch().unwrap());
             Err(io::Error::other(
                 "fixture authority changed during the hold",
             ))
-        },
+        }),
         |_| panic!("changed authority must not release the target"),
     );
     assert_eq!(
@@ -272,6 +286,78 @@ fn start_gate_revalidates_authority_after_an_admission_hold() {
         "fixture authority changed during the hold"
     );
     worker.finish().unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn start_gate_observes_a_hold_that_begins_during_authority_validation() {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicU8;
+
+    use crate::active_session_gate::{
+        ActiveSessionGateConfig, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct FixtureTable(Arc<AtomicU8>);
+    impl ProcessTableProvider for FixtureTable {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            let first_held_sample = self
+                .0
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+            Ok(vec![if first_held_sample {
+                "protected-fixture".into()
+            } else {
+                "ordinary-fixture".into()
+            }])
+        }
+    }
+
+    let state = Arc::new(AtomicU8::new(0));
+    let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["protected-fixture".into()],
+    });
+    config.poll_interval = Duration::from_millis(1);
+    let gate =
+        ActiveSessionGate::with_process_table(config, FixtureTable(Arc::clone(&state))).unwrap();
+    let admission = ActiveSessionAdmission::Standalone {
+        gate,
+        receipt: Receipt {
+            run_dir: None,
+            history: Mutex::default(),
+        },
+    };
+    let mut deadlines = ProcessDeadlines {
+        elapsed: None,
+        fixed: FixedProcessDeadline::default(),
+    };
+    let checks = Cell::new(0);
+    let error = admission
+        .release(
+            None,
+            &mut deadlines,
+            &ProcessCancellation::new(),
+            "fixture",
+            "fixture",
+            || Ok(()),
+            Some(|| {
+                if checks.replace(checks.get() + 1) == 0 {
+                    state.store(1, Ordering::SeqCst);
+                    return Ok(());
+                }
+                assert_eq!(state.load(Ordering::SeqCst), 2);
+                Err(io::Error::other(
+                    "fixture authority invalidated during hold",
+                ))
+            }),
+            |_| panic!("protected transition must renew the authority check"),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "fixture authority invalidated during hold"
+    );
 }
 
 #[derive(Default)]
@@ -507,15 +593,14 @@ fn monitor_standalone(
         if !context.live()? {
             return Ok(());
         }
+        receipt.observe(observation);
         match (held, observation.permitted) {
             (false, false) => {
-                receipt.observe_hold(observation, false);
                 context.freeze()?;
                 held = true;
                 receipt.record("workers_paused", observation, 1);
             }
             (true, true) => {
-                receipt.observe_clear(observation);
                 context.thaw()?;
                 context.clock.finish_hold();
                 held = false;

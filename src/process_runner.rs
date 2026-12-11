@@ -3635,6 +3635,10 @@ fn run_process_cancellable_with_interaction(
             });
         }
     }
+    #[cfg(all(test, target_os = "linux"))]
+    if start_gate_fixture_tests::enabled() {
+        return start_gate_fixture_tests::run(&spec, start_gate);
+    }
     let active_session =
         ActiveSessionAdmission::from_spec(&spec).map_err(|source| ProcessRunError::Spawn {
             label: spec.label.clone(),
@@ -3662,10 +3666,6 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         &mut deadlines,
     )?;
-    #[cfg(all(test, target_os = "linux"))]
-    if active_session.is_none() && start_gate_fixture_tests::enabled() {
-        return start_gate_fixture_tests::run(&spec, start_gate);
-    }
     let reserved_mechanical_executor = match spec.take_mechanical_executor_proof() {
         Some(proof) => {
             Some(

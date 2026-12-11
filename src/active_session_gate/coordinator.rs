@@ -10,7 +10,7 @@ use std::{
 
 use serde::Serialize;
 
-use super::{ActiveSessionGate, GateObservation, HOOK_POLL};
+use super::{ActiveSessionGate, GateObservation, ObservationHistory, HOOK_POLL};
 use crate::process_runner::ProcessCancellation;
 
 struct WorkerContext {
@@ -67,21 +67,11 @@ pub(crate) fn bind_worker_coordinator(
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ActiveSessionEventKind {
-    ActiveSessionDetected,
-    ActiveSessionCleared,
-    SpawnHeld,
-    WorkersPaused,
-    WorkersResumed,
-}
-
 #[derive(Serialize)]
 pub(crate) struct ActiveSessionEvent {
     schema_version: u32,
     timestamp: String,
-    kind: ActiveSessionEventKind,
+    kind: &'static str,
     match_count: usize,
     worker_count: usize,
 }
@@ -106,6 +96,7 @@ pub(crate) enum WorkerDirective {
 #[derive(Default)]
 struct State {
     observation: Option<GateObservation>,
+    observation_history: ObservationHistory,
     observation_current: bool,
     spawn_held_recorded: bool,
     workers: BTreeMap<u64, WorkerState>,
@@ -135,7 +126,7 @@ impl State {
         })
     }
 
-    fn event(&mut self, kind: ActiveSessionEventKind, worker_count: usize) -> io::Result<()> {
+    fn event(&mut self, kind: &'static str, worker_count: usize) -> io::Result<()> {
         let timestamp = crate::orchestration_event::format_rfc3339_utc(SystemTime::now())
             .map_err(io::Error::other)?;
         self.events.push(ActiveSessionEvent {
@@ -163,10 +154,7 @@ impl State {
             .is_some_and(|observation| !observation.permitted)
             || self.workers_owe_transition();
         if held && !self.spawn_held_recorded {
-            self.event(
-                ActiveSessionEventKind::SpawnHeld,
-                self.released_worker_count(),
-            )?;
+            self.event("spawn_held", self.released_worker_count())?;
             self.spawn_held_recorded = true;
         }
         Ok(())
@@ -250,7 +238,6 @@ impl ActiveSessionCoordinator {
         if interrupted() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let was_blocked = state.observation.is_some_and(|old| !old.permitted);
         state.observation = Some(observation);
         state.observation_current = true;
         if !observation.permitted {
@@ -259,13 +246,10 @@ impl ActiveSessionCoordinator {
                     *worker = WorkerState::StopRequired;
                 }
             }
-            if !was_blocked {
-                let count = state.released_worker_count();
-                state.event(ActiveSessionEventKind::ActiveSessionDetected, count)?;
-            }
-        } else if was_blocked {
-            let count = state.released_worker_count();
-            state.event(ActiveSessionEventKind::ActiveSessionCleared, count)?;
+        }
+        let count = state.released_worker_count();
+        for kind in state.observation_history.transitions(observation) {
+            state.event(kind, count)?;
         }
         state.reset_held_dispatch();
         if has_pending_dispatch {
@@ -358,7 +342,7 @@ impl ActiveSessionWorker {
             ));
         }
         state.workers.insert(self.id, WorkerState::Stopped);
-        state.event(ActiveSessionEventKind::WorkersPaused, 1)
+        state.event("workers_paused", 1)
     }
 
     /// Authorize and request thaw under the publication lock. Confirm outside
@@ -387,7 +371,7 @@ impl ActiveSessionWorker {
         }
         confirmed?;
         state.workers.insert(self.id, WorkerState::Running);
-        state.event(ActiveSessionEventKind::WorkersResumed, 1)?;
+        state.event("workers_resumed", 1)?;
         state.reset_held_dispatch();
         Ok(true)
     }

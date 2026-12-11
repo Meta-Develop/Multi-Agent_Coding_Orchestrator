@@ -1144,6 +1144,7 @@ impl AttachedProcessTree {
             #[cfg(target_os = "linux")]
             ProcessTreeBackend::Systemd(unit) => {
                 let mut validation_failure = None;
+                let has_release_validator = _validate_release.is_some();
                 let mut validate_release = _validate_release;
                 let mut check_authority = || {
                     if let Some(validate) = validate_release.as_mut() {
@@ -1176,7 +1177,7 @@ impl AttachedProcessTree {
                                     label,
                                     command,
                                     || unit.revalidate_native_start_entry(),
-                                    &mut check_authority,
+                                    has_release_validator.then_some(&mut check_authority),
                                     |deadlines| {
                                         unit.signal_start_gate(&mut gate, deadlines, cancellation)
                                     },

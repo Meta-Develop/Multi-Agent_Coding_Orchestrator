@@ -10352,18 +10352,24 @@ fn run_external_agent_runtime_inner(
         }
     } else if target_spec.uses_live_claude_managed_worker_budget() {
         #[cfg(target_os = "linux")]
-        let output = executor::launch_lifecycle::execute(
-            claude_session
-                .as_ref()
-                .map(|session| session.authority.launch.custody())
-                .as_deref_mut(),
-            cancellation,
-            || {
-                run_codex_batch_process(process_spec, cancellation, None, &target_controls)
-                    .map(|(output, _)| output)
-            },
-            |output| output,
-        );
+        let output = if let Some(session) = claude_session.as_ref() {
+            run_managed_batch_process(
+                process_spec,
+                cancellation,
+                Some(&mut session.authority.launch.custody()),
+                &target_controls,
+                || {
+                    verify_private_git_release(&target_controls)?;
+                    session.authority.verify_binding_unchanged().map_err(|_| {
+                        "managed Claude account/credential source changed before target release"
+                            .to_string()
+                    })
+                },
+            )
+        } else {
+            run_codex_batch_process(process_spec, cancellation, None, &target_controls)
+        }
+        .map(|(output, _)| output);
         #[cfg(not(target_os = "linux"))]
         let output = run_process_cancellable(process_spec, cancellation);
         match output {
@@ -11740,50 +11746,67 @@ fn run_codex_batch_process(
     auth: Option<&ValidatedCodexAuth>,
     controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
-    // Match the exact submission before runner stamping or consumed-proof changes.
-    let submitted = spec.clone();
-    #[cfg(target_os = "linux")]
-    let view_use = controls
-        .managed_git_view
-        .as_ref()
-        .map(ManagedChildGitView::begin_use);
     #[cfg(target_os = "linux")]
     if auth.is_some_and(|auth| auth.managed_authority.is_some())
         || controls.managed_git_view.is_some()
     {
-        let result = executor::launch_lifecycle::execute(
+        return run_managed_batch_process(
+            spec,
+            cancellation,
             auth.and_then(|auth| auth.managed_authority.as_ref())
                 .map(|authority| authority.launch.custody())
                 .as_deref_mut(),
-            cancellation,
-            || {
-                run_process_cancellable_with_start_gate_and_filesystem_evidence(
-                    spec,
-                    cancellation,
-                    ProcessStartGateCallbacks {
-                        prepare: None,
-                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
-                    },
-                )
-                .map(|capture| capture.into_parts_for_spec(&submitted))
-            },
-            |(output, _)| output,
+            controls,
+            || verify_managed_codex_release(auth, controls),
         );
-        if let Some(usage) = view_use {
-            usage.settle(
-                result
-                    .as_ref()
-                    .map_or_else(private_git_error_is_quiescent, |(output, _)| {
-                        output.process_tree.is_verified_empty()
-                    }),
-            );
-        }
-        return result;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (auth, controls);
+    let submitted = spec.clone();
     run_process_cancellable_with_filesystem_evidence(spec, cancellation)
         .map(|capture| capture.into_parts_for_spec(&submitted))
+}
+
+#[cfg(target_os = "linux")]
+fn run_managed_batch_process(
+    spec: ProcessSpec,
+    cancellation: &ProcessCancellation,
+    custody: Option<&mut ExternalLaunchCustody>,
+    controls: &ProtectedWorktreeControls,
+    mut validate: impl FnMut() -> Result<(), String>,
+) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
+    // Match the exact submission before runner stamping or consumed-proof changes.
+    let submitted = spec.clone();
+    let view_use = controls
+        .managed_git_view
+        .as_ref()
+        .map(ManagedChildGitView::begin_use);
+    let result = executor::launch_lifecycle::execute(
+        custody,
+        cancellation,
+        || {
+            run_process_cancellable_with_start_gate_and_filesystem_evidence(
+                spec,
+                cancellation,
+                ProcessStartGateCallbacks {
+                    prepare: None,
+                    validate: Some(&mut validate),
+                },
+            )
+            .map(|capture| capture.into_parts_for_spec(&submitted))
+        },
+        |(output, _)| output,
+    );
+    if let Some(usage) = view_use {
+        usage.settle(
+            result
+                .as_ref()
+                .map_or_else(private_git_error_is_quiescent, |(output, _)| {
+                    output.process_tree.is_verified_empty()
+                }),
+        );
+    }
+    result
 }
 
 fn run_codex_interactive_process<T, F>(
