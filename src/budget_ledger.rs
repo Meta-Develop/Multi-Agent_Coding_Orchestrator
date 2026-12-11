@@ -6,6 +6,8 @@
 //! individually-within-budget runs. Corruption, a missing MAC chain, or an
 //! unknown event kind fail closed. Provider rate-limit reports latch the pool
 //! for the remainder of the configured window and do not retry.
+//! The latch is a workspace guard. Its expiry is local policy and carries no
+//! evidence of which provider entitlement ran out or when it resets.
 
 use crate::{
     artifacts::{repository_auth_writer, state_auth::AuthenticationDomain},
@@ -159,6 +161,7 @@ pub fn provider_error_is_rate_limited(error: &ProviderError) -> bool {
 ///
 /// Missing bind or a corrupt ledger fails closed so callers cannot retry
 /// unbounded after `ProviderError::RateLimited`.
+/// Weekly exhaustion requires a separate, authorized allowance observation.
 pub fn record_bound_provider_error(error: &ProviderError) -> Result<()> {
     let ProviderError::RateLimited(detail) = error else {
         return Ok(());

@@ -184,6 +184,13 @@ pub struct AuthorizedCapacityObservation {
     pub exhausted: bool,
 }
 
+impl AuthorizedCapacityObservation {
+    fn has_valid_reset(&self) -> bool {
+        self.reset_at_secs
+            .is_none_or(|reset| reset > self.observed_at_secs)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapacityStatus {
     Unknown,
@@ -203,11 +210,7 @@ impl CapacityEvidence {
         let Some(observation) = &self.observation else {
             return CapacityStatus::Unknown;
         };
-        if observation.observed_at_secs > now_secs
-            || observation
-                .reset_at_secs
-                .is_some_and(|reset| reset <= observation.observed_at_secs)
-        {
+        if observation.observed_at_secs > now_secs || !observation.has_valid_reset() {
             return CapacityStatus::Unknown;
         }
         let Some(expires_at_secs) = observation
@@ -420,6 +423,23 @@ struct WindowState {
     consumed: u64,
 }
 
+impl WindowState {
+    fn status(&self, now_secs: u64, max_observation_age_secs: u64) -> CapacityStatus {
+        let status = self.evidence.status(now_secs, max_observation_age_secs);
+        if matches!(
+            status,
+            CapacityStatus::Available { .. } | CapacityStatus::Exhausted
+        ) && self
+            .known_reset_at_secs
+            .is_some_and(|reset| reset <= now_secs)
+        {
+            CapacityStatus::Stale
+        } else {
+            status
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Reservation {
     request: ReservationRequest,
@@ -467,6 +487,10 @@ impl AccountAdmissionLedger {
         {
             return Err(AdmissionError::WindowMismatch);
         }
+        let observation = evidence
+            .observation
+            .as_ref()
+            .filter(|observation| observation.has_valid_reset());
         let mut state = self
             .state
             .lock()
@@ -481,43 +505,34 @@ impl AccountAdmissionLedger {
                 {
                     return Err(AdmissionError::ObservationRegression);
                 }
-                if existing.known_reset_at_secs.is_some_and(|reset| {
-                    next.observed_at_secs >= reset
-                        && next
-                            .reset_at_secs
-                            .is_none_or(|next_reset| next_reset > next.observed_at_secs)
-                }) {
+            }
+            // Missing or invalid evidence blocks admission without modifying trusted
+            // reset history, ordering, or the ceiling.
+            if let Some(next) = observation {
+                if existing
+                    .known_reset_at_secs
+                    .is_some_and(|reset| next.observed_at_secs >= reset)
+                {
                     existing.ceiling = observation_ceiling(next);
                     existing.consumed = 0;
                     existing.known_reset_at_secs = None;
                 }
-            }
-            if let Some(remaining) = evidence.observation.as_ref().and_then(observation_ceiling) {
-                existing.ceiling = Some(match existing.ceiling {
-                    Some(ceiling) => ceiling.min(existing.consumed.saturating_add(remaining)),
-                    None => remaining,
-                });
-            }
-            // Missing observations or reset times cannot erase reset history. Missing
-            // evidence stays unknown, and replaying a snapshot cannot erase consumption.
-            if let Some(observation) = &evidence.observation {
-                if let Some(reset) = observation
-                    .reset_at_secs
-                    .filter(|reset| *reset > observation.observed_at_secs)
-                {
+                if let Some(remaining) = observation_ceiling(next) {
+                    existing.ceiling = Some(match existing.ceiling {
+                        Some(ceiling) => ceiling.min(existing.consumed.saturating_add(remaining)),
+                        None => remaining,
+                    });
+                }
+                if let Some(reset) = next.reset_at_secs {
                     existing.known_reset_at_secs = Some(reset);
                 }
-                existing.last_observation.clone_from(&evidence.observation);
+                existing.last_observation = Some(next.clone());
             }
             existing.evidence = evidence;
         } else {
-            let ceiling = evidence.observation.as_ref().and_then(observation_ceiling);
-            let last_observation = evidence.observation.clone();
-            let known_reset_at_secs = evidence.observation.as_ref().and_then(|observation| {
-                observation
-                    .reset_at_secs
-                    .filter(|reset| *reset > observation.observed_at_secs)
-            });
+            let ceiling = observation.and_then(observation_ceiling);
+            let last_observation = observation.cloned();
+            let known_reset_at_secs = observation.and_then(|observation| observation.reset_at_secs);
             windows.insert(
                 window,
                 WindowState {
@@ -536,9 +551,7 @@ impl AccountAdmissionLedger {
         if !request.decision_gates_intact {
             return Err(AdmissionError::SafetyReviewBypassed);
         }
-        if request.units == 0 {
-            return Err(AdmissionError::InvalidUnits);
-        }
+        let required = self.required_units(request.role, request.purpose, request.units)?;
         let mut state = self
             .state
             .lock()
@@ -556,22 +569,8 @@ impl AccountAdmissionLedger {
                     .checked_add(reservation.request.units)
                     .ok_or(AdmissionError::ArithmeticOverflow)
             })?;
-        let protected = if (request.role == ExecutionTierRole::Strategist
-            && request.purpose == ReservationPurpose::FinalAcceptance)
-            || self.policy.permit_other_roles_to_use_final_reserve
-        {
-            0
-        } else {
-            self.policy.final_acceptance_reserve.units
-        };
-        let required = request
-            .units
-            .checked_add(protected)
-            .ok_or(AdmissionError::ArithmeticOverflow)?;
         for (window, allowance) in windows {
-            let status = allowance
-                .evidence
-                .status(request.now_secs, self.policy.max_observation_age_secs);
+            let status = allowance.status(request.now_secs, self.policy.max_observation_age_secs);
             let CapacityStatus::Available { remaining_units } = status else {
                 return Err(AdmissionError::CapacityUnavailable {
                     window: *window,
@@ -600,6 +599,87 @@ impl AccountAdmissionLedger {
         state.reservations.insert(id, Reservation { request });
         state.next_reservation_id = next_id;
         Ok(id)
+    }
+
+    /// Reserve a fallback on this ledger for the original assignment. Candidate evidence
+    /// is a prerequisite. The shared ledger still checks current windows, outstanding
+    /// holds and the final-acceptance reserve before returning a dispatch candidate.
+    pub fn reserve_weekly_fallback(
+        &self,
+        context: &WeeklyExhaustionContext,
+        assignment: &AssignmentIdentity,
+        purpose: ReservationPurpose,
+        units: u64,
+    ) -> Result<(WeeklyExhaustionEvaluation, Option<ReservationId>), AdmissionError> {
+        let required = self.required_units(context.affected.role, purpose, units)?;
+        let (mut evaluation, reservation) =
+            evaluate_weekly_exhaustion_with(context, |candidate| {
+                let status = candidate
+                    .trusted_status
+                    .status(context.now_secs, self.policy.max_observation_age_secs);
+                let CapacityStatus::Available { remaining_units } = status else {
+                    return Ok(None);
+                };
+                if remaining_units < required {
+                    return Ok(None);
+                }
+                match self.reserve(ReservationRequest {
+                    assignment: assignment.clone(),
+                    key: candidate.shared_key.clone(),
+                    role: context.affected.role,
+                    purpose,
+                    units,
+                    decision_gates_intact: context.decision_gates_intact,
+                    now_secs: context.now_secs,
+                }) {
+                    Ok(reservation) => Ok(Some(reservation)),
+                    Err(
+                        AdmissionError::UnknownAllowance
+                        | AdmissionError::CapacityUnavailable { .. }
+                        | AdmissionError::InsufficientCapacity { .. },
+                    ) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })?;
+        if let (
+            Some(warning),
+            ExhaustionResolution::FallbackToRoute {
+                route_id,
+                checkpoint_id,
+                ..
+            },
+        ) = (&mut evaluation.warning, &evaluation.resolution)
+        {
+            warning.action_summary = match checkpoint_id {
+                Some(id) => {
+                    format!("Reserved route {route_id} to resume verified checkpoint {id}.")
+                }
+                None => format!("Reserved route {route_id} before launch."),
+            };
+        }
+        Ok((evaluation, reservation))
+    }
+
+    fn required_units(
+        &self,
+        role: ExecutionTierRole,
+        purpose: ReservationPurpose,
+        units: u64,
+    ) -> Result<u64, AdmissionError> {
+        if units == 0 {
+            return Err(AdmissionError::InvalidUnits);
+        }
+        let protected = if (role == ExecutionTierRole::Strategist
+            && purpose == ReservationPurpose::FinalAcceptance)
+            || self.policy.permit_other_roles_to_use_final_reserve
+        {
+            0
+        } else {
+            self.policy.final_acceptance_reserve.units
+        };
+        units
+            .checked_add(protected)
+            .ok_or(AdmissionError::ArithmeticOverflow)
     }
 
     /// Actual units must be observed allowance consumption, not a model/token estimate.
@@ -731,7 +811,10 @@ pub enum ExhaustionStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeeklyExhaustionContext {
     pub affected: AffectedRoute,
+    /// The caller binds this authorized observation to the affected canonical allowance.
+    /// Generic quota or rate-limit errors are insufficient evidence for this field.
     pub trusted_observation: CapacityEvidence,
+    /// Verified by the caller for the original assignment and its predetermined next step.
     pub verified_checkpoint_id: Option<String>,
     pub stage: ExhaustionStage,
     pub candidates: Vec<AlternativeRoute>,
@@ -771,9 +854,20 @@ pub struct WeeklyExhaustionEvaluation {
     pub resolution: ExhaustionResolution,
 }
 
-/// Deterministic first-eligible selection in caller policy order. This returns a decision;
-/// it never launches a runtime, authorizes a charge, or changes review/acceptance gates.
+/// Find the first eligible proposal in caller policy order. Dispatch requires a reservation
+/// on the selected entitlement and a claim where the authority uses a dispatch fence.
 pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyExhaustionEvaluation {
+    match evaluate_weekly_exhaustion_with(context, |_| Ok::<_, std::convert::Infallible>(Some(())))
+    {
+        Ok((evaluation, _)) => evaluation,
+        Err(impossible) => match impossible {},
+    }
+}
+
+fn evaluate_weekly_exhaustion_with<R, E>(
+    context: &WeeklyExhaustionContext,
+    mut admit: impl FnMut(&AlternativeRoute) -> Result<Option<R>, E>,
+) -> Result<(WeeklyExhaustionEvaluation, Option<R>), E> {
     let status = context
         .trusted_observation
         .status(context.now_secs, context.max_observation_age_secs);
@@ -783,10 +877,13 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
         .as_ref()
         .is_some_and(|observation| observation.window == AllowanceWindow::Weekly);
     if !weekly || status != CapacityStatus::Exhausted {
-        return WeeklyExhaustionEvaluation {
-            warning: None,
-            resolution: ExhaustionResolution::NotConfirmed { status },
-        };
+        return Ok((
+            WeeklyExhaustionEvaluation {
+                warning: None,
+                resolution: ExhaustionResolution::NotConfirmed { status },
+            },
+            None,
+        ));
     }
     let reset_at_secs = context
         .trusted_observation
@@ -799,7 +896,7 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
         .filter(|id| validate_identifier(id, "checkpoint_id").is_ok())
         .cloned();
     let may_resume = context.stage == ExhaustionStage::PreLaunch || checkpoint.is_some();
-    let eligible = context.candidates.iter().find(|candidate| {
+    let eligible = context.candidates.iter().filter(|candidate| {
         context.decision_gates_intact
             && may_resume
             && candidate.shared_key != context.affected.shared_key
@@ -808,6 +905,12 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
             && candidate.role_floor.meets(context.affected.role_floor)
             && (!candidate.introduces_new_charge || candidate.prior_charge_authorized)
             && validate_identifier(&candidate.route_id, "route_id").is_ok()
+            && context
+                .candidates
+                .iter()
+                .filter(|route| route.route_id == candidate.route_id)
+                .count()
+                == 1
             && validate_identifier(&candidate.runtime, "runtime").is_ok()
             && candidate
                 .trusted_status
@@ -821,10 +924,18 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
                 CapacityStatus::Available { .. }
             )
     });
-    let (resolution, action_summary) = if let Some(candidate) = eligible {
+    let mut admitted = None;
+    for candidate in eligible {
+        if let Some(reservation) = admit(candidate)? {
+            admitted = Some((candidate, reservation));
+            break;
+        }
+    }
+    let (resolution, action_summary, reservation) = if let Some((candidate, reservation)) = admitted
+    {
         let action = match &checkpoint {
-            Some(id) => format!("Resume verified checkpoint {id} on route {} with safety, review, and acceptance gates intact.", candidate.route_id),
-            None => format!("Use route {} before launch with safety, review, and acceptance gates intact.", candidate.route_id),
+            Some(id) => format!("Resume verified checkpoint {id} on route {} after admission with safety, review, and acceptance gates intact.", candidate.route_id),
+            None => format!("Admit route {} before launch with safety, review, and acceptance gates intact.", candidate.route_id),
         };
         (
             ExhaustionResolution::FallbackToRoute {
@@ -833,6 +944,7 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
                 checkpoint_id: checkpoint,
             },
             action,
+            Some(reservation),
         )
     } else {
         let reset_guidance = match reset_at_secs {
@@ -856,18 +968,22 @@ pub fn evaluate_weekly_exhaustion(context: &WeeklyExhaustionContext) -> WeeklyEx
                 resume_guidance: guidance.clone(),
             },
             guidance,
+            None,
         )
     };
-    WeeklyExhaustionEvaluation {
-        warning: Some(WeeklyExhaustionWarning {
-            level: "WARNING",
-            runtime: context.affected.runtime.clone(),
-            role: context.affected.role,
-            reset_at_secs,
-            action_summary,
-        }),
-        resolution,
-    }
+    Ok((
+        WeeklyExhaustionEvaluation {
+            warning: Some(WeeklyExhaustionWarning {
+                level: "WARNING",
+                runtime: context.affected.runtime.clone(),
+                role: context.affected.role,
+                reset_at_secs,
+                action_summary,
+            }),
+            resolution,
+        },
+        reservation,
+    ))
 }
 
 #[cfg(test)]
@@ -1399,6 +1515,58 @@ mod tests {
     }
 
     #[test]
+    fn omitted_reset_does_not_extend_admission_past_the_known_boundary() {
+        let ledger = ledger(100, 0);
+        let mut refresh = evidence(Some(100));
+        let observation = refresh.observation.as_mut().unwrap();
+        observation.observed_at_secs = 999;
+        observation.reset_at_secs = None;
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, refresh)
+            .unwrap();
+
+        let mut next = request("other-workspace", ExecutionTierRole::Worker, 1);
+        next.now_secs = 999;
+        assert!(ledger.reserve(next.clone()).is_ok());
+        next.now_secs = 1_000;
+        assert_eq!(
+            ledger.reserve(next),
+            Err(AdmissionError::CapacityUnavailable {
+                window: AllowanceWindow::Weekly,
+                status: CapacityStatus::Stale,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_reset_cannot_replace_valid_capacity_history() {
+        let ledger = ledger(100, 0);
+        let mut invalid = evidence(Some(0));
+        let observation = invalid.observation.as_mut().unwrap();
+        observation.observed_at_secs = 101;
+        observation.reset_at_secs = Some(101);
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, invalid)
+            .unwrap();
+
+        let mut next = request("workspace", ExecutionTierRole::Worker, 100);
+        next.now_secs = 101;
+        assert_eq!(
+            ledger.reserve(next.clone()),
+            Err(AdmissionError::CapacityUnavailable {
+                window: AllowanceWindow::Weekly,
+                status: CapacityStatus::Unknown,
+            })
+        );
+        let mut corrected = evidence(Some(100));
+        corrected.observation.as_mut().unwrap().observed_at_secs = 101;
+        ledger
+            .update_capacity(key(), AllowanceWindow::Weekly, corrected)
+            .unwrap();
+        assert!(ledger.reserve(next).is_ok());
+    }
+
+    #[test]
     fn verified_reset_replenishes_capacity_but_keeps_outstanding_reservations() {
         let ledger = ledger(100, 0);
         let completed = ledger
@@ -1530,6 +1698,139 @@ mod tests {
             .contains("Resume verified checkpoint verified-checkpoint"));
         context.verified_checkpoint_id = Some(" ".to_owned());
         assert_preserved(&evaluate_weekly_exhaustion(&context), None);
+    }
+
+    #[test]
+    fn fallback_cannot_resolve_an_ambiguous_route_id_to_the_exhausted_account() {
+        let mut context = exhaustion(ExhaustionStage::PreLaunch);
+        let mut duplicate = context.candidates[0].clone();
+        duplicate.shared_key = context.affected.shared_key.clone();
+        context.candidates.push(duplicate);
+        assert_preserved(&evaluate_weekly_exhaustion(&context), None);
+    }
+
+    #[test]
+    fn checkpoint_fallback_reserves_separate_allowance_across_workspaces() {
+        let ledger = ledger(100, 5);
+        let other_workspace = ledger.clone();
+        let original = request("workspace-a", ExecutionTierRole::Manager, 75);
+        let strategist = ledger
+            .reserve(request("workspace-a", ExecutionTierRole::Strategist, 10))
+            .unwrap();
+        ledger.reconcile(strategist, 10, false).unwrap();
+        let interrupted = ledger.reserve(original.clone()).unwrap();
+        ledger.reconcile(interrupted, 75, true).unwrap();
+
+        let mut context = exhaustion(ExhaustionStage::MidExecution);
+        context.now_secs = 101;
+        context.verified_checkpoint_id = Some("original-checkpoint".to_owned());
+        context
+            .trusted_observation
+            .observation
+            .as_mut()
+            .unwrap()
+            .observed_at_secs = 101;
+        ledger
+            .update_capacity(
+                key(),
+                AllowanceWindow::Weekly,
+                context.trusted_observation.clone(),
+            )
+            .unwrap();
+        let mut blocked = request("workspace-b", ExecutionTierRole::Worker, 1);
+        blocked.now_secs = 101;
+        assert_eq!(
+            other_workspace.reserve(blocked),
+            Err(AdmissionError::CapacityUnavailable {
+                window: AllowanceWindow::Weekly,
+                status: CapacityStatus::Exhausted,
+            })
+        );
+
+        let separate = context.candidates[0].shared_key.clone();
+        ledger
+            .update_capacity(
+                separate.clone(),
+                AllowanceWindow::Weekly,
+                evidence(Some(50)),
+            )
+            .unwrap();
+        let mut session = evidence(Some(40));
+        session.observation.as_mut().unwrap().window = AllowanceWindow::Session;
+        ledger
+            .update_capacity(separate.clone(), AllowanceWindow::Session, session)
+            .unwrap();
+        let competing = other_workspace
+            .reserve(ReservationRequest {
+                key: separate.clone(),
+                ..request("workspace-b", ExecutionTierRole::Worker, 10)
+            })
+            .unwrap();
+        let mut same_entitlement = candidate("new-host");
+        same_entitlement.shared_key = key();
+        let mut paid = candidate("paid-api");
+        paid.shared_key = SharedAllowanceKey::new("provider", "account", "api-key", "api").unwrap();
+        paid.introduces_new_charge = true;
+        ledger
+            .update_capacity(
+                paid.shared_key.clone(),
+                AllowanceWindow::Weekly,
+                evidence(Some(50)),
+            )
+            .unwrap();
+        context.candidates.insert(0, same_entitlement);
+        context.candidates.insert(1, paid);
+
+        let (blocked, hold) = ledger
+            .reserve_weekly_fallback(&context, &original.assignment, original.purpose, 30)
+            .unwrap();
+        assert_preserved(&blocked, Some("original-checkpoint"));
+        assert!(hold.is_none());
+
+        other_workspace.reconcile(competing, 0, false).unwrap();
+        context.candidates[2].trusted_status = evidence(Some(34));
+        let (blocked, hold) = ledger
+            .reserve_weekly_fallback(&context, &original.assignment, original.purpose, 30)
+            .unwrap();
+        assert_preserved(&blocked, Some("original-checkpoint"));
+        assert!(hold.is_none());
+        context.candidates[2].trusted_status = evidence(Some(50));
+
+        let (resumed, reservation) = ledger
+            .reserve_weekly_fallback(&context, &original.assignment, original.purpose, 30)
+            .unwrap();
+        assert_eq!(
+            resumed.resolution,
+            ExhaustionResolution::FallbackToRoute {
+                route_id: "separate-entitlement".to_owned(),
+                runtime: "alternative-runtime".to_owned(),
+                checkpoint_id: Some("original-checkpoint".to_owned()),
+            }
+        );
+        let warning = resumed.warning.unwrap();
+        assert_eq!(warning.reset_at_secs, Some(1_000));
+        assert_eq!(
+            warning.action_summary,
+            "Reserved route separate-entitlement to resume verified checkpoint original-checkpoint."
+        );
+        assert!(matches!(
+            other_workspace.reserve(ReservationRequest {
+                key: separate,
+                ..request("workspace-b", ExecutionTierRole::Worker, 6)
+            }),
+            Err(AdmissionError::InsufficientCapacity {
+                window: AllowanceWindow::Session,
+                available_units: 10,
+                required_units: 11,
+            })
+        ));
+        let cost = ledger
+            .reconcile(reservation.unwrap(), 25, false)
+            .unwrap()
+            .assignment_cost;
+        assert_eq!(cost.coordinator_units, 110);
+        assert_eq!(cost.failed_or_rework_units, 75);
+        assert_eq!(cost.total_units, 110);
     }
 
     #[test]
