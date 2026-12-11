@@ -1,7 +1,3 @@
-#[cfg(target_os = "linux")]
-use crate::machine_global::machine_global_config_content_binding;
-#[cfg(any(target_os = "linux", test))]
-use crate::machine_global::MachineGlobalConfig;
 use crate::{
     agent::{
         self, AgentRunOptions, AgentRunReport, AgentValidationCommand, AgentWorktreeReusePolicy,
@@ -23,7 +19,8 @@ use crate::{
     live_claim::{self, LiveClock},
     llm::{FakeProvider, PromptContext, ProviderCapabilities, Redactor, RepoExcerpt, WorkProposal},
     machine_global::{
-        DestructiveTargetInput, GateOutcome, MachineGlobalClaimSummary, MachineGlobalClaimToken,
+        machine_global_config_content_binding, DestructiveTargetInput, GateOutcome,
+        MachineGlobalClaimSummary, MachineGlobalClaimToken, MachineGlobalConfig,
         MachineGlobalRetentionBinding, MachineGlobalStore, RepositoryStateSelection,
         RetentionOperationId, RetentionOperationToken,
     },
@@ -118,8 +115,7 @@ const MAX_SUPERVISE_GOAL_FILE_BYTES: u64 = 256 * 1024;
 // Match the core supervisor reader while retaining bytes for its parser;
 // actual external execution consumes the resulting loaded plan in memory.
 const MAX_SUPERVISE_PLAN_PREFLIGHT_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EVALUATION_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVALUATION_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXTERNAL_EVENT_PAYLOAD_CLI_BYTES: usize = 4 * 1024;
@@ -205,12 +201,18 @@ where
         Some(arg) if arg.starts_with("--state-dir=") => 2,
         _ => 1,
     };
-    if args.get(command_index).is_some_and(|arg| arg == "run")
-        && args
-            .get(command_index + 1)
-            .is_some_and(|arg| arg == "--dry-run")
-    {
-        args.splice(command_index..command_index + 2, [OsString::from("plan")]);
+    let dry_run = match args.get(command_index..) {
+        Some([run, flag, ..]) if run == "run" && flag == "--dry-run" => Some(command_index + 1),
+        Some([run, file, flag, ..])
+            if run == "run" && !is_option_shaped(file) && flag == "--dry-run" =>
+        {
+            Some(command_index + 2)
+        }
+        _ => None,
+    };
+    if let Some(dry_run) = dry_run {
+        args[command_index] = OsString::from("plan");
+        args.remove(dry_run);
         return args;
     }
     let Some(first) = args.get(1) else {
@@ -373,11 +375,9 @@ fn resolve_literal_machine_global_defaults() -> Result<(PathBuf, String)> {
     let config_path = physical_xdg_machine_global_config_path()?;
     let binding_before = machine_global_config_content_binding(&config_path)
         .context("default machine-global config is not a safe physical file")?;
-    let bytes = BoundedRegularReader::read_tree_no_follow(
-        &config_path,
-        MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES,
-    )
-    .context("failed to read the default machine-global config without following links")?;
+    let bytes =
+        BoundedRegularReader::read_tree_no_follow(&config_path, MAX_MACHINE_GLOBAL_CONFIG_BYTES)
+            .context("failed to read the default machine-global config without following links")?;
     let store = MachineGlobalStore::open_config(&config_path)
         .context("failed to authenticate the default machine-global config")?;
     let binding_after = machine_global_config_content_binding(&config_path)
@@ -1205,11 +1205,14 @@ mod repository_state_admission_tests {
 
     #[test]
     fn run_dry_run_checks_admitted_external_worktree_placement() -> Result<()> {
-        check_dry_run_worktree_placement(&["run", "--dry-run"])
+        check_dry_run_worktree_placement(&["run", "--dry-run"])?;
+        check_dry_run_worktree_placement(&["run"])
     }
 
     fn check_dry_run_worktree_placement(command: &[&str]) -> Result<()> {
-        use crate::machine_global::with_test_repository_state_selection;
+        use crate::machine_global::{
+            with_test_repository_state_selection, DeclaredGlobalRootConfig,
+        };
         use crate::safe_state::SafeRoot;
 
         let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
@@ -1223,6 +1226,11 @@ mod repository_state_admission_tests {
         git_config.set_str("user.email", "test@example.invalid")?;
         fs::write(repo_path.join("source.rs"), "pub fn source() {}\n")?;
         let control = SafeRoot::open_or_create(base.join("control"))?;
+        let durable = SafeRoot::open_or_create(base.join("machine-state"))?;
+        let durable_child = SafeRoot::open_or_create(durable.path().join("worktrees"))?;
+        let other_runtime = SafeRoot::open_or_create(base.join("other-runtime"))?;
+        let future_runtime_parent = SafeRoot::open_or_create(base.join("runtime-parent"))?;
+        let unprovisioned_runtime = future_runtime_parent.path().join("unprovisioned-runtime");
         let placed = SafeRoot::open_or_create(base.join("worktrees"))?;
         let non_private = base.join("non-private");
         fs::create_dir(&non_private)?;
@@ -1231,25 +1239,47 @@ mod repository_state_admission_tests {
         let registry = base.join("registrations");
         let write_config = |name,
                             root: Option<&Path>,
-                            worktrees: Option<&Path>|
+                            worktrees: Option<&Path>,
+                            runtime_roots: &[(&str, &Path)]|
          -> Result<RepositoryStateSelection> {
             let path = config_dir.path().join(name);
             fs::write(
                 &path,
                 serde_json::to_vec(&MachineGlobalConfig {
                     version: 1,
-                    state_root: base.join("machine-state"),
+                    state_root: durable.path().to_path_buf(),
                     repository_state_root: root.map(Path::to_path_buf),
                     supervisor_worktree_root: worktrees.map(Path::to_path_buf),
-                    roots: Vec::new(),
+                    roots: runtime_roots
+                        .iter()
+                        .map(|(id, path)| DeclaredGlobalRootConfig {
+                            id: id.to_string(),
+                            path: path.to_path_buf(),
+                            protected_paths: Vec::new(),
+                            quarantine_grace_seconds: 60,
+                        })
+                        .collect(),
                 })?,
             )?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             Ok(RepositoryStateSelection::load(&path)?.with_test_registry(registry.clone()))
         };
-        let legacy = write_config("default.json", None, None)?;
-        let external = write_config("external.json", Some(control.path()), None)?;
-        let recorded = write_config("recorded.json", Some(control.path()), Some(control.path()))?;
+        let legacy = write_config("default.json", None, None, &[])?;
+        let external = write_config(
+            "external.json",
+            Some(control.path()),
+            None,
+            &[
+                ("other", other_runtime.path()),
+                ("unprovisioned", &unprovisioned_runtime),
+            ],
+        )?;
+        let recorded = write_config(
+            "recorded.json",
+            Some(control.path()),
+            Some(control.path()),
+            &[],
+        )?;
 
         let mut plan = serde_json::json!({
             "version": 1, "task": "update source.rs", "max_depth": 2,
@@ -1263,28 +1293,44 @@ mod repository_state_admission_tests {
         let read_only = base.join("read-only.json");
         fs::write(&read_only, serde_json::to_vec(&plan)?)?;
 
-        let invoke = |plan: &Path, options: &[(&str, &Path)]| -> Result<()> {
-            let mut argv = vec![OsString::from("mars")];
-            argv.extend(command.iter().copied().map(OsString::from));
-            argv.extend([
-                plan.as_os_str().to_owned(),
-                OsString::from("--repo"),
-                repo_path.as_os_str().to_owned(),
-            ]);
-            for &(flag, path) in options {
-                argv.extend([OsString::from(flag), path.as_os_str().to_owned()]);
-            }
-            Cli::try_parse_from(route_literal_instruction_args(argv))?.run()
-        };
+        let invoke =
+            |plan: &Path, options: &[(&str, &Path)], runtime_id: Option<&str>| -> Result<()> {
+                let mut argv = vec![OsString::from("mars")];
+                if let Some((flag, path)) = options.iter().find(|(flag, _)| *flag == "--state-dir")
+                {
+                    argv.extend([OsString::from(*flag), path.as_os_str().to_owned()]);
+                }
+                argv.extend(command.iter().copied().map(OsString::from));
+                argv.push(plan.as_os_str().to_owned());
+                if command == ["run"] {
+                    argv.push("--dry-run".into());
+                }
+                argv.extend([
+                    "--repo".into(),
+                    repo_path.as_os_str().to_owned(),
+                    "--json".into(),
+                ]);
+                for &(flag, path) in options.iter().filter(|(flag, _)| *flag != "--state-dir") {
+                    argv.extend([OsString::from(flag), path.as_os_str().to_owned()]);
+                }
+                if let Some(runtime_id) = runtime_id {
+                    argv.extend(["--machine-global-runtime-root-id".into(), runtime_id.into()]);
+                }
+                Cli::try_parse_from(route_literal_instruction_args(argv))?.run()
+            };
         let missing_root = "requires an explicit owner-private Linux supervisor_worktree_root";
         let overlap =
             "external supervisor worktree root overlaps its repository or control authority";
+        let durable_overlap =
+            "external supervisor worktree root overlaps machine-global durable state";
+        let runtime_overlap =
+            "external supervisor worktree root overlaps the declared invocation runtime";
         let before = admission_inventory(&base)?;
-        with_test_repository_state_selection(legacy.clone(), || invoke(&writable, &[]))?;
+        with_test_repository_state_selection(legacy.clone(), || invoke(&writable, &[], None))?;
         with_test_repository_state_selection(external.clone(), || -> Result<()> {
             let config = ("--machine-global-config", external.config_path());
             let state = ("--state-dir", control.path());
-            invoke(&read_only, &[config, state])?;
+            invoke(&read_only, &[config, state], None)?;
             for (options, expected) in [
                 (vec![config, state], missing_root),
                 (
@@ -1295,26 +1341,95 @@ mod repository_state_admission_tests {
                     vec![config, state, ("--worktree-root", non_private.as_path())],
                     "repository-state metadata must be owner-private",
                 ),
+                (
+                    vec![config, state, ("--worktree-root", durable_child.path())],
+                    durable_overlap,
+                ),
+                (
+                    vec![config, state, ("--worktree-root", other_runtime.path())],
+                    runtime_overlap,
+                ),
+                (
+                    vec![
+                        config,
+                        state,
+                        ("--worktree-root", future_runtime_parent.path()),
+                    ],
+                    runtime_overlap,
+                ),
             ] {
-                let error = invoke(&writable, &options).expect_err("ineligible placement");
+                let error = invoke(&writable, &options, None).expect_err("ineligible placement");
                 assert!(format!("{error:#}").contains(expected), "{error:#}");
             }
             invoke(
                 &writable,
                 &[config, state, ("--worktree-root", placed.path())],
+                None,
             )
         })?;
         assert_eq!(before, admission_inventory(&base)?);
+
+        if let Ok(trusted) = crate::process_runner::trusted_linux_runtime_root() {
+            let runtime = tempfile::Builder::new()
+                .prefix("mars-plan-runtime-test-")
+                .tempdir_in(trusted)?;
+            fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
+            let explicit = write_config(
+                "selected.json",
+                Some(control.path()),
+                None,
+                &[
+                    ("selected", runtime.path()),
+                    ("other", other_runtime.path()),
+                ],
+            )?;
+            let config = ("--machine-global-config", explicit.config_path());
+            let state = ("--state-dir", control.path());
+            let before = (
+                admission_inventory(&base)?,
+                admission_inventory(runtime.path())?,
+            );
+            with_test_repository_state_selection(explicit.clone(), || -> Result<()> {
+                for (root, expected) in [
+                    (runtime.path(), runtime_overlap),
+                    (durable.path(), durable_overlap),
+                ] {
+                    let error = invoke(
+                        &writable,
+                        &[config, state, ("--worktree-root", root)],
+                        Some("selected"),
+                    )
+                    .expect_err("ineligible placement with selected runtime");
+                    assert!(format!("{error:#}").contains(expected), "{error:#}");
+                }
+                let options = &[config, state, ("--worktree-root", other_runtime.path())];
+                invoke(&writable, options, Some("selected"))?;
+                let error =
+                    invoke(&writable, options, Some("unknown")).expect_err("unknown runtime root");
+                assert!(
+                    format!("{error:#}").contains("supervisor runtime root is not declared"),
+                    "{error:#}"
+                );
+                Ok(())
+            })?;
+            assert_eq!(
+                before,
+                (
+                    admission_inventory(&base)?,
+                    admission_inventory(runtime.path())?
+                )
+            );
+        }
 
         crate::repository_state::establish_supervisor_state(&repo, Some(&recorded))?;
         let before = admission_inventory(&base)?;
         with_test_repository_state_selection(legacy, || -> Result<()> {
             // The default still selects in-repo state. The recorded config's
             // worktree root must be checked without an explicit config or state selector.
-            let error = invoke(&writable, &[])
+            let error = invoke(&writable, &[], None)
                 .expect_err("recorded worktree root overlaps external control state");
             assert!(format!("{error:#}").contains(overlap), "{error:#}");
-            invoke(&writable, &[("--worktree-root", placed.path())])
+            invoke(&writable, &[("--worktree-root", placed.path())], None)
         })?;
         assert_eq!(before, admission_inventory(&base)?);
         Ok(())
@@ -2467,6 +2582,44 @@ fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
     Err(error)
 }
 
+fn inspect_supervisor_plan_worktree_separation(
+    selection: &RepositoryStateSelection,
+    runtime_id: Option<&str>,
+    worktree_root: &crate::safe_state::SafeRoot,
+) -> Result<()> {
+    if let Some(runtime_id) = runtime_id {
+        let roots =
+            crate::repository_state::inspect_supervisor_runtime_selection(selection, runtime_id)?
+                .context("external runtime selection disappeared")?;
+        return roots.verify_worktree_separation(worktree_root);
+    }
+
+    // An offline plan can omit the runtime ID and run before runtime directories
+    // are provisioned. Compare the paths declared by the admitted config.
+    let config_path = selection.config_path();
+    let binding = machine_global_config_content_binding(config_path)?;
+    selection.revalidate()?;
+    let bytes =
+        BoundedRegularReader::read_tree_no_follow(config_path, MAX_MACHINE_GLOBAL_CONFIG_BYTES)?;
+    if binding.0 != crate::artifacts::state_auth::sha256_hex(&bytes)
+        || binding != machine_global_config_content_binding(config_path)?
+    {
+        bail!("repository-state configuration authority changed");
+    }
+    let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+    if config
+        .roots
+        .iter()
+        .any(|root| crate::planning::paths_overlap(worktree_root.path(), &root.path))
+    {
+        bail!("external supervisor worktree root overlaps the declared invocation runtime");
+    }
+    if crate::planning::paths_overlap(worktree_root.path(), &config.state_root) {
+        bail!("external supervisor worktree root overlaps machine-global durable state");
+    }
+    Ok(())
+}
+
 fn run_supervise_command(
     command: SuperviseSubcommand,
     state_dir: Option<&Path>,
@@ -2511,6 +2664,7 @@ fn run_supervise_command(
                 repo,
                 objective_profile,
                 machine_global_config: _machine_global_config,
+                machine_global_runtime_root_id,
                 worktree_root,
                 json,
             } = args;
@@ -2547,13 +2701,23 @@ fn run_supervise_command(
                     plan_selection,
                     worktree_root.as_deref(),
                 )?;
-                if plan_selection.is_some_and(|selection| selection.root().is_some()) {
+                if let Some(selection) =
+                    plan_selection.filter(|selection| selection.root().is_some())
+                {
+                    let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
                     crate::repository_state::inspect_supervisor_plan_selection(
                         &repository,
-                        plan_selection,
-                        supervise::supervisor_plan_has_writable_roles(&checked_plan),
+                        Some(selection),
+                        writable,
                         worktree_root.as_ref(),
                     )?;
+                    if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
+                        inspect_supervisor_plan_worktree_separation(
+                            selection,
+                            machine_global_runtime_root_id.as_deref(),
+                            worktree_root,
+                        )?;
+                    }
                 }
                 Ok(())
             };
@@ -3236,9 +3400,12 @@ struct PlanSuperviseArgs {
     /// Named objective profile requested in the emitted supervisor plan.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Reviewed machine-global config for worktree placement preflight, without a runtime root ID.
+    /// Reviewed machine-global config for worktree placement preflight.
     #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
+    /// Check the selected invocation runtime root. Omit to check all configured roots.
+    #[arg(long, env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID")]
+    machine_global_runtime_root_id: Option<String>,
     /// Existing canonical directory for managed child worktrees.
     #[arg(long, value_name = "DIR")]
     worktree_root: Option<PathBuf>,
