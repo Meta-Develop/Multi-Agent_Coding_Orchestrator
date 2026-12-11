@@ -1346,7 +1346,19 @@ impl ProcessTree {
         label: &str,
         context: &str,
     ) -> TreeCleanup {
-        drop(self.active_session_monitor.take());
+        let monitor = self.active_session_monitor.take();
+        if let Some(monitor) = &monitor {
+            monitor.request_stop();
+            #[cfg(target_os = "linux")]
+            if let ProcessTreeBackend::Systemd(unit) = &self.backend {
+                if let Some(tree) = &unit.active_session_tree {
+                    // Terminate before joining a monitor that may still be collecting its hook.
+                    // Backend cleanup retries termination as needed and proves the tree empty.
+                    let _ = tree.kill();
+                }
+            }
+        }
+        drop(monitor);
         let mut cleanup = cleanup_process_tree_backend(
             &mut self.backend,
             self.side_effects,

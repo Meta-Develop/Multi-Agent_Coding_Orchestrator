@@ -670,6 +670,7 @@ fn sanitized_git_output_once(
                 ))
         }
         SupervisorExecutionRuntime::NonpublishableSimulation => process_spec
+            .with_active_session_low_load()
             .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
     })?;
     if output.timed_out

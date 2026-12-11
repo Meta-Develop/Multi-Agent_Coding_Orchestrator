@@ -2287,7 +2287,9 @@ fn run_bounded_git_records<const N: usize>(
             .with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
                 side_effects,
             )),
-        BoundedGitIsolation::Trusted => spec.with_containment(ContainmentPolicy::TrustedBestEffort),
+        BoundedGitIsolation::Trusted => spec
+            .with_active_session_low_load()
+            .with_containment(ContainmentPolicy::TrustedBestEffort),
     };
     ensure_worktree_status_deadline(deadline, "before bounded Git launch")?;
     context.repository_binding.verify_status_generation()?;

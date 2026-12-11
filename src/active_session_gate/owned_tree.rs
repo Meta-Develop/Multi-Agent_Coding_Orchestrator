@@ -105,6 +105,7 @@ impl ActiveSessionAdmission {
     ) -> Result<T, ProcessRunError> {
         let phase = "active-session start gate";
         loop {
+            self.wait(cancellation, label, command, deadlines)?;
             let setup_deadline = deadlines.setup();
             let attempt = worker
                 .try_release(|| {
@@ -119,7 +120,6 @@ impl ActiveSessionAdmission {
             if let Some(result) = attempt {
                 return result;
             }
-            self.wait(cancellation, label, command, deadlines)?;
         }
     }
 
@@ -137,28 +137,30 @@ impl ActiveSessionAdmission {
             ensure_not_cancelled(cancellation, label, command, phase)?;
             fixed.ensure_budget(label, command, phase)
         };
+        let fixed = deadlines.fixed;
+        let interrupted = || cancellation.is_cancelled() || fixed.expired_at(Instant::now());
         let mut held_at = None;
         loop {
             check_budget(deadlines.fixed)?;
             let ready = match self {
                 Self::Supervised(coordinator) => coordinator
-                    .refresh(true)
-                    .and_then(|_| coordinator.permits_dispatch())
-                    .map_err(|source| {
-                        process_ownership_error(label.to_owned(), command.to_owned(), source)
-                    })?,
+                    .refresh_interruptible(true, &interrupted)
+                    .and_then(|_| coordinator.permits_dispatch()),
                 Self::Standalone { gate, receipt } => {
-                    let observation = gate.check();
-                    check_budget(deadlines.fixed)?;
-                    if observation.permitted && held_at.is_some() {
-                        receipt.observe_clear(observation);
-                    } else if !observation.permitted && held_at.is_none() {
-                        receipt.observe_hold(observation, true);
-                    }
-                    observation.permitted
+                    gate.check_interruptible(&interrupted).map(|observation| {
+                        if observation.permitted && held_at.is_some() {
+                            receipt.observe_clear(observation);
+                        } else if !observation.permitted && held_at.is_none() {
+                            receipt.observe_hold(observation, true);
+                        }
+                        observation.permitted
+                    })
                 }
             };
             check_budget(deadlines.fixed)?;
+            let ready = ready.map_err(|source| {
+                process_ownership_error(label.to_owned(), command.to_owned(), source)
+            })?;
             if ready {
                 return deadlines.extend_for_hold(
                     held_at.map_or(Duration::ZERO, |at: Instant| at.elapsed()),
@@ -220,6 +222,13 @@ pub(super) struct ActiveSessionMonitor {
 }
 
 impl ActiveSessionMonitor {
+    pub(super) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = &self.thread {
+            thread.thread().unpark();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn start(
         admission: ActiveSessionAdmission,
@@ -290,9 +299,8 @@ impl ActiveSessionMonitor {
 
 impl Drop for ActiveSessionMonitor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.request_stop();
         if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -342,13 +350,15 @@ impl MonitorContext<'_> {
     }
 
     fn freeze(&self) -> io::Result<()> {
-        self.clock.state().held_at = Some(Instant::now());
-        self.owned.set_frozen(true, self.interrupted)?;
+        self.clock.state().held_at.get_or_insert_with(Instant::now);
+        self.owned.request_frozen(true, self.interrupted)?;
+        self.owned.confirm_frozen(true, self.interrupted)?;
         self.owned.verify_held()
     }
 
     fn thaw(&self) -> io::Result<()> {
-        self.owned.set_frozen(false, self.interrupted)
+        self.owned.request_frozen(false, self.interrupted)?;
+        self.owned.confirm_frozen(false, self.interrupted)
     }
 }
 
@@ -370,8 +380,17 @@ fn monitor_supervised(
             }
             WorkerDirective::Hold => context.owned.verify_held()?,
             WorkerDirective::Resume => {
-                if worker.try_resume(|| context.thaw())? {
+                let interrupted = || {
+                    (context.interrupted)()
+                        || matches!(worker.directive(), Ok(WorkerDirective::Stop))
+                };
+                if worker.try_resume(
+                    || context.owned.request_frozen(false, context.interrupted),
+                    || context.owned.confirm_frozen(false, &interrupted),
+                )? {
                     context.clock.finish_hold();
+                } else if matches!(worker.directive()?, WorkerDirective::Stop) {
+                    continue;
                 }
             }
         }
@@ -392,7 +411,7 @@ fn monitor_standalone(
         if !context.live()? {
             return Ok(());
         }
-        let observation = gate.check();
+        let observation = gate.check_interruptible(context.interrupted)?;
         if !context.live()? {
             return Ok(());
         }
@@ -783,7 +802,7 @@ printf '%s\n' 1
             Ok(())
         }
 
-        pub(super) fn set_frozen(
+        pub(super) fn request_frozen(
             &self,
             freeze: bool,
             interrupted: &dyn Fn() -> bool,
@@ -792,7 +811,7 @@ printf '%s\n' 1
             self.verify_owner_death()?;
             if !self
                 .events()?
-                .is_some_and(|events| events.populated && events.frozen != freeze)
+                .is_some_and(|events| events.populated && (freeze || events.frozen))
             {
                 return Err(refusal(
                     "active-session cgroup state changed before the transition",
@@ -803,7 +822,14 @@ printf '%s\n' 1
             if interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            control.write_all(if freeze { b"1\n" } else { b"0\n" })?;
+            control.write_all(if freeze { b"1\n" } else { b"0\n" })
+        }
+
+        pub(super) fn confirm_frozen(
+            &self,
+            freeze: bool,
+            interrupted: &dyn Fn() -> bool,
+        ) -> io::Result<()> {
             let deadline = Instant::now() + super::super::SYSTEMD_OPERATION_GRACE;
             loop {
                 if interrupted() {

@@ -34,7 +34,6 @@ const MAX_POLL: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(any(unix, windows))]
 const MAX_HOOK_OUTPUT: usize = 64 * 1024;
-#[cfg(any(unix, windows))]
 const HOOK_POLL: Duration = Duration::from_millis(5);
 #[cfg(any(unix, windows))]
 const CLEANUP_GRACE: Duration = Duration::from_millis(250);
@@ -88,6 +87,15 @@ impl ActiveSessionGateConfig {
 /// snapshot cannot establish that a protected session is absent.
 pub trait ProcessTableProvider: Send + Sync {
     fn process_basenames(&self) -> io::Result<Vec<String>>;
+
+    /// Report an error when an incomplete name could match a protected pattern.
+    fn process_basenames_for_patterns(
+        &self,
+        _basenames: &[String],
+        _interrupted: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<String>> {
+        self.process_basenames()
+    }
 }
 
 /// Read only process names. This does not read command lines, environments,
@@ -97,7 +105,15 @@ pub struct SystemProcessTable;
 
 impl ProcessTableProvider for SystemProcessTable {
     fn process_basenames(&self) -> io::Result<Vec<String>> {
-        system_process_basenames()
+        system_process_basenames(&[], &|| false)
+    }
+
+    fn process_basenames_for_patterns(
+        &self,
+        basenames: &[String],
+        interrupted: &dyn Fn() -> bool,
+    ) -> io::Result<Vec<String>> {
+        system_process_basenames(basenames, interrupted)
     }
 }
 
@@ -176,17 +192,29 @@ impl ActiveSessionGate {
 
     /// Observe the configured source anew. Any failure closes admission.
     pub fn check(&self) -> GateObservation {
+        self.check_interruptible(&|| false)
+            .unwrap_or(GateObservation::FAILED)
+    }
+
+    pub(crate) fn check_interruptible(
+        &self,
+        interrupted: &dyn Fn() -> bool,
+    ) -> io::Result<GateObservation> {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let Some(config) = &self.config else {
-            return GateObservation::FAILED;
+            return Ok(GateObservation::FAILED);
         };
-        match &config.detector {
-            DetectorConfig::Hook { argv } => check_hook(argv, config.hook_timeout)
+        let observation = match &config.detector {
+            DetectorConfig::Hook { argv } => check_hook(argv, config.hook_timeout, interrupted)
                 .map(|(exit_code, output)| inspect_hook_output(exit_code, &output))
                 .unwrap_or(GateObservation::FAILED),
             DetectorConfig::ProcessPatterns { basenames } => {
-                let Ok(processes) = self.process_table.process_basenames() else {
-                    return GateObservation::FAILED;
-                };
+                let processes = self
+                    .process_table
+                    .process_basenames_for_patterns(basenames, interrupted)
+                    .unwrap_or_default();
                 let mut all_named = !processes.is_empty();
                 let mut match_count = 0;
                 for name in processes {
@@ -199,7 +227,11 @@ impl ActiveSessionGate {
                     match_count,
                 }
             }
+        };
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
+        Ok(observation)
     }
 }
 
@@ -328,19 +360,26 @@ fn inspect_hook_output(exit_code: i32, bytes: &[u8]) -> GateObservation {
     }
 }
 
-fn check_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> {
+fn check_hook(
+    argv: &[OsString],
+    timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
+) -> io::Result<(i32, Vec<u8>)> {
     use std::{sync::TryLockError, thread, time::Instant};
 
     static HOOK_EXECUTION: Mutex<()> = Mutex::new(());
     let deadline = Instant::now() + timeout;
     loop {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         match HOOK_EXECUTION.try_lock() {
-            Ok(_guard) => return run_hook(argv, remaining),
-            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5).min(remaining)),
+            Ok(_guard) => return run_hook(argv, remaining, interrupted),
+            Err(TryLockError::WouldBlock) => thread::sleep(HOOK_POLL.min(remaining)),
             Err(TryLockError::Poisoned(_)) => {
                 return Err(io::Error::other("active-session hook unavailable"))
             }
@@ -430,11 +469,17 @@ pub fn record_event(
 }
 
 #[cfg(target_os = "linux")]
-fn system_process_basenames() -> io::Result<Vec<String>> {
+fn system_process_basenames(
+    basenames: &[String],
+    interrupted: &dyn Fn() -> bool,
+) -> io::Result<Vec<String>> {
     use std::fs;
 
     let mut names = Vec::new();
     for entry in fs::read_dir("/proc")? {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let entry = entry?;
         if !entry
             .file_name()
@@ -458,20 +503,41 @@ fn system_process_basenames() -> io::Result<Vec<String>> {
         } else {
             None
         };
-        names.push(
-            image
-                .as_deref()
-                .and_then(Path::file_name)
-                .and_then(|s| s.to_str())
-                .unwrap_or(name)
-                .to_owned(),
-        );
+        let image = image
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str());
+        names.push(linux_process_basename(name, image, basenames)?.to_owned());
     }
     Ok(names)
 }
 
+#[cfg(target_os = "linux")]
+fn linux_process_basename<'a>(
+    comm: &'a str,
+    image: Option<&'a str>,
+    basenames: &[String],
+) -> io::Result<&'a str> {
+    if let Some(image) = image {
+        // /proc appends this marker when an executable was removed after launch.
+        return Ok(image.strip_suffix(" (deleted)").unwrap_or(image));
+    }
+    if comm.len() == 15 {
+        let prefix = normalize_basename(comm);
+        if basenames.iter().any(|name| name.starts_with(&prefix)) {
+            return Err(io::Error::other(
+                "protected process basename could not be verified",
+            ));
+        }
+    }
+    Ok(comm)
+}
+
 #[cfg(windows)]
-fn system_process_basenames() -> io::Result<Vec<String>> {
+fn system_process_basenames(
+    _basenames: &[String],
+    interrupted: &dyn Fn() -> bool,
+) -> io::Result<Vec<String>> {
     use std::{
         mem::size_of,
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -499,6 +565,9 @@ fn system_process_basenames() -> io::Result<Vec<String>> {
     // SAFETY: each enumeration call receives a live snapshot and writable entry.
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !matches!(entry.th32ProcessID, 0 | 4) {
             let end = entry
                 .szExeFile
@@ -521,7 +590,10 @@ fn system_process_basenames() -> io::Result<Vec<String>> {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn system_process_basenames() -> io::Result<Vec<String>> {
+fn system_process_basenames(
+    _basenames: &[String],
+    _interrupted: &dyn Fn() -> bool,
+) -> io::Result<Vec<String>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -556,7 +628,11 @@ fn read_hook_chunk(
 }
 
 #[cfg(unix)]
-fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> {
+fn run_hook(
+    argv: &[OsString],
+    timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
+) -> io::Result<(i32, Vec<u8>)> {
     use std::{
         mem::MaybeUninit,
         os::{fd::AsRawFd, unix::process::CommandExt},
@@ -591,7 +667,23 @@ fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> 
                 }
                 thread::sleep(HOOK_POLL);
             }
-            Ok(())
+            // Signal zero is a presence check. A recycled ID can only delay
+            // acceptance, and is never sent a terminating signal after reap.
+            loop {
+                // SAFETY: signal zero changes no process state.
+                if unsafe { libc::kill(-(self.child.id() as libc::pid_t), 0) } != 0 {
+                    let error = io::Error::last_os_error();
+                    return if error.raw_os_error() == Some(libc::ESRCH) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    };
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                thread::sleep(HOOK_POLL);
+            }
         }
     }
 
@@ -653,6 +745,9 @@ fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> 
             Ok(())
         });
     }
+    if interrupted() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut child = HookChild {
         child: command.spawn()?,
         cleaned: false,
@@ -670,6 +765,9 @@ fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> 
     }
     let mut output = Vec::new();
     while Instant::now() < deadline {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let length = output.len();
         let closed = read_hook_chunk(&mut stdout, &mut output, MAX_HOOK_OUTPUT)?;
         if let Some(code) = hook_exit(&child.child)? {
@@ -686,13 +784,17 @@ fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> 
 }
 
 #[cfg(not(any(unix, windows)))]
-fn run_hook(_: &[OsString], _: Duration) -> io::Result<(i32, Vec<u8>)> {
+fn run_hook(_: &[OsString], _: Duration, _: &dyn Fn() -> bool) -> io::Result<(i32, Vec<u8>)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
-fn run_hook(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> {
-    windows_hook::run(argv, timeout)
+fn run_hook(
+    argv: &[OsString],
+    timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
+) -> io::Result<(i32, Vec<u8>)> {
+    windows_hook::run(argv, timeout, interrupted)
 }
 
 #[cfg(windows)]
@@ -931,7 +1033,11 @@ mod windows_hook {
         Ok(())
     }
 
-    pub(super) fn run(argv: &[OsString], timeout: Duration) -> io::Result<(i32, Vec<u8>)> {
+    pub(super) fn run(
+        argv: &[OsString],
+        timeout: Duration,
+        interrupted: &dyn Fn() -> bool,
+    ) -> io::Result<(i32, Vec<u8>)> {
         let deadline = Instant::now() + timeout;
         let executable = resolve_executable(&argv[0])?;
         let mut command = Vec::new();
@@ -966,6 +1072,9 @@ mod windows_hook {
         startup.StartupInfo.hStdOutput = inherited_out.as_raw_handle();
         startup.StartupInfo.hStdError = inherited_null.as_raw_handle();
         let mut launch = PROCESS_INFORMATION::default();
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         // SAFETY: all pointers and listed handles remain live through the call.
         // The job attribute attaches the child atomically before execution.
         let created = unsafe {
@@ -991,7 +1100,7 @@ mod windows_hook {
         // SAFETY: the successful launch returned two new owned handles.
         let process = unsafe { OwnedHandle::from_raw_handle(launch.hProcess) };
         drop(unsafe { OwnedHandle::from_raw_handle(launch.hThread) });
-        let result = read_output(&process, &mut stdout, deadline);
+        let result = read_output(&process, &mut stdout, deadline, interrupted);
         // On all paths, closing this private handle also kills the entire job.
         terminate_and_drain(&job)?;
         result
@@ -1001,9 +1110,13 @@ mod windows_hook {
         process: &OwnedHandle,
         stdout: &mut io::PipeReader,
         deadline: Instant,
+        interrupted: &dyn Fn() -> bool,
     ) -> io::Result<(i32, Vec<u8>)> {
         let mut output = Vec::new();
         while Instant::now() < deadline {
+            if interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let mut available = 0;
             // SAFETY: stdout owns a pipe; the only output pointer is valid.
             let peeked = unsafe {
@@ -1243,7 +1356,11 @@ mod tests {
         use std::time::Instant;
 
         let fixture = |script: &str, timeout| {
-            run_hook(&["/bin/sh".into(), "-c".into(), script.into()], timeout)
+            run_hook(
+                &["/bin/sh".into(), "-c".into(), script.into()],
+                timeout,
+                &|| false,
+            )
         };
         let (code, data) = fixture(
             r#"printf '%s\n' '{"schema_version":1,"state":"idle","matches":[]}'"#,
@@ -1265,6 +1382,40 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_long_process_name_only_blocks_a_possible_match() {
+        let patterns = ["protected-fixture".to_owned()];
+        let prefix = "protected-fixtu";
+        assert!(linux_process_basename(prefix, None, &patterns).is_err());
+        assert_eq!(
+            linux_process_basename(prefix, Some("protected-fixture (deleted)"), &patterns).unwrap(),
+            "protected-fixture"
+        );
+        assert_eq!(
+            linux_process_basename("ordinary-fixtur", None, &patterns).unwrap(),
+            "ordinary-fixtur"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_hook_can_be_interrupted() {
+        let checks = std::cell::Cell::new(0);
+        let interrupted = || {
+            let previous = checks.get();
+            checks.set(previous + 1);
+            previous >= 2
+        };
+        let error = run_hook(
+            &["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+            Duration::from_secs(30),
+            &interrupted,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

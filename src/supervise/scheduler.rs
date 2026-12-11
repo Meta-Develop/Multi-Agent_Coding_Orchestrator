@@ -10585,15 +10585,18 @@ mod selection_policy_tests {
                             assert_eq!(second.directive().unwrap(), WorkerDirective::Stop);
                             first.acknowledge_stopped().unwrap();
                             assert!(first
-                                .try_resume(|| Err(std::io::Error::other("fixture thaw failure")))
+                                .try_resume(
+                                    || Err(std::io::Error::other("fixture thaw failure")),
+                                    || panic!("failed request cannot confirm thaw"),
+                                )
                                 .is_err());
                             assert!(!coordinator.permits_dispatch().unwrap());
-                            assert!(first.try_resume(|| Ok(())).unwrap());
+                            assert!(first.try_resume(|| Ok(()), || Ok(())).unwrap());
                         }
                         1 => {
                             let (_, first, second) = in_flight.take().unwrap();
                             second.acknowledge_stopped().unwrap();
-                            assert!(second.try_resume(|| Ok(())).unwrap());
+                            assert!(second.try_resume(|| Ok(()), || Ok(())).unwrap());
                             first.finish().unwrap();
                             second.finish().unwrap();
                         }

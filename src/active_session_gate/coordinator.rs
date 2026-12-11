@@ -4,13 +4,13 @@ use std::{
     io,
     marker::PhantomData,
     rc::Rc,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, SystemTime},
 };
 
 use serde::Serialize;
 
-use super::{ActiveSessionGate, GateObservation};
+use super::{ActiveSessionGate, GateObservation, HOOK_POLL};
 
 thread_local! {
     static WORKER_COORDINATOR: RefCell<Option<Arc<ActiveSessionCoordinator>>> =
@@ -68,6 +68,7 @@ enum WorkerState {
     Running,
     StopRequired,
     Stopped,
+    Resuming,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -81,7 +82,7 @@ pub(crate) enum WorkerDirective {
 #[derive(Default)]
 struct State {
     observation: Option<GateObservation>,
-    refresh_in_progress: bool,
+    observation_current: bool,
     spawn_held_recorded: bool,
     workers: BTreeMap<u64, WorkerState>,
     next_worker: u64,
@@ -91,7 +92,7 @@ struct State {
 
 impl State {
     fn is_clear(&self) -> bool {
-        !self.refresh_in_progress
+        self.observation_current
             && self
                 .observation
                 .is_some_and(|observation| observation.permitted)
@@ -99,10 +100,12 @@ impl State {
 
     fn permits_dispatch(&self) -> bool {
         self.is_clear()
-            && !self
-                .workers
-                .values()
-                .any(|state| matches!(state, WorkerState::StopRequired | WorkerState::Stopped))
+            && !self.workers.values().any(|state| {
+                matches!(
+                    state,
+                    WorkerState::StopRequired | WorkerState::Stopped | WorkerState::Resuming
+                )
+            })
     }
 
     fn event(&mut self, kind: ActiveSessionEventKind, worker_count: usize) -> io::Result<()> {
@@ -185,21 +188,42 @@ impl ActiveSessionCoordinator {
     /// Publish fresh evidence. An idle observation permits a verified thaw
     /// but leaves dispatch closed until all stop/resume obligations resolve.
     pub(crate) fn refresh(&self, has_pending_dispatch: bool) -> io::Result<GateObservation> {
+        self.refresh_interruptible(has_pending_dispatch, &|| false)
+    }
+
+    pub(crate) fn refresh_interruptible(
+        &self,
+        has_pending_dispatch: bool,
+        interrupted: &dyn Fn() -> bool,
+    ) -> io::Result<GateObservation> {
         // Serialize observation through publication while keeping the state
         // readable during detection so workers can act on published stops.
-        let _refresh = self
-            .refresh_lock
-            .lock()
-            .map_err(|_| io::Error::other("active-session detector refresh unavailable"))?;
-        self.operational_state()?.refresh_in_progress = true;
-        let observation = self.detector.check();
+        let _refresh = loop {
+            if interrupted() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match self.refresh_lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(HOOK_POLL),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(io::Error::other(
+                        "active-session detector refresh unavailable",
+                    ));
+                }
+            }
+        };
+        self.operational_state()?.observation_current = false;
+        let observation = self.detector.check_interruptible(interrupted)?;
         let mut state = self.operational_state()?;
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let was_blocked = state.observation.is_some_and(|old| !old.permitted);
         state.observation = Some(observation);
-        state.refresh_in_progress = false;
+        state.observation_current = true;
         if !observation.permitted {
             for worker in state.workers.values_mut() {
-                if *worker == WorkerState::Running {
+                if matches!(*worker, WorkerState::Running | WorkerState::Resuming) {
                     *worker = WorkerState::StopRequired;
                 }
             }
@@ -281,7 +305,7 @@ impl ActiveSessionWorker {
     pub(crate) fn directive(&self) -> io::Result<WorkerDirective> {
         let state = self.coordinator.operational_state()?;
         Ok(match state.workers.get(&self.id) {
-            Some(WorkerState::Running) => WorkerDirective::Run,
+            Some(WorkerState::Running | WorkerState::Resuming) => WorkerDirective::Run,
             Some(WorkerState::StopRequired) => WorkerDirective::Stop,
             Some(WorkerState::Stopped) if state.is_clear() => WorkerDirective::Resume,
             Some(WorkerState::Stopped) => WorkerDirective::Hold,
@@ -305,15 +329,31 @@ impl ActiveSessionWorker {
         state.event(ActiveSessionEventKind::WorkersPaused, 1)
     }
 
-    /// Recheck the shared clear state, verify tree identity and thaw under the
-    /// same lock that publishes observations. The bounded callback must not
-    /// call the coordinator. A failed thaw leaves the obligation outstanding.
-    pub(crate) fn try_resume(&self, thaw: impl FnOnce() -> io::Result<()>) -> io::Result<bool> {
+    /// Authorize and request thaw under the publication lock. Confirm outside
+    /// it so a pending stop remains observable while the kernel settles.
+    pub(crate) fn try_resume(
+        &self,
+        request: impl FnOnce() -> io::Result<()>,
+        confirm: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<bool> {
         let mut state = self.coordinator.operational_state()?;
         if state.workers.get(&self.id) != Some(&WorkerState::Stopped) || !state.is_clear() {
             return Ok(false);
         }
-        thaw()?;
+        request()?;
+        state.workers.insert(self.id, WorkerState::Resuming);
+        drop(state);
+
+        let confirmed = confirm();
+        let mut state = self.coordinator.operational_state()?;
+        if state.workers.get(&self.id) == Some(&WorkerState::StopRequired) {
+            return match confirmed {
+                Ok(()) => Ok(false),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
+        confirmed?;
         state.workers.insert(self.id, WorkerState::Running);
         state.event(ActiveSessionEventKind::WorkersResumed, 1)?;
         state.reset_held_dispatch();
@@ -414,11 +454,24 @@ mod tests {
         thread::scope(|scope| {
             let refresh = scope.spawn(|| coordinator.refresh(true));
             started.recv_timeout(SYNC_TIMEOUT).unwrap();
+            let polls = std::cell::Cell::new(0);
+            let cancelled = || {
+                let previous = polls.get();
+                polls.set(previous + 1);
+                previous > 0
+            };
+            assert_eq!(
+                coordinator
+                    .refresh_interruptible(false, &cancelled)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Interrupted
+            );
             assert_eq!(stopping.directive().unwrap(), WorkerDirective::Stop);
             stopping.acknowledge_stopped().unwrap();
             assert_eq!(stopped.directive().unwrap(), WorkerDirective::Hold);
             assert!(!stopped
-                .try_resume(|| panic!("stale clear thawed a worker"))
+                .try_resume(|| panic!("stale clear thawed a worker"), || Ok(()))
                 .unwrap());
 
             // Remove the stop obligations to isolate the refresh admission gate.
@@ -435,5 +488,57 @@ mod tests {
         assert_eq!(waiting.try_release(|| ()).unwrap(), Some(()));
         waiting.finish().unwrap();
         coordinator.verify_finished().unwrap();
+    }
+
+    #[test]
+    fn thaw_confirmation_does_not_block_another_workers_stop() {
+        let (entered, _) = mpsc::channel();
+        let (_, publish) = mpsc::channel();
+        let config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+            basenames: vec!["protected-fixture".into()],
+        });
+        let detector = ActiveSessionGate::with_process_table(
+            config,
+            BlockingProcessTable {
+                checks: AtomicUsize::new(0),
+                entered,
+                publish: Mutex::new(publish),
+            },
+        )
+        .unwrap();
+        let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+        assert!(coordinator.refresh(false).unwrap().permitted);
+        let stopping = coordinator.register_worker().unwrap();
+        let resuming = coordinator.register_worker().unwrap();
+        assert_eq!(stopping.try_release(|| ()).unwrap(), Some(()));
+        assert_eq!(resuming.try_release(|| ()).unwrap(), Some(()));
+        assert!(!coordinator.refresh(false).unwrap().permitted);
+        resuming.acknowledge_stopped().unwrap();
+        assert!(coordinator.refresh(false).unwrap().permitted);
+
+        let (confirming, started) = mpsc::channel();
+        let (allow_confirmation, confirm) = mpsc::channel();
+        thread::scope(|scope| {
+            let resuming = &resuming;
+            let thaw = scope.spawn(move || {
+                resuming.try_resume(
+                    || Ok(()),
+                    || {
+                        confirming.send(()).unwrap();
+                        confirm.recv_timeout(SYNC_TIMEOUT).unwrap();
+                        Ok(())
+                    },
+                )
+            });
+            started.recv_timeout(SYNC_TIMEOUT).unwrap();
+            assert_eq!(stopping.directive().unwrap(), WorkerDirective::Stop);
+            stopping.acknowledge_stopped().unwrap();
+            stopping.finish().unwrap();
+            assert!(!coordinator.permits_dispatch().unwrap());
+            allow_confirmation.send(()).unwrap();
+            assert!(thaw.join().unwrap().unwrap());
+        });
+        assert!(coordinator.permits_dispatch().unwrap());
+        resuming.finish().unwrap();
     }
 }
