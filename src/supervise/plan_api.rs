@@ -2455,7 +2455,7 @@ mod task_routing_lowering_tests {
                 .flat_map(|assignment| &assignment.worker_assignments)
                 .collect::<Vec<_>>();
             assert_eq!(workers.len(), expected_workers.len());
-            for (worker, expected) in workers.into_iter().zip(expected_workers) {
+            for (worker, expected) in workers.into_iter().zip(&expected_workers) {
                 assert_eq!(worker.id, expected.id);
                 assert_eq!(worker.assigned_paths, expected.assigned_paths);
                 assert_eq!(

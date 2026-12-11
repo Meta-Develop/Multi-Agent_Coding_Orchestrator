@@ -3111,7 +3111,7 @@ fn autopilot_run_binds_the_nested_plan_before_supervisor_dispatch_admission() ->
             config: temp.path().join("must-not-open.json"),
             root_id: "runtime".to_string(),
             owner: "mars-autopilot".to_string(),
-            correction_correlation_id: run_id.to_string(),
+            correction_correlation_id: run_id.as_str().to_string(),
         }),
     )?;
     assert_eq!(report.status, AutopilotRunStatus::Refused);
