@@ -360,6 +360,20 @@ fn inspect_hook_output(exit_code: i32, bytes: &[u8]) -> GateObservation {
     }
 }
 
+struct HookExecution {
+    #[cfg(unix)]
+    unverified_child: Option<std::process::Child>,
+}
+
+impl HookExecution {
+    const fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            unverified_child: None,
+        }
+    }
+}
+
 fn check_hook(
     argv: &[OsString],
     timeout: Duration,
@@ -367,7 +381,7 @@ fn check_hook(
 ) -> io::Result<(i32, Vec<u8>)> {
     use std::{sync::TryLockError, thread, time::Instant};
 
-    static HOOK_EXECUTION: Mutex<()> = Mutex::new(());
+    static HOOK_EXECUTION: Mutex<HookExecution> = Mutex::new(HookExecution::new());
     let deadline = Instant::now() + timeout;
     loop {
         if interrupted() {
@@ -378,7 +392,7 @@ fn check_hook(
             return Err(io::ErrorKind::TimedOut.into());
         }
         match HOOK_EXECUTION.try_lock() {
-            Ok(_guard) => return run_hook(argv, remaining, interrupted),
+            Ok(mut execution) => return run_hook(argv, remaining, interrupted, &mut execution),
             Err(TryLockError::WouldBlock) => thread::sleep(HOOK_POLL.min(remaining)),
             Err(TryLockError::Poisoned(_)) => {
                 return Err(io::Error::other("active-session hook unavailable"))
@@ -495,14 +509,9 @@ fn system_process_basenames(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        // Linux limits comm to 15 bytes. Prefer the executable basename when
-        // the name may have been truncated and the image is readable.
+        // The kernel's executable link can resolve both truncated and renamed comm values.
         let name = name.strip_suffix('\n').unwrap_or(&name);
-        let image = if name.len() == 15 {
-            fs::read_link(process.join("exe")).ok()
-        } else {
-            None
-        };
+        let image = fs::read_link(process.join("exe")).ok();
         let image = image
             .as_deref()
             .and_then(Path::file_name)
@@ -519,6 +528,9 @@ fn linux_process_basename<'a>(
     basenames: &[String],
 ) -> io::Result<&'a str> {
     if let Some(image) = image {
+        if basenames.contains(&normalize_basename(comm)) {
+            return Ok(comm);
+        }
         // /proc appends this marker when an executable was removed after launch.
         return Ok(image.strip_suffix(" (deleted)").unwrap_or(image));
     }
@@ -632,6 +644,7 @@ fn run_hook(
     argv: &[OsString],
     timeout: Duration,
     interrupted: &dyn Fn() -> bool,
+    execution: &mut HookExecution,
 ) -> io::Result<(i32, Vec<u8>)> {
     use std::{
         mem::MaybeUninit,
@@ -641,57 +654,67 @@ fn run_hook(
         time::Instant,
     };
 
-    struct HookChild {
-        child: Child,
-        cleaned: bool,
+    struct HookChild<'a> {
+        child: Option<Child>,
+        unverified_child: &'a mut Option<Child>,
     }
 
-    impl HookChild {
+    impl HookChild<'_> {
         fn cleanup(&mut self) -> io::Result<()> {
-            self.cleaned = true;
+            let Some(mut child) = self.child.take() else {
+                return Ok(());
+            };
+            let result = Self::terminate_and_verify(&mut child);
+            if result.is_err() {
+                *self.unverified_child = Some(child);
+            }
+            result
+        }
+
+        fn terminate_and_verify(child: &mut Child) -> io::Result<()> {
             // Inspect without reaping. An absent child cannot anchor a group
             // identity and must never be signalled by numeric group ID.
-            hook_exit(&self.child)?;
+            hook_exit(child)?;
             // SAFETY: the child was placed in a fresh process group and has
             // remained unreaped, reserving the group leader's PID.
-            if unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) } != 0 {
+            if unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) } != 0 {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() != Some(libc::ESRCH) {
                     return Err(error);
                 }
             }
             let deadline = Instant::now() + CLEANUP_GRACE;
-            while self.child.try_wait()?.is_none() {
+            while !hook_group_empty(child)? {
                 if Instant::now() >= deadline {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 thread::sleep(HOOK_POLL);
             }
-            // Signal zero is a presence check. A recycled ID can only delay
-            // acceptance, and is never sent a terminating signal after reap.
-            loop {
-                // SAFETY: signal zero changes no process state.
-                if unsafe { libc::kill(-(self.child.id() as libc::pid_t), 0) } != 0 {
-                    let error = io::Error::last_os_error();
-                    return if error.raw_os_error() == Some(libc::ESRCH) {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    };
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                thread::sleep(HOOK_POLL);
-            }
+            Ok(())
         }
     }
 
-    impl Drop for HookChild {
+    impl Drop for HookChild<'_> {
         fn drop(&mut self) {
-            if !self.cleaned {
-                let _ = self.cleanup();
-            }
+            let _ = self.cleanup();
+        }
+    }
+
+    fn hook_group_empty(child: &mut Child) -> io::Result<bool> {
+        if child.try_wait()?.is_none() {
+            return Ok(false);
+        }
+        // Signal zero is a presence check. A recycled group ID can only delay
+        // acceptance and is never sent a terminating signal after leader reap.
+        // SAFETY: signal zero changes no process state.
+        if unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } == 0 {
+            return Ok(false);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(true)
+        } else {
+            Err(error)
         }
     }
 
@@ -728,6 +751,14 @@ fn run_hook(
         }
     }
 
+    if let Some(previous) = &mut execution.unverified_child {
+        if !hook_group_empty(previous)? {
+            return Err(io::Error::other(
+                "previous active-session hook group has not exited",
+            ));
+        }
+        execution.unverified_child = None;
+    }
     let deadline = Instant::now() + timeout;
     let mut command = Command::new(&argv[0]);
     command
@@ -749,11 +780,14 @@ fn run_hook(
         return Err(io::ErrorKind::Interrupted.into());
     }
     let mut child = HookChild {
-        child: command.spawn()?,
-        cleaned: false,
+        child: Some(command.spawn()?),
+        unverified_child: &mut execution.unverified_child,
     };
-    let mut stdout = child
+    let process = child
         .child
+        .as_mut()
+        .ok_or_else(|| io::Error::other("active-session hook child unavailable"))?;
+    let mut stdout = process
         .stdout
         .take()
         .ok_or_else(|| io::Error::other("active-session hook stdout unavailable"))?;
@@ -770,7 +804,7 @@ fn run_hook(
         }
         let length = output.len();
         let closed = read_hook_chunk(&mut stdout, &mut output, MAX_HOOK_OUTPUT)?;
-        if let Some(code) = hook_exit(&child.child)? {
+        if let Some(code) = hook_exit(process)? {
             if code == -1 || closed {
                 child.cleanup()?;
                 return Ok((code, output));
@@ -784,7 +818,12 @@ fn run_hook(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn run_hook(_: &[OsString], _: Duration, _: &dyn Fn() -> bool) -> io::Result<(i32, Vec<u8>)> {
+fn run_hook(
+    _: &[OsString],
+    _: Duration,
+    _: &dyn Fn() -> bool,
+    _: &mut HookExecution,
+) -> io::Result<(i32, Vec<u8>)> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -793,6 +832,7 @@ fn run_hook(
     argv: &[OsString],
     timeout: Duration,
     interrupted: &dyn Fn() -> bool,
+    _execution: &mut HookExecution,
 ) -> io::Result<(i32, Vec<u8>)> {
     windows_hook::run(argv, timeout, interrupted)
 }
@@ -1360,6 +1400,7 @@ mod tests {
                 &["/bin/sh".into(), "-c".into(), script.into()],
                 timeout,
                 &|| false,
+                &mut HookExecution::new(),
             )
         };
         let (code, data) = fixture(
@@ -1395,6 +1436,10 @@ mod tests {
             "protected-fixture"
         );
         assert_eq!(
+            linux_process_basename("renamed", Some("protected-fixture"), &patterns).unwrap(),
+            "protected-fixture"
+        );
+        assert_eq!(
             linux_process_basename("ordinary-fixtur", None, &patterns).unwrap(),
             "ordinary-fixtur"
         );
@@ -1413,6 +1458,7 @@ mod tests {
             &["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
             Duration::from_secs(30),
             &interrupted,
+            &mut HookExecution::new(),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);

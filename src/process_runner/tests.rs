@@ -6953,7 +6953,7 @@ fn active_session_admission_expires_with_a_bound_detector() {
     let detector = ActiveSessionGate::with_process_table(config, ProtectedSession).unwrap();
     let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
     coordinator.refresh(true).unwrap();
-    let _binding = bind_worker_coordinator(Some(coordinator.clone()));
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &ProcessCancellation::new());
     let now = Instant::now();
     let earlier = now + Duration::from_millis(25);
     let later = now + Duration::from_secs(5);
@@ -7013,7 +7013,8 @@ fn active_session_admission_refuses_stale_unix_lease_with_monotonic_budget() {
     });
     let detector = ActiveSessionGate::with_process_table(config, UncalledDetector).unwrap();
     let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
-    let _binding = bind_worker_coordinator(Some(coordinator.clone()));
+    let cancellation = ProcessCancellation::new();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
     let now = Instant::now();
     let cutoff = now + Duration::from_secs(60);
     let directory = tempfile::tempdir().unwrap();
@@ -7032,7 +7033,7 @@ fn active_session_admission_refuses_stale_unix_lease_with_monotonic_budget() {
     let deadlines = ProcessDeadlines::new(&spec, now).unwrap();
     assert_eq!(deadlines.setup(), Some(cutoff));
     assert!(deadlines.fixed.expired_at(now));
-    let result = run_process(spec);
+    let result = run_process(spec.clone());
     assert!(
         matches!(
             result,
@@ -7043,6 +7044,9 @@ fn active_session_admission_refuses_stale_unix_lease_with_monotonic_budget() {
         ),
         "{result:?}"
     );
+    // A default runner call in the assignment must still observe its cancellation.
+    cancellation.cancel();
+    assert!(run_process(spec).unwrap_err().is_cancelled());
     assert!(Instant::now() < cutoff);
     assert!(!marker.exists());
     coordinator.verify_finished().unwrap();

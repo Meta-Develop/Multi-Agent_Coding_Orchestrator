@@ -1452,6 +1452,13 @@ impl SystemdUnit {
         }
     }
 
+    fn revalidate_native_start_entry(&self) -> io::Result<()> {
+        if let Some(entry) = &self.prepared_native_entry {
+            entry.revalidate()?;
+        }
+        Ok(())
+    }
+
     fn signal_start_gate(
         &self,
         gate: &mut File,
@@ -1459,9 +1466,6 @@ impl SystemdUnit {
         cancellation: &ProcessCancellation,
     ) -> io::Result<()> {
         if let Some(tree) = &self.active_session_tree {
-            if let Some(entry) = &self.prepared_native_entry {
-                entry.revalidate()?;
-            }
             tree.verify_release()?;
         }
         if cancellation.is_cancelled() {

@@ -1145,26 +1145,22 @@ impl AttachedProcessTree {
                     match unit.prepare_start_gate_release(child, deadlines.setup(), cancellation) {
                         Ok(mut gate) => {
                             match (_active_session, self.active_session_worker.as_deref()) {
-                                (Some(admission), Some(worker)) => admission.release(
-                                    worker,
-                                    deadlines,
-                                    cancellation,
-                                    label,
-                                    command,
-                                    |deadlines| {
-                                        unit.signal_start_gate(&mut gate, deadlines, cancellation)
-                                    },
-                                ),
                                 (Some(ActiveSessionAdmission::Supervised(_)), None) => {
                                     Ok(Err(io::Error::other(
                                         "active-session worker was not registered before release",
                                     )))
                                 }
-                                (Some(admission), None) => admission
-                                    .wait(cancellation, label, command, deadlines)
-                                    .map(|()| {
+                                (Some(admission), worker) => admission.release(
+                                    worker,
+                                    deadlines,
+                                    cancellation,
+                                    label,
+                                    command,
+                                    || unit.revalidate_native_start_entry(),
+                                    |deadlines| {
                                         unit.signal_start_gate(&mut gate, deadlines, cancellation)
-                                    }),
+                                    },
+                                ),
                                 _ => Ok(unit.signal_start_gate(&mut gate, deadlines, cancellation)),
                             }
                         }

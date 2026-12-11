@@ -11,34 +11,58 @@ use std::{
 use serde::Serialize;
 
 use super::{ActiveSessionGate, GateObservation, HOOK_POLL};
+use crate::process_runner::ProcessCancellation;
+
+struct WorkerContext {
+    coordinator: Arc<ActiveSessionCoordinator>,
+    cancellation: ProcessCancellation,
+}
 
 thread_local! {
-    static WORKER_COORDINATOR: RefCell<Option<Arc<ActiveSessionCoordinator>>> =
+    static WORKER_CONTEXT: RefCell<Option<WorkerContext>> =
         const { RefCell::new(None) };
 }
 
 /// Capture this on the assignment thread before creating runner or monitor
 /// threads. Forward the Arc explicitly across those thread boundaries.
 pub(crate) fn current_worker_coordinator() -> Option<Arc<ActiveSessionCoordinator>> {
-    WORKER_COORDINATOR.with(|slot| slot.borrow().clone())
+    WORKER_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|context| context.coordinator.clone())
+    })
+}
+
+pub(crate) fn current_worker_cancellation() -> Option<ProcessCancellation> {
+    WORKER_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|context| context.cancellation.clone())
+    })
 }
 
 pub(crate) struct WorkerCoordinatorBinding {
-    previous: Option<Arc<ActiveSessionCoordinator>>,
+    previous: Option<WorkerContext>,
     thread_affine: PhantomData<Rc<()>>,
 }
 
 impl Drop for WorkerCoordinatorBinding {
     fn drop(&mut self) {
-        WORKER_COORDINATOR.with(|slot| slot.replace(self.previous.take()));
+        WORKER_CONTEXT.with(|slot| slot.replace(self.previous.take()));
     }
 }
 
 pub(crate) fn bind_worker_coordinator(
     coordinator: Option<Arc<ActiveSessionCoordinator>>,
+    cancellation: &ProcessCancellation,
 ) -> WorkerCoordinatorBinding {
     WorkerCoordinatorBinding {
-        previous: WORKER_COORDINATOR.with(|slot| slot.replace(coordinator)),
+        previous: WORKER_CONTEXT.with(|slot| {
+            slot.replace(coordinator.map(|coordinator| WorkerContext {
+                coordinator,
+                cancellation: cancellation.clone(),
+            }))
+        }),
         thread_affine: PhantomData,
     }
 }
@@ -99,13 +123,16 @@ impl State {
     }
 
     fn permits_dispatch(&self) -> bool {
-        self.is_clear()
-            && !self.workers.values().any(|state| {
-                matches!(
-                    state,
-                    WorkerState::StopRequired | WorkerState::Stopped | WorkerState::Resuming
-                )
-            })
+        self.is_clear() && !self.workers_owe_transition()
+    }
+
+    fn workers_owe_transition(&self) -> bool {
+        self.workers.values().any(|state| {
+            matches!(
+                state,
+                WorkerState::StopRequired | WorkerState::Stopped | WorkerState::Resuming
+            )
+        })
     }
 
     fn event(&mut self, kind: ActiveSessionEventKind, worker_count: usize) -> io::Result<()> {
@@ -131,7 +158,11 @@ impl State {
     }
 
     fn record_held_dispatch(&mut self) -> io::Result<()> {
-        if !self.permits_dispatch() && !self.spawn_held_recorded {
+        let held = self
+            .observation
+            .is_some_and(|observation| !observation.permitted)
+            || self.workers_owe_transition();
+        if held && !self.spawn_held_recorded {
             self.event(
                 ActiveSessionEventKind::SpawnHeld,
                 self.released_worker_count(),
@@ -187,6 +218,7 @@ impl ActiveSessionCoordinator {
 
     /// Publish fresh evidence. An idle observation permits a verified thaw
     /// but leaves dispatch closed until all stop/resume obligations resolve.
+    #[cfg(test)]
     pub(crate) fn refresh(&self, has_pending_dispatch: bool) -> io::Result<GateObservation> {
         self.refresh_interruptible(has_pending_dispatch, &|| false)
     }

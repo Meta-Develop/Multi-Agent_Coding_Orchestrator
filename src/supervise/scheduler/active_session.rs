@@ -60,8 +60,13 @@ impl<'a, 'writer> SchedulerActiveSessionGate<'a, 'writer> {
         self.next_check.saturating_duration_since(Instant::now())
     }
 
-    pub(super) fn observe(&mut self, has_pending_dispatch: bool) -> Result<()> {
-        self.coordinator.refresh(has_pending_dispatch)?;
+    pub(super) fn observe(
+        &mut self,
+        has_pending_dispatch: bool,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.coordinator
+            .refresh_interruptible(has_pending_dispatch, interrupted)?;
         self.next_check = Instant::now() + self.coordinator.poll_interval();
         self.drain_events()
     }
@@ -82,7 +87,7 @@ impl<'a, 'writer> SchedulerActiveSessionGate<'a, 'writer> {
             self.coordinator.submit_spawn_held()?;
             return Ok(false);
         }
-        self.observe(true)?;
+        self.observe(true, &|| cancellation.is_cancelled())?;
         Self::ensure_not_cancelled(cancellation)?;
         self.coordinator.submit_spawn_held()?;
         Ok(self.coordinator.permits_dispatch()?)
@@ -112,6 +117,13 @@ impl<'a, 'writer> SchedulerActiveSessionGate<'a, 'writer> {
         has_pending_dispatch: bool,
         finished: mpsc::Receiver<()>,
     ) -> Result<()> {
+        let completed = std::cell::Cell::new(false);
+        let interrupted = || {
+            let finished =
+                completed.get() || !matches!(finished.try_recv(), Err(mpsc::TryRecvError::Empty));
+            completed.set(finished);
+            finished || cancellation.is_cancelled()
+        };
         loop {
             let timeout = self
                 .time_until_check()
@@ -123,7 +135,11 @@ impl<'a, 'writer> SchedulerActiveSessionGate<'a, 'writer> {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if self.time_until_check().is_zero() {
-                        self.observe(has_pending_dispatch)?;
+                        let result = self.observe(has_pending_dispatch, &interrupted);
+                        if interrupted() {
+                            return Ok(());
+                        }
+                        result?;
                     }
                 }
             }
@@ -137,7 +153,8 @@ pub(super) fn execute_with_serial_active_session_monitor(
     has_pending_dispatch: bool,
     execute: impl FnOnce() -> Result<AssignmentExecutionOutcome>,
 ) -> Result<(AssignmentExecutionOutcome, Result<()>)> {
-    let _worker_gate = bind_worker_coordinator(gate.as_ref().map(|gate| gate.coordinator()));
+    let _worker_gate =
+        bind_worker_coordinator(gate.as_ref().map(|gate| gate.coordinator()), cancellation);
     let Some(gate) = gate else {
         return Ok((execute()?, Ok(())));
     };

@@ -3289,7 +3289,9 @@ impl ProcessRunError {
 }
 
 pub fn run_process(spec: ProcessSpec) -> Result<ProcessOutput, ProcessRunError> {
-    run_process_cancellable(spec, &ProcessCancellation::new())
+    let cancellation =
+        crate::active_session_gate::coordinator::current_worker_cancellation().unwrap_or_default();
+    run_process_cancellable(spec, &cancellation)
 }
 
 pub fn run_process_cancellable(
@@ -4109,7 +4111,7 @@ fn run_process_cancellable_with_interaction(
         let phase = "active-session start gate";
         let binding = admission
             .wait(cancellation, &spec.label, &command_display, &mut deadlines)
-            .and_then(|()| {
+            .and_then(|_| {
                 attached_process_tree
                     .bind_active_session_tree(&mut child, deadlines.setup(), cancellation)
                     .map_err(|source| {

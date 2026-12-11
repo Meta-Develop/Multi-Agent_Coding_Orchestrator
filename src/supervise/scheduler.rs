@@ -2598,7 +2598,9 @@ fn run_concurrent_assignment_schedule(
                     && !cancellation.is_cancelled()
                     && gate.time_until_check().is_zero()
                 {
-                    gate.observe(!stop_scheduling && !pending.is_empty())?;
+                    gate.observe(!stop_scheduling && !pending.is_empty(), &|| {
+                        cancellation.is_cancelled()
+                    })?;
                 }
             }
             poll_concurrent_admission_commit(context, &mut pending_admission, None)?;
@@ -2772,7 +2774,8 @@ fn run_concurrent_assignment_schedule(
                         );
                         let _runtime_binding_guard =
                             super::runtime_executables::install_captured(runtime_binding);
-                        let _worker_gate = bind_worker_coordinator(worker_gate.clone());
+                        let _worker_gate =
+                            bind_worker_coordinator(worker_gate.clone(), &assignment_cancellation);
                         let external_runner =
                             bind_assignment_runner(context.external_runner, worker_gate);
                         let _completion = CompletionSignal {
@@ -3094,7 +3097,7 @@ fn bind_assignment_runner<'a>(
     // Nested batches can invoke the runner on a different thread from the
     // assignment. Bind again at the runner boundary for those invocations.
     move |command, cancellation, review| {
-        let _worker_gate = bind_worker_coordinator(gate.clone());
+        let _worker_gate = bind_worker_coordinator(gate.clone(), cancellation);
         runner(command, cancellation, review)
     }
 }
@@ -10568,8 +10571,11 @@ mod selection_policy_tests {
                     let coordinator = current_worker_coordinator().expect("worker run binding");
                     let first = coordinator.register_worker().unwrap();
                     let second = coordinator.register_worker().unwrap();
-                    assert!(first.try_release(|| ()).unwrap().is_some());
-                    assert!(second.try_release(|| ()).unwrap().is_some());
+                    for worker in [&first, &second] {
+                        while worker.try_release(|| ()).unwrap().is_none() {
+                            assert!(coordinator.refresh(false).unwrap().permitted);
+                        }
+                    }
                     protected.store(true, Ordering::SeqCst);
                     coordinator.refresh(true).unwrap();
                     *in_flight.lock().unwrap() = Some((coordinator, first, second));

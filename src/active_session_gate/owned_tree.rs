@@ -94,29 +94,45 @@ impl ActiveSessionAdmission {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn release<T>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn release(
         &self,
-        worker: &ActiveSessionWorker,
+        worker: Option<&ActiveSessionWorker>,
         deadlines: &mut ProcessDeadlines,
         cancellation: &ProcessCancellation,
         label: &str,
         command: &str,
-        mut release: impl FnMut(&ProcessDeadlines) -> T,
-    ) -> Result<T, ProcessRunError> {
+        revalidate: impl Fn() -> io::Result<()>,
+        mut release: impl FnMut(&ProcessDeadlines) -> io::Result<()>,
+    ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
         loop {
-            self.wait(cancellation, label, command, deadlines)?;
-            let setup_deadline = deadlines.setup();
-            let attempt = worker
-                .try_release(|| {
-                    ensure_not_cancelled(cancellation, label, command, phase)?;
-                    ensure_setup_budget(setup_deadline, label, command, phase)?;
-                    deadlines.fixed.ensure_budget(label, command, phase)?;
-                    Ok(release(deadlines))
-                })
-                .map_err(|source| {
-                    process_ownership_error(label.to_owned(), command.to_owned(), source)
-                })?;
+            ensure_not_cancelled(cancellation, label, command, phase)?;
+            deadlines.fixed.ensure_budget(label, command, phase)?;
+            ensure_setup_budget(deadlines.setup(), label, command, phase)?;
+            if let Err(error) = revalidate() {
+                return Ok(Err(error));
+            }
+            // A hold observed after the expensive custody check requires another
+            // revalidation before the next final detector check.
+            if !self
+                .wait(cancellation, label, command, deadlines)?
+                .is_zero()
+            {
+                continue;
+            }
+            let mut signal = || {
+                ensure_not_cancelled(cancellation, label, command, phase)?;
+                ensure_setup_budget(deadlines.setup(), label, command, phase)?;
+                deadlines.fixed.ensure_budget(label, command, phase)?;
+                Ok(release(deadlines))
+            };
+            let Some(worker) = worker else {
+                return signal();
+            };
+            let attempt = worker.try_release(signal).map_err(|source| {
+                process_ownership_error(label.to_owned(), command.to_owned(), source)
+            })?;
             if let Some(result) = attempt {
                 return result;
             }
@@ -131,7 +147,7 @@ impl ActiveSessionAdmission {
         label: &str,
         command: &str,
         deadlines: &mut ProcessDeadlines,
-    ) -> Result<(), ProcessRunError> {
+    ) -> Result<Duration, ProcessRunError> {
         let phase = "active-session admission";
         let check_budget = |fixed: FixedProcessDeadline| {
             ensure_not_cancelled(cancellation, label, command, phase)?;
@@ -162,11 +178,9 @@ impl ActiveSessionAdmission {
                 process_ownership_error(label.to_owned(), command.to_owned(), source)
             })?;
             if ready {
-                return deadlines.extend_for_hold(
-                    held_at.map_or(Duration::ZERO, |at: Instant| at.elapsed()),
-                    label,
-                    command,
-                );
+                let held = held_at.map_or(Duration::ZERO, |at: Instant| at.elapsed());
+                deadlines.extend_for_hold(held, label, command)?;
+                return Ok(held);
             }
             held_at.get_or_insert_with(Instant::now);
             let next_poll = Instant::now() + self.poll_interval();
