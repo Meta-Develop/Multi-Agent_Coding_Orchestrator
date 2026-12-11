@@ -4,6 +4,9 @@
 //! module compares task topologies below that ceiling using the #157 quality
 //! floor and minimum-cost evaluation function. The recorded prior is explicitly
 //! uncalibrated; this module neither launches workers nor changes role authority.
+//! Goal/spec lowering already selects a topology with the depth optimizer.
+//! This comparison requires launch admission and capability evidence, and its
+//! single-Worker and hedge candidates do not preserve a one-Worker-per-workstream plan.
 
 use serde::{Deserialize, Serialize};
 

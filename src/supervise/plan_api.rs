@@ -6,6 +6,9 @@ use crate::decision_ref::{
 use crate::decision_store::DecisionStore;
 use crate::follow_up_queue::GeneratedFollowUpQueueEntrypoint;
 use crate::hierarchy_ledger::{observe_hierarchy, ObservedHierarchyNode};
+use crate::optimizer::depth_decision::{
+    decide_depth, DepthCostModel, DepthDecision, DepthDecisionInput, DepthDecisionRecord,
+};
 
 pub const SUPERVISOR_COLLECT_ARTIFACT_KIND: &str = "supervisor_collect_report";
 pub const SUPERVISOR_COLLECT_SCHEMA_VERSION: u32 = 1;
@@ -681,14 +684,19 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             .as_ref()
             .map(|assessment| &assessment.features)
             .unwrap_or(&assessment);
-        let (features, grain) = super::task_routing::classify_proposal(
-            &proposal,
-            assessment_features,
-            &frozen.policy.tree,
-        )?;
+        let tree = &frozen.policy.tree;
+        let (features, grain) =
+            super::task_routing::classify_proposal(&proposal, assessment_features, tree)?;
+        // Grain alone can be DirectWorker when too few independent groups are
+        // available for coordination. Keep the planning gates in that case.
         (
             grain == crate::selection::routing_policy::TaskGrain::DirectWorker
-                && !(proposal.assignments.len() > 1 && has_declared_dependencies),
+                && proposal.assignments.len() == 1
+                && !has_declared_dependencies
+                && features.complexity < tree.coordinated_complexity_min
+                && features.risk < tree.coordinated_risk_min
+                && features.horizon < tree.coordinated_horizon_min
+                && features.context_tokens < tree.coordinated_context_tokens_min,
             grain == crate::selection::routing_policy::TaskGrain::CoordinatedWorkers
                 && features.independent_groups == proposal.assignments.len()
                 && proposal.assignments.len() >= 2
@@ -729,12 +737,6 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
             repo,
         );
     }
-    let proposal = if direct_worker {
-        collapse_direct_worker_proposal(proposal)?
-    } else {
-        proposal
-    };
-
     let explicit_new_file_workstream = authoritative_new_file_workstream_id(&proposal);
     let explicit_existing_file_edit_workstream =
         authoritative_existing_file_edit_workstream_id(&proposal);
@@ -1057,6 +1059,77 @@ fn lower_coordinated_execution_proposal(
     })
 }
 
+fn coordinated_goal_spec_depth_decision(
+    workstream_count: usize,
+    tree: &crate::selection::routing_policy::TreeRoutingPolicy,
+    max_workers_per_coordinator: usize,
+) -> Result<DepthDecisionRecord> {
+    let model = DepthCostModel::uncalibrated_prior();
+    let work_units = u32::try_from(workstream_count)
+        .context("coordinated workstream count overflowed the depth decision")?;
+    let input = DepthDecisionInput {
+        work_units,
+        estimated_work_tokens: u64::from(work_units).saturating_mul(model.worker_capacity_tokens),
+        max_child_assignments: u32::try_from(max_workers_per_coordinator).unwrap_or(u32::MAX),
+        depth_ceiling: u8::try_from(tree.max_depth.saturating_sub(1))
+            .unwrap_or(3)
+            .clamp(1, 3),
+    };
+    Ok(decide_depth(
+        &input,
+        &model,
+        &crate::optimizer::EvaluationFunction::shipped_default(),
+    )?)
+}
+
+fn applied_goal_spec_depth_record(
+    plan: &SupervisorPlan,
+    metadata: &SupervisorPlanMetadata,
+) -> Result<Option<DepthDecisionRecord>> {
+    let Some(tree) = metadata
+        .resolved_routing_policy
+        .as_ref()
+        .map(|frozen| &frozen.policy.tree)
+    else {
+        return Ok(None);
+    };
+    let Some(bound) = tree.max_workers_per_coordinator else {
+        return Ok(None);
+    };
+    let task_hash = crate::artifacts::state_auth::sha256_hex(plan.task.as_bytes());
+    let coordinator_prefix = format!("coordinated-execution-{}", &task_hash[..16]);
+    let mut workstream_count = 0;
+    for assignment in &plan.assignments {
+        if assignment.phase == AssignmentPhase::Execution {
+            if !assignment.id.starts_with(&coordinator_prefix)
+                || assignment.effective_role_category() != RoleCategory::DelegatingCoordinator
+                || assignment.worker_assignments.is_empty()
+                || assignment.worker_assignments.len() > bound
+            {
+                return Ok(None);
+            }
+            workstream_count += assignment.worker_assignments.len();
+        }
+    }
+    if workstream_count < 2 {
+        return Ok(None);
+    }
+    // Applied lowering preserves each proposal workstream as one nested Worker.
+    // Together with the frozen tree, that retains the original decision inputs.
+    // The emitted plan depth is the result, so it cannot supply the input ceiling.
+    let record = coordinated_goal_spec_depth_decision(workstream_count, tree, bound)?;
+    if matches!(
+        record.decision,
+        DepthDecision::Selected { depth, workers, .. }
+            if depth.checked_add(1) == Some(plan.max_depth)
+                && workers == u64::from(record.input.work_units)
+    ) {
+        Ok(Some(record))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Goal/spec coordinated lowering under the operator's per-coordinator Worker
 /// bound (#830): the coordination-depth decision selects the plan shape.
 ///
@@ -1075,41 +1148,25 @@ fn lower_depth_applied_coordinated_proposal(
     max_workers_per_coordinator: usize,
 ) -> Result<LoadedSupervisorPlan> {
     let workstream_count = proposal.assignments.len();
-    let worker_capacity_tokens =
-        crate::optimizer::depth_decision::DepthCostModel::uncalibrated_prior()
-            .worker_capacity_tokens;
-    let depth_ceiling = u8::try_from(frozen.policy.tree.max_depth.saturating_sub(1))
-        .unwrap_or(3)
-        .clamp(1, 3);
-    let input = crate::optimizer::depth_decision::DepthDecisionInput {
-        work_units: u32::try_from(workstream_count)
-            .context("coordinated workstream count overflowed the depth decision")?,
-        estimated_work_tokens: u64::try_from(workstream_count)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(worker_capacity_tokens),
-        max_child_assignments: u32::try_from(max_workers_per_coordinator).unwrap_or(u32::MAX),
-        depth_ceiling,
-    };
-    let record = crate::optimizer::depth_decision::decide_depth(
-        &input,
-        &crate::optimizer::depth_decision::DepthCostModel::uncalibrated_prior(),
-        &crate::optimizer::EvaluationFunction::shipped_default(),
+    let record = coordinated_goal_spec_depth_decision(
+        workstream_count,
+        &frozen.policy.tree,
+        max_workers_per_coordinator,
     )?;
-    match &record.decision {
-        crate::optimizer::depth_decision::DepthDecision::Refused { reason } => bail!(
+    match record.decision {
+        DepthDecision::Refused { reason } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: {reason}"
         ),
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 1, .. } => bail!(
+        DepthDecision::Selected { depth: 1, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth 1 cannot hold coordinated workstreams"
         ),
-        crate::optimizer::depth_decision::DepthDecision::Selected { workers, .. }
-            if *workers != u64::try_from(workstream_count).unwrap_or(u64::MAX) =>
+        DepthDecision::Selected { workers, .. } if workers != u64::from(record.input.work_units) =>
         {
             bail!(
                 "coordinated proposal refused by the applied coordination-depth decision: merging workstreams is not supported (decision holds {workers} Workers for {workstream_count} workstreams)"
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 2, .. } => {
+        DepthDecision::Selected { depth: 2, .. } => {
             lower_coordinated_execution_proposal(
                 goal,
                 spec,
@@ -1120,7 +1177,7 @@ fn lower_depth_applied_coordinated_proposal(
                 repo,
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth: 3, .. } => {
+        DepthDecision::Selected { depth: 3, .. } => {
             lower_nested_coordinated_execution_proposal(
                 goal,
                 spec,
@@ -1132,7 +1189,7 @@ fn lower_depth_applied_coordinated_proposal(
                 max_workers_per_coordinator,
             )
         }
-        crate::optimizer::depth_decision::DepthDecision::Selected { depth, .. } => bail!(
+        DepthDecision::Selected { depth, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth {depth} exceeds the one nested coordinator level"
         ),
     }
@@ -1351,54 +1408,6 @@ fn lower_nested_coordinated_execution_proposal(
         assignment_metadata: AssignmentMetadata::new(),
         plan_metadata,
     })
-}
-
-/// One terminal Worker may own multiple inseparable workstreams. Collapse only
-/// an already validated, complete proposal; preserve every task, fragment and
-/// declared decision dependency instead of silently dropping work to fit a lane.
-fn collapse_direct_worker_proposal(
-    mut proposal: planning::TaskDecompositionProposal,
-) -> Result<planning::TaskDecompositionProposal> {
-    if proposal.assignments.len() <= 1 {
-        return Ok(proposal);
-    }
-    let mut assignments = proposal.assignments.into_iter();
-    let mut combined = assignments
-        .next()
-        .context("direct Worker lost its workstream")?;
-    for assignment in assignments {
-        combined
-            .task
-            .push_str("\n\nAdditional required workstream:\n");
-        combined.task.push_str(&assignment.task);
-        combined.fragment_ids.extend(assignment.fragment_ids);
-        combined.assigned_paths.extend(assignment.assigned_paths);
-        combined
-            .semantic_symbols
-            .extend(assignment.semantic_symbols);
-        combined
-            .semantic_modules
-            .extend(assignment.semantic_modules);
-        combined
-            .decision_dependencies
-            .extend(assignment.decision_dependencies);
-    }
-    combined.assigned_paths = combined
-        .assigned_paths
-        .into_iter()
-        .map(crate::sync::normalize_repo_relative_path)
-        .collect::<crate::sync::Result<BTreeSet<_>>>()?
-        .into_iter()
-        .collect();
-    combined.semantic_symbols.sort();
-    combined.semantic_symbols.dedup();
-    combined.semantic_modules.sort();
-    combined.semantic_modules.dedup();
-    combined.decision_dependencies.sort();
-    combined.decision_dependencies.dedup();
-    proposal.assignments = vec![combined];
-    planning::validate_task_assignment_disjointness(&proposal.assignments)?;
-    Ok(proposal)
 }
 
 fn direct_file_preclaim_directive(
@@ -2009,6 +2018,184 @@ mod task_routing_lowering_tests {
             &loaded.plan_metadata,
         )
         .unwrap()
+    }
+
+    fn independent_workstream_proposal(count: usize) -> planning::TaskDecompositionProposal {
+        let mut proposal = proposal();
+        proposal.diagnostics.notes.clear();
+        for index in 1..count {
+            let id = format!("workstream-{index}");
+            let task = format!("Edit file-{index}.rs");
+            proposal.fragments.push(planning::TaskSpecFragment {
+                id: id.clone(),
+                text: task.clone(),
+            });
+            proposal.assignments.push(planning::TaskAssignmentProposal {
+                id: id.clone(),
+                task,
+                fragment_ids: vec![id],
+                assigned_paths: vec![PathBuf::from(format!("file-{index}.rs"))],
+                semantic_symbols: Vec::new(),
+                semantic_modules: Vec::new(),
+                decision_dependencies: Vec::new(),
+            });
+        }
+        proposal
+    }
+
+    fn write_tree_policy(repo: &Path, min_independent_groups: usize, max_depth: usize) {
+        use crate::selection::routing_policy::{load_routing_policy, ROUTING_POLICY_FILE};
+
+        let mut policy = load_routing_policy(repo).unwrap().policy;
+        policy.tree.max_workers_per_coordinator = Some(2);
+        policy.tree.min_independent_groups = min_independent_groups;
+        policy.tree.max_depth = max_depth;
+        std::fs::write(
+            repo.join(ROUTING_POLICY_FILE),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn applied_goal_spec_fanout_records_the_lowering_inputs_after_round_trip() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        for (work_units, depth, coordinators) in [(2, 2, 1), (4, 3, 3)] {
+            write_tree_policy(repo.path(), 2, usize::from(depth) + 1);
+            let proposal = independent_workstream_proposal(work_units as usize);
+            let expected_workers = proposal.assignments.clone();
+            let generated = loaded(repo.path(), proposal);
+            let workers = generated
+                .plan
+                .assignments
+                .iter()
+                .flat_map(|assignment| &assignment.worker_assignments)
+                .collect::<Vec<_>>();
+            assert_eq!(workers.len(), expected_workers.len());
+            for (worker, expected) in workers.into_iter().zip(expected_workers) {
+                assert_eq!(worker.id, expected.id);
+                assert_eq!(worker.assigned_paths, expected.assigned_paths);
+                assert_eq!(
+                    worker.role_category,
+                    Some(RoleCategory::NonDelegatingTerminalWorker)
+                );
+            }
+
+            let model = DepthCostModel::uncalibrated_prior();
+            let input = DepthDecisionInput {
+                work_units,
+                estimated_work_tokens: u64::from(work_units) * model.worker_capacity_tokens,
+                max_child_assignments: 2,
+                depth_ceiling: depth,
+            };
+            let expected = decide_depth(
+                &input,
+                &model,
+                &crate::optimizer::EvaluationFunction::shipped_default(),
+            )
+            .unwrap();
+            let document = intake_document(&generated);
+            assert_eq!(document["max_depth"], depth + 1);
+            let decision = &document["depth_decision"];
+            assert_eq!(decision["mode"], "applied");
+            assert_eq!(decision["record"], serde_json::to_value(expected).unwrap());
+            assert_eq!(decision["record"]["decision"]["depth"], depth);
+            assert_eq!(decision["record"]["decision"]["coordinators"], coordinators);
+            write_tree_policy(repo.path(), 3, 3);
+            let reloaded = load_normal_intake_document(document.clone(), repo.path()).unwrap();
+            assert_eq!(intake_document(&reloaded)["depth_decision"], *decision);
+        }
+    }
+
+    #[test]
+    fn pre_upgrade_bounded_depth_three_snapshot_keeps_its_plan_binding() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 4);
+        let generated = loaded(repo.path(), independent_workstream_proposal(4));
+        let mut snapshot = intake_document(&generated);
+        assert_eq!(snapshot["max_depth"], 4);
+        snapshot["depth_decision"] = serde_json::to_value(
+            super::super::depth_record::plan_depth_decision(
+                &generated.plan,
+                &generated.plan_metadata.assignment_schedule,
+                Some(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot["depth_decision"]["record"]["input"]["depth_ceiling"],
+            4
+        );
+        let persisted_sha256 =
+            crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&snapshot).unwrap());
+        let binding = |loaded: &LoadedSupervisorPlan| {
+            normalized_supervisor_plan_sha256(
+                &loaded.plan,
+                &loaded.consultant,
+                &loaded.assignment_metadata,
+                &loaded.plan_metadata,
+            )
+            .unwrap()
+        };
+
+        let reloaded = load_normal_intake_document(snapshot.clone(), repo.path()).unwrap();
+        assert_eq!(binding(&reloaded), persisted_sha256);
+        let report = intake_document(&reloaded);
+        assert_eq!(report["depth_decision"]["mode"], "applied");
+        let record = &report["depth_decision"]["record"];
+        assert_eq!(record["input"]["depth_ceiling"], 3);
+        assert_eq!(record["decision"]["depth"], 3);
+
+        snapshot["max_gate_corrections"] = json!(0);
+        let changed = load_normal_intake_document(snapshot, repo.path()).unwrap();
+        assert_ne!(binding(&changed), persisted_sha256);
+    }
+
+    #[test]
+    fn direct_lowering_preserves_disjoint_workstreams_and_high_risk_planning() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 3, 4);
+        let proposal = independent_workstream_proposal(2);
+        let expected_workers = proposal.assignments.clone();
+        let generated = loaded(repo.path(), proposal);
+        assert_eq!(generated.plan.assignments.len(), 4);
+        for (pair, expected) in generated
+            .plan
+            .assignments
+            .chunks_exact(2)
+            .zip(expected_workers)
+        {
+            assert_eq!(pair[0].phase, AssignmentPhase::Planning);
+            assert_eq!(pair[1].role, AgentRole::Worker);
+            assert_eq!(pair[1].id, expected.id);
+            assert_eq!(pair[1].assigned_paths, expected.assigned_paths);
+        }
+        assert_eq!(
+            intake_document(&generated)["depth_decision"]["mode"],
+            "shadow"
+        );
+
+        let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            "Delete obsolete behavior in marker.txt.",
+            None,
+            independent_workstream_proposal(1),
+            Some(repo.path()),
+        )
+        .unwrap();
+        let [planning, worker] = generated.plan.assignments.as_slice() else {
+            panic!("high-risk goal must retain planning and execution assignments");
+        };
+        assert_eq!(planning.phase, AssignmentPhase::Planning);
+        assert_eq!(
+            planning.effective_role_category(),
+            RoleCategory::DelegatingCoordinator
+        );
+        assert_eq!(worker.role, AgentRole::Worker);
     }
 
     fn reseal_intake_decision(document: &mut Value) {
@@ -5490,6 +5677,39 @@ pub(super) fn supervisor_plan_value(
     assignment_metadata: &AssignmentMetadata,
     plan_metadata: &SupervisorPlanMetadata,
 ) -> Result<Value> {
+    supervisor_plan_value_with_depth_evidence(
+        plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+        true,
+    )
+}
+
+/// Keep the historical depth record in the full normalized document used for
+/// checkpoint and cascade bindings. Its inputs are recomputed from the plan.
+pub(super) fn supervisor_plan_value_for_binding(
+    plan: &SupervisorPlan,
+    consultant: &SupervisorConsultantPlan,
+    assignment_metadata: &AssignmentMetadata,
+    plan_metadata: &SupervisorPlanMetadata,
+) -> Result<Value> {
+    supervisor_plan_value_with_depth_evidence(
+        plan,
+        consultant,
+        assignment_metadata,
+        plan_metadata,
+        false,
+    )
+}
+
+fn supervisor_plan_value_with_depth_evidence(
+    plan: &SupervisorPlan,
+    consultant: &SupervisorConsultantPlan,
+    assignment_metadata: &AssignmentMetadata,
+    plan_metadata: &SupervisorPlanMetadata,
+    render_applied_depth_evidence: bool,
+) -> Result<Value> {
     validate_task_routing_assessment_binding(plan, plan_metadata)?;
     validate_authored_check_metadata(plan, assignment_metadata)?;
     let mut value =
@@ -5662,25 +5882,39 @@ pub(super) fn supervisor_plan_value(
         serde_json::to_value(&plan_metadata.assignment_schedule)
             .context("failed to serialize assignment schedule")?,
     );
-    object.insert(
-        "coordination_topology".to_string(),
-        serde_json::to_value(coordination_topology_from_plan(
-            plan,
-            &plan_metadata.assignment_schedule,
-        ))
-        .context("failed to serialize coordination topology")?,
-    );
-    object.insert(
-        "depth_decision".to_string(),
-        serde_json::to_value(super::depth_record::plan_depth_decision(
-            plan,
-            &plan_metadata.assignment_schedule,
+    let topology = coordination_topology_from_plan(plan, &plan_metadata.assignment_schedule);
+    let (applied_record, legacy_worker_bound) = if render_applied_depth_evidence {
+        (applied_goal_spec_depth_record(plan, plan_metadata)?, None)
+    } else {
+        (
+            None,
             plan_metadata
                 .resolved_routing_policy
                 .as_ref()
                 .and_then(|frozen| frozen.policy.tree.max_workers_per_coordinator),
-        )?)
-        .context("failed to serialize depth decision")?,
+        )
+    };
+    let depth_decision = match applied_record {
+        Some(record) => super::depth_record::PlanDepthDecision {
+            mode: "applied".to_string(),
+            input_source: "plan_shape_worker_capacity_prior".to_string(),
+            tokens_per_work_unit: record.model.worker_capacity_tokens,
+            plan_coordination_depth: topology.derived_coordination_depth,
+            record,
+        },
+        None => super::depth_record::plan_depth_decision(
+            plan,
+            &plan_metadata.assignment_schedule,
+            legacy_worker_bound,
+        )?,
+    };
+    object.insert(
+        "coordination_topology".to_string(),
+        serde_json::to_value(topology).context("failed to serialize coordination topology")?,
+    );
+    object.insert(
+        "depth_decision".to_string(),
+        serde_json::to_value(depth_decision).context("failed to serialize depth decision")?,
     );
     if !plan_metadata.coverage_gaps.is_empty() {
         object.insert(
@@ -8404,6 +8638,68 @@ pub(super) mod generated_terminal_worker_tests {
             serde_json::from_value(document).expect("decode hand-authored plan without budget");
         assert_eq!(decoded.max_gate_corrections, 0);
         assert_eq!(decoded.max_child_retries, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn goal_generated_budget_authorizes_mocked_auditor_repair() -> Result<()> {
+        let (_owner, repo) = super::super::tests::injected_repository();
+        let generated = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            "Update alpha behavior.",
+            None,
+            ordinary_proposal(),
+            Some(&repo),
+        )?;
+        let [worker] = generated.plan.assignments.as_slice() else {
+            bail!("fixture must lower to a direct Worker");
+        };
+        let run_id = RunId::new("goal-generated-mocked-repair")?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            run_id.clone(),
+            "goal-generated-correction-test",
+        )?;
+        let mut journal = Some(OrchestrationEventJournal::new(
+            "goal-generated-correction-fixture",
+            run_id.as_str(),
+        ));
+        let mut autonomy_kpis = AutonomyKpiCollector::default();
+        let artifacts = Mutex::new(SharedSupervisorArtifacts {
+            writer: &mut writer,
+            journal: &mut journal,
+            autonomy_kpis: &mut autonomy_kpis,
+            checkpoint: None,
+        });
+
+        // The lens rejection and successful repair are injected at the gate boundary.
+        let denial = GateDenial::new(
+            gate_correlation_id(&worker.id, 1),
+            GateDenialReason::AuditorRepair {
+                rejection: AuditorRejectionKind::ImplementationDefect,
+            },
+            VerifiedGateContext::new(&worker.id, GateCheckSource::Auditor, &worker.assigned_paths)?,
+        )?;
+        let mut tracker = GateCorrectionTracker::new(generated.plan.max_gate_corrections);
+        let authorized = tracker.authorize(
+            denial.clone(),
+            &artifacts,
+            &worker.id,
+            run_id.as_str(),
+            &mut Vec::new(),
+        )?;
+        assert_eq!(authorized, Some(denial));
+        tracker.self_corrected(&artifacts, &worker.id, run_id.as_str())?;
+        let [outcome] = tracker.outcomes.as_slice() else {
+            bail!("expected one terminal correction outcome");
+        };
+        assert_eq!(outcome.correction_attempts, 1);
+        assert_eq!(
+            outcome.terminal_class,
+            GateCorrectionTerminalClass::SelfCorrected
+        );
+        Ok(())
     }
 
     #[test]
