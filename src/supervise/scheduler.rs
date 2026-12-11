@@ -3517,7 +3517,7 @@ fn build_supervisor_final_report(
         collected.findings.push(Finding {
             severity: FindingSeverity::Warning,
             message: format!(
-                "supervisor fan-out collapsed to achieved width 1 across {} planned assignments with multiple independent scopes (resolved configured bound: {max_concurrent_children})",
+                "supervisor fan-out collapsed to achieved width 1 across {} planned assignments with multiple independent scopes (admitted bound: {max_concurrent_children})",
                 plan.assignments.len()
             ),
             paths: Vec::new(),
@@ -9576,13 +9576,17 @@ mod selection_policy_tests {
         for admitted_width in [1, 2] {
             let completed = final_report(reports.clone(), true, admitted_width);
             assert!(completed.accepted && completed.publishable);
-            assert_eq!(
-                completed
-                    .findings
-                    .iter()
-                    .any(|finding| finding.message.contains("fan-out collapsed")),
-                admitted_width > 1
-            );
+            let warning = completed
+                .findings
+                .iter()
+                .find(|finding| finding.message.contains("fan-out collapsed"));
+            if admitted_width == 1 {
+                assert!(warning.is_none());
+            } else {
+                let warning = warning.context("fan-out warning for admitted width above one")?;
+                assert_eq!(warning.severity, FindingSeverity::Warning);
+                assert!(warning.message.contains("admitted bound: 2"));
+            }
         }
         assert_eq!(
             reports[0]
@@ -9703,6 +9707,246 @@ mod selection_policy_tests {
             &reports,
             &inspections,
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn goal_generated_scheduler_retries_rejected_diff_and_materializes_correction() -> Result<()> {
+        use super::super::plan_api::supervisor_plan_and_consultant_from_goal_spec_proposal;
+        use super::super::selection_bridge::bind_test_selector_triple_catalog;
+        use super::super::tests::{
+            injected_repository, injected_verified_run, write_injected_json,
+        };
+        use crate::external_agent::CapturedOutput;
+        use crate::orchestration_event::{OrchestrationEvent, ORCHESTRATION_EVENT_PATH};
+        use crate::process_runner::CapturedBytes;
+        use crate::review::ReviewLensScopedInformation;
+
+        const TASK: &str =
+            "Append one final line that reads exactly `corrected candidate` to README.md. \
+                            Do not change any other file.";
+        const PATH: &str = "README.md";
+        const DEFECT: &str = "README.md contains the wrong appended line";
+        let (owner, repo) = injected_repository();
+        let proposal = serde_json::from_value(json!({
+            "fragments": [{"id": "fragment", "text": TASK}],
+            "assignments": [{
+                "id": "update-readme", "task": TASK, "fragment_ids": ["fragment"],
+                "assigned_paths": [PATH], "semantic_symbols": [], "semantic_modules": [],
+            }],
+            "diagnostics": {"notes": [crate::planning::AUTHORITATIVE_LITERAL_FILE_EDIT_DIAGNOSTIC]},
+            "disjointness": {"disjoint": true},
+        }))?;
+        let loaded = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "",
+            TASK,
+            None,
+            proposal,
+            Some(&repo),
+        )?;
+        assert_eq!(loaded.plan.max_gate_corrections, 2);
+        assert_eq!(loaded.plan.max_child_retries, 0);
+        let [worker] = loaded.plan.assignments.as_slice() else {
+            bail!("expected a single goal-generated terminal Worker");
+        };
+        assert_eq!(worker.role, AgentRole::Worker);
+        assert!(assignment_requires_file_change(worker));
+        let worker = worker.clone();
+        let lenses = loaded.plan.review_lenses.clone();
+
+        let (_selector, catalog) = bind_test_selector_triple_catalog()?;
+        let _cam = install_positive_injected_cam_fixture(&owner, &catalog)?;
+        let mut options = predispatch_options(&repo, owner.path(), "generated-diff-correction");
+        options.machine_global_retention =
+            Some(crate::machine_global::MachineGlobalRetentionBinding {
+                config: owner.path().join("unused-machine-global.json"),
+                root_id: "runtime".into(),
+                owner: "supervisor-test".into(),
+                correction_correlation_id: "generated-diff-correction".into(),
+            });
+        let run_id = options.run_id.clone();
+        let worker_calls = AtomicUsize::new(0);
+        let review_calls = AtomicUsize::new(0);
+        // The injected transport returns fixture reports. The scheduler computes
+        // and binds each verdict from the read-only review dispatch separately.
+        let runner = |command: &ExternalAgentCommand,
+                      _: &ProcessCancellation,
+                      _: Option<ExternalPreActionReviewRuntime<'_>>| {
+            let identity = command
+                .agent_lifecycle
+                .as_ref()
+                .expect("bound fixture launch");
+            let prompt = fs::read_to_string(&command.prompt).expect("read fixture prompt");
+            let candidate = if identity.role == "auditor" {
+                review_calls.fetch_add(1, Ordering::SeqCst);
+                let (_, request_json) = prompt
+                    .split_once("\nREVIEW_LENS_REQUEST_JSON:\n")
+                    .expect("auditor must receive a parent-built review request");
+                let request: ReviewLensRequest =
+                    serde_json::from_str(request_json).expect("decode bounded review request");
+                let lens_index = lenses
+                    .iter()
+                    .position(|lens| lens.id == request.lens_id)
+                    .expect("review must use a generated lens");
+                assert_eq!(
+                    request.information.scope(),
+                    lenses[lens_index].information_scope
+                );
+                let rejected = match request.information {
+                    ReviewLensScopedInformation::DiffOnly { diff } => {
+                        let wrong = diff.lines().any(|line| line == "+wrong candidate");
+                        let corrected = diff.lines().any(|line| line == "+corrected candidate");
+                        assert_ne!(
+                            wrong, corrected,
+                            "audit must inspect exactly one candidate edit"
+                        );
+                        wrong
+                    }
+                    ReviewLensScopedInformation::OutputReportOnly { output_report }
+                    | ReviewLensScopedInformation::BoundedFullChildTranscript {
+                        output_report,
+                        ..
+                    } => {
+                        let report: OrchestratorReviewReport = serde_json::from_str(&output_report)
+                            .expect("audit received the scheduler-collected Worker report");
+                        assert_eq!(report.id, worker.id);
+                        assert_eq!(report.files_changed, worker.assigned_paths);
+                        false
+                    }
+                    _ => panic!("expected a bounded scheduler review scope"),
+                };
+                write_injected_json(
+                    &command.output_last_message,
+                    &json!({
+                        "id": review_lens_auditor_id(&worker, lens_index), "role": AgentRole::Auditor,
+                        "reviewed_worker_ids": [&worker.id], "reviewed_paths": [PATH],
+                        "no_further_delegation": true, "read_only": true,
+                        "validation_results": [{"name": "inspect supplied review evidence", "status": "succeeded"}],
+                        "findings": if rejected { vec![Finding {
+                            severity: FindingSeverity::Error, message: DEFECT.into(), paths: vec![PATH.into()],
+                        }] } else { Vec::new() },
+                        "rejection_kind": rejected.then_some(AuditorRejectionKind::ImplementationDefect),
+                        "accepted": !rejected, "rejected": rejected,
+                        "status": if rejected { ReviewStatus::Rejected } else { ReviewStatus::Succeeded },
+                        "remaining_risk": if rejected { DEFECT } else { "none" },
+                        "next_safe_action": if rejected { "correct the appended line" } else { "review complete" },
+                    }),
+                );
+                None
+            } else {
+                assert_eq!(identity.role, "worker");
+                assert_eq!(identity.task_id, worker.id);
+                let content = match worker_calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => "baseline\nwrong candidate\n",
+                    1 => {
+                        assert!(prompt.contains("Reason: auditor implementation repair"));
+                        assert!(prompt.contains(DEFECT));
+                        "baseline\ncorrected candidate\n"
+                    }
+                    _ => panic!("only one corrective Worker attempt is expected"),
+                };
+                write_injected_json(
+                    &command.output_last_message,
+                    &json!({
+                        "id": &worker.id, "role": AgentRole::Worker, "assigned_paths": [PATH],
+                        "files_changed": [PATH], "no_further_delegation": true,
+                        "validation_results": [{"name": "fixture candidate edit", "status": "succeeded"}],
+                        "accepted": true, "rejected": false, "status": ReviewStatus::Succeeded,
+                        "remaining_risk": "none", "next_safe_action": "review the candidate",
+                    }),
+                );
+                Some(content)
+            };
+            let mut run = injected_verified_run(command);
+            run.stdout = CapturedOutput::from_captured_bytes_for_test(
+                &CapturedBytes::from_bytes_for_test(
+                    b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}\n".to_vec(),
+                ),
+            );
+            run.stdout.target_launch_attempted = true;
+            run.retain_live_budget_invocation_for_test(command);
+            // Leave native edits uncommitted for the production materializer.
+            if let Some(content) = candidate {
+                fs::write(command.cwd.join(PATH), content)
+                    .expect("write isolated fixture candidate");
+            }
+            run
+        };
+        let report = run_supervisor_plan_with_runner_and_creation(
+            loaded,
+            options,
+            1,
+            SupervisorExecutionRuntime::Verified,
+            SupervisorWorktreeCreation::VerifiedTestOnly,
+            Ok(catalog),
+            &runner,
+        )?;
+        assert!(
+            report.success && report.accepted && report.publishable,
+            "{report:#?}"
+        );
+        assert_eq!(worker_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(review_calls.load(Ordering::SeqCst), 2 * lenses.len());
+        let [correction] = report.gate_correction_outcomes.as_slice() else {
+            bail!("expected one collected correction outcome");
+        };
+        assert_eq!(correction.correction_attempts, 1);
+        assert_eq!(
+            correction.terminal_class,
+            GateCorrectionTerminalClass::SelfCorrected
+        );
+        let [completed] = report.orchestrator_reports.as_slice() else {
+            bail!("expected one collected assignment report");
+        };
+        let accepted_aggregate = completed
+            .review_lens_aggregate
+            .as_ref()
+            .context("collected assignment is missing its final review")?;
+        assert_eq!(
+            accepted_aggregate.authority(),
+            ReviewLensAggregateAuthority::ParentComputed
+        );
+        assert!(completed
+            .findings
+            .iter()
+            .any(|finding| { finding.message.contains("verified managed child commit") }));
+        let reader = ArtifactRunReader::open(&repo, RunArtifactFamily::Supervise, &run_id)?;
+        let journal = reader.read(ORCHESTRATION_EVENT_PATH)?;
+        let mut cycles = Vec::new();
+        for line in std::str::from_utf8(&journal)?.lines() {
+            let event: OrchestrationEvent = serde_json::from_str(line)?;
+            if let Some(aggregate) = event.payload.get("review_lens_aggregate") {
+                cycles.push(serde_json::from_value::<ReviewLensAggregate>(
+                    aggregate.clone(),
+                )?);
+            }
+        }
+        let [rejected, accepted] = cycles.as_slice() else {
+            bail!("expected a rejected review cycle and an accepted re-review cycle");
+        };
+        assert_eq!(rejected.decision, ReviewAggregationDecision::Reject);
+        assert_eq!(accepted.decision, ReviewAggregationDecision::Accept);
+        let diff_index = lenses
+            .iter()
+            .position(|lens| lens.id == "diff-only")
+            .context("generated diff-only lens")?;
+        let rejected_diff = &rejected.lens_verdicts[diff_index];
+        let accepted_diff = &accepted.lens_verdicts[diff_index];
+        assert_eq!(
+            rejected_diff.effective_verdict,
+            ReviewLensVerdictStatus::Reject
+        );
+        assert_eq!(
+            accepted_diff.effective_verdict,
+            ReviewLensVerdictStatus::Accept
+        );
+        assert_ne!(rejected_diff.request_binding, accepted_diff.request_binding);
+        let patch = reader.read(format!("reports/{}.candidate.patch", worker.id))?;
+        let patch = std::str::from_utf8(&patch)?;
+        assert!(patch.lines().any(|line| line == "+corrected candidate"));
+        assert!(!patch.lines().any(|line| line == "+wrong candidate"));
+        assert_eq!(fs::read_to_string(repo.join(PATH))?, "baseline\n");
         Ok(())
     }
 
