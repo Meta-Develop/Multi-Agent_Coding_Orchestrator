@@ -2759,10 +2759,7 @@ fn run_after_initial_relative_open_hook(path: &Path) {
 
 fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Result<Option<File>> {
     #[cfg(unix)]
-    let Some(directory) = initial_open_if_present(open_unix_directory(root))?
-    else {
-        return Ok(None);
-    };
+    let directory = open_unix_directory(root)?;
     #[cfg(target_os = "linux")]
     {
         let root_fd = directory.as_raw_fd();
@@ -2796,9 +2793,17 @@ fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Res
         )
     }
     #[cfg(not(unix))]
-    initial_open_if_present(open_without_following(&root.join(relative), false))
+    {
+        let metadata = fs::metadata(root)
+            .with_context(|| format!("failed to inspect repository root {}", root.display()))?;
+        if !metadata.is_dir() {
+            bail!("repository root {} is not a directory", root.display());
+        }
+        initial_open_if_present(open_without_following(&root.join(relative), false))
+    }
 }
 
+#[cfg(any(target_os = "linux", not(unix)))]
 fn initial_open_if_present(opened: Result<File>) -> Result<Option<File>> {
     match opened {
         Ok(file) => Ok(Some(file)),

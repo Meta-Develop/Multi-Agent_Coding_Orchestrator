@@ -3493,8 +3493,9 @@ fn private_runtime_scavenger_reclaims_reused_and_missing_pid_but_retains_live_ow
     assert_eq!(report.removed, 0);
     assert!(live_path.exists());
 
-    let reused = PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::PublicationGit)
-        .expect("create reused PID fixture");
+    let mut reused =
+        PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::PublicationGit)
+            .expect("create reused PID fixture");
     let reused_path = reused.path().to_path_buf();
     let mut reused_owner = reused.owner.clone();
     let Some(ProcessStartIdentity::LinuxProcStartTicks(start)) =
@@ -3504,23 +3505,101 @@ fn private_runtime_scavenger_reclaims_reused_and_missing_pid_but_retains_live_ow
     };
     *start = start.saturating_add(1);
     rewrite_private_runtime_owner(&reused_path, &reused_owner);
+    drop(reused.lease.take());
+    fs::remove_file(reused_path.join(PRIVATE_RUNTIME_LEASE_FILE))
+        .expect("simulate pre-lease owner");
     let report = scavenge_private_runtime_orphans(&root).expect("reclaim reused PID owner");
     assert_eq!(report.removed, 1);
     assert!(!reused_path.exists());
 
-    let missing = PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::GhConfig)
+    let mut missing = PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::GhConfig)
         .expect("create missing PID fixture");
     let missing_path = missing.path().to_path_buf();
+    drop(missing.lease.take());
+    fs::remove_file(missing_path.join(PRIVATE_RUNTIME_LEASE_FILE))
+        .expect("simulate pre-lease owner");
     let report = scavenge_private_runtime_orphans_with(
         &root,
         private_runtime_boot_id().expect("boot id").as_deref(),
         |_| Ok(None),
     )
     .expect("reclaim missing PID owner");
-    assert_eq!(report.removed, 2);
+    assert_eq!(report.removed, 1);
     assert!(!missing_path.exists());
-    assert!(!live_path.exists());
-    std::mem::forget((live, reused, missing));
+    assert!(live_path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_runtime_lease_distinguishes_live_owners_from_prior_boot_residue() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = private_runtime_test_root(&temp);
+    let kind = PrivateRuntimeKind::GhConfig;
+    let runtime = PrivateRuntimeDirectory::create_in_root(&root, kind).expect("reserve runtime");
+    let path = runtime.path().to_path_buf();
+    let mut other_boot_owner = runtime.owner.clone();
+    let other_boot = fs::read_to_string("/proc/sys/kernel/random/uuid").expect("fixture UUID");
+    assert_ne!(other_boot_owner.boot_id.as_deref(), Some(other_boot.trim()));
+    other_boot_owner.boot_id = Some(other_boot.trim().to_owned());
+    rewrite_private_runtime_owner(&path, &other_boot_owner);
+
+    let _live_probe = PrivateRuntimeDirectory::create_in_root(&root, kind)
+        .expect("reserve while another owner holds its lease");
+    assert!(path.is_dir());
+    drop(runtime);
+    // The altered owner record prevents normal Drop cleanup, but Drop closes the lease.
+    assert!(path.is_dir());
+    let _fresh = PrivateRuntimeDirectory::create_in_root(&root, kind)
+        .expect("reserve after reclaiming the unlocked lease");
+    assert!(!path.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_runtime_reservation_recovers_from_scavenger_scan_overflow() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let uid = unsafe { libc::geteuid() };
+    let root = temp.path().join(format!("mars-runtime-{uid}"));
+    create_private_directory(&root).expect("create runtime root");
+    let layout = PrivateRuntimeLayout::Active;
+    drop(PrivateRuntimeRootLock::acquire(&root, layout).expect("create persistent root lock"));
+    let kind = PrivateRuntimeKind::GhConfig;
+    let other_boot = fs::read_to_string("/proc/sys/kernel/random/uuid").expect("fixture UUID");
+    let paths: Vec<_> = (0..PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES + 6)
+        .map(|index| {
+            let mut owner = private_runtime_owner_for_test(kind, &format!("{}-0", 20_000 + index));
+            owner.boot_id = Some(other_boot.trim().to_owned());
+            let path = root.join(format!(
+                "{}{}-{}",
+                kind.prefix(layout),
+                owner.pid,
+                owner.nonce
+            ));
+            create_private_directory(&path).expect("create ambiguous pre-lease reservation");
+            write_private_runtime_owner(&path, &owner).expect("write ambiguous owner");
+            path
+        })
+        .collect();
+    let dead = fs::read_dir(&root)
+        .expect("read runtime root")
+        .map(|entry| entry.expect("read reservation").path())
+        .find(|path| paths.contains(path))
+        .expect("first reservation in bounded window");
+    drop(create_private_runtime_lease(&dead).expect("simulate an abandoned lease"));
+
+    let error =
+        scavenge_private_runtime_orphans(&root).expect_err("direct scan must reject overflow");
+    assert!(error.to_string().contains("unbounded scavenging"));
+    assert!(paths.iter().all(|path| path.is_dir()));
+
+    let fresh = PrivateRuntimeDirectory::create_in_root(&root, kind)
+        .expect("reserve despite retained entries above the scan limit");
+    assert!(fresh.path().is_dir());
+    assert!(!dead.exists());
+    assert!(paths
+        .iter()
+        .filter(|path| **path != dead)
+        .all(|path| path.is_dir()));
 }
 
 #[cfg(target_os = "linux")]
@@ -3736,6 +3815,7 @@ fn private_runtime_scavenger_preserves_legacy_owners_with_uncertain_pid_namespac
             layout,
             live_owner.boot_id.as_deref(),
             |_| lookup.clone().map_err(anyhow::Error::msg),
+            false,
         )
         .expect("local PID lookup cannot establish ownership in another namespace");
         assert_eq!(report.removed, 0);
@@ -3752,7 +3832,7 @@ fn private_runtime_scavenger_retains_corrupt_unknown_and_unverifiable_entries_pe
 
     let temp = tempfile::tempdir().expect("tempdir");
     let root = private_runtime_test_root(&temp);
-    let corrupt =
+    let mut corrupt =
         PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::CandidateCapture)
             .expect("create corrupt fixture");
     let corrupt_path = corrupt.path().to_path_buf();
@@ -3762,7 +3842,7 @@ fn private_runtime_scavenger_retains_corrupt_unknown_and_unverifiable_entries_pe
         b"{broken",
     )
     .expect("corrupt owner");
-    std::mem::forget(corrupt);
+    drop(corrupt.lease.take());
 
     let unknown = root.join("mars-publication-git-not-a-valid-reservation");
     create_private_directory(&unknown).expect("create unknown managed entry");
@@ -3774,10 +3854,13 @@ fn private_runtime_scavenger_retains_corrupt_unknown_and_unverifiable_entries_pe
     non_utf8_name.push(0xff);
     let non_utf8 = root.join(OsString::from_vec(non_utf8_name));
     create_private_directory(&non_utf8).expect("create non-UTF-8 managed entry");
-    let unverifiable = PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::GhConfig)
-        .expect("create unverifiable fixture");
+    let mut unverifiable =
+        PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::GhConfig)
+            .expect("create unverifiable fixture");
     let unverifiable_path = unverifiable.path().to_path_buf();
-    std::mem::forget(unverifiable);
+    drop(unverifiable.lease.take());
+    fs::remove_file(unverifiable_path.join(PRIVATE_RUNTIME_LEASE_FILE))
+        .expect("simulate pre-lease owner");
 
     let report = scavenge_private_runtime_orphans_with(
         &root,
@@ -3786,7 +3869,10 @@ fn private_runtime_scavenger_retains_corrupt_unknown_and_unverifiable_entries_pe
     )
     .expect("per-directory failures must not abort bounded scan");
     assert_eq!(report.removed, 0);
-    assert_eq!(report.retained, 4);
+    assert_eq!(
+        report.retained,
+        if cfg!(target_os = "linux") { 4 } else { 3 }
+    );
     assert!(corrupt_path.exists());
     assert!(unknown.exists());
     assert!(non_utf8.exists());
@@ -3922,14 +4008,14 @@ fn private_runtime_fd_cleanup_never_follows_symlink_or_hardlink_outside_root() {
     let hardlink_target = outside.join("hardlink-target");
     fs::write(&hardlink_target, "preserve hardlink\n").expect("write hardlink target");
 
-    let runtime =
+    let mut runtime =
         PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::CandidateCapture)
             .expect("create stale runtime");
     let runtime_path = runtime.path().to_path_buf();
     symlink(&outside, runtime_path.join("escape")).expect("create escape symlink");
     fs::hard_link(&hardlink_target, runtime_path.join("hardlink"))
         .expect("create outside hardlink");
-    std::mem::forget(runtime);
+    drop(runtime.lease.take());
     let report = scavenge_private_runtime_orphans_with(
         &root,
         private_runtime_boot_id().expect("boot id").as_deref(),
@@ -3976,7 +4062,7 @@ fn private_runtime_fd_cleanup_race_never_escapes_managed_directory() {
     let marker = outside.join("marker");
     fs::write(&marker, "outside survives\n").expect("write outside race marker");
 
-    let runtime =
+    let mut runtime =
         PrivateRuntimeDirectory::create_in_root(&root, PrivateRuntimeKind::CandidateCapture)
             .expect("create race runtime");
     let runtime_path = runtime.path().to_path_buf();
@@ -3984,7 +4070,7 @@ fn private_runtime_fd_cleanup_race_never_escapes_managed_directory() {
     let holding = runtime_path.join("holding");
     create_private_directory(&race).expect("create raced child");
     fs::write(race.join("inside"), "inside\n").expect("write raced child content");
-    std::mem::forget(runtime);
+    drop(runtime.lease.take());
 
     let running = Arc::new(AtomicBool::new(true));
     let worker_running = Arc::clone(&running);
@@ -4201,6 +4287,8 @@ fn isolated_candidate_git_profiles_mask_source_controls_not_disposable_index() -
     let runtime =
         PrivateRuntimeDirectory::create(&common, PrivateRuntimeKind::CandidateValidation)?;
     let context = TemporaryIndex::create_in_managed(&runtime, &common)?;
+    let sandbox_repo = crate::git_repository::open(runtime.path())?;
+    assert!(sandbox_repo.status_should_ignore(Path::new(PRIVATE_RUNTIME_LEASE_FILE))?);
     for profile in [
         isolated_git_workspace_profile(&context, runtime.path())?,
         isolated_git_workspace_profile_with_writable_worktree(&context, runtime.path())?,

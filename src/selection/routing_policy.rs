@@ -1182,6 +1182,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn load_routing_policy_requires_existing_checkout_for_default() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?.join("repo");
+        let error = load_routing_policy(&repo).expect_err("missing checkout must fail");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        std::fs::create_dir(&repo)?;
+        assert_eq!(load_routing_policy(&repo)?.source, "bundled-routing-policy");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn load_routing_policy_checks_legacy_filename_in_group_writable_checkout() -> Result<()> {

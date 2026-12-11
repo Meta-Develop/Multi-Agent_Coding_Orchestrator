@@ -804,6 +804,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn resolve_objective_profile_requires_existing_checkout_for_default() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?.join("repo");
+        let error = resolve_objective_profile(&repo, None).expect_err("missing checkout must fail");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
+        fs::create_dir(&repo)?;
+        assert_eq!(
+            resolve_objective_profile(&repo, None)?,
+            default_resolved_objective_profile()?
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn shared_checkout_resolves_default_and_refuses_legacy_override() {

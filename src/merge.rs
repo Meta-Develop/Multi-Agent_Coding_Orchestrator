@@ -118,9 +118,14 @@ const REPOSITORY_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PRIVATE_RUNTIME_OWNER_VERSION: u32 = 1;
 const PRIVATE_RUNTIME_OWNER_FILE: &str = "mars-runtime-owner.json";
 const PRIVATE_RUNTIME_LOCK_FILE: &str = ".mars-private-runtime.lock";
+#[cfg(unix)]
+const PRIVATE_RUNTIME_LEASE_FILE: &str = ".mars-runtime-lease.lock";
 const PRIVATE_RUNTIME_OWNER_MAX_BYTES: u64 = 4 * 1024;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES: usize = 128;
+#[cfg(unix)]
+const PRIVATE_RUNTIME_RESERVATION_SCAN_MAX_ENTRIES: usize =
+    4 * PRIVATE_RUNTIME_SCAN_MAX_DIRECTORIES;
 #[cfg(unix)]
 const PRIVATE_RUNTIME_REMOVAL_MAX_ENTRIES: usize = 32 * 1024;
 #[cfg(unix)]
@@ -2533,7 +2538,7 @@ pub(crate) enum PrivateRuntimeKind {
     GhConfig,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivateRuntimeLayout {
     Active,
     #[cfg(unix)]
@@ -2602,6 +2607,8 @@ pub(crate) struct PrivateRuntimeDirectory {
     path: PathBuf,
     owner: PrivateRuntimeOwner,
     directory_metadata: fs::Metadata,
+    #[cfg(unix)]
+    lease: Option<fs::File>,
     closed: bool,
 }
 
