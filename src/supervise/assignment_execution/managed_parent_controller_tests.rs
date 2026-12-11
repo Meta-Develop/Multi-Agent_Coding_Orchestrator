@@ -5,6 +5,62 @@ use crate::messaging::transport::{
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WeeklyContinuationFixture {
+    TransportRefused,
+    AdmissionRefused,
+    Returned,
+    ReturnedWithDrift,
+    ReturnedCompleted,
+}
+
+impl WeeklyContinuationFixture {
+    fn for_case(case: &str) -> Option<Self> {
+        match case {
+            "managed-cycle-isolated-weekly-transport" => Some(Self::TransportRefused),
+            "managed-cycle-isolated-weekly-admission" => Some(Self::AdmissionRefused),
+            "managed-cycle-isolated-weekly-returned" => Some(Self::Returned),
+            "managed-cycle-isolated-weekly-returned-with-drift" => Some(Self::ReturnedWithDrift),
+            "managed-cycle-isolated-weekly-completed" => Some(Self::ReturnedCompleted),
+            _ => None,
+        }
+    }
+}
+
+thread_local! {
+    static WEEKLY_CONTINUATION_FIXTURE: std::cell::Cell<Option<WeeklyContinuationFixture>> =
+        const { std::cell::Cell::new(None) };
+}
+
+// Inject the fallback decision after selector/budget preparation. The mocked
+// command still has to encounter the controller's actual pre-entry gates.
+pub(super) fn configure_weekly_pre_entry_fixture(prepared: &mut PreparedChildAttempt<'_>) {
+    match WEEKLY_CONTINUATION_FIXTURE.get() {
+        Some(WeeklyContinuationFixture::TransportRefused) => {
+            prepared.weekly_continuation_fallback = true;
+            prepared.command.model = None;
+        }
+        Some(WeeklyContinuationFixture::AdmissionRefused) => {
+            prepared.weekly_continuation_fallback = true;
+            prepared.command.assignment_process_launch_attempt = None;
+        }
+        _ => {}
+    }
+}
+
+// Inject at the trusted observation boundary. The ordinary injected runner
+// still supplies the returned process and settlement evidence.
+pub(super) fn weekly_return_fixture() -> bool {
+    matches!(
+        WEEKLY_CONTINUATION_FIXTURE.get(),
+        Some(
+            WeeklyContinuationFixture::Returned
+                | WeeklyContinuationFixture::ReturnedWithDrift
+                | WeeklyContinuationFixture::ReturnedCompleted
+        )
+    )
+}
+
 pub(super) fn submit_worker_request(
     launch: &AssignmentMessagingLaunch,
     run: &str,
@@ -84,6 +140,8 @@ pub(super) fn exercise(
         fs::create_dir(&report)
             .context("plant a directory where the initial evidence file must be imported")?;
     }
+    let original_weekly_fixture =
+        WEEKLY_CONTINUATION_FIXTURE.replace(WeeklyContinuationFixture::for_case(case));
     let result = super::managed_parent_controller::dispatch_and_collect_managed_parent_attempt(
         context,
         outcome,
@@ -97,6 +155,7 @@ pub(super) fn exercise(
         &schemas.join("worker-report.schema.json"),
         &schemas.join("auditor-report.schema.json"),
     );
+    WEEKLY_CONTINUATION_FIXTURE.set(original_weekly_fixture);
     overlapping_workers.check()?;
     let observed = calls.lock().unwrap().clone();
     if case.starts_with("managed-cycle-isolated-") {
@@ -411,7 +470,19 @@ fn exercise_isolated_result(
         preflight.issue_nested_turn(1).is_err(),
         "spent frozen turn was replayed"
     );
-    if case == "managed-cycle-isolated-happy" || case == "managed-cycle-isolated-raw-false" {
+    if let Some(fixture) = WeeklyContinuationFixture::for_case(case)
+        .filter(|fixture| *fixture != WeeklyContinuationFixture::ReturnedCompleted)
+    {
+        return assert_weekly_continuation_checkpoint(
+            fixture, context, preflight, outcome, result, observed,
+        );
+    }
+    if matches!(
+        case,
+        "managed-cycle-isolated-happy"
+            | "managed-cycle-isolated-raw-false"
+            | "managed-cycle-isolated-weekly-completed"
+    ) {
         let collected = result?;
         assert!(!report_failed(&collected.attempt_report));
         assert!(collected.report_shape_problems.is_empty());
@@ -516,6 +587,103 @@ fn exercise_isolated_result(
         }
     }
     Ok(())
+}
+
+fn assert_weekly_continuation_checkpoint(
+    fixture: WeeklyContinuationFixture,
+    context: &AssignmentExecutionContext<'_, '_>,
+    preflight: &AssignmentExecutionPreflight<'_>,
+    outcome: &AssignmentExecutionOutcome,
+    result: Result<CollectedChildAttempt<'_>>,
+    observed: &[String],
+) -> Result<()> {
+    let error = result
+        .err()
+        .context("exhausted continuation was accepted")?;
+    assert!(
+        error.downcast_ref::<WeeklyContinuationBlocked>().is_some(),
+        "{error:#}"
+    );
+    let (parent_calls, error_fragment) = match fixture {
+        WeeklyContinuationFixture::TransportRefused => (1, "no verified managed control transport"),
+        WeeklyContinuationFixture::AdmissionRefused => (
+            1,
+            "does not bind the current run, parent, subject and attempt",
+        ),
+        WeeklyContinuationFixture::Returned | WeeklyContinuationFixture::ReturnedWithDrift => {
+            (2, "weekly allowance exhaustion stopped")
+        }
+        WeeklyContinuationFixture::ReturnedCompleted => {
+            bail!("expected a stopped continuation fixture")
+        }
+    };
+    assert!(format!("{error:#}").contains(error_fragment), "{error:#}");
+    assert_eq!(
+        observed.iter().filter(|id| id.as_str() == "parent").count(),
+        parent_calls
+    );
+    assert!(outcome.assignment_failed);
+    let (incoming, capture) = invocation_scratch_names(context.index, 2, false, true);
+    assert!(!context.run_dir.join(incoming).exists());
+    assert!(!context.run_dir.join(capture).exists());
+    assert_eq!(
+        current_head_oid(&preflight.worktree.path)?,
+        preflight.child_base_head
+    );
+    assert_eq!(
+        fs::read_to_string(preflight.worktree.path.join("src/other.rs"))?,
+        "// written by worker-two\n"
+    );
+    if fixture == WeeklyContinuationFixture::ReturnedWithDrift {
+        assert!(outcome.authority_requires_quarantine());
+        assert!(outcome.candidate_inspection.is_none());
+        assert!(outcome.released_claims.is_empty());
+        assert_eq!(context.sync_store.snapshot()?.len(), 3);
+        assert!(outcome
+            .release_errors
+            .iter()
+            .any(|error| error.contains("bound parent candidate snapshot changed")));
+    } else {
+        assert!(!outcome.authority_requires_quarantine());
+        assert!(outcome.release_errors.is_empty());
+        held_resources(context, preflight)?;
+        assert_eq!(outcome.released_claims.len(), 2);
+        let receipt = outcome
+            .candidate_inspection
+            .as_ref()
+            .context("missing Worker checkpoint receipt")?;
+        assert_eq!(
+            receipt.changed_paths,
+            [PathBuf::from("src/lib.rs"), PathBuf::from("src/other.rs")]
+        );
+        assert_eq!(
+            receipt.binding,
+            inspect_assignment_candidate(context, preflight)?.binding
+        );
+        assert_eq!(
+            fs::read_to_string(preflight.worktree.path.join("src/lib.rs"))?,
+            "// written by worker\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn managed_cycle_weekly_fallback_keeps_workers_when_pre_entry_gates_refuse() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-transport")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-admission")
+}
+
+#[test]
+fn managed_cycle_weekly_return_keeps_workers_only_when_the_candidate_stays_verified() -> Result<()>
+{
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-returned")?;
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-returned-with-drift")
+}
+
+#[test]
+fn managed_cycle_completed_parent_still_finishes_when_it_reports_weekly_exhaustion() -> Result<()> {
+    super::nested_driver_tests::driver_fixture("managed-cycle-isolated-weekly-completed")
 }
 
 fn exercise_isolated_capacity_result(

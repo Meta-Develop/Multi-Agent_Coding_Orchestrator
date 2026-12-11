@@ -1101,9 +1101,9 @@ fn parallel_topology(count: u32) -> TopologySpec {
     }
 }
 
-/// Instantiate topology templates before launch binding. Their unbound actions
-/// are placeholders for the supervisor's ordinary model and authority checks.
-pub(super) fn planning_fanout_graph(
+/// Instantiate a scoring template before supervisor schedule lowering.
+/// Its unbound actions describe the candidate policy for evaluation.
+pub(super) fn planning_fanout_template(
     topology: &super::fanout_decision::FanOutTopology,
     planning_gate: bool,
 ) -> Result<PolicyGraph, OptimizerError> {

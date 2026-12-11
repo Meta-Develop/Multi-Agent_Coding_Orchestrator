@@ -3020,6 +3020,58 @@ fn unsupported_depth_shapes_are_typed_preflight_permission_expansions() {
 }
 
 #[test]
+fn authored_supervisor_normalization_uses_the_authenticated_read() -> Result<()> {
+    skip_without_containment!(ok);
+    let temp = tempfile::tempdir()?;
+    let repo = create_committed_autopilot_repo(temp.path());
+    let plan = supervisor_profile_test_plan();
+    let shape = autopilot_input_shape(&serde_json::json!({"max_depth": 1}))?;
+    let authored = validated_autopilot_supervisor_shape(
+        &repo,
+        &plan,
+        &AutopilotProfile::default(),
+        &shape,
+        "authenticated-worker",
+        RunBudgetLimits::default(),
+    )?;
+    let mut writer = ArtifactRunWriter::reserve(
+        &repo,
+        RunArtifactFamily::Autopilot,
+        RunId::new("authored-supervisor-provenance")?,
+        "autopilot",
+    )?;
+    let record = writer.write_json(
+        &artifact_paths().plan,
+        &authored,
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    let bytes = writer.read_authenticated(&record.path, usize::try_from(record.bytes)?)?;
+
+    let mut replacement = authored.clone();
+    replacement["assignments"][0]["id"] = serde_json::json!("replacement-worker");
+    replacement["assignment_schedule"][0]["assignment_id"] =
+        serde_json::json!("replacement-worker");
+    let path = writer.run_dir().join(&record.path);
+    fs::write(&path, serde_json::to_vec_pretty(&replacement)?)?;
+    let reparsed = supervise::supervisor_plan_document_from_task_file(&repo, &path)?;
+    assert_eq!(
+        reparsed["assignment_schedule"][0]["assignment_id"],
+        "replacement-worker"
+    );
+    assert!(writer
+        .read_authenticated(&record.path, usize::try_from(record.bytes)?)
+        .is_err());
+
+    let bound = supervise::SupervisorPlanDocument::from_authored_autopilot_bytes(&repo, &bytes)?;
+    assert_eq!(
+        bound["assignment_schedule"],
+        authored["assignment_schedule"]
+    );
+    assert_eq!(bound["assignments"][0]["id"], "authenticated-worker");
+    Ok(())
+}
+
+#[test]
 fn autopilot_run_binds_the_nested_plan_before_supervisor_dispatch_admission() -> Result<()> {
     skip_without_containment!(ok);
     let temp = tempfile::tempdir()?;

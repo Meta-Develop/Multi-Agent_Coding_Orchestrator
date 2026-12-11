@@ -23,7 +23,7 @@ use std::collections::HashSet;
 /// Prior tokens of executable work assumed per work unit.
 pub(super) const PLAN_DEPTH_TOKENS_PER_WORK_UNIT: u64 = 200_000;
 
-/// Topology evidence for the Worker claims emitted by goal/spec lowering.
+/// Template comparison and workstream packing from goal/spec lowering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct PlanFanOutDecision {
     schema: &'static str,
@@ -35,6 +35,56 @@ pub(super) struct PlanFanOutDecision {
     graph_application: &'static str,
     groups_by_worker: BTreeMap<String, Vec<String>>,
     record: PlanFanOutEvaluation,
+}
+
+impl PlanFanOutDecision {
+    pub(super) fn report_value(
+        &self,
+        plan: &SupervisorPlan,
+        schedule: &[AssignmentScheduleEntry],
+    ) -> Result<Value> {
+        #[derive(Serialize)]
+        struct ScheduledAssignment<'a> {
+            #[serde(flatten)]
+            schedule_entry: &'a AssignmentScheduleEntry,
+            phase: AssignmentPhase,
+            role_category: RoleCategory,
+            nested_worker_proposals: Vec<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        struct Report<'a> {
+            #[serde(flatten)]
+            decision: &'a PlanFanOutDecision,
+            emitted_topology: Vec<ScheduledAssignment<'a>>,
+        }
+
+        let emitted_topology = schedule
+            .iter()
+            .map(|entry| {
+                let assignment = plan
+                    .assignments
+                    .get(entry.flattened_index)
+                    .filter(|assignment| assignment.id == entry.assignment_id)
+                    .context("fan-out receipt schedule does not match the validated assignments")?;
+                Ok(ScheduledAssignment {
+                    schedule_entry: entry,
+                    phase: assignment.phase,
+                    role_category: assignment.effective_role_category(),
+                    nested_worker_proposals: assignment
+                        .worker_assignments
+                        .iter()
+                        .map(|worker| worker.id.as_str())
+                        .collect(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        serde_json::to_value(Report {
+            decision: self,
+            emitted_topology,
+        })
+        .context("failed to serialize fan-out decision")
+    }
 }
 
 /// Pack whole heuristic workstreams under the frozen tree policy. The task
@@ -104,7 +154,10 @@ pub(super) fn apply_goal_spec_fanout(
         workload_prior,
         width_admission: "deferred to supervisor host, budget and live quota admission",
         model_admission: "deferred to authority-specific launch selection and qualification",
-        graph_application: "Worker topology applied at lowering; execution transitions use the supervisor's existing gates",
+        graph_application: concat!(
+            "The record compares policy templates. Lowering applies the selected Worker count. ",
+            "The emitted topology lists scheduled assignments and Worker proposals subject to parent approval."
+        ),
         groups_by_worker,
         record,
     })

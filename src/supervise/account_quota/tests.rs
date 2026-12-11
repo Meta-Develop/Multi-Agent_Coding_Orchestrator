@@ -2,7 +2,7 @@ use super::*;
 use crate::supervise::*;
 
 #[cfg(unix)]
-fn fixture(
+pub(in crate::supervise) fn fixture(
     limit: u64,
 ) -> (
     tempfile::TempDir,
@@ -482,6 +482,92 @@ fn weekly_selector_excludes_shared_unfunded_and_already_closed_routes() {
     assert_eq!(
         pools.map(|pool| pool.admission_open),
         [false, false, true, false, false, false]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_weekly_source_cannot_select_an_otherwise_eligible_paid_runtime() {
+    use crate::optimizer::{
+        ids::RuntimeSlug,
+        quota_pools::{
+            AccountId, ConsumptionSource, ExhaustionBehavior, PoolKind, PoolReference, ResetWindow,
+        },
+    };
+    use crate::selection::{select, selection_test_base_input};
+
+    let (_directory, store, mut source) = fixture(100);
+    source.runtime = "codex".into();
+    let paid = SharedAccountRoute {
+        runtime: "grok".into(),
+        admission: CoordinatorAccountAdmission::new(
+            crate::peer_quota::authority::PeerQuotaClient::CoordinatorLocal(store),
+            2,
+            11,
+            10,
+        )
+        .unwrap(),
+    };
+    let _guard = bind_shared_account_routes(vec![source, paid]).unwrap();
+    let dispatch = capture().unwrap().unwrap();
+    let observed_at = 1_000;
+    let reset_at = 1_600;
+    dispatch.record_weekly_exhaustion(
+        "codex",
+        WeeklyAllowanceExhausted {
+            observed_at_secs: observed_at,
+            reset_at_secs: Some(reset_at),
+        },
+        observed_at,
+    );
+
+    let mut input = selection_test_base_input();
+    input.catalogs.retain(|catalog| catalog.runtime != "cursor");
+    input.pools.retain(|pool| pool.runtime != "cursor");
+    for pool in &mut input.pools {
+        let source = pool.runtime == "codex";
+        pool.pool_reference = Some(PoolReference {
+            runtime: RuntimeSlug::new(&pool.runtime).unwrap(),
+            account: AccountId::new(if source { "subscription" } else { "paid" }).unwrap(),
+            window: ResetWindow::CalendarMonth,
+        });
+        pool.pool_kind = Some(if source {
+            PoolKind::SubscriptionIncluded
+        } else {
+            PoolKind::Metered
+        });
+        pool.exhaustion_behavior = Some(ExhaustionBehavior::FailClosed);
+        pool.observation_source = Some(ConsumptionSource::LocalObserved);
+        if source {
+            input.quota_source.clone_from(&pool.pool_reference);
+            input.constraints.forbidden_runtimes.insert("codex".into());
+        } else {
+            pool.entitlement_bounded = false;
+            pool.entitlement_capacity_units = 0;
+            pool.entitlement_remaining_units = 0;
+            pool.marginal_cost_microunits = 5;
+        }
+    }
+    assert_eq!(
+        select(&input).unwrap().choice.unwrap().candidate.runtime,
+        "grok"
+    );
+    let mut stale = input.clone();
+    let now = observed_at + WEEKLY_NOTICE_MAX_AGE_SECS + 1;
+    assert_eq!(dispatch.weekly_exhaustion("codex", now), None);
+    assert_eq!(
+        dispatch.weekly_admission_error("codex", now),
+        Some(PeerQuotaError::LedgerStale)
+    );
+    // The paid runtime can be the previous choice during a selector replay.
+    dispatch.constrain_weekly_selection(&mut stale, "grok", now);
+    let decision = select(&stale).unwrap();
+    assert!(decision.choice.is_none());
+    assert!(!decision.quota.unwrap().source_exhausted);
+    dispatch.constrain_weekly_selection(&mut input, "codex", reset_at);
+    assert_eq!(
+        select(&input).unwrap().choice.unwrap().candidate.runtime,
+        "grok"
     );
 }
 

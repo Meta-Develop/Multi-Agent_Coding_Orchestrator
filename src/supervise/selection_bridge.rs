@@ -1842,7 +1842,7 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
             let weekly_source = input.quota_source.as_ref().filter(|source| {
                 shared.is_some_and(|shared| {
                     shared
-                        .weekly_exhaustion(source.runtime.as_str(), now)
+                        .weekly_admission_error(source.runtime.as_str(), now)
                         .is_some()
                 })
             });

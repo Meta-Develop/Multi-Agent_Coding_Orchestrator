@@ -21,11 +21,13 @@ use super::{
 };
 use crate::artifacts::repository_authenticator_key_only;
 use crate::process_runner::ProcessCancellation;
+use crate::supervise::account_quota::WEEKLY_WARNING_PREFIX;
 use crate::supervise::messaging_bridge::with_supervisor_messaging_session;
 use crate::supervise::messaging_bridge::worker_requests::frozen::{
     WorkerInboxEndpoint, WorkerInboxResources, WorkerInboxTurn,
 };
 use crate::supervise::messaging_bridge::worker_requests::WorkerRequestInbox;
+use crate::supervise::FindingSeverity;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_and_collect_managed_parent_attempt<'budget>(
@@ -357,7 +359,7 @@ fn collect_isolated_parent_cycle<'budget>(
         if bound_source != source_attempt {
             bail!("isolated continuation left its source parent turn");
         }
-        let mut prepared = match prepare_child_attempt(
+        let mut prepared = match super::prepare_child_attempt_with_purpose(
             context,
             outcome,
             budget_policy,
@@ -369,22 +371,33 @@ fn collect_isolated_parent_cycle<'budget>(
             schema_path,
             worker_schema_path,
             auditor_schema_path,
-            Some(&continuation),
+            super::ChildAttemptPurpose::IsolatedParentContinuation(&continuation),
         )? {
             AssignmentExecutionDisposition::Continue(prepared) => prepared,
             AssignmentExecutionDisposition::Complete => {
                 bail!("isolated continuation stopped before dispatch")
             }
         };
-        require_read_only_native_off(&prepared, "isolated parent continuation")?;
-        prepared.command_admission = Some(admit_read_only(
-            context,
-            preflight,
-            next_attempt,
-            &prepared.command,
-        )?);
-        continuation.revalidate(context, preflight, next_attempt)?;
+        #[cfg(all(test, target_os = "linux"))]
+        super::managed_parent_controller_tests::configure_weekly_pre_entry_fixture(&mut prepared);
         let weekly_fallback = prepared.weekly_continuation_fallback;
+        let admission = require_read_only_native_off(&prepared, "isolated parent continuation")
+            .and_then(|()| admit_read_only(context, preflight, next_attempt, &prepared.command));
+        match admission {
+            Ok(admission) => prepared.command_admission = Some(admission),
+            Err(error) if weekly_fallback => {
+                if let Err(cleanup_error) =
+                    super::abandon_unstarted_attached_parent(context.artifacts, prepared)
+                {
+                    outcome.release_errors.push(format!(
+                        "unstarted isolated continuation cleanup failed: {cleanup_error:#}"
+                    ));
+                }
+                return Err(error.context(super::WeeklyContinuationBlocked));
+            }
+            Err(error) => return Err(error),
+        }
+        continuation.revalidate(context, preflight, next_attempt)?;
         let mut captured = super::dispatch_and_capture_child_attempt_with_release_state(
             context,
             outcome,
@@ -409,11 +422,49 @@ fn collect_isolated_parent_cycle<'budget>(
             std::mem::forget(captured);
             bail!("isolated final capture lost its actual settled return disposition");
         }
+        let run = &captured.external_run;
+        let weekly_exhausted = run.observed_weekly_allowance_exhaustion().is_some();
+        #[cfg(all(test, target_os = "linux"))]
+        let weekly_exhausted =
+            weekly_exhausted || super::managed_parent_controller_tests::weekly_return_fixture();
+        // A completed turn can report reaching the weekly limit. Collect its
+        // final report normally when the process itself completed successfully.
+        let weekly_stop = weekly_exhausted
+            && !run.timed_out
+            && run.budget_interruption().is_none()
+            && !super::external_process_completed(run, captured.launch_runtime);
         if let Err(error) =
-            super::require_managed_parent_final_capture(context, preflight, &captured)
+            super::require_managed_parent_final_capture(context, preflight, &captured, !weekly_stop)
         {
             std::mem::forget(captured);
             return Err(error);
+        }
+        if weekly_stop {
+            // Keep the returned evidence and consume the quiescent final scratches
+            // without treating an exhausted turn as a valid final report.
+            if let Err(error) = with_supervisor_artifacts(context.artifacts, |writer, _| {
+                import_external_attempt_evidence(
+                    writer,
+                    ExternalAttemptEvidenceContext {
+                        incoming_scratch: &captured.incoming_scratch,
+                        capture_scratch: &captured.capture_scratch,
+                        artifacts: &captured.attempt_artifacts,
+                        external_run: &captured.external_run,
+                        external_command: &captured.command,
+                        raw_report_validated: false,
+                        runtime: captured.launch_runtime,
+                    },
+                )
+            }) {
+                std::mem::forget(captured);
+                return Err(error)
+                    .context("exhausted isolated continuation evidence cleanup failed");
+            }
+            verified_final_capture = true;
+            return match captured.post_return_error.take() {
+                Some(error) => Err(error.context(super::WeeklyContinuationBlocked)),
+                None => Err(super::WeeklyContinuationBlocked.into()),
+            };
         }
         verified_final_capture = true;
         if let Some(error) = captured.post_return_error.take() {
@@ -467,24 +518,48 @@ fn collect_isolated_parent_cycle<'budget>(
     }
     let never_entered = release_state.load(std::sync::atomic::Ordering::Acquire) == 0;
     if !final_panicked && (never_entered || verified_final_capture) {
-        let retain_checkpoint = never_entered
-            && result.as_ref().is_err_and(|error| {
-                error
-                    .downcast_ref::<super::WeeklyContinuationBlocked>()
-                    .is_some()
-            });
-        let candidate_cleanup = if retain_checkpoint {
-            super::inspect_assignment_candidate(context, preflight).map(|inspection| {
-                outcome.candidate_inspection = Some(inspection);
-            })
-        } else {
-            completed.discard_review_candidate(context, preflight)
-        };
-        let cleanup = candidate_cleanup.and_then(|()| {
-            completed.release_completed_claims(context, preflight, source_attempt, turn, outcome)
+        let retain_checkpoint = result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<super::WeeklyContinuationBlocked>()
+                .is_some()
         });
+        let cleanup = (|| -> Result<_> {
+            let inspection = if retain_checkpoint {
+                if outcome.requires_scheduler_abort() {
+                    bail!("isolated checkpoint requires supervisor recovery");
+                }
+                let candidate = completed.review_candidate()?;
+                let inspection = super::inspect_assignment_candidate(context, preflight)?;
+                if inspection.changed_paths != candidate.paths {
+                    bail!("isolated checkpoint paths differ from the verified Worker candidate");
+                }
+                Some(inspection)
+            } else {
+                completed.discard_review_candidate(context, preflight)?;
+                None
+            };
+            completed.release_completed_claims(
+                context,
+                preflight,
+                source_attempt,
+                turn,
+                outcome,
+            )?;
+            Ok(inspection)
+        })();
         match cleanup {
-            Ok(()) => {
+            Ok(inspection) => {
+                if let Some(inspection) = inspection {
+                    outcome.candidate_inspection = Some(inspection);
+                    if let Some(warning) = outcome.findings.iter_mut().rev().find(|finding| {
+                        finding.severity == FindingSeverity::Warning
+                            && finding.message.starts_with(WEEKLY_WARNING_PREFIX)
+                    }) {
+                        warning.message.push_str(
+                            " Preserved the verified Worker candidate in the original worktree.",
+                        );
+                    }
+                }
                 held.retain_on_drop = false;
                 return result;
             }

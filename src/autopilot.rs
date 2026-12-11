@@ -1963,13 +1963,12 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let agent_id = attempt_agent_id(&options.run_id, 1)?;
     let supervisor_run_id = RunId::new(format!("{}-supervise", options.run_id.as_str()))?;
     let authored_document = if let Some(record) = authored_plan_record {
-        let (_, document) = supervise::supervisor_plan_and_document_from_task_file(
-            &repo,
-            run_dir.join(&artifacts.plan),
+        let bytes =
+            artifact_writer.read_authenticated(&record.path, usize::try_from(record.bytes)?)?;
+        Some(
+            supervise::SupervisorPlanDocument::from_authored_autopilot_bytes(&repo, &bytes)
+                .context("failed to normalize the validated autopilot supervisor shape")?,
         )
-        .context("failed to normalize the validated autopilot supervisor shape")?;
-        artifact_writer.read_authenticated(&record.path, usize::try_from(record.bytes)?)?;
-        Some(document)
     } else {
         None
     };

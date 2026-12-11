@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::action::{CanonicalEffort, HedgeTopology, TopologySpec, WorkerTopology};
 use super::evaluation_fn::{EvaluatedPolicy, EvaluationFunction, EvaluationOutcome};
 use super::ids::PolicyId;
-use super::policy::{planning_fanout_graph, PolicyEdge, PolicyNode};
+use super::policy::{planning_fanout_template, PolicyEdge, PolicyNode};
 
 /// Schema tag for serialized fan-out decision records.
 pub const FANOUT_DECISION_SCHEMA: &str = "mars.fanout_decision.v1";
@@ -198,8 +198,8 @@ impl PlanFanOutEvaluation {
     }
 }
 
-/// Evaluate the actual library graph topology using a cold-start cost and
-/// quality prior. The result defines total planned claims, never live width.
+/// Evaluate policy graph templates using a cold-start cost and quality prior.
+/// The result defines total planned Worker claims before schedule lowering.
 pub(crate) fn evaluate_plan_fanout(input: PlanFanOutInput) -> anyhow::Result<PlanFanOutEvaluation> {
     let maximum_workers = input.work_units.min(input.plan_worker_ceiling);
     anyhow::ensure!(
@@ -225,7 +225,7 @@ pub(crate) fn evaluate_plan_fanout(input: PlanFanOutInput) -> anyhow::Result<Pla
             hedge_trigger_risk_bp: 0,
         }]);
     for topology in topologies {
-        let graph = planning_fanout_graph(&topology, input.planning_gate)?;
+        let graph = planning_fanout_template(&topology, input.planning_gate)?;
         let worker_count = match &graph.topology.workers {
             WorkerTopology::One => 1,
             WorkerTopology::Parallel { count } => *count,

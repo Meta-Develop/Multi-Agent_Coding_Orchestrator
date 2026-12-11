@@ -82,7 +82,7 @@ fn refused_by_weekly_allowance(error: &anyhow::Error) -> bool {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("weekly allowance exhausted before the verified parent continuation")]
+#[error("weekly allowance exhaustion stopped the verified parent continuation")]
 struct WeeklyContinuationBlocked;
 
 fn record_returned_weekly_exhaustion(
@@ -92,21 +92,14 @@ fn record_returned_weekly_exhaustion(
     role: AgentRole,
     run: &ExternalAgentRun,
 ) {
-    let Some(observation) = run.observed_weekly_allowance_exhaustion() else {
-        return;
-    };
-    let runtime = runtime_name(runtime);
-    if let (Some(shared), Ok(now)) = (&ledger.shared_account, crate::budget_ledger::unix_now()) {
-        shared.record_weekly_exhaustion(runtime, observation, now);
-    }
-    outcome.findings.push(account_quota::weekly_finding(
-        observation,
-        runtime,
-        role.as_str(),
-        crate::account_admission::ExhaustionStage::MidExecution,
-        None,
-        None,
-    ));
+    outcome
+        .findings
+        .extend(account_quota::observe_weekly_exhaustion(
+            ledger,
+            role,
+            runtime,
+            run.observed_weekly_allowance_exhaustion(),
+        ));
 }
 
 fn nested_worker_launch_runtime(
@@ -3089,13 +3082,16 @@ enum ChildAttemptPurpose<'a, 'e> {
     CapacityRetry,
     ManagedParentInitial,
     ManagedParentContinuation(&'a ParentContinuationLaunch<'e>),
+    IsolatedParentContinuation(&'a ParentContinuationLaunch<'e>),
 }
 
 impl ChildAttemptPurpose<'_, '_> {
     fn is_managed_parent(&self) -> bool {
         matches!(
             self,
-            Self::ManagedParentInitial | Self::ManagedParentContinuation(_)
+            Self::ManagedParentInitial
+                | Self::ManagedParentContinuation(_)
+                | Self::IsolatedParentContinuation(_)
         )
     }
 }
@@ -3182,7 +3178,8 @@ fn prepare_child_attempt_with_purpose<'a>(
     purpose: ChildAttemptPurpose<'_, '_>,
 ) -> Result<AssignmentExecutionDisposition<Box<PreparedChildAttempt<'a>>>> {
     let continuation = match purpose {
-        ChildAttemptPurpose::ManagedParentContinuation(launch) => Some(launch),
+        ChildAttemptPurpose::ManagedParentContinuation(launch)
+        | ChildAttemptPurpose::IsolatedParentContinuation(launch) => Some(launch),
         ChildAttemptPurpose::Ordinary
         | ChildAttemptPurpose::CapacityRetry
         | ChildAttemptPurpose::ManagedParentInitial => None,
@@ -3285,8 +3282,11 @@ fn prepare_child_attempt_with_purpose<'a>(
             }
             if continuation_policy.is_none() {
                 outcome.assignment_failed = true;
-                outcome.candidate_inspection =
-                    Some(inspect_assignment_candidate(context, preflight)?);
+                // The isolated controller publishes its receipt after Worker cleanup.
+                if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
+                    outcome.candidate_inspection =
+                        Some(inspect_assignment_candidate(context, preflight)?);
+                }
             }
             outcome.findings.push(account_quota::weekly_finding(
                 observed,
@@ -3294,7 +3294,9 @@ fn prepare_child_attempt_with_purpose<'a>(
                 assignment.role.as_str(),
                 crate::account_admission::ExhaustionStage::MidExecution,
                 continuation_policy.as_ref().map(|_| runtime_name(target)),
-                Some(checkpoint.binding().2),
+                (continuation_policy.is_some()
+                    || matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)))
+                .then(|| checkpoint.binding().2),
             ));
             if continuation_policy.is_none() {
                 return Err(WeeklyContinuationBlocked.into());
@@ -3588,7 +3590,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         crate::external_agent::render_prompt_with_managed_worker_request_tool_appendix(
             attempt_prompt,
         )?
-    } else if matches!(purpose, ChildAttemptPurpose::ManagedParentContinuation(_)) {
+    } else if continuation.is_some() {
         attempt_prompt
     } else if launch_runtime_binds_assignment_messaging(launch_runtime) {
         crate::external_agent::render_prompt_with_assignment_messaging_protocol_appendix(
@@ -5449,6 +5451,7 @@ fn attached_parent_quiescence_refusal(
     run: &ExternalAgentRun,
     launch_runtime: SupervisorRuntime,
     worktree: &Path,
+    require_successful_completion: bool,
 ) -> Option<String> {
     let mut reasons = Vec::new();
     if !run.stdout.target_launch_attempted {
@@ -5457,7 +5460,7 @@ fn attached_parent_quiescence_refusal(
     if !run.scratch_quiescence_verified() {
         reasons.push("scratch quiescence was not verified");
     }
-    if !external_process_completed(run, launch_runtime) {
+    if require_successful_completion && !external_process_completed(run, launch_runtime) {
         reasons.push("external process did not complete");
     }
     if !external_containment_verified(run, launch_runtime) {
@@ -5595,6 +5598,7 @@ fn observe_returned_attached_parent_run<'a>(
         external_run,
         prepared.launch_runtime,
         &preflight.worktree.path,
+        true,
     ) {
         push_attached_parent_diagnostic(diagnostics, refusal);
     }
@@ -5824,6 +5828,7 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
                 run,
                 prepared.launch_runtime,
                 &preflight.worktree.path,
+                true,
             ) {
                 bail!("{refusal}");
             }
@@ -5972,6 +5977,7 @@ fn attached_parent_inspection_snapshot<'budget, 'turn>(
         run,
         capture.prepared.model_provenance.launch_runtime,
         &preflight.worktree.path,
+        true,
     ) {
         return Err(refusal);
     }
@@ -6102,6 +6108,7 @@ fn require_managed_parent_final_capture(
     context: &AssignmentExecutionContext<'_, '_>,
     preflight: &AssignmentExecutionPreflight<'_>,
     captured: &CapturedChildAttempt<'_>,
+    require_successful_completion: bool,
 ) -> Result<()> {
     let command = &captured.command;
     if preflight.assignment.role != AgentRole::ChildOrchestrator
@@ -6117,6 +6124,7 @@ fn require_managed_parent_final_capture(
         &captured.external_run,
         captured.launch_runtime,
         &preflight.worktree.path,
+        require_successful_completion,
     ) {
         bail!(refusal);
     }
@@ -6219,7 +6227,7 @@ fn prepare_managed_parent_final_attempt<'a>(
             source_attempt,
             current,
         )?;
-        require_managed_parent_final_capture(context, preflight, &captured)?;
+        require_managed_parent_final_capture(context, preflight, &captured, true)?;
         let parsed = parent_continuation_response::read_parent_continuation_final_report(
             captured.external_run.output_last_message(),
             &captured.attempt_artifacts.raw_report_relative,
@@ -6267,7 +6275,7 @@ fn prepare_managed_parent_isolated_final_attempt<'a>(
 ) -> Result<Box<PreparedManagedParentFinal<'a>>> {
     continuation.revalidate(context, preflight, continuation.binding().3)?;
     let (_view, workers) = completed.revalidate(context, preflight, source_attempt, current)?;
-    require_managed_parent_final_capture(context, preflight, &captured)?;
+    require_managed_parent_final_capture(context, preflight, &captured, true)?;
     let parsed = parent_continuation_response::read_parent_continuation_final_report(
         captured.external_run.output_last_message(),
         &captured.attempt_artifacts.raw_report_relative,
@@ -6339,7 +6347,7 @@ fn collect_prepared_managed_parent_isolated_final<'a>(
     source_attempt: usize,
     current: &WorkerInboxTurn<'_>,
 ) -> Result<CollectedChildAttempt<'a>> {
-    require_managed_parent_final_capture(context, preflight, &prepared.captured)?;
+    require_managed_parent_final_capture(context, preflight, &prepared.captured, true)?;
     completed.revalidate(context, preflight, source_attempt, current)?;
     // A parent that rejects its own Worker set is collected as a failed attempt,
     // as on the shared route, so the gate loop can run a correction cycle (#1050).

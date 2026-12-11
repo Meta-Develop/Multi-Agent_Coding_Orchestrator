@@ -434,6 +434,13 @@ struct BoundLoweringEvidence {
 }
 
 impl SupervisorPlanDocument {
+    /// Normalize the authenticated snapshot of Autopilot's validated authored shape.
+    pub(crate) fn from_authored_autopilot_bytes(repo: &Path, bytes: &[u8]) -> Result<Self> {
+        let contents = std::str::from_utf8(bytes).context("authored plan is not valid UTF-8")?;
+        let loaded = parse_supervisor_plan_with_consultant_in_repo(contents, Some(repo))?;
+        Self::from_loaded(&loaded)
+    }
+
     fn from_loaded(loaded: &LoadedSupervisorPlan) -> Result<Self> {
         let value = supervisor_plan_report_value(
             &loaded.plan,
@@ -479,7 +486,7 @@ impl SupervisorPlanDocument {
         let mut loaded =
             parse_supervisor_plan_with_effective_transform(&contents, Some(repo), |value| {
                 if *value != self.value {
-                    bail!("generated Autopilot supervisor plan changed before dispatch");
+                    bail!("bound Autopilot supervisor plan changed before dispatch");
                 }
                 Ok(())
             })?;
@@ -2231,11 +2238,28 @@ mod task_routing_lowering_tests {
                 selected["topology"]["workers"]["Parallel"]["count"],
                 worker_count
             );
+            assert_eq!(selected["topology"]["planner"], "Single");
+            assert!(selected["transitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|edge| edge["from"] == "plan" && edge["to"] == "execute"));
             assert!(selected["transitions"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|edge| { edge["from"] == "execute" && edge["to"] == "audit" }));
+            let [emitted] = receipt["emitted_topology"].as_array().unwrap().as_slice() else {
+                panic!("only the Execution parent is scheduled");
+            };
+            let mut scheduled = output["assignment_schedule"][0].clone();
+            scheduled["phase"] = output["assignments"][0]["phase"].clone();
+            scheduled["role_category"] = output["assignments"][0]["role_category"].clone();
+            scheduled["nested_worker_proposals"] =
+                json!(workers.iter().map(|worker| &worker.id).collect::<Vec<_>>());
+            assert_eq!(emitted, &scheduled);
+            assert_eq!(emitted["phase"], "execution");
+            assert!(emitted.get("parent_assignment_id").is_none());
             let smaller = &candidates[0];
             assert_eq!(
                 smaller["peak_work_tokens"],
@@ -2301,6 +2325,25 @@ mod task_routing_lowering_tests {
                 single["topology"]["planner"],
                 if planning_gate { "Single" } else { "None" }
             );
+            let emitted = receipt["emitted_topology"].as_array().unwrap();
+            let schedule = document["assignment_schedule"].as_array().unwrap();
+            assert_eq!(emitted.len(), schedule.len());
+            let execution = emitted.last().unwrap();
+            assert_eq!(execution["phase"], "execution");
+            assert_eq!(execution["nested_worker_proposals"], json!([]));
+            assert_eq!(
+                execution["parent_assignment_id"],
+                schedule.last().unwrap()["parent_assignment_id"]
+            );
+            if planning_gate {
+                assert_eq!(emitted[0]["phase"], "planning");
+                assert_eq!(
+                    execution["parent_assignment_id"],
+                    emitted[0]["assignment_id"]
+                );
+            } else {
+                assert!(execution.get("parent_assignment_id").is_none());
+            }
             assert_eq!(hedge["policy_id"], "fanout-delayed-hedge");
             assert!(hedge["explanation"]
                 .as_str()
@@ -2394,6 +2437,34 @@ mod task_routing_lowering_tests {
             .unwrap();
             let document = SupervisorPlanDocument::from_loaded(&generated).unwrap();
             assert_eq!(document["max_depth"], depth + 1);
+            let emitted = document["fanout_decision"]["emitted_topology"]
+                .as_array()
+                .unwrap();
+            let schedule = document["assignment_schedule"].as_array().unwrap();
+            assert_eq!(emitted.len(), schedule.len());
+            assert_eq!(emitted.len(), coordinators as usize);
+            for (emitted, entry) in emitted.iter().zip(schedule) {
+                assert_eq!(emitted["assignment_id"], entry["assignment_id"]);
+                assert_eq!(
+                    emitted["parent_assignment_id"],
+                    entry["parent_assignment_id"]
+                );
+                assert_eq!(emitted["depth"], entry["depth"]);
+            }
+            assert_eq!(
+                emitted[0]["phase"],
+                if depth == 3 { "planning" } else { "execution" }
+            );
+            let emitted_workers = emitted
+                .iter()
+                .flat_map(|entry| entry["nested_worker_proposals"].as_array().unwrap());
+            assert_eq!(
+                emitted_workers.cloned().collect::<Vec<_>>(),
+                expected_workers
+                    .iter()
+                    .map(|worker| json!(worker.id))
+                    .collect::<Vec<_>>()
+            );
             let decision = document["depth_decision"].clone();
             assert_eq!(decision["mode"], "applied");
             assert_eq!(
@@ -6277,7 +6348,7 @@ fn supervisor_plan_value_with_depth_evidence(
         if let Some(fanout) = &plan_metadata.applied_fanout_decision {
             object.insert(
                 "fanout_decision".to_string(),
-                serde_json::to_value(fanout).context("failed to serialize fan-out decision")?,
+                fanout.report_value(plan, &plan_metadata.assignment_schedule)?,
             );
         }
     }

@@ -97,8 +97,8 @@ pub(crate) struct SharedAccountDispatch {
 
 type DispatchReservations = BTreeMap<u64, (String, Option<CoordinatorAccountReservation>)>;
 
-// A cached provider notice can close admission during its freshness window.
-// It cannot supply positive capacity or replace the coordinator's reservation.
+// Freshness bounds warnings and fallback authorization. A stale notice still
+// closes admission until the known reset, after which the coordinator must admit.
 pub(crate) const WEEKLY_NOTICE_MAX_AGE_SECS: u64 = 300;
 pub(crate) const WEEKLY_WARNING_PREFIX: &str = "Weekly account allowance exhausted";
 
@@ -121,6 +121,32 @@ pub(super) fn weekly_launch_refusal(
         None,
         None,
     ))
+}
+
+pub(super) fn observe_weekly_exhaustion(
+    ledger: &RunBudgetLedger,
+    role: AgentRole,
+    runtime: SupervisorRuntime,
+    observation: Option<WeeklyAllowanceExhausted>,
+) -> Option<Finding> {
+    let observation = observation?;
+    let now = crate::budget_ledger::unix_now().ok()?;
+    let runtime = runtime_name(runtime);
+    if let Some(shared) = &ledger.shared_account {
+        shared.record_weekly_exhaustion(runtime, observation, now);
+    }
+    observation
+        .is_current(now, WEEKLY_NOTICE_MAX_AGE_SECS)
+        .then(|| {
+            weekly_finding(
+                observation,
+                runtime,
+                role.as_str(),
+                ExhaustionStage::MidExecution,
+                None,
+                None,
+            )
+        })
 }
 
 pub(super) fn weekly_finding(
@@ -245,7 +271,11 @@ impl SharedAccountDispatch {
             .copied()
     }
 
-    fn weekly_admission_error(&self, runtime: &str, now_secs: u64) -> Option<PeerQuotaError> {
+    pub(super) fn weekly_admission_error(
+        &self,
+        runtime: &str,
+        now_secs: u64,
+    ) -> Option<PeerQuotaError> {
         let observation = self.last_weekly_exhaustion(runtime)?;
         if observation
             .reset_at_secs
@@ -272,6 +302,12 @@ impl SharedAccountDispatch {
         source_runtime: &str,
         now_secs: u64,
     ) {
+        let source_runtime = input
+            .quota_source
+            .as_ref()
+            .map(|source| source.runtime.as_str())
+            .filter(|runtime| self.weekly_admission_error(runtime, now_secs).is_some())
+            .unwrap_or(source_runtime);
         self.constrain_weekly_pools(
             &mut input.pools,
             input.quota_source.as_ref(),
@@ -289,11 +325,14 @@ impl SharedAccountDispatch {
     ) {
         use crate::optimizer::quota_pools::{ExhaustionBehavior, PoolKind};
 
-        if self.weekly_exhaustion(source_runtime, now_secs).is_none() {
+        let source_error = self.weekly_admission_error(source_runtime, now_secs);
+        if source_error != Some(PeerQuotaError::QuotaExhausted) {
+            // Unknown source capacity cannot authorize any fallback.
             for pool in pools {
-                if self
-                    .weekly_admission_error(&pool.runtime, now_secs)
-                    .is_some()
+                if source_error.is_some()
+                    || self
+                        .weekly_admission_error(&pool.runtime, now_secs)
+                        .is_some()
                 {
                     pool.admission_open = false;
                 }
@@ -402,4 +441,4 @@ impl SharedAccountDispatch {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

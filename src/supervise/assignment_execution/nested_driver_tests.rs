@@ -1166,6 +1166,27 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
                     if case == "managed-cycle-isolated-final-malformed" {
                         run.output_last_message = Some(b"{invalid final".to_vec());
                     }
+                    if matches!(
+                        case,
+                        "managed-cycle-isolated-weekly-returned"
+                            | "managed-cycle-isolated-weekly-returned-with-drift"
+                    ) {
+                        run.exit_code = Some(1);
+                        run.publishable = false;
+                        run.output_last_message = None;
+                        assert!(!external_process_completed(&run, SupervisorRuntime::Codex));
+                        assert!(external_containment_verified(
+                            &run,
+                            SupervisorRuntime::Codex
+                        ));
+                        if case.ends_with("with-drift") {
+                            fs::write(
+                                command.cwd.join("src/lib.rs"),
+                                "// unexpected final turn edit\n",
+                            )
+                            .unwrap();
+                        }
+                    }
                     if case == "managed-cycle-isolated-final-unknown-containment"
                         || case == "managed-cycle-final-unknown-containment"
                     {
