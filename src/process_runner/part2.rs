@@ -1216,13 +1216,17 @@ impl AttachedProcessTree {
                         &mut cleanup,
                     );
                     if let Some(error) = validation_failure {
-                        return Err(start_gate_rollback_failure(
-                            child,
-                            label,
-                            command.to_string(),
-                            error,
-                            cleanup,
-                        ));
+                        return Err(ProcessRunError::IoSetup {
+                            label: label.to_string(),
+                            command: command.to_string(),
+                            source: pre_release_rollback_source(
+                                child,
+                                label,
+                                "pre-start owner callback rollback",
+                                error,
+                                cleanup,
+                            ),
+                        });
                     }
                     let cancelled = cancellation.is_cancelled()
                         || matches!(&released, Err(error) if error.is_cancelled());

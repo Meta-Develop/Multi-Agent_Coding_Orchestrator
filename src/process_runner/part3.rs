@@ -3555,7 +3555,7 @@ impl ContainedProcessSession<'_> {
     }
 
     pub(crate) fn operation_deadline(&self) -> Option<Instant> {
-        self.operation_deadline
+        earliest_deadline(self.operation_deadline, self.fixed_deadline.monotonic)
     }
 
     /// Verify the kernel peer against the guardian's exact target PID, its

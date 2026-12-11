@@ -916,6 +916,56 @@ fn private_channel_exit_watch_is_bound_to_the_held_incarnation() {
     assert!(PrivateTargetExitWatch::capture(std::process::id(), &start, temp.path()).is_none());
 }
 
+#[test]
+fn interactive_session_operation_deadline_respects_fixed_cutoff() {
+    let cancellation = ProcessCancellation::new();
+    let empty_reader = |stream| PipeReader {
+        stream,
+        receiver: None,
+        thread: None,
+        tee_helper: None,
+        capture: BoundedBuffer::new(64),
+        complete: true,
+        error: None,
+    };
+    let mut session = ContainedProcessSession {
+        lifecycle_process: None,
+        active_session_clock: None,
+        fixed_deadline: FixedProcessDeadline::default(),
+        #[cfg(target_os = "linux")]
+        peer_binding: None,
+        #[cfg(target_os = "linux")]
+        private_target: None,
+        label: "interactive deadline fixture".into(),
+        cancellation: &cancellation,
+        operation_deadline: None,
+        stdin: None,
+        stdin_bytes_written: 0,
+        max_stdin_bytes: 64,
+        pending_stdout: Vec::new(),
+        stdout_eof: true,
+        io_error: None,
+        output_drainers: OutputDrainers {
+            stdout: empty_reader("stdout"),
+            stderr: empty_reader("stderr"),
+            label: "interactive deadline fixture".into(),
+        },
+    };
+    let early = Instant::now();
+    let late = early + Duration::from_secs(1);
+
+    assert_eq!(session.operation_deadline(), None);
+    session.fixed_deadline.monotonic = Some(early);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.operation_deadline = Some(late);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.operation_deadline = Some(early);
+    session.fixed_deadline.monotonic = Some(late);
+    assert_eq!(session.operation_deadline(), Some(early));
+    session.fixed_deadline.monotonic = None;
+    assert_eq!(session.operation_deadline(), Some(early));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn private_channel_unknown_target_never_claims_exit() {
