@@ -2143,6 +2143,7 @@ struct AssignmentMetadata {
     parent_validation: Option<held_out::ParentValidationAuthority>,
     workers: BTreeMap<(String, String), WorkerAssignmentMetadata>,
     reasoning_efforts: BTreeMap<String, ReasoningEffort>,
+    authored_role_efforts: BTreeSet<AgentRole>,
     source_inputs:
         BTreeMap<String, Vec<crate::external_agent::researcher_inputs::ResearcherSourceInput>>,
     authored_independent_checks: BTreeMap<String, Vec<authored_checks::AuthoredIndependentCheck>>,
@@ -2184,6 +2185,18 @@ impl AssignmentMetadata {
         self.reasoning_efforts.get(assignment_id).copied()
     }
 
+    fn capture_authored_role_efforts(&mut self, plan: &SupervisorPlan) {
+        self.authored_role_efforts = plan
+            .role_models
+            .iter()
+            .filter_map(|(role, selection)| selection.reasoning_effort.is_some().then_some(*role))
+            .collect();
+    }
+
+    fn effort_was_requested(&self, role: AgentRole, assignment_id: &str) -> bool {
+        self.authored_role_efforts.contains(&role) || self.reasoning_effort(assignment_id).is_some()
+    }
+
     fn insert_direct_mechanical_duty(
         &mut self,
         assignment_id: String,
@@ -2216,6 +2229,7 @@ impl From<BTreeMap<(String, String), WorkerAssignmentMetadata>> for AssignmentMe
             workers,
             parent_validation: None,
             reasoning_efforts: BTreeMap::new(),
+            authored_role_efforts: BTreeSet::new(),
             source_inputs: BTreeMap::new(),
             authored_independent_checks: BTreeMap::new(),
             executors: BTreeMap::new(),

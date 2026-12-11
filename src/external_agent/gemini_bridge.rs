@@ -1465,10 +1465,13 @@ fn run_linux(
     run_linux_online(spec, cancellation, started, report, selected_authority)
 }
 
+pub(crate) const UNSUPPORTED_EFFORT: &str =
+    "Gemini managed bootstrap accepts a model only; reasoning effort is unsupported";
+
 #[cfg(any(target_os = "linux", test))]
-fn managed_model(spec: &ExternalAgentCommand) -> Result<&str> {
+pub(crate) fn managed_model(spec: &ExternalAgentCommand) -> Result<&str> {
     if spec.reasoning_effort.is_some() {
-        bail!("Gemini managed bootstrap accepts a model only; reasoning effort is unsupported");
+        bail!(UNSUPPORTED_EFFORT);
     }
     let model = spec
         .model
@@ -3587,7 +3590,7 @@ mod protocol_tests {
 
     #[test]
     fn gemini_managed_selection_refuses_unrendered_effort_and_invalid_models() -> Result<()> {
-        let command = ExternalAgentCommand::codex(
+        let mut command = ExternalAgentCommand::codex(
             Descriptor::GEMINI,
             "candidate",
             "prompt",
@@ -3597,13 +3600,12 @@ mod protocol_tests {
         )
         .with_model_selection(Some("gemini-2.5-pro".into()), None);
         assert_eq!(managed_model(&command)?, "gemini-2.5-pro");
-        let mut command = command;
         for effort in ["low", ""] {
             command.reasoning_effort = Some(effort.into());
-            assert!(managed_model(&command)
-                .unwrap_err()
-                .to_string()
-                .contains("reasoning effort is unsupported"));
+            assert_eq!(
+                managed_model(&command).unwrap_err().to_string(),
+                UNSUPPORTED_EFFORT
+            );
         }
         command.reasoning_effort = None;
         let oversized = "a".repeat(129);
@@ -3631,12 +3633,16 @@ mod protocol_tests {
             Duration::from_secs(1),
         )
         .with_workspace_access(WorkspaceAccess::ReadWrite)
+        .with_writable_launch_target(WritableLaunchTarget::ManagedChildWorktree)
         .with_runtime_adapter(
             RuntimeId::GeminiCli,
             RuntimeAdapterConfig::defaults(RuntimeId::GeminiCli),
         )
         .with_model_selection(Some("gemini-2.5-pro".into()), None);
-        assert!(managed_live_token_grant(&command).is_err());
+        assert_eq!(
+            managed_live_token_grant(&command).unwrap_err().to_string(),
+            "managed Gemini requires a finite live token reservation"
+        );
 
         let ledger = RunBudgetLedger::new(RunBudgetLimits {
             hard_tokens: Some(100),
@@ -3648,8 +3654,12 @@ mod protocol_tests {
             .context("missing test grant")?;
         command.bind_live_token_grant(Some(grant.clone()));
         assert_eq!(managed_live_token_grant(&command)?, grant);
+        // Changing a selected launch input after binding invalidates the grant.
         command.reasoning_effort = Some("low".into());
-        assert!(managed_live_token_grant(&command).is_err());
+        assert_eq!(
+            managed_live_token_grant(&command).unwrap_err().to_string(),
+            "live token grant launch binding changed"
+        );
         Ok(())
     }
 

@@ -409,33 +409,36 @@ pub fn evaluate_supervisor_selection_preflight(
                         "frozen role selection input is unavailable".to_string()
                     }),
                 );
-            if let Some(selection) = plan.role_models.get(&role) {
-                if let Err(error) = authored_override_runtime(plan, role, runtime)
-                    .and_then(|runtime| debug_override_for_role(role, runtime, selection))
-                {
-                    diagnostic.status = SelectionPreflightStatus::Rejected;
-                    diagnostic.rejection = Some(SelectionPreflightRejection::InvalidContract);
-                    diagnostic.message = error.to_string();
-                }
+            if let Err(error) = authored_role_selection(plan, role, runtime) {
+                diagnostic.status = SelectionPreflightStatus::Rejected;
+                diagnostic.rejection = Some(SelectionPreflightRejection::InvalidContract);
+                diagnostic.message = error.to_string();
             }
             diagnostics.push(diagnostic);
             continue;
         };
         let mut entry = entry.clone();
         // Saved evidence supplies capabilities, never an alternative override.
-        match plan
-            .role_models
-            .get(&role)
-            .map(|value| {
-                debug_override_for_role(
-                    role,
-                    authored_override_runtime(plan, role, runtime)?,
-                    value,
-                )
-            })
-            .transpose()
-        {
-            Ok(value) => entry.input.debug_override = value,
+        match authored_role_selection(plan, role, runtime) {
+            Ok((debug_override, model_only)) => {
+                entry.input.debug_override = debug_override;
+                if let Some(model) = model_only {
+                    let gemini = SupervisorRuntime::GeminiCli.as_str();
+                    let constraints = &mut entry.input.constraints;
+                    if !constraints.allowed_runtimes.is_empty()
+                        && !constraints.allowed_runtimes.contains(gemini)
+                    {
+                        constraints.forbidden_runtimes.insert(gemini.to_string());
+                    }
+                    if !constraints.allowed_models.is_empty()
+                        && !constraints.allowed_models.contains(model)
+                    {
+                        constraints.forbidden_models.insert(model.to_string());
+                    }
+                    constraints.allowed_runtimes = BTreeSet::from([gemini.to_string()]);
+                    constraints.allowed_models = BTreeSet::from([model.to_string()]);
+                }
+            }
             Err(error) => {
                 let mut diagnostic = unavailable_diagnostic(role, None, request, error.to_string());
                 diagnostic.task = Some(entry.input.task.clone());

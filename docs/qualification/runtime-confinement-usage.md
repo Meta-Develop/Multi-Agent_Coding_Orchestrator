@@ -161,9 +161,11 @@ not establish the actual provider bill.
   response model. No fixed model list is inferred from version; catalog and
   account admission remain required. Served effort is unknown. Explicit effort
   selection is unsupported because this model-only bootstrap does not render
-  a thinking configuration. The online launch rejects explicit effort and
-  missing or malformed model IDs before acquiring account launch authority.
-  Mismatched/multiple/fallback models refuse completion.
+  a thinking configuration. Preflight refuses explicit effort and missing or
+  malformed model IDs before acquiring account launch authority. The supervisor
+  uses the selected effort for routing and binds the Gemini Worker command to
+  the selected model alone. Mismatched, multiple or fallback models fail
+  completion identity checks.
 
 The [official headless reference](https://geminicli.com/docs/cli/headless/)
 distinguishes terminal `json` (one response/stats document) from `stream-json`
