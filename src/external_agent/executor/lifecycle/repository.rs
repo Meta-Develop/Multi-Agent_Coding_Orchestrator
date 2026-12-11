@@ -1,7 +1,7 @@
 //! Bounded, self-contained Git bundles. No clone, alternates, hooks or network.
 use anyhow::{bail, Context, Result};
-use flate2::{Decompress, FlushDecompress, Status};
 use git2::{Oid, Repository};
+use libz_sys as zlib;
 use std::{
     io::Write,
     path::Path,
@@ -276,42 +276,13 @@ fn validate_pack_resources(pack: &[u8], deadline: Instant) -> Result<()> {
             _ => bail!("unsupported Git pack object kind"),
         }
 
-        let mut decoder = Decompress::new(true);
-        let mut buffer = [0; 8192];
         let mut delta_header = [0; 20];
-        let mut header_len = 0;
-        loop {
-            if Instant::now() >= deadline {
-                bail!("assignment bundle validation deadline expired");
-            }
-            let before_in = decoder.total_in();
-            let before_out = decoder.total_out();
-            let status = decoder.decompress(objects, &mut buffer, FlushDecompress::None)?;
-            let consumed = usize::try_from(decoder.total_in() - before_in)?;
-            let produced = usize::try_from(decoder.total_out() - before_out)?;
-            objects = objects
-                .get(consumed..)
-                .context("invalid Git pack stream length")?;
-            if decoder.total_out() > declared as u64 {
-                bail!("Git pack object exceeds its declared decoded size");
-            }
-            if kind >= 6 {
-                let keep = produced.min(delta_header.len() - header_len);
-                delta_header[header_len..header_len + keep].copy_from_slice(&buffer[..keep]);
-                header_len += keep;
-            }
-            if status == Status::StreamEnd {
-                if decoder.total_out() != declared as u64 {
-                    bail!("Git pack object differs from its declared decoded size");
-                }
-                break;
-            }
-            if consumed == 0 && produced == 0 {
-                bail!("incomplete Git pack object stream");
-            }
-        }
+        let consumed = measure_pack_stream(objects, declared, deadline, &mut delta_header)?;
+        objects = objects
+            .get(consumed..)
+            .context("invalid Git pack stream length")?;
         if kind >= 6 {
-            let mut sizes = &delta_header[..header_len];
+            let mut sizes = &delta_header[..declared.min(delta_header.len())];
             let first = read_pack_byte(&mut sizes)?;
             let base = read_pack_size(&mut sizes, first, 7)?;
             let first = read_pack_byte(&mut sizes)?;
@@ -326,6 +297,81 @@ fn validate_pack_resources(pack: &[u8], deadline: Instant) -> Result<()> {
         bail!("trailing bytes in assignment bundle pack objects");
     }
     Ok(())
+}
+
+fn measure_pack_stream(
+    bytes: &[u8],
+    declared: usize,
+    deadline: Instant,
+    prefix: &mut [u8],
+) -> Result<usize> {
+    unsafe extern "C" fn allocate(
+        _: zlib::voidpf,
+        count: zlib::uInt,
+        bytes: zlib::uInt,
+    ) -> zlib::voidpf {
+        // SAFETY: zlib supplies the allocation dimensions. calloc checks their product.
+        unsafe { libc::calloc(count as usize, bytes as usize) }
+    }
+    unsafe extern "C" fn release(_: zlib::voidpf, address: zlib::voidpf) {
+        // SAFETY: zlib returns only pointers allocated by its paired callback.
+        unsafe { libc::free(address) }
+    }
+    let mut stream = zlib::z_stream {
+        next_in: bytes.as_ptr().cast_mut(),
+        avail_in: bytes.len().try_into()?,
+        total_in: 0,
+        next_out: std::ptr::null_mut(),
+        avail_out: 0,
+        total_out: 0,
+        msg: std::ptr::null_mut(),
+        state: std::ptr::null_mut(),
+        zalloc: allocate,
+        zfree: release,
+        opaque: std::ptr::null_mut(),
+        data_type: 0,
+        adler: 0,
+        reserved: 0,
+    };
+    let stream_size = std::mem::size_of::<zlib::z_stream>().try_into()?;
+    // SAFETY: The initialized C layout and allocation callbacks match the linked version.
+    if unsafe { zlib::inflateInit_(&mut stream, zlib::zlibVersion(), stream_size) } != zlib::Z_OK {
+        bail!("could not initialize the Git pack decoder");
+    }
+    let mut buffer = [0u8; 8192];
+    let result = (|| {
+        let mut retained = 0;
+        loop {
+            if Instant::now() >= deadline {
+                bail!("assignment bundle validation deadline expired");
+            }
+            let before = stream.total_in;
+            stream.next_out = buffer.as_mut_ptr();
+            stream.avail_out = buffer.len() as zlib::uInt;
+            // SAFETY: zlib reads the live input slice and writes only within the live output buffer.
+            let status = unsafe { zlib::inflate(&mut stream, zlib::Z_NO_FLUSH) };
+            let produced = buffer.len() - stream.avail_out as usize;
+            let decoded = usize::try_from(stream.total_out)?;
+            if decoded > declared {
+                bail!("Git pack object exceeds its declared decoded size");
+            }
+            let keep = produced.min(prefix.len() - retained);
+            prefix[retained..retained + keep].copy_from_slice(&buffer[..keep]);
+            retained += keep;
+            if status == zlib::Z_STREAM_END {
+                if decoded != declared {
+                    bail!("Git pack object differs from its declared decoded size");
+                }
+                return Ok(usize::try_from(stream.total_in)?);
+            }
+            if status != zlib::Z_OK || (before == stream.total_in && produced == 0) {
+                bail!("invalid or incomplete Git pack object stream");
+            }
+        }
+    })();
+    // SAFETY: Initialization succeeded, and the stream has remained at the original address.
+    unsafe { zlib::inflateEnd(&mut stream) };
+    result
 }
 
 fn read_pack_byte(bytes: &mut &[u8]) -> Result<u8> {

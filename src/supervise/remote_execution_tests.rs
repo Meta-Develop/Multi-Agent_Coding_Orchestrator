@@ -2354,7 +2354,7 @@ fn ssh_dispatch_recovers_authenticated_custody_with_exhausted_shared_quota() -> 
                     assignment_executor::dispatch_assignment_external(
                         metadata,
                         &fixture.repo,
-                        &RunId::new(&identity.run_id)?,
+                        &crate::orchestrator::RunId::new(&identity.run_id)?,
                         &identity.assignment_id,
                         worker_id,
                         1,
