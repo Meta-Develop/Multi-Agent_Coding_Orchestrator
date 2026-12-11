@@ -106,16 +106,18 @@ fn repository_map_cli_output_validates_and_required_entry_drift_fails() -> Resul
 #[cfg(unix)]
 #[test]
 fn supervise_collect_cli_advertises_and_validates_its_interrupted_contract() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::DirBuilderExt;
 
     let temp = TempDir::new().context("create supervise collect fixture root")?;
     let repository = temp.path().join("repository");
     Repository::init(&repository).context("initialize supervise collect repository")?;
     let run_id = "schema-collect-interrupted";
     let run_dir = repository.join(".mars/o2/runs").join(run_id);
-    fs::create_dir_all(&run_dir).context("create interrupted supervise run directory")?;
-    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
-        .context("secure interrupted supervise run directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&run_dir)
+        .context("create private interrupted supervise run directories")?;
 
     let output = run_json_refusal_in(
         &repository,

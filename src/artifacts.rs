@@ -882,8 +882,9 @@ impl ArtifactRunWriter {
         if run_id.as_str() != binding.run_id {
             bail!("artifact resume binding run id is not canonical");
         }
-        let run_root = open_existing_run_root(&repository, binding.family)?;
-        ensure_private_directory(run_root.path())?;
+        let run_root = find_artifact_run_root(&repository, binding.family, &run_id)?
+            .context("artifact resume run directory is missing")?;
+        let run = open_private_artifact_run(&run_root, &run_id)?;
         if matches!(
             artifact_context(&repository, true)?,
             Some(crate::repository_state::RepositoryStateContext::External { .. })
@@ -903,25 +904,21 @@ impl ArtifactRunWriter {
                     .context("missing control placement")?,
             )?;
         }
+        let lock_root = control.as_ref().map_or(&run, |control| &control.run);
+        verify_writer_evidence_at(&binding.writer_evidence, &run_root, &run, lock_root)?;
         let control_family = control_family_root(&repository, binding.family.into(), false)?;
         let family_lock_root = control_family.as_ref().unwrap_or(&run_root);
         let root_lock = BoundArtifactLock::acquire(family_lock_root, ROOT_LOCK_FILE)?;
         root_lock.verify(family_lock_root)?;
         let result = (|| -> Result<Self> {
-            let reserved = run_root
-                .bind_existing_direct_child_directory(run_id.as_str())
-                .context("artifact resume run directory is missing or unsafe")?;
-            let run = SafeRoot::open_existing(reserved.path())?;
-            ensure_private_directory(run.path())?;
             let lock_root = control.as_ref().map_or(&run, |control| &control.run);
+            verify_artifact_run_coordinate(&repository, binding.family, &run_id, &run_root)?;
+            verify_writer_evidence_at(&binding.writer_evidence, &run_root, &run, lock_root)?;
             if finalization_marker_name(lock_root)?.is_some() {
                 bail!("artifact resume run is already finalized");
             }
             let run_lock = BoundArtifactLock::acquire(lock_root, RUN_LOCK_FILE)?;
-            if binding.writer_evidence.run_root_identity != *run_root.identity()
-                || binding.writer_evidence.run_identity != *run.identity()
-                || binding.writer_evidence.writer_lock_identity != run_lock.lock_identity
-            {
+            if binding.writer_evidence.writer_lock_identity != run_lock.lock_identity {
                 bail!("artifact resume writer identity binding changed");
             }
             verify_writer_evidence_at(&binding.writer_evidence, &run_root, &run, lock_root)?;
@@ -1767,11 +1764,9 @@ impl ArtifactRunReader {
     pub fn open(repo: impl AsRef<Path>, family: RunArtifactFamily, run_id: &RunId) -> Result<Self> {
         let repository = discover_artifact_repository(repo.as_ref())?;
         let _context = artifact_context(&repository, false)?;
-        let run_root = open_existing_run_root(&repository, family)?;
-        ensure_private_directory(run_root.path())?;
-        let reserved = run_root.bind_existing_direct_child_directory(run_id.as_str())?;
-        let run = SafeRoot::open_existing(reserved.path())?;
-        ensure_private_directory(run.path())?;
+        let run_root = find_artifact_run_root(&repository, family, run_id)?
+            .context("artifact run directory is missing")?;
+        let run = open_private_artifact_run(&run_root, run_id)?;
         let control = open_artifact_control(&repository, family, run_id.as_str(), false)?;
         if control.is_none() && external_artifact_selection(&repository)? {
             bail!("external artifact control placement is absent; refusing payload authority fallback");
@@ -1823,6 +1818,7 @@ impl ArtifactRunReader {
         }
         run.verify()?;
         run_root.verify()?;
+        verify_artifact_run_coordinate(&repository, family, run_id, &run_root)?;
         mac_key.verify_epoch()?;
         if let Some(control) = &control {
             control.verify(
@@ -1846,6 +1842,15 @@ impl ArtifactRunReader {
 
     pub fn finalization(&self) -> &ArtifactFinalization {
         &self.finalization
+    }
+
+    pub(crate) fn verify_run_directory(&self, expected: &SafeRoot) -> Result<()> {
+        expected.verify()?;
+        self.run.verify()?;
+        if self.run.path() != expected.path() || self.run.identity() != expected.identity() {
+            bail!("authenticated artifact run directory differs from the resolved coordinate");
+        }
+        Ok(())
     }
 
     pub fn read(&self, relative: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -1949,6 +1954,22 @@ pub fn final_report_path(repo: &Path, family: RunArtifactFamily, run_id: &RunId)
     run_dir(repo, family, run_id).join(family.final_report_relative_path())
 }
 
+/// Binds an existing payload directory without creating state or trusting a marker.
+pub(crate) fn resolve_existing_run(
+    repo: &Path,
+    family: RunArtifactFamily,
+    run_id: &RunId,
+) -> Result<Option<SafeRoot>> {
+    let repository = discover_artifact_repository(repo)?;
+    let Some(root) = find_artifact_run_root(&repository, family, run_id)? else {
+        return Ok(None);
+    };
+    let run = open_private_artifact_run(&root, run_id)?;
+    verify_artifact_run_coordinate(&repository, family, run_id, &root)?;
+    run.verify()?;
+    Ok(Some(run))
+}
+
 /// Existing-only marker selection shared by run/status/collect. External mode
 /// never consults a payload marker or initializes an absent control namespace.
 pub(crate) fn finalization_marker_present(
@@ -1958,6 +1979,7 @@ pub(crate) fn finalization_marker_present(
 ) -> Result<bool> {
     let repository = discover_artifact_repository(repo)?;
     let _context = artifact_context(&repository, false)?;
+    let root = find_artifact_run_root(&repository, family, run_id)?;
     if let Some(control) = open_artifact_control(&repository, family, run_id.as_str(), false)? {
         control.placement()?;
         return Ok(finalization_marker_name(&control.run)?.is_some());
@@ -1965,13 +1987,10 @@ pub(crate) fn finalization_marker_present(
     if external_artifact_selection(&repository)? {
         return Ok(false);
     }
-    let Some(root) = open_optional_run_root(&repository, family)? else {
+    let Some(root) = root else {
         return Ok(false);
     };
-    if !root.direct_child_exists(run_id.as_str())? {
-        return Ok(false);
-    }
-    let run = SafeRoot::open_existing(root.direct_child(run_id.as_str())?)?;
+    let run = open_marker_scan_run(&root, OsStr::new(run_id.as_str()))?;
     Ok(finalization_marker_name(&run)?.is_some())
 }
 
@@ -1997,6 +2016,7 @@ pub fn ensure_run_dir_available(
                 root.path().join(run_id.as_str()).display()
             );
         }
+        ensure_retained_run_id_available(&repository, family, run_id)?;
         let reserved = root.reserve_direct_child_directory(run_id.as_str())?;
         reserved.verify(&root)
     })();
@@ -2028,7 +2048,7 @@ pub fn generate_run_id(repo: &Path, family: RunArtifactFamily) -> Result<RunId> 
         .context("system clock is before UNIX epoch")?
         .as_millis();
     let repository = discover_artifact_repository(repo)?;
-    let root = open_optional_run_root(&repository, family)?;
+    let roots = artifact_payload_roots(&repository, family.into())?;
     for suffix in 0..1000u16 {
         let candidate = RunId::new(format!(
             "{}-{}-{}-{}",
@@ -2037,10 +2057,7 @@ pub fn generate_run_id(repo: &Path, family: RunArtifactFamily) -> Result<RunId> 
             process::id(),
             suffix
         ))?;
-        let exists = match &root {
-            Some(root) => root.direct_child_exists(candidate.as_str())?,
-            None => false,
-        };
+        let exists = select_artifact_run_root(&roots, &candidate)?.is_some();
         if !exists
             && open_artifact_control(&repository, family, candidate.as_str(), false)?.is_none()
         {
@@ -2060,10 +2077,17 @@ pub fn list_runs(
 ) -> Result<RunArtifactListReport> {
     let repository = discover_artifact_repository(repo.as_ref())?;
     artifact_context(&repository, false)?;
-    let runs = match open_optional_run_root(&repository, family)? {
-        Some(root) => sorted_run_summaries(&repository, &root, family)?,
-        None => Vec::new(),
-    };
+    let roots = artifact_payload_roots(&repository, family.into())?;
+    let mut runs = Vec::new();
+    for (root, run_ids) in roots.iter().zip(artifact_run_ids_by_root(&roots)?) {
+        runs.extend(run_summaries(&repository, root, family, run_ids)?);
+    }
+    runs.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| right.run_id.cmp(&left.run_id))
+    });
     Ok(RunArtifactListReport {
         family,
         run_root: family.run_root(),
@@ -2141,11 +2165,17 @@ fn prune_artifacts_at<F: Copy>(
 ) -> Result<RunArtifactPruneReport<F>> {
     let repository = discover_artifact_repository(repo)?;
     artifact_context(&repository, !dry_run)?;
-    let root = open_optional_retention_root(&repository, family)?;
+    let roots = if family.authenticated().is_some() {
+        artifact_payload_roots(&repository, family)?
+    } else {
+        open_optional_retention_root(&repository, family)?
+            .into_iter()
+            .collect()
+    };
     // Dry-run is strictly read-only, including coordination metadata. Apply
     // creates/acquires the family lock before taking its inventory.
-    let control_family = control_family_root(&repository, family, !dry_run && root.is_some())?;
-    if root.is_none()
+    let control_family = control_family_root(&repository, family, !dry_run && !roots.is_empty())?;
+    if roots.is_empty()
         && (dry_run
             || !control_family
                 .as_ref()
@@ -2155,68 +2185,101 @@ fn prune_artifacts_at<F: Copy>(
     {
         return Ok(empty_prune_report(family, report_family, policy, dry_run));
     }
-    let family_lock_root = control_family
-        .as_ref()
-        .or(root.as_ref())
-        .context("artifact retention lock root is missing")?;
-    let root_lock = if dry_run {
-        None
+    let lock_roots = if let Some(control) = &control_family {
+        std::slice::from_ref(control)
     } else {
-        let lock_name = if family == ArtifactRetentionFamily::Program {
-            RETENTION_LOCK_FILE
-        } else {
-            ROOT_LOCK_FILE
-        };
-        Some(BoundArtifactLock::acquire(family_lock_root, lock_name)?)
+        roots.as_slice()
     };
-    verify_optional_artifact_lock(root_lock.as_ref(), family_lock_root)?;
-    let result = (|| -> Result<RunArtifactPruneReport<F>> {
-        if let (Some(control), Some(lock)) = (&control_family, &root_lock) {
-            recover_external_artifact_retention(&repository, family, control, lock)?;
+    let lock_name = if family == ArtifactRetentionFamily::Program {
+        RETENTION_LOCK_FILE
+    } else {
+        ROOT_LOCK_FILE
+    };
+    // Local writers coordinate through the lock in their own payload root.
+    // Hold both roots in canonical-then-retained order for a single policy pass.
+    let root_locks = lock_roots
+        .iter()
+        .map(|root| {
+            (!dry_run)
+                .then(|| BoundArtifactLock::acquire(root, lock_name))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let verify_locks = || {
+        for (root, lock) in lock_roots.iter().zip(&root_locks) {
+            verify_optional_artifact_lock(lock.as_ref(), root)?;
         }
-        let Some(root) = root.as_ref() else {
-            return Ok(empty_prune_report(family, report_family, policy, dry_run));
-        };
-        #[cfg(target_os = "linux")]
-        {
-            // Interrupted legacy deletions have no remaining inventory item.
-            // Recover proofs and sentinel-bound terminal transactions while the
-            // family lock is held, or validate the quarantine read-only during
-            // dry-run before reporting retention results.
-            let name = retention_quarantine_name(family);
-            if root.direct_child_exists(name)? {
-                let binding = root.bind_existing_direct_child_directory(name)?;
-                let quarantine = SafeRoot::open_existing(binding.path())?;
-                if let Some(lock) = &root_lock {
-                    lock.verify(family_lock_root)?;
-                    recover_retention_quarantine_proofs(root, &quarantine)?;
-                    lock.verify(family_lock_root)?;
-                } else {
-                    inspect_retention_quarantine_read_only(&quarantine)?;
+        Ok(())
+    };
+    verify_locks()?;
+    let result = (|| -> Result<RunArtifactPruneReport<F>> {
+        if family.authenticated().is_some() && roots.len() > 1 {
+            artifact_run_ids_by_root(&roots)?;
+            if let Some(control) = &control_family {
+                if let Some(intent) = read_retention_intent(control)? {
+                    for root in &roots {
+                        if root.identity() != &intent.payload_root
+                            && root.direct_child_exists(&intent.run_id)?
+                        {
+                            bail!("artifact retention intent has a competing payload coordinate");
+                        }
+                    }
                 }
             }
         }
-        let items = retention_items(&repository, root, family)?;
-        let scanned_bytes = items.iter().try_fold(0u64, |total, item| {
+        if let (Some(control), Some(Some(lock))) = (&control_family, root_locks.first()) {
+            recover_external_artifact_retention(&repository, family, control, lock)?;
+        }
+        if roots.is_empty() {
+            return Ok(empty_prune_report(family, report_family, policy, dry_run));
+        }
+        let mut items = Vec::new();
+        for (root_index, root) in roots.iter().enumerate() {
+            #[cfg(target_os = "linux")]
+            {
+                // Interrupted legacy deletions have no remaining inventory item.
+                // Recover proofs and sentinel-bound terminal transactions while the
+                // family lock is held, or validate the quarantine read-only during
+                // dry-run before reporting retention results.
+                let name = retention_quarantine_name(family);
+                if root.direct_child_exists(name)? {
+                    let binding = root.bind_existing_direct_child_directory(name)?;
+                    let quarantine = SafeRoot::open_existing(binding.path())?;
+                    if !dry_run {
+                        verify_locks()?;
+                        recover_retention_quarantine_proofs(root, &quarantine)?;
+                        verify_locks()?;
+                    } else {
+                        inspect_retention_quarantine_read_only(&quarantine)?;
+                    }
+                }
+            }
+            items.extend(
+                retention_items(&repository, root, family)?
+                    .into_iter()
+                    .map(|item| (root_index, item)),
+            );
+        }
+        items.sort_by(|(_, left), (_, right)| retention_item_order(left, right));
+        let scanned_bytes = items.iter().try_fold(0u64, |total, (_, item)| {
             total
                 .checked_add(item.bytes)
                 .context("artifact retention byte total overflow")
         })?;
-        let compressible_log_bytes = items.iter().try_fold(0u64, |total, item| {
+        let compressible_log_bytes = items.iter().try_fold(0u64, |total, (_, item)| {
             total
                 .checked_add(item.compressible_log_bytes)
                 .context("artifact compressible-log byte total overflow")
         })?;
         let unfinalized_bytes = items
             .iter()
-            .filter(|item| item.state != RetentionItemState::Finalized)
-            .try_fold(0u64, |total, item| {
+            .filter(|(_, item)| item.state != RetentionItemState::Finalized)
+            .try_fold(0u64, |total, (_, item)| {
                 total
                     .checked_add(item.bytes)
                     .context("unfinalized artifact byte total overflow")
             })?;
 
-        let mut quarantine = None;
         let mut entries = Vec::with_capacity(items.len());
         let mut cumulative_bytes = 0u64;
         let mut kept_count = 0usize;
@@ -2227,7 +2290,15 @@ fn prune_artifacts_at<F: Copy>(
         let mut would_reclaim_bytes = 0u64;
         let mut refused_bytes = 0u64;
 
-        for (index, item) in items.into_iter().enumerate() {
+        for (index, (root_index, item)) in items.into_iter().enumerate() {
+            let root = &roots[root_index];
+            let lock_index = if control_family.is_some() {
+                0
+            } else {
+                root_index
+            };
+            let family_lock_root = &lock_roots[lock_index];
+            let root_lock = root_locks[lock_index].as_ref();
             cumulative_bytes = cumulative_bytes
                 .checked_add(item.bytes)
                 .context("artifact retention cumulative byte total overflow")?;
@@ -2427,7 +2498,7 @@ fn prune_artifacts_at<F: Copy>(
                         }
                     }
 
-                    if let Some(root_lock) = root_lock.as_ref() {
+                    if let Some(root_lock) = root_lock {
                         root_lock.verify(family_lock_root)?;
                     }
                     let rebound =
@@ -2535,22 +2606,18 @@ fn prune_artifacts_at<F: Copy>(
                         continue;
                     }
 
-                    let root_lock = root_lock
-                        .as_ref()
-                        .context("apply retention is missing its root lock")?;
-                    delete_retention_item(
-                        ArtifactRetentionDeletion {
-                            repository: &repository,
-                            family,
-                            family_lock_root,
-                            root,
-                            root_lock,
-                            quarantine_directory: retention_quarantine_name(family),
-                            item: &item,
-                            run_lock: held_unfinalized_lock.as_ref(),
-                        },
-                        &mut quarantine,
-                    )?;
+                    let root_lock =
+                        root_lock.context("apply retention is missing its root lock")?;
+                    delete_retention_item(ArtifactRetentionDeletion {
+                        repository: &repository,
+                        family,
+                        family_lock_root,
+                        root,
+                        root_lock,
+                        quarantine_directory: retention_quarantine_name(family),
+                        item: &item,
+                        run_lock: held_unfinalized_lock.as_ref(),
+                    })?;
                     reclaimed_bytes = reclaimed_bytes
                         .checked_add(item.bytes)
                         .context("reclaimed artifact byte total overflow")?;
@@ -2613,9 +2680,8 @@ fn prune_artifacts_at<F: Copy>(
                         continue;
                     }
 
-                    let root_lock = root_lock
-                        .as_ref()
-                        .context("apply retention is missing its root lock")?;
+                    let root_lock =
+                        root_lock.context("apply retention is missing its root lock")?;
                     root_lock.verify(family_lock_root)?;
                     let rebound =
                         root.bind_existing_managed_direct_child_directory(&item.run_id)?;
@@ -2653,19 +2719,16 @@ fn prune_artifacts_at<F: Copy>(
                         ));
                         continue;
                     }
-                    delete_retention_item(
-                        ArtifactRetentionDeletion {
-                            repository: &repository,
-                            family,
-                            family_lock_root,
-                            root,
-                            root_lock,
-                            quarantine_directory: retention_quarantine_name(family),
-                            item: &item,
-                            run_lock: Some(&run_lock.lock),
-                        },
-                        &mut quarantine,
-                    )?;
+                    delete_retention_item(ArtifactRetentionDeletion {
+                        repository: &repository,
+                        family,
+                        family_lock_root,
+                        root,
+                        root_lock,
+                        quarantine_directory: retention_quarantine_name(family),
+                        item: &item,
+                        run_lock: Some(&run_lock.lock),
+                    })?;
                     reclaimed_bytes = reclaimed_bytes
                         .checked_add(item.bytes)
                         .context("reclaimed artifact byte total overflow")?;
@@ -2681,7 +2744,7 @@ fn prune_artifacts_at<F: Copy>(
             }
         }
 
-        verify_optional_artifact_lock(root_lock.as_ref(), family_lock_root)?;
+        verify_locks()?;
         let planned_reclaimed_bytes = if dry_run {
             would_reclaim_bytes
         } else {
@@ -2715,12 +2778,7 @@ fn prune_artifacts_at<F: Copy>(
             entries,
         })
     })();
-    match root_lock.as_ref() {
-        Some(root_lock) => {
-            finish_with_artifact_lock_verification(result, root_lock.verify(family_lock_root))
-        }
-        None => result,
-    }
+    finish_with_artifact_lock_verification(result, verify_locks())
 }
 
 pub fn artifact_ordering() -> &'static str {
@@ -2770,11 +2828,17 @@ fn artifact_payload_roots(
 ) -> Result<Vec<SafeRoot>> {
     let current = repository.worktree.join(family.run_root());
     let retained = retained_artifact_payload_root(repository, family)?;
-    [current, retained]
+    let roots = [current, retained]
         .into_iter()
         .map(open_optional_artifact_payload_root)
         .filter_map(Result::transpose)
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if let [current, retained] = roots.as_slice() {
+        if current.identity() == retained.identity() {
+            bail!("current and retained artifact roots have the same identity");
+        }
+    }
+    Ok(roots)
 }
 
 fn retained_artifact_payload_root(
@@ -2788,16 +2852,21 @@ fn retained_artifact_payload_root(
 }
 
 fn open_optional_artifact_payload_root(path: PathBuf) -> Result<Option<SafeRoot>> {
-    match fs::symlink_metadata(&path) {
-        Ok(_) => SafeRoot::open_existing(&path).map(Some).with_context(|| {
+    match SafeRoot::open_existing(&path) {
+        Ok(root) => Ok(Some(root)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error).with_context(|| {
             format!(
                 "existing artifact payload root is unsafe: {}",
                 path.display()
             )
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error)
-            .with_context(|| format!("failed to inspect retention root {}", path.display())),
     }
 }
 
@@ -2806,18 +2875,18 @@ fn retention_items(
     root: &SafeRoot,
     family: ArtifactRetentionFamily,
 ) -> Result<Vec<RetentionItem>> {
-    let mut items = if let Some(authenticated) = family.authenticated() {
-        authenticated_retention_items(repository, root, authenticated)?
+    if let Some(authenticated) = family.authenticated() {
+        authenticated_retention_items(repository, root, authenticated)
     } else {
-        external_retention_items(root, family)?
-    };
-    items.sort_by(|left, right| {
-        right
-            .modified
-            .cmp(&left.modified)
-            .then_with(|| right.run_id.cmp(&left.run_id))
-    });
-    Ok(items)
+        external_retention_items(root, family)
+    }
+}
+
+fn retention_item_order(left: &RetentionItem, right: &RetentionItem) -> std::cmp::Ordering {
+    right
+        .modified
+        .cmp(&left.modified)
+        .then_with(|| right.run_id.cmp(&left.run_id))
 }
 
 fn authenticated_retention_items(
@@ -2826,7 +2895,7 @@ fn authenticated_retention_items(
     family: RunArtifactFamily,
 ) -> Result<Vec<RetentionItem>> {
     let mut items = Vec::new();
-    for summary in sorted_run_summaries(repository, root, family)? {
+    for summary in run_summaries(repository, root, family, artifact_run_ids(root)?)? {
         let binding = root.bind_existing_managed_direct_child_directory(&summary.run_id)?;
         if binding.identity() != &summary.identity {
             bail!(
@@ -3068,10 +3137,7 @@ struct ArtifactRetentionDeletion<'a> {
     run_lock: Option<&'a KernelStateLock>,
 }
 
-fn delete_retention_item(
-    deletion: ArtifactRetentionDeletion<'_>,
-    quarantine: &mut Option<SafeRoot>,
-) -> Result<()> {
+fn delete_retention_item(deletion: ArtifactRetentionDeletion<'_>) -> Result<()> {
     let ArtifactRetentionDeletion {
         repository,
         family,
@@ -3083,13 +3149,10 @@ fn delete_retention_item(
         run_lock,
     } = deletion;
     root_lock.verify(family_lock_root)?;
-    if quarantine.is_none() {
-        let created = open_or_create_named_quarantine(root, quarantine_directory)?;
-        *quarantine = Some(created);
+    if let Some(family) = family.authenticated() {
+        verify_artifact_run_coordinate(repository, family, &RunId::new(&item.run_id)?, root)?;
     }
-    let quarantine = quarantine
-        .as_ref()
-        .context("artifact quarantine unavailable")?;
+    let quarantine = &open_or_create_named_quarantine(root, quarantine_directory)?;
     #[cfg(target_os = "linux")]
     recover_retention_quarantine_proofs(root, quarantine)?;
     ensure_quarantine_empty(quarantine)?;
@@ -4039,6 +4102,7 @@ fn open_or_create_run_root(
     }
 }
 
+#[cfg(test)]
 fn open_existing_run_root(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
@@ -4054,13 +4118,75 @@ fn open_optional_run_root(
     open_optional_retention_root(repository, family.into())
 }
 
-fn sorted_run_summaries(
+fn find_artifact_run_root(
     repository: &ArtifactRepository,
-    root: &SafeRoot,
     family: RunArtifactFamily,
-) -> Result<Vec<RunArtifactSummary>> {
+    run_id: &RunId,
+) -> Result<Option<SafeRoot>> {
+    let roots = artifact_payload_roots(repository, family.into())?;
+    Ok(select_artifact_run_root(&roots, run_id)?.cloned())
+}
+
+fn select_artifact_run_root<'a>(
+    roots: &'a [SafeRoot],
+    run_id: &RunId,
+) -> Result<Option<&'a SafeRoot>> {
+    let mut selected = None;
+    for root in roots {
+        if root.direct_child_exists(run_id.as_str())? && selected.replace(root).is_some() {
+            bail!(
+                "artifact run id '{}' has competing payload coordinates",
+                run_id.as_str()
+            );
+        }
+    }
+    Ok(selected)
+}
+
+fn verify_artifact_run_coordinate(
+    repository: &ArtifactRepository,
+    family: RunArtifactFamily,
+    run_id: &RunId,
+    expected: &SafeRoot,
+) -> Result<()> {
+    let selected = find_artifact_run_root(repository, family, run_id)?
+        .context("artifact run coordinate disappeared")?;
+    if selected.path() != expected.path() || selected.identity() != expected.identity() {
+        bail!("artifact run coordinate changed");
+    }
+    Ok(())
+}
+
+fn open_private_artifact_run(root: &SafeRoot, run_id: &RunId) -> Result<SafeRoot> {
+    if ensure_private_directory(root.path())? != *root.identity() {
+        bail!("artifact run root identity changed");
+    }
+    let run = open_marker_scan_run(root, OsStr::new(run_id.as_str()))?;
+    if ensure_private_directory(run.path())? != *run.identity() {
+        bail!("artifact run identity changed");
+    }
+    Ok(run)
+}
+
+fn artifact_run_ids_by_root(roots: &[SafeRoot]) -> Result<Vec<Vec<String>>> {
+    let mut seen = BTreeSet::new();
+    roots
+        .iter()
+        .map(|root| {
+            let ids = artifact_run_ids(root)?;
+            for id in &ids {
+                if !seen.insert(id.clone()) {
+                    bail!("artifact run id '{id}' has competing payload coordinates");
+                }
+            }
+            Ok(ids)
+        })
+        .collect()
+}
+
+fn artifact_run_ids(root: &SafeRoot) -> Result<Vec<String>> {
     root.verify()?;
-    let mut runs = Vec::new();
+    let mut ids = Vec::new();
     let mut entry_count = 0usize;
     for entry in fs::read_dir(root.path())
         .with_context(|| format!("failed to read run root {}", root.path().display()))?
@@ -4093,42 +4219,46 @@ fn sorted_run_summaries(
         if validated.as_str() != run_id {
             bail!("artifact run id is not canonical: {run_id}");
         }
-        let binding = root.bind_existing_managed_direct_child_directory(&name)?;
-        runs.push(summarize_run(
-            repository,
-            family,
-            run_id,
-            binding.path().to_path_buf(),
-            binding.identity().clone(),
-        )?);
+        ids.push(run_id);
     }
     root.verify()?;
-    runs.sort_by(|left, right| {
-        right
-            .modified
-            .cmp(&left.modified)
-            .then_with(|| right.run_id.cmp(&left.run_id))
-    });
-    Ok(runs)
+    Ok(ids)
+}
+
+fn run_summaries(
+    repository: &ArtifactRepository,
+    root: &SafeRoot,
+    family: RunArtifactFamily,
+    run_ids: Vec<String>,
+) -> Result<Vec<RunArtifactSummary>> {
+    run_ids
+        .into_iter()
+        .map(|run_id| {
+            let run = open_marker_scan_run(root, OsStr::new(&run_id))?;
+            summarize_run(repository, family, run_id, &run)
+        })
+        .collect()
 }
 
 fn summarize_run(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
     run_id: String,
-    absolute_run_dir: PathBuf,
-    identity: FileIdentity,
+    run: &SafeRoot,
 ) -> Result<RunArtifactSummary> {
     let final_relative = family.final_report_relative_path();
-    let modified = fs::symlink_metadata(&absolute_run_dir)
+    let absolute_run_dir = run.path();
+    let identity = run.identity().clone();
+    let modified = fs::symlink_metadata(absolute_run_dir)
         .and_then(|metadata| metadata.modified())
         .unwrap_or(UNIX_EPOCH);
-    let public_run_dir = family.run_root().join(&run_id);
+    let public_run_dir = absolute_run_dir
+        .strip_prefix(&repository.worktree)?
+        .to_path_buf();
     let public_final_report_path = public_run_dir.join(&final_relative);
     let run_id_value = RunId::new(&run_id)?;
-    let run = SafeRoot::open_existing(&absolute_run_dir)?;
-    let final_report_exists = metadata_only_report_exists(&run, &final_relative);
-    let marker_exists = artifact_marker_exists(repository, family, &run_id, &run)?;
+    let final_report_exists = metadata_only_report_exists(run, &final_relative);
+    let marker_exists = artifact_marker_exists(repository, family, &run_id, run)?;
 
     match marker_exists
         .then(|| ArtifactRunReader::open(&repository.worktree, family, &run_id_value))
@@ -4154,6 +4284,9 @@ fn summarize_run(
             identity,
         }),
         Some(Ok(reader)) => {
+            if reader.run.path() != absolute_run_dir || reader.run.identity() != &identity {
+                bail!("artifact run coordinate changed during inventory");
+            }
             let modified = fs::symlink_metadata(absolute_run_dir.join(&final_relative))
                 .and_then(|metadata| metadata.modified())
                 .unwrap_or(modified);

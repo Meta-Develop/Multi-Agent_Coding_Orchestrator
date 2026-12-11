@@ -1309,9 +1309,12 @@ fn validate_bounded_text(
 
 fn is_control_path(path: &Path) -> bool {
     path.components()
-        .next()
-        .and_then(|component| component.as_os_str().to_str())
-        .is_some_and(|component| matches!(component, ".git" | ".mars" | ".codex"))
+        .enumerate()
+        .any(|(index, component)| match component.as_os_str().to_str() {
+            Some(".mars" | ".maco") => true,
+            Some(".git" | ".codex") => index == 0,
+            _ => false,
+        })
 }
 
 fn is_intrinsically_sensitive(path: &Path) -> bool {
@@ -1611,9 +1614,17 @@ mod tests {
             ApprovalReviewDenial::ClaimEscape
         );
 
-        for (index, path) in ["private/token.txt", ".env", ".git/config"]
-            .into_iter()
-            .enumerate()
+        for (index, path) in [
+            "private/token.txt",
+            ".env",
+            ".git/config",
+            ".mars/state",
+            ".maco/state",
+            "repo/.mars/state",
+            "repo/.maco/state",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let sensitive = command_request(
                 &format!("sensitive-{index}"),

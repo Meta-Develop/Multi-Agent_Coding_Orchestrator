@@ -15,6 +15,10 @@ pub(super) fn run_dir(repo: &Path, run_id: &RunId) -> PathBuf {
         .join(run_id.as_str())
 }
 
+pub(super) fn resolve_supervisor_run(repo: &Path, run_id: &RunId) -> Result<Option<SafeRoot>> {
+    crate::artifacts::resolve_existing_run(repo, RunArtifactFamily::Supervise, run_id)
+}
+
 pub(super) fn supervisor_final_report_path(run_dir: &Path) -> PathBuf {
     run_dir.join("reports").join("supervisor-final.json")
 }

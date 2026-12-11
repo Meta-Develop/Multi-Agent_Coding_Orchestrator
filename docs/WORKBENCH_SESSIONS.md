@@ -147,6 +147,33 @@ interrupted partial write or an already initialized but unpublished state domain
 requires explicit operator reconciliation, not automatic replacement. Preserve
 all receipts and existing units. There is no implicit rebind or upgrade command.
 
+### Cut over a retained MACO Workbench installation
+
+Before preparing MARS, keep legacy clients, wrappers and automation from
+submitting new work. Use the retained Workbench installation to reconcile its
+records, including reserved or unconfirmed submissions, retries, claim state
+and native finalization. Check both Workbench unit prefixes in the same Linux
+user manager, including transient command scopes.
+
+```sh
+systemctl --user list-units --all --plain --no-legend --no-pager --full -- 'maco-workbench-*' 'mars-workbench-*'
+```
+
+Resolve active jobs, ambiguous records and outstanding units through the
+operator's normal Workbench and systemd procedures. A missing unit by itself
+does not prove a retained submission finished. Once reconciliation is complete,
+preserve the entire `~/.local/share/maco/workbench/` directory in an
+operator-controlled archive outside the active Workbench paths. Reconcile any
+custom legacy state directories and separately configured claim and runtime
+roots as well. Keep those paths and their corresponding records intact.
+Keep the legacy clients disabled during preview and confirmation.
+
+Prepare and confirm the MARS binding after that cutover. The retained directory
+at its old location requires reconciliation even when its registry appears
+terminal or is incomplete. Setup also refuses any listed `maco-workbench-*`
+unit and, for a new binding, any `mars-workbench-*` unit. An unavailable unit
+inventory stops setup. Preparation leaves retained data and units in place.
+
 The Windows Sessions WSL transport invokes the selected registered distro via
 the system `wsl.exe`, then fixed `/usr/bin/python3 -I` with the first-party native
 dispatch source. It first preserves an existing trusted

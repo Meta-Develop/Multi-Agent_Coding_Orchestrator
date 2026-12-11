@@ -15,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+from fnmatch import fnmatchcase
 from unittest.mock import patch
 import zipfile
 import zipimport
@@ -82,6 +83,8 @@ else:
         self.calls = []
         self.linger = "yes"
         self.manager = True
+        self.inventory = True
+        self.units = []
         self.start_patch(patch.object(SERVICE, "ADMIN_UID", os.stat("/").st_uid))
         self.start_patch(patch.object(WSL, "ADMIN_UID", os.stat("/").st_uid))
         self.start_patch(patch.object(PREPARE, "home", return_value=self.user_home))
@@ -99,6 +102,11 @@ else:
                 return self.linger
             if argv[0] == SERVICE.SYSTEMCTL:
                 SERVICE.require(self.manager, "prerequisite_failed", "Fixture user manager unavailable")
+                if argv[2] == "list-units":
+                    SERVICE.require(self.inventory, "prerequisite_failed", "Fixture unit inventory unavailable")
+                    self.assertEqual(argv[3:9], ["--all", "--plain", "--no-legend", "--no-pager", "--full", "--"])
+                    return "\n".join(unit for unit in self.units
+                                     if any(fnmatchcase(unit.split()[0], pattern) for pattern in argv[9:]))
                 return "Version=256"
             if argv[0] == SERVICE.SYSTEMD_RUN:
                 self.assertEqual(argv[1:], ["--help"])
@@ -148,6 +156,59 @@ else:
         policy.write_text(json.dumps({"version": 1, "commands": ["touch " + str(self.base / "RAN")]}))
         policy.chmod(0o600)
         return policy
+
+    def test_retained_records_fence_prepare_and_confirm_without_changes(self):
+        preview = self.request()["result"]["preview_id"]
+        retained = self.user_home / PREPARE.RETAINED_ROOT
+        state = retained / "state"
+        state.mkdir(parents=True, mode=0o700)
+        retained.chmod(0o700)
+        record = state / "registry.json"
+        record.touch(mode=0o600)
+        for contents in ('{"runs":{"wb-active":{"attempts":[{"phase":"reserved"}]}}}',
+                         '{"runs":{"wb-finished":{"snapshot":{"terminal":true}}}}',
+                         '{incomplete'):
+            with self.subTest(contents=contents):
+                record.write_text(contents)
+                before = snapshot(self.user_home)
+                self.error("cutover_required")
+                self.error("cutover_required", self.args + ["--confirm", preview])
+                self.assertEqual(snapshot(self.user_home), before)
+                self.assertFalse(self.root.exists())
+        gui = self.gui({"repo": str(self.repo), "github_repo": "Example/Project"})
+        self.assertEqual(gui["error"]["code"], "cutover_required")
+
+    def test_fresh_setup_fences_legacy_services_and_orphan_scopes(self):
+        preview = self.request()["result"]["preview_id"]
+        for unit in ("maco-workbench-abc-1.service loaded activating start",
+                     "maco-workbench-command-abc.scope loaded active running",
+                     "mars-workbench-command-abc.scope loaded inactive dead"):
+            with self.subTest(unit=unit):
+                self.units[:] = [unit]
+                before = snapshot(self.user_home)
+                self.error("cutover_required")
+                self.error("cutover_required", self.args + ["--confirm", preview])
+                self.assertEqual(snapshot(self.user_home), before)
+
+    def test_confirm_rechecks_unit_inventory_before_first_write(self):
+        before = snapshot(self.user_home)
+        original = PREPARE.confirm
+        def confirm(binding, raw):
+            self.inventory = False
+            return original(binding, raw)
+        preview = self.request()["result"]["preview_id"]
+        with patch.object(PREPARE, "confirm", side_effect=confirm):
+            self.error("prerequisite_failed", self.args + ["--confirm", preview])
+        self.assertEqual(snapshot(self.user_home), before)
+
+    def test_existing_binding_reconnects_with_its_current_units_only(self):
+        argv = self.prepared()
+        before = snapshot(self.user_home)
+        self.units[:] = ["mars-workbench-abc-1.service loaded active running"]
+        self.assertFalse(self.request(argv)["result"]["writes"])
+        self.units.append("maco-workbench-abc-1.service loaded failed failed")
+        self.error("cutover_required", argv)
+        self.assertEqual(snapshot(self.user_home), before)
 
     def archive_list(self, service_id):
         # Execute the unchanged installed zipapp in a fresh isolated Python.

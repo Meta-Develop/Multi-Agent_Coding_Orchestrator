@@ -100,13 +100,7 @@ struct Found {
 pub fn supervise_feedback(options: FeedbackOptions) -> Result<FeedbackReport> {
     let repo_root = discover_repo_root(&options.repo)?;
     let run_id = RunId::new(&options.run_id)?;
-    let run_dir = repo_root
-        .join(".mars")
-        .join("o2")
-        .join("runs")
-        .join(run_id.as_str());
-    let Some(report) = super::read_finished_supervisor_report(&repo_root, &run_id, &run_dir)?
-    else {
+    let Some(report) = super::read_finalized_supervisor_report(&repo_root, &run_id)? else {
         bail!("supervise feedback refuses an unfinished run");
     };
     if report.run_lifecycle != SupervisorRunLifecycle::Finalized {

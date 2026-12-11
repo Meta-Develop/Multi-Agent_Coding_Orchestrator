@@ -1436,13 +1436,17 @@ fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()>
         worktrees.push(worktree.path().to_path_buf());
     }
     for worktree in worktrees {
-        let path = worktree.join(".mars/agents");
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => bail!(
-                "legacy process registry requires explicit migration before external state use"
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("cannot inspect legacy process registry"),
+        for relative in [".mars/agents", ".maco/agents"] {
+            let path = worktree.join(relative);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => bail!(
+                    "legacy process registry requires explicit migration before external state use ({relative})"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot inspect {relative}"))
+                }
+            }
         }
     }
     Ok(())
@@ -1859,6 +1863,40 @@ mod tests {
     use git2::Repository;
     use std::process::{Child, Command};
     use tempfile::TempDir;
+
+    #[test]
+    fn external_process_registry_fences_both_local_roots_in_all_worktrees() -> Result<()> {
+        for relative in [".mars/agents", ".maco/agents"] {
+            for state_in_linked in [false, true] {
+                let temp = TempDir::new()?;
+                let primary_path = temp.path().join("primary");
+                let linked_path = temp.path().join("linked");
+                let primary = Repository::init(&primary_path)?;
+                let tree = primary.find_tree(primary.index()?.write_tree()?)?;
+                let signature = git2::Signature::now("Test User", "test@example.invalid")?;
+                primary.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])?;
+                drop(tree);
+                primary.worktree("linked", &linked_path, None)?;
+
+                let (state_worktree, caller) = if state_in_linked {
+                    (&linked_path, primary)
+                } else {
+                    (&primary_path, Repository::open(&linked_path)?)
+                };
+                refuse_legacy_process_registries(&caller)?;
+                let state = state_worktree.join(relative);
+                std::fs::create_dir_all(&state)?;
+                let record = state.join(REGISTRY_FILE);
+                std::fs::write(&record, b"retained registry")?;
+
+                let error = refuse_legacy_process_registries(&caller).unwrap_err();
+                assert!(error.to_string().contains("requires explicit migration"));
+                assert!(error.to_string().contains(relative));
+                assert_eq!(std::fs::read(record)?, b"retained registry");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

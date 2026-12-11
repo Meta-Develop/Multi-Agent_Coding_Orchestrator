@@ -329,7 +329,9 @@ fn inventory_root_allowed(root: &str, home: Option<&str>) -> bool {
             && !home.ends_with('/')
             && home.len() <= 4096
             && !home.chars().any(char::is_control)
-            && !home.split('/').any(|part| matches!(part, "." | ".."))
+            && !home
+                .split('/')
+                .any(|part| matches!(part, "." | ".." | ".mars" | ".maco"))
     }) else {
         return false;
     };
@@ -704,9 +706,11 @@ def temp_inventory():
     deadline = time.monotonic() + 1.0
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     owner_uid = os.getuid()
-    excluded = {'.ssh', '.gnupg', '.codex', '.claude', '.aws', '.azure', '.config',
-                '.kube', '.mars', '.git', 'auth.json', 'credentials', 'credentials.json',
-                'stored-accounts.json', '.env'}
+    runtime_dirs = {'.mars', '.maco'}
+    excluded = runtime_dirs | {'.ssh', '.gnupg', '.codex', '.claude', '.aws', '.azure',
+                               '.config', '.kube', '.git',
+                               'auth.json', 'credentials', 'credentials.json',
+                               'stored-accounts.json', '.env'}
 
     def incomplete(message):
         result['complete'] = False
@@ -780,7 +784,7 @@ def temp_inventory():
     def held_directory(path):
         parts = path.split('/')
         if (not path.startswith('/') or len(parts) > 32
-                or any(part in ('.', '..') for part in parts)):
+                or any(part in ('.', '..') or part in runtime_dirs for part in parts)):
             raise ValueError('invalid bounded inventory path')
         current = os.open('/', flags)
         try:
@@ -1398,9 +1402,9 @@ class Filesystem:
         return Entries([types.SimpleNamespace(name=path.rsplit('/', 1)[1])
             for path in self.nodes if path != '/' and path.rsplit('/', 1)[0] == root])
 
-def scan(fs, clock=None):
+def scan(fs, clock=None, home='/home/fixture'):
     namespace['os'] = fs
-    namespace['pathlib'] = types.SimpleNamespace(Path=types.SimpleNamespace(home=lambda: '/home/fixture'))
+    namespace['pathlib'] = types.SimpleNamespace(Path=types.SimpleNamespace(home=lambda: home))
     namespace['time'] = types.SimpleNamespace(monotonic=clock or (lambda: 0))
     result = namespace['temp_inventory']()
     assert not fs.fds, fs.fds
@@ -1465,6 +1469,24 @@ for observed in (fs.statted, fs.opened, fs.scanned):
     assert not any('.git' in path.split('/') for path in observed), observed
 assert '/home/fixture/agent-work/repo/.agents/temp/old' in fs.statted
 assert '/home/fixture/agent-work/repo/.worktrees/old' in fs.statted
+for root in ('/tmp', '/home/fixture/agent-work/repo'):
+    for runtime_dir in ('.mars', '.maco'):
+        fs.add(root + '/' + runtime_dir, stat.S_IFDIR)
+        fs.add(root + '/' + runtime_dir + '/state', size=999)
+fs.statted, fs.opened, fs.scanned = [], [], []
+result = scan(fs)
+assert not result['complete'] and result['total_bytes'] is None, result
+assert result['observed_bytes_lower_bound'] == 83 and result['excluded_entries'] == 10, result
+for observed in (fs.statted, fs.opened, fs.scanned):
+    assert not any({'.mars', '.maco'}.intersection(path.split('/')) for path in observed), observed
+for runtime_dir in ('.mars', '.maco'):
+    fs = Filesystem()
+    fs.add('/home/' + runtime_dir, stat.S_IFDIR)
+    home = '/home/' + runtime_dir + '/guest'
+    fs.add(home, stat.S_IFDIR)
+    result = scan(fs, home=home)
+    assert not result['complete'] and not result['home_owned'], result
+    assert '/home/' + runtime_dir not in fs.statted
 fs = Filesystem()
 fs.add('/home/fixture/mars-link', stat.S_IFLNK)
 assert not scan(fs)['complete'] and '/home/fixture/mars-link' not in fs.opened

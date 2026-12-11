@@ -1760,8 +1760,9 @@ fn retention_count_age_and_size_limits_report_exact_dry_run_bytes() {
     }
     let repository = discover_artifact_repository(&repo).expect("repository");
     let root = open_existing_run_root(&repository, RunArtifactFamily::Consult).expect("root");
-    let items = retention_items(&repository, &root, ArtifactRetentionFamily::Consult)
+    let mut items = retention_items(&repository, &root, ArtifactRetentionFamily::Consult)
         .expect("retention inventory");
+    items.sort_by(retention_item_order);
     let scanned_bytes = items.iter().map(|item| item.bytes).sum::<u64>();
     let compressible_log_bytes = items
         .iter()
@@ -2949,6 +2950,173 @@ fn read_only_artifact_scans_recognize_interrupted_container_preparation() -> Res
         )?;
         assert!(quarantine.is_empty()?);
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_collect_reads_retained_local_finalization_and_rejects_competing_coordinates() -> Result<()>
+{
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let run_id = RunId::new("retained-collect")?;
+    finalize_private_test_run(&repo, family, &run_id, "consult");
+    let repository = discover_artifact_repository(&repo)?;
+    let key = repository_authenticator_key_only_for(&repository)?;
+    let current = open_existing_run_root(&repository, family)?;
+    let retained = move_to_retained_payload_root(&repo, family, &current)?;
+    let run = open_marker_scan_run(&retained, OsStr::new(run_id.as_str()))?;
+    let marker = write_base_finalization_marker(&run, false, &key)?;
+
+    assert!(finalization_marker_present(&repo, family, &run_id)?);
+    let reader = ArtifactRunReader::open(&repo, family, &run_id)?;
+    assert_eq!(reader.finalization(), &marker);
+    let report = family.final_report_relative_path();
+    assert_eq!(reader.read(&report)?, fs::read(run.path().join(&report))?);
+    let summary = latest_run(&repo, family)?.run.context("retained run")?;
+    assert!(summary.finalized);
+    assert_eq!(
+        repository.worktree.join(summary.final_report_path),
+        run.path().join(&report)
+    );
+    assert!(!current.path().exists());
+
+    let current = SafeRoot::open_or_create(current.path())?;
+    let competitor = current.reserve_direct_child_directory(run_id.as_str())?;
+    assert!(finalization_marker_present(&repo, family, &run_id).is_err());
+    assert!(ArtifactRunReader::open(&repo, family, &run_id).is_err());
+    assert!(list_runs(&repo, family).is_err());
+    fs::remove_dir(competitor.path())?;
+
+    let displaced = retained.path().with_file_name("runs-displaced");
+    fs::rename(retained.path(), &displaced)?;
+    std::os::unix::fs::symlink(&displaced, retained.path())?;
+    assert!(ArtifactRunReader::open(&repo, family, &run_id).is_err());
+    fs::remove_file(retained.path())?;
+    fs::rename(&displaced, retained.path())?;
+
+    let mut forged = marker;
+    forged.provenance.producer = "forged".to_string();
+    forged.checksum = finalization_checksum(&forged)?;
+    write_private(
+        &run.path().join(RETAINED_FINALIZATION_MARKER),
+        &serde_json::to_vec(&forged)?,
+    );
+    assert!(ArtifactRunReader::open(&repo, family, &run_id).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retained_local_resume_reopens_only_the_bound_run_and_keeps_its_identity() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Supervise;
+    let run_id = RunId::new("retained-resume")?;
+    let mut writer = ArtifactRunWriter::reserve(&repo, family, run_id.clone(), "supervise")?;
+    writer.write_bytes(
+        "checkpoint-evidence.txt",
+        b"retained",
+        ArtifactFileDisposition::PrivateEvidence,
+    )?;
+    let mut binding = writer.resume_binding()?;
+    let suffix = binding
+        .writer_evidence
+        .reservation_id
+        .strip_prefix("mars-reservation-v1-")
+        .context("current reservation id")?;
+    binding.writer_evidence.reservation_id = format!("maco-reservation-v1-{suffix}");
+    drop(writer);
+    let repository = discover_artifact_repository(&repo)?;
+    let current = open_existing_run_root(&repository, family)?;
+    let retained = move_to_retained_payload_root(&repo, family, &current)?;
+
+    let current = SafeRoot::open_or_create(current.path())?;
+    let competitor = current.reserve_direct_child_directory(run_id.as_str())?;
+    assert!(ArtifactRunWriter::reopen_unfinalized(&repo, &binding).is_err());
+    assert!(!competitor.path().join(RUN_LOCK_FILE).exists());
+    fs::remove_dir(competitor.path())?;
+
+    let mut wrong_root = binding.clone();
+    wrong_root.writer_evidence.run_root_identity = current.identity().clone();
+    assert!(ArtifactRunWriter::reopen_unfinalized(&repo, &wrong_root).is_err());
+
+    let mut reopened = ArtifactRunWriter::reopen_unfinalized(&repo, &binding)?;
+    assert_eq!(reopened.run_dir(), retained.path().join(run_id.as_str()));
+    assert_eq!(reopened.resume_binding()?, binding);
+    let report = family.final_report_relative_path();
+    reopened.write_bytes(&report, b"{}", ArtifactFileDisposition::PrivateEvidence)?;
+    let finalized = reopened.finalize(&report, false)?;
+    assert_eq!(finalized.writer_evidence, binding.writer_evidence);
+    assert_eq!(
+        ArtifactRunReader::open(&repo, family, &run_id)?.read(&report)?,
+        b"{}".to_vec()
+    );
+    assert!(!current.direct_child_exists(run_id.as_str())?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_prunes_both_roots_and_preserves_active_or_unverifiable_retained_runs() -> Result<()> {
+    let (_temp, repo) = committed_repo();
+    let family = RunArtifactFamily::Consult;
+    let retained_id = RunId::new("retained-finalized")?;
+    let current_id = RunId::new("current-finalized")?;
+    let tampered_id = RunId::new("retained-tampered")?;
+    let active_id = RunId::new("retained-active")?;
+    finalize_private_test_run(&repo, family, &retained_id, "consult");
+    finalize_private_test_run(&repo, family, &tampered_id, "consult");
+    let writer = ArtifactRunWriter::reserve(&repo, family, active_id.clone(), "consult")?;
+    let binding = writer.resume_binding()?;
+    drop(writer);
+    let repository = discover_artifact_repository(&repo)?;
+    let key = repository_authenticator_key_only_for(&repository)?;
+    let current = open_existing_run_root(&repository, family)?;
+    let retained = move_to_retained_payload_root(&repo, family, &current)?;
+    let retained_run = open_marker_scan_run(&retained, OsStr::new(retained_id.as_str()))?;
+    write_base_finalization_marker(&retained_run, false, &key)?;
+    finalize_private_test_run(&repo, family, &current_id, "consult");
+    let current = open_existing_run_root(&repository, family)?;
+    let tampered = open_marker_scan_run(&retained, OsStr::new(tampered_id.as_str()))?;
+    write_private(
+        &tampered.path().join(family.final_report_relative_path()),
+        b"tampered",
+    );
+    let active = ArtifactRunWriter::reopen_unfinalized(&repo, &binding)?;
+
+    let policy = ArtifactRetentionPolicy {
+        unfinalized_grace: Some(Duration::ZERO),
+        ..ArtifactRetentionPolicy::count_only(0)
+    };
+    let competitor = current.reserve_direct_child_directory(retained_id.as_str())?;
+    assert!(prune_runs_with_policy(&repo, family, &policy, true).is_err());
+    assert!(prune_runs_with_policy(&repo, family, &policy, false).is_err());
+    assert!(current.direct_child_exists(current_id.as_str())?);
+    assert!(retained.direct_child_exists(retained_id.as_str())?);
+    fs::remove_dir(competitor.path())?;
+
+    let keep_one = prune_runs(&repo, family, 1, true)?;
+    assert_eq!(keep_one.entries.len(), 4);
+    assert_eq!(keep_one.delete_candidate_count, 3);
+
+    let dry = prune_runs_with_policy(&repo, family, &policy, true)?;
+    assert_eq!(dry.refused_unfinalized_count, 2);
+    assert_eq!(
+        dry.entries
+            .iter()
+            .filter(|entry| entry.action == RunArtifactPruneAction::WouldDelete)
+            .count(),
+        2
+    );
+    assert!(!retained.direct_child_exists(QUARANTINE_DIRECTORY)?);
+    let applied = prune_runs_with_policy(&repo, family, &policy, false)?;
+    assert_eq!(applied.deleted_count, 2);
+    assert_eq!(applied.refused_unfinalized_count, 2);
+    assert_eq!(applied.reclaimed_bytes, dry.would_reclaim_bytes);
+    assert!(!current.direct_child_exists(current_id.as_str())?);
+    assert!(!retained.direct_child_exists(retained_id.as_str())?);
+    assert!(retained.direct_child_exists(tampered_id.as_str())?);
+    assert_eq!(active.resume_binding()?, binding);
     Ok(())
 }
 

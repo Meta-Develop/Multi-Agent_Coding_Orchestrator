@@ -3236,7 +3236,7 @@ fn collect_sanitized_view_selection(
         let path = path_from_git_bytes(&entry.path)?;
         validate_snapshot_relative_path(&path)?;
         if sanitized_view_excludes_path(&path) {
-            bail!("sanitized reviewer view refuses tracked .mars runtime paths");
+            bail!("sanitized reviewer view refuses tracked .mars or .maco runtime paths");
         }
         let flags = git2::IndexEntryExtendedFlag::from_bits_truncate(entry.flags_extended);
         let origin = entries.entry(path).or_default();
@@ -3279,14 +3279,13 @@ fn collect_sanitized_view_selection(
 }
 
 fn sanitized_view_excludes_path(path: &Path) -> bool {
-    path.components().next().is_some_and(|component| {
-        matches!(component, std::path::Component::Normal(value) if value == OsStr::new(".mars"))
-    })
+    path.components()
+        .any(|component| matches!(component.as_os_str().to_str(), Some(".mars" | ".maco")))
 }
 
 fn validate_sanitized_changed_paths(paths: &[PathBuf]) -> Result<()> {
     if paths.iter().any(|path| sanitized_view_excludes_path(path)) {
-        bail!("verified external review refuses changed .mars runtime paths");
+        bail!("verified external review refuses changed .mars or .maco runtime paths");
     }
     Ok(())
 }

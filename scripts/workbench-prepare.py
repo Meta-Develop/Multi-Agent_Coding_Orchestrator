@@ -21,6 +21,7 @@ import zipfile
 import workbench_session as service
 
 RELATIVE_ROOT = ".local/share/mars/workbench"
+RETAINED_ROOT = ".local/share/maco/workbench"
 ENTRY = "entry.pyz"
 SETTINGS = "prepared.json"
 require = service.require
@@ -99,6 +100,14 @@ def optional_private(path):
         return None
 
 
+def refuse_retained_workbench(user_home):
+    # The retained domain can contain reservations, retries, claims, and
+    # unpublished attempt files. Its presence requires explicit reconciliation,
+    # including if an old registry is missing or appears terminal.
+    require(check_directory(user_home / RETAINED_ROOT, private=True, missing=True) is None,
+            "cutover_required", "Retained MACO Workbench data requires explicit operator reconciliation.")
+
+
 def package_bytes(path=None):
     path = service.safe_path(sys.argv[0] if path is None else path)
     service.identity(path)
@@ -158,6 +167,16 @@ def command(argv):
         service.subprocess.Popen = original
     require(code == 0, "prerequisite_failed", "Required local verification failed (exit %d)." % code)
     return text.rstrip("\n")
+
+
+def refuse_unowned_units(prepared):
+    patterns = ["maco-workbench-*"]
+    if not prepared:
+        patterns.append("mars-workbench-*")
+    units = command([service.SYSTEMCTL, "--user", "list-units", "--all", "--plain",
+                     "--no-legend", "--no-pager", "--full", "--", *patterns])
+    require(not units.strip(), "cutover_required",
+            "Workbench units require explicit operator reconciliation before setup.")
 
 
 def git(repo, *args):
@@ -315,7 +334,9 @@ def inspect(args, package=None):
     scope = service.validate_scope(args.github_repo).casefold()
     repo = service.safe_path(args.repo)
     require(str(repo) == args.repo, "repository_root_required", "Use the exact physical repository root spelling.")
-    root = separate_directory(home() / RELATIVE_ROOT, repo)
+    user_home = home()
+    refuse_retained_workbench(user_home)
+    root = separate_directory(user_home / RELATIVE_ROOT, repo)
     mars = outside(args.mars, repo)
     package, raw, provenance = package if package is not None else package_bytes()
     outside(package, repo)
@@ -333,8 +354,9 @@ def inspect(args, package=None):
     # It deliberately excludes whether our own files already exist, so repeating
     # the exact successful confirmation is idempotent.
     preview_id = "prepare-" + service.digest({"binding": desired, "tools": tools})
+    current = optional_private(root / SETTINGS)
+    refuse_unowned_units(prepared=current is not None)
     if root.exists():
-        current = optional_private(root / SETTINGS)
         if current is not None:
             saved = service.decode(current)
             verify_policy(saved["binding"], "stale_identity")
@@ -446,6 +468,8 @@ def confirm(binding, raw):
     if "identity" in binding["config"]:
         require(service.identity(binding["config"]["path"]) == binding["config"]["identity"],
                 "stale_preview", "Selected configuration changed before confirmation.")
+    refuse_retained_workbench(home())
+    refuse_unowned_units(prepared=optional_private(root / SETTINGS) is not None)
     mkdirs(root)
     check_directory(root, private=True)
     # A no-follow private lock serializes first publication. No subprocess or
@@ -503,7 +527,9 @@ def service_args(saved):
 
 def serve(stdin, stdout):
     operator()
-    root = home() / RELATIVE_ROOT
+    user_home = home()
+    refuse_retained_workbench(user_home)
+    root = user_home / RELATIVE_ROOT
     check_directory(root, private=True)
     saved = service.decode(read_private(root / SETTINGS))
     verify_prepared(root, saved)
@@ -529,7 +555,9 @@ def gui_main(request, raw, provenance, stdout=None):
                 and all(isinstance(request.get(k), str) for k in ("repo", "github_repo"))
                 and all(request.get(k) is None or isinstance(request[k], str) for k in choices),
                 "invalid_setup", "Select an existing project, exact GitHub scope and optional explicit installed inputs.")
-        root = home() / RELATIVE_ROOT
+        user_home = home()
+        refuse_retained_workbench(user_home)
+        root = user_home / RELATIVE_ROOT
         prior = optional_private(root / SETTINGS)
         argv = ["prepare", "--repo", request["repo"], "--github-repo", request["github_repo"]]
         if prior is not None:

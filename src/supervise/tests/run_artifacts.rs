@@ -2870,8 +2870,14 @@ fn status_and_resume_do_not_repair_an_incomplete_checkpoint_head() {
 fn supervise_status_distinguishes_absent_active_finalized_and_corrupt_runs() {
     let (_temp, repo_path) = injected_repository();
     let absent_id = RunId::new("artifact-status-absent").expect("valid absent id");
-    let absent = supervisor_status(&repo_path, absent_id).expect("status absent run");
+    let absent = supervisor_status(&repo_path, absent_id.clone()).expect("status absent run");
     assert!(!absent.final_report_exists);
+    assert_eq!(absent.lifecycle, SupervisorRunLifecycle::Interrupted);
+    assert_eq!(absent.run_dir, run_dir(Path::new(""), &absent_id));
+    assert_eq!(
+        absent.final_report_path,
+        supervisor_final_report_path(&absent.run_dir)
+    );
 
     let run_id = RunId::new("artifact-status-lifecycle").expect("valid run id");
     let mut writer = ArtifactRunWriter::reserve(
@@ -3736,6 +3742,103 @@ fn supervise_collect_publishes_schema_valid_resumable_snapshot() {
     assert_eq!(collect.collection_state, SupervisorCollectState::Resumable);
     assert_eq!(collect.run_lifecycle, SupervisorRunLifecycle::Resumable);
     validate_supervisor_collect_with_advertised_schema(&collect);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervise_collect_and_resume_read_authenticated_retained_finalization() -> Result<()> {
+    let (temp, repo) = injected_repository();
+    let mut plan = injected_plan(injected_assignment(false), 0);
+    plan.assignments.clear();
+    let mut options = injected_options(&repo, temp.path(), "retained-finalized");
+    options.runtime = SupervisorRuntime::Fake;
+    let run_id = options.run_id.clone();
+    let report = run_supervisor_plan_with_runner(
+        plan,
+        SupervisorConsultantPlan::default(),
+        options,
+        SupervisorExecutionRuntime::NonpublishableSimulation,
+        &mut |_| panic!("an empty supervisor plan must not launch a provider"),
+    )?;
+    let retained = Path::new(".maco/o2/runs").join(run_id.as_str());
+    fs::rename(repo.join(".mars"), repo.join(".maco"))?;
+    fs::rename(
+        repo.join(&retained).join(ARTIFACT_FINALIZATION_MARKER),
+        repo.join(&retained).join(".maco-artifact-final.json"),
+    )?;
+
+    let status = supervisor_status(&repo, run_id.clone())?;
+    assert_eq!(status.run_dir, retained);
+    assert_eq!(
+        status.final_report_path,
+        supervisor_final_report_path(&retained)
+    );
+    assert_eq!(status.final_report.as_ref(), Some(&report));
+    assert!(status.operator_summary_exists);
+    assert!(status.heartbeat_count > 0);
+    let collected = collect_supervisor_run(&repo, run_id.clone())?;
+    assert_eq!(
+        collected.collection_state,
+        SupervisorCollectState::Finalized
+    );
+    assert_eq!(collected.report, report);
+    let resumed = resume_supervisor_run(&repo, run_id.clone())?;
+    assert_eq!(resumed.lifecycle, SupervisorRunLifecycle::Finalized);
+    assert!(!resumed.resumed);
+    assert_eq!(resumed.final_report.as_ref(), Some(&report));
+    assert!(!repo.join(".mars").exists());
+
+    std::os::unix::fs::symlink(repo.join("missing"), repo.join(".mars"))?;
+    assert!(collect_supervisor_run(&repo, run_id.clone()).is_err());
+    fs::remove_file(repo.join(".mars"))?;
+    fs::create_dir_all(run_dir(&repo, &run_id))?;
+    assert!(supervisor_status(&repo, run_id.clone()).is_err());
+    assert!(collect_supervisor_run(&repo, run_id.clone()).is_err());
+    assert!(resume_supervisor_run(&repo, run_id).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn supervise_resume_finalizes_an_authenticated_retained_checkpoint() -> Result<()> {
+    skip_without_containment!(ok);
+    let (_temp, repo) = injected_repository();
+    let run_id = RunId::new("retained-resumable")?;
+    let (budget, side_effect, _) = interrupted_final_report_checkpoint(&repo, &run_id);
+    let before = fs::read(&side_effect)?;
+    fs::rename(repo.join(".mars"), repo.join(".maco"))?;
+    let retained = Path::new(".maco/o2/runs").join(run_id.as_str());
+
+    let collected = collect_supervisor_run(&repo, run_id.clone())?;
+    assert_eq!(
+        collected.collection_state,
+        SupervisorCollectState::Resumable
+    );
+    assert_eq!(collected.run_dir, retained);
+    assert_eq!(
+        collected.findings[0].paths,
+        vec![supervisor_final_report_path(&retained)]
+    );
+    validate_supervisor_collect_with_advertised_schema(&collected);
+
+    let resumed = resume_supervisor_run(&repo, run_id.clone())?;
+    assert!(resumed.success, "{:?}", resumed.diagnostic);
+    assert!(resumed.resumed);
+    assert_eq!(resumed.run_budget.as_ref(), Some(&budget));
+    assert_eq!(
+        fs::read(
+            repo.join(&retained)
+                .join("evidence/completed-side-effect.txt")
+        )?,
+        before
+    );
+    assert!(repo.join(supervisor_final_report_path(&retained)).is_file());
+    assert!(!run_dir(&repo, &run_id).exists());
+    assert_eq!(
+        supervisor_status(&repo, run_id)?.lifecycle,
+        SupervisorRunLifecycle::Finalized
+    );
+    Ok(())
 }
 
 #[test]

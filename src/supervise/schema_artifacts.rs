@@ -4941,61 +4941,35 @@ pub(super) fn read_supervisor_final_report(
 pub(super) fn read_finalized_supervisor_report(
     repo: &Path,
     run_id: &RunId,
-    run_dir: &Path,
 ) -> Result<Option<SupervisorFinalReport>> {
-    let run_metadata = match fs::symlink_metadata(run_dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!(
-                    "failed to inspect supervisor run directory {}",
-                    run_dir.display()
-                )
-            })
-        }
+    let Some(run) = resolve_supervisor_run(repo, run_id)? else {
+        return Ok(None);
     };
-    validate_active_artifact_run_dir(run_dir, &run_metadata)?;
-    if crate::artifacts::finalization_marker_present(repo, RunArtifactFamily::Supervise, run_id)? {
-        let reader = ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id)
-            .with_context(|| {
-                format!(
-                    "supervisor run '{}' is not a verified finalized artifact",
-                    run_id.as_str()
-                )
-            })?;
-        let report = read_supervisor_final_report(&reader)?;
-        super::target_containment::verify_researcher_inputs(&reader, &report)?;
-        Ok(Some(report))
-    } else {
-        Ok(None)
+    if !crate::artifacts::finalization_marker_present(repo, RunArtifactFamily::Supervise, run_id)? {
+        return Ok(None);
     }
+    read_marked_supervisor_report(repo, run_id, &run).map(Some)
 }
 
-fn validate_active_artifact_run_dir(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        bail!(
-            "supervisor run path is not a nofollow directory: {}",
-            path.display()
-        );
+pub(super) fn read_marked_supervisor_report(
+    repo: &Path,
+    run_id: &RunId,
+    run: &SafeRoot,
+) -> Result<SupervisorFinalReport> {
+    let reader =
+        ArtifactRunReader::open(repo, RunArtifactFamily::Supervise, run_id).with_context(|| {
+            format!(
+                "supervisor run '{}' is not a verified finalized artifact",
+                run_id.as_str()
+            )
+        })?;
+    reader.verify_run_directory(run)?;
+    let report = read_supervisor_final_report(&reader)?;
+    if &report.run_id != run_id {
+        bail!("authenticated supervisor final report has a foreign run identity");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != unsafe { libc::geteuid() } {
-            bail!(
-                "supervisor run directory is not owned by the effective user: {}",
-                path.display()
-            );
-        }
-        if metadata.permissions().mode() & 0o777 != 0o700 {
-            bail!(
-                "supervisor run directory is not owner-private: {}",
-                path.display()
-            );
-        }
-    }
-    Ok(())
+    super::target_containment::verify_researcher_inputs(&reader, &report)?;
+    Ok(report)
 }
 
 pub(super) fn write_artifact_json<T: Serialize>(
