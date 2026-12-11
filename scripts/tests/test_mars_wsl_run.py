@@ -101,6 +101,54 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn(state, RUN.SCOPE_SCRIPT)
         self.assertNotIn(config, RUN.SCOPE_SCRIPT)
 
+    def test_drive_supervision_forwards_private_worktree_placement(self):
+        state = '/srv/mars-state/repositories'
+        worktree = '/srv/mars lanes/worktrees'
+        authority = ['--machine-global-config=/srv/mars-config/config.json',
+                     '--machine-global-runtime-root-id=runtime']
+        for repo in (r'D:\projects\example', r'I:\projects\example'):
+            arguments = ['supervise', 'run', '--worktree-root', worktree] + authority
+            with self.subTest(repo=repo):
+                code, output, _ = self.cli(repo=repo, mode='--plan', arguments=arguments,
+                                            extra=['--state-dir', state])
+                self.assertEqual(code, 0)
+                command = json.loads(output)['argv']
+                self.assertEqual(command[4], '/mnt/' + repo[0].lower() + '/projects/example')
+                self.assertEqual(command[12:], ['--state-dir', state] + arguments)
+        self.assertIn('umask 077', RUN.SCOPE_SCRIPT)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_drive_supervision_refuses_missing_authority_and_unsafe_worktree_paths(self):
+        authority = ['--machine-global-config=/srv/mars-config/config.json',
+                     '--machine-global-runtime-root-id=runtime']
+        arguments = ['supervise', 'run'] + authority
+        state = ['--state-dir=/srv/mars-state/repositories']
+        for extra, forwarded in (([], arguments), (state, arguments[:2]),
+                                 (state, arguments + ['--worktree-root=/mnt/i/worktrees']),
+                                 (state, arguments + ['--worktree-root=/srv/mars-state']),
+                                 (state, arguments + ['--worktree-root=relative']),
+                                 (state, arguments + ['--worktree-root=/srv/first',
+                                                      '--worktree-root=/srv/second'])):
+            with self.subTest(extra=extra, forwarded=forwarded):
+                self.assertEqual(self.cli(repo=r'I:\projects\example', extra=extra,
+                                          arguments=forwarded)[0], 1)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_bare_goals_cannot_bypass_supervisor_scope(self):
+        for arguments in (['review-readme'], ['run', 'review README'],
+                          ['--', 'review README']):
+            with self.subTest(arguments=arguments):
+                code, _, errors = self.cli(repo=r'I:\projects\example', arguments=arguments)
+                self.assertEqual(code, 1)
+                self.assertIn('supervise run --from-goal', errors[-1]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
     def test_state_paths_refused_before_translation_or_parity(self):
         for state in ('', 'state', '~/.local/state', '$HOME/state', r'C:\state',
                       r'\\server\share\state', 'C:state', '/mnt/c/state', '/mnt/Z/state',

@@ -2443,6 +2443,7 @@ struct ProtectedWorktreeControls {
     read_write_roots: Vec<ProtectedWorktreeControl>,
     read_write_files: Vec<ProtectedWorktreeControl>,
     managed_git: Option<ManagedWorktreeGitMetadata>,
+    external_read_only_git: Option<ExternalReadOnlyGit>,
     #[cfg(target_os = "linux")]
     managed_git_view: Option<ManagedChildGitView>,
     control_hidden_roots: Vec<PathBuf>,
@@ -2453,6 +2454,12 @@ struct ProtectedWorktreeControls {
     worker_read_only_roots: Vec<PathBuf>,
     worker_memory_max_bytes: Option<u64>,
     worker_tasks_max: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalReadOnlyGit {
+    roots: Vec<PathBuf>,
+    files: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -4067,7 +4074,8 @@ fn protected_worktree_controls_with_worker_settings(
 ) -> Result<ProtectedWorktreeControls> {
     let mut controls =
         protected_worktree_controls_for(&spec.cwd, &spec.worktree_control_exceptions)?;
-    if let Some(state) = external_control_state_binding(&spec.cwd)? {
+    let state = external_control_state_binding(&spec.cwd)?;
+    if let Some(state) = &state {
         controls.control_hidden_roots = state.hidden_roots().to_vec();
         state.verify()?;
     } else {
@@ -4094,11 +4102,15 @@ fn protected_worktree_controls_with_worker_settings(
     if prepare_managed_git {
         // This is reached only after launch admission. Do not move private Git
         // preparation onto the scheduler's unreviewed/rejected-child path.
-        controls.managed_git = if spec.workspace_access == WorkspaceAccess::ReadWrite {
-            managed_worktree_git_metadata_with_mode(&spec.cwd, true, true)?
+        if spec.workspace_access == WorkspaceAccess::ReadWrite {
+            controls.managed_git = managed_worktree_git_metadata_with_mode(&spec.cwd, true, true)?;
+        } else if state.as_ref().is_some_and(|s| s.has_external_selection()) {
+            // A coordinator or auditor sees the linked Git inputs read-only.
+            // It does not receive private Git or a writable projection.
+            controls.external_read_only_git = external_read_only_git(&spec.cwd)?;
         } else {
-            managed_worktree_git_metadata(&spec.cwd)?
-        };
+            controls.managed_git = managed_worktree_git_metadata(&spec.cwd)?;
+        }
     }
     controls.exact_read_only_input_files = validate_exact_read_only_input_files(spec, &controls)?;
     controls.exact_writable_artifact_files =
@@ -4723,6 +4735,43 @@ fn validate_exact_writable_artifact_identity(
 
 fn managed_worktree_git_metadata(workspace: &Path) -> Result<Option<ManagedWorktreeGitMetadata>> {
     managed_worktree_git_metadata_with_mode(workspace, true, false)
+}
+
+fn external_read_only_git(workspace: &Path) -> Result<Option<ExternalReadOnlyGit>> {
+    let repo = crate::git_repository::open(workspace)?;
+    if !repo.is_worktree() {
+        return Ok(None);
+    }
+    let common = fs::canonicalize(repo.commondir())?;
+    let git = fs::canonicalize(repo.path())?;
+    if git.parent() != Some(common.join("worktrees").as_path()) {
+        bail!("read-only Git metadata is outside the linked worktree namespace");
+    }
+    let objects = canonical_git_directory(&common.join("objects"), "Git objects")?;
+    reject_git_object_aliases(&objects)?;
+    let refs = canonical_git_directory(&common.join("refs"), "Git refs")?;
+    reject_git_read_only_tree_aliases(&refs, "Git refs")?;
+    let mut files = Vec::new();
+    for (base, names) in [
+        (&git, &["HEAD", "commondir", "index"][..]),
+        (
+            &common,
+            &["config", "packed-refs", "shallow", "info/exclude"][..],
+        ),
+    ] {
+        for name in names {
+            if let Some(file) = canonical_optional_git_file(&base.join(name), name)? {
+                if file != base.join(name) {
+                    bail!("read-only Git metadata contains a noncanonical path");
+                }
+                files.push(file);
+            }
+        }
+    }
+    Ok(Some(ExternalReadOnlyGit {
+        roots: vec![objects, refs],
+        files,
+    }))
 }
 
 fn managed_worktree_git_metadata_with_mode(
@@ -7329,6 +7378,17 @@ fn external_side_effect_profile_with_claude_relay(
                 }
                 profile = profile.with_visible_read_write_file(&control.absolute);
             }
+            if let Some(git) = &protected_controls.external_read_only_git {
+                if spec.workspace_access != WorkspaceAccess::ReadOnly {
+                    bail!("linked read-only Git controls cannot authorize writable execution");
+                }
+                for root in &git.roots {
+                    profile = profile.with_visible_read_only_root(root);
+                }
+                for file in &git.files {
+                    profile = profile.with_visible_read_only_file(file);
+                }
+            }
             if let Some(git) = &protected_controls.managed_git {
                 git.storage_binding.verify()?;
                 #[cfg(target_os = "linux")]
@@ -8940,6 +9000,13 @@ fn codex_filesystem_permissions(
     controls: &ProtectedWorktreeControls,
 ) -> String {
     let mut path_permissions = BTreeMap::<String, &'static str>::new();
+    if let Some(git) = &controls.external_read_only_git {
+        for path in git.roots.iter().chain(&git.files) {
+            if let Some(path) = path.to_str() {
+                path_permissions.insert(path.to_string(), "read");
+            }
+        }
+    }
     for root in &controls.worker_read_only_roots {
         if let Some(path) = root.to_str() {
             path_permissions.insert(path.to_string(), "read");

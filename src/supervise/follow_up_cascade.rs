@@ -966,6 +966,7 @@ fn run_follow_up_supervisor_loaded_plan(
     let cleanliness = manager.acquire_repository_cleanliness()?;
     let runtime_model_catalog = match runtime_catalog {
         FollowUpRuntimeCatalog::Production => {
+            super::plan_api::validate_plan_storage_pre_dispatch(&loaded, &options, true)?;
             admit_production_supervisor_catalog_preflight_grant(&options, &repo)
                 .and_then(|grant| RuntimeModelCatalog::for_supervisor(&options, &repo, grant))
         }

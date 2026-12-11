@@ -179,8 +179,35 @@ fn require_remote_expected_base_with_context(
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_publication_refuses_git_and_gh_before_private_runtime_setup() {
+    let temp = tempfile::tempdir().expect("private fixture");
+    let absent_worktree = temp.path().join("absent-worktree");
+    let remote = "https://github.com/example/project.git";
+    let repository = github_repository_identity_from_selector("github.com/example/project")
+        .expect("fixture repository identity");
+    let operation = PublicationGitOperation::observe("refs/heads/main").expect("fixture ref");
+    let git_error = PublicationGitContext::create(&absent_worktree, remote, operation)
+        .err()
+        .expect("Git context must refuse before opening the repository or creating private state");
+    let gh_error = GhCommandContext::create(&absent_worktree, &repository)
+        .err()
+        .expect("gh context must refuse before creating private state or reading a token");
+
+    for error in [git_error, gh_error] {
+        assert!(error
+            .to_string()
+            .contains(crate::process_runner::MACOS_REQUIRED_CONTAINMENT_REFUSAL));
+    }
+    assert!(!absent_worktree.exists());
+}
+
 impl GhCommandContext {
     fn create(worktree_path: &Path, repository: &GithubRepositoryIdentity) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        crate::process_runner::require_macos_containment("GitHub publication", "gh")?;
+
         Self::create_with_token_source(worktree_path, repository, |key| env::var(key).ok())
     }
 

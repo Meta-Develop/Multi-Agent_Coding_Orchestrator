@@ -2911,6 +2911,10 @@ impl WorktreeManager {
                 bail!("per-worktree override conflicts with the bound supervisor root");
             }
             root.verify()?;
+            let selection = crate::repository_state::control_selection(repo.commondir())?;
+            if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+                crate::repository_state::verify_supervisor_worktree_mount(root)?;
+            }
         }
         let use_default_root = configured_root.is_none() && options.worktree_root.is_none();
         let requested_root = configured_root
@@ -4695,6 +4699,7 @@ impl WorktreeManager {
         let binding = registry.records.get(&name).with_context(|| {
             format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
+        self.verify_supervisor_lease_root(&registry_store, binding)?;
         let record = verified_worktree_record(&repo, &registry_store.repository, binding)?;
         let (lock, process_lease) = finish_with_registry_lock_verification(
             registry_store
@@ -4737,6 +4742,7 @@ impl WorktreeManager {
         let binding = registry.records.get(&name).with_context(|| {
             format!("worktree '{name}' has no verified MARS binding; explicit adoption is required")
         })?;
+        self.verify_supervisor_lease_root(&registry_store, binding)?;
         let record = verified_worktree_record(&repo, &registry_store.repository, binding)?;
         let (lock, process_lease) = finish_with_registry_lock_verification(
             registry_store
@@ -4792,7 +4798,28 @@ impl WorktreeManager {
                 "managed worktree write lease no longer matches the verified binding for '{name}'"
             );
         }
+        self.verify_supervisor_lease_root(&registry_store, binding)?;
         registry_store.verify_lock(&registry_lock)
+    }
+
+    fn verify_supervisor_lease_root(
+        &self,
+        store: &ManagedWorktreeRegistryStore,
+        binding: &ManagedWorktreeBinding,
+    ) -> Result<()> {
+        if let Some(root) = self
+            .configured_supervisor_root
+            .as_ref()
+            .filter(|_| store.context.is_some())
+        {
+            crate::repository_state::verify_supervisor_worktree_mount(root)?;
+            if binding.root != root.path() || binding.root_identity != *root.identity() {
+                bail!("managed worktree is outside the admitted external supervisor worktree root");
+            }
+            let child = SafeRoot::open_existing(&binding.path)?;
+            child.verify_linux_mount_id(root.linux_mount_id()?)?;
+        }
+        Ok(())
     }
 
     fn open_repository(&self) -> Result<Repository> {
