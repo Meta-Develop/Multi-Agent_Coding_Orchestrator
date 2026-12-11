@@ -256,35 +256,63 @@ class LauncherTests(unittest.TestCase):
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
-    def test_plan_forwards_config_without_runtime_root_id(self):
-        config = '/home/operator/.config/mars/machine-global.json'
-        for command in (['run', '--dry-run'], ['plan'], ['supervise', 'plan']):
-            with self.subTest(command=command):
-                arguments = command + ['--repo', '.', '--from-goal', '/srv/goal.md',
-                                       '--machine-global-config', config]
-                code, output, _ = self.cli(mode='--plan', arguments=arguments)
-                self.assertEqual(code, 0)
-                self.assertEqual(json.loads(output)['argv'][6:], ['mars'] + arguments)
+    def test_plan_and_both_dry_run_forms_accept_optional_config_binding(self):
+        repo = '/mnt/i/projects/example'
+        config = ['--machine-global-config', '/srv/config/machine-global.json']
+        root_id = ['--machine-global-runtime-root-id=runtime']
+        from_goal = ['--from-goal', '/srv/goal.md']
+        for command in (['plan'] + from_goal, ['supervise', 'plan'] + from_goal,
+                        ['run', '--dry-run'] + from_goal, ['run', 'goal.md', '--dry-run']):
+            for authority in ([], config, config + root_id):
+                with self.subTest(command=command, authority=authority):
+                    arguments = command + ['--repo', '.'] + authority
+                    code, output, _ = self.cli(repo=repo, mode='--plan', arguments=arguments)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(json.loads(output)['argv'][6:], ['mars'] + arguments)
 
-                root_id = '--machine-global-runtime-root-id=runtime'
-                code, _, errors = self.cli(arguments=arguments + [root_id])
+            with self.subTest(command=command, authority=root_id):
+                code, _, errors = self.cli(repo=repo, arguments=command + root_id)
                 self.assertEqual(code, 1)
-                self.assertIn('mars run --dry-run', errors[-1]['error'])
+                self.assertIn('Forward --machine-global-config when using', errors[-1]['error'])
         self.translate.assert_not_called()
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
     def test_dry_run_checks_guest_command_and_skips_runtime_scope(self):
-        arguments = ['run', '--dry-run', 'task with spaces.txt', '--repo', '.',
-                     '--machine-global-config=/srv/config/machine-global.json',
-                     '--worktree-root=/srv/managed/worktrees']
-        code, _, _ = self.cli(repo='/mnt/i/projects/example', arguments=arguments)
-        self.assertEqual(code, 0)
+        repo = '/mnt/i/projects/example'
+        goal = 'task with spaces.txt'
         prefix = ['wsl.exe', '--distribution', 'ExampleLinux']
-        self.assertEqual(self.run.call_args_list, [
-            call(prefix + ['--exec', GUEST_MARS, '--help'], capture=True, timeout=10),
-            call(prefix + ['--cd', '/mnt/i/projects/example', '--exec', GUEST_MARS] + arguments),
-        ])
+        for command in (['run', '--dry-run', goal], ['run', goal, '--dry-run']):
+            with self.subTest(command=command):
+                self.run.reset_mock()
+                arguments = command + ['--repo', '.',
+                                       '--machine-global-config=/srv/config/machine-global.json',
+                                       '--worktree-root=/srv/managed/worktrees']
+                code, _, _ = self.cli(repo=repo, arguments=arguments)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.run.call_args_list, [
+                    call(prefix + ['--exec', GUEST_MARS, '--help'], capture=True, timeout=10),
+                    call(prefix + ['--cd', repo, '--exec', GUEST_MARS] + arguments),
+                ])
+
+    def test_other_dry_run_positions_keep_live_run_scope(self):
+        for arguments in (['run', '-goal.md', '--dry-run'],
+                          ['run', '--', '--dry-run'],
+                          ['run', 'goal.md', '--json', '--dry-run'],
+                          ['supervise', 'run', 'goal.md', '--dry-run']):
+            with self.subTest(arguments=arguments):
+                code, _, errors = self.cli(repo='/mnt/i/projects/example', arguments=arguments)
+                self.assertEqual(code, 1)
+                self.assertIn('Windows-drive supervision requires', errors[-1]['error'])
+
+                code, output, _ = self.cli(mode='--plan', arguments=arguments)
+                self.assertEqual(code, 0)
+                argv = json.loads(output)['argv']
+                self.assertEqual(argv[6:9], ['/bin/sh', '-c', RUN.SCOPE_SCRIPT])
+                self.assertEqual(argv[12:], arguments)
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
 
     def test_literal_operands_do_not_become_state_or_authority_options(self):
         arguments = ['run', '--', '--state-dir=/literal',

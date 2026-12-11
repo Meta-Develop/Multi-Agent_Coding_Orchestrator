@@ -271,7 +271,9 @@ exec /usr/bin/systemd-run --user --scope --quiet -p Delegate=yes --working-direc
 
 def is_plan_command(arguments):
     return (arguments[:1] == ['plan'] or
-            arguments[:2] in (['run', '--dry-run'], ['supervise', 'plan']))
+            arguments[:2] in (['run', '--dry-run'], ['supervise', 'plan']) or
+            (len(arguments) >= 3 and arguments[0] == 'run' and
+             not arguments[1].startswith('-') and arguments[2] == '--dry-run'))
 
 
 def is_run_command(arguments):
@@ -298,8 +300,9 @@ def check_arguments(arguments, repo, state_dir, windows_drive):
     authority = {}
     worktree_option = '--worktree-root'
     options = ('--repo', '--machine-global-config', '--machine-global-runtime-root-id')
-    scoped_supervision = is_run_command(arguments) or is_plan_command(arguments)
-    if scoped_supervision and (state_dir is not None or windows_drive):
+    plan = is_plan_command(arguments)
+    live_run = is_run_command(arguments)
+    if (live_run or plan) and (state_dir is not None or windows_drive):
         options += (worktree_option,)
     index = 0
     while index < len(arguments):
@@ -328,15 +331,16 @@ def check_arguments(arguments, repo, state_dir, windows_drive):
                         and operand not in ('.', '..'),
                         'Forwarded --machine-global-runtime-root-id is invalid')
         index += 1
-    if is_plan_command(arguments):
-        require('--machine-global-runtime-root-id' not in authority,
-                'mars run --dry-run accepts --machine-global-config without a runtime root ID')
+    has_config = '--machine-global-config' in authority
+    has_runtime_root_id = '--machine-global-runtime-root-id' in authority
+    if plan:
+        require(not has_runtime_root_id or has_config,
+                'Forward --machine-global-config when using --machine-global-runtime-root-id')
     else:
-        require(('--machine-global-config' in authority) ==
-                ('--machine-global-runtime-root-id' in authority),
+        require(has_config == has_runtime_root_id,
                 'Forward --machine-global-config and --machine-global-runtime-root-id together')
-    if windows_drive and is_run_command(arguments):
-        require(state_dir is not None and '--machine-global-config' in authority,
+    if windows_drive and live_run:
+        require(state_dir is not None and has_config,
                 'Windows-drive supervision requires --state-dir and the guest machine-global config and runtime root ID')
     worktree = authority.get(worktree_option)
     check_separation(state_dir, repo, '--state-dir must be separate from the repository')
