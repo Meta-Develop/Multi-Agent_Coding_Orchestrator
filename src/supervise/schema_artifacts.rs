@@ -650,7 +650,7 @@ pub(super) fn supervisor_collect_report_schema_value() -> serde_json::Value {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "$id": SUPERVISOR_COLLECT_SCHEMA_ID,
         "title": "MARS Supervisor Collect Report v1",
-        "description": "Lifecycle-aware public output from `mars supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
+        "description": "Lifecycle-aware public output from `mars collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
         "type": "object",
         "additionalProperties": false,
         "required": required,

@@ -497,7 +497,7 @@
       ]
     }
   ],
-  "description": "Lifecycle-aware public output from `mars supervise collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
+  "description": "Lifecycle-aware public output from `mars collect`. Finalized reports preserve the historical supervisor-final v1 fields; nonfinal states are explicit incomplete snapshots.",
   "properties": {
     "accepted": {
       "type": "boolean"

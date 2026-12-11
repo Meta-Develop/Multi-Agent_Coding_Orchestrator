@@ -323,8 +323,12 @@ def inspect_mars(host, physical, env):
         return facts
     commands = set(SUBCOMMAND.findall(help_text))
     facts["has_steer"] = "steer" in commands
-    if "supervise" in commands:
-        run_help = text_of(host, [physical, "supervise", "run", "--help"], env) or ""
+    # Wire field name has_supervise is retained; it reports the run surface,
+    # public flat commands first, legacy supervise group as fallback.
+    public = {"run", "plan", "status", "resume", "re-audit"} <= commands
+    if public or "supervise" in commands:
+        run_argv = [physical, "run", "--help"] if public else [physical, "supervise", "run", "--help"]
+        run_help = text_of(host, run_argv, env) or ""
         facts["has_supervise"] = "--run-id" in run_help
         facts["has_machine_global"] = ("machine-global" in commands
                                        and "--machine-global-config" in run_help

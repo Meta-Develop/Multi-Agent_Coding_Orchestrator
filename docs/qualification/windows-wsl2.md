@@ -67,7 +67,7 @@ owner-private directories on persistent Linux storage, preferably outside the
 distro root. Verify the expected mount after restart. Use `/run/user/<uid>`
 for transient IPC and staging. When using the launcher, `--state-dir` before
 the separator selects the exact configured `repository_state_root`. For
-`supervise run` pass the established `--machine-global-config` and
+`run` pass the established `--machine-global-config` and
 `--machine-global-runtime-root-id` after the separator. Select the worktree
 directory in the config or pass `--worktree-root` after the separator. Use a
 separate persistent Linux mount for checkouts that must survive a guest restart.

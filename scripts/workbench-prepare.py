@@ -211,9 +211,13 @@ def prerequisites(mars):
     # Only documented help is executed on the installed, pinned MARS. Never
     # issue a goal or an unknown command to older literal-intake versions.
     help_text = command([str(mars), "--help"])
-    require({"supervise", "machine-global"} <= set(re.findall(r"^  ([a-z][a-z-]+)\s", help_text, re.M)),
+    commands = set(re.findall(r"^  ([a-z][a-z-]+)\s", help_text, re.M))
+    # Current MARS advertises the flat run commands; older pinned binaries
+    # only expose them under the legacy supervise group.
+    public = {"run", "plan", "status", "resume", "re-audit"} <= commands
+    require("machine-global" in commands and (public or "supervise" in commands),
             "native_unsupported", "Installed MARS does not advertise Sessions prerequisites.")
-    run_help = command([str(mars), "supervise", "run", "--help"])
+    run_help = command([str(mars), *(["run"] if public else ["supervise", "run"]), "--help"])
     require(all(flag in run_help for flag in ("--machine-global-config", "--machine-global-runtime-root-id", "--run-id")),
             "native_unsupported", "Installed MARS lacks the required supervised service contract.")
     check_directory(Path("/run/user/%d" % os.getuid()), private=True)

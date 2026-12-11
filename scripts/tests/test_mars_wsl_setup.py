@@ -409,7 +409,11 @@ class InspectionTests(TemporaryTests):
             path.write_bytes(b'tool fixture')
         self.linger = 'yes'
         self.manager = 'Version=256'
-        self.help = '  supervise  Supervise\n  machine-global  Claims\n  steer  Steer'
+        self.help = ('Usage: mars <COMMAND>\n\nCommands:\n'
+                     '  run             Run a goal\n'
+                     '  machine-global  Manage claims\n'
+                     '  steer           Steer a run\n'
+                     '  merge           Merge changes')
         self.run_help = '--run-id --machine-global-config --machine-global-runtime-root-id'
         self.merge_help = '--reviewed-watermark <PATH> Previously reviewed merge preview JSON'
         self.runtime = SimpleNamespace(st_uid=self.uid, st_mode=stat.S_IFDIR | 0o700)
@@ -445,7 +449,7 @@ class InspectionTests(TemporaryTests):
             return 'mars 0.3.0'
         if args == ['--help']:
             return self.help
-        if args == ['supervise', 'run', '--help']:
+        if args in (['run', '--help'], ['supervise', 'run', '--help']):
             return self.run_help
         if args == ['merge', 'apply', '--help']:
             return self.merge_help
@@ -466,6 +470,26 @@ class InspectionTests(TemporaryTests):
         self.assertEqual(result['missing'], [])
         self.assertEqual(result['recommended_mars'], str(self.binary))
         self.assertEqual(len(self.calls), 7)
+        self.assertIn([str(self.binary), 'run', '--help'], [call[0] for call in self.calls])
+
+    def test_legacy_supervise_help_is_used_when_only_supervise_is_advertised(self):
+        self.help = self.help.replace('run             Run a goal',
+                                      'supervise       Plan and run a goal')
+        result = self.inspect()
+        self.assertTrue(result['ready'], result)
+        self.assertEqual(result['recommended_mars'], str(self.binary))
+        probes = [call[0][1:] for call in self.calls if call[0][0] == str(self.binary)]
+        self.assertIn(['supervise', 'run', '--help'], probes)
+        self.assertNotIn(['run', '--help'], probes)
+
+    def test_run_words_in_help_descriptions_do_not_advertise_a_command(self):
+        self.help = self.help.replace('run             Run a goal',
+                                      'runner          Can run or supervise a goal')
+        result = self.inspect()
+        self.assertIn('compatible_mars', result['missing'])
+        probes = [call[0][1:] for call in self.calls if call[0][0] == str(self.binary)]
+        self.assertNotIn(['run', '--help'], probes)
+        self.assertNotIn(['supervise', 'run', '--help'], probes)
 
     def test_doctor_v1_and_v2_are_separate_from_host_and_live_execution(self):
         self.assertIsNone(self.inspect()['storage'])

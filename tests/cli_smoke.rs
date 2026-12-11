@@ -137,15 +137,19 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
         "sync",
         "machine-global",
         "coord",
-        "orchestrate",
-        "supervise",
+        "run",
+        "plan",
+        "status",
+        "collect",
+        "resume",
+        "feedback",
+        "re-audit",
         "consult",
         "inbox",
         "scope",
         "autopilot",
         "artifacts",
         "review",
-        "agent",
         "agents",
         "llm",
         "evaluation",
@@ -179,10 +183,82 @@ fn cli_literal_entrypoint_preserves_explicit_subcommands_and_top_level_help_and_
         "mars -- <instruction>",
         "first word matches a subcommand or starts with '-'",
         "mars -- review the parser",
-        "live supervised run",
         "normal account, model, and admission requirements",
     ] {
         assert!(help_stdout.contains(guidance), "{help_stdout}");
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_help_lists_run_lifecycle_and_hides_legacy_entrypoints() -> Result<()> {
+    let help = cli_without_machine_global_bindings()
+        .arg("--help")
+        .output()?;
+    assert!(help.status.success(), "{help:?}");
+    let stdout = String::from_utf8(help.stdout)?;
+    let commands: Vec<_> = stdout
+        .lines()
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for public in [
+        "run",
+        "plan",
+        "status",
+        "collect",
+        "resume",
+        "feedback",
+        "re-audit",
+        "artifacts",
+    ] {
+        assert!(commands.contains(&public), "missing {public} in {stdout}");
+    }
+    for hidden in ["supervise", "orchestrate", "agent", "journal-append"] {
+        assert!(!commands.contains(&hidden), "exposed {hidden} in {stdout}");
+    }
+    assert!(!stdout.contains("journal-append"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn cli_hidden_legacy_execution_entrypoints_still_accept_explicit_invocations() -> Result<()> {
+    for legacy in ["supervise", "orchestrate", "agent"] {
+        let help = cli_without_machine_global_bindings()
+            .args([legacy, "--help"])
+            .output()?;
+        assert!(help.status.success(), "{help:?}");
+        let stdout = String::from_utf8(help.stdout)?;
+        assert!(
+            stdout.contains(&format!("Usage: mars {legacy}")),
+            "{stdout}"
+        );
+        if legacy == "supervise" {
+            assert!(!stdout.contains("journal-append"), "{stdout}");
+        }
+    }
+    for subcommand in [
+        "run",
+        "plan",
+        "status",
+        "collect",
+        "resume",
+        "feedback",
+        "re-audit",
+        "artifacts",
+        "journal-append",
+    ] {
+        let help = cli_without_machine_global_bindings()
+            .args(["supervise", subcommand, "--help"])
+            .output()?;
+        assert!(help.status.success(), "{help:?}");
+        let stdout = String::from_utf8(help.stdout)?;
+        assert!(
+            stdout.contains(&format!("Usage: mars supervise {subcommand}")),
+            "{stdout}"
+        );
     }
     Ok(())
 }
@@ -487,6 +563,12 @@ fn cli_literal_entrypoint_double_dash_forces_subcommand_shaped_literal_but_not_t
         .context("route documented review instruction")?;
     assert_literal_route_attempts_safe_defaults(&review);
 
+    let run = cli_without_machine_global_bindings()
+        .args(["--", "run", "the", "formatter"])
+        .output()
+        .context("force the new run command name to be literal text")?;
+    assert_literal_route_attempts_safe_defaults(&run);
+
     let option = cli_without_machine_global_bindings()
         .arg("--not-a-mars-option")
         .output()
@@ -499,11 +581,11 @@ fn cli_literal_entrypoint_double_dash_forces_subcommand_shaped_literal_but_not_t
 }
 
 #[test]
-fn cli_explicit_supervise_run_still_requires_machine_global_operands() -> Result<()> {
+fn cli_explicit_run_still_requires_machine_global_operands() -> Result<()> {
     let output = cli_without_machine_global_bindings()
-        .args(["supervise", "run", "plan.json"])
+        .args(["run", "plan.json"])
         .output()
-        .context("run explicit supervise without required machine-global operands")?;
+        .context("run explicit plan without required machine-global operands")?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--machine-global-config"), "{stderr}");

@@ -74,6 +74,20 @@ fn refuse_registry_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_direct_run(args: &[&[u8]]) -> bool {
+    // Match the top-level command slot after CliArgs' optional global state dir.
+    match args {
+        [b"run", ..] => true,
+        [b"--state-dir", value, b"run", ..] => {
+            !value.is_empty() && (!value.starts_with(b"-") || *value == b"-")
+        }
+        [option, b"run", ..] => option
+            .strip_prefix(b"--state-dir=")
+            .is_some_and(|value| !value.is_empty()),
+        _ => false,
+    }
+}
+
 fn refuse_live_supervise_processes(proc_root: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -111,8 +125,9 @@ fn refuse_live_supervise_processes(proc_root: &Path) -> Result<()> {
             return Err(busy());
         }
         let args: Vec<_> = bytes
+            .strip_suffix(b"\0")
+            .unwrap_or(&bytes)
             .split(|byte| *byte == 0)
-            .filter(|arg| !arg.is_empty())
             .collect();
         let Some(program) = args.first().and_then(|arg| std::str::from_utf8(arg).ok()) else {
             continue;
@@ -123,9 +138,10 @@ fn refuse_live_supervise_processes(proc_root: &Path) -> Result<()> {
         if !matches!(name, Some("mars" | "maco" | "multi-agent-runtime-system")) {
             continue;
         }
-        if args
-            .windows(2)
-            .any(|args| matches!(args[0], b"supervise" | b"autopilot") && args[1] == b"run")
+        if is_direct_run(&args[1..])
+            || args
+                .windows(2)
+                .any(|args| matches!(args[0], b"supervise" | b"autopilot") && args[1] == b"run")
         {
             return Err(busy());
         }
@@ -290,12 +306,15 @@ mod tests {
     }
 
     #[test]
-    fn canonical_legacy_supervisor_is_fenced_from_other_repositories() {
+    fn canonical_supervisor_is_fenced_from_other_repositories() {
         let root = tempfile::tempdir().unwrap();
         let process = root.path().join("123");
         fs::create_dir(&process).unwrap();
         let cmdline = process.join("cmdline");
         for command in [
+            b"/usr/bin/mars\0run\0plan.json\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir\0run\0run\0--from-goal\0goal.txt\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir=/state\0run\0plan.json\0".as_slice(),
             b"/usr/bin/mars\0supervise\0run\0--repo\0/other\0".as_slice(),
             b"/usr/bin/mars\0autopilot\0run\0".as_slice(),
             b"/usr/bin/maco\0supervise\0run\0".as_slice(),
@@ -303,13 +322,31 @@ mod tests {
             b"/usr/bin/multi-agent-runtime-system\0supervise\0run\0".as_slice(),
         ] {
             fs::write(&cmdline, command).unwrap();
-            assert!(matches!(
-                refuse_live_supervise_processes(root.path()),
-                Err(Error::AccountAuthorityBusy { .. })
-            ));
+            assert!(
+                matches!(
+                    refuse_live_supervise_processes(root.path()),
+                    Err(Error::AccountAuthorityBusy { .. })
+                ),
+                "{command:?}"
+            );
         }
-        fs::write(&cmdline, b"/usr/bin/mars\0refresh-codex-models\0").unwrap();
-        assert!(refuse_live_supervise_processes(root.path()).is_ok());
+        for command in [
+            b"/usr/bin/mars\0refresh-codex-models\0--account-id\0run\0".as_slice(),
+            b"/usr/bin/mars\0inbox\0run\0".as_slice(),
+            b"/usr/bin/mars\0--\0run\0plan.json\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir=/state\0--\0run\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir\0--\0run\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir\0run\0doctor\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir\0\0run\0".as_slice(),
+            b"/usr/bin/mars\0--state-dir=\0run\0".as_slice(),
+            b"/usr/bin/other\0run\0plan.json\0".as_slice(),
+        ] {
+            fs::write(&cmdline, command).unwrap();
+            assert!(
+                refuse_live_supervise_processes(root.path()).is_ok(),
+                "{command:?}"
+            );
+        }
         let repo = root.path().join("other-repo");
         fs::create_dir(&repo).unwrap();
         std::os::unix::fs::symlink(&repo, process.join("cwd")).unwrap();

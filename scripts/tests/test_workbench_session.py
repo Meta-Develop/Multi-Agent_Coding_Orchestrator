@@ -88,7 +88,9 @@ class Host:
             props = self.units.get(unit, {"LoadState": "not-found"})
             return result(text="\n".join(k + "=" + v for k, v in props.items()))
         if argv[0] == self.mars and argv[1:] == ["--help"]:
-            return result(text="Commands:\n  supervise  runs\n")
+            return result(text=getattr(self, "help_text", "Commands:\n  supervise  runs\n"))
+        if argv[0] == self.mars and argv[1] == "status":
+            argv = [argv[0], "supervise", *argv[1:]]
         if argv[0] == self.mars and argv[1:3] == ["supervise", "status"]:
             run_id = argv[3]
             status = self.statuses.get(run_id)
@@ -487,7 +489,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["result"]["state"], "failed")
         self.assertEqual(response["result"]["freshness"], "refreshed")
         self.assertEqual([a[-1] for a in self.host.calls if a[0] == SESSION.SYSTEMCTL], [changed["unit"]])
-        self.assertEqual([a[3] for a in self.host.calls if a[0] == str(self.mars)], [changed["run_id"]])
+        mars = str(self.mars)
+        capability_probe = [mars, "--help"]
+        self.assertEqual(
+            [argv for argv in self.host.calls if argv[0] == mars and argv != capability_probe],
+            [[mars, "supervise", "status", changed["run_id"], "--repo", str(self.repo), "--json"]],
+        )
         for limit in (0, 101, True, "1"):
             self.assertEqual(self.request("list", limit=limit)[0], 1)
 
@@ -1108,6 +1115,31 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn("run", argv)
         self.assertEqual(self.request("retry", run_id=run["run_id"], request_id="retry")[0], 0)
         self.assertEqual(len(self.host.submissions), 2)
+
+    PUBLIC_HELP = ("Commands:\n  run  start\n  plan  plan\n  status  status\n  collect  collect\n"
+                   "  resume  resume\n  re-audit  audit\n  machine-global  config\n")
+
+    def test_public_flat_help_migrates_run_and_reaudit_without_supervise(self):
+        self.host.help_text = self.PUBLIC_HELP
+        run = self.start()
+        argv = self.host.submissions[-1]
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1], "run")
+        self.assertNotIn("supervise", argv)
+        self.host.statuses[run["run_id"]] = {"lifecycle": "finalized", "final_report_exists": True,
+                                               "final_report": {"run_id": run["run_id"], "runtime": "codex", "success": False}}
+        code, response = self.request("review", run_id=run["run_id"], request_id="review", assignment_id="worker-1")
+        self.assertEqual(code, 0, response)
+        argv = self.host.submissions[-1]
+        self.assertEqual(argv[argv.index(str(self.mars)) + 1:][:5],
+                         ["re-audit", run["run_id"], "worker-1", "--runtime", "codex"])
+        self.assertNotIn("supervise", argv)
+        self.assertFalse(any("supervise" in a for a in self.host.calls if a[0] == str(self.mars)))
+
+    def test_flat_detection_requires_every_public_word(self):
+        # A legacy binary that merely lists some overlapping words stays on supervise.
+        legacy = "Commands:\n  supervise  runs\n  run  other\n  status  other\n"
+        self.assertFalse(SESSION.PUBLIC_RUN_COMMANDS <= SESSION.advertised_commands(legacy))
+        self.assertTrue(SESSION.PUBLIC_RUN_COMMANDS <= SESSION.advertised_commands(self.PUBLIC_HELP))
 
     def test_review_is_native_exact_source_assignment_not_fake_pr_review(self):
         run = self.start()

@@ -1,7 +1,3 @@
-#[cfg(target_os = "linux")]
-use crate::machine_global::machine_global_config_content_binding;
-#[cfg(any(target_os = "linux", test))]
-use crate::machine_global::MachineGlobalConfig;
 use crate::{
     agent::{
         self, AgentRunOptions, AgentRunReport, AgentValidationCommand, AgentWorktreeReusePolicy,
@@ -23,9 +19,10 @@ use crate::{
     live_claim::{self, LiveClock},
     llm::{FakeProvider, PromptContext, ProviderCapabilities, Redactor, RepoExcerpt, WorkProposal},
     machine_global::{
-        DestructiveTargetInput, GateOutcome, MachineGlobalClaimSummary, MachineGlobalClaimToken,
-        MachineGlobalRetentionBinding, MachineGlobalStore, RetentionOperationId,
-        RetentionOperationToken,
+        machine_global_config_content_binding, DestructiveTargetInput, GateOutcome,
+        MachineGlobalClaimSummary, MachineGlobalClaimToken, MachineGlobalConfig,
+        MachineGlobalRetentionBinding, MachineGlobalStore, RepositoryStateSelection,
+        RetentionOperationId, RetentionOperationToken,
     },
     megafile::{
         MegafileAssessment, MegafileReport, MegafileStore, MegafileThresholdCalibration,
@@ -118,8 +115,7 @@ const MAX_SUPERVISE_GOAL_FILE_BYTES: u64 = 256 * 1024;
 // Match the core supervisor reader while retaining bytes for its parser;
 // actual external execution consumes the resulting loaded plan in memory.
 const MAX_SUPERVISE_PLAN_PREFLIGHT_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(target_os = "linux")]
-const MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_MACHINE_GLOBAL_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_EVALUATION_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EVALUATION_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXTERNAL_EVENT_PAYLOAD_CLI_BYTES: usize = 4 * 1024;
@@ -130,7 +126,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
 #[derive(Debug, Parser)]
 #[command(about = "Multi-Agent Runtime System")]
 #[command(
-    after_help = "Literal instructions: mars <instruction>\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
+    after_help = "Start a run with mars <instruction>, or use mars run for a plan or goal file.\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral instructions use the normal account, model, and admission requirements."
 )]
 #[command(version = crate::build_identity::LONG_VERSION)]
 #[command(long_version = crate::build_identity::LONG_VERSION)]
@@ -182,7 +178,7 @@ impl clap::FromArgMatches for Cli {
 
 impl Parser for Cli {}
 
-/// Routes a bare instruction into the existing supervised goal/spec entrypoint.
+/// Routes a bare instruction into the same execution entrypoint as an explicit run.
 ///
 /// Explicit subcommand names and option-shaped first arguments retain Clap's
 /// normal behavior. `--` can be used as the first argument to force an
@@ -197,7 +193,28 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
-    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    // Keep the plan parser (and its admission checks) for the explicit dry run.
+    // The WSL launcher forwards the global state selector before the command.
+    let command_index = match args.get(1).and_then(|arg| arg.to_str()) {
+        Some("--state-dir") => 3,
+        Some(arg) if arg.starts_with("--state-dir=") => 2,
+        _ => 1,
+    };
+    let dry_run = match args.get(command_index..) {
+        Some([run, flag, ..]) if run == "run" && flag == "--dry-run" => Some(command_index + 1),
+        Some([run, file, flag, ..])
+            if run == "run" && !is_option_shaped(file) && flag == "--dry-run" =>
+        {
+            Some(command_index + 2)
+        }
+        _ => None,
+    };
+    if let Some(dry_run) = dry_run {
+        args[command_index] = OsString::from("plan");
+        args.remove(dry_run);
+        return args;
+    }
     let Some(first) = args.get(1) else {
         return args;
     };
@@ -218,7 +235,6 @@ where
 
     vec![
         args[0].clone(),
-        OsString::from("supervise"),
         OsString::from("run"),
         OsString::from("--literal-goal"),
         instruction,
@@ -359,11 +375,9 @@ fn resolve_literal_machine_global_defaults() -> Result<(PathBuf, String)> {
     let config_path = physical_xdg_machine_global_config_path()?;
     let binding_before = machine_global_config_content_binding(&config_path)
         .context("default machine-global config is not a safe physical file")?;
-    let bytes = BoundedRegularReader::read_tree_no_follow(
-        &config_path,
-        MAX_DEFAULT_MACHINE_GLOBAL_CONFIG_BYTES,
-    )
-    .context("failed to read the default machine-global config without following links")?;
+    let bytes =
+        BoundedRegularReader::read_tree_no_follow(&config_path, MAX_MACHINE_GLOBAL_CONFIG_BYTES)
+            .context("failed to read the default machine-global config without following links")?;
     let store = MachineGlobalStore::open_config(&config_path)
         .context("failed to authenticate the default machine-global config")?;
     let binding_after = machine_global_config_content_binding(&config_path)
@@ -398,7 +412,10 @@ impl Cli {
     pub fn run(self) -> Result<()> {
         crate::git_repository::configure_libgit2_repository_extensions()
             .context("failed to configure supported Git repository extensions")?;
-        gate_repository_state_selection(&self.matches, self.state_dir.as_deref())?;
+        let state_dir = self.state_dir.as_deref();
+        let plan_selection = gate_repository_state_selection(&self.matches, state_dir)?;
+        let run_supervise =
+            |command| run_supervise_command(command, state_dir, plan_selection.as_ref());
 
         match self.command {
             Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
@@ -410,7 +427,7 @@ impl Cli {
             Command::Repo(command) => command.run(),
             Command::State(command) => command.run(),
             Command::Worktree(command) => command.run(),
-            Command::Merge(command) => command.run(self.state_dir.as_deref()),
+            Command::Merge(command) => command.run(state_dir),
             Command::Live(command) => command.run(),
             Command::Pr(command) => command.run(),
             Command::Issue(command) => command.run(),
@@ -419,7 +436,14 @@ impl Cli {
             Command::Peer(command) => command.run(),
             Command::Coord(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
-            Command::Supervise(command) => command.run(self.state_dir.as_deref()),
+            Command::Run(args) => run_supervise(SuperviseSubcommand::Run(*args)),
+            Command::Plan(args) => run_supervise(SuperviseSubcommand::Plan(args)),
+            Command::Status(args) => run_supervise(SuperviseSubcommand::Status(args)),
+            Command::Collect(args) => run_supervise(SuperviseSubcommand::Collect(args)),
+            Command::Resume(args) => run_supervise(SuperviseSubcommand::Resume(args)),
+            Command::Feedback(args) => run_supervise(SuperviseSubcommand::Feedback(args)),
+            Command::Reaudit(args) => run_supervise(SuperviseSubcommand::Reaudit(args)),
+            Command::Supervise(command) => run_supervise(command.command),
             Command::Consult(command) => command.run(),
             Command::Inbox(command) => command.run(),
             Command::Scope(command) => command.run(),
@@ -429,7 +453,7 @@ impl Cli {
             Command::Agent(command) => command.run(),
             Command::Agents(command) => command.run(),
             Command::Llm(command) => command.run(),
-            Command::Evaluation(command) => command.run(self.state_dir.as_deref()),
+            Command::Evaluation(command) => command.run(state_dir),
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
@@ -437,10 +461,11 @@ impl Cli {
     }
 }
 
+// Plan retains the admitted selection for placement preflight.
 fn gate_repository_state_selection(
     matches: &clap::ArgMatches,
     requested: Option<&Path>,
-) -> Result<()> {
+) -> Result<Option<RepositoryStateSelection>> {
     let mut command = Vec::new();
     let mut leaf = matches;
     while let Some((name, args)) = leaf.subcommand() {
@@ -465,16 +490,16 @@ fn gate_repository_state_selection(
             | ["supervise", "selection-preflight"]
             | ["autopilot", "plan" | "run"]
     ) {
-        return Ok(());
+        return Ok(None);
     }
     // Run, merge-arbitrate, and evaluation experiment run pure operand or
     // preflight validation before opening repository state; each enforces
     // repository-state admission before accessing repository or runner state.
     if matches!(
         command.as_slice(),
-        ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
+        ["run"] | ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
     ) {
-        return Ok(());
+        return Ok(None);
     }
     let path_arg = |id| {
         leaf.try_get_one::<PathBuf>(id)
@@ -532,8 +557,20 @@ fn gate_repository_state_selection(
             discover_repo(source)?;
         }
     }
+    // Only the default and explicit supervise family use migrated admission.
+    let admission_command = match command.as_slice() {
+        ["artifacts", "prune"]
+            if matches!(
+                leaf.get_one::<ArtifactRetentionFamilyArg>("family"),
+                None | Some(ArtifactRetentionFamilyArg::Supervise)
+            ) =>
+        {
+            &["supervise", "artifacts", "prune"][..]
+        }
+        path => path,
+    };
     admit_repository_state_paths(
-        &command,
+        admission_command,
         &common_directories,
         path_arg("machine_global_config"),
         path_arg("workspace"),
@@ -557,7 +594,8 @@ fn admit_single_repository_state(
         None,
         false,
         requested,
-    )
+    )?;
+    Ok(())
 }
 
 fn admit_evaluation_repository_state(
@@ -579,7 +617,8 @@ fn admit_evaluation_repository_state(
         None,
         false,
         requested,
-    )
+    )?;
+    Ok(())
 }
 
 fn admit_repository_state_paths(
@@ -589,12 +628,12 @@ fn admit_repository_state_paths(
     workspace: Option<&Path>,
     check_workspace: bool,
     requested: Option<&Path>,
-) -> Result<()> {
-    if matches!(command, ["supervise", "run"]) {
+) -> Result<Option<RepositoryStateSelection>> {
+    if matches!(command, ["run"] | ["supervise", "run"]) {
         // Run owns explicit configuration/runtime binding and parsed-plan
         // admission. Never route it through the legacy generic runtime gate,
         // including callers entering this helper without the outer Clap gate.
-        return Ok(());
+        return Ok(None);
     }
     let selection = match machine_global_config {
         Some(path) => crate::machine_global::repository_state_selection_for_config(path)?,
@@ -605,11 +644,13 @@ fn admit_repository_state_paths(
         // recovery. Runtime admission would reject the very legacy tree it is
         // explicitly authorized to retire.
         require_repository_state_selection(selection.as_ref(), requested)?;
-        return Ok(());
+        return Ok(None);
     }
     if migrated_control_command(command) {
+        let retain_plan_selection = matches!(command, ["plan"] | ["supervise", "plan"]);
         if common_directories.is_empty() {
             require_repository_state_selection(selection.as_ref(), requested)?;
+            return Ok(selection.filter(|_| retain_plan_selection));
         }
         for common in common_directories {
             let repo = crate::git_repository::open(common)?;
@@ -634,8 +675,12 @@ fn admit_repository_state_paths(
             } else {
                 crate::repository_state::ensure_legacy_allowed(common, effective.as_ref())?;
             }
+            // Plan has a single repository and uses this exact authority.
+            if retain_plan_selection {
+                return Ok(effective);
+            }
         }
-        return Ok(());
+        return Ok(None);
     }
     require_repository_state_runtime(selection.as_ref(), requested)?;
     for common in common_directories {
@@ -650,11 +695,11 @@ fn admit_repository_state_paths(
             )?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn require_repository_state_runtime(
-    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    selection: Option<&RepositoryStateSelection>,
     requested: Option<&Path>,
 ) -> Result<()> {
     require_repository_state_selection(selection, requested)?;
@@ -689,13 +734,16 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | ["repo", "query", "risk"]
             | ["agents", "list"]
             | ["worktree", "list" | "pending"]
-            | ["supervise", "status" | "collect"]
+            // Plan inspects existing state before its read-only worktree preflight.
+            | ["plan" | "status" | "collect"]
+            | ["artifacts", "list" | "latest"]
+            | ["supervise", "plan" | "status" | "collect"]
             | ["supervise", "artifacts", "list" | "latest" | "prune"]
     )
 }
 
 fn require_repository_state_selection(
-    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    selection: Option<&RepositoryStateSelection>,
     requested: Option<&Path>,
 ) -> Result<()> {
     if requested.is_some() && !cfg!(target_os = "linux") {
@@ -1150,6 +1198,391 @@ mod repository_state_admission_tests {
     }
 
     #[test]
+    fn plan_checks_admitted_external_worktree_placement() -> Result<()> {
+        check_dry_run_worktree_placement(&["plan"])?;
+        check_dry_run_worktree_placement(&["supervise", "plan"])
+    }
+
+    #[test]
+    fn run_dry_run_checks_admitted_external_worktree_placement() -> Result<()> {
+        check_dry_run_worktree_placement(&["run", "--dry-run"])?;
+        check_dry_run_worktree_placement(&["run"])
+    }
+
+    fn check_dry_run_worktree_placement(command: &[&str]) -> Result<()> {
+        use crate::machine_global::{
+            with_test_repository_state_selection, DeclaredGlobalRootConfig,
+        };
+        use crate::safe_state::SafeRoot;
+
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = fs::canonicalize(temp.path())?;
+        let repo_path = base.join("repo");
+        let repo = git2::Repository::init(&repo_path)?;
+        let mut git_config = git2::Config::open(&repo.commondir().join("config"))?;
+        git_config.set_str("user.name", "Test User")?;
+        git_config.set_str("user.email", "test@example.invalid")?;
+        fs::write(repo_path.join("source.rs"), "pub fn source() {}\n")?;
+        let control = SafeRoot::open_or_create(base.join("control"))?;
+        let durable = SafeRoot::open_or_create(base.join("machine-state"))?;
+        let durable_child = SafeRoot::open_or_create(durable.path().join("worktrees"))?;
+        let other_runtime = SafeRoot::open_or_create(base.join("other-runtime"))?;
+        let future_runtime_parent = SafeRoot::open_or_create(base.join("runtime-parent"))?;
+        let unprovisioned_runtime = future_runtime_parent.path().join("unprovisioned-runtime");
+        let placed = SafeRoot::open_or_create(base.join("worktrees"))?;
+        let non_private = base.join("non-private");
+        fs::create_dir(&non_private)?;
+        fs::set_permissions(&non_private, fs::Permissions::from_mode(0o755))?;
+        let config_dir = SafeRoot::open_or_create(base.join("config"))?;
+        let registry = base.join("registrations");
+        let write_config = |name,
+                            root: Option<&Path>,
+                            worktrees: Option<&Path>,
+                            runtime_roots: &[(&str, &Path)]|
+         -> Result<RepositoryStateSelection> {
+            let path = config_dir.path().join(name);
+            fs::write(
+                &path,
+                serde_json::to_vec(&MachineGlobalConfig {
+                    version: 1,
+                    state_root: durable.path().to_path_buf(),
+                    repository_state_root: root.map(Path::to_path_buf),
+                    supervisor_worktree_root: worktrees.map(Path::to_path_buf),
+                    roots: runtime_roots
+                        .iter()
+                        .map(|(id, path)| DeclaredGlobalRootConfig {
+                            id: id.to_string(),
+                            path: path.to_path_buf(),
+                            protected_paths: Vec::new(),
+                            quarantine_grace_seconds: 60,
+                        })
+                        .collect(),
+                })?,
+            )?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            Ok(RepositoryStateSelection::load(&path)?.with_test_registry(registry.clone()))
+        };
+        let legacy = write_config("default.json", None, None, &[])?;
+        let external = write_config(
+            "external.json",
+            Some(control.path()),
+            None,
+            &[
+                ("other", other_runtime.path()),
+                ("unprovisioned", &unprovisioned_runtime),
+            ],
+        )?;
+        let recorded = write_config(
+            "recorded.json",
+            Some(control.path()),
+            Some(control.path()),
+            &[],
+        )?;
+
+        let mut plan = serde_json::json!({
+            "version": 1, "task": "update source.rs", "max_depth": 2,
+            "max_child_assignments": 1, "max_child_retries": 0, "child_timeout_seconds": 10,
+            "assignments": [{"id": "placement", "role": "child_orchestrator", "role_category": "delegating_coordinator", "phase": "execution", "assigned_paths": ["source.rs"], "worker_assignments": []}]
+        });
+        let writable = base.join("writable.json");
+        fs::write(&writable, serde_json::to_vec(&plan)?)?;
+        plan["assignments"][0]["role"] = "researcher".into();
+        plan["assignments"][0]["role_category"] = "read_only_researcher".into();
+        let read_only = base.join("read-only.json");
+        fs::write(&read_only, serde_json::to_vec(&plan)?)?;
+
+        let invoke =
+            |plan: &Path, options: &[(&str, &Path)], runtime_id: Option<&str>| -> Result<()> {
+                let mut argv = vec![OsString::from("mars")];
+                if let Some((flag, path)) = options.iter().find(|(flag, _)| *flag == "--state-dir")
+                {
+                    argv.extend([OsString::from(*flag), path.as_os_str().to_owned()]);
+                }
+                argv.extend(command.iter().copied().map(OsString::from));
+                argv.push(plan.as_os_str().to_owned());
+                if command == ["run"] {
+                    argv.push("--dry-run".into());
+                }
+                argv.extend([
+                    "--repo".into(),
+                    repo_path.as_os_str().to_owned(),
+                    "--json".into(),
+                ]);
+                for &(flag, path) in options.iter().filter(|(flag, _)| *flag != "--state-dir") {
+                    argv.extend([OsString::from(flag), path.as_os_str().to_owned()]);
+                }
+                if let Some(runtime_id) = runtime_id {
+                    argv.extend(["--machine-global-runtime-root-id".into(), runtime_id.into()]);
+                }
+                Cli::try_parse_from(route_literal_instruction_args(argv))?.run()
+            };
+        let missing_root = "requires an explicit owner-private Linux supervisor_worktree_root";
+        let overlap =
+            "external supervisor worktree root overlaps its repository or control authority";
+        let durable_overlap =
+            "external supervisor worktree root overlaps machine-global durable state";
+        let runtime_overlap =
+            "external supervisor worktree root overlaps the declared invocation runtime";
+        let before = admission_inventory(&base)?;
+        with_test_repository_state_selection(legacy.clone(), || invoke(&writable, &[], None))?;
+        with_test_repository_state_selection(external.clone(), || -> Result<()> {
+            let config = ("--machine-global-config", external.config_path());
+            let state = ("--state-dir", control.path());
+            invoke(&read_only, &[config, state], None)?;
+            for (options, expected) in [
+                (vec![config, state], missing_root),
+                (
+                    vec![config, state, ("--worktree-root", control.path())],
+                    overlap,
+                ),
+                (
+                    vec![config, state, ("--worktree-root", non_private.as_path())],
+                    "repository-state metadata must be owner-private",
+                ),
+                (
+                    vec![config, state, ("--worktree-root", durable_child.path())],
+                    durable_overlap,
+                ),
+                (
+                    vec![config, state, ("--worktree-root", other_runtime.path())],
+                    runtime_overlap,
+                ),
+                (
+                    vec![
+                        config,
+                        state,
+                        ("--worktree-root", future_runtime_parent.path()),
+                    ],
+                    runtime_overlap,
+                ),
+            ] {
+                let error = invoke(&writable, &options, None).expect_err("ineligible placement");
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+            invoke(
+                &writable,
+                &[config, state, ("--worktree-root", placed.path())],
+                None,
+            )
+        })?;
+        assert_eq!(before, admission_inventory(&base)?);
+
+        if let Ok(trusted) = crate::process_runner::trusted_linux_runtime_root() {
+            let runtime = tempfile::Builder::new()
+                .prefix("mars-plan-runtime-test-")
+                .tempdir_in(trusted)?;
+            fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))?;
+            let explicit = write_config(
+                "selected.json",
+                Some(control.path()),
+                None,
+                &[
+                    ("selected", runtime.path()),
+                    ("other", other_runtime.path()),
+                ],
+            )?;
+            let config = ("--machine-global-config", explicit.config_path());
+            let state = ("--state-dir", control.path());
+            let before = (
+                admission_inventory(&base)?,
+                admission_inventory(runtime.path())?,
+            );
+            with_test_repository_state_selection(explicit.clone(), || -> Result<()> {
+                for (root, expected) in [
+                    (runtime.path(), runtime_overlap),
+                    (durable.path(), durable_overlap),
+                ] {
+                    let error = invoke(
+                        &writable,
+                        &[config, state, ("--worktree-root", root)],
+                        Some("selected"),
+                    )
+                    .expect_err("ineligible placement with selected runtime");
+                    assert!(format!("{error:#}").contains(expected), "{error:#}");
+                }
+                let options = &[config, state, ("--worktree-root", other_runtime.path())];
+                invoke(&writable, options, Some("selected"))?;
+                let error =
+                    invoke(&writable, options, Some("unknown")).expect_err("unknown runtime root");
+                assert!(
+                    format!("{error:#}").contains("supervisor runtime root is not declared"),
+                    "{error:#}"
+                );
+                Ok(())
+            })?;
+            assert_eq!(
+                before,
+                (
+                    admission_inventory(&base)?,
+                    admission_inventory(runtime.path())?
+                )
+            );
+        }
+
+        crate::repository_state::establish_supervisor_state(&repo, Some(&recorded))?;
+        let before = admission_inventory(&base)?;
+        with_test_repository_state_selection(legacy, || -> Result<()> {
+            // The default still selects in-repo state. The recorded config's
+            // worktree root must be checked without an explicit config or state selector.
+            let error = invoke(&writable, &[], None)
+                .expect_err("recorded worktree root overlaps external control state");
+            assert!(format!("{error:#}").contains(overlap), "{error:#}");
+            invoke(&writable, &[("--worktree-root", placed.path())], None)
+        })?;
+        assert_eq!(before, admission_inventory(&base)?);
+        Ok(())
+    }
+
+    #[test]
+    fn public_supervise_commands_preserve_external_state_admission() -> Result<()> {
+        use crate::machine_global::{
+            with_test_repository_state_selection, RepositoryStateSelection,
+        };
+        use crate::safe_state::SafeRoot;
+
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = fs::canonicalize(temp.path())?;
+        let repo = base.join("repo");
+        git2::Repository::init(&repo)?;
+        let state = SafeRoot::open_or_create(base.join("control"))?;
+        let config = base.join("machine-global.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: base.join("machine-state"),
+                repository_state_root: Some(state.path().to_path_buf()),
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let selection =
+            RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+        let admit = |args: &[&str], requested: &Path, explicit_config: bool| -> Result<()> {
+            let mut argv = vec![
+                OsString::from("mars"),
+                "--state-dir".into(),
+                requested.as_os_str().to_owned(),
+            ];
+            argv.extend(args.iter().copied().map(OsString::from));
+            argv.extend([OsString::from("--repo"), repo.as_os_str().to_owned()]);
+            if explicit_config {
+                argv.extend([
+                    OsString::from("--machine-global-config"),
+                    config.as_os_str().to_owned(),
+                ]);
+            }
+            let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+            gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref()).map(|_| ())
+        };
+
+        let before = admission_inventory(&base)?;
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            for prefix in [&[][..], &["supervise"][..]] {
+                // Execution still defers to Run's own runtime and parsed-plan admission.
+                let run = [
+                    prefix,
+                    &[
+                        "run",
+                        "plan.json",
+                        "--machine-global-runtime-root-id",
+                        "runtime",
+                    ],
+                ]
+                .concat();
+                admit(&run, state.path(), true)?;
+
+                for args in [
+                    &["status", "example"][..],
+                    &["collect", "example"],
+                    &["artifacts", "list"],
+                    &["artifacts", "latest"],
+                    &["artifacts", "prune", "--dry-run"],
+                ] {
+                    admit(&[prefix, args].concat(), state.path(), false)?;
+                }
+
+                for (args, explicit_config) in [
+                    (&["resume", "example"][..], false),
+                    (
+                        &["feedback", "--run-id", "example", "--forge", "fake"],
+                        false,
+                    ),
+                    (
+                        &[
+                            "re-audit",
+                            "example",
+                            "assignment",
+                            "--machine-global-runtime-root-id",
+                            "runtime",
+                        ],
+                        true,
+                    ),
+                ] {
+                    let error = admit(&[prefix, args].concat(), state.path(), explicit_config)
+                        .expect_err("unmigrated command admitted external state");
+                    assert!(
+                        error.to_string().contains("unsupported until PR-B2"),
+                        "{error:#}"
+                    );
+                }
+            }
+
+            for (args, explicit_config) in [
+                (&["run", "--dry-run", "plan.json"][..], true),
+                (&["plan", "plan.json"], true),
+                (&["supervise", "plan", "plan.json"], true),
+                (
+                    &["artifacts", "prune", "--family", "supervise", "--dry-run"],
+                    false,
+                ),
+            ] {
+                admit(args, state.path(), explicit_config)
+                    .with_context(|| format!("admitting {args:?} with external state"))?;
+                let error = admit(args, &base.join("unregistered"), explicit_config)
+                    .expect_err("selector outside the configured root was admitted");
+                assert!(
+                    error.to_string().contains("must exactly match"),
+                    "{error:#}"
+                );
+            }
+
+            for family in ArtifactRetentionFamilyArg::value_variants() {
+                if *family == ArtifactRetentionFamilyArg::Supervise {
+                    continue;
+                }
+                let value = family
+                    .to_possible_value()
+                    .context("retention family value")?;
+                let error = admit(
+                    &[
+                        "artifacts",
+                        "prune",
+                        "--family",
+                        value.get_name(),
+                        "--dry-run",
+                    ],
+                    state.path(),
+                    false,
+                )
+                .expect_err("other retention family admitted external state");
+                assert!(
+                    error.to_string().contains("unsupported until PR-B2"),
+                    "{error:#}"
+                );
+            }
+            Ok(())
+        })?;
+        assert_eq!(before, admission_inventory(&base)?);
+        Ok(())
+    }
+
+    #[test]
     fn unmigrated_explicit_machine_config_entrypoints_refuse_external_state_before_dispatch(
     ) -> Result<()> {
         let temp = tempfile::TempDir::new()?;
@@ -1322,7 +1755,7 @@ mod repository_state_admission_tests {
                 admission?;
                 cli.run()
             } else {
-                admission
+                admission.map(|_| ())
             };
             let error = result
                 .err()
@@ -1340,7 +1773,7 @@ mod repository_state_admission_tests {
     #[test]
     fn doctor_admission_does_not_load_configuration_or_open_state() -> Result<()> {
         let cli = Cli::try_parse_from(["mars", "doctor", "--state-dir", "/not-opened"])?;
-        gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+        gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref()).map(|_| ())
     }
 
     #[test]
@@ -1419,9 +1852,29 @@ enum Command {
     Peer(PeerCapacityCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
+    /// Start a run from a plan or goal file.
+    #[command(
+        after_help = "Pass a plan file or --from-goal <FILE>. Use mars run --dry-run <FILE> to validate without starting a runtime. For a literal instruction, use mars <instruction>."
+    )]
+    Run(Box<RunSuperviseArgs>),
+    /// Build a validated run plan from a task file or goal specification.
+    Plan(PlanSuperviseArgs),
+    /// Report durable run status.
+    Status(StatusSuperviseArgs),
+    /// Collect the durable final report for a run.
+    Collect(CollectSuperviseArgs),
+    /// Resume safe finalization from an authenticated checkpoint.
+    Resume(ResumeSuperviseArgs),
+    /// File a redacted defect issue for a failed run.
+    Feedback(FeedbackSuperviseArgs),
+    /// Re-run evidence and audit stages for a preserved assignment diff.
+    #[command(name = "re-audit")]
+    Reaudit(ReauditSuperviseArgs),
     /// Run local orchestration plans.
+    #[command(hide = true)]
     Orchestrate(OrchestrateCommand),
     /// Run opt-in supervisor-of-orchestrators plans for supported runtimes.
+    #[command(hide = true)]
     Supervise(Box<SuperviseCommand>),
     /// Ask a read-only cross-runtime consultant for advice.
     Consult(ConsultCommand),
@@ -1431,11 +1884,12 @@ enum Command {
     Scope(ScopeCommand),
     /// Inspect artifacts from retired autopilot runs.
     Autopilot(AutopilotCommand),
-    /// Apply retention to one repository-local bulk artifact family.
+    /// List, inspect, or prune durable run artifacts.
     Artifacts(RepositoryArtifactsCommand),
     /// Run independent review adapters.
     Review(ReviewCommand),
     /// Run a provider-backed agent in an isolated worktree.
+    #[command(hide = true)]
     Agent(AgentCommand),
     /// Inspect and stop live MARS-launched agent processes.
     Agents(AgentsCommand),
@@ -2118,12 +2572,6 @@ struct SuperviseCommand {
     command: SuperviseSubcommand,
 }
 
-impl SuperviseCommand {
-    fn run(self, state_dir: Option<&Path>) -> Result<()> {
-        run_supervise_command(self.command, state_dir)
-    }
-}
-
 fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
     if json {
         println!(
@@ -2134,7 +2582,49 @@ fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
     Err(error)
 }
 
-fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>) -> Result<()> {
+fn inspect_supervisor_plan_worktree_separation(
+    selection: &RepositoryStateSelection,
+    runtime_id: Option<&str>,
+    worktree_root: &crate::safe_state::SafeRoot,
+) -> Result<()> {
+    if let Some(runtime_id) = runtime_id {
+        let roots =
+            crate::repository_state::inspect_supervisor_runtime_selection(selection, runtime_id)?
+                .context("external runtime selection disappeared")?;
+        return roots.verify_worktree_separation(worktree_root);
+    }
+
+    // An offline plan can omit the runtime ID and run before runtime directories
+    // are provisioned. Compare the paths declared by the admitted config.
+    let config_path = selection.config_path();
+    let binding = machine_global_config_content_binding(config_path)?;
+    selection.revalidate()?;
+    let bytes =
+        BoundedRegularReader::read_tree_no_follow(config_path, MAX_MACHINE_GLOBAL_CONFIG_BYTES)?;
+    if binding.0 != crate::artifacts::state_auth::sha256_hex(&bytes)
+        || binding != machine_global_config_content_binding(config_path)?
+    {
+        bail!("repository-state configuration authority changed");
+    }
+    let config: MachineGlobalConfig = serde_json::from_slice(&bytes)?;
+    if config
+        .roots
+        .iter()
+        .any(|root| crate::planning::paths_overlap(worktree_root.path(), &root.path))
+    {
+        bail!("external supervisor worktree root overlaps the declared invocation runtime");
+    }
+    if crate::planning::paths_overlap(worktree_root.path(), &config.state_root) {
+        bail!("external supervisor worktree root overlaps machine-global durable state");
+    }
+    Ok(())
+}
+
+fn run_supervise_command(
+    command: SuperviseSubcommand,
+    state_dir: Option<&Path>,
+    plan_selection: Option<&RepositoryStateSelection>,
+) -> Result<()> {
     match command {
         SuperviseSubcommand::SelectionPreflight(args) => {
             let report = supervise::supervisor_selection_preflight_file(
@@ -2173,7 +2663,8 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 from_goal,
                 repo,
                 objective_profile,
-                machine_global_config,
+                machine_global_config: _machine_global_config,
+                machine_global_runtime_root_id,
                 worktree_root,
                 json,
             } = args;
@@ -2204,18 +2695,30 @@ fn run_supervise_command(command: SuperviseSubcommand, state_dir: Option<&Path>)
                 Err(error) => return emit_supervisor_plan_error(error, json),
             };
             let check_worktree_root = || -> Result<()> {
-                let selection = match machine_global_config.as_deref() {
-                    Some(path) => {
-                        crate::machine_global::repository_state_selection_for_config(path)?
-                    }
-                    None => crate::machine_global::default_repository_state_selection()?,
-                };
                 let repository = crate::git_repository::open(&discovered)?;
-                WorktreeManager::resolve_supervisor_root(
+                let worktree_root = WorktreeManager::resolve_supervisor_root(
                     &repository,
-                    selection.as_ref(),
+                    plan_selection,
                     worktree_root.as_deref(),
                 )?;
+                if let Some(selection) =
+                    plan_selection.filter(|selection| selection.root().is_some())
+                {
+                    let writable = supervise::supervisor_plan_has_writable_roles(&checked_plan);
+                    crate::repository_state::inspect_supervisor_plan_selection(
+                        &repository,
+                        Some(selection),
+                        writable,
+                        worktree_root.as_ref(),
+                    )?;
+                    if let Some(worktree_root) = worktree_root.as_ref().filter(|_| writable) {
+                        inspect_supervisor_plan_worktree_separation(
+                            selection,
+                            machine_global_runtime_root_id.as_deref(),
+                            worktree_root,
+                        )?;
+                    }
+                }
                 Ok(())
             };
             if let Err(error) = check_worktree_root() {
@@ -2825,6 +3328,7 @@ fn validate_supervise_goal_spec(spec: String) -> Result<String> {
 enum SuperviseSubcommand {
     /// Execute a command or observe a native edit and append to the exact precreated Worker
     /// journal.
+    #[command(hide = true)]
     JournalAppend(WorkerJournalAppendArgs),
     /// Build a validated plan from a goal/spec, task file, or JSON supervisor plan.
     Plan(PlanSuperviseArgs),
@@ -2896,9 +3400,16 @@ struct PlanSuperviseArgs {
     /// Named objective profile requested in the emitted supervisor plan.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Reviewed machine-global config for worktree placement preflight, without a runtime root ID.
+    /// Reviewed machine-global config for worktree placement preflight.
     #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
+    /// Check the selected invocation runtime root. Omit to check all configured roots.
+    #[arg(
+        long,
+        env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID",
+        requires = "machine_global_config"
+    )]
+    machine_global_runtime_root_id: Option<String>,
     /// Existing canonical directory for managed child worktrees.
     #[arg(long, value_name = "DIR")]
     worktree_root: Option<PathBuf>,
@@ -2923,7 +3434,7 @@ struct SelectionPreflightArgs {
 
 #[derive(Debug, Clone, Copy, Default, Args)]
 struct RunBudgetArgs {
-    /// Hard ceiling for total provider tokens committed by this supervise run.
+    /// Hard ceiling for total provider tokens committed by this run.
     ///
     /// Tightens the plan `run_budget` by taking the minimum and is retained on
     /// the run budget ledger as `sources.cli` alongside the original plan values.
@@ -2933,7 +3444,7 @@ struct RunBudgetArgs {
         value_parser = parse_positive_usize
     )]
     max_tokens: Option<usize>,
-    /// Hard ceiling for total provider cost committed by this supervise run, in USD.
+    /// Hard ceiling for total provider cost committed by this run, in USD.
     ///
     /// Tightens the plan `run_budget` by taking the minimum and is retained on
     /// the run budget ledger as `sources.cli` alongside the original plan values.
@@ -2947,7 +3458,7 @@ struct RunBudgetArgs {
         value_parser = parse_positive_finite_f64
     )]
     max_cost_usd: Option<f64>,
-    /// Maximum elapsed duration for admitting new supervise dispatches.
+    /// Maximum elapsed duration for admitting new dispatches.
     ///
     /// Tightens `run_budget.max_duration_seconds` by taking the minimum and is
     /// retained on the run budget ledger as `sources.cli`.
@@ -2957,14 +3468,14 @@ struct RunBudgetArgs {
         value_parser = parse_positive_seconds
     )]
     max_duration_seconds: Option<u64>,
-    /// Hard ceiling for provider tokens consumed across supervise/autopilot runs
+    /// Hard ceiling for provider tokens consumed across runs
     /// in the workspace rolling window (default 24h).
     #[arg(
         long = "max-rolling-tokens",
         value_parser = parse_positive_usize
     )]
     max_rolling_tokens: Option<usize>,
-    /// Hard ceiling for provider cost consumed across supervise/autopilot runs
+    /// Hard ceiling for provider cost consumed across runs
     /// in the workspace rolling window, in USD.
     ///
     /// Placeholder catalog rates leave that cost unavailable. Admission fails
@@ -3262,7 +3773,7 @@ struct RunSuperviseArgs {
     /// means off.
     #[arg(long)]
     development_codex_network: bool,
-    /// Additional canonical executable for a distinct non-Fake runtime in this Linux supervise run.
+    /// Additional canonical executable for a distinct non-Fake runtime on Linux.
     /// Requires a canonical absolute primary --runtime-bin; resume must match the frozen allowlist.
     #[arg(
         long = "additional-runtime-bin",
@@ -3285,10 +3796,10 @@ struct RunSuperviseArgs {
     /// Named objective profile. Overrides the authored plan selection.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Allow supervise to run when the primary worktree is dirty.
+    /// Allow execution when the primary worktree is dirty.
     #[arg(long)]
     allow_dirty_primary: bool,
-    /// Launch even when another live supervise or autopilot run still targets this repository.
+    /// Launch even when another live run still targets this repository.
     /// Launch-only: grants no authority to kill, interrupt, revert, or discard another run.
     #[arg(long)]
     force_live_run: bool,
@@ -3358,7 +3869,7 @@ struct RunSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ReauditSuperviseArgs {
-    /// Authenticated finalized supervise run containing the evidence-only rejection.
+    /// Authenticated finalized run containing the evidence-only rejection.
     source_run_id: String,
     /// Assignment whose preserved candidate should be re-audited.
     assignment_id: String,
@@ -3406,7 +3917,7 @@ struct StatusSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ResumeSuperviseArgs {
-    /// Interrupted supervise run id to resume.
+    /// Interrupted run id to resume.
     run_id: String,
     /// Repository path.
     #[arg(long, default_value = ".")]
@@ -3433,7 +3944,7 @@ struct CollectSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct FeedbackSuperviseArgs {
-    /// Finished supervise run id.
+    /// Finished run id.
     #[arg(long)]
     run_id: String,
     /// Repository path.
@@ -4458,32 +4969,42 @@ struct RepositoryArtifactsCommand {
 
 impl RepositoryArtifactsCommand {
     fn run(self) -> Result<()> {
-        match self.command {
+        let command = match self.command {
+            RepositoryArtifactsSubcommand::List(args) => ArtifactsSubcommand::List(args),
+            RepositoryArtifactsSubcommand::Latest(args) => ArtifactsSubcommand::Latest(args),
             RepositoryArtifactsSubcommand::Prune(args) => {
-                let policy = args.policy.retention_policy();
-                let report = artifacts::prune_artifacts_with_policy(
-                    args.policy.repo,
-                    args.family.into(),
-                    &policy,
-                    args.policy.dry_run,
-                )?;
-                print_query_report(&report, args.policy.json)
+                if let Some(family) = args.family {
+                    let policy = args.policy.retention_policy();
+                    let report = artifacts::prune_artifacts_with_policy(
+                        args.policy.repo,
+                        family.into(),
+                        &policy,
+                        args.policy.dry_run,
+                    )?;
+                    return print_query_report(&report, args.policy.json);
+                }
+                ArtifactsSubcommand::Prune(args.policy)
             }
-        }
+        };
+        ArtifactsCommand { command }.run(RunArtifactFamily::Supervise)
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum RepositoryArtifactsSubcommand {
-    /// Reclaim one authenticated, external-driver, legacy, or program-log family.
+    /// List run artifact directories newest first.
+    List(ListArtifactsArgs),
+    /// Show the latest run artifact directory.
+    Latest(ListArtifactsArgs),
+    /// Reclaim old run artifacts or artifacts from a specified family.
     Prune(RepositoryPruneArtifactsArgs),
 }
 
 #[derive(Debug, Args)]
 struct RepositoryPruneArtifactsArgs {
-    /// Artifact family to inspect and prune.
+    /// Override the default run artifact family.
     #[arg(long, value_enum)]
-    family: ArtifactRetentionFamilyArg,
+    family: Option<ArtifactRetentionFamilyArg>,
     #[command(flatten)]
     policy: PruneArtifactsArgs,
 }
@@ -6755,6 +7276,36 @@ fn expect_supervise_command(command: Command) -> SuperviseCommand {
 #[cfg(test)]
 mod cli_integration_tests {
     use super::*;
+
+    #[test]
+    fn run_dry_run_routes_to_the_plan_parser() -> Result<()> {
+        for prefix in [
+            vec!["mars", "run"],
+            vec!["mars", "--state-dir", "/srv/state", "run"],
+            vec!["mars", "--state-dir=/srv/state", "run"],
+        ] {
+            let state_selected = prefix.len() > 2;
+            let argv = prefix.into_iter().chain([
+                "--dry-run",
+                "--from-goal",
+                "goal file.md",
+                "--machine-global-config",
+                "/srv/config.json",
+            ]);
+            let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+            let Command::Plan(args) = cli.command else {
+                panic!("dry run must use plan admission and dispatch");
+            };
+            assert_eq!(args.from_goal.as_deref(), Some(Path::new("goal file.md")));
+            assert_eq!(
+                cli.state_dir.as_deref(),
+                state_selected.then_some(Path::new("/srv/state"))
+            );
+        }
+        let argv = ["mars", "run", "--dry-run", "plan.json", "--runtime", "fake"];
+        assert!(Cli::try_parse_from(route_literal_instruction_args(argv)).is_err());
+        Ok(())
+    }
     #[test]
     fn catalog_only_refresh_is_an_explicit_account_scoped_command() -> Result<()> {
         let parsed = Cli::try_parse_from(["mars", "refresh-codex-models", "--account-id", "work"])?;

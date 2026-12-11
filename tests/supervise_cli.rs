@@ -1,4 +1,4 @@
-//! Representative public CLI coverage for `supervise`.
+//! Representative coverage for the public run and lifecycle commands.
 //!
 //! The former executable fake-Codex fixture cases were migrated to private injected unit tests so
 //! production `--runtime fake` never becomes a shell-execution backdoor:
@@ -89,7 +89,7 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
     let plan_command = || {
         let mut command = Command::new(BIN);
         command
-            .args(["supervise", "plan", "--json", "--repo"])
+            .args(["plan", "--json", "--repo"])
             .arg(&repo)
             .arg(&plan)
             .env("XDG_CONFIG_HOME", &xdg)
@@ -152,7 +152,7 @@ fn configured_worktree_root_plan_preflights_default_and_explicit_config() -> Res
         assert!(!output.status.success(), "{:?}", output);
         assert!(String::from_utf8_lossy(&output.stderr).contains("supervisor_worktree_root"));
         let output = Command::new(BIN)
-            .args(["supervise", "run", "--repo"])
+            .args(["run", "--repo"])
             .arg(&repo)
             .arg(&plan)
             .args(["--run-id", "bad-placement", "--runtime", "fake"])
@@ -205,7 +205,7 @@ fn configured_off_volume_worktree_root_supervise_run_and_remove() -> Result<()> 
     config["supervisor_worktree_root"] = serde_json::json!(fast.path());
     fs::write(&config_path, serde_json::to_vec(&config)?)?;
     let output = Command::new(BIN)
-        .args(["supervise", "run", "--repo"])
+        .args(["run", "--repo"])
         .arg(&repo)
         .arg(&plan)
         .args(["--run-id", "external-placement", "--runtime", "fake"])
@@ -316,7 +316,6 @@ fn explicit_mixed_runtime_binding_errors_never_reserve_or_launch() -> Result<()>
         ),
     ] {
         let mut args = vec![
-            "supervise",
             "run",
             path_str(&plan)?,
             "--repo",
@@ -539,7 +538,6 @@ fn fake_runtime_never_executes_codex_bin_or_task_text_and_is_never_publishable()
     fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -636,7 +634,6 @@ fn deterministic_fake_cli_emits_stable_shape_artifacts_and_cleans_claims() -> Re
     )?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -715,7 +712,6 @@ fn deterministic_fake_cli_persists_a_direct_worker_report_without_an_orchestrato
     )?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -772,7 +768,6 @@ fn codex_runtime_custom_bin_fails_closed_and_cannot_mutate_primary() -> Result<(
     let output = command_with_test_machine_global_binding(
         &private_bin,
         &[
-            "supervise",
             "run",
             path_str(&plan_path)?,
             "--repo",
@@ -828,7 +823,6 @@ fn supervise_plan_normalizes_aliases_and_rejects_top_level_scope_conflicts() -> 
         }"#,
     )?;
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&plan_path)?,
         "--repo",
@@ -842,7 +836,6 @@ fn supervise_plan_normalizes_aliases_and_rejects_top_level_scope_conflicts() -> 
     );
     assert!(plan.get("objective_profile").is_none());
     let profile_override = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&plan_path)?,
         "--repo",
@@ -866,7 +859,6 @@ fn supervise_plan_normalizes_aliases_and_rejects_top_level_scope_conflicts() -> 
         }"#,
     )?;
     let overlap_error = run_failure_stderr(&[
-        "supervise",
         "plan",
         path_str(&overlap)?,
         "--repo",
@@ -908,7 +900,6 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
     )?;
 
     let normalized = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&primary_plan_path)?,
         "--repo",
@@ -922,7 +913,6 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
     );
 
     let missing_flag = run_failure_stderr(&[
-        "supervise",
         "run",
         path_str(&primary_plan_path)?,
         "--repo",
@@ -945,7 +935,6 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
     let ordinary_plan_path = temp.path().join("ordinary.json");
     write_simple_plan(&ordinary_plan_path, "ordinary-child")?;
     let missing_declaration = run_failure_stderr(&[
-        "supervise",
         "run",
         path_str(&ordinary_plan_path)?,
         "--repo",
@@ -1002,7 +991,6 @@ fn primary_worktree_cli_requires_plan_and_flag_and_rejects_invalid_scope() -> Re
             }))?,
         )?;
         let error = run_failure_stderr(&[
-            "supervise",
             "plan",
             path_str(&path)?,
             "--repo",
@@ -1031,7 +1019,6 @@ fn supervise_plan_literal_new_file_emits_parent_gated_direct_worker_contract() -
     )?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1111,7 +1098,6 @@ fn supervise_plan_from_goal_emits_parent_gated_traceable_disjoint_workers() -> R
     )?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1175,7 +1161,6 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
     let lib_before = fs::read(repo_path.join("src/lib.rs"))?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1246,7 +1231,6 @@ fn supervise_plan_from_goal_emits_scoped_coverage_gaps_and_run_refuses_unassesse
     assert!(!repo_path.join(".mars/o2").exists());
 
     let error = run_failure_stderr(&[
-        "supervise",
         "run",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1282,7 +1266,6 @@ fn supervise_run_from_goal_executes_the_same_validated_plan_and_preserves_primar
          - Update the ok function in src/lib.rs.\n",
     )?;
     let expected_plan = run_success_json(&[
-        "supervise",
         "plan",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1297,7 +1280,6 @@ fn supervise_run_from_goal_executes_the_same_validated_plan_and_preserves_primar
     let lib_before = fs::read(repo_path.join("src/lib.rs"))?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1335,6 +1317,61 @@ fn supervise_run_from_goal_executes_the_same_validated_plan_and_preserves_primar
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn bare_and_explicit_literal_run_persist_the_same_plan() -> Result<()> {
+    support::require_containment!("bare_and_explicit_literal_run_persist_the_same_plan");
+    let temp = TempDir::new()?;
+    let repo = create_committed_repo(temp.path())?;
+    let config = write_test_machine_global_config(&repo)?;
+    let goal = "Update README.md without touching Rust code.";
+    let mut bare = Command::new(BIN);
+    bare.current_dir(&repo)
+        .env("MARS_MACHINE_GLOBAL_CONFIG", &config)
+        .env("MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID", "runtime")
+        .args([goal, "--runtime", "fake"]);
+    let output = bare.output().context("run bare instruction with Fake")?;
+    assert!(output.status.success(), "{output:?}");
+
+    let listed = run_success_json(&["artifacts", "list", "--repo", path_str(&repo)?, "--json"])?;
+    let runs = listed["runs"]
+        .as_array()
+        .context("list bare run artifacts")?;
+    assert_eq!(runs.len(), 1);
+    let bare_run_id = runs[0]["run_id"].as_str().context("bare run id")?;
+    let bare_report =
+        run_success_json(&["collect", bare_run_id, "--repo", path_str(&repo)?, "--json"])?;
+
+    let explicit_report = run_success_json(&[
+        "run",
+        "--literal-goal",
+        goal,
+        "--runtime",
+        "fake",
+        "--repo",
+        path_str(&repo)?,
+        "--run-id",
+        "explicit-literal",
+        "--json",
+    ])?;
+    assert_eq!(explicit_report["follow_up_cascade_success"], true);
+    assert_eq!(bare_report["final_report_available"], true);
+    for report in [&bare_report, &explicit_report] {
+        assert_eq!(report["runtime"], "fake");
+        assert_eq!(report["success"], true);
+        assert_eq!(report["publishable"], false);
+    }
+    let read_plan = |run_id: &str| -> Result<Value> {
+        let plan = repo
+            .join(".mars/o2/runs")
+            .join(run_id)
+            .join("assignments/supervisor-plan.json");
+        Ok(serde_json::from_slice(&fs::read(plan)?)?)
+    };
+    assert_eq!(read_plan(bare_run_id)?, read_plan("explicit-literal")?);
+    Ok(())
+}
+
 #[test]
 fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() -> Result<()> {
     support::require_containment!(
@@ -1349,7 +1386,6 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
          - Update the ok function in src/lib.rs.\n",
     )?;
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         "--from-goal",
         path_str(&goal_path)?,
@@ -1413,7 +1449,6 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
     let output = command_with_test_machine_global_binding(
         BIN,
         &[
-            "supervise",
             "run",
             path_str(&plan_path)?,
             "--repo",
@@ -1480,7 +1515,6 @@ fn supervise_plan_plain_text_without_actionable_workstreams_is_an_error() -> Res
     fs::write(&task_path, "Explain the unmatched frobnicator.\n")?;
 
     let error = run_failure_stderr(&[
-        "supervise",
         "plan",
         path_str(&task_path)?,
         "--repo",
@@ -1521,7 +1555,6 @@ fn supervise_plan_plain_text_policy_and_script_paths_emit_workstreams() -> Resul
     )?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&task_path)?,
         "--repo",
@@ -1567,7 +1600,6 @@ fn supervise_plan_plain_text_gitignored_policy_path_emits_workstream() -> Result
     )?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&task_path)?,
         "--repo",
@@ -1639,7 +1671,6 @@ fn supervise_plan_treats_nested_repositories_as_opaque_outer_inventory_boundarie
     )?;
 
     let args = [
-        "supervise",
         "plan",
         path_str(&task_path)?,
         "--repo",
@@ -1708,7 +1739,6 @@ fn supervise_plan_treats_nested_repositories_as_opaque_outer_inventory_boundarie
     let human = command_with_test_machine_global_binding(
         BIN,
         &[
-            "supervise",
             "plan",
             path_str(&task_path)?,
             "--repo",
@@ -1800,7 +1830,6 @@ fn supervise_plan_accepts_real_gitlink_and_root_gitmodules_without_nested_descen
         "- Update `.gitmodules`.\n- Update `README.md`.\n- Update `src/lib.rs`.\n",
     )?;
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&task_path)?,
         "--repo",
@@ -1852,7 +1881,6 @@ fn supervise_plan_inventory_failure_is_strict_in_human_and_json_modes() -> Resul
 
     for json in [false, true] {
         let mut args = vec![
-            "supervise",
             "plan",
             path_str(&task_path)?,
             "--repo",
@@ -1941,7 +1969,6 @@ fn supervise_plan_normalizes_typed_decomposition_and_defaults_legacy_workers() -
     )?;
 
     let plan = run_success_json(&[
-        "supervise",
         "plan",
         path_str(&plan_path)?,
         "--repo",
@@ -2025,7 +2052,6 @@ fn supervise_plan_fails_closed_on_invalid_typed_decomposition_values() -> Result
             }))?,
         )?;
         let stderr = run_failure_stderr(&[
-            "supervise",
             "plan",
             path_str(&plan_path)?,
             "--repo",
@@ -2063,7 +2089,6 @@ fn supervise_plan_still_rejects_overlapping_worker_siblings() -> Result<()> {
     )?;
     let output = Command::new(BIN)
         .args([
-            "supervise",
             "plan",
             path_str(&overlap)?,
             "--repo",
@@ -2079,9 +2104,7 @@ fn supervise_plan_still_rejects_overlapping_worker_siblings() -> Result<()> {
 
 #[test]
 fn supervise_run_help_documents_auto_concurrency_default() -> Result<()> {
-    let output = Command::new(BIN)
-        .args(["supervise", "run", "--help"])
-        .output()?;
+    let output = Command::new(BIN).args(["run", "--help"]).output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).context("UTF-8 supervise run help")?;
     assert!(stdout.contains("--max-concurrent-children <MAX_CONCURRENT_CHILDREN>"));
@@ -2185,7 +2208,6 @@ fn normal_intake_cli_executable_precedence_case(case_index: usize) -> Result<()>
         ["--literal-goal", "Update README.md without touching Rust."]
     };
     let mut args = vec![
-        "supervise",
         "run",
         goal_source[0],
         goal_source[1],
@@ -2248,7 +2270,6 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
 
     let literal = run_intake_failure_stderr(
         &[
-            "supervise",
             "run",
             "--literal-goal",
             "Update README.md without touching Rust.",
@@ -2276,7 +2297,6 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     fs::write(&goal_path, "Update README.md.\n")?;
     let from_goal = run_intake_failure_stderr(
         &[
-            "supervise",
             "run",
             "--from-goal",
             path_str(&goal_path)?,
@@ -2303,7 +2323,6 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
 
     assert!(!from_goal.contains("supervise run has no loadable plan at sniff time"));
     let missing = run_failure_stderr(&[
-        "supervise",
         "run",
         path_str(&temp.path().join("missing-plan.json"))?,
         "--repo",
@@ -2322,7 +2341,6 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
     let unparsable = temp.path().join("not-a-plan.txt");
     fs::write(&unparsable, "this is not a supervisor plan\n")?;
     let unparsable_error = run_failure_stderr(&[
-        "supervise",
         "run",
         path_str(&unparsable)?,
         "--repo",
@@ -2353,25 +2371,17 @@ fn supervise_run_without_loadable_plan_requires_runtime() -> Result<()> {
 }
 
 #[test]
-fn supervise_help_is_runtime_neutral() -> Result<()> {
-    let top = Command::new(BIN).args(["--help"]).output()?;
-    assert!(top.status.success());
-    let top_stdout = String::from_utf8(top.stdout).context("UTF-8 mars help")?;
-    assert!(top_stdout.contains("supervisor-of-orchestrators"));
-    assert!(
-        !top_stdout.contains("Codex CLI supervisor-of-orchestrators"),
-        "top-level supervise help must not imply a Codex-only lane: {top_stdout}"
-    );
-
-    let run = Command::new(BIN)
-        .args(["supervise", "run", "--help"])
-        .output()?;
+fn run_help_is_runtime_neutral() -> Result<()> {
+    let run = Command::new(BIN).args(["run", "--help"]).output()?;
     assert!(run.status.success());
-    let run_stdout = String::from_utf8(run.stdout).context("UTF-8 supervise run help")?;
-    assert!(run_stdout.contains("child orchestrators"));
+    let run_stdout = String::from_utf8(run.stdout).context("UTF-8 run help")?;
+    for option in ["--runtime", "--runtime-bin", "--from-goal"] {
+        assert!(run_stdout.contains(option), "{run_stdout}");
+    }
+    assert!(!run_stdout.contains("journal-append"), "{run_stdout}");
     assert!(
         !run_stdout.contains("child Codex CLI orchestrators"),
-        "supervise run help must not imply Codex-only children: {run_stdout}"
+        "run help must not imply Codex-only children: {run_stdout}"
     );
     Ok(())
 }
@@ -2387,7 +2397,6 @@ fn supervise_run_rejects_zero_bound_before_reserving_state_and_accepts_one() -> 
     write_simple_plan(&plan_path, "bounded-child")?;
 
     let zero_stderr = run_failure_stderr(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2413,7 +2422,6 @@ fn supervise_run_rejects_zero_bound_before_reserving_state_and_accepts_one() -> 
     assert!(claims.as_array().context("claim status")?.is_empty());
 
     let one = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2442,7 +2450,6 @@ fn supervise_run_executes_fake_runtime_with_explicit_and_auto_concurrency() -> R
     let plan_path = temp.path().join("concurrent-run.json");
     write_simple_plan(&plan_path, "concurrent-child")?;
     let explicit = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2461,7 +2468,6 @@ fn supervise_run_executes_fake_runtime_with_explicit_and_auto_concurrency() -> R
     let auto_plan_path = temp.path().join("auto-run.json");
     write_simple_plan(&auto_plan_path, "auto-child")?;
     let automatic = run_success_json(&[
-        "supervise",
         "run",
         path_str(&auto_plan_path)?,
         "--repo",
@@ -2489,7 +2495,6 @@ fn supervise_run_id_reuse_is_refused_and_artifacts_remain_collectable() -> Resul
     let plan_path = temp.path().join("artifact-plan.json");
     write_simple_plan(&plan_path, "artifact-child")?;
     let args = [
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2506,7 +2511,6 @@ fn supervise_run_id_reuse_is_refused_and_artifacts_remain_collectable() -> Resul
     assert!(second.contains("already exists"));
 
     let status = run_success_json(&[
-        "supervise",
         "status",
         "artifact-run",
         "--repo",
@@ -2517,6 +2521,15 @@ fn supervise_run_id_reuse_is_refused_and_artifacts_remain_collectable() -> Resul
     assert_eq!(status["repo"], ".");
     assert_eq!(status["run_dir"], ".mars/o2/runs/artifact-run");
     assert_eq!(status["final_report"]["success"], true);
+    let legacy_status = run_success_json(&[
+        "supervise",
+        "status",
+        "artifact-run",
+        "--repo",
+        path_str(&repo_path)?,
+        "--json",
+    ])?;
+    assert_eq!(legacy_status, status);
     Ok(())
 }
 
@@ -2548,7 +2561,6 @@ fn fake_prompt_keeps_role_assignment_and_consultant_contract_as_data() -> Result
         }))?,
     )?;
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2596,7 +2608,6 @@ fn workerless_planning_cli_prompt_forbids_child_delegation_and_defers_review() -
     )?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2635,7 +2646,6 @@ fn supervise_generates_run_ids_refuses_reuse_and_lists_artifacts() -> Result<()>
     write_simple_plan(&plan_path, "generated-child")?;
 
     let report = run_success_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2648,7 +2658,6 @@ fn supervise_generates_run_ids_refuses_reuse_and_lists_artifacts() -> Result<()>
     assert!(run_id.starts_with("o2-"));
 
     let listed = run_success_json(&[
-        "supervise",
         "artifacts",
         "list",
         "--repo",
@@ -2665,7 +2674,6 @@ fn supervise_prune_deletes_only_finalized_old_runs() -> Result<()> {
     let repo_path = create_committed_repo(temp.path())?;
 
     let prune = run_success_json(&[
-        "supervise",
         "artifacts",
         "prune",
         "--repo",
@@ -2679,7 +2687,6 @@ fn supervise_prune_deletes_only_finalized_old_runs() -> Result<()> {
     assert_eq!(prune["refused_unfinalized_count"], 0);
 
     let listed = run_success_json(&[
-        "supervise",
         "artifacts",
         "list",
         "--repo",
@@ -2727,7 +2734,6 @@ fn supervise_plan_rejects_cross_assignment_semantic_conflicts_even_in_warn_mode(
     )?;
 
     let error = run_failure_stderr(&[
-        "supervise",
         "plan",
         path_str(&plan_path)?,
         "--repo",
@@ -2762,7 +2768,6 @@ fn supervise_run_reports_sync_claim_conflict_owner_and_paths() -> Result<()> {
     assert_eq!(claim["agent_id"], "stale-agent");
 
     let report = run_failure_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2824,7 +2829,6 @@ fn supervise_run_refuses_clean_stale_reused_child_worktree_before_execution() ->
     commit_all(&repo, "advance primary")?;
 
     let report = run_failure_json(&[
-        "supervise",
         "run",
         path_str(&plan_path)?,
         "--repo",
@@ -2890,7 +2894,6 @@ fn supervise_plan_enforces_depth_assignment_and_retry_bounds() -> Result<()> {
         fs::write(&plan_path, serde_json::to_vec_pretty(&plan)?)?;
         let output = Command::new(BIN)
             .args([
-                "supervise",
                 "plan",
                 path_str(&plan_path)?,
                 "--repo",
@@ -2926,7 +2929,6 @@ fn supervise_primary_git_snapshots_ignore_ambient_repository_redirects() -> Resu
     let mut command = command_with_test_machine_global_binding(
         BIN,
         &[
-            "supervise",
             "run",
             path_str(&plan_path)?,
             "--repo",
@@ -3209,7 +3211,7 @@ fn run_failure_json(args: &[&str]) -> Result<Value> {
 fn command_with_test_machine_global_binding(bin: impl AsRef<Path>, args: &[&str]) -> Command {
     let mut command = Command::new(bin.as_ref());
     command.args(args);
-    if args.first() == Some(&"supervise") && args.get(1) == Some(&"run") {
+    if args.first() == Some(&"run") {
         let repo = args
             .windows(2)
             .find_map(|pair| (pair[0] == "--repo").then_some(Path::new(pair[1])))

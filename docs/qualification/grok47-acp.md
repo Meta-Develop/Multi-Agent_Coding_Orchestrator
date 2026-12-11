@@ -56,7 +56,7 @@ Offline validation (does not contact a provider):
 ```bash
 fixture=examples/supervise/qualification-grok47-acp.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" run --dry-run "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After independent review of the implementation, fixture, prior and prerequisites,
@@ -73,13 +73,13 @@ run_id=qualification-grok47-acp-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- env MARS_GROK_BIN="$MARS_GROK_BIN" \
   MARS_GROK_INTERACTION_PROTOCOL=acp_stdio \
-  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
+  "$mars" run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --codex-bin codex --qualify-grok47-acp --prior-data "$prior47" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$mars" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

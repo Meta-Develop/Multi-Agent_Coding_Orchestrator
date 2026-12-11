@@ -28,15 +28,15 @@ printf '%s  %s\n' \
   examples/supervise/qualification-data/source-packet.md | sha256sum --check || exit 1
 git ls-files --error-unmatch examples/supervise/qualification-data/source-packet.md || exit 1
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 if timeout --signal=TERM --kill-after=30s 5400 systemd-run --user --scope --quiet -p Delegate=yes \
-  --working-directory="$repo" -- "$mars" supervise run "$fixture" \
+  --working-directory="$repo" -- "$mars" run "$fixture" \
   --runtime codex --repo "$repo" --run-id "$run_id" --codex-bin codex \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$mars" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

@@ -172,6 +172,72 @@ impl PeerCommand {
 }
 
 #[cfg(test)]
+mod run_router_tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_and_legacy_names_can_start_escaped_instructions() -> Result<()> {
+        for name in [
+            "run",
+            "plan",
+            "status",
+            "collect",
+            "resume",
+            "feedback",
+            "re-audit",
+            "artifacts",
+            "supervise",
+            "orchestrate",
+            "agent",
+        ] {
+            let explicit = ["mars", name, "--help"];
+            assert_eq!(
+                route_literal_instruction_args(explicit),
+                explicit.map(OsString::from)
+            );
+
+            let cli = Cli::try_parse_from(route_literal_instruction_args([
+                "mars",
+                "--",
+                name,
+                "the parser",
+                "--runtime=fake",
+            ]))?;
+            let Command::Run(args) = cli.command else {
+                panic!("escaped instruction must parse as run");
+            };
+            assert_eq!(args.literal_goal, Some(format!("{name} the parser")));
+            assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Fake));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn literal_and_explicit_run_defer_to_run_specific_admission() -> Result<()> {
+        for argv in [
+            vec!["mars", "Inspect", "the parser", "--runtime=fake"],
+            vec![
+                "mars",
+                "run",
+                "--literal-goal",
+                "Inspect the parser",
+                "--runtime",
+                "fake",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+            gate_repository_state_selection(&cli.matches, Some(Path::new("unregistered-state")))?;
+            let Command::Run(args) = cli.command else {
+                panic!("both forms must parse as run");
+            };
+            assert_eq!(args.literal_goal.as_deref(), Some("Inspect the parser"));
+            assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Fake));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod peer_cli_tests {
     use super::*;
 

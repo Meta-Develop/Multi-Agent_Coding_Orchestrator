@@ -172,14 +172,14 @@ test -f "$codex_executable" && test -x "$codex_executable" || exit 1
 run_id=qualification-deepseek-researcher-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- env MARS_DSH_BIN="$MARS_DSH_BIN" \
-  "$mars" supervise run "$research_fixture" --runtime codex --repo "$repo" \
+  "$mars" run "$research_fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --runtime-bin "$codex_executable" \
   --additional-runtime-bin "deepseek=$MARS_DSH_BIN" --prior-data "$prior_dsh" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$mars" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```
@@ -213,7 +213,7 @@ test -f "$codex_executable" && test -x "$codex_executable" || exit 1
 run_id=qualification-deepseek-worker-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- env MARS_DSH_BIN="$MARS_DSH_BIN" \
-  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
+  "$mars" run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --runtime-bin "$codex_executable" \
   --additional-runtime-bin "deepseek=$MARS_DSH_BIN" \
   --qualify-deepseek-headless --prior-data "$prior_dsh" \
@@ -221,7 +221,7 @@ if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quie
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$mars" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```
