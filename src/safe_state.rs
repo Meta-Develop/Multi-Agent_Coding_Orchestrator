@@ -2625,6 +2625,38 @@ impl BoundedRegularReader {
         Self::read(root.join(relative), max_bytes)
     }
 
+    /// Reads a repository-relative regular file, returning `None` only when
+    /// the initial open reports absence. A directory or a failure after open,
+    /// including a missing path at identity revalidation, is an error.
+    pub(crate) fn read_relative_if_present(
+        root: &Path,
+        relative: impl AsRef<Path>,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let root = absolute_normalized(root)?;
+        let relative = validated_relative_path(relative.as_ref())?;
+        let path = root.join(&relative);
+        let opened = open_repository_relative_file_if_present(&root, &relative)?;
+        #[cfg(test)]
+        run_after_initial_relative_open_hook(&path);
+        let Some(mut file) = opened else {
+            return Ok(None);
+        };
+        read_bounded_file_with_reopen(&mut file, &path, max_bytes, || {
+            #[cfg(target_os = "linux")]
+            {
+                open_repository_relative_regular_linux(&root, &relative)
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                open_relative_regular_unix_allow_mounts(&root, &relative)
+            }
+            #[cfg(not(unix))]
+            open_regular_no_follow(&path, false)
+        })
+        .map(Some)
+    }
+
     pub fn read_relative_utf8(
         root: impl AsRef<Path>,
         relative: impl AsRef<Path>,
@@ -2693,6 +2725,108 @@ impl BoundedRegularReader {
         let file = open_regular_no_follow(path, false)?;
         identity_from_file(&file, path)
     }
+}
+
+#[cfg(test)]
+type InitialRelativeOpenHook = Option<(PathBuf, Box<dyn FnOnce()>)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_INITIAL_RELATIVE_OPEN: std::cell::RefCell<InitialRelativeOpenHook> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_initial_relative_open_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
+    let path = absolute_normalized(&path).expect("normalize hook path");
+    AFTER_INITIAL_RELATIVE_OPEN.with(|slot| *slot.borrow_mut() = Some((path, Box::new(hook))));
+}
+
+#[cfg(test)]
+fn run_after_initial_relative_open_hook(path: &Path) {
+    let hook = AFTER_INITIAL_RELATIVE_OPEN.with(|slot| {
+        let mut entry = slot.borrow_mut();
+        if entry.as_ref().is_some_and(|(target, _)| target == path) {
+            entry.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, hook)) = hook {
+        hook();
+    }
+}
+
+fn open_repository_relative_file_if_present(root: &Path, relative: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let Some(directory) = initial_open_if_present(open_unix_directory(root))?
+    else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let root_fd = directory.as_raw_fd();
+        let opened = match open_relative_openat2(root_fd, relative, libc::O_RDONLY, true) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+                open_relative_no_follow_components_impl(
+                    root_fd,
+                    relative,
+                    libc::O_RDONLY,
+                    true,
+                    true,
+                )
+            }
+            result => initial_open_if_present(result.map_err(Into::into)),
+        };
+        opened.with_context(|| {
+            format!(
+                "failed to open mount-confined repository-relative path {}",
+                relative.display()
+            )
+        })
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        open_relative_no_follow_components_impl(
+            directory.as_raw_fd(),
+            relative,
+            libc::O_RDONLY,
+            false,
+            true,
+        )
+    }
+    #[cfg(not(unix))]
+    initial_open_if_present(open_without_following(&root.join(relative), false))
+}
+
+fn initial_open_if_present(opened: Result<File>) -> Result<Option<File>> {
+    match opened {
+        Ok(file) => Ok(Some(file)),
+        Err(error)
+            if error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn strict_relative_read_propagates_missing_mount_identity() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().canonicalize()?;
+    fs::write(repo.join("config.json"), "{}")?;
+    let _fault = LinuxOpenat2Error::force(libc::ENOSYS);
+    LINUX_STATX_ERROR.with(|slot| slot.set(Some(libc::ENOENT)));
+
+    let error = BoundedRegularReader::read_relative_if_present(&repo, "config.json", 64)
+        .expect_err("failed mount identity check must block fallback");
+    assert!(format!("{error:#}").contains("injected statx error"));
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -4644,21 +4778,25 @@ fn identity_from_file(file: &File, path: &Path) -> Result<FileIdentity> {
     }
 }
 
-#[cfg(unix)]
 fn open_regular_no_follow(path: &Path, writable: bool) -> Result<File> {
+    let file = open_without_following(path, writable)?;
+    identity_from_file(&file, path)?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_without_following(path: &Path, writable: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(writable)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-    let file = options.open(path).with_context(|| {
+    options.open(path).with_context(|| {
         format!(
             "failed to open regular file without following links: {}",
             path.display()
         )
-    })?;
-    identity_from_file(&file, path)?;
-    Ok(file)
+    })
 }
 
 #[cfg(unix)]
@@ -4698,25 +4836,23 @@ fn open_regular_file_at(root: &SafeRoot, file_name: &OsStr, _writable: bool) -> 
 }
 
 #[cfg(windows)]
-fn open_regular_no_follow(path: &Path, writable: bool) -> Result<File> {
+fn open_without_following(path: &Path, writable: bool) -> Result<File> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(writable)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = options.open(path).with_context(|| {
+    options.open(path).with_context(|| {
         format!(
             "failed to open regular file without following links: {}",
             path.display()
         )
-    })?;
-    identity_from_file(&file, path)?;
-    Ok(file)
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_regular_no_follow(path: &Path, _writable: bool) -> Result<File> {
+fn open_without_following(path: &Path, _writable: bool) -> Result<File> {
     bail!(
         "no-follow regular file opens are unsupported: {}",
         path.display()
@@ -4904,6 +5040,18 @@ fn open_relative_no_follow_components(
     flags: libc::c_int,
     same_mount: bool,
 ) -> Result<File> {
+    open_relative_no_follow_components_impl(root_fd, relative, flags, same_mount, false)?
+        .context("required repository-relative lookup returned no file")
+}
+
+#[cfg(unix)]
+fn open_relative_no_follow_components_impl(
+    root_fd: RawFd,
+    relative: &Path,
+    flags: libc::c_int,
+    same_mount: bool,
+    allow_missing: bool,
+) -> Result<Option<File>> {
     let components = relative.components().collect::<Vec<_>>();
     if components.is_empty()
         || !components
@@ -4941,7 +5089,11 @@ fn open_relative_no_follow_components(
             )
         };
         if fd < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
+            let error = std::io::Error::last_os_error();
+            if allow_missing && error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(error).with_context(|| {
                 format!(
                     "failed to open repository-relative component {} without following links",
                     walked.display()
@@ -4966,7 +5118,7 @@ fn open_relative_no_follow_components(
             }
         }
         if is_final {
-            return Ok(opened);
+            return Ok(Some(opened));
         }
         directory = Some(opened);
     }

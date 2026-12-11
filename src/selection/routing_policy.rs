@@ -672,23 +672,13 @@ pub fn evaluate_task_grain(
 
 /// Read once and freeze the effective policy; callers persist this receipt with run evidence.
 pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
-    let (bytes, source) =
-        match BoundedRegularReader::read_relative(repo, ROUTING_POLICY_FILE, MAX_POLICY_BYTES) {
-            Ok(bytes) => (bytes, ROUTING_POLICY_FILE.to_string()),
-            Err(error)
-                if error
-                    .root_cause()
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                refuse_legacy_routing_policy(repo)?;
-                (
-                    DEFAULT_POLICY.as_bytes().to_vec(),
-                    "bundled-routing-policy".to_string(),
-                )
-            }
-            Err(error) => return Err(error).context("failed to read bounded routing policy"),
-        };
+    let (bytes, source) = match read_routing_policy_override(repo)? {
+        Some(bytes) => (bytes, ROUTING_POLICY_FILE.to_string()),
+        None => (
+            DEFAULT_POLICY.as_bytes().to_vec(),
+            "bundled-routing-policy".to_string(),
+        ),
+    };
     let policy: LoadedRoutingPolicy =
         serde_json::from_slice(&bytes).context("invalid routing policy")?;
     policy.validate()?;
@@ -700,25 +690,28 @@ pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
     })
 }
 
-fn refuse_legacy_routing_policy(repo: &Path) -> Result<()> {
-    match BoundedRegularReader::read_relative(
+fn read_routing_policy_override(repo: &Path) -> Result<Option<Vec<u8>>> {
+    let read_active = || {
+        BoundedRegularReader::read_relative_if_present(repo, ROUTING_POLICY_FILE, MAX_POLICY_BYTES)
+            .context("failed to read bounded routing policy")
+    };
+    if let Some(bytes) = read_active()? {
+        return Ok(Some(bytes));
+    }
+    if BoundedRegularReader::read_relative_if_present(
         repo,
         LEGACY_ROUTING_POLICY_FILE,
         MAX_POLICY_BYTES,
-    ) {
-        Ok(_) => bail!(
+    )
+    .context("failed to read bounded legacy routing policy")?
+    .is_some()
+    {
+        bail!(
             "legacy routing policy found: rename {LEGACY_ROUTING_POLICY_FILE} to {ROUTING_POLICY_FILE}"
-        ),
-        Err(error)
-            if error
-                .root_cause()
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error).context("failed to read bounded legacy routing policy"),
+        );
     }
+    // The legacy file may have moved to the active name between initial opens.
+    read_active()
 }
 
 /// Exact GUI principal identity, without credential material. Equality tokens stay opaque.
@@ -1142,6 +1135,49 @@ mod tests {
             .contains("rename maco-routing-policy.json to mars-routing-policy.json"));
 
         std::fs::rename(legacy_path, repo.join(ROUTING_POLICY_FILE))?;
+        assert_eq!(load_routing_policy(&repo)?.source, ROUTING_POLICY_FILE);
+        Ok(())
+    }
+
+    #[test]
+    fn load_routing_policy_rechecks_active_name_after_legacy_cutover() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        let active = repo.join(ROUTING_POLICY_FILE);
+        let legacy = repo.join(LEGACY_ROUTING_POLICY_FILE);
+        std::fs::write(&legacy, DEFAULT_POLICY)?;
+        crate::safe_state::set_after_initial_relative_open_hook(active.clone(), move || {
+            std::fs::rename(legacy, active).expect("rename legacy policy after active miss");
+        });
+
+        assert_eq!(load_routing_policy(&repo)?.source, ROUTING_POLICY_FILE);
+        Ok(())
+    }
+
+    #[test]
+    fn load_routing_policy_fails_closed_if_open_legacy_file_is_renamed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        let active = repo.join(ROUTING_POLICY_FILE);
+        let legacy = repo.join(LEGACY_ROUTING_POLICY_FILE);
+        std::fs::write(&legacy, DEFAULT_POLICY)?;
+        crate::safe_state::set_after_initial_relative_open_hook(legacy.clone(), move || {
+            std::fs::rename(legacy, active).expect("rename opened legacy policy");
+        });
+
+        let error =
+            load_routing_policy(&repo).expect_err("failed revalidation must block fallback");
+        assert_eq!(
+            error.to_string(),
+            "failed to read bounded legacy routing policy"
+        );
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
         assert_eq!(load_routing_policy(&repo)?.source, ROUTING_POLICY_FILE);
         Ok(())
     }

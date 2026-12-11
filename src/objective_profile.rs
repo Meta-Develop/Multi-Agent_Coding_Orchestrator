@@ -414,47 +414,39 @@ pub fn resolve_objective_profile(
 }
 
 fn read_objective_profile_override(repo: &Path) -> Result<Option<Vec<u8>>> {
-    match BoundedRegularReader::read_relative(
-        repo,
-        OBJECTIVE_PROFILE_OVERRIDE_FILE,
-        MAX_OBJECTIVE_PROFILE_FILE_BYTES,
-    ) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error)
-            if error
-                .root_cause()
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            match BoundedRegularReader::read_relative(
-                repo,
-                LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE,
-                MAX_OBJECTIVE_PROFILE_FILE_BYTES,
-            ) {
-                Ok(_) => bail!(
-                    "legacy repository objective profile override found; rename {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE} to {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
-                ),
-                Err(error)
-                    if error
-                        .root_cause()
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    Ok(None)
-                }
-                Err(error) => Err(error).with_context(|| {
-                    format!(
-                        "failed to read bounded legacy repository objective profile override {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE}"
-                    )
-                }),
-            }
-        }
-        Err(error) => Err(error).with_context(|| {
+    let read_active = || {
+        BoundedRegularReader::read_relative_if_present(
+            repo,
+            OBJECTIVE_PROFILE_OVERRIDE_FILE,
+            MAX_OBJECTIVE_PROFILE_FILE_BYTES,
+        )
+        .with_context(|| {
             format!(
                 "failed to read bounded repository objective profile override {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
             )
-        }),
+        })
+    };
+    if let Some(bytes) = read_active()? {
+        return Ok(Some(bytes));
     }
+    if BoundedRegularReader::read_relative_if_present(
+        repo,
+        LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE,
+        MAX_OBJECTIVE_PROFILE_FILE_BYTES,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read bounded legacy repository objective profile override {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE}"
+        )
+    })?
+    .is_some()
+    {
+        bail!(
+            "legacy repository objective profile override found; rename {LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE} to {OBJECTIVE_PROFILE_OVERRIDE_FILE}"
+        );
+    }
+    // The legacy file may have moved to the active name between initial opens.
+    read_active()
 }
 
 fn validate_objective_profile_id(id: &str) -> Result<()> {
@@ -791,6 +783,25 @@ mod tests {
         assert!(error
             .to_string()
             .contains("rename maco-objective-profiles.json to mars-objective-profiles.json"));
+    }
+
+    #[test]
+    fn objective_profile_rechecks_active_name_after_legacy_cutover() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        let profile = repository_override_profile(DEFAULT_OBJECTIVE_PROFILE_ID);
+        let active = repo.join(OBJECTIVE_PROFILE_OVERRIDE_FILE);
+        let legacy = repo.join(LEGACY_OBJECTIVE_PROFILE_OVERRIDE_FILE);
+        write_override(&repo, vec![profile.clone()]);
+        fs::rename(&active, &legacy)?;
+        crate::safe_state::set_after_initial_relative_open_hook(active.clone(), move || {
+            fs::rename(legacy, active).expect("rename legacy override after active miss");
+        });
+
+        let resolved = resolve_objective_profile(&repo, None)?;
+        assert_eq!(resolved.source, ObjectiveProfileSource::RepositoryOverride);
+        assert_eq!(resolved.profile, profile.binding()?);
+        Ok(())
     }
 
     #[cfg(unix)]

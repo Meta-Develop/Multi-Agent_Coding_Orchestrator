@@ -3525,7 +3525,7 @@ fn private_runtime_scavenger_reclaims_reused_and_missing_pid_but_retains_live_ow
 
 #[cfg(target_os = "linux")]
 #[test]
-fn private_runtime_scavenger_reclaims_legacy_dead_incomplete_and_corrupt_residue() {
+fn private_runtime_scavenger_reclaims_legacy_residue_with_impossible_pids() {
     let temp = tempfile::tempdir().expect("tempdir");
     let uid = unsafe { libc::geteuid() };
     let active = temp.path().join(format!("mars-runtime-{uid}"));
@@ -3547,32 +3547,24 @@ fn private_runtime_scavenger_reclaims_legacy_dead_incomplete_and_corrupt_residue
     fs::remove_file(&legacy).expect("remove fixture symlink");
     create_private_directory(&legacy).expect("create legacy root fixture");
 
-    let mut stale_owner = private_runtime_owner_for_test(kind, "1000-0");
     // No Linux PID namespace can contain a PID outside the pid_t range.
     let impossible_pid = u32::MAX;
     let impossible_owner = PrivateRuntimeOwner {
         pid: impossible_pid,
-        nonce: "1003-0".to_string(),
-        ..stale_owner.clone()
+        ..private_runtime_owner_for_test(kind, "1003-0")
     };
-    let boot_id = stale_owner.boot_id.as_mut().expect("Linux boot ID");
-    let other_boot_prefix = if boot_id.starts_with('0') { "1" } else { "0" };
-    boot_id.replace_range(..1, other_boot_prefix);
-    let stale = legacy.join(format!("maco-gh-config-{}-1000-0", stale_owner.pid));
     let incomplete = legacy.join(format!("maco-gh-config-{impossible_pid}-1001-0"));
     let corrupt = legacy.join(format!("maco-gh-config-{impossible_pid}-1002-0"));
     let impossible = legacy.join(format!("maco-gh-config-{impossible_pid}-1003-0"));
     let active_name = legacy.join(format!("mars-gh-config-{impossible_pid}-1004-0"));
-    for path in [&stale, &incomplete, &corrupt, &impossible, &active_name] {
+    for path in [&incomplete, &corrupt, &impossible, &active_name] {
         create_private_directory(path).expect("create residue fixture");
     }
-    for (path, owner) in [(&stale, &stale_owner), (&impossible, &impossible_owner)] {
-        write_private_file(
-            &path.join("maco-runtime-owner.json"),
-            &serde_json::to_vec(owner).expect("serialize legacy owner"),
-        )
-        .expect("write legacy owner");
-    }
+    write_private_file(
+        &impossible.join("maco-runtime-owner.json"),
+        &serde_json::to_vec(&impossible_owner).expect("serialize legacy owner"),
+    )
+    .expect("write legacy owner");
     write_private_file(&corrupt.join("maco-runtime-owner.json"), b"{broken")
         .expect("write malformed legacy owner");
 
@@ -3583,7 +3575,7 @@ fn private_runtime_scavenger_reclaims_legacy_dead_incomplete_and_corrupt_residue
     assert!(fresh.path().exists());
     assert!(legacy.join(".maco-private-runtime.lock").is_file());
     assert!(!legacy.join(".mars-private-runtime.lock").exists());
-    for residue in [&stale, &incomplete, &corrupt, &impossible] {
+    for residue in [&incomplete, &corrupt, &impossible] {
         assert!(!residue.exists(), "retained legacy residue {residue:?}");
     }
     assert!(active_name.is_dir());
@@ -3600,34 +3592,94 @@ fn private_runtime_scavenger_checks_both_legacy_parents_after_selection_changes(
     let run_user = temp.join("run-user");
     let fallback = temp.join("tmp");
     let repo_root = temp.join("checkout");
-    for parent in [&run_user, &fallback, &repo_root] {
+    for parent in [&fallback, &repo_root] {
         create_private_directory(parent).expect("create fixture parent");
     }
     let uid = unsafe { libc::geteuid() };
+    let active_name = format!("mars-runtime-{uid}");
+    let kind = PrivateRuntimeKind::GhConfig;
+    // Supply an isolated temporary parent in place of the system /tmp.
+    let reserve = || {
+        PrivateRuntimeDirectory::create_with_unix_runtime_parents(
+            &repo_root,
+            kind,
+            &run_user,
+            || Ok(fallback.clone()),
+        )
+    };
+    let original = reserve().expect("reserve using the fallback while preferred parent is absent");
+    let fallback_active = fallback.join(&active_name);
+    assert_eq!(original.path().parent(), Some(fallback_active.as_path()));
+
     let legacy_name = format!("maco-runtime-{uid}");
-    let fallback_legacy = fallback.join(&legacy_name);
-    let run_user_legacy = run_user.join(&legacy_name);
     let residue_name = format!("maco-gh-config-{}-1100-0", u32::MAX);
-    for legacy in [&fallback_legacy, &run_user_legacy] {
-        create_private_directory(legacy).expect("create legacy runtime");
+    let seed_legacy_parent = |parent: &Path| {
+        let legacy = parent.join(&legacy_name);
+        create_private_directory(&legacy).expect("create legacy runtime");
         create_private_directory(&legacy.join(&residue_name)).expect("create legacy residue");
-    }
+        legacy
+    };
+    let fallback_legacy = seed_legacy_parent(&fallback);
+    create_private_directory(&run_user).expect("make preferred parent available");
+    let run_user_legacy = seed_legacy_parent(&run_user);
 
-    // The old fallback holds residue even after /run/user becomes available.
-    let active = run_user.join(format!("mars-runtime-{uid}"));
-    create_private_directory(&active).expect("create preferred active root");
-    let legacy_roots = legacy_private_runtime_roots(&repo_root, [Some(run_user), Some(fallback)]);
-    let fresh = PrivateRuntimeDirectory::create_in_root_with_legacy_roots(
-        &active,
-        PrivateRuntimeKind::GhConfig,
-        &legacy_roots,
-    )
-    .expect("reserve in preferred runtime and scavenge both legacy roots");
+    let fresh = reserve().expect("reserve in preferred runtime and scavenge both legacy roots");
 
+    let active = run_user.join(active_name);
     assert_eq!(fresh.path().parent(), Some(active.as_path()));
+    assert!(original.path().is_dir());
     for legacy in [&fallback_legacy, &run_user_legacy] {
         assert!(!legacy.join(&residue_name).exists());
         assert!(legacy.join(".maco-private-runtime.lock").is_file());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_runtime_scavenger_preserves_live_owners_with_different_boot_id_views() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let uid = unsafe { libc::geteuid() };
+    let active = temp.path().join(format!("mars-runtime-{uid}"));
+    let legacy = temp.path().join(format!("maco-runtime-{uid}"));
+    let kind = PrivateRuntimeKind::PublicationGit;
+    let mut owner = private_runtime_owner_for_test(kind, "1300-0");
+    // Keep a real live PID and start time, and model a virtualized boot ID
+    // with a fresh UUID. This does not represent a reboot.
+    let virtual_boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/uuid").expect("read fixture UUID");
+    let virtual_boot_id = virtual_boot_id.trim();
+    assert_ne!(owner.boot_id.as_deref(), Some(virtual_boot_id));
+    owner.boot_id = Some(virtual_boot_id.to_owned());
+
+    let reservations = [
+        (&active, PrivateRuntimeLayout::Active),
+        (&legacy, PrivateRuntimeLayout::Legacy),
+    ]
+    .map(|(root, layout)| {
+        create_private_directory(root).expect("create runtime root fixture");
+        let path = root.join(format!(
+            "{}{}-{}",
+            kind.prefix(layout),
+            owner.pid,
+            owner.nonce
+        ));
+        create_private_directory(&path).expect("reserve runtime directory");
+        write_private_file(
+            &kind.owner_path(&path, layout),
+            &serde_json::to_vec(&owner).expect("serialize live owner"),
+        )
+        .expect("write live owner");
+        path
+    });
+
+    let _fresh = PrivateRuntimeDirectory::create_in_root_with_legacy_roots(
+        &active,
+        kind,
+        std::slice::from_ref(&legacy),
+    )
+    .expect("reserve with live owners reporting a different boot ID");
+    for path in reservations {
+        assert!(path.is_dir(), "removed live reservation {path:?}");
     }
 }
 

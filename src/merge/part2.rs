@@ -325,13 +325,27 @@ impl PrivateRuntimeDirectory {
     pub(crate) fn create(repo_root: &Path, kind: PrivateRuntimeKind) -> Result<Self> {
         #[cfg(unix)]
         {
-            let (runtime_root, repo_root) = trusted_runtime_paths(repo_root)?;
-            let legacy_roots =
-                legacy_private_runtime_roots(&repo_root, trusted_legacy_runtime_parents());
-            Self::create_in_root_with_legacy_roots(&runtime_root, kind, &legacy_roots)
+            Self::create_with_unix_runtime_parents(
+                repo_root,
+                kind,
+                &private_unix_runtime_preferred_parent(),
+                private_unix_runtime_tmp_parent,
+            )
         }
         #[cfg(not(unix))]
         Self::create_in_root(&trusted_runtime_root(repo_root)?, kind)
+    }
+
+    #[cfg(unix)]
+    fn create_with_unix_runtime_parents(
+        repo_root: &Path,
+        kind: PrivateRuntimeKind,
+        preferred_parent: &Path,
+        temporary_parent: impl FnOnce() -> Result<PathBuf>,
+    ) -> Result<Self> {
+        let (runtime_root, legacy_roots) =
+            trusted_unix_runtime_paths(repo_root, preferred_parent, temporary_parent)?;
+        Self::create_in_root_with_legacy_roots(&runtime_root, kind, &legacy_roots)
     }
 
     #[cfg(all(unix, test))]
@@ -737,12 +751,16 @@ fn scavenge_private_runtime_orphans_locked_with(
                 )?;
                 return Ok(true);
             };
-            validate_private_runtime_owner(&path, &owner, expected_kind, layout, current_boot_id)?;
+            validate_private_runtime_owner(&path, &owner, expected_kind, layout)?;
 
-            let same_boot = private_runtime_owner_boot_matches(&owner, current_boot_id)?;
+            let matching_boot_id = private_runtime_owner_boot_id_matches(&owner, current_boot_id)?;
+            // The owner record has no boot ID domain. Containers sharing the
+            // runtime directory can report different IDs during the same boot.
             let retain_owner = if layout == PrivateRuntimeLayout::Legacy {
-                same_boot && !legacy_private_runtime_pid_is_impossible(owner.pid)
-            } else if same_boot {
+                !legacy_private_runtime_pid_is_impossible(owner.pid)
+            } else if !matching_boot_id {
+                true
+            } else {
                 #[cfg(target_os = "linux")]
                 {
                     match process_identity(owner.pid).with_context(|| {
@@ -767,8 +785,6 @@ fn scavenge_private_runtime_orphans_locked_with(
                         );
                     }
                 }
-            } else {
-                false
             };
             if retain_owner {
                 return Ok(false);
@@ -1044,7 +1060,6 @@ fn validate_private_runtime_owner(
     owner: &PrivateRuntimeOwner,
     expected_kind: PrivateRuntimeKind,
     layout: PrivateRuntimeLayout,
-    current_boot_id: Option<&str>,
 ) -> Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1070,12 +1085,11 @@ fn validate_private_runtime_owner(
             directory.display()
         );
     }
-    private_runtime_owner_boot_matches(owner, current_boot_id)?;
     Ok(())
 }
 
 #[cfg(unix)]
-fn private_runtime_owner_boot_matches(
+fn private_runtime_owner_boot_id_matches(
     owner: &PrivateRuntimeOwner,
     current_boot_id: Option<&str>,
 ) -> Result<bool> {

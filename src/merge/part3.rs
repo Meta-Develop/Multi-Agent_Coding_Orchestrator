@@ -1462,18 +1462,27 @@ fn disabled_git_path(runtime_root: &Path, label: &str) -> PathBuf {
 }
 
 pub(crate) fn trusted_runtime_root(repo_root: &Path) -> Result<PathBuf> {
-    trusted_runtime_paths(repo_root).map(|(runtime_root, _)| runtime_root)
+    #[cfg(unix)]
+    {
+        trusted_unix_runtime_paths(
+            repo_root,
+            &private_unix_runtime_preferred_parent(),
+            private_unix_runtime_tmp_parent,
+        )
+        .map(|(runtime_root, _)| runtime_root)
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(target_os = "windows")]
+        let candidate = windows_temp_path()?;
+        #[cfg(not(target_os = "windows"))]
+        let candidate = env::temp_dir();
+        validate_trusted_runtime_paths(repo_root, &candidate).map(|(runtime_root, _)| runtime_root)
+    }
 }
 
-fn trusted_runtime_paths(repo_root: &Path) -> Result<(PathBuf, PathBuf)> {
-    #[cfg(unix)]
-    let candidate = private_unix_runtime_root()?;
-    #[cfg(target_os = "windows")]
-    let candidate = windows_temp_path()?;
-    #[cfg(not(any(unix, target_os = "windows")))]
-    let candidate = env::temp_dir();
-
-    let runtime_root = fs::canonicalize(&candidate).with_context(|| {
+fn validate_trusted_runtime_paths(repo_root: &Path, candidate: &Path) -> Result<(PathBuf, PathBuf)> {
+    let runtime_root = fs::canonicalize(candidate).with_context(|| {
         format!(
             "failed to resolve trusted runtime directory {}",
             candidate.display()
@@ -1498,15 +1507,35 @@ fn trusted_runtime_paths(repo_root: &Path) -> Result<(PathBuf, PathBuf)> {
 }
 
 #[cfg(unix)]
-fn private_unix_runtime_root() -> Result<PathBuf> {
+fn private_unix_runtime_preferred_parent() -> PathBuf {
+    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
+    let uid = unsafe { libc::geteuid() };
+    PathBuf::from(format!("/run/user/{uid}"))
+}
+
+#[cfg(unix)]
+fn trusted_unix_runtime_paths(
+    repo_root: &Path,
+    preferred_parent: &Path,
+    temporary_parent: impl FnOnce() -> Result<PathBuf>,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
     use std::os::unix::fs::DirBuilderExt;
 
     // SAFETY: geteuid has no arguments and returns the effective numeric uid.
     let uid = unsafe { libc::geteuid() };
-    let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    let parent = match validate_private_unix_directory(&run_user, uid) {
-        Ok(()) => run_user,
-        Err(_) => private_unix_runtime_tmp_parent()?,
+    let preferred = validate_private_unix_directory(preferred_parent, uid)
+        .ok()
+        .map(|()| {
+            fs::canonicalize(preferred_parent)
+                .context("failed to resolve preferred private runtime parent")
+        })
+        .transpose()?;
+    let (parent, temporary) = match (&preferred, temporary_parent()) {
+        (Some(parent), temporary) => (parent.clone(), temporary.ok()),
+        (None, temporary) => {
+            let parent = temporary?;
+            (parent.clone(), Some(parent))
+        }
     };
     let directory = parent.join(format!("mars-runtime-{uid}"));
     let mut builder = fs::DirBuilder::new();
@@ -1521,7 +1550,9 @@ fn private_unix_runtime_root() -> Result<PathBuf> {
         }
     }
     validate_private_unix_directory(&directory, uid)?;
-    Ok(directory)
+    let (runtime_root, repo_root) = validate_trusted_runtime_paths(repo_root, &directory)?;
+    let legacy_roots = legacy_private_runtime_roots(&repo_root, [preferred, temporary], uid);
+    Ok((runtime_root, legacy_roots))
 }
 
 #[cfg(unix)]
@@ -1542,20 +1573,11 @@ fn private_unix_runtime_tmp_parent() -> Result<PathBuf> {
 }
 
 #[cfg(unix)]
-fn trusted_legacy_runtime_parents() -> [Option<PathBuf>; 2] {
-    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
-    let uid = unsafe { libc::geteuid() };
-    let run_user = PathBuf::from(format!("/run/user/{uid}"));
-    let run_user = validate_private_unix_directory(&run_user, uid)
-        .ok()
-        .and_then(|()| fs::canonicalize(run_user).ok());
-    [run_user, private_unix_runtime_tmp_parent().ok()]
-}
-
-#[cfg(unix)]
-fn legacy_private_runtime_roots(repo_root: &Path, parents: [Option<PathBuf>; 2]) -> Vec<PathBuf> {
-    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
-    let uid = unsafe { libc::geteuid() };
+fn legacy_private_runtime_roots(
+    repo_root: &Path,
+    parents: [Option<PathBuf>; 2],
+    uid: u32,
+) -> Vec<PathBuf> {
     let basename = format!("maco-runtime-{uid}");
     let mut roots = Vec::new();
     for parent in parents.into_iter().flatten() {
