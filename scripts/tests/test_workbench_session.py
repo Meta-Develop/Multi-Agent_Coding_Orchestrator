@@ -489,7 +489,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(response["result"]["state"], "failed")
         self.assertEqual(response["result"]["freshness"], "refreshed")
         self.assertEqual([a[-1] for a in self.host.calls if a[0] == SESSION.SYSTEMCTL], [changed["unit"]])
-        self.assertEqual([a[3] for a in self.host.calls if a[0] == str(self.mars) and a[1:] != ("--help",)], [changed["run_id"]])
+        mars = str(self.mars)
+        capability_probe = [mars, "--help"]
+        self.assertEqual(
+            [argv for argv in self.host.calls if argv[0] == mars and argv != capability_probe],
+            [[mars, "supervise", "status", changed["run_id"], "--repo", str(self.repo), "--json"]],
+        )
         for limit in (0, 101, True, "1"):
             self.assertEqual(self.request("list", limit=limit)[0], 1)
 

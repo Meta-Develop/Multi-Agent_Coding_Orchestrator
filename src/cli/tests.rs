@@ -137,8 +137,8 @@ if args[:2] == ['machine-global', 'status']:
 if args == ['--version']:
     print('source_revision=fixture')
     sys.exit(0)
-assert args[:2] == ['supervise', 'plan'], args
-if '--from-goal' in args:
+assert args[0] == 'plan', args
+if args[1] == '--from-goal':
     if mode == 'bad-goal': sys.exit(10)
     plan = json.loads(pathlib.Path(os.environ['GENERATED']).read_text())
     if mode == 'old-binary':
@@ -160,7 +160,7 @@ if '--from-goal' in args:
     print(json.dumps(plan))
 else:
     if mode == 'bad-plan': sys.exit(11)
-    plan = json.loads(pathlib.Path(args[2]).read_text())
+    plan = json.loads(pathlib.Path(args[1]).read_text())
     if mode == 'lossy-check': plan.pop('task_routing_assessment')
     if mode.startswith('checked-'):
         change_routing(plan, mode.removeprefix('checked-'))
@@ -275,8 +275,8 @@ sys.exit(7)
             assert!(args.contains(&"--scope".to_string()));
             let executable = args.iter().position(|arg| arg == "--").unwrap() + 1;
             assert_eq!(args[executable], root.join("bin/mars").to_str().unwrap());
-            assert_eq!(&args[executable + 1..executable + 3], ["supervise", "run"]);
-            assert_eq!(fs::read_to_string(&args[executable + 3]).unwrap(), plan);
+            assert_eq!(args[executable + 1], "run");
+            assert_eq!(fs::read_to_string(&args[executable + 2]).unwrap(), plan);
             assert!(args.windows(2).any(|pair| pair == ["--runtime", "codex"]));
             assert!(args
                 .windows(2)

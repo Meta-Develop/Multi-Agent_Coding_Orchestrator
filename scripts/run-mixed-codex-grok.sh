@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Required exported inputs; machine-global.json and the user session already exist.
-: "${mars:?Set mars to the absolute path of the built mars executable}"
+: "${mars:?Set mars to the absolute path of mars built from the reviewed checkout with top-level plan and run}"
 : "${repo:?Set repo to the target repository}"
 : "${base:?Set base to the directory containing machine-global.json}"
 : "${run_id:?Set run_id to a fresh run id}"
@@ -40,7 +40,7 @@ install -m 0600 -- "$script_dir/../examples/supervise/mixed-codex-grok-plan.json
 # same executable's goal lowering as well, before launching any native runtime.
 "$mars" --version >"$OUT/mars-version.txt"
 sha256sum -- "$mars" >"$OUT/mars-sha256.txt"
-"$mars" supervise plan "$plan_dir/plan.json" --repo "$repo" --json \
+"$mars" plan "$plan_dir/plan.json" --repo "$repo" --json \
   >"$OUT/checked-plan.json" 2>"$OUT/checked-plan.stderr"
 python3 - "$plan_dir/plan.json" "$plan_dir/goal.md" <<'PYGOAL'
 import json
@@ -50,7 +50,7 @@ import sys
 plan = json.loads(pathlib.Path(sys.argv[1]).read_text())
 pathlib.Path(sys.argv[2]).write_text(plan["task"], encoding="utf-8")
 PYGOAL
-"$mars" supervise plan --from-goal "$plan_dir/goal.md" --repo "$repo" --json \
+"$mars" plan --from-goal "$plan_dir/goal.md" --repo "$repo" --json \
   >"$OUT/generated-plan.json" 2>"$OUT/generated-plan.stderr"
 python3 - "$plan_dir/plan.json" "$OUT/checked-plan.json" "$OUT/generated-plan.json" <<'PYCOMPAT'
 import hashlib
@@ -116,7 +116,7 @@ PYCOMPAT
 # --scope waits for mars and propagates its exit status. exec preserves it here.
 exec systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- \
-  "$mars" supervise run "$plan_dir/plan.json" \
+  "$mars" run "$plan_dir/plan.json" \
     --runtime codex --repo . --run-id "$run_id" --runtime-bin "$codex_executable" \
     --additional-runtime-bin "grok=$MARS_GROK_BIN" \
     --machine-global-config "$base/machine-global.json" \
