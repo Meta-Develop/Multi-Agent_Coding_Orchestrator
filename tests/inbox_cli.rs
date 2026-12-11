@@ -547,6 +547,96 @@ fn status_and_collect_return_sanitized_repo_relative_reports() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn native_windows_status_and_collect_only_expose_unfinalized_metadata() -> Result<()> {
+    let temp = TempDir::new().context("tempdir")?;
+    Repository::init(temp.path()).context("initialize repository")?;
+    let repo = path_str(temp.path())?;
+    let run = |action, run_id| {
+        Command::new(BIN)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .args(["inbox", action, run_id, "--repo", repo, "--json"])
+            .output()
+            .context("run inbox lookup")
+    };
+    let status = run("status", "absent")?;
+    assert!(status.status.success(), "{:?}", status);
+    let report: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(report["artifacts"]["scan_report"], false);
+    assert!(report["final_report"].is_null());
+    let collect = run("collect", "absent")?;
+    assert!(!collect.status.success(), "{:?}", collect);
+    let report: Value = serde_json::from_slice(&collect.stdout)?;
+    assert_eq!(report["status"], "missing");
+    assert!(!temp.path().join(".mars").exists());
+    assert!(!temp.path().join(".maco").exists());
+    assert!(!temp.path().join(".git/maco").exists());
+
+    let active = temp.path().join(".maco/inbox/runs/active");
+    fs::create_dir_all(&active)?;
+    fs::write(active.join("scan-report.json"), b"unparsed scan report")?;
+    fs::write(active.join("final-report.json"), b"untrusted final report")?;
+    let status = run("status", "active")?;
+    assert!(status.status.success(), "{:?}", status);
+    let report: Value = serde_json::from_slice(&status.stdout)?;
+    assert_eq!(report["artifacts"]["scan_report"], true);
+    assert_eq!(report["artifacts"]["final_report"], true);
+    assert!(report["final_report"].is_null());
+    let collect = run("collect", "active")?;
+    assert!(!collect.status.success(), "{:?}", collect);
+    assert!(String::from_utf8_lossy(&collect.stderr).contains("active or unfinalized"));
+    assert!(!temp.path().join(".mars").exists());
+    assert!(!temp.path().join(".git/maco").exists());
+
+    let current = temp.path().join(".mars/inbox/runs");
+    fs::create_dir_all(&current)?;
+    let unsafe_coordinate = current.join("not-a-directory");
+    fs::write(&unsafe_coordinate, b"file where a run directory belongs")?;
+    for (run_id, expected_error) in [
+        (
+            "current-marker",
+            "corrupt or unverifiable finalized artifacts",
+        ),
+        (
+            "retained-marker",
+            "corrupt or unverifiable finalized artifacts",
+        ),
+        ("both-markers", "ambiguous finalization marker names"),
+        ("active", "competing payload coordinates"),
+        ("not-a-directory", "directory"),
+    ] {
+        if run_id != "not-a-directory" {
+            let run_dir = current.join(run_id);
+            fs::create_dir(&run_dir)?;
+            if matches!(run_id, "current-marker" | "both-markers") {
+                fs::write(
+                    run_dir.join(".mars-artifact-final.json"),
+                    b"untrusted marker",
+                )?;
+            }
+            if matches!(run_id, "retained-marker" | "both-markers") {
+                fs::write(
+                    run_dir.join(".maco-artifact-final.json"),
+                    b"untrusted marker",
+                )?;
+            }
+        }
+        for action in ["status", "collect"] {
+            let output = run(action, run_id)?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{action} {run_id}");
+            assert!(
+                stderr.contains(expected_error),
+                "{action} {run_id}: {stderr}"
+            );
+        }
+    }
+    assert!(!temp.path().join(".git/maco").exists());
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Result<()> {
@@ -619,8 +709,8 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
     assert_eq!(verified["final_report"]["status"], "dry_run");
     assert_eq!(verified["artifacts"]["item_plan_count"], 1);
 
-    let active_dir = repo_path.join(".mars/inbox/runs/active");
-    fs::create_dir(&active_dir).context("create active run")?;
+    let active_dir = repo_path.join(".maco/inbox/runs/active");
+    fs::create_dir_all(&active_dir).context("create retained active run")?;
     fs::set_permissions(&active_dir, fs::Permissions::from_mode(0o700))
         .context("chmod active run")?;
     write_json_file(
@@ -656,6 +746,7 @@ fn status_and_collect_fail_closed_across_absent_active_and_tampered_runs() -> Re
         "--json",
     ])?;
     assert!(active_collect.contains("active or unfinalized"));
+    assert!(!repo_path.join(".mars/inbox/runs/active").exists());
 
     write_json_file(
         &repo_path.join(".mars/inbox/runs/report-tamper/final-report.json"),

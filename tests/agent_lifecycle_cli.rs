@@ -142,3 +142,94 @@ fn agents_list_json_exposes_parent_linkage() -> Result<()> {
     let _ = child.0.kill();
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agents_list_and_stop_route_retained_and_primary_registries() -> Result<()> {
+    let temp = TempDir::new()?;
+    Repository::init(temp.path())?;
+    let registry = AgentRegistry::open(temp.path())?;
+    let retained = registry.repo().join(".maco/agents");
+    let primary = registry.registry_path();
+    let primary_dir = primary.parent().context("primary registry directory")?;
+    let retained_child = SleepChild::spawn()?;
+    let next_retained_child = SleepChild::spawn()?;
+    let run_id = "shared-run";
+    let register = |child: &SleepChild, run_id, task_id| {
+        registry.register(
+            &AgentLaunchMetadata::new(registry.repo(), "worker", run_id, task_id)?,
+            child.0.id(),
+            vec!["sleep".into(), "60".into()],
+        )
+    };
+    let retained_record = register(&retained_child, run_id, "retained-task")?;
+    let next = register(&next_retained_child, run_id, "shared-task")?;
+    std::fs::create_dir(retained.parent().context("retained registry parent")?)?;
+    std::fs::rename(primary_dir, &retained)?;
+    let retained_state = retained.join("registry.json");
+    let before = std::fs::read(&retained_state)?;
+
+    let repo = registry.repo().to_str().context("repo path utf8")?;
+    let agents = |args: &[&str]| {
+        Command::new(BIN)
+            .arg("agents")
+            .args(args)
+            .args(["--repo", repo, "--json"])
+            .output()
+    };
+    let json = |args: &[&str]| -> Result<Value> {
+        let output = agents(args)?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let listed = json(&["list", "--run-id", run_id])?;
+    let agents_in_run = listed["agents"].as_array().context("agent array")?;
+    assert_eq!(agents_in_run.len(), 2);
+    for pid in [retained_record.pid, next.pid] {
+        assert!(agents_in_run.iter().any(|entry| entry["pid"] == pid));
+    }
+    assert_eq!(std::fs::read(&retained_state)?, before);
+    assert!(!primary_dir.exists());
+
+    let primary_child = SleepChild::spawn()?;
+    let primary_record = register(&primary_child, run_id, "shared-task")?;
+    let unrelated_child = SleepChild::spawn()?;
+    let unrelated_record = register(&unrelated_child, "other-run", "other-task")?;
+    let primary_before = std::fs::read(&primary)?;
+    let listed = json(&["list", "--run-id", run_id])?;
+    assert_eq!(listed["agents"].as_array().context("agent array")?.len(), 3);
+
+    let ambiguous = agents(&["stop", "shared-task", "--wait-seconds", "1"])?;
+    assert!(!ambiguous.status.success());
+    let reason = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(reason.contains("ambiguous"));
+    for pid in [primary_record.pid, next.pid] {
+        assert!(reason.contains(&format!("pid={pid}")));
+    }
+    assert_eq!(std::fs::read(&primary)?, primary_before);
+    assert_eq!(std::fs::read(&retained_state)?, before);
+
+    let stopped = json(&["stop", "retained-task", "--wait-seconds", "1"])?;
+    assert_eq!(stopped["stopped"][0]["process"]["pid"], retained_record.pid);
+    assert_eq!(stopped["stopped"][0]["outcome"], "terminated");
+    assert_eq!(std::fs::read(&primary)?, primary_before);
+    let retained_after: Value = serde_json::from_slice(&std::fs::read(&retained_state)?)?;
+    assert_eq!(retained_after["processes"], serde_json::json!([&next]));
+
+    let stopped = json(&["stop", "--all", "--run-id", run_id, "--wait-seconds", "1"])?;
+    let entries = stopped["stopped"].as_array().context("stop entries")?;
+    assert_eq!(entries.len(), 2);
+    for pid in [primary_record.pid, next.pid] {
+        assert!(entries
+            .iter()
+            .any(|entry| { entry["process"]["pid"] == pid && entry["outcome"] == "terminated" }));
+    }
+    let listed = json(&["list"])?;
+    assert_eq!(listed["agents"].as_array().context("agent array")?.len(), 1);
+    assert_eq!(listed["agents"][0]["pid"], unrelated_record.pid);
+    Ok(())
+}

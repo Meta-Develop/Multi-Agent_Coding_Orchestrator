@@ -56,9 +56,10 @@ use git2::Oid;
 use git2::Repository;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
+use std::fs;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -2652,20 +2653,26 @@ fn run_autopilot_plan_file_disabled_legacy(
 
 pub fn autopilot_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<AutopilotStatusReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let (artifacts, final_report) = match autopilot_artifact_run_state(&repo, &run_id)? {
-        ArtifactRunState::Missing => (empty_artifact_status(), None),
-        ArtifactRunState::Active(artifacts) => (artifacts, None),
-        ArtifactRunState::Finalized(reader) => {
-            let final_report = Some(read_artifact_json(&reader, "final-report.json")?);
-            (artifact_status(&reader), final_report)
-        }
-    };
-    let absolute_run_dir = repo
-        .join(RunArtifactFamily::Autopilot.run_root())
-        .join(run_id.as_str());
+    let (absolute_run_dir, artifacts, final_report) =
+        match autopilot_artifact_run_state(&repo, &run_id)? {
+            ArtifactRunState::Missing => (
+                repo.join(public_run_dir()).join(run_id.as_str()),
+                empty_artifact_status(),
+                None,
+            ),
+            ArtifactRunState::Active(artifacts, path) => (path, artifacts, None),
+            ArtifactRunState::Finalized(reader) => {
+                let final_report = Some(read_artifact_json(&reader, "final-report.json")?);
+                (
+                    reader.run_path().to_path_buf(),
+                    artifact_status(&reader),
+                    final_report,
+                )
+            }
+        };
     let heartbeats = crate::run_ops::read_heartbeat_ledger(&absolute_run_dir).unwrap_or_default();
     Ok(AutopilotStatusReport {
-        run_dir: public_run_dir().join(run_id.as_str()),
+        run_dir: absolute_run_dir.strip_prefix(&repo)?.to_path_buf(),
         run_id,
         artifacts,
         last_heartbeat: heartbeats.last().cloned(),
@@ -2685,7 +2692,7 @@ pub fn collect_autopilot_run(repo: impl AsRef<Path>, run_id: RunId) -> Result<Va
             "success": false,
             "next_action": "rerun mars autopilot run for this run id"
         })),
-        ArtifactRunState::Active(_) => bail!(
+        ArtifactRunState::Active(..) => bail!(
             "autopilot run '{}' is active or unfinalized; collect requires a verified finalization marker",
             run_id.as_str()
         ),

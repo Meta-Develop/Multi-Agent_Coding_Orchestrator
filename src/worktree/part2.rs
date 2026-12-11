@@ -724,6 +724,8 @@ struct WorktreeSweepRootCandidate {
     repository_hint: Option<PathBuf>,
 }
 
+const WORKSPACE_SWEEP_METADATA_NAMES: [&str; 2] = [".mars", ".maco"];
+
 /// Admission uses the same bounded roots and association rules as sweep. A
 /// repository nested elsewhere in the workspace is outside this command's scope.
 pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathBuf>> {
@@ -755,15 +757,29 @@ pub(crate) fn workspace_sweep_repositories(workspace: &Path) -> Result<Vec<PathB
 fn discover_workspace_managed_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {
-    let metadata_root = workspace.join(".mars");
+    let mut roots = Vec::new();
+    for metadata_name in WORKSPACE_SWEEP_METADATA_NAMES {
+        let group_limit = MAX_WORKSPACE_SWEEP_GROUPS - roots.len();
+        roots.extend(discover_workspace_managed_sweep_roots_in(
+            &workspace.join(metadata_name),
+            group_limit,
+        )?);
+    }
+    Ok(roots)
+}
+
+fn discover_workspace_managed_sweep_roots_in(
+    metadata_root: &Path,
+    group_limit: usize,
+) -> Result<Vec<WorktreeSweepRootCandidate>> {
     let worktrees_root = metadata_root.join("worktrees");
-    let group_entries = match fs::symlink_metadata(&metadata_root) {
+    let group_entries = match fs::symlink_metadata(metadata_root) {
         Ok(_) => {
-            require_plain_directory(&metadata_root, "workspace metadata root")?;
+            require_plain_directory(metadata_root, "workspace metadata root")?;
             match fs::symlink_metadata(&worktrees_root) {
                 Ok(_) => bounded_workspace_sweep_group_entries(
                     &worktrees_root,
-                    MAX_WORKSPACE_SWEEP_GROUPS,
+                    group_limit,
                     "workspace worktree root",
                 )?,
                 Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
@@ -807,6 +823,12 @@ fn discover_workspace_managed_sweep_roots(
     Ok(roots)
 }
 
+fn is_workspace_managed_sweep_group(root: &Path, workspace: &Path, group: &str) -> bool {
+    WORKSPACE_SWEEP_METADATA_NAMES
+        .iter()
+        .any(|name| root == workspace.join(name).join("worktrees").join(group))
+}
+
 fn discover_repository_local_sweep_roots(
     workspace: &Path,
 ) -> Result<Vec<WorktreeSweepRootCandidate>> {
@@ -818,7 +840,9 @@ fn discover_repository_local_sweep_roots(
     for child in
         bounded_workspace_sweep_group_entries(workspace, MAX_WORKSPACE_SWEEP_CHILDREN, "workspace")?
     {
-        if !child.plain_directory || matches!(child.name.to_str(), Some(".mars" | ".worktrees")) {
+        if !child.plain_directory
+            || matches!(child.name.to_str(), Some(".mars" | ".maco" | ".worktrees"))
+        {
             continue;
         }
         let repository = workspace.join(&child.name);
@@ -1498,7 +1522,7 @@ fn resolve_sweep_repository_from_workspace(
         .map(sanitize_path_segment)
         .as_deref()
         == Some(group)
-        && group_root == workspace.join(".mars").join("worktrees").join(group)
+        && is_workspace_managed_sweep_group(group_root, workspace, group)
     {
         match fs::symlink_metadata(workspace.join(".git")) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
@@ -1516,7 +1540,7 @@ fn resolve_sweep_repository_from_workspace(
         }
     }
     for child_name in child_names {
-        if child_name == OsStr::new(".mars") {
+        if matches!(child_name.to_str(), Some(".mars" | ".maco")) {
             continue;
         }
         let candidate_group = match child_name.to_str() {
@@ -1714,14 +1738,13 @@ fn validate_primary_sweep_association(
             anyhow::Error::new(error).context("failed to resolve workspace worktree group"),
         )
     })?;
-    let project_managed_root = canonical_primary.join(".mars").join("worktrees").join(
-        canonical_primary
-            .file_name()
-            .and_then(OsStr::to_str)
-            .map(sanitize_path_segment)
-            .unwrap_or_else(|| "repository".to_string()),
-    );
-    let is_project_managed_root = canonical_group_root == project_managed_root;
+    let primary_group = canonical_primary
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map(sanitize_path_segment)
+        .unwrap_or_else(|| "repository".to_string());
+    let is_project_managed_root =
+        is_workspace_managed_sweep_group(&canonical_group_root, &canonical_primary, &primary_group);
     let primary_is_in_scope = match root_kind {
         WorktreeSweepRootKind::WorkspaceManaged => {
             canonical_primary.parent() == Some(workspace)
@@ -1738,8 +1761,16 @@ fn validate_primary_sweep_association(
                 .to_string(),
         });
     }
+    let retained_workspace_root = workspace
+        .join(".maco")
+        .join("worktrees")
+        .join(&primary_group);
+    if root_kind == WorktreeSweepRootKind::WorkspaceManaged
+        && (is_project_managed_root || canonical_group_root == retained_workspace_root)
+    {
+        return Ok((canonical_common, canonical_primary));
+    }
     let expected_group_root = match root_kind {
-        WorktreeSweepRootKind::WorkspaceManaged if is_project_managed_root => project_managed_root,
         WorktreeSweepRootKind::WorkspaceManaged => legacy_workspace_worktree_root(primary),
         WorktreeSweepRootKind::RepositoryLocal => canonical_primary.join(".worktrees"),
     };

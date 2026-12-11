@@ -918,34 +918,25 @@ impl AgentRegistry {
             context,
             state_dir,
         };
-        registry.verify_context()?;
-        match std::fs::symlink_metadata(&registry.state_dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error).context("cannot inspect existing agent registry"),
-            Ok(_) => {}
-        }
-        let root = SafeRoot::open_existing(&registry.state_dir)?;
-        if registry.context.is_some() {
-            crate::repository_state::validate_control_mount(&root)?;
-        }
-        if !root.direct_child_exists(REGISTRY_FILE)? {
-            registry.verify_context()?;
-            return Ok(Vec::new());
-        }
-        let lock = BoundStateLock::try_acquire_existing_exclusive(&root, REGISTRY_LOCK)?;
-        let state = read_state(&root, &registry.repo, registry.shared_common())?;
+        let primary = registry.open_existing_root(&registry.state_dir)?;
+        let retained = registry.open_retained_root()?;
         let mut live = Vec::new();
-        for process in state.processes {
-            if matches!(
-                process_state(process.pid, &process.process_start_time)?,
-                ProcessIdentityState::Live
-            ) && filter
-                .run_id
-                .as_ref()
-                .is_none_or(|run_id| run_id == &process.run_id)
-            {
-                live.push(process);
-            }
+        for root in [primary.as_ref(), retained.as_ref()] {
+            registry.read_existing_records(root, |records| {
+                for process in records {
+                    if matches!(
+                        process_state(process.pid, &process.process_start_time)?,
+                        ProcessIdentityState::Live
+                    ) && filter
+                        .run_id
+                        .as_ref()
+                        .is_none_or(|run_id| run_id == &process.run_id)
+                    {
+                        live.push(process);
+                    }
+                }
+                Ok(())
+            })?;
         }
         live.sort_by_key(|process| {
             (
@@ -954,8 +945,6 @@ impl AgentRegistry {
                 process.process_start_time.clone(),
             )
         });
-        lock.verify(&root)?;
-        registry.verify_context()?;
         Ok(live)
     }
 
@@ -1016,6 +1005,64 @@ impl AgentRegistry {
         }
         self.verify_context()?;
         Ok(root)
+    }
+
+    fn open_existing_root(&self, path: &Path) -> Result<Option<SafeRoot>> {
+        self.verify_context()?;
+        // Preserve the external-state existence check and allow an absent
+        // registry on platforms without SafeRoot support.
+        let precheck_path = self.context.is_some() || cfg!(not(unix));
+        if precheck_path {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).context("cannot inspect existing agent registry"),
+                Ok(_) => {}
+            }
+        }
+        let root = match SafeRoot::open_existing(path) {
+            Ok(root) => root,
+            Err(error)
+                if !precheck_path
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error).context("cannot open existing agent registry"),
+        };
+        if self.context.is_some() {
+            crate::repository_state::validate_control_mount(&root)?;
+        }
+        self.verify_context()?;
+        Ok(Some(root))
+    }
+
+    fn open_retained_root(&self) -> Result<Option<SafeRoot>> {
+        if self.context.is_some() {
+            return Ok(None);
+        }
+        self.open_existing_root(&self.repo.join(".maco/agents"))
+    }
+
+    fn read_existing_records<T>(
+        &self,
+        root: Option<&SafeRoot>,
+        read: impl FnOnce(Vec<AgentProcessRecord>) -> Result<T>,
+    ) -> Result<T> {
+        self.verify_context()?;
+        if let Some(root) = root {
+            if root.direct_child_exists(REGISTRY_FILE)? {
+                let lock = BoundStateLock::try_acquire_existing_exclusive(root, REGISTRY_LOCK)?;
+                let state = read_state(root, &self.repo, self.shared_common())?;
+                let result = read(state.processes)?;
+                lock.verify(root)?;
+                self.verify_context()?;
+                return Ok(result);
+            }
+        }
+        self.verify_context()?;
+        read(Vec::new())
     }
 
     pub fn register(
@@ -1155,14 +1202,18 @@ impl AgentRegistry {
     /// Uncertain liveness refuses just as a live coordinator does; never prune.
     #[cfg(target_os = "linux")]
     pub(crate) fn refuse_live_supervise_catalog_refresh(&self) -> Result<()> {
-        for inspection in self.inspect()? {
-            if matches!(inspection.process.role.as_str(), "supervise" | "autopilot")
-                && inspection.identity != AgentIdentityLiveness::Stale
-            {
+        let refuse_coordinators = |records: Vec<AgentProcessRecord>| {
+            if records.iter().any(|process| {
+                matches!(process.role.as_str(), "supervise" | "autopilot")
+                    && live_or_uncertain(process)
+            }) {
                 bail!("catalog refresh refuses a live or uncertain supervise run");
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        refuse_coordinators(self.snapshot_records()?)?;
+        let retained = self.open_retained_root()?;
+        self.read_existing_records(retained.as_ref(), refuse_coordinators)
     }
 
     /// Keep native steering authorization and its transport write inside the
@@ -1240,41 +1291,96 @@ impl AgentRegistry {
 
     pub fn stop_selector(&self, selector: &str, wait: Duration) -> Result<AgentStopReport> {
         validate_text_field("agent selector", selector, MAX_IDENTIFIER_BYTES)?;
-        let matches = self
-            .snapshot_records()?
-            .into_iter()
-            .filter(|process| {
+        self.stop_matching(
+            |process| {
                 process.pid.to_string() == selector
                     || process.run_id == selector
                     || process.task_id == selector
-            })
-            .collect::<Vec<_>>();
-        if matches.is_empty() {
-            bail!("no registered MARS agent matches selector '{selector}'");
-        }
-        let competing = competing_stop_records(&matches);
-        if competing.len() > 1 {
-            let details = competing
-                .iter()
-                .map(|process| process.summary())
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!(
-                "agent selector '{selector}' is ambiguous; {} matches: {details}",
-                competing.len()
-            );
-        }
-        self.stop_records(matches, wait)
+            },
+            Some(selector),
+            wait,
+        )
     }
 
     pub fn stop_run(&self, run_id: &str, wait: Duration) -> Result<AgentStopReport> {
         validate_text_field("run id", run_id, MAX_IDENTIFIER_BYTES)?;
-        let matches = self
-            .snapshot_records()?
-            .into_iter()
-            .filter(|process| process.run_id == run_id)
+        self.stop_matching(|process| process.run_id == run_id, None, wait)
+    }
+
+    fn stop_matching(
+        &self,
+        matches: impl Fn(&AgentProcessRecord) -> bool,
+        selector: Option<&str>,
+        wait: Duration,
+    ) -> Result<AgentStopReport> {
+        let primary_records = self.snapshot_records()?;
+        let retained_root = self.open_retained_root()?;
+        let retained_records = self.read_existing_records(retained_root.as_ref(), Ok)?;
+
+        // A live or uncertain incarnation in both stores has ambiguous
+        // provenance even if only one record's metadata matches the request.
+        let retained_by_identity: std::collections::BTreeMap<_, _> = retained_records
+            .iter()
+            .map(|process| ((process.pid, process.process_start_time.as_str()), process))
             .collect();
-        self.stop_records(matches, wait)
+        for primary in &primary_records {
+            if let Some(retained) =
+                retained_by_identity.get(&(primary.pid, primary.process_start_time.as_str()))
+            {
+                if (matches(primary) || matches(retained)) && live_or_uncertain(primary) {
+                    bail!(
+                        "agent stop is ambiguous; PID {} has the same incarnation in both registries",
+                        primary.pid
+                    );
+                }
+            }
+        }
+
+        let primary: Vec<_> = primary_records.into_iter().filter(&matches).collect();
+        let retained: Vec<_> = retained_records.into_iter().filter(matches).collect();
+        if let Some(selector) = selector {
+            if primary.is_empty() && retained.is_empty() {
+                bail!("no registered MARS agent matches selector '{selector}'");
+            }
+            let competing = competing_stop_records(primary.iter().chain(&retained));
+            if competing.len() > 1 {
+                let details = competing
+                    .iter()
+                    .map(|process| process.summary())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "agent selector '{selector}' is ambiguous; {} matches: {details}",
+                    competing.len()
+                );
+            }
+        }
+
+        let mut report = self.stop_records(primary, wait)?;
+        if let Some(root) = retained_root {
+            let retained_report = self.stop_records_with_operations(
+                retained,
+                wait,
+                |process, wait| {
+                    root.verify()?;
+                    terminate_process(process, wait)
+                },
+                |process| {
+                    let lock =
+                        BoundStateLock::try_acquire_existing_exclusive(&root, REGISTRY_LOCK)?;
+                    if !root.direct_child_exists(REGISTRY_FILE)? {
+                        return lock.verify(&root);
+                    }
+                    self.update_locked_state(&root, &lock, |state| {
+                        forget_identity(state, process.pid, &process.process_start_time);
+                        Ok(())
+                    })
+                },
+            )?;
+            report.stopped.extend(retained_report.stopped);
+            report.failures.extend(retained_report.failures);
+        }
+        Ok(report)
     }
 
     pub(crate) fn stop_assignment(
@@ -1293,7 +1399,7 @@ impl AgentRegistry {
         if matches.is_empty() {
             return Ok(AgentStopReport::default());
         }
-        let competing = competing_stop_records(&matches);
+        let competing = competing_stop_records(matches.iter());
         if competing.len() > 1 {
             let details = competing
                 .iter()
@@ -1362,9 +1468,7 @@ impl AgentRegistry {
 
     fn remove_identity(&self, pid: u32, start_time: &str) -> Result<()> {
         self.update_state(|state| {
-            state.processes.retain(|process| {
-                !(process.pid == pid && process.process_start_time == start_time)
-            });
+            forget_identity(state, pid, start_time);
             Ok(())
         })
     }
@@ -1372,26 +1476,35 @@ impl AgentRegistry {
     fn update_state(&self, operation: impl FnOnce(&mut RegistryState) -> Result<()>) -> Result<()> {
         let root = self.open_root()?;
         let lock = BoundStateLock::acquire(&root, REGISTRY_LOCK)?;
-        AtomicStateWriter::scavenge_direct_temps(&root, REGISTRY_FILE)?;
+        self.update_locked_state(&root, &lock, operation)
+    }
+
+    fn update_locked_state(
+        &self,
+        root: &SafeRoot,
+        lock: &BoundStateLock,
+        operation: impl FnOnce(&mut RegistryState) -> Result<()>,
+    ) -> Result<()> {
+        AtomicStateWriter::scavenge_direct_temps(root, REGISTRY_FILE)?;
         let registry_existed = root.direct_child_exists(REGISTRY_FILE)?;
-        let before = read_state(&root, &self.repo, self.shared_common())?;
+        let before = read_state(root, &self.repo, self.shared_common())?;
         let mut state = before.clone();
         operation(&mut state)?;
         state.validate(&self.repo, self.shared_common())?;
         if registry_existed && state == before {
-            lock.verify(&root)?;
+            lock.verify(root)?;
             self.verify_context()?;
             return Ok(());
         }
         let mut contents =
             serde_json::to_vec_pretty(&state).context("failed to serialize agent registry")?;
         contents.push(b'\n');
-        AtomicStateWriter::write_direct_fenced(&root, REGISTRY_FILE, &contents, || {
-            lock.verify(&root)?;
+        AtomicStateWriter::write_direct_fenced(root, REGISTRY_FILE, &contents, || {
+            lock.verify(root)?;
             self.verify_context()
         })
         .context("failed to commit agent registry")?;
-        lock.verify(&root)?;
+        lock.verify(root)?;
         self.verify_context()
     }
 
@@ -1452,16 +1565,25 @@ fn refuse_legacy_process_registries(repository: &git2::Repository) -> Result<()>
     Ok(())
 }
 
-fn competing_stop_records(records: &[AgentProcessRecord]) -> Vec<&AgentProcessRecord> {
+fn forget_identity(state: &mut RegistryState, pid: u32, start_time: &str) {
+    state
+        .processes
+        .retain(|process| !(process.pid == pid && process.process_start_time == start_time));
+}
+
+fn competing_stop_records<'a>(
+    records: impl Iterator<Item = &'a AgentProcessRecord>,
+) -> Vec<&'a AgentProcessRecord> {
     records
-        .iter()
-        .filter(|process| {
-            !matches!(
-                process_state(process.pid, &process.process_start_time),
-                Ok(ProcessIdentityState::Gone | ProcessIdentityState::Reused)
-            )
-        })
+        .filter(|process| live_or_uncertain(process))
         .collect()
+}
+
+fn live_or_uncertain(process: &AgentProcessRecord) -> bool {
+    !matches!(
+        process_state(process.pid, &process.process_start_time),
+        Ok(ProcessIdentityState::Gone | ProcessIdentityState::Reused)
+    )
 }
 
 fn read_state(root: &SafeRoot, repo: &Path, shared_common: Option<&Path>) -> Result<RegistryState> {
@@ -1990,6 +2112,18 @@ mod tests {
         AgentLaunchMetadata::new(registry.repo(), "worker", run_id, task_id)
     }
 
+    #[cfg(target_os = "linux")]
+    fn retain_registry_fixture(registry: &AgentRegistry) -> Result<PathBuf> {
+        let primary = registry.registry_path();
+        let retained = registry.repo().join(".maco/agents");
+        std::fs::create_dir(retained.parent().context("retained registry parent")?)?;
+        std::fs::rename(
+            primary.parent().context("primary registry directory")?,
+            &retained,
+        )?;
+        Ok(retained.join(REGISTRY_FILE))
+    }
+
     #[test]
     fn registry_round_trip_preserves_process_record() -> Result<()> {
         let (_temp, registry) = registry()?;
@@ -2158,6 +2292,79 @@ mod tests {
         registry.replace_records(vec![uncertain])?;
         assert!(registry.refuse_live_supervise_catalog_refresh().is_err());
         assert_eq!(registry.snapshot_all()?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_refresh_checks_retained_coordinators_without_pruning() -> Result<()> {
+        let (_temp, registry) = registry()?;
+        let mut child = SleepChild::spawn()?;
+        let live = registry.register(
+            &AgentLaunchMetadata::new(registry.repo(), "autopilot", "retained", "coordinator")?,
+            child.pid(),
+            vec!["sleep".into(), "60".into()],
+        )?;
+        let path = retain_registry_fixture(&registry)?;
+        let before = std::fs::read(&path)?;
+        let error = registry
+            .refuse_live_supervise_catalog_refresh()
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("live or uncertain supervise run"));
+        child.0.kill()?;
+        child.0.wait()?;
+        registry.refuse_live_supervise_catalog_refresh()?;
+        assert_eq!(std::fs::read(&path)?, before);
+
+        let mut uncertain = live;
+        uncertain.process_start_time = "legacy-incarnation".into();
+        let before = serde_json::to_vec(&RegistryState {
+            processes: vec![uncertain],
+            ..RegistryState::default()
+        })?;
+        std::fs::write(&path, &before)?;
+        let error = registry
+            .refuse_live_supervise_catalog_refresh()
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("live or uncertain supervise run"));
+        assert_eq!(std::fs::read(&path)?, before);
+        assert!(!registry.registry_path().exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_refuses_cross_registry_identity_even_if_only_one_record_matches() -> Result<()> {
+        let (_temp, registry) = registry()?;
+        let child = SleepChild::spawn()?;
+        let retained_record = registry.register(
+            &metadata(&registry, "retained-run", "retained-task")?,
+            child.pid(),
+            vec!["sleep".into(), "60".into()],
+        )?;
+        let retained = retain_registry_fixture(&registry)?;
+        let mut primary_record = retained_record;
+        primary_record.run_id = "primary-run".into();
+        primary_record.task_id = "primary-task".into();
+        registry.replace_records(vec![primary_record.clone()])?;
+        let retained_before = std::fs::read(&retained)?;
+        let wait = Duration::from_millis(50);
+
+        let single = registry.stop_selector("retained-task", wait).unwrap_err();
+        let all = registry.stop_run("retained-run", wait).unwrap_err();
+        for error in [single, all] {
+            assert!(error.to_string().contains("ambiguous"));
+        }
+        assert_eq!(
+            process_state(primary_record.pid, &primary_record.process_start_time)?,
+            ProcessIdentityState::Live
+        );
+        assert_eq!(registry.snapshot_all()?, vec![primary_record]);
+        assert_eq!(std::fs::read(retained)?, retained_before);
         Ok(())
     }
 

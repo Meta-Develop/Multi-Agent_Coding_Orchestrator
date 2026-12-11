@@ -62,7 +62,9 @@ const VALID_STATUSES: &[&str] = &["active", "blocked", "ready-for-review", "hand
 #[cfg(target_os = "linux")]
 const CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".mars-live-old-v1.";
 #[cfg(target_os = "linux")]
-const CLAIM_FALLBACK_RESIDUE_SUFFIX: &str = ".txn";
+const LEGACY_CLAIM_FALLBACK_RESIDUE_PREFIX: &str = ".maco-live-old-v1.";
+#[cfg(target_os = "linux")]
+const CLAIM_TRANSACTION_SUFFIX: &str = ".txn";
 
 #[cfg(target_os = "linux")]
 static CLAIM_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -1399,7 +1401,7 @@ impl ClaimFallbackTransaction {
         let new_checksum = compact_claim_checksum(&staged.generation.bytes);
         let other_board_checksum = claim_board_other_checksum(initial_board, file_name);
         let name = OsString::from(format!(
-            "{CLAIM_FALLBACK_RESIDUE_PREFIX}{target_checksum}.{old_checksum}.{new_checksum}.{other_board_checksum}.{:016x}.{:016x}.{:016x}.{:016x}{CLAIM_FALLBACK_RESIDUE_SUFFIX}",
+            "{CLAIM_FALLBACK_RESIDUE_PREFIX}{target_checksum}.{old_checksum}.{new_checksum}.{other_board_checksum}.{:016x}.{:016x}.{:016x}.{:016x}{CLAIM_TRANSACTION_SUFFIX}",
             initial_target.identity.device,
             initial_target.identity.file,
             staged.generation.identity.device,
@@ -1420,12 +1422,11 @@ impl ClaimFallbackTransaction {
     }
 
     fn parse(name: &OsStr) -> Result<Option<Self>> {
-        let Some(text) = name.to_str() else {
-            return Ok(None);
-        };
-        let Some(body) = text
-            .strip_prefix(CLAIM_FALLBACK_RESIDUE_PREFIX)
-            .and_then(|value| value.strip_suffix(CLAIM_FALLBACK_RESIDUE_SUFFIX))
+        let Some(body) = claim_transaction_body(
+            name,
+            CLAIM_FALLBACK_RESIDUE_PREFIX,
+            LEGACY_CLAIM_FALLBACK_RESIDUE_PREFIX,
+        )?
         else {
             return Ok(None);
         };
@@ -1486,6 +1487,23 @@ impl ClaimFallbackTransaction {
         }
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn claim_transaction_body<'a>(
+    name: &'a OsStr,
+    current_prefix: &str,
+    legacy_prefix: &str,
+) -> Result<Option<&'a str>> {
+    let name = name.as_bytes();
+    name.strip_prefix(current_prefix.as_bytes())
+        .or_else(|| name.strip_prefix(legacy_prefix.as_bytes()))
+        .map(|body| {
+            std::str::from_utf8(body)?
+                .strip_suffix(CLAIM_TRANSACTION_SUFFIX)
+                .context("invalid claim transaction suffix")
+        })
+        .transpose()
 }
 
 #[cfg(target_os = "linux")]
@@ -2055,29 +2073,22 @@ fn recover_claim_fallback_transactions(root: &SafeRoot, lock: &KernelStateLock) 
         root,
         MAX_CLAIM_ENTRIES.saturating_add(MAX_CLAIM_RESIDUE_ENTRIES),
     )?;
-    let mut transactions = Vec::new();
+    let mut transaction = None;
     for name in &names {
-        let Some(text) = name.to_str() else {
+        let Some(parsed) = ClaimFallbackTransaction::parse(name)
+            .context("claim fallback transaction residue is malformed")?
+        else {
             continue;
         };
-        if !text.starts_with(CLAIM_FALLBACK_RESIDUE_PREFIX) {
-            continue;
+        if transaction.replace(parsed).is_some() {
+            bail!(
+                "claim board contains duplicate or ambiguous fallback transaction residue; manual inspection is required"
+            );
         }
-        let transaction = ClaimFallbackTransaction::parse(name)?
-            .context("claim fallback transaction residue is malformed")?;
-        transactions.push(transaction);
     }
-    if transactions.is_empty() {
+    let Some(transaction) = transaction else {
         return Ok(());
-    }
-    if transactions.len() != 1 {
-        bail!(
-            "claim board contains duplicate or ambiguous fallback transaction residue; manual inspection is required"
-        );
-    }
-    let transaction = transactions
-        .pop()
-        .context("claim fallback transaction residue disappeared from recovery inventory")?;
+    };
     verify_claim_board_lock(root, lock)
         .map_err(|_| anyhow::anyhow!("claim board lock binding changed during recovery"))?;
     root.verify()

@@ -2735,16 +2735,28 @@ fn run_inbox_with_bound_policy_and_resolver(
 
 pub fn inbox_status(repo: impl AsRef<Path>, run_id: RunId) -> Result<InboxStatusReport> {
     let repo = discover_repo_root(repo.as_ref())?;
-    let (artifacts, final_report) = match inbox_artifact_run_state(&repo, &run_id)? {
-        ArtifactRunState::Missing => (empty_artifact_status(), None),
-        ArtifactRunState::Active(run_dir) => (unfinalized_artifact_status(&run_dir)?, None),
+    let (run_dir, artifacts, final_report) = match inbox_artifact_run_state(&repo, &run_id)? {
+        ArtifactRunState::Missing => (
+            public_run_dir().join(run_id.as_str()),
+            empty_artifact_status(),
+            None,
+        ),
+        ArtifactRunState::Active(run) => (
+            run.path().strip_prefix(&repo)?.to_path_buf(),
+            unfinalized_artifact_status(&run)?,
+            None,
+        ),
         ArtifactRunState::Finalized(reader) => {
             let final_report = Some(read_artifact_json(&reader, "final-report.json")?);
-            (artifact_status(&reader), final_report)
+            (
+                reader.run_path().strip_prefix(&repo)?.to_path_buf(),
+                artifact_status(&reader),
+                final_report,
+            )
         }
     };
     Ok(InboxStatusReport {
-        run_dir: public_run_dir().join(run_id.as_str()),
+        run_dir,
         run_id,
         artifacts,
         final_report,

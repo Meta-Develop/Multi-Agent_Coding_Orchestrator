@@ -26,6 +26,8 @@ use crate::{
 use crate::safe_state::identity_for_path;
 #[cfg(target_os = "linux")]
 use crate::safe_state::remove_direct_child_tree;
+#[cfg(windows)]
+use crate::safe_state::DirectoryBindingGuard;
 
 #[cfg(test)]
 use self::state_auth::authentication_key_file_name;
@@ -1844,6 +1846,10 @@ impl ArtifactRunReader {
         &self.finalization
     }
 
+    pub(crate) fn run_path(&self) -> &Path {
+        self.run.path()
+    }
+
     pub(crate) fn verify_run_directory(&self, expected: &SafeRoot) -> Result<()> {
         expected.verify()?;
         self.run.verify()?;
@@ -1970,6 +1976,213 @@ pub(crate) fn resolve_existing_run(
     Ok(Some(run))
 }
 
+/// A status lookup may inspect an unfinalized directory without granting it
+/// the owner-private authority required by the authenticated reader.
+pub(crate) struct ArtifactStatusRun {
+    #[cfg(not(windows))]
+    repository: ArtifactRepository,
+    family: RunArtifactFamily,
+    run_id: RunId,
+    #[cfg(not(windows))]
+    root: SafeRoot,
+    #[cfg(not(windows))]
+    run: SafeRoot,
+    #[cfg(windows)]
+    worktree: DirectoryBindingGuard,
+    #[cfg(windows)]
+    directories: Vec<DirectoryBindingGuard>,
+}
+
+impl ArtifactStatusRun {
+    #[cfg(not(windows))]
+    pub(crate) fn resolve(
+        repo: &Path,
+        family: RunArtifactFamily,
+        run_id: &RunId,
+    ) -> Result<Option<Self>> {
+        let repository = discover_artifact_repository(repo)?;
+        let Some(root) = find_artifact_run_root(&repository, family, run_id)? else {
+            return Ok(None);
+        };
+        let run = open_marker_scan_run(&root, OsStr::new(run_id.as_str()))?;
+        Ok(Some(Self {
+            repository,
+            family,
+            run_id: run_id.clone(),
+            root,
+            run,
+        }))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn resolve(
+        repo: &Path,
+        family: RunArtifactFamily,
+        run_id: &RunId,
+    ) -> Result<Option<Self>> {
+        if RunId::new(run_id.as_str())? != *run_id {
+            bail!("invalid artifact run id");
+        }
+        let repo = crate::git_repository::discover(repo)?;
+        let worktree = DirectoryBindingGuard::bind(
+            repo.workdir()
+                .context("repository command requires a non-bare repository")?,
+        )?;
+        let Some(directories) = windows_status_directories(&worktree, family, run_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            family,
+            run_id: run_id.clone(),
+            worktree,
+            directories,
+        }))
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn path(&self) -> &Path {
+        self.run.path()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn path(&self) -> &Path {
+        self.directories
+            .last()
+            .expect("status coordinate includes the run directory")
+            .path()
+    }
+
+    pub(crate) fn open_finalized(&self) -> Result<Option<ArtifactRunReader>> {
+        let result = (|| -> Result<Option<ArtifactRunReader>> {
+            if !self.has_finalization_evidence()? {
+                return Ok(None);
+            }
+            #[cfg(windows)]
+            bail!(
+                "authenticated artifact finalization requires handle-relative filesystem support"
+            );
+            #[cfg(not(windows))]
+            {
+                let reader =
+                    ArtifactRunReader::open(&self.repository.worktree, self.family, &self.run_id)?;
+                reader.verify_run_directory(&self.run)?;
+                Ok(Some(reader))
+            }
+        })();
+        result.with_context(|| {
+            format!(
+                "{} run '{}' has corrupt or unverifiable finalized artifacts",
+                self.family.label(),
+                self.run_id.as_str()
+            )
+        })
+    }
+
+    pub(crate) fn verify_unfinalized(&self) -> Result<()> {
+        if self.has_finalization_evidence()? {
+            bail!("artifact run finalized while active status was being inspected; retry status");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn has_finalization_evidence(&self) -> Result<bool> {
+        verify_artifact_run_coordinate(&self.repository, self.family, &self.run_id, &self.root)?;
+        let authoritative = artifact_marker_exists(
+            &self.repository,
+            self.family,
+            self.run_id.as_str(),
+            &self.run,
+        )?;
+        // A payload marker alone in external mode is evidence that requires
+        // refusal. Only the authenticated reader may decide marker authority.
+        let found = authoritative || finalization_marker_name(&self.run)?.is_some();
+        self.run.verify()?;
+        Ok(found)
+    }
+
+    #[cfg(windows)]
+    fn has_finalization_evidence(&self) -> Result<bool> {
+        // The default-selection reader refuses external configuration on
+        // Windows. Payload entries are only evidence for refusing this lookup.
+        let _ = crate::machine_global::default_repository_state_selection()?;
+        let observed = windows_status_directories(&self.worktree, self.family, &self.run_id)?
+            .context("artifact run coordinate disappeared")?;
+        if !observed
+            .iter()
+            .map(|directory| (directory.path(), directory.identity()))
+            .eq(self
+                .directories
+                .iter()
+                .map(|directory| (directory.path(), directory.identity())))
+        {
+            bail!("artifact run coordinate changed");
+        }
+        let marker = select_finalization_marker(
+            windows_status_entry_exists(&self.path().join(FINALIZATION_MARKER))?,
+            windows_status_entry_exists(&self.path().join(RETAINED_FINALIZATION_MARKER))?,
+        )?;
+        self.worktree.verify()?;
+        for directory in &self.directories {
+            directory.verify()?;
+        }
+        Ok(marker.is_some())
+    }
+}
+
+#[cfg(windows)]
+fn windows_status_directories(
+    worktree: &DirectoryBindingGuard,
+    family: RunArtifactFamily,
+    run_id: &RunId,
+) -> Result<Option<Vec<DirectoryBindingGuard>>> {
+    worktree.verify()?;
+    let current = family.run_root();
+    let retained = Path::new(".maco").join(current.strip_prefix(".mars")?);
+    let mut selected = None;
+    for root in [current, retained] {
+        let relative = root.join(run_id.as_str());
+        let mut path = worktree.path().to_path_buf();
+        let mut directories = Vec::new();
+        for component in relative.components() {
+            path.push(component.as_os_str());
+            if !windows_status_entry_exists(&path)? {
+                break;
+            }
+            // Bind each direct ancestor before looking below it. This rejects
+            // junctions, symlinks and other Windows reparse points.
+            let directory = DirectoryBindingGuard::bind(&path)?;
+            if directory.identity().device != worktree.identity().device {
+                bail!("artifact status directory crosses a filesystem boundary");
+            }
+            directories.push(directory);
+        }
+        for directory in &directories {
+            directory.verify()?;
+        }
+        if directories.len() == relative.components().count()
+            && selected.replace(directories).is_some()
+        {
+            bail!(
+                "artifact run id '{}' has competing payload coordinates",
+                run_id.as_str()
+            );
+        }
+    }
+    worktree.verify()?;
+    Ok(selected)
+}
+
+#[cfg(windows)]
+fn windows_status_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to inspect artifact status entry {}", path.display())),
+    }
+}
+
 /// Existing-only marker selection shared by run/status/collect. External mode
 /// never consults a payload marker or initializes an absent control namespace.
 pub(crate) fn finalization_marker_present(
@@ -2057,7 +2270,7 @@ pub fn generate_run_id(repo: &Path, family: RunArtifactFamily) -> Result<RunId> 
             process::id(),
             suffix
         ))?;
-        let exists = select_artifact_run_root(&roots, &candidate)?.is_some();
+        let exists = select_artifact_run_root(&roots, candidate.as_str())?.is_some();
         if !exists
             && open_artifact_control(&repository, family, candidate.as_str(), false)?.is_none()
         {
@@ -2165,13 +2378,7 @@ fn prune_artifacts_at<F: Copy>(
 ) -> Result<RunArtifactPruneReport<F>> {
     let repository = discover_artifact_repository(repo)?;
     artifact_context(&repository, !dry_run)?;
-    let roots = if family.authenticated().is_some() {
-        artifact_payload_roots(&repository, family)?
-    } else {
-        open_optional_retention_root(&repository, family)?
-            .into_iter()
-            .collect()
-    };
+    let roots = artifact_payload_roots(&repository, family)?;
     // Dry-run is strictly read-only, including coordination metadata. Apply
     // creates/acquires the family lock before taking its inventory.
     let control_family = control_family_root(&repository, family, !dry_run && !roots.is_empty())?;
@@ -2213,8 +2420,10 @@ fn prune_artifacts_at<F: Copy>(
     };
     verify_locks()?;
     let result = (|| -> Result<RunArtifactPruneReport<F>> {
-        if family.authenticated().is_some() && roots.len() > 1 {
-            artifact_run_ids_by_root(&roots)?;
+        if roots.len() > 1 {
+            if family.authenticated().is_some() {
+                artifact_run_ids_by_root(&roots)?;
+            }
             if let Some(control) = &control_family {
                 if let Some(intent) = read_retention_intent(control)? {
                     for root in &roots {
@@ -2259,6 +2468,17 @@ fn prune_artifacts_at<F: Copy>(
                     .into_iter()
                     .map(|item| (root_index, item)),
             );
+        }
+        if family.authenticated().is_none() && roots.len() > 1 {
+            let mut seen_ids = BTreeSet::new();
+            for (_, item) in &items {
+                if !seen_ids.insert(item.run_id.as_str()) {
+                    bail!(
+                        "artifact id '{}' has competing payload coordinates",
+                        item.run_id
+                    );
+                }
+            }
         }
         items.sort_by(|(_, left), (_, right)| retention_item_order(left, right));
         let scanned_bytes = items.iter().try_fold(0u64, |total, (_, item)| {
@@ -2815,13 +3035,6 @@ struct RetentionInventory {
     unsafe_reason: Option<String>,
 }
 
-fn open_optional_retention_root(
-    repository: &ArtifactRepository,
-    family: ArtifactRetentionFamily,
-) -> Result<Option<SafeRoot>> {
-    open_optional_artifact_payload_root(repository.worktree.join(family.run_root()))
-}
-
 fn artifact_payload_roots(
     repository: &ArtifactRepository,
     family: ArtifactRetentionFamily,
@@ -2878,7 +3091,7 @@ fn retention_items(
     if let Some(authenticated) = family.authenticated() {
         authenticated_retention_items(repository, root, authenticated)
     } else {
-        external_retention_items(root, family)
+        external_retention_items(repository, root, family)
     }
 }
 
@@ -2931,10 +3144,12 @@ fn authenticated_retention_items(
 }
 
 fn external_retention_items(
+    repository: &ArtifactRepository,
     root: &SafeRoot,
     family: ArtifactRetentionFamily,
 ) -> Result<Vec<RetentionItem>> {
     root.verify()?;
+    let relative_root = root.path().strip_prefix(&repository.worktree)?;
     let mut items = Vec::new();
     let mut entry_count = 0usize;
     for entry in fs::read_dir(root.path())
@@ -2973,7 +3188,7 @@ fn external_retention_items(
         let item_root = SafeRoot::open_existing(binding.path())?;
         let inventory = retention_inventory(&item_root)?;
         items.push(RetentionItem {
-            run_dir: family.run_root().join(&run_id),
+            run_dir: relative_root.join(&run_id),
             run_id,
             absolute_path: binding.path().to_path_buf(),
             identity: binding.identity().clone(),
@@ -3151,6 +3366,8 @@ fn delete_retention_item(deletion: ArtifactRetentionDeletion<'_>) -> Result<()> 
     root_lock.verify(family_lock_root)?;
     if let Some(family) = family.authenticated() {
         verify_artifact_run_coordinate(repository, family, &RunId::new(&item.run_id)?, root)?;
+    } else {
+        verify_payload_coordinate(repository, family, &item.run_id, root)?;
     }
     let quarantine = &open_or_create_named_quarantine(root, quarantine_directory)?;
     #[cfg(target_os = "linux")]
@@ -3881,10 +4098,14 @@ fn read_finalization_marker(
 }
 
 fn finalization_marker_name(run: &SafeRoot) -> Result<Option<&'static str>> {
-    match (
+    select_finalization_marker(
         run.direct_child_exists(FINALIZATION_MARKER)?,
         run.direct_child_exists(RETAINED_FINALIZATION_MARKER)?,
-    ) {
+    )
+}
+
+fn select_finalization_marker(current: bool, retained: bool) -> Result<Option<&'static str>> {
+    match (current, retained) {
         (true, true) => bail!("artifact run has ambiguous finalization marker names"),
         (true, false) => Ok(Some(FINALIZATION_MARKER)),
         (false, true) => Ok(Some(RETAINED_FINALIZATION_MARKER)),
@@ -4115,7 +4336,7 @@ fn open_optional_run_root(
     repository: &ArtifactRepository,
     family: RunArtifactFamily,
 ) -> Result<Option<SafeRoot>> {
-    open_optional_retention_root(repository, family.into())
+    open_optional_artifact_payload_root(repository.worktree.join(family.run_root()))
 }
 
 fn find_artifact_run_root(
@@ -4124,20 +4345,17 @@ fn find_artifact_run_root(
     run_id: &RunId,
 ) -> Result<Option<SafeRoot>> {
     let roots = artifact_payload_roots(repository, family.into())?;
-    Ok(select_artifact_run_root(&roots, run_id)?.cloned())
+    Ok(select_artifact_run_root(&roots, run_id.as_str())?.cloned())
 }
 
 fn select_artifact_run_root<'a>(
     roots: &'a [SafeRoot],
-    run_id: &RunId,
+    run_id: &str,
 ) -> Result<Option<&'a SafeRoot>> {
     let mut selected = None;
     for root in roots {
-        if root.direct_child_exists(run_id.as_str())? && selected.replace(root).is_some() {
-            bail!(
-                "artifact run id '{}' has competing payload coordinates",
-                run_id.as_str()
-            );
+        if root.direct_child_exists(run_id)? && selected.replace(root).is_some() {
+            bail!("artifact run id '{run_id}' has competing payload coordinates");
         }
     }
     Ok(selected)
@@ -4149,8 +4367,18 @@ fn verify_artifact_run_coordinate(
     run_id: &RunId,
     expected: &SafeRoot,
 ) -> Result<()> {
-    let selected = find_artifact_run_root(repository, family, run_id)?
-        .context("artifact run coordinate disappeared")?;
+    verify_payload_coordinate(repository, family.into(), run_id.as_str(), expected)
+}
+
+fn verify_payload_coordinate(
+    repository: &ArtifactRepository,
+    family: ArtifactRetentionFamily,
+    run_id: &str,
+    expected: &SafeRoot,
+) -> Result<()> {
+    let roots = artifact_payload_roots(repository, family)?;
+    let selected =
+        select_artifact_run_root(&roots, run_id)?.context("artifact run coordinate disappeared")?;
     if selected.path() != expected.path() || selected.identity() != expected.identity() {
         bail!("artifact run coordinate changed");
     }

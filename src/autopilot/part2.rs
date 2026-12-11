@@ -493,29 +493,21 @@ fn artifact_status(reader: &ArtifactRunReader) -> AutopilotArtifactStatus {
 
 enum ArtifactRunState {
     Missing,
-    Active(AutopilotArtifactStatus),
+    Active(AutopilotArtifactStatus, PathBuf),
     Finalized(Box<ArtifactRunReader>),
 }
 
 fn autopilot_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactRunState> {
-    let run_dir = repo
-        .join(".mars")
-        .join("autopilot")
-        .join("runs")
-        .join(run_id.as_str());
-    match fs::symlink_metadata(&run_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ArtifactRunState::Missing);
-        }
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("failed to inspect artifact directory {}", run_dir.display())
-            });
-        }
-        Ok(_) => {}
+    let Some(run) =
+        crate::artifacts::ArtifactStatusRun::resolve(repo, RunArtifactFamily::Autopilot, run_id)?
+    else {
+        return Ok(ArtifactRunState::Missing);
+    };
+    if let Some(reader) = run.open_finalized()? {
+        return Ok(ArtifactRunState::Finalized(Box::new(reader)));
     }
     let inventory = BoundedTreeWalker::walk_with(
-        &run_dir,
+        run.path(),
         BoundedTreeWalkLimits {
             max_depth: 2,
             max_entries: AUTOPILOT_ACTIVE_ARTIFACT_MAX_ENTRIES,
@@ -534,22 +526,19 @@ fn autopilot_artifact_run_state(repo: &Path, run_id: &RunId) -> Result<ArtifactR
         {
             bail!(
                 "artifact entry is not a safe direct file or directory: {}",
-                run_dir.join(&entry.relative_path).display()
+                run.path().join(&entry.relative_path).display()
             );
         }
     }
     let artifacts = artifact_status_from_inventory(&inventory)?;
-    if !known_regular_file_exists(&inventory, ARTIFACT_FINAL_MARKER)? {
-        return Ok(ArtifactRunState::Active(artifacts));
+    if known_regular_file_exists(&inventory, ARTIFACT_FINAL_MARKER)? {
+        bail!("artifact run finalized while active status was being inspected; retry status");
     }
-    let reader =
-        ArtifactRunReader::open(repo, RunArtifactFamily::Autopilot, run_id).with_context(|| {
-            format!(
-                "autopilot run '{}' has corrupt or unverifiable finalized artifacts",
-                run_id.as_str()
-            )
-        })?;
-    Ok(ArtifactRunState::Finalized(Box::new(reader)))
+    run.verify_unfinalized()?;
+    Ok(ArtifactRunState::Active(
+        artifacts,
+        run.path().to_path_buf(),
+    ))
 }
 
 fn known_regular_file_exists(entries: &[BoundedTreeEntry], name: &str) -> Result<bool> {

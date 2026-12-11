@@ -152,7 +152,7 @@ fn literal_instruction_routing_remains_available() -> Result<()> {
 fn status_and_collect_remain_read_only_for_legacy_artifacts() -> Result<()> {
     let temp = TempDir::new().context("tempdir")?;
     Repository::init(temp.path()).context("initialize repository")?;
-    let run_dir = temp.path().join(".mars/autopilot/runs/legacy-active");
+    let run_dir = temp.path().join(".maco/autopilot/runs/legacy-active");
     fs::create_dir_all(&run_dir).context("create legacy run artifacts")?;
     #[cfg(unix)]
     {
@@ -198,6 +198,7 @@ fn status_and_collect_remain_read_only_for_legacy_artifacts() -> Result<()> {
         output_stderr(&collect)
     );
     assert_eq!(fs::read_to_string(&plan_path)?, "{\"version\":1}\n");
+    assert!(!temp.path().join(".mars").exists());
     Ok(())
 }
 

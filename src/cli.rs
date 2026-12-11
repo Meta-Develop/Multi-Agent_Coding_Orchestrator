@@ -4773,7 +4773,7 @@ impl AgentsCommand {
 
 #[derive(Debug, Subcommand)]
 enum AgentsSubcommand {
-    /// List live registered MARS agent processes and garbage-collect stale records.
+    /// List live registered agent processes without pruning their registries.
     List(ListAgentsArgs),
     /// Stop one unambiguous process, or every process in one explicitly selected run.
     Stop(StopAgentsArgs),
@@ -4781,7 +4781,7 @@ enum AgentsSubcommand {
 
 #[derive(Debug, Args)]
 struct ListAgentsArgs {
-    /// Repository whose .mars/agents registry should be inspected.
+    /// Repository whose agent registries should be inspected.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Include only processes belonging to this run id.
@@ -4802,7 +4802,7 @@ struct StopAgentsArgs {
     /// Run id used with --all.
     #[arg(long)]
     run_id: Option<String>,
-    /// Repository whose .mars/agents registry should be inspected.
+    /// Repository whose agent registries should be inspected.
     #[arg(long, default_value = ".")]
     repo: PathBuf,
     /// Seconds to wait after SIGTERM before escalating to SIGKILL.

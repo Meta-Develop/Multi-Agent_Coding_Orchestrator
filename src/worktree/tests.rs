@@ -2510,6 +2510,57 @@ fn workspace_sweep_defaults_to_dry_run_and_requires_apply_for_removal() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn workspace_sweep_discovers_current_and_retained_managed_roots() {
+    skip_without_containment!();
+    let temp = TempDir::new().expect("tempdir");
+    let workspace = fs::canonicalize(temp.path()).expect("workspace");
+    let repo_path = workspace.join("repo+name");
+    WorktreeManager::init_repository(&repo_path, "main").expect("init repo");
+    let repo = crate::git_repository::open(&repo_path).expect("open repo");
+    commit_readme(&repo).expect("initial commit");
+    let manager = WorktreeManager::new(&repo_path);
+    let lanes = [
+        (&workspace, ".mars", "workspace-current"),
+        (&workspace, ".maco", "workspace-retained"),
+        (&repo_path, ".mars", "project-current"),
+        (&repo_path, ".maco", "project-retained"),
+    ]
+    .map(|(scope, metadata, name)| {
+        let root = scope.join(metadata).join("worktrees/repo_name");
+        let lane = create_gc_worktree(&manager, name, &root);
+        (root, lane)
+    });
+
+    for (scope, expected_lanes) in [(&workspace, &lanes[..]), (&repo_path, &lanes[2..])] {
+        assert_eq!(
+            workspace_sweep_repositories(scope).expect("admission repositories"),
+            vec![repo_path.clone()]
+        );
+        let report = sweep_workspace_worktrees(workspace_sweep_options(scope, false))
+            .expect("preview current and retained roots");
+        assert_eq!(report.worktree_root_discovered_count, expected_lanes.len());
+        assert_eq!(report.repository_inspected_count, expected_lanes.len());
+        assert_eq!(report.repository_failure_count, 0);
+        assert_eq!(report.considered_count, expected_lanes.len());
+        for (root, lane) in expected_lanes {
+            let entry = report
+                .repositories
+                .iter()
+                .find(|entry| &entry.worktree_root == root)
+                .expect("exact root in sweep report");
+            assert_eq!(entry.root_kind, WorktreeSweepRootKind::WorkspaceManaged);
+            assert_eq!(entry.repository.as_deref(), Some(repo_path.as_path()));
+            let gc = entry.gc_report.as_ref().expect("nested GC report");
+            assert_eq!(gc.entries.len(), 1);
+            assert_eq!(gc.entries[0].name, lane.name);
+            assert_eq!(gc.entries[0].status, WorktreeGcStatus::WouldRemove);
+            assert!(lane.path.exists());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn workspace_sweep_discovers_repository_local_worktree_root() {
     skip_without_containment!();
     let temp = TempDir::new().expect("tempdir");

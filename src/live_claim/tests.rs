@@ -181,6 +181,232 @@ fn linked_existing_claim_recovers_displacement_and_publication_interruptions() -
 
 #[cfg(target_os = "linux")]
 #[test]
+fn legacy_claim_link_intent_recovers_each_publication_phase() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (source_present, target_present) in [(true, false), (true, true), (false, true)] {
+        let temp = tempfile::tempdir()?;
+        let root = SafeRoot::open_or_create(claims_dir(temp.path()))?;
+        let lock = acquire_claim_board_lock(&root)?;
+        let directory = open_claim_board_directory(&root)?;
+        let target = OsStr::new("legacy-link.md");
+        let contents = claim_text(
+            "legacy-link",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+            "src/claim.rs",
+        );
+        let staged = stage_claim_file(&directory, target, contents.as_bytes())?;
+        let intent = ClaimLinkIntent::new(&staged.name, target, &staged.generation);
+        let name = intent.name.to_str().context("link intent name")?;
+        let legacy = name.replacen(".mars-live-link-v1.", ".maco-live-link-v1.", 1);
+        let journal = root.path().join(legacy);
+        fs::write(&journal, b"")?;
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600))?;
+        let source = root.path().join(&staged.name);
+        let published = root.path().join(target);
+        match (source_present, target_present) {
+            (true, true) => fs::hard_link(&source, &published)?,
+            (false, true) => fs::rename(&source, &published)?,
+            _ => {}
+        }
+
+        prepare_claim_board(&root, &lock)?;
+        assert!(!source.exists());
+        assert!(!journal.exists());
+        assert_eq!(published.exists(), target_present);
+        if target_present {
+            assert_eq!(
+                read_entry_generation(&root, target, MAX_CLAIM_BYTES)?,
+                staged.generation
+            );
+        }
+        assert_eq!(
+            load_stable_claim_board(&root, &lock)?.0.len(),
+            usize::from(target_present)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_claim_replacement_recovers_displacement_and_publication() -> Result<()> {
+    for (publish_new, linked, interrupt_restore) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let temp = tempfile::tempdir()?;
+        write_claim(
+            temp.path(),
+            "legacy-old",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+        )?;
+        let root = SafeRoot::open_existing(claims_dir(temp.path()))?;
+        let lock = acquire_claim_board_lock(&root)?;
+        let (_, board) = load_stable_claim_board(&root, &lock)?;
+        let directory = open_claim_board_directory(&root)?;
+        let target = OsStr::new("legacy-old.md");
+        let previous = board.entries.get(target).context("old generation")?;
+        let updated = claim_text(
+            "legacy-old",
+            "owner",
+            "active",
+            "2026-05-20T00:01:00Z",
+            "src/claim.rs",
+        );
+        let staged = stage_claim_file(&directory, target, updated.as_bytes())?;
+        let transaction = ClaimFallbackTransaction::new(target, &board, previous, &staged)?;
+        let legacy = transaction
+            .name
+            .to_str()
+            .context("displaced claim name")?
+            .replacen(".mars-live-old-v1.", ".maco-live-old-v1.", 1);
+        let displaced = OsStr::new(&legacy);
+
+        if linked {
+            if publish_new {
+                fs::rename(root.path().join(target), root.path().join(displaced))?;
+            }
+            let (source, destination) = if publish_new {
+                (staged.name.as_os_str(), target)
+            } else {
+                (target, displaced)
+            };
+            let intent = ClaimLinkIntent::new(
+                source,
+                destination,
+                if publish_new {
+                    &staged.generation
+                } else {
+                    previous
+                },
+            );
+            {
+                let _fault = ClaimAtomicTestFaultGuard::install(
+                    None,
+                    Some(ClaimFallbackCrashPoint::LinkPublication),
+                );
+                CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+                let error = move_regular_noreplace(&directory, source, destination)
+                    .expect_err("hard-link interruption must leave its journal");
+                assert!(is_injected_claim_fallback_crash(&error));
+            }
+            let legacy_intent = intent.name.to_str().context("link intent name")?.replacen(
+                ".mars-live-link-v1.",
+                ".maco-live-link-v1.",
+                1,
+            );
+            fs::rename(
+                root.path().join(&intent.name),
+                root.path().join(legacy_intent),
+            )?;
+        } else {
+            fs::rename(root.path().join(target), root.path().join(displaced))?;
+            if publish_new {
+                fs::rename(root.path().join(&staged.name), root.path().join(target))?;
+            }
+        }
+
+        if interrupt_restore {
+            // Recovery on a filesystem without renameat2 leaves a current
+            // link intent bound to the still-legacy displaced pathname.
+            let _fault = ClaimAtomicTestFaultGuard::install(
+                None,
+                Some(ClaimFallbackCrashPoint::LinkPublication),
+            );
+            CLAIM_TEST_NOREPLACE_ERRNO.with(|value| value.set(Some(libc::EINVAL)));
+            let error = prepare_claim_board(&root, &lock)
+                .expect_err("restore interruption must leave mixed-version evidence");
+            assert!(is_injected_claim_fallback_crash(&error));
+            assert_eq!(read_linked_claim(&directory, displaced, 2)?, *previous);
+            assert_eq!(read_linked_claim(&directory, target, 2)?, *previous);
+        }
+        prepare_claim_board(&root, &lock)?;
+        assert!(!root.direct_child_exists(displaced)?);
+        assert!(!root.direct_child_exists(&staged.name)?);
+        let (_, recovered) = load_stable_claim_board(&root, &lock)?;
+        assert_eq!(
+            recovered.entries.get(target),
+            Some(if publish_new {
+                &staged.generation
+            } else {
+                previous
+            }),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_claim_link_intents_refuse_malformed_or_ambiguous_evidence() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for defect in ["identity", "duplicate", "nonempty", "unbound"] {
+        let temp = tempfile::tempdir()?;
+        let root = SafeRoot::open_or_create(claims_dir(temp.path()))?;
+        let lock = acquire_claim_board_lock(&root)?;
+        let directory = open_claim_board_directory(&root)?;
+        let target = OsStr::new("legacy-link.md");
+        let staged = stage_claim_file(&directory, target, b"legacy contents")?;
+        let unknown = OsStr::new(".unknown-source");
+        let source = if defect == "unbound" {
+            fs::rename(root.path().join(&staged.name), root.path().join(unknown))?;
+            unknown
+        } else {
+            staged.name.as_os_str()
+        };
+        fs::hard_link(root.path().join(source), root.path().join(target))?;
+        let intent = ClaimLinkIntent::new(source, target, &staged.generation);
+        let name = intent.name.to_str().context("link intent name")?;
+        let mut legacy = name.replacen(".mars-live-link-v1.", ".maco-live-link-v1.", 1);
+        if defect == "identity" {
+            let identity_offset =
+                ".maco-live-link-v1.".len() + intent.source.len() + intent.target.len() + 2;
+            legacy.insert(identity_offset, '0');
+        }
+        let journal = root.path().join(legacy);
+        fs::write(
+            &journal,
+            if defect == "nonempty" {
+                b"x".as_slice()
+            } else {
+                b""
+            },
+        )?;
+        fs::set_permissions(&journal, fs::Permissions::from_mode(0o600))?;
+        if defect == "duplicate" {
+            fs::write(root.path().join(&intent.name), b"")?;
+            fs::set_permissions(
+                root.path().join(&intent.name),
+                fs::Permissions::from_mode(0o600),
+            )?;
+        }
+
+        let error = prepare_claim_board(&root, &lock).expect_err(defect);
+        let expected = match defect {
+            "identity" => "invalid claim link identity",
+            "duplicate" => "duplicate or ambiguous claim link intents",
+            "nonempty" => "empty and owner-private",
+            _ => "endpoint is not bound",
+        };
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(journal.exists());
+        assert_eq!(read_linked_claim(&directory, source, 2)?, staged.generation);
+        assert_eq!(read_linked_claim(&directory, target, 2)?, staged.generation);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn projection_intent_recovers_committed_authority_and_refuses_stable_identity_drift() -> Result<()>
 {
     let temp = tempfile::tempdir()?;
@@ -1153,16 +1379,16 @@ fn fallback_recovery_preserves_tampered_duplicate_and_unsafe_residue() -> Result
         MAX_CLAIM_BYTES,
     )?;
     let duplicate_name = OsString::from(format!(
-            "{CLAIM_FALLBACK_RESIDUE_PREFIX}{}.{}.{}.{}.{:016x}.{:016x}.{:016x}.{:016x}{CLAIM_FALLBACK_RESIDUE_SUFFIX}",
-            transaction.target_checksum,
-            transaction.old_checksum,
-            transaction.new_checksum,
-            transaction.other_board_checksum,
-            copied.identity.device,
-            copied.identity.file,
-            transaction.new_identity.device,
-            transaction.new_identity.file,
-        ));
+        ".maco-live-old-v1.{}.{}.{}.{}.{:016x}.{:016x}.{:016x}.{:016x}.txn",
+        transaction.target_checksum,
+        transaction.old_checksum,
+        transaction.new_checksum,
+        transaction.other_board_checksum,
+        copied.identity.device,
+        copied.identity.file,
+        transaction.new_identity.device,
+        transaction.new_identity.file,
+    ));
     std::fs::rename(&duplicate_path, directory.join(&duplicate_name))?;
     let duplicate_error = status(duplicate.path(), &LiveClock::parse("2026-05-20T00:31:00Z")?)
         .expect_err("duplicate fallback residue must fail closed");
@@ -1185,6 +1411,69 @@ fn fallback_recovery_preserves_tampered_duplicate_and_unsafe_residue() -> Result
     assert!(std::fs::symlink_metadata(&residue)?
         .file_type()
         .is_symlink());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_claim_replacement_refuses_noncanonical_or_rebound_residue() -> Result<()> {
+    for defect in ["suffix", "identity", "target"] {
+        let temp = tempfile::tempdir()?;
+        let path = write_claim(
+            temp.path(),
+            "legacy-old",
+            "owner",
+            "active",
+            "2026-05-20T00:00:00Z",
+        )?;
+        let original = fs::read(&path)?;
+        {
+            let _fault = ClaimAtomicTestFaultGuard::install(
+                Some(libc::EINVAL),
+                Some(ClaimFallbackCrashPoint::OldDisplacement),
+            );
+            let error = heartbeat_with_clock(
+                temp.path(),
+                "legacy-old",
+                "owner",
+                &LiveClock::parse("2026-05-20T00:30:00Z")?,
+            )
+            .expect_err("old displacement must leave transaction residue");
+            assert!(is_injected_claim_fallback_crash(&error));
+        }
+        let directory = claims_dir(temp.path());
+        let current = fallback_residue_paths(&directory)?
+            .pop()
+            .context("old displacement")?;
+        let name = current
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("displaced claim name")?;
+        let mut fields = name
+            .strip_prefix(".mars-live-old-v1.")
+            .context("current prefix")?
+            .split('.')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        match defect {
+            "suffix" => fields[8] = "tmp".into(),
+            "identity" => fields[4].insert(0, '0'),
+            _ => fields[0] = compact_claim_checksum(b"other-claim.md"),
+        }
+        let legacy = directory.join(format!(".maco-live-old-v1.{}", fields.join(".")));
+        fs::rename(current, &legacy)?;
+
+        let error =
+            status(temp.path(), &LiveClock::parse("2026-05-20T00:31:00Z")?).expect_err(defect);
+        let expected = match defect {
+            "suffix" => "invalid claim transaction suffix",
+            "identity" => "transaction identity is malformed",
+            _ => "target binding does not match its old generation",
+        };
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(!path.exists());
+        assert_eq!(fs::read(legacy)?, original);
+    }
     Ok(())
 }
 
