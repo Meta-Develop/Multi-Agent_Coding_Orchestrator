@@ -2047,6 +2047,7 @@ fn bound_inbox_pr_gate_refuses_generated_follow_up_in_same_cascade() {
         supervise::AutopilotSourceDispatchBinding {
             started: &source_dispatch_started,
             expected_head: Some(expected_head),
+            generated_document: None,
         },
         &mut before_dispatch,
         &mut runner,

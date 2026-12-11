@@ -725,11 +725,11 @@ impl AutopilotInputShape {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct LoadedAutopilotPlan {
     plan: AutopilotPlan,
     input_shape: AutopilotInputShape,
-    derived_supervisor_plan: Option<Value>,
+    derived_supervisor_plan: Option<supervise::SupervisorPlanDocument>,
 }
 
 pub fn autopilot_plan_from_task_file(
@@ -883,7 +883,7 @@ fn load_autopilot_plan_from_goal_spec(
     Ok(LoadedAutopilotPlan {
         plan,
         input_shape: AutopilotInputShape::default(),
-        derived_supervisor_plan: Some(derived_supervisor_plan.into_value()),
+        derived_supervisor_plan: Some(derived_supervisor_plan),
     })
 }
 
@@ -1539,7 +1539,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     let LoadedAutopilotPlan {
         plan,
         input_shape,
-        mut derived_supervisor_plan,
+        derived_supervisor_plan,
     } = match source {
         AutopilotRunSource::PlanFile | AutopilotRunSource::InboxPrRepair { .. } => {
             load_autopilot_plan_from_task_file(&repo, &options.plan_file)?
@@ -1555,9 +1555,9 @@ fn run_autopilot_with_profile_retention_and_dispatch(
             supervisor_plan, ..
         } => (Some(supervisor_plan.clone()), true),
     };
-    if let Some(injected_supervisor_plan) = injected_supervisor_plan {
-        derived_supervisor_plan = Some(injected_supervisor_plan);
-    }
+    let effective_derived_plan = injected_supervisor_plan
+        .as_ref()
+        .or(derived_supervisor_plan.as_deref());
     let goal_derived_supervisor_plan = source_is_goal_derived || injected_dispatch;
     if let Some(source) = &plan.external_source {
         publication::revalidate_external_source(&repo, source)
@@ -1610,7 +1610,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         None,
     );
     let run_dir = artifact_writer.run_dir().to_path_buf();
-    if let Some(derived_supervisor_plan) = &derived_supervisor_plan {
+    if let Some(derived_supervisor_plan) = effective_derived_plan {
         write_private_json(
             &mut artifact_writer,
             &artifacts.plan,
@@ -1697,8 +1697,8 @@ fn run_autopilot_with_profile_retention_and_dispatch(
 
     let agent_id = attempt_agent_id(&options.run_id, 1)?;
     let supervisor_run_id = RunId::new(format!("{}-supervise", options.run_id.as_str()))?;
-    let supervisor_plan = match derived_supervisor_plan {
-        Some(derived_supervisor_plan) => derived_supervisor_plan,
+    let supervisor_plan = match effective_derived_plan {
+        Some(derived_supervisor_plan) => derived_supervisor_plan.clone(),
         None => serde_json::to_value(supervisor_plan_for_attempt(
             &plan,
             &requested_profile,
@@ -1955,6 +1955,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                     supervise::AutopilotSourceDispatchBinding {
                         started: &source_dispatch_started,
                         expected_head: expected_source_head,
+                        generated_document: derived_supervisor_plan.as_ref(),
                     },
                     &mut follow_up_profile_gate,
                 )
@@ -1970,6 +1971,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                 supervise::AutopilotSourceDispatchBinding {
                     started: &source_dispatch_started,
                     expected_head: expected_source_head,
+                    generated_document: None,
                 },
                 &mut follow_up_profile_gate,
                 *external_runner,

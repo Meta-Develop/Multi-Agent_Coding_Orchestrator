@@ -508,7 +508,7 @@ impl LockedCodexAuthSource {
         Ok(())
     }
 
-    fn recover_pending_refresh(&self, auth: &ValidatedCodexAuth) -> Result<()> {
+    pub(super) fn recover_pending_refresh(&self, auth: &ValidatedCodexAuth) -> Result<()> {
         let length = self.lock.metadata()?.len();
         if length == 0 {
             return Ok(());
@@ -529,6 +529,9 @@ impl LockedCodexAuthSource {
             return Err(CodexAuthLeaseFailure::Unsettled.into());
         }
         self.verify_auth(auth)?;
+        open_source_directory(&self.home)?
+            .sync_all()
+            .context("codex auth replacement directory sync failed")?;
         self.clear_pending_refresh()
     }
 
@@ -1513,6 +1516,16 @@ if IFS= read -r message; then exit 19; fi
             auth.context("reauthorized fixture auth missing")?.bytes,
             fresh
         );
+        assert_eq!(fs::metadata(&sidecar)?.len(), 0);
+        drop(lease);
+
+        // Normal supervisor preflight reaches the catalog before any target
+        // can run launch admission. Catalog recovery must keep auth private.
+        fs::write(&sidecar, &record)?;
+        let previous = set_injected_codex_auth_home_for_test(Some(dir.path().to_path_buf()));
+        let catalog_auth = codex_runtime_model_catalog_auth(false, Duration::from_secs(1));
+        set_injected_codex_auth_home_for_test(previous);
+        assert!(catalog_auth?.is_none());
         assert_eq!(fs::metadata(&sidecar)?.len(), 0);
         Ok(())
     }

@@ -1865,6 +1865,14 @@ impl ExternalAgentCommand {
             || should_use_duplex_review(self, ExternalExecutionRuntime::Verified, true)
     }
 
+    pub(crate) fn consult_codex_app_server_shape(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.invocation == ExternalAgentInvocation::CodexConsultant
+            && self.workspace_access == WorkspaceAccess::ReadOnly
+            && self.assignment_process_launch_kind
+                == Some(AssignmentProcessLaunchKind::ConsultCodex)
+    }
+
     pub(crate) fn uses_live_claude_managed_worker_budget(&self) -> bool {
         self.invocation == ExternalAgentInvocation::ClaudeCode
             && self.workspace_access == WorkspaceAccess::ReadWrite
@@ -8238,8 +8246,6 @@ fn run_external_agent_runtime_inner(
             );
         }
     };
-    let app_server_required =
-        duplex_review_required || read_only_codex_app_server || managed_worker_app_server;
     if spec.workspace_access == WorkspaceAccess::ReadWrite
         && spec.writable_launch_target == WritableLaunchTarget::PrimaryWorktree
     {
@@ -8349,6 +8355,12 @@ fn run_external_agent_runtime_inner(
         }
     };
     let program_trust = external_program_trust_for_resolved_executable(spec, &resolved_program);
+    let consult_app_server = runtime == ExternalExecutionRuntime::Verified
+        && program_trust == ExternalProgramTrust::TrustedSystemCodex
+        && spec.consult_codex_app_server_shape();
+    let read_only_codex_app_server = read_only_codex_app_server || consult_app_server;
+    let app_server_required =
+        duplex_review_required || read_only_codex_app_server || managed_worker_app_server;
     if (read_only_codex_app_server || managed_worker_app_server)
         && program_trust != ExternalProgramTrust::TrustedSystemCodex
     {
@@ -8477,7 +8489,7 @@ fn run_external_agent_runtime_inner(
     let mut target_controls = protected_controls.clone();
     target_controls.writable_artifact_root = Some(staged_artifact_root);
     // Both Codex paths use a parent-owned home for late auth staging.
-    // Consultants retain their existing --ephemeral mode.
+    // The app-server driver also starts an ephemeral thread for consult.
     let stage_codex_home = spec.invocation == ExternalAgentInvocation::CodexSupervisor
         || (cfg!(target_os = "linux")
             && runtime == ExternalExecutionRuntime::Verified
@@ -11346,15 +11358,15 @@ fn codex_runtime_model_catalog_auth(
     let source = LockedCodexAuthSource::enter(&home, deadline, &ProcessCancellation::new())
         .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?
         .context(CodexAuthValidationFailureCause::AuthFileMissing)?;
-    source
-        .require_settled()
-        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?;
     let auth = ValidatedCodexAuth::load_from_home(&home)
         .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?
         .context(CodexAuthValidationFailureCause::AuthFileMissing)?;
     source
         .verify_auth(&auth)
         .context(CodexRuntimeModelCatalogFailureCause::AuthRevalidationFailed)?;
+    source
+        .recover_pending_refresh(&auth)
+        .context(CodexRuntimeModelCatalogFailureCause::AuthValidationFailed)?;
     // The catalog already runs without account credentials on the CAM path.
     // Its disposable runtime directory has no custody for a rotated refresh token.
     Ok((!has_refresh_token(&auth.bytes)).then_some(auth))
@@ -12190,7 +12202,11 @@ fn run_read_only_terminal_app_server_process_with_auth(
     let turn = codex_app_server::AppServerTurn {
         cwd: spec.cwd.to_string_lossy().into_owned(),
         permission_profile: "mars_external_codex".to_string(),
-        approval_policy: codex_app_server::AppServerApprovalPolicy::OnRequest,
+        approval_policy: if spec.consult_codex_app_server_shape() {
+            codex_app_server::AppServerApprovalPolicy::Never
+        } else {
+            codex_app_server::AppServerApprovalPolicy::OnRequest
+        },
         prompt,
         model: spec.model.clone(),
         minimum_effort: spec

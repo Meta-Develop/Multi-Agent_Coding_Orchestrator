@@ -220,6 +220,8 @@ fn run_fixed_version_probe(
     credential_redactor: Option<&CredentialRedactor>,
     process_evidence: &mut EnvironmentPreflightProcessEvidence,
 ) -> std::result::Result<EnvironmentVersionProbe, EnvironmentProbeFailure> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = codex_auth;
     validate_packaged_runtime_visibility(program).map_err(|error| EnvironmentProbeFailure {
         category: EnvironmentFailureCategory::SandboxUnavailable,
         summary: error.to_string(),

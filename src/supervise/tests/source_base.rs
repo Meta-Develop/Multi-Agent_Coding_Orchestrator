@@ -110,6 +110,7 @@ fn authenticated_source_head_binds_real_child_base_at_admission() {
             AutopilotSourceDispatchBinding {
                 started: &source_dispatch_started,
                 expected_head: Some(expected),
+                generated_document: None,
             },
             &mut before_dispatch,
             &mut runner,

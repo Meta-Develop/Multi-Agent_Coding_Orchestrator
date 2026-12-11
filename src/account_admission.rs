@@ -667,6 +667,18 @@ impl AccountAdmissionLedger {
                 if remaining_units < required {
                     return Ok(None);
                 }
+                let weekly = state
+                    .windows
+                    .get(&candidate.shared_key)
+                    .and_then(|windows| windows.get(&AllowanceWindow::Weekly));
+                if !weekly.is_some_and(|window| {
+                    matches!(
+                        window.status(context.now_secs, max_age),
+                        CapacityStatus::Available { .. }
+                    )
+                }) {
+                    return Ok(None);
+                }
                 match self.reserve_locked(
                     &mut state,
                     ReservationRequest {
@@ -1801,17 +1813,25 @@ mod tests {
         );
 
         let separate = context.candidates[0].shared_key.clone();
+        let mut session = evidence(Some(40));
+        session.observation.as_mut().unwrap().window = AllowanceWindow::Session;
+        ledger
+            .update_capacity(separate.clone(), AllowanceWindow::Session, session)
+            .unwrap();
+        let (blocked, hold) = ledger
+            .reserve_weekly_fallback(&context, &original.assignment, original.purpose, 30)
+            .unwrap();
+        assert_preserved(&blocked, Some("original-checkpoint"));
+        assert!(
+            hold.is_none(),
+            "a session-only ledger cannot reserve weekly fallback"
+        );
         ledger
             .update_capacity(
                 separate.clone(),
                 AllowanceWindow::Weekly,
                 evidence(Some(50)),
             )
-            .unwrap();
-        let mut session = evidence(Some(40));
-        session.observation.as_mut().unwrap().window = AllowanceWindow::Session;
-        ledger
-            .update_capacity(separate.clone(), AllowanceWindow::Session, session)
             .unwrap();
         let competing = other_workspace
             .reserve(ReservationRequest {

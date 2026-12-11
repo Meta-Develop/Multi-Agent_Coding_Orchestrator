@@ -468,6 +468,23 @@ impl SupervisorPlanDocument {
         loaded.plan_metadata.applied_depth_decision = record;
         Ok(loaded)
     }
+
+    fn load_autopilot_dispatch(&self, path: &Path, repo: &Path) -> Result<LoadedSupervisorPlan> {
+        let contents = read_supervisor_input(path, "supervisor plan")?;
+        let mut loaded =
+            parse_supervisor_plan_with_effective_transform(&contents, Some(repo), |value| {
+                if *value != self.value {
+                    bail!("generated Autopilot supervisor plan changed before dispatch");
+                }
+                Ok(())
+            })?;
+        if let Some(applied) = &self.applied_depth {
+            if applied_depth_document_sha256(&self.value)? == applied.plan_sha256 {
+                loaded.plan_metadata.applied_depth_decision = Some(applied.record.clone());
+            }
+        }
+        Ok(loaded)
+    }
 }
 
 impl std::fmt::Debug for SupervisorPlanDocument {
@@ -1616,6 +1633,7 @@ mod task_routing_lowering_tests {
                     false,
                     None,
                     None,
+                    None,
                     &mut gate,
                     &external_runner,
                 )
@@ -2173,6 +2191,11 @@ mod task_routing_lowering_tests {
         let file = repo.path().join("plan.json");
         assert_eq!(authored["depth_decision"]["mode"], "applied");
         std::fs::write(&file, serde_json::to_vec(&authored).unwrap()).unwrap();
+        let autopilot = carried.load_autopilot_dispatch(&file, repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&autopilot)["depth_decision"],
+            authored["depth_decision"]
+        );
         let report = supervisor_plan_document_from_task_file(repo.path(), &file).unwrap();
         assert_eq!(report["assignments"], authored["assignments"]);
         assert_eq!(
@@ -2182,6 +2205,8 @@ mod task_routing_lowering_tests {
         assert_eq!(report["depth_decision"]["mode"], "shadow");
 
         authored.as_object_mut().unwrap().remove("depth_decision");
+        std::fs::write(&file, serde_json::to_vec(&authored).unwrap()).unwrap();
+        assert!(carried.load_autopilot_dispatch(&file, repo.path()).is_err());
         let reloaded = load_normal_intake_document(authored, repo.path()).unwrap();
         assert_eq!(
             intake_document(&reloaded)["depth_decision"]["mode"],
@@ -6777,6 +6802,7 @@ pub fn run_supervisor_plan_file_cascade_with_concurrency_policy_and_primary_work
         allow_primary_worktree,
         objective_profile_override.as_deref(),
         None,
+        None,
         &mut permit,
         &run_external_agent_cancellable_reviewed,
     )
@@ -7152,6 +7178,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_for_autopilot(
                 false,
                 None,
                 source_dispatch.expected_head,
+                source_dispatch.generated_document,
                 before_dispatch,
                 &external_runner,
             )
@@ -7167,6 +7194,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_for_autopilot(
             false,
             None,
             source_dispatch.expected_head,
+            source_dispatch.generated_document,
             before_dispatch,
             &run_external_agent_cancellable_reviewed,
         ),
@@ -7185,13 +7213,17 @@ fn run_supervisor_plan_file_cascade_with_gate(
     allow_primary_worktree: bool,
     objective_profile_override: Option<&str>,
     expected_source_head: Option<Oid>,
+    generated_document: Option<&SupervisorPlanDocument>,
     before_dispatch: &mut dyn FnMut(&SupervisorPlan) -> Result<Option<GateDenial>>,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorCascadeOutcome> {
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let loaded = load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?;
+    let loaded = match generated_document {
+        Some(document) => document.load_autopilot_dispatch(&options.plan_file, &repo)?,
+        None => load_supervisor_plan_file_with_consultant(&options.plan_file, Some(&repo))?,
+    };
     run_loaded_supervisor_plan_cascade_with_gate(
         options,
         loaded,

@@ -7360,7 +7360,6 @@ fn codex_shell_directories_are_materialized_projected_and_live_until_target_exit
             profile,
             ExternalAgentInvocation::CodexSupervisor,
             None,
-            None,
             Some(&codex_home),
         );
         staging.prepare_codex_shell_environment(&mut process)?;
@@ -8559,7 +8558,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::CodexSupervisor,
-        None,
         Some(&lifecycle),
         None,
     );
@@ -8589,7 +8587,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::CodexSupervisor,
-        None,
         Some(&lifecycle),
         Some(staged_home),
     );
@@ -8613,7 +8610,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         ExternalAgentInvocation::CodexConsultant,
         None,
         None,
-        None,
     );
     assert!(consultant.private_runtime_codex_home);
     assert!(consultant.staged_codex_home().is_none());
@@ -8629,7 +8625,6 @@ fn environment_preflight_uses_the_target_runtime_context() {
         environment,
         SideEffectConfinementProfile::ExternalGrok(ExternalGrokProfile::read_only("/workspace")),
         ExternalAgentInvocation::Grok,
-        None,
         None,
         Some(staged_home),
     );
@@ -13165,7 +13160,6 @@ fn grok_live_launch_profile_binds_exact_credentials_and_normalized_home() -> Res
         environment.clone(),
         SideEffectConfinementProfile::ExternalGrok(profile),
         ExternalAgentInvocation::Grok,
-        None,
         None,
         None,
     );

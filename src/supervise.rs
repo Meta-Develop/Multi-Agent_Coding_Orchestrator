@@ -3853,6 +3853,7 @@ pub(crate) fn run_supervisor_plan_file_cascade_with_runner(
 pub(crate) struct AutopilotSourceDispatchBinding<'a> {
     pub(crate) started: &'a AtomicBool,
     pub(crate) expected_head: Option<Oid>,
+    pub(crate) generated_document: Option<&'a SupervisorPlanDocument>,
 }
 
 #[cfg(test)]
