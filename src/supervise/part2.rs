@@ -227,6 +227,26 @@ fn set_dispatch_pre_runner_fault(role: AgentRole) {
 
 impl DispatchBudgetReservation<'_> {
     fn mark_invoked_for_runtime(&mut self, launch_runtime: SupervisorRuntime) -> Result<()> {
+        self.claim_for_runtime(launch_runtime, false)
+    }
+
+    fn mark_invoked_for_placement(
+        &mut self,
+        launch_runtime: SupervisorRuntime,
+        metadata: &AssignmentMetadata,
+        assignment_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<()> {
+        let selection = metadata.executor(assignment_id, worker_id);
+        let placed = metadata.ssh_hosts.iter().any(|host| {
+            host.selection() == &selection
+                && host.peer_assignment().is_some()
+                && host.matches_assignment(assignment_id, worker_id)
+        });
+        self.claim_for_runtime(launch_runtime, placed)
+    }
+
+    fn claim_for_runtime(&mut self, launch_runtime: SupervisorRuntime, placed: bool) -> Result<()> {
         if self.state != DispatchBudgetReservationState::Reserved(launch_runtime) {
             bail!("budget reservation was invoked outside its reserved runtime or state");
         }
@@ -254,9 +274,19 @@ impl DispatchBudgetReservation<'_> {
                 self.reservation.role.as_str()
             );
         }
-        if let Some(shared) = &self.ledger.shared_account {
+        let shared = self.ledger.shared_account.as_ref();
+        let runtime = runtime_name(launch_runtime);
+        if placed
+            && launch_runtime != SupervisorRuntime::Fake
+            && !shared.is_some_and(|authority| authority.has_route(runtime))
+        {
+            return Err(crate::peer_quota::PeerQuotaError::LedgerUnavailable).context(
+                "peer placement requires a configured shared account authority for its runtime",
+            );
+        }
+        if let Some(shared) = shared {
             shared
-                .claim(self.reservation.id.get(), runtime_name(launch_runtime))
+                .claim(self.reservation.id.get(), runtime)
                 .context("shared account dispatch claim refused before provider invocation")?;
         }
         self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
@@ -590,7 +620,9 @@ impl DispatchBudgetReservation<'_> {
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
         if let Some(shared) = &self.ledger.shared_account {
-            shared.finish(self.reservation.id.get());
+            if let Err(error) = shared.finish(self.reservation.id.get()) {
+                eprintln!("shared account settlement could not be confirmed: {error}");
+            }
         }
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {

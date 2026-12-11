@@ -549,6 +549,7 @@ impl TypedArgv {
 pub enum ManifestPurpose {
     Prompt,
     Schema,
+    ReadOnlyInput,
     WorkspaceInput,
     FinalMessageOutput,
     JsonLogOutput,
@@ -560,6 +561,7 @@ impl ManifestPurpose {
         match self {
             Self::Prompt => b"prompt",
             Self::Schema => b"schema",
+            Self::ReadOnlyInput => b"read-only-input",
             Self::WorkspaceInput => b"workspace-input",
             Self::FinalMessageOutput => b"final-message-output",
             Self::JsonLogOutput => b"json-log-output",
@@ -568,7 +570,10 @@ impl ManifestPurpose {
     }
 
     pub fn is_input(self) -> bool {
-        matches!(self, Self::Prompt | Self::Schema | Self::WorkspaceInput)
+        matches!(
+            self,
+            Self::Prompt | Self::Schema | Self::ReadOnlyInput | Self::WorkspaceInput
+        )
     }
 
     pub fn is_output(self) -> bool {
@@ -616,7 +621,7 @@ impl ManifestEntry {
         if !purpose.is_input() {
             return Err(invalid(
                 "manifest input purpose",
-                "must be prompt, schema, or workspace input",
+                "must be prompt, schema, read-only or workspace input",
             ));
         }
         if bytes.len() > MAX_INPUT_FILE_BYTES {

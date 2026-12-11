@@ -174,6 +174,95 @@ fn invoked_missing_usage_charges_budget_and_keeps_shared_account_claim() {
 
 #[cfg(unix)]
 #[test]
+fn terminal_run_reconciles_authority_usage_even_when_token_capture_is_missing() {
+    use crate::peer_quota::PeerUsageSettlement;
+
+    let (directory, store, mut route) = fixture(10);
+    route.runtime = "codex".into();
+    let _guard = bind_shared_account_routes(vec![route]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path()),
+    )
+    .unwrap() else {
+        panic!("dispatch must be admitted")
+    };
+    held.claim_for_runtime(SupervisorRuntime::Codex, true)
+        .unwrap();
+    let request = {
+        let reservations = ledger.shared_account.as_ref().unwrap().lock().unwrap();
+        let (_, DispatchClaim::Claimed(reservation)) = &reservations[&held.reservation.id.get()]
+        else {
+            panic!("expected a durable claim")
+        };
+        reservation.request()
+    };
+    let now = crate::budget_ledger::unix_now().unwrap();
+    store
+        .record_observed_usage(
+            PeerUsageSettlement {
+                account_id: request.account_id,
+                host_id: request.host_id,
+                reservation_id: request.reservation_id,
+                actual_units: 3,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        store.reserve(1, 12, 1, now),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+    held.settle_invoked_without_usage().unwrap();
+    drop(held);
+    assert!(!ledger.report().unwrap().usage_complete);
+    let now = crate::budget_ledger::unix_now().unwrap();
+    store.reserve(1, 12, 7, now).unwrap();
+    assert_eq!(
+        store.reserve(1, 12, 1, now),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn placed_model_dispatch_requires_authority_for_the_exact_runtime() {
+    let (directory, _store, route) = fixture(10);
+    for routes in [Vec::new(), vec![route]] {
+        let _guard = bind_shared_account_routes(routes).unwrap();
+        let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+        let DispatchBudgetAdmission::Admitted(mut held) = reserve_dispatch_budget(
+            &plan(),
+            &budget(),
+            &ledger,
+            (AgentRole::Worker, SupervisorRuntime::Codex),
+            &command(directory.path()),
+        )
+        .unwrap() else {
+            panic!("local budget should still allow preparation")
+        };
+        let error = held
+            .claim_for_runtime(SupervisorRuntime::Codex, true)
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<PeerQuotaError>(),
+            Some(&PeerQuotaError::LedgerUnavailable)
+        );
+        assert_eq!(
+            held.state,
+            DispatchBudgetReservationState::Reserved(SupervisorRuntime::Codex)
+        );
+        held.mark_invoked_for_runtime(SupervisorRuntime::Codex)
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn preparation_failure_refunds_only_never_claimed_shared_reservation() {
     let (directory, _store, route) = fixture(10);
     let _guard = bind_shared_account_routes(vec![route]).unwrap();
@@ -250,7 +339,7 @@ fn runtime_change_or_replayed_claim_cannot_bypass_original_account_hold() {
         dispatch.claim(1, "codex"),
         Err(PeerQuotaError::ReservationConflict)
     );
-    dispatch.finish(1);
+    assert_eq!(dispatch.finish(1).unwrap(), None);
 }
 
 #[cfg(unix)]

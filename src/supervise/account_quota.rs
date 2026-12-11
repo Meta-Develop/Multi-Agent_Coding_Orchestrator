@@ -7,7 +7,7 @@
 
 use crate::{
     account_admission::{CoordinatorAccountAdmission, CoordinatorAccountReservation},
-    peer_quota::PeerQuotaError,
+    peer_quota::{PeerQuotaError, PeerUsageReceipt},
 };
 use std::{
     cell::RefCell,
@@ -88,7 +88,14 @@ pub(crate) struct SharedAccountDispatch {
     reservations: Arc<Mutex<DispatchReservations>>,
 }
 
-type DispatchReservations = BTreeMap<u64, (String, Option<CoordinatorAccountReservation>)>;
+type DispatchReservations = BTreeMap<u64, (String, DispatchClaim)>;
+
+#[derive(Debug)]
+enum DispatchClaim {
+    Pending(CoordinatorAccountReservation),
+    Uncertain,
+    Claimed(CoordinatorAccountReservation),
+}
 
 pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError> {
     let routes = ROUTES
@@ -105,6 +112,10 @@ pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError>
 }
 
 impl SharedAccountDispatch {
+    pub(crate) fn has_route(&self, runtime: &str) -> bool {
+        self.routes.contains_key(runtime)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, DispatchReservations>, PeerQuotaError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         loop {
@@ -129,16 +140,25 @@ impl SharedAccountDispatch {
         if reservations.contains_key(&id) {
             return Err(PeerQuotaError::ReservationConflict);
         }
-        reservations.insert(id, (runtime.to_owned(), Some(reservation)));
+        reservations.insert(
+            id,
+            (runtime.to_owned(), DispatchClaim::Pending(reservation)),
+        );
         Ok(())
     }
 
     pub(crate) fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
-        let reservation = {
+        let mut reservation = {
             let mut held = self.lock()?;
             match held.get_mut(&id) {
-                Some((reserved_runtime, reservation)) if reserved_runtime == runtime => {
-                    reservation.take().ok_or(PeerQuotaError::AlreadyClaimed)?
+                Some((reserved_runtime, claim)) if reserved_runtime == runtime => {
+                    match std::mem::replace(claim, DispatchClaim::Uncertain) {
+                        DispatchClaim::Pending(reservation) => reservation,
+                        previous => {
+                            *claim = previous;
+                            return Err(PeerQuotaError::AlreadyClaimed);
+                        }
+                    }
                 }
                 Some(_) => return Err(PeerQuotaError::ReservationConflict),
                 None if self.routes.contains_key(runtime) => {
@@ -147,16 +167,24 @@ impl SharedAccountDispatch {
                 None => return Ok(()),
             }
         };
-        let mut reservation = reservation;
-        reservation.claim()
+        reservation.claim()?;
+        let mut held = self.lock()?;
+        let (_, claim) = held
+            .get_mut(&id)
+            .ok_or(PeerQuotaError::ReservationUnknown)?;
+        *claim = DispatchClaim::Claimed(reservation);
+        Ok(())
     }
 
-    /// Drop refunds only a never-claimed reservation. Claimed, timed-out,
-    /// successful, and interrupted work keeps its durable hold for the trusted
-    /// account observer; token usage is not allowance usage.
-    pub(crate) fn finish(&self, id: u64) {
-        let reservation = self.lock().ok().and_then(|mut held| held.remove(&id));
-        drop(reservation);
+    /// Reconcile only successfully claimed work using the pinned authority.
+    /// An unknown outcome or unavailable observation retains the durable hold.
+    pub(crate) fn finish(&self, id: u64) -> Result<Option<PeerUsageReceipt>, PeerQuotaError> {
+        let reservation = self.lock()?.remove(&id);
+        match reservation {
+            Some((_, DispatchClaim::Claimed(reservation))) => reservation.settle_claim(),
+            // Dropping Pending refunds a reservation fenced against launch.
+            _ => Ok(None),
+        }
     }
 }
 

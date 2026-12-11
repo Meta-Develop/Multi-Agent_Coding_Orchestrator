@@ -587,7 +587,12 @@ fn execute_nested_worker_dispatch(
         permit.revalidate(preflight, parent_attempt)?;
         super::runtime_executables::validate_launch(&command)?;
         record_live_budget_admission(context.artifacts, &reservation, &command)?;
-        reservation.mark_invoked_for_runtime(runtime)?;
+        reservation.mark_invoked_for_placement(
+            runtime,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+            Some(worker_id),
+        )?;
         invoked = true;
         let mut review_journal = SupervisorPreActionJournalSink {
             artifacts: context.artifacts,

@@ -82,6 +82,13 @@ impl CoordinatorAccountReservation {
         self.claim_attempted = true;
         self.client.claim(self.request)
     }
+
+    pub(crate) fn settle_claim(
+        &self,
+    ) -> Result<Option<crate::peer_quota::PeerUsageReceipt>, crate::peer_quota::PeerQuotaError>
+    {
+        self.client.settle_claim(self.request)
+    }
 }
 
 impl Drop for CoordinatorAccountReservation {

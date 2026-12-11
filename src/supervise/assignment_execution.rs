@@ -4591,7 +4591,12 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             return Err(error);
         }
     };
-    if let Err(error) = budget_reservation.mark_invoked_for_runtime(launch_runtime) {
+    if let Err(error) = budget_reservation.mark_invoked_for_placement(
+        launch_runtime,
+        assignment_metadata,
+        &assignment.id,
+        None,
+    ) {
         drop(messaging_server);
         drop(incoming_output_root);
         drop(capture_output_root);

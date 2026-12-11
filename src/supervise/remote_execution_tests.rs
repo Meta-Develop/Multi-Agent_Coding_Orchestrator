@@ -117,6 +117,7 @@ struct Observed {
     invalid_patch: bool,
     delete_absent_path: bool,
     collection_patch: Option<(Vec<u8>, Vec<String>)>,
+    collection_result: Option<Vec<u8>>,
     trust_fails_after_hook: bool,
     outcomes: VecDeque<WaitOutcome>,
 }
@@ -421,7 +422,14 @@ deleted file mode 100644
         let outputs = vec![CollectedOutputEnvelope::from_wire(
             output.path().as_str().into(),
             output.media_type().into(),
-            CollectedBlob::checksummed(b"{\"status\":\"candidate\"}".to_vec(), 1024).unwrap(),
+            CollectedBlob::checksummed(
+                state
+                    .collection_result
+                    .clone()
+                    .unwrap_or_else(|| b"{\"status\":\"candidate\"}".to_vec()),
+                1024,
+            )
+            .unwrap(),
         )
         .unwrap()];
         let digest = CollectionReceipt::canonical_manifest_digest(
@@ -800,6 +808,7 @@ fn candidate_fixture() -> Result<(Fixture, SupervisedSshHost)> {
     let mut index = source.index()?;
     index.add_path(Path::new("src/lib.rs"))?;
     index.write()?;
+    commit_candidate_fixture_index(&source, &mut index)?;
     fs::write(&fixture.command.prompt, b"edit the source")?;
     let host = configure_candidate_fixture(
         &fixture,
@@ -809,12 +818,43 @@ fn candidate_fixture() -> Result<(Fixture, SupervisedSshHost)> {
 }
 
 #[cfg(target_os = "linux")]
+fn commit_candidate_fixture_index(source: &Repository, index: &mut git2::Index) -> Result<()> {
+    let signature = git2::Signature::now("Test", "test@example.invalid")?;
+    let tree = source.find_tree(index.write_tree()?)?;
+    let parent = source
+        .head()
+        .ok()
+        .map(|head| head.peel_to_commit())
+        .transpose()?;
+    let parents = parent.iter().collect::<Vec<_>>();
+    source.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "base",
+        &tree,
+        &parents,
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn legacy_read_only_fixture() -> Result<(
     Fixture,
     ExternalAgentCommand,
     SupervisedSshHost,
     SupervisedSshHost,
 )> {
+    let (fixture, current, head) = predecessor_candidate_fixture()?;
+    let command = fixture
+        .command
+        .clone()
+        .with_workspace_access(WorkspaceAccess::ReadOnly);
+    Ok((fixture, command, current, head))
+}
+
+#[cfg(target_os = "linux")]
+fn predecessor_candidate_fixture() -> Result<(Fixture, SupervisedSshHost, SupervisedSshHost)> {
     use crate::supervise::remote_cli::CandidateCoordinator;
 
     struct HeadCoordinator;
@@ -829,6 +869,11 @@ fn legacy_read_only_fixture() -> Result<(
             command: &ExternalAgentCommand,
             scopes: &[PathBuf],
         ) -> Result<SupervisedSshInputs> {
+            if CandidateCoordinator.command_uses_canonical_candidate_route(command) {
+                return CandidateCoordinator
+                    .prepare_predecessor_recovery_for_scopes(command, scopes)?
+                    .context("expected predecessor canonical staging request");
+            }
             CandidateCoordinator
                 .prepare_legacy_head_recovery_for_scopes(command, scopes)?
                 .context("expected HEAD plain Codex staging request")
@@ -869,14 +914,80 @@ fn legacy_read_only_fixture() -> Result<(
     }
 
     let (fixture, current) = candidate_fixture()?;
-    let command = fixture
-        .command
-        .clone()
-        .with_workspace_access(WorkspaceAccess::ReadOnly);
-    // Seed the old staging shape with the actual read-only command so the
-    // production journal authenticates its original command digest.
     let head = configure_candidate_fixture(&fixture, Arc::new(HeadCoordinator))?;
-    Ok((fixture, command, current, head))
+    Ok((fixture, current, head))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn submitted_canonical_predecessor_requires_exact_stage_bytes_for_recovery() -> Result<()> {
+    let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
+    let command = &fixture.command;
+    let scopes = [PathBuf::from("src")];
+    let source_file = command.cwd.join("src/lib.rs");
+    let dispatch = |host: &SupervisedSshHost| {
+        host.dispatch(
+            &fixture.repo,
+            fixture.identity(),
+            &scopes,
+            command,
+            &ProcessCancellation::new(),
+        )
+        .unwrap_err()
+    };
+
+    fixture.transport.0.lock().unwrap().lost_launch = true;
+    assert!(launch_may_have_started(&dispatch(&predecessor)));
+    fs::write(&source_file, b"unrelated local drift\n")?;
+    let before = phases(&fixture.repo);
+    let error = dispatch(&current);
+    assert!(format!("{error:#}").contains("checkpoint differs from the exact attempt"));
+    assert!(launch_may_have_started(&error));
+    assert_eq!(phases(&fixture.repo), before);
+    assert!(fixture.transport.0.lock().unwrap().statuses.is_empty());
+
+    fs::write(&source_file, b"old\n")?;
+    let error = dispatch(&current);
+    assert!(terminal_cleanup_confirmed(&error), "{error:#}");
+    let (_, replay) = replay_journal(&fixture.journal())?;
+    assert!(replay.collection_binding.is_some());
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert_eq!(observed.launches.len(), 1);
+    assert_eq!(observed.cleanups, 1);
+    assert!(observed.discards.is_empty());
+    assert_eq!(fs::read(&source_file)?, b"old\n");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unsubmitted_canonical_predecessor_never_resends_staging_bytes() -> Result<()> {
+    let (fixture, current, predecessor) = predecessor_candidate_fixture()?;
+    fixture.transport.0.lock().unwrap().not_started_stage = true;
+    let scopes = [PathBuf::from("src")];
+    let dispatch = |host: &SupervisedSshHost| {
+        host.dispatch(
+            &fixture.repo,
+            fixture.identity(),
+            &scopes,
+            &fixture.command,
+            &ProcessCancellation::new(),
+        )
+        .unwrap_err()
+    };
+
+    let error = dispatch(&predecessor);
+    assert!(format!("{error:#}").contains("stage local prerequisite changed"));
+    let before = phases(&fixture.repo);
+    let error = dispatch(&current);
+    assert!(format!("{error:#}").contains("checkpoint differs from the exact attempt"));
+    assert_eq!(phases(&fixture.repo), before);
+    let observed = fixture.transport.0.lock().unwrap();
+    assert_eq!(observed.stages.len(), 1);
+    assert!(observed.launches.is_empty());
+    assert!(observed.discards.is_empty());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -3605,7 +3716,7 @@ fn invalid_collection_manifest_digest_preserves_submitted_custody() -> Result<()
             .filter(|record| record.phase == "collection_chunk");
         let chunk = chunks.next().context("missing collection chunk")?;
         assert!(chunks.next().is_none(), "fixture must fit in one chunk");
-        let bytes: Vec<u8> = serde_json::from_value(chunk.payload.clone())?;
+        let bytes = collection_chunk_bytes(&chunk.payload)?;
         let mut collection: Value = serde_json::from_slice(&bytes)?;
         let tampered = json!(invalid_digest.repeat(64));
         assert_ne!(collection["manifest_digest"], tampered);
@@ -5732,6 +5843,7 @@ fn candidate_durability_entry_bound_rejects_and_cleans_remote_workspace() -> Res
         paths.push(path);
     }
     index.write()?;
+    commit_candidate_fixture_index(&source, &mut index)?;
     fixture.transport.0.lock().unwrap().collection_patch = Some((patch, paths));
 
     let error = host
@@ -6177,6 +6289,171 @@ fn lost_collection_and_import_replies_resume_exact_collection() {
     assert_eq!(state.collections[0].key, state.collections[1].key);
     assert_eq!(fixture.coordinator.state.lock().unwrap().imports, 2);
     assert_eq!(state.cleanups, 1);
+}
+
+#[test]
+fn assignment_scopes_use_the_output_policy_path_order() -> Result<()> {
+    let paths = [PathBuf::from("src/nested.rs"), PathBuf::from("src-test")];
+    assert_eq!(
+        candidate_assignment_scopes(&paths)?,
+        [
+            LogicalPath::new("workspace/src-test")?,
+            LogicalPath::new("workspace/src/nested.rs")?
+        ],
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_assignment_scope_refuses_literal_backslashes() {
+    assert!(candidate_assignment_scopes(&[PathBuf::from(r"src\lib.rs")]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_modern_candidate_recovers_partial_collection_without_granting_authority() -> Result<()>
+{
+    let (mut fixture, host) = candidate_fixture()?;
+    let proposed_report = br#"{"accepted":true,"publishable":true,"usage":{"total_tokens":7}}"#;
+    let schema = fixture._temp.path().join("worker-report.schema.json");
+    fs::write(&schema, br#"{"type":"object"}"#)?;
+    fixture.command = fixture
+        .command
+        .with_read_only_input_file(&schema)
+        .with_worker_journal_artifact(
+            "worker",
+            fixture._temp.path(),
+            fixture._temp.path().join("journal"),
+        )
+        .with_codex_native_delegation_disabled();
+    fixture.command.output_schema = Some(schema);
+    fixture.command.runtime_adapter = Some(crate::runtime_adapter::RuntimeAdapterConfig::defaults(
+        RuntimeId::Codex,
+    ));
+    fixture.host = host;
+    let cancellation = ProcessCancellation::new();
+    {
+        let mut state = fixture.transport.0.lock().unwrap();
+        state.cancel_on_wait = Some(cancellation.clone());
+        state.lost_collect = true;
+        state.collection_result = Some(proposed_report.to_vec());
+    }
+    let error = fixture.dispatch(&cancellation).unwrap_err();
+    assert!(cancellation.is_cancelled());
+    assert!(launch_may_have_started(&error));
+    assert!(!terminal_cleanup_confirmed(&error));
+
+    FAIL_PHASE.with(|slot| slot.replace(Some("collection_committed".into())));
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("publication failure: collection_committed"));
+    let partial_phases = phases(&fixture.repo);
+    assert!(partial_phases
+        .iter()
+        .any(|phase| phase == "collection_chunk"));
+    assert!(!partial_phases.iter().any(|phase| phase == "before_import"));
+
+    fixture.transport.0.lock().unwrap().collection_result = Some(b"{}".to_vec());
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("differs from the authenticated partial collection"));
+    assert_eq!(fixture.transport.0.lock().unwrap().cleanups, 0);
+    assert_eq!(phases(&fixture.repo), partial_phases);
+
+    {
+        let mut state = fixture.transport.0.lock().unwrap();
+        state.collection_result = Some(proposed_report.to_vec());
+        state.lost_cleanup = true;
+    }
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(format!("{error:#}").contains("terminal cleanup uncertain"));
+    assert!(!terminal_cleanup_confirmed(&error));
+    let post_cleanup = phases(&fixture.repo);
+    let at = |event: &str| {
+        post_cleanup
+            .iter()
+            .position(|phase| phase == event)
+            .unwrap()
+    };
+    assert!(at("collection_committed") < at("candidate_imported"));
+    assert!(at("candidate_imported") < at("candidate_held"));
+    assert!(at("candidate_held") < at("before_cleanup"));
+    for event in ["collection_started", "collection_chunk"] {
+        assert_eq!(
+            post_cleanup
+                .iter()
+                .filter(|phase| phase.as_str() == event)
+                .count(),
+            1
+        );
+    }
+    {
+        let journal = fixture.journal();
+        let (_, replay) = replay_journal(&journal)?;
+        assert!(replay.cancelled);
+        let binding = replay
+            .collection_binding
+            .context("durable collection binding")?;
+        let candidate = journal
+            .authenticator()
+            .common_root()
+            .path()
+            .join("maco")
+            .join(CANDIDATE_DIRECTORY)
+            .join(binding.collection_key().as_str());
+        assert_eq!(fs::read(candidate.join("workspace/src/lib.rs"))?, b"new\n");
+        let collection = serde_json::to_value(replay.collection.context("durable candidate")?)?;
+        assert_eq!(collection["outputs"][0]["path"], "output/result");
+        assert_eq!(
+            collection["outputs"][0]["bytes"],
+            json!(proposed_report.as_slice())
+        );
+    }
+
+    let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+    assert!(terminal_cleanup_confirmed(&error));
+    assert!(format!("{error:#}")
+        .contains("remote candidate bytes cannot create native runtime evidence"));
+    assert!(!phases(&fixture.repo)
+        .iter()
+        .any(|phase| phase == "candidate_recaptured"));
+    assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
+    assert!(!fixture.command.output_last_message.exists());
+    let state = fixture.transport.0.lock().unwrap();
+    assert_eq!(state.stages.len(), 1);
+    assert_eq!(state.launches.len(), 1);
+    assert_eq!(state.controls.len(), 1);
+    assert_eq!(state.collections.len(), 4);
+    assert!(state
+        .collections
+        .windows(2)
+        .all(|pair| pair[0].key == pair[1].key));
+    assert_eq!(state.cleanups, 2);
+    assert_eq!(state.cleanup_keys[0], state.cleanup_keys[1]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn candidate_collection_outside_scope_refuses_import_and_cleanup() -> Result<()> {
+    let (mut fixture, host) = candidate_fixture()?;
+    fixture.host = host;
+    fixture.transport.0.lock().unwrap().outside_scope = true;
+    for _ in 0..2 {
+        let error = fixture.dispatch(&ProcessCancellation::new()).unwrap_err();
+        assert!(launch_may_have_started(&error));
+        assert!(!terminal_cleanup_confirmed(&error));
+        assert!(format!("{error:#}").contains("outside"));
+    }
+    let state = fixture.transport.0.lock().unwrap();
+    assert_eq!(state.launches.len(), 1);
+    assert_eq!(state.collections.len(), 2);
+    assert_eq!(state.collections[0].key, state.collections[1].key);
+    assert_eq!(state.cleanups, 0);
+    assert!(!phases(&fixture.repo)
+        .iter()
+        .any(|phase| phase == "before_import"));
+    assert_eq!(fs::read(fixture.command.cwd.join("src/lib.rs"))?, b"old\n");
+    Ok(())
 }
 
 #[test]

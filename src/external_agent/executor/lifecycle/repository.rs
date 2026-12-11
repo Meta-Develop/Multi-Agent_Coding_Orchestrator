@@ -4,9 +4,10 @@ use git2::{Oid, Repository};
 use std::{io::Write, path::Path};
 
 pub(crate) const BUNDLE_PATH: &str = "input/repository.bundle";
-pub(crate) const MAX_REPOSITORY_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_REPOSITORY_ENTRIES: usize = 1024;
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_REPOSITORY_BYTES: usize = 48 * 1024 * 1024;
+pub(crate) const MAX_REPOSITORY_ENTRIES: usize = 2048;
+const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -49,15 +50,15 @@ pub(crate) fn source_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Capture current tracked regular files, including coordinator edits, without
-/// exporting history, local Git configuration, hooks, credentials or untracked
-/// state. The deterministic parentless commit pins this exact source snapshot.
-/// `workspace/` is retained in the tree to match lifecycle patch namespaces.
+/// Reproduce the predecessor worktree snapshot when recovering its checkpoint.
 pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
+    const LEGACY_MAX_ENTRIES: usize = 1024;
+    const LEGACY_MAX_BYTES: usize = 16 * 1024 * 1024;
+    const LEGACY_MAX_FILE_BYTES: u64 = 1024 * 1024;
     let source = Repository::open(source)?;
     let workdir = source.workdir().context("repository needs a worktree")?;
     let source_index = source.index()?;
-    if source_index.has_conflicts() || source_index.len() > MAX_REPOSITORY_ENTRIES {
+    if source_index.has_conflicts() || source_index.len() > LEGACY_MAX_ENTRIES {
         bail!("repository index is conflicted or exceeds transfer bounds");
     }
     let temporary = tempfile::tempdir()?;
@@ -80,7 +81,7 @@ pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
         #[cfg(unix)]
         let bytes = crate::safe_state::BoundedRegularReader::read_tree_no_follow_validated(
             &path,
-            MAX_FILE_BYTES,
+            LEGACY_MAX_FILE_BYTES,
             |metadata| {
                 use std::os::unix::fs::PermissionsExt;
                 // Git's executable mode follows the owner execute bit. Capture it
@@ -96,12 +97,14 @@ pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
         )?;
         // Platforms without Unix execute bits retain the conservative index mode.
         #[cfg(not(unix))]
-        let bytes =
-            crate::safe_state::BoundedRegularReader::read_tree_no_follow(&path, MAX_FILE_BYTES)?;
+        let bytes = crate::safe_state::BoundedRegularReader::read_tree_no_follow(
+            &path,
+            LEGACY_MAX_FILE_BYTES,
+        )?;
         total = total
             .checked_add(bytes.len())
             .context("repository size overflow")?;
-        if total > MAX_REPOSITORY_BYTES {
+        if total > LEGACY_MAX_BYTES {
             bail!("repository transfer exceeds byte limit");
         }
         entry.path = format!("workspace/{relative}").into_bytes();
@@ -109,7 +112,43 @@ pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
         entry.flags_extended = 0;
         index.add_frombuffer(&entry, &bytes)?;
     }
-    let tree = snapshot.find_tree(index.write_tree_to(&snapshot)?)?;
+    finish_snapshot(&snapshot, index.write_tree_to(&snapshot)?)
+}
+
+/// Pin HEAD once and copy only its tree and reachable blobs into an independent
+/// ODB. The synthetic parentless commit retains the lifecycle `workspace/`
+/// prefix and the predecessor bundle format without adding history or refs.
+pub(crate) fn committed_snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
+    let source = Repository::open(source)?;
+    let tree = source.head()?.peel_to_commit()?.tree()?;
+    validate_tree_from(&source, &tree, "workspace/")?;
+    let temporary = tempfile::tempdir()?;
+    let snapshot = Repository::init_bare(temporary.path())?;
+    let source_odb = source.odb()?;
+    let snapshot_odb = snapshot.odb()?;
+    let mut pending = vec![tree.id()];
+    let mut copied = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !copied.insert(id) {
+            continue;
+        }
+        let object = source_odb.read(id)?;
+        if object.kind() == git2::ObjectType::Tree {
+            pending.extend(source.find_tree(id)?.iter().map(|entry| entry.id()));
+        }
+        if snapshot_odb.write(object.kind(), object.data())? != id {
+            bail!("source snapshot object identity mismatch");
+        }
+    }
+    let mut root = snapshot.treebuilder(None)?;
+    if !tree.is_empty() {
+        root.insert("workspace", tree.id(), 0o040000)?;
+    }
+    finish_snapshot(&snapshot, root.write()?)
+}
+
+fn finish_snapshot(snapshot: &Repository, tree_id: Oid) -> Result<Vec<u8>> {
+    let tree = snapshot.find_tree(tree_id)?;
     let signature =
         git2::Signature::new("maco snapshot", "snapshot@invalid", &git2::Time::new(0, 0))?;
     let commit = snapshot.commit(
@@ -120,16 +159,19 @@ pub(crate) fn snapshot_bundle(source: &Path) -> Result<Vec<u8>> {
         &tree,
         &[],
     )?;
-    bundle(&snapshot, commit)
+    bundle(snapshot, commit)
 }
 
 pub(crate) fn bundle(repo: &Repository, commit: Oid) -> Result<Vec<u8>> {
+    if repo.find_commit(commit)?.parent_count() != 0 {
+        bail!("assignment bundle must have a parentless commit");
+    }
     let mut bytes = format!("# v2 git bundle\n{commit} refs/heads/assignment\n\n").into_bytes();
     let mut builder = repo.packbuilder()?;
     builder.set_threads(1);
     builder.insert_commit(commit)?;
     builder.foreach(|chunk| {
-        if bytes.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BUNDLE_BYTES {
             return false;
         }
         bytes.extend_from_slice(chunk);
@@ -141,7 +183,7 @@ pub(crate) fn bundle(repo: &Repository, commit: Oid) -> Result<Vec<u8>> {
 /// Fetch the sole immutable bundle ref into a fresh, independently owned ODB.
 /// No URLs are interpreted and no prerequisite/alternate objects are accepted.
 pub(crate) fn fetch_bundle(repo: &Repository, bytes: &[u8]) -> Result<Oid> {
-    if bytes.len() > MAX_REPOSITORY_BYTES {
+    if bytes.len() > MAX_BUNDLE_BYTES {
         bail!("repository bundle exceeds byte limit");
     }
     let end = bytes
@@ -160,9 +202,18 @@ pub(crate) fn fetch_bundle(repo: &Repository, bytes: &[u8]) -> Result<Oid> {
         bail!("invalid bundle commit");
     }
     let commit = Oid::from_str(reference)?;
+    let pack = &bytes[end + 2..];
+    let count = pack
+        .get(8..12)
+        .filter(|_| pack.starts_with(b"PACK"))
+        .context("assignment bundle is missing a Git pack header")?;
+    let count = u32::from_be_bytes(count.try_into()?) as usize;
+    if count == 0 || count > 2 * MAX_REPOSITORY_ENTRIES + 2 {
+        bail!("assignment bundle pack exceeds object count bound");
+    }
     let odb = repo.odb()?;
     let mut writer = odb.packwriter()?;
-    writer.write_all(&bytes[end + 2..])?;
+    writer.write_all(pack)?;
     writer.commit()?;
     let object = repo.find_commit(commit)?;
     if object.parent_count() != 0 {
@@ -175,9 +226,15 @@ pub(crate) fn fetch_bundle(repo: &Repository, bytes: &[u8]) -> Result<Oid> {
 }
 
 pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<()> {
-    let mut pending = vec![(String::new(), tree.id())];
+    validate_tree_from(repo, tree, "")
+}
+
+fn validate_tree_from(repo: &Repository, tree: &git2::Tree<'_>, prefix: &str) -> Result<()> {
+    let mut pending = vec![(prefix.to_owned(), tree.id())];
     let mut entries = 0usize;
+    let mut files = 0usize;
     let mut bytes = 0usize;
+    let odb = repo.odb()?;
     while let Some((prefix, id)) = pending.pop() {
         if prefix.len() > 512 {
             bail!(RepositoryContentViolation(
@@ -194,6 +251,11 @@ pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<
             let name = entry
                 .name()
                 .context(RepositoryContentViolation("non UTF8 tree path"))?;
+            if name.contains('/') {
+                bail!(RepositoryContentViolation(
+                    "tree name contains a path separator"
+                ));
+            }
             let path = format!("{prefix}{name}");
             let relative = path.strip_prefix("workspace/");
             if path != "workspace" {
@@ -201,7 +263,7 @@ pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<
                     "candidate path outside workspace",
                 ))?)?;
             }
-            match entry.filemode() {
+            match entry.filemode_raw() {
                 0o040000 => pending.push((format!("{path}/"), entry.id())),
                 0o100644 | 0o100755 => {
                     if relative.is_none() {
@@ -209,11 +271,13 @@ pub(crate) fn validate_tree(repo: &Repository, tree: &git2::Tree<'_>) -> Result<
                             "candidate file outside workspace"
                         ));
                     }
-                    let (size, kind) = repo.odb()?.read_header(entry.id())?;
+                    files += 1;
+                    let (size, kind) = odb.read_header(entry.id())?;
                     bytes = bytes
                         .checked_add(size)
                         .context(RepositoryContentViolation("candidate size overflow"))?;
                     if kind != git2::ObjectType::Blob
+                        || files > MAX_REPOSITORY_ENTRIES
                         || size as u64 > MAX_FILE_BYTES
                         || bytes > MAX_REPOSITORY_BYTES
                     {
@@ -397,6 +461,60 @@ mod tests {
             fetch_bundle(&fetched, &bundle).is_err(),
             "immutable ref collision must refuse"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn committed_bundle_omits_history_index_and_worktree() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let repo = Repository::init(source.path())?;
+        let signature = git2::Signature::now("test", "test@invalid")?;
+        let historical_blob = repo.blob(&vec![b'x'; MAX_FILE_BYTES as usize + 1])?;
+        let mut old_tree = repo.treebuilder(None)?;
+        old_tree.insert("retired", historical_blob, 0o100644)?;
+        let parent = repo.find_commit(repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "history",
+            &repo.find_tree(old_tree.write()?)?,
+            &[],
+        )?)?;
+        assert!(committed_snapshot_bundle(source.path()).is_err());
+
+        let mut current_tree = repo.treebuilder(None)?;
+        current_tree.insert("run.sh", repo.blob(b"committed\n")?, 0o100755)?;
+        let current_tree = repo.find_tree(current_tree.write()?)?;
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "current",
+            &current_tree,
+            &[&parent],
+        )?;
+        let mut index = repo.index()?;
+        index.read_tree(&current_tree)?;
+        fs::write(source.path().join("run.sh"), b"staged\n")?;
+        index.add_path(Path::new("run.sh"))?;
+        index.write()?;
+        fs::write(source.path().join("run.sh"), b"dirty\n")?;
+        fs::write(source.path().join("untracked"), b"omit\n")?;
+
+        let bundle = committed_snapshot_bundle(source.path())?;
+        assert_eq!(bundle, committed_snapshot_bundle(source.path())?);
+        assert_ne!(bundle, snapshot_bundle(source.path())?);
+        let destination = tempfile::tempdir()?;
+        let fetched = Repository::init_bare(destination.path())?;
+        let commit = fetched.find_commit(fetch_bundle(&fetched, &bundle)?)?;
+        assert_eq!(commit.parent_count(), 0);
+        let tree = commit.tree()?;
+        let entry = tree.get_path(Path::new("workspace/run.sh"))?;
+        assert_eq!(entry.filemode(), 0o100755);
+        assert_eq!(fetched.find_blob(entry.id())?.content(), b"committed\n");
+        assert!(tree.get_path(Path::new("workspace/untracked")).is_err());
+        assert!(!fetched.odb()?.exists(historical_blob));
+        assert!(!fetched.odb()?.exists(parent.id()));
         Ok(())
     }
 
