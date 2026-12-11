@@ -3,12 +3,15 @@
 use super::*;
 
 const MAX_ROWS: usize = 64;
+const MAX_WEEKLY_WARNINGS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OperatorEvidence {
     pub version: u32,
     pub progress: Option<OperatorProgress>,
     pub independent_review: Vec<OperatorReview>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub weekly_quota_warnings: Vec<String>,
     pub truncated: bool,
 }
 
@@ -61,6 +64,7 @@ pub(super) fn project(
         version: 1,
         progress: None,
         independent_review: Vec::new(),
+        weekly_quota_warnings: Vec::new(),
         truncated: false,
     };
     if let Some(report) = final_report {
@@ -117,6 +121,21 @@ pub(super) fn project(
         checkpoint.and_then(|snapshot| snapshot.final_report.as_ref().map(|plan| &plan.report))
     });
     if let Some(report) = review_summary {
+        for finding in &report.findings {
+            if finding.severity != FindingSeverity::Warning
+                || !finding
+                    .message
+                    .starts_with(account_quota::WEEKLY_WARNING_PREFIX)
+                || evidence.weekly_quota_warnings.contains(&finding.message)
+            {
+                continue;
+            }
+            if evidence.weekly_quota_warnings.len() == MAX_WEEKLY_WARNINGS {
+                evidence.truncated = true;
+                break;
+            }
+            evidence.weekly_quota_warnings.push(finding.message.clone());
+        }
         for parent in &report.orchestrator_reports {
             // Foreign/ambiguous report rows never become review indicators.
             if report

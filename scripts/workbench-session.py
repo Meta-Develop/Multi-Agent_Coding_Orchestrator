@@ -444,8 +444,15 @@ def operator_evidence(value):
         rows.append({"assignment_id": row["assignment_id"],
                      "auditor_id": row["auditor_id"],
                      **{k: row.get(k) for k in ("qualified", "status", "outcome", "rejection_kind")}})
+    warnings = value.get("weekly_quota_warnings", [])
+    require(isinstance(warnings, list) and len(warnings) <= 16
+            and all(isinstance(message, str) and len(message) <= 640
+                    and message.startswith("Weekly account allowance exhausted for runtime ")
+                    and all(" " <= char <= "~" for char in message) for message in warnings),
+            "invalid_status", "Invalid native weekly quota warning.")
     return {"version": 1, "progress": progress, "independent_review": rows,
-            "truncated": truncated}
+            "truncated": truncated,
+            **({"weekly_quota_warnings": list(dict.fromkeys(warnings))} if warnings else {})}
 
 
 def checkpoint_denial(value, native_id):

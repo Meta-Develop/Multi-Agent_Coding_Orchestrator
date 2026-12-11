@@ -37,6 +37,7 @@ pub(super) fn worker_review_evidence_for_test(
 ) -> Result<Value> {
     review_handoff::worker_evidence(writer, journals)
 }
+use super::account_quota::weekly_launch_refusal;
 use crate::mutation_taxonomy::{
     admit_assignment_child_process_intent, admit_parent_auditor_process_intent,
     AssignmentProcessLaunchKind, SealedMechanicalExecutorDuty, SealedMechanicalExecutorPhase,
@@ -73,6 +74,39 @@ fn assignment_launch_runtime(
         .selected_runtime_for(assignment.role)
         .or(assignment.runtime)
         .unwrap_or(options.runtime)
+}
+
+fn refused_by_weekly_allowance(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<crate::peer_quota::PeerQuotaError>()
+        == Some(&crate::peer_quota::PeerQuotaError::QuotaExhausted)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("weekly allowance exhausted before the verified parent continuation")]
+struct WeeklyContinuationBlocked;
+
+fn record_returned_weekly_exhaustion(
+    outcome: &mut AssignmentExecutionOutcome,
+    ledger: &RunBudgetLedger,
+    runtime: SupervisorRuntime,
+    role: AgentRole,
+    run: &ExternalAgentRun,
+) {
+    let Some(observation) = run.observed_weekly_allowance_exhaustion() else {
+        return;
+    };
+    let runtime = runtime_name(runtime);
+    if let (Some(shared), Ok(now)) = (&ledger.shared_account, crate::budget_ledger::unix_now()) {
+        shared.record_weekly_exhaustion(runtime, observation, now);
+    }
+    outcome.findings.push(account_quota::weekly_finding(
+        observation,
+        runtime,
+        role.as_str(),
+        crate::account_admission::ExhaustionStage::MidExecution,
+        None,
+        None,
+    ));
 }
 
 fn nested_worker_launch_runtime(
@@ -2703,6 +2737,7 @@ fn prepare_assignment_execution_with_claim<'a>(
 struct PreparedChildAttempt<'a> {
     attempt_artifacts: ChildAttemptArtifacts,
     corrective_retry_used: bool,
+    weekly_continuation_fallback: bool,
     command: ExternalAgentCommand,
     command_admission: Option<AssignmentCommandAdmission>,
     worktree_writable_admission: Option<crate::external_agent::WorktreeWritableAdmission>,
@@ -3212,7 +3247,68 @@ fn prepare_child_attempt_with_purpose<'a>(
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     }
+    let mut continuation_policy = None;
+    if let (Some(checkpoint), Some(shared)) = (continuation, budget_ledger.shared_account.as_ref())
+    {
+        let source = assignment_launch_runtime(assignment, options, budget_policy);
+        let now = crate::budget_ledger::unix_now()?;
+        if let Some(observed) = shared.weekly_exhaustion(runtime_name(source), now) {
+            let mut proposed = budget_policy.clone();
+            let selection = proposed.reselect(
+                options.runtime,
+                runtime_model_catalog,
+                SelectorReselectionRequest {
+                    roles: &[assignment.role],
+                    assignment_id: Some(&assignment.id),
+                    attempt,
+                    primary_cause: SupervisorSelectionEventCause::Retry,
+                    retry_count: 0,
+                    budget_signal: crate::selection::BudgetSignal::Continue,
+                    environment_rejections: &[],
+                },
+            );
+            let target = assignment_launch_runtime(assignment, options, &proposed);
+            if let Ok(events) = selection {
+                if target != source
+                    && events.iter().any(|event| {
+                        let mut input = event.provenance.normalized_input.clone();
+                        shared.constrain_weekly_selection(&mut input, runtime_name(source), now);
+                        input
+                            .pools
+                            .iter()
+                            .any(|pool| pool.runtime == runtime_name(target) && pool.admission_open)
+                    })
+                {
+                    outcome.selection_decisions.extend(events);
+                    continuation_policy = Some(proposed);
+                }
+            }
+            if continuation_policy.is_none() {
+                outcome.assignment_failed = true;
+                outcome.candidate_inspection =
+                    Some(inspect_assignment_candidate(context, preflight)?);
+            }
+            outcome.findings.push(account_quota::weekly_finding(
+                observed,
+                runtime_name(source),
+                assignment.role.as_str(),
+                crate::account_admission::ExhaustionStage::MidExecution,
+                continuation_policy.as_ref().map(|_| runtime_name(target)),
+                Some(checkpoint.binding().2),
+            ));
+            if continuation_policy.is_none() {
+                return Err(WeeklyContinuationBlocked.into());
+            }
+        }
+    }
+    let budget_policy = continuation_policy.as_ref().unwrap_or(budget_policy);
+    let weekly_continuation_fallback = continuation_policy.is_some();
     let launch_runtime = assignment_launch_runtime(assignment, options, budget_policy);
+    if let Some(finding) = weekly_launch_refusal(budget_ledger, assignment.role, launch_runtime) {
+        outcome.findings.push(finding);
+        outcome.assignment_failed = true;
+        return Ok(AssignmentExecutionDisposition::Complete);
+    }
     let launch_catalog =
         runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)?;
     let mut runtime_assignment = assignment.clone();
@@ -3703,16 +3799,37 @@ fn prepare_child_attempt_with_purpose<'a>(
             }
         };
     }
-    let budget_reservation = match reserve_dispatch_budget_cancellable(
+    let budget_admission = reserve_dispatch_budget_cancellable(
         &budget_plan,
         budget_config,
         budget_ledger,
         (assignment.role, launch_runtime),
         &command,
         &context.cancellation,
-    )? {
-        DispatchBudgetAdmission::Admitted(reservation) => reservation,
-        DispatchBudgetAdmission::Refused(refusal) => {
+    );
+    let budget_reservation = match budget_admission {
+        Err(error) => {
+            drop(incoming_output_root);
+            drop(capture_output_root);
+            with_supervisor_artifacts(artifacts, |writer, _| {
+                discard_invocation_scratches(writer, &incoming_scratch, &capture_scratch)
+            })?;
+            if weekly_continuation_fallback {
+                return Err(error.context(WeeklyContinuationBlocked));
+            }
+            if refused_by_weekly_allowance(&error) {
+                if let Some(finding) =
+                    weekly_launch_refusal(budget_ledger, assignment.role, launch_runtime)
+                {
+                    outcome.findings.push(finding);
+                    outcome.assignment_failed = true;
+                    return Ok(AssignmentExecutionDisposition::Complete);
+                }
+            }
+            return Err(error);
+        }
+        Ok(DispatchBudgetAdmission::Admitted(reservation)) => reservation,
+        Ok(DispatchBudgetAdmission::Refused(refusal)) => {
             drop(incoming_output_root);
             drop(capture_output_root);
             with_supervisor_artifacts(artifacts, |writer, _| {
@@ -3727,9 +3844,58 @@ fn prepare_child_attempt_with_purpose<'a>(
                 artifacts,
                 journal_parent_id,
             )?;
+            if weekly_continuation_fallback {
+                return Err(WeeklyContinuationBlocked.into());
+            }
             return Ok(AssignmentExecutionDisposition::Complete);
         }
     };
+    if let Some(shared) = budget_ledger
+        .shared_account
+        .as_ref()
+        .filter(|_| continuation_policy.is_none())
+    {
+        if let Some(event) = budget_policy
+            .selector_decisions
+            .iter()
+            .chain(&budget_policy.initial_selector_decisions)
+            .find(|event| event.role == assignment.role)
+        {
+            let input = &event.provenance.normalized_input;
+            if let Some((source, observed)) = input
+                .quota_source
+                .as_ref()
+                .filter(|source| source.runtime.as_str() != runtime_name(launch_runtime))
+                .and_then(|source| {
+                    let now = crate::budget_ledger::unix_now().ok()?;
+                    shared
+                        .weekly_exhaustion(source.runtime.as_str(), now)
+                        .map(|observed| (source, observed))
+                })
+            {
+                let mut checked = input.clone();
+                shared.constrain_weekly_selection(
+                    &mut checked,
+                    source.runtime.as_str(),
+                    crate::budget_ledger::unix_now()?,
+                );
+                if checked
+                    .pools
+                    .iter()
+                    .any(|pool| pool.runtime == runtime_name(launch_runtime) && pool.admission_open)
+                {
+                    outcome.findings.push(account_quota::weekly_finding(
+                        observed,
+                        source.runtime.as_str(),
+                        assignment.role.as_str(),
+                        crate::account_admission::ExhaustionStage::PreLaunch,
+                        Some(runtime_name(launch_runtime)),
+                        None,
+                    ));
+                }
+            }
+        }
+    }
     #[cfg(test)]
     observe_budget_admission_for_test(context.options.run_id.as_str(), "reserved", &assignment.id);
     let pre_action_review_context = if launch_runtime == SupervisorRuntime::Codex {
@@ -3870,6 +4036,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         PreparedChildAttempt {
             attempt_artifacts,
             corrective_retry_used,
+            weekly_continuation_fallback,
             command,
             command_admission,
             worktree_writable_admission,
@@ -4592,6 +4759,13 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         }
     };
     if let Err(error) = budget_reservation.mark_invoked_for_runtime(launch_runtime) {
+        if refused_by_weekly_allowance(&error) {
+            if let Some(finding) =
+                weekly_launch_refusal(budget_reservation.ledger, assignment.role, launch_runtime)
+            {
+                outcome.findings.push(finding);
+            }
+        }
         drop(messaging_server);
         drop(incoming_output_root);
         drop(capture_output_root);
@@ -4818,6 +4992,15 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             preflight.semantic_token,
         ),
     };
+    if let Ok(run) = &external_run_result {
+        record_returned_weekly_exhaustion(
+            outcome,
+            budget_reservation.ledger,
+            launch_runtime,
+            assignment.role,
+            run,
+        );
+    }
     // Settle returned provider observations exactly once before any fallible
     // completion, journal, or reporting work. Keep the result until capture handling.
     let usage_settlement = settle_returned_child_budget(
@@ -5306,6 +5489,13 @@ fn observe_returned_attached_parent_run<'a>(
     diagnostics: &mut Vec<String>,
 ) {
     let assignment = &preflight.assignment;
+    record_returned_weekly_exhaustion(
+        outcome,
+        prepared.budget_reservation.ledger,
+        prepared.launch_runtime,
+        assignment.role,
+        external_run,
+    );
     if let Err(error) =
         record_dispatch_checkpoint(context.artifacts, false, true, &assignment.id, attempt)
     {
@@ -5579,6 +5769,15 @@ fn dispatch_and_capture_attached_parent_attempt<'budget, 'turn>(
         .budget_reservation
         .mark_invoked_for_runtime(prepared.launch_runtime)
     {
+        if refused_by_weekly_allowance(&error) {
+            if let Some(finding) = weekly_launch_refusal(
+                prepared.budget_reservation.ledger,
+                assignment.role,
+                prepared.launch_runtime,
+            ) {
+                outcome.findings.push(finding);
+            }
+        }
         abandon_unstarted_attached_parent(context.artifacts, prepared)?;
         return Err(error);
     }
@@ -6962,7 +7161,7 @@ fn decide_child_attempt(
         attempt_containment_verified,
         attempt_artifacts,
         corrective_retry_used,
-        model_provenance: _,
+        model_provenance,
         external_run,
         _worker_journal_evidence,
         _primary_after,
@@ -7214,12 +7413,16 @@ fn decide_child_attempt(
             gate_terminal: true,
         });
     }
-    let retry_used = should_retry_child_report(
-        &attempt_report,
-        &report_shape_problems,
-        *structural_attempt,
-        plan.max_child_retries,
-    );
+    let weekly_exhaustion = external_run
+        .observed_weekly_allowance_exhaustion()
+        .is_some();
+    let retry_used = !weekly_exhaustion
+        && should_retry_child_report(
+            &attempt_report,
+            &report_shape_problems,
+            *structural_attempt,
+            plan.max_child_retries,
+        );
     attempt_history.push(ChildAttemptHistory {
         attempt,
         report_path: attempt_artifacts.raw_report_relative.clone(),
@@ -7227,6 +7430,20 @@ fn decide_child_attempt(
         structural_problems: report_shape_problems.clone(),
         corrective_retry_used,
     });
+    if weekly_exhaustion
+        && (report_failed(&attempt_report)
+            || !report_shape_problems.is_empty()
+            || !external_process_completed(&external_run, model_provenance.launch_runtime))
+    {
+        attempt_report.status = ReviewStatus::Failed;
+        attempt_report.accepted = false;
+        attempt_report.rejected = true;
+        return Ok(ChildAttemptDisposition::Finish {
+            report: attempt_report,
+            containment_verified: true,
+            gate_terminal: true,
+        });
+    }
     if retry_used {
         outcome
             .health_signals
@@ -7590,6 +7807,22 @@ fn prepare_parent_auditor<'a>(
     let launch_runtime = budget_policy
         .selected_runtime_for(AgentRole::Auditor)
         .unwrap_or(options.runtime);
+    if let Some(finding) = weekly_launch_refusal(budget_ledger, AgentRole::Auditor, launch_runtime)
+    {
+        outcome.findings.push(finding);
+        child_report.status = ReviewStatus::Failed;
+        child_report.accepted = false;
+        child_report.rejected = true;
+        return Ok(ParentAuditorPreparation::GateComplete {
+            verdict: ReviewLensVerdict::for_lens(
+                lens,
+                expected_request.request_binding.clone(),
+                ReviewLensVerdictStatus::ProceduralFailure,
+                ReviewLensCoverage::default(),
+                Vec::new(),
+            )?,
+        });
+    }
     *auditor_attempt = auditor_attempt.saturating_add(1);
     if let Err(error) = preflight.mandatory_worktree_controls.revalidate() {
         record_isolated_assignment_failure(
@@ -8215,6 +8448,13 @@ fn dispatch_and_collect_parent_auditor(
         }
     };
     let auditor_environment_blocked = auditor_run.environment_blocked();
+    record_returned_weekly_exhaustion(
+        outcome,
+        auditor_budget_reservation.ledger,
+        launch_runtime,
+        AgentRole::Auditor,
+        &auditor_run,
+    );
     outcome
         .gate_denials
         .extend(auditor_run.gate_denials().iter().cloned());
@@ -8922,6 +9162,7 @@ fn decide_parent_auditor_gate(
     final_report_path: &Path,
     child_containment_verified: bool,
     child_gate_terminal: bool,
+    weekly_retry_blocked: bool,
     assignment_containment_verified: bool,
     auditor_primary_integrity_failed: bool,
     auditor_sandbox_denied: bool,
@@ -9001,7 +9242,10 @@ fn decide_parent_auditor_gate(
             VerifiedGateContext::new(&assignment.id, failure.source, paths)?,
         )
         .context("failed to construct parent-auditor gate denial")?;
-        if (evidence_only_rejection && !evidence_correction) || procedural_failure {
+        if (evidence_only_rejection && !evidence_correction)
+            || procedural_failure
+            || weekly_retry_blocked
+        {
             tracker.escalate(denial, artifacts, &assignment.id, journal_parent_id)?;
         } else {
             let authorized_denial = tracker.authorize(
@@ -9112,7 +9356,7 @@ fn decide_parent_auditor_gate(
         record_licensed_breakage_follow_up_tasks(artifacts, &assignment.id, review, &tasks)?;
         child_report.generated_follow_up_tasks = tasks;
     }
-    if report_failed(&child_report) && !evidence_only_rejection {
+    if report_failed(&child_report) && !evidence_only_rejection && !weekly_retry_blocked {
         traceability_candidate = None;
     }
     let tracker = outcome
@@ -9507,6 +9751,7 @@ fn execute_supervisor_assignment_inner(
             let mut child_result = None;
             let mut child_containment_verified = false;
             let mut child_gate_terminal = false;
+            let mut child_weekly_exhaustion = false;
             loop {
                 // Keep initial artifact naming (`<id>.json`) when no retries are
                 // configured; expand the loop only if a live Vibe capacity retry
@@ -9740,6 +9985,9 @@ fn execute_supervisor_assignment_inner(
                         containment_verified,
                         gate_terminal,
                     } => {
+                        child_weekly_exhaustion = attempt_external_run
+                            .observed_weekly_allowance_exhaustion()
+                            .is_some();
                         child_result =
                             Some((report, attempted_launch_model_provenance, recorded_attempt));
                         child_containment_verified = containment_verified;
@@ -9773,7 +10021,8 @@ fn execute_supervisor_assignment_inner(
             // A rejected report with no candidate consumer can finalize without
             // repeated Git snapshots on the scheduler's admission path. Retain
             // failed candidates whenever Worker evidence or review needs them.
-            let candidate_required = !report_failed(&child_report)
+            let candidate_required = child_weekly_exhaustion
+                || !report_failed(&child_report)
                 || !assignment.worker_assignments.is_empty()
                 || parent_auditor_required(assignment, &child_report)
                 || context.assignment_metadata.parent_validation.is_some()
@@ -10101,6 +10350,7 @@ fn execute_supervisor_assignment_inner(
                 &final_report_path,
                 child_containment_verified,
                 child_gate_terminal,
+                child_weekly_exhaustion,
                 assignment_containment_verified,
                 auditor_primary_integrity_failed,
                 auditor_sandbox_denied,
@@ -12399,6 +12649,7 @@ mod decomposition_tests {
             &final_report_path,
             true,
             false,
+            false,
             auditor_collection.containment_verified,
             auditor_collection.primary_integrity_failed,
             auditor_collection.sandbox_denied,
@@ -13163,6 +13414,7 @@ mod decomposition_tests {
             options.run_id.as_str(),
             &final_report_path,
             true,
+            false,
             false,
             true,
             false,
@@ -16047,6 +16299,7 @@ done
             run_id.as_str(),
             &context.dirs.reports.join("planning.json"),
             true,
+            false,
             false,
             true,
             false,

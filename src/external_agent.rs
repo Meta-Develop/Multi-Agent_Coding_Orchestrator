@@ -5526,6 +5526,12 @@ impl ExternalAgentRun {
         self.stdout.run_metadata.codex_app_server_usage_complete
     }
 
+    pub(crate) fn observed_weekly_allowance_exhaustion(
+        &self,
+    ) -> Option<crate::account_admission::WeeklyAllowanceExhausted> {
+        self.stdout.run_metadata.weekly_allowance_exhaustion
+    }
+
     pub(crate) fn authenticated_codex_usage_complete(&self) -> bool {
         if self.authenticated_app_server_evidence().is_some() {
             self.authenticated_app_server_usage_complete()
@@ -6363,6 +6369,7 @@ struct ExternalAgentRunMetadata {
     budget_interruption: Option<codex_app_server::BudgetInterruption>,
     live_budget_invocation: Option<crate::supervise_budget::BudgetDispatchInvocation>,
     codex_app_server_parent_evidence: Option<CodexParentEvidence>,
+    weekly_allowance_exhaustion: Option<crate::account_admission::WeeklyAllowanceExhausted>,
     codex_app_server_usage_complete: bool,
     /// Parent launch role only; never serialized or restored from public reports.
     codex_auditor_effort_required: bool,
@@ -13026,6 +13033,8 @@ fn record_completed_app_server_target(
     let mut final_message_error = None;
     if let Ok(outcome) = &protocol {
         report.retain_codex_command_execution_evidence(outcome);
+        report.stdout.run_metadata.weekly_allowance_exhaustion =
+            outcome.weekly_allowance_exhaustion;
         if let Some(error) = &outcome.protocol_error {
             report.error = append_external_error(
                 report.error.take(),

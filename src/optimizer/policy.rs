@@ -509,7 +509,7 @@ impl PolicyLibrary {
                 class_action(CapabilityClass::Worker, AgentRole::Worker, &defaults),
                 class_action(CapabilityClass::Precision, AgentRole::Repairer, &defaults),
                 class_action(CapabilityClass::Frontier, AgentRole::Auditor, &defaults),
-                parallel_topology(),
+                parallel_topology(2),
             )?,
         );
         insert_library_graph(
@@ -926,7 +926,7 @@ fn instantiate_parallel(
                         planner,
                         planner_effort.clone(),
                     ),
-                    parallel_topology(),
+                    parallel_topology(2),
                 )?);
             }
         }
@@ -1091,13 +1091,51 @@ fn sequential_topology(restart: RestartMode) -> TopologySpec {
     }
 }
 
-fn parallel_topology() -> TopologySpec {
+fn parallel_topology(count: u32) -> TopologySpec {
     TopologySpec {
         planner: PlannerTopology::Single,
-        workers: WorkerTopology::Parallel { count: 2 },
+        workers: WorkerTopology::Parallel { count },
         hedge: HedgeTopology::None,
         review: ReviewTopology::Independent,
         restart: RestartMode::Continuation,
+    }
+}
+
+/// Instantiate topology templates before launch binding. Their unbound actions
+/// are placeholders for the supervisor's ordinary model and authority checks.
+pub(super) fn planning_fanout_graph(
+    topology: &super::fanout_decision::FanOutTopology,
+    planning_gate: bool,
+) -> Result<PolicyGraph, OptimizerError> {
+    use super::fanout_decision::FanOutTopology;
+
+    let defaults = ColdStartDefaults::shipped();
+    let worker = class_action(defaults.worker_class, AgentRole::Worker, &defaults);
+    let planner = || class_action(defaults.planner_class, AgentRole::Planner, &defaults);
+    let repair = || class_action(defaults.repair_class, AgentRole::Repairer, &defaults);
+    let mut sequential = sequential_topology(RestartMode::Continuation);
+    match topology {
+        FanOutTopology::SingleWorker if planning_gate => {
+            build_plan_then_execute(policy_id("fanout-single")?, planner(), worker, sequential)
+        }
+        FanOutTopology::SingleWorker => {
+            sequential.planner = PlannerTopology::None;
+            build_direct(policy_id("fanout-single")?, worker, sequential)
+        }
+        FanOutTopology::ParallelWorkers { worker_count } => build_parallel_workers(
+            policy_id(&format!("fanout-parallel-{worker_count}"))?,
+            planner(),
+            worker,
+            repair(),
+            class_action(defaults.planner_class, AgentRole::Auditor, &defaults),
+            parallel_topology(*worker_count),
+        ),
+        FanOutTopology::DelayedHedge { .. } => build_delayed_hedge(
+            policy_id("fanout-delayed-hedge")?,
+            worker,
+            repair(),
+            delayed_hedge_topology(),
+        ),
     }
 }
 

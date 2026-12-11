@@ -100,7 +100,6 @@ const AUTOPILOT_STATUS_MAX_DURATION: Duration = Duration::from_secs(120);
 const AUTOPILOT_ACTIVE_ARTIFACT_MAX_ENTRIES: usize = 256;
 const AUTOPILOT_ACTIVE_ARTIFACT_MAX_TOTAL_PATH_BYTES: usize = 1024 * 1024;
 const AUTOPILOT_ACTIVE_ARTIFACT_MAX_DURATION: Duration = Duration::from_secs(2);
-const AUTOPILOT_SPINE_MAX_DEPTH: &str = "2";
 
 #[derive(Debug, Clone)]
 pub struct AutopilotRunOptions {
@@ -712,16 +711,26 @@ struct FailedStageReport {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct AutopilotInputShape {
-    requested_max_depth: Option<String>,
-    recursive_child_assignments: bool,
+    requested_max_depth: Option<serde_json::Number>,
+    assignments: Option<Value>,
+    max_child_assignments: Option<Value>,
+    run_budget: Option<Value>,
 }
 
 impl AutopilotInputShape {
     fn requests_permission_expansion(&self) -> bool {
-        self.requested_max_depth
-            .as_deref()
-            .is_some_and(|depth| depth != AUTOPILOT_SPINE_MAX_DEPTH)
-            || self.recursive_child_assignments
+        self.requested_max_depth.as_ref().is_some_and(|depth| {
+            !depth.as_u64().is_some_and(|depth| {
+                (1..=u64::from(supervise::SUPERVISOR_ASSIGNMENT_DEPTH_LIMIT)).contains(&depth)
+            })
+        })
+    }
+
+    fn is_explicit(&self) -> bool {
+        self.requested_max_depth.is_some()
+            || self.assignments.is_some()
+            || self.max_child_assignments.is_some()
+            || self.run_budget.is_some()
     }
 }
 
@@ -736,11 +745,24 @@ pub fn autopilot_plan_from_task_file(
     repo: impl AsRef<Path>,
     task_file: impl AsRef<Path>,
 ) -> Result<AutopilotPlan> {
+    let repo = repo.as_ref();
     let loaded = load_autopilot_plan_from_task_file(repo, task_file)?;
     if loaded.input_shape.requests_permission_expansion() {
         bail!(
-            "autopilot plan requests an unsupported supervisor shape; autopilot run supports exactly max_depth 2 and no recursive child_assignments"
+            "autopilot max_depth must be between 1 and {}",
+            supervise::SUPERVISOR_ASSIGNMENT_DEPTH_LIMIT
         );
+    }
+    if loaded.input_shape.is_explicit() {
+        let repo = discover_repo_root(repo)?;
+        validated_autopilot_supervisor_shape(
+            &repo,
+            &loaded.plan,
+            &AutopilotProfile::default(),
+            &loaded.input_shape,
+            "autopilot-shape",
+            RunBudgetLimits::default(),
+        )?;
     }
     Ok(loaded.plan)
 }
@@ -897,21 +919,38 @@ fn autopilot_input_shape(value: &Value) -> Result<AutopilotInputShape> {
             if !number.is_i64() && !number.is_u64() {
                 bail!("autopilot max_depth must be an integer");
             }
-            Ok(number.to_string())
+            Ok(number.clone())
         })
         .transpose()?;
-    let recursive_child_assignments = value
-        .get("assignments")
-        .map(recursive_child_assignments_requested)
-        .transpose()?
-        .unwrap_or(false);
-    Ok(AutopilotInputShape {
+    let shape = AutopilotInputShape {
         requested_max_depth,
-        recursive_child_assignments,
-    })
+        assignments: value.get("assignments").cloned(),
+        max_child_assignments: value.get("max_child_assignments").cloned(),
+        run_budget: value.get("run_budget").cloned(),
+    };
+    if shape.is_explicit() {
+        for field in [
+            "assignment_schedule",
+            "execution_target",
+            "evidence_only_reaudit",
+            "generated_follow_up",
+            "role_models",
+            "review_lenses",
+            "review_aggregation_policy",
+        ] {
+            if value.get(field).is_some() {
+                bail!("autopilot shape cannot set supervisor authority field '{field}'");
+            }
+        }
+    }
+    Ok(shape)
 }
 
-fn recursive_child_assignments_requested(assignments: &Value) -> Result<bool> {
+fn collect_autopilot_assignment_lineage(
+    assignments: &Value,
+    parent: Option<usize>,
+    lineage: &mut Vec<Option<usize>>,
+) -> Result<()> {
     let assignments = assignments
         .as_array()
         .context("autopilot assignments must be an array when supplied")?;
@@ -919,17 +958,206 @@ fn recursive_child_assignments_requested(assignments: &Value) -> Result<bool> {
         let assignment = assignment
             .as_object()
             .context("autopilot assignment entries must be objects")?;
-        let Some(children) = assignment.get("child_assignments") else {
-            continue;
-        };
-        let children = children
-            .as_array()
-            .context("autopilot child_assignments must be an array")?;
-        if !children.is_empty() {
-            return Ok(true);
+        for field in assignment.keys() {
+            if !matches!(
+                field.as_str(),
+                "id" | "phase"
+                    | "role"
+                    | "role_category"
+                    | "assigned_paths"
+                    | "semantic_symbols"
+                    | "semantic_modules"
+                    | "task"
+                    | "notes"
+                    | "environment_requirements"
+                    | "worker_assignments"
+                    | "child_assignments"
+            ) {
+                bail!("autopilot assignment shape cannot set '{field}'");
+            }
+        }
+        if let Some(workers) = assignment.get("worker_assignments") {
+            for worker in workers
+                .as_array()
+                .context("autopilot worker_assignments must be an array")?
+            {
+                for field in worker
+                    .as_object()
+                    .context("autopilot worker entries must be objects")?
+                    .keys()
+                {
+                    if !matches!(
+                        field.as_str(),
+                        "id" | "role"
+                            | "role_category"
+                            | "assigned_paths"
+                            | "semantic_symbols"
+                            | "semantic_modules"
+                            | "task"
+                            | "environment_requirements"
+                    ) {
+                        bail!("autopilot worker shape cannot set '{field}'");
+                    }
+                }
+            }
+        }
+        let index = lineage.len();
+        lineage.push(parent);
+        if let Some(children) = assignment.get("child_assignments") {
+            if !children.is_array() {
+                bail!("autopilot child_assignments must be an array");
+            }
+            collect_autopilot_assignment_lineage(children, Some(index), lineage)?;
         }
     }
-    Ok(false)
+    Ok(())
+}
+
+fn validated_autopilot_supervisor_shape(
+    repo: &Path,
+    plan: &AutopilotPlan,
+    profile: &AutopilotProfile,
+    shape: &AutopilotInputShape,
+    agent_id: &str,
+    budget_overrides: RunBudgetLimits,
+) -> Result<Value> {
+    let requested_depth = shape
+        .requested_max_depth
+        .as_ref()
+        .and_then(serde_json::Number::as_u64);
+    let mut supervisor = supervisor_plan_for_attempt(plan, profile, agent_id, 1, &[]);
+    if requested_depth == Some(1) {
+        // Root assignments occupy schedule slot 2, including a direct Worker
+        // whose observed coordination depth is 1.
+        let assignment = &mut supervisor.assignments[0];
+        assignment.role = AgentRole::Worker;
+        assignment.role_category = Some(AgentRole::Worker.authority_category());
+        assignment.worker_assignments.clear();
+    }
+    let schedule_root_depth = supervisor.max_depth;
+    let mut document = serde_json::to_value(supervisor)?;
+    let mut lineage = vec![None];
+    if let Some(assignments) = &shape.assignments {
+        lineage.clear();
+        collect_autopilot_assignment_lineage(assignments, None, &mut lineage)?;
+        document["assignments"] = assignments.clone();
+        document["max_child_assignments"] = serde_json::json!(lineage.len());
+    }
+    if let Some(maximum) = &shape.max_child_assignments {
+        document["max_child_assignments"] = maximum.clone();
+    }
+    if let Some(budget) = &shape.run_budget {
+        document["run_budget"] = budget.clone();
+    }
+    let mut depths = Vec::with_capacity(lineage.len());
+    for parent in &lineage {
+        let depth = parent.map_or(u64::from(schedule_root_depth), |index| depths[index] + 1);
+        depths.push(depth);
+    }
+    let schedule_depth = depths
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(u64::from(schedule_root_depth));
+    document["max_depth"] = serde_json::json!(requested_depth
+        .map(|depth| depth.max(u64::from(schedule_root_depth)))
+        .unwrap_or(schedule_depth));
+    let bytes = serde_json::to_vec(&document)?;
+    let prepared = supervise::prepare_supervisor_plan_input(
+        &bytes,
+        repo,
+        budget_overrides,
+        Some(SupervisorRuntime::Codex),
+        false,
+        None,
+        |_| Ok(()),
+    )
+    .context("autopilot shape failed supervisor plan validation")?;
+    let assignments = &prepared.plan().assignments;
+    if assignments.len() != lineage.len() {
+        bail!("validated supervisor assignments differ from the authored autopilot tree");
+    }
+    let mut authority_ids = assignments
+        .iter()
+        .map(|assignment| assignment.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut schedule = Vec::with_capacity(assignments.len());
+    for (index, assignment) in assignments.iter().enumerate() {
+        let parent = lineage[index].map(|parent| &assignments[parent]);
+        if assignment.category_is_operator_override()
+            || assignment
+                .worker_assignments
+                .iter()
+                .any(WorkerAssignment::category_is_operator_override)
+            || (requested_depth == Some(1)
+                && (parent.is_some() || assignment.role == AgentRole::ChildOrchestrator))
+            || parent.is_some_and(|parent| {
+                parent.role != AgentRole::ChildOrchestrator
+                    || parent.phase != AssignmentPhase::Planning
+            })
+        {
+            bail!(
+                "autopilot assignment '{}' exceeds its coordination authority",
+                assignment.id
+            );
+        }
+        let (paths, symbols, modules) = parent.map_or(
+            (
+                &plan.assigned_paths,
+                &plan.semantic_symbols,
+                &plan.semantic_modules,
+            ),
+            |parent| {
+                (
+                    &parent.assigned_paths,
+                    &parent.semantic_symbols,
+                    &parent.semantic_modules,
+                )
+            },
+        );
+        if assignment.assigned_paths.is_empty()
+            || !assignment
+                .assigned_paths
+                .iter()
+                .all(|path| paths.iter().any(|scope| path.starts_with(scope)))
+            || !assignment
+                .semantic_symbols
+                .iter()
+                .all(|symbol| symbols.contains(symbol))
+            || !assignment
+                .semantic_modules
+                .iter()
+                .all(|module| modules.contains(module))
+        {
+            bail!(
+                "autopilot assignment '{}' exceeds or omits its authorized scope",
+                assignment.id
+            );
+        }
+        for worker in &assignment.worker_assignments {
+            if !authority_ids.insert(worker.id.as_str())
+                || worker.assigned_paths.is_empty()
+                || !worker
+                    .semantic_symbols
+                    .iter()
+                    .all(|symbol| assignment.semantic_symbols.contains(symbol))
+                || !worker
+                    .semantic_modules
+                    .iter()
+                    .all(|module| assignment.semantic_modules.contains(module))
+            {
+                bail!("autopilot worker '{}' duplicates an authority identity or exceeds or omits its authorized scope", worker.id);
+            }
+        }
+        schedule.push(AssignmentScheduleEntry {
+            assignment_id: assignment.id.clone(),
+            parent_assignment_id: parent.map(|parent| parent.id.clone()),
+            depth: u8::try_from(depths[index]).context("autopilot schedule depth overflowed")?,
+            flattened_index: index,
+        });
+    }
+    document["assignment_schedule"] = serde_json::to_value(schedule)?;
+    Ok(document)
 }
 
 fn apply_autopilot_input_shape_gate(
@@ -1023,17 +1251,23 @@ fn autopilot_authority_plan(
         }
     }
 
-    // Planner output uses the same observe_hierarchy layer count via
-    // `supervise::coordination_topology_from_plan`; this executor record is the
-    // launched-graph counterpart of that topology.
-    let observed = observe_hierarchy(assignments.iter().map(|assignment| ObservedHierarchyNode {
-        id: assignment.id.as_str(),
-        parent: assignment.parent_id.as_deref(),
-        coordinator: assignment.category == AuthorityRoleCategory::DelegatingCoordinator,
-    }));
+    // Coordination depth includes the terminal work layer. Reviewers are
+    // attached to each assignment and add no layer of delegation authority.
+    let observed = observe_hierarchy(
+        assignments
+            .iter()
+            .filter(|assignment| assignment.role != AgentRole::Auditor)
+            .map(|assignment| ObservedHierarchyNode {
+                id: assignment.id.as_str(),
+                parent: assignment.parent_id.as_deref(),
+                coordinator: false,
+            }),
+    );
     Ok(AutopilotAuthorityPlan {
         selection_source: if planner_derived {
             "effective_planner_output"
+        } else if input_shape.is_explicit() {
+            "validated_autopilot_plan"
         } else {
             "effective_autopilot_spine"
         }
@@ -1347,6 +1581,16 @@ fn supervisor_terminal_cleanup_completed(report: &SupervisorFinalReport) -> bool
             == released_semantic_tokens
 }
 
+fn supervisor_accepted_for_integration(report: &SupervisorFinalReport) -> bool {
+    report.runtime != SupervisorRuntime::Fake
+        && report.success
+        && report.accepted
+        && report.publishable
+        && !report.rejected
+        && report.status == ReviewStatus::Succeeded
+        && report.run_lifecycle == supervise::SupervisorRunLifecycle::Finalized
+}
+
 fn cancelled_cascade_cleanup_completed(
     repo: &Path,
     cascade: &supervise::SupervisorCascadeOutcome,
@@ -1591,6 +1835,19 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         &plan.assigned_paths,
         &input_shape,
     )?;
+    let authored_shape = if !safety.refused && input_shape.is_explicit() {
+        let agent_id = attempt_agent_id(&options.run_id, 1)?;
+        Some(validated_autopilot_supervisor_shape(
+            &repo,
+            &plan,
+            &requested_profile,
+            &input_shape,
+            &agent_id,
+            budget_overrides,
+        )?)
+    } else {
+        None
+    };
     let repository_bindings = RepositoryPathBindings::bind(&repo)?;
     verify_after_autopilot_safety(&repository_bindings)?;
 
@@ -1610,15 +1867,23 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         None,
     );
     let run_dir = artifact_writer.run_dir().to_path_buf();
-    if let Some(derived_supervisor_plan) = effective_derived_plan {
+    let authored_plan_record = if let Some(derived_supervisor_plan) = effective_derived_plan {
         write_private_json(
             &mut artifact_writer,
             &artifacts.plan,
             derived_supervisor_plan,
         )?;
+        None
+    } else if let Some(authored_shape) = &authored_shape {
+        Some(artifact_writer.write_json(
+            &artifacts.plan,
+            authored_shape,
+            ArtifactFileDisposition::PrivateEvidence,
+        )?)
     } else {
         write_private_json(&mut artifact_writer, &artifacts.plan, &plan)?;
-    }
+        None
+    };
 
     if safety.refused {
         write_skipped_stage_reports(&mut artifact_writer, "typed_preflight_gate_denial")?;
@@ -1697,7 +1962,18 @@ fn run_autopilot_with_profile_retention_and_dispatch(
 
     let agent_id = attempt_agent_id(&options.run_id, 1)?;
     let supervisor_run_id = RunId::new(format!("{}-supervise", options.run_id.as_str()))?;
-    let supervisor_plan = match effective_derived_plan {
+    let authored_document = if let Some(record) = authored_plan_record {
+        let (_, document) = supervise::supervisor_plan_and_document_from_task_file(
+            &repo,
+            run_dir.join(&artifacts.plan),
+        )
+        .context("failed to normalize the validated autopilot supervisor shape")?;
+        artifact_writer.read_authenticated(&record.path, usize::try_from(record.bytes)?)?;
+        Some(document)
+    } else {
+        None
+    };
+    let supervisor_plan = match effective_derived_plan.or(authored_document.as_deref()) {
         Some(derived_supervisor_plan) => derived_supervisor_plan.clone(),
         None => serde_json::to_value(supervisor_plan_for_attempt(
             &plan,
@@ -1849,9 +2125,10 @@ fn run_autopilot_with_profile_retention_and_dispatch(
     // Goal decomposition can admit multiple independent planning roots. Capability-bound
     // worktree creation revalidates one shared repository-cleanliness capability before and after
     // each create, so overlapping creates can invalidate a peer's held Git-directory generation.
-    // Keep only this trusted multi-root source serial until creation itself has a serialized
-    // capability boundary; authored one-assignment Autopilot behavior remains unchanged.
-    let cascade_concurrency_policy = if goal_derived_supervisor_plan {
+    // Serial admission also keeps authored multi-root worktree creation inside that boundary.
+    let cascade_concurrency_policy = if goal_derived_supervisor_plan
+        || (authored_document.is_some() && effective_supervisor_plan.assignments.len() > 1)
+    {
         SupervisorConcurrencyPolicy::Fixed(NonZeroUsize::MIN)
     } else {
         SupervisorConcurrencyPolicy::default()
@@ -1955,7 +2232,9 @@ fn run_autopilot_with_profile_retention_and_dispatch(
                     supervise::AutopilotSourceDispatchBinding {
                         started: &source_dispatch_started,
                         expected_head: expected_source_head,
-                        generated_document: derived_supervisor_plan.as_ref(),
+                        generated_document: derived_supervisor_plan
+                            .as_ref()
+                            .or(authored_document.as_ref()),
                     },
                     &mut follow_up_profile_gate,
                 )
@@ -2189,6 +2468,14 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         || before_dispatch_denial
             .as_ref()
             .is_some_and(source_head_execution_base_denial);
+    let supervisor_completed = if runtime == SupervisorRuntime::Fake {
+        supervisor.runtime == SupervisorRuntime::Fake
+            && supervisor.success
+            && !supervisor.rejected
+            && supervisor.status == ReviewStatus::Succeeded
+    } else {
+        supervisor_accepted_for_integration(&supervisor)
+    };
     let status = if cancellation_cleanup_completed {
         AutopilotRunStatus::Cancelled
     } else if cancellation_was_observed {
@@ -2198,7 +2485,7 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         || source_base_refused
     {
         AutopilotRunStatus::Refused
-    } else if supervisor.success && follow_up_cascade_success && !execution_profile_mismatch {
+    } else if supervisor_completed && follow_up_cascade_success && !execution_profile_mismatch {
         AutopilotRunStatus::Succeeded
     } else {
         AutopilotRunStatus::Failed
@@ -2222,8 +2509,10 @@ fn run_autopilot_with_profile_retention_and_dispatch(
         "inspect the typed requested/observed profile mismatch; autopilot performed no publication, merge, or follow-up dispatch"
     } else if !follow_up_cascade_success {
         "inspect the generated follow-up cascade report, authenticated queue if present, typed denials or environment failures, and subordinate reports; no publication or merge was performed"
-    } else if supervisor.success {
+    } else if supervisor_completed {
         "inspect the isolated supervise and bounded generated follow-up results, then use explicit human-approved arbitration or merge preview/apply; autopilot performed no publication or merge"
+    } else if supervisor.success {
+        "inspect the supervisor's terminal acceptance evidence for every scheduled assignment before integration"
     } else {
         "inspect the typed supervisor denials and environment failures; autopilot performed no publication, merge, or follow-up dispatch"
     };
@@ -2442,7 +2731,7 @@ fn run_autopilot_plan_file_disabled_legacy(
         )?;
         attempt_summary.supervisor_status = review_status_label(supervisor.status).to_string();
 
-        if !supervisor.success || !supervisor.publishable {
+        if !supervisor_accepted_for_integration(&supervisor) {
             write_skipped_report(&mut artifact_writer, "pr-report.json", "supervisor_failed")?;
             write_skipped_report(
                 &mut artifact_writer,

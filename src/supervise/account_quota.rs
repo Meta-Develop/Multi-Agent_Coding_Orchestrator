@@ -5,8 +5,14 @@
 //! must map to its SAME account ID and authority, irrespective of execution
 //! host/workspace. No binding leaves existing local admission unchanged.
 
+use super::{
+    runtime_name, AgentRole, Finding, FindingSeverity, RunBudgetLedger, SupervisorRuntime,
+};
 use crate::{
-    account_admission::{CoordinatorAccountAdmission, CoordinatorAccountReservation},
+    account_admission::{
+        CoordinatorAccountAdmission, CoordinatorAccountReservation, ExhaustionStage,
+        WeeklyAllowanceExhausted,
+    },
     peer_quota::PeerQuotaError,
 };
 use std::{
@@ -86,25 +92,250 @@ fn validate_routes(routes: &[SharedAccountRoute]) -> Result<(), PeerQuotaError> 
 pub(crate) struct SharedAccountDispatch {
     routes: BTreeMap<String, CoordinatorAccountAdmission>,
     reservations: Arc<Mutex<DispatchReservations>>,
+    weekly_exhaustions: Arc<Mutex<BTreeMap<u64, WeeklyAllowanceExhausted>>>,
 }
 
 type DispatchReservations = BTreeMap<u64, (String, Option<CoordinatorAccountReservation>)>;
+
+// A cached provider notice can close admission during its freshness window.
+// It cannot supply positive capacity or replace the coordinator's reservation.
+pub(crate) const WEEKLY_NOTICE_MAX_AGE_SECS: u64 = 300;
+pub(crate) const WEEKLY_WARNING_PREFIX: &str = "Weekly account allowance exhausted";
+
+pub(super) fn weekly_launch_refusal(
+    ledger: &RunBudgetLedger,
+    role: AgentRole,
+    runtime: SupervisorRuntime,
+) -> Option<Finding> {
+    let now = crate::budget_ledger::unix_now().ok()?;
+    let runtime = runtime_name(runtime);
+    let observed = ledger
+        .shared_account
+        .as_ref()?
+        .weekly_exhaustion(runtime, now)?;
+    Some(weekly_finding(
+        observed,
+        runtime,
+        role.as_str(),
+        ExhaustionStage::PreLaunch,
+        None,
+        None,
+    ))
+}
+
+pub(super) fn weekly_finding(
+    observation: WeeklyAllowanceExhausted,
+    runtime: &str,
+    role: &str,
+    stage: ExhaustionStage,
+    fallback_runtime: Option<&str>,
+    checkpoint_attempt: Option<usize>,
+) -> Finding {
+    let reset = observation.reset_at_secs.map_or_else(
+        || "unknown".to_owned(),
+        |reset| format!("{reset} (Unix seconds)"),
+    );
+    let guidance = if observation.reset_at_secs.is_some() {
+        "Wait for the reset and obtain fresh authorized capacity evidence"
+    } else {
+        "Obtain a trusted reset time or fresh authorized capacity evidence"
+    };
+    let action = match (stage, fallback_runtime, checkpoint_attempt) {
+        (ExhaustionStage::PreLaunch, Some(target), _) => format!(
+            "Excluded routes on that allowance and selected authorized route {target}; dispatch requires ordinary admission."
+        ),
+        (ExhaustionStage::PreLaunch, None, _) => format!(
+            "Withheld the launch on that allowance. {guidance} before retrying, or authorize a separately funded route."
+        ),
+        (ExhaustionStage::MidExecution, Some(target), Some(attempt)) => format!(
+            "Excluded routes on that allowance and selected authorized route {target} for the verified continuation after attempt {attempt}; dispatch requires ordinary admission."
+        ),
+        (ExhaustionStage::MidExecution, None, Some(attempt)) => format!(
+            "Withheld the continuation after attempt {attempt} and retained its verified checkpoint. {guidance}, or authorize a separately funded route that meets the same gates."
+        ),
+        (ExhaustionStage::MidExecution, _, None) => format!(
+            "Recorded exhaustion during execution. Keep recorded checkpoints and reconcile a verified restart point before relaunching interrupted work. {guidance}, or authorize a separately funded route that meets the same gates."
+        ),
+    };
+    Finding {
+        severity: FindingSeverity::Warning,
+        message: format!(
+            "{WEEKLY_WARNING_PREFIX} for runtime {runtime}, role {role}. Reset: {reset}. {action}"
+        ),
+        paths: Vec::new(),
+    }
+}
 
 pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError> {
     let routes = ROUTES
         .with(|slot| slot.borrow().clone())
         .unwrap_or_default();
     validate_routes(&routes)?;
-    Ok((!routes.is_empty()).then(|| SharedAccountDispatch {
-        routes: routes
-            .iter()
-            .map(|route| (route.runtime.clone(), route.admission.clone()))
-            .collect(),
-        reservations: Arc::new(Mutex::new(BTreeMap::new())),
+    Ok((!routes.is_empty()).then(|| {
+        let dispatch = SharedAccountDispatch {
+            routes: routes
+                .iter()
+                .map(|route| (route.runtime.clone(), route.admission.clone()))
+                .collect(),
+            reservations: Arc::new(Mutex::new(BTreeMap::new())),
+            weekly_exhaustions: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        for route in routes {
+            if let Some(observation) = route.admission.weekly_exhaustion() {
+                if let Ok(now) = crate::budget_ledger::unix_now() {
+                    dispatch.record_weekly_exhaustion(&route.runtime, observation, now);
+                }
+            }
+        }
+        dispatch
     }))
 }
 
 impl SharedAccountDispatch {
+    pub(super) fn record_weekly_exhaustion(
+        &self,
+        runtime: &str,
+        observation: WeeklyAllowanceExhausted,
+        received_at_secs: u64,
+    ) {
+        if observation.observed_at_secs == 0
+            || observation.observed_at_secs > received_at_secs
+            || observation
+                .reset_at_secs
+                .is_some_and(|reset| reset <= observation.observed_at_secs)
+        {
+            return;
+        }
+        let Some(route) = self.routes.get(runtime) else {
+            return;
+        };
+        let mut observations = self
+            .weekly_exhaustions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = observations
+            .entry(route.account_id())
+            .or_insert(observation);
+        if observation.observed_at_secs >= current.observed_at_secs {
+            let previous_reset = current
+                .reset_at_secs
+                .filter(|reset| *reset > observation.observed_at_secs);
+            *current = WeeklyAllowanceExhausted {
+                reset_at_secs: observation.reset_at_secs.or(previous_reset),
+                ..observation
+            };
+        }
+    }
+
+    pub(super) fn weekly_exhaustion(
+        &self,
+        runtime: &str,
+        now_secs: u64,
+    ) -> Option<WeeklyAllowanceExhausted> {
+        self.last_weekly_exhaustion(runtime)
+            .filter(|observation| observation.is_current(now_secs, WEEKLY_NOTICE_MAX_AGE_SECS))
+    }
+
+    fn last_weekly_exhaustion(&self, runtime: &str) -> Option<WeeklyAllowanceExhausted> {
+        let account = self.routes.get(runtime)?.account_id();
+        self.weekly_exhaustions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&account)
+            .copied()
+    }
+
+    fn weekly_admission_error(&self, runtime: &str, now_secs: u64) -> Option<PeerQuotaError> {
+        let observation = self.last_weekly_exhaustion(runtime)?;
+        if observation
+            .reset_at_secs
+            .is_some_and(|reset| reset <= now_secs)
+        {
+            return None;
+        }
+        Some(
+            if observation.is_current(now_secs, WEEKLY_NOTICE_MAX_AGE_SECS) {
+                PeerQuotaError::QuotaExhausted
+            } else {
+                // A stale warning is unknown capacity. Require reconciliation rather
+                // than reopening this allowance before a known reset.
+                PeerQuotaError::LedgerStale
+            },
+        )
+    }
+
+    /// Require both the exact operator pool grant and a distinct coordinator
+    /// account. The actual target still reserves and claims that account.
+    pub(super) fn constrain_weekly_selection(
+        &self,
+        input: &mut crate::selection::SelectionInput,
+        source_runtime: &str,
+        now_secs: u64,
+    ) {
+        self.constrain_weekly_pools(
+            &mut input.pools,
+            input.quota_source.as_ref(),
+            source_runtime,
+            now_secs,
+        );
+    }
+
+    fn constrain_weekly_pools(
+        &self,
+        pools: &mut [crate::selection::RuntimePoolState],
+        quota_source: Option<&crate::optimizer::quota_pools::PoolReference>,
+        source_runtime: &str,
+        now_secs: u64,
+    ) {
+        use crate::optimizer::quota_pools::{ExhaustionBehavior, PoolKind};
+
+        if self.weekly_exhaustion(source_runtime, now_secs).is_none() {
+            for pool in pools {
+                if self
+                    .weekly_admission_error(&pool.runtime, now_secs)
+                    .is_some()
+                {
+                    pool.admission_open = false;
+                }
+            }
+            return;
+        }
+        let Some(source_account) = self.routes.get(source_runtime) else {
+            return;
+        };
+        let authorized = pools
+            .iter()
+            .find(|pool| {
+                pool.runtime == source_runtime
+                    && pool.pool_reference.is_some()
+                    && pool.pool_reference.as_ref() == quota_source
+                    && pool.exhaustion_behavior == Some(ExhaustionBehavior::Degrade)
+            })
+            .map(|pool| pool.authorized_alternatives.clone())
+            .unwrap_or_default();
+        for pool in pools {
+            let approved = pool
+                .pool_reference
+                .as_ref()
+                .is_some_and(|pool| authorized.contains(pool))
+                && matches!(
+                    pool.pool_kind,
+                    Some(PoolKind::SubscriptionIncluded | PoolKind::PrepaidCredits)
+                )
+                && pool.entitlement_bounded
+                && pool.entitlement_remaining_units > 0
+                && pool.marginal_cost_microunits == 0
+                && self
+                    .routes
+                    .get(&pool.runtime)
+                    .is_some_and(|target| target.separately_entitled_from(source_account))
+                && self
+                    .weekly_admission_error(&pool.runtime, now_secs)
+                    .is_none();
+            pool.admission_open &= approved;
+        }
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, DispatchReservations>, PeerQuotaError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         loop {
@@ -124,6 +355,10 @@ impl SharedAccountDispatch {
         let Some(route) = self.routes.get(runtime) else {
             return Ok(());
         };
+        let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
+        if let Some(error) = self.weekly_admission_error(runtime, now) {
+            return Err(error);
+        }
         let reservation = route.reserve()?;
         let mut reservations = self.lock()?;
         if reservations.contains_key(&id) {
@@ -134,6 +369,12 @@ impl SharedAccountDispatch {
     }
 
     pub(crate) fn claim(&self, id: u64, runtime: &str) -> Result<(), PeerQuotaError> {
+        if self.routes.contains_key(runtime) {
+            let now = crate::budget_ledger::unix_now().map_err(|_| PeerQuotaError::ClockSkew)?;
+            if let Some(error) = self.weekly_admission_error(runtime, now) {
+                return Err(error);
+            }
+        }
         let reservation = {
             let mut held = self.lock()?;
             match held.get_mut(&id) {

@@ -581,7 +581,7 @@ fn valid_turn_started(line: &[u8]) -> bool {
 
 // Codex emits account-wide rate-limit telemetry during a turn. It has no
 // thread/turn identity and conveys no execution authority, so validate the
-// original bounded JSON against the published shape before ignoring it.
+// original bounded JSON against the published shape before using it as evidence.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountRateLimitsUpdated {
@@ -644,6 +644,45 @@ fn valid_account_rate_limits_updated(line: &[u8]) -> bool {
             serde_json::from_slice::<AccountRateLimitsUpdated>(line),
             Ok(AccountRateLimitsUpdated { method, .. }) if method == "account/rateLimits/updated"
         )
+}
+
+// Called only for a bounded, validated notification from the owned app-server
+// transport. A generic rate limit, a model-specific bucket, or a short window
+// cannot establish exhaustion of the Codex account's weekly allowance.
+fn weekly_allowance_exhaustion(
+    message: &Value,
+    received_at_secs: u64,
+) -> Option<crate::account_admission::WeeklyAllowanceExhausted> {
+    let snapshot = message.pointer("/params/rateLimits")?;
+    if snapshot.get("limitId")?.as_str()? != "codex" {
+        return None;
+    }
+    let mut weekly = ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|key| snapshot.get(key))
+        .filter(|window| window.get("windowDurationMins").and_then(Value::as_u64) == Some(10_080));
+    let window = weekly.next()?;
+    if weekly.next().is_some() || window.get("usedPercent").and_then(Value::as_u64) != Some(100) {
+        return None;
+    }
+    let observed_at_secs = match message.get("emittedAtMs").filter(|value| !value.is_null()) {
+        Some(value) => value.as_u64()? / 1_000,
+        None => received_at_secs,
+    };
+    let reset_at_secs = match window.get("resetsAt").filter(|value| !value.is_null()) {
+        Some(value) => Some(value.as_u64()?),
+        None => None,
+    };
+    let observation = crate::account_admission::WeeklyAllowanceExhausted {
+        observed_at_secs,
+        reset_at_secs,
+    };
+    observation
+        .is_current(
+            received_at_secs,
+            crate::supervise::account_quota::WEEKLY_NOTICE_MAX_AGE_SECS,
+        )
+        .then_some(observation)
 }
 
 // Validate the envelope from original bytes so duplicate correlation keys cannot
@@ -1260,6 +1299,8 @@ pub(crate) struct AppServerOutcome {
     /// Final cumulative token snapshot for this fresh ephemeral thread. A missing
     /// notification stays unknown; it must never become a zero-cost turn.
     pub(crate) token_usage: Option<AppServerTokenUsage>,
+    pub(crate) weekly_allowance_exhaustion:
+        Option<crate::account_admission::WeeklyAllowanceExhausted>,
     /// Exact bounded error-item notice, retained only for a model reroute.
     pub(crate) reroute_message: Option<String>,
     pub(crate) completed_items: usize,
@@ -2240,6 +2281,7 @@ where
         resolved_model: resolved_model.clone(),
         resolved_effort: resolved_effort.clone(),
         token_usage: None,
+        weekly_allowance_exhaustion: None,
         reroute_message: None,
         completed_items: 0,
         item_outcomes: Vec::new(),
@@ -2704,6 +2746,7 @@ where
     let mut refused_ceiling_expansions = 0usize;
     let mut turn_started_seen = false;
     let mut account_rate_limit_notices = 0usize;
+    let mut weekly_exhaustion = None;
     let mut moderation_metadata_notices = 0usize;
     let mut warning_notices = 0usize;
     let mut token_usage = None;
@@ -2850,6 +2893,18 @@ where
                         message: "account rate-limit notifications exceeded their bound"
                             .to_string(),
                     });
+                }
+                if let Some(observation) = crate::budget_ledger::unix_now()
+                    .ok()
+                    .and_then(|now| weekly_allowance_exhaustion(&message, now))
+                {
+                    if weekly_exhaustion.is_none_or(
+                        |previous: crate::account_admission::WeeklyAllowanceExhausted| {
+                            observation.observed_at_secs >= previous.observed_at_secs
+                        },
+                    ) {
+                        weekly_exhaustion = Some(observation);
+                    }
                 }
             }
             "turn/started" => {
@@ -3612,6 +3667,7 @@ where
                     resolved_model: resolved_model.clone(),
                     resolved_effort: resolved_effort.clone(),
                     token_usage,
+                    weekly_allowance_exhaustion: weekly_exhaustion,
                     reroute_message: reroute_message.clone(),
                     completed_items: completed_items.len(),
                     item_outcomes: item_outcomes.clone(),
@@ -3854,6 +3910,7 @@ where
             resolved_model,
             resolved_effort,
             token_usage,
+            weekly_allowance_exhaustion: weekly_exhaustion,
             reroute_message,
             completed_items: completed_items.len(),
             item_outcomes,
@@ -6040,6 +6097,33 @@ mod tests {
         }}})
     }
 
+    #[test]
+    fn native_weekly_exhaustion_requires_current_account_wide_weekly_evidence() {
+        let mut notice = captured_rate_limit_notice();
+        let now = 1_000;
+        notice["params"]["rateLimits"]["primary"]["usedPercent"] = json!(100);
+        assert!(weekly_allowance_exhaustion(&notice, now).is_none());
+        notice["params"]["rateLimits"]["secondary"] =
+            json!({"usedPercent":100,"windowDurationMins":10080,"resetsAt":null});
+        let observed = weekly_allowance_exhaustion(&notice, now).unwrap();
+        assert_eq!(observed.observed_at_secs, now);
+        assert_eq!(observed.reset_at_secs, None);
+        notice["params"]["rateLimits"]["secondary"]["resetsAt"] = json!(1_600);
+        assert_eq!(
+            weekly_allowance_exhaustion(&notice, now)
+                .unwrap()
+                .reset_at_secs,
+            Some(1_600)
+        );
+        let mut other_bucket = notice.clone();
+        other_bucket["params"]["rateLimits"]["limitId"] = json!("model-specific");
+        assert!(weekly_allowance_exhaustion(&other_bucket, now).is_none());
+        notice["emittedAtMs"] = json!(699_000);
+        assert!(weekly_allowance_exhaustion(&notice, now).is_none());
+        notice["emittedAtMs"] = json!(1_001_000);
+        assert!(weekly_allowance_exhaustion(&notice, now).is_none());
+    }
+
     fn captured_moderation_notice() -> Value {
         // R27 real 0.144.4 worker capture, with IDs replaced and category flags
         // reduced. This is provider telemetry, never command or report evidence.
@@ -6228,6 +6312,21 @@ mod tests {
         assert_eq!(
             outcome.command_execution_evidence,
             baseline.command_execution_evidence
+        );
+    }
+
+    #[test]
+    fn observed_turn_retains_weekly_allowance_exhaustion_without_inventing_a_reset() {
+        let mut messages = command_observation_messages();
+        let mut notice = captured_rate_limit_notice();
+        notice["params"]["rateLimits"]["secondary"] =
+            json!({"usedPercent":100,"windowDurationMins":10080,"resetsAt":null});
+        messages.insert(4, notice);
+        let outcome = run_command_observation_messages(messages).expect("account telemetry");
+        assert_eq!(outcome.status, TurnTerminalStatus::Completed);
+        assert_eq!(
+            outcome.weekly_allowance_exhaustion.unwrap().reset_at_secs,
+            None
         );
     }
 

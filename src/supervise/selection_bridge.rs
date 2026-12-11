@@ -1197,6 +1197,10 @@ fn initialize_supervisor_selection_with_task_binding(
     };
     let frozen_quota_ledger =
         selection_preflight::freeze_quota_ledger(quota_context, quota_ledger)?;
+    let shared_account = match quota_ledger {
+        Some(ledger) => ledger.shared_account.clone(),
+        None => super::account_quota::capture()?,
+    };
     for role in roles.iter().copied() {
         let result = (|| -> Result<_> {
             let debug_override = plan
@@ -1282,6 +1286,20 @@ fn initialize_supervisor_selection_with_task_binding(
                 quota_context,
                 frozen_quota_ledger.as_ref(),
             )?;
+            if let Some(shared) = &shared_account {
+                let source_runtime = input
+                    .debug_override
+                    .as_ref()
+                    .map_or(runtime_name(runtime), |request| {
+                        request.candidate.runtime.as_str()
+                    })
+                    .to_owned();
+                shared.constrain_weekly_selection(
+                    &mut input,
+                    &source_runtime,
+                    crate::budget_ledger::unix_now()?,
+                );
+            }
             let routing_policy = frozen_policy.as_ref().map(|frozen| {
                 crate::selection::routing_policy::RoutingPolicyReceipt {
                     frozen: frozen.clone(),
@@ -1815,19 +1833,40 @@ pub(super) fn reselect_assignment_from_supplied_catalog_snapshot(
                 );
         input.signals.accepted_task_cost_observations =
             state.accepted_task_cost_observations.clone();
-        if let Some(quota_context) = &state.quota_context {
-            let source_runtime = input
-                .signals
-                .previous_choice
-                .as_ref()
-                .map(|choice| choice.runtime.clone())
+        let shared = state
+            .quota_ledger
+            .as_ref()
+            .and_then(|ledger| ledger.shared_account.as_ref());
+        if state.quota_context.is_some() || shared.is_some() {
+            let now = crate::budget_ledger::unix_now()?;
+            let weekly_source = input.quota_source.as_ref().filter(|source| {
+                shared.is_some_and(|shared| {
+                    shared
+                        .weekly_exhaustion(source.runtime.as_str(), now)
+                        .is_some()
+                })
+            });
+            let source_runtime = weekly_source
+                .map(|source| source.runtime.as_str().to_owned())
+                .or_else(|| {
+                    input
+                        .signals
+                        .previous_choice
+                        .as_ref()
+                        .map(|choice| choice.runtime.clone())
+                })
                 .unwrap_or_else(|| runtime_name(runtime).to_string());
-            apply_live_quota_selection_input(
-                &mut input,
-                quota_context,
-                state.quota_ledger.as_ref(),
-                &source_runtime,
-            )?;
+            if let Some(quota_context) = &state.quota_context {
+                apply_live_quota_selection_input(
+                    &mut input,
+                    quota_context,
+                    state.quota_ledger.as_ref(),
+                    &source_runtime,
+                )?;
+            }
+            if let Some(shared) = shared {
+                shared.constrain_weekly_selection(&mut input, &source_runtime, now);
+            }
         }
         merge_this_run_outcomes_into_input(&mut input, &state.this_run_outcomes);
 

@@ -2,7 +2,7 @@
 //! No plan input, entitlement provisioning, provider probing or settlement.
 
 use crate::{
-    account_admission::CoordinatorAccountAdmission,
+    account_admission::{CoordinatorAccountAdmission, WeeklyAllowanceExhausted},
     peer_quota::authority::{
         AuthorityIdentity, PeerQuotaClient, PeerQuotaStore, SshPeerQuotaClient,
     },
@@ -64,6 +64,10 @@ struct OperatorRoute {
     runtime: String,
     account_id: u64,
     dispatch_units: u64,
+    // A trusted provider report of zero weekly allowance for this canonical
+    // account. Omit it when the provider supplied no weekly observation.
+    #[serde(default)]
+    weekly_exhaustion: Option<WeeklyAllowanceExhausted>,
 }
 
 impl OperatorTrust {
@@ -101,8 +105,14 @@ impl OperatorTrust {
             ) || !runtimes.insert(&route.runtime)
                 || route.account_id == 0
                 || route.dispatch_units == 0
+                || route.weekly_exhaustion.is_some_and(|observation| {
+                    observation.observed_at_secs == 0
+                        || observation
+                            .reset_at_secs
+                            .is_some_and(|reset| reset <= observation.observed_at_secs)
+                })
             {
-                bail!("shared-account route has an unknown/duplicate runtime or zero account/dispatch units");
+                bail!("shared-account route has an invalid runtime, account, dispatch units, or weekly observation");
             }
         }
         match &trust.transport {
@@ -180,7 +190,8 @@ impl OperatorTrust {
                         route.account_id,
                         self.host_id,
                         route.dispatch_units,
-                    )?,
+                    )?
+                    .with_weekly_exhaustion(route.weekly_exhaustion),
                 })
             })
             .collect()

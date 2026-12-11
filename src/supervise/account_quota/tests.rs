@@ -305,3 +305,216 @@ fn unconfigured_dispatch_keeps_existing_local_admission() {
     held.mark_invoked_for_runtime(SupervisorRuntime::Fake)
         .unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn weekly_prelaunch_observation_blocks_an_alias_before_coordinator_reserve() {
+    let (directory, _store, mut source) = fixture(100);
+    let now = crate::budget_ledger::unix_now().unwrap();
+    source.admission = source
+        .admission
+        .with_weekly_exhaustion(Some(WeeklyAllowanceExhausted {
+            observed_at_secs: now,
+            reset_at_secs: Some(now + 3_600),
+        }));
+    let alias = SharedAccountRoute {
+        runtime: "codex".into(),
+        admission: source.admission.clone(),
+    };
+    let _guard = bind_shared_account_routes(vec![source, alias]).unwrap();
+    let ledger = RunBudgetLedger::new(RunBudgetLimits::default()).unwrap();
+    let result = reserve_dispatch_budget(
+        &plan(),
+        &budget(),
+        &ledger,
+        (AgentRole::Worker, SupervisorRuntime::Codex),
+        &command(directory.path()),
+    );
+    assert!(matches!(result, Err(error)
+        if error.downcast_ref::<PeerQuotaError>() == Some(&PeerQuotaError::QuotaExhausted)));
+    let dispatch = ledger.shared_account.as_ref().unwrap();
+    let observed = dispatch.weekly_exhaustion("codex", now).unwrap();
+    let warning = weekly_finding(
+        observed,
+        "codex",
+        "worker",
+        ExhaustionStage::PreLaunch,
+        None,
+        None,
+    );
+    assert_eq!(warning.severity, FindingSeverity::Warning);
+    assert!(warning.message.contains("runtime codex, role worker"));
+    assert!(warning.message.contains(&format!("Reset: {}", now + 3_600)));
+    assert!(warning.message.contains("Withheld the launch"));
+}
+
+#[cfg(unix)]
+#[test]
+fn weekly_mid_execution_observation_blocks_a_pending_claim_and_keeps_reset_unknown() {
+    let (_directory, _store, source) = fixture(100);
+    let alias = SharedAccountRoute {
+        runtime: "codex".into(),
+        admission: source.admission.clone(),
+    };
+    let _guard = bind_shared_account_routes(vec![source, alias]).unwrap();
+    let dispatch = capture().unwrap().unwrap();
+    dispatch.reserve(1, "fake").unwrap();
+    dispatch.reserve(2, "codex").unwrap();
+    dispatch.claim(1, "fake").unwrap();
+    let now = crate::budget_ledger::unix_now().unwrap();
+    let observed = WeeklyAllowanceExhausted {
+        observed_at_secs: now,
+        reset_at_secs: None,
+    };
+    dispatch.record_weekly_exhaustion("fake", observed, now);
+    assert_eq!(
+        dispatch.claim(2, "codex"),
+        Err(PeerQuotaError::QuotaExhausted)
+    );
+    assert_eq!(dispatch.weekly_exhaustion("fake", now - 1), None);
+    assert_eq!(
+        dispatch.weekly_exhaustion("fake", now + WEEKLY_NOTICE_MAX_AGE_SECS + 1),
+        None
+    );
+    assert_eq!(
+        dispatch.weekly_admission_error("codex", now + WEEKLY_NOTICE_MAX_AGE_SECS + 1),
+        Some(PeerQuotaError::LedgerStale)
+    );
+    assert_eq!(dispatch.weekly_exhaustion("grok", now), None);
+    let warning = weekly_finding(
+        observed,
+        "fake",
+        "worker",
+        ExhaustionStage::MidExecution,
+        None,
+        None,
+    );
+    assert!(warning.message.contains("Reset: unknown."));
+    assert!(warning
+        .message
+        .contains("reconcile a verified restart point"));
+    dispatch.finish(2);
+    dispatch.finish(1);
+}
+
+#[cfg(unix)]
+#[test]
+fn weekly_selector_excludes_shared_unfunded_and_already_closed_routes() {
+    use crate::optimizer::{
+        ids::RuntimeSlug,
+        quota_pools::{
+            AccountId, ConsumptionSource, ExhaustionBehavior, PoolKind, PoolReference, ResetWindow,
+        },
+    };
+    use crate::selection::RuntimePoolState;
+
+    let (_directory, store, primary) = fixture(100);
+    let route = |runtime: &str, account_id| SharedAccountRoute {
+        runtime: runtime.to_owned(),
+        admission: CoordinatorAccountAdmission::new(
+            crate::peer_quota::authority::PeerQuotaClient::CoordinatorLocal(store.clone()),
+            account_id,
+            11,
+            10,
+        )
+        .unwrap(),
+    };
+    let _guard = bind_shared_account_routes(vec![
+        primary,
+        route("codex", 1),
+        route("cursor", 2),
+        route("grok", 3),
+        route("claude-code", 4),
+    ])
+    .unwrap();
+    let dispatch = capture().unwrap().unwrap();
+    let now = 1_000;
+    dispatch.record_weekly_exhaustion(
+        "fake",
+        WeeklyAllowanceExhausted {
+            observed_at_secs: now,
+            reset_at_secs: Some(now + 30),
+        },
+        now,
+    );
+    let pool = |runtime: &str, account: &str, kind, open| RuntimePoolState {
+        runtime: runtime.to_owned(),
+        admission_open: open,
+        pool_reference: Some(PoolReference {
+            runtime: RuntimeSlug::new(runtime).unwrap(),
+            account: AccountId::new(account).unwrap(),
+            window: ResetWindow::CalendarMonth,
+        }),
+        pool_kind: Some(kind),
+        entitlement_bounded: true,
+        entitlement_capacity_units: 100,
+        entitlement_remaining_units: 100,
+        pool_pressure_basis_points: 0,
+        observed_consumption_units: 0,
+        marginal_cost_microunits: 0,
+        exhausted: false,
+        exhaustion_behavior: Some(ExhaustionBehavior::FailClosed),
+        authorized_alternatives: Vec::new(),
+        observation_revision: "fixture".to_owned(),
+        observation_source: Some(ConsumptionSource::LocalObserved),
+        admission_provenance: "fixture".to_owned(),
+        failover_provenance: None,
+    };
+    let mut pools = [
+        pool("fake", "one", PoolKind::SubscriptionIncluded, true),
+        pool("codex", "alias", PoolKind::SubscriptionIncluded, true),
+        pool("cursor", "two", PoolKind::PrepaidCredits, true),
+        pool("grok", "three", PoolKind::Metered, true),
+        pool("claude-code", "four", PoolKind::SubscriptionIncluded, false),
+        pool("deepseek", "unbound", PoolKind::SubscriptionIncluded, true),
+    ];
+    let source = pools[0].pool_reference.clone();
+    pools[0].exhaustion_behavior = Some(ExhaustionBehavior::Degrade);
+    let authorized = pools[1..]
+        .iter()
+        .filter_map(|pool| pool.pool_reference.clone())
+        .collect();
+    pools[0].authorized_alternatives = authorized;
+    let mut expired = pools.clone();
+    dispatch.constrain_weekly_pools(&mut expired, source.as_ref(), "fake", now + 30);
+    assert_eq!(expired, pools);
+    dispatch.constrain_weekly_pools(&mut pools, source.as_ref(), "fake", now);
+    assert_eq!(
+        pools.map(|pool| pool.admission_open),
+        [false, false, true, false, false, false]
+    );
+}
+
+#[test]
+fn weekly_continuation_status_names_the_verified_checkpoint_and_action() {
+    let observed = WeeklyAllowanceExhausted {
+        observed_at_secs: 10,
+        reset_at_secs: None,
+    };
+    let retained = weekly_finding(
+        observed,
+        "codex",
+        "child_orchestrator",
+        ExhaustionStage::MidExecution,
+        None,
+        Some(3),
+    );
+    assert!(retained
+        .message
+        .contains("Withheld the continuation after attempt 3"));
+    assert!(retained
+        .message
+        .contains("retained its verified checkpoint"));
+    let selected = weekly_finding(
+        observed,
+        "codex",
+        "child_orchestrator",
+        ExhaustionStage::MidExecution,
+        Some("grok"),
+        Some(3),
+    );
+    assert!(selected.message.contains("selected authorized route grok"));
+    assert!(selected
+        .message
+        .contains("verified continuation after attempt 3"));
+}

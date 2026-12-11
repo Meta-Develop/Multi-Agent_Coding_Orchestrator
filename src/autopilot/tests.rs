@@ -2833,48 +2833,119 @@ fn autopilot_plan_input_is_bounded_nofollow_and_json_fail_closed() {
 }
 
 #[test]
-fn public_autopilot_plan_refuses_unsupported_or_malformed_depth_shape() {
+fn public_autopilot_plan_validates_variable_depth_through_supervisor() -> Result<()> {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = create_committed_autopilot_repo(temp.path());
     let plan_path = temp.path().join("plan.json");
-    let plan = |shape: &str| {
-        format!(
-            r#"{{
-                  "version": 1,
-                  "task": {{"title": "Depth contract", "body": "Keep depth bounded."}},
-                  "assigned_paths": ["README.md"]
-                  {shape}
-                }}"#
-        )
-    };
+    let supervisor_path = temp.path().join("supervisor.json");
+    let nested = serde_json::json!([{
+        "id": "planning", "phase": "planning", "assigned_paths": ["README.md"],
+        "child_assignments": [{
+            "id": "execution", "phase": "execution", "assigned_paths": ["README.md"],
+            "worker_assignments": [{"id": "worker", "assigned_paths": ["README.md"]}]
+        }]
+    }]);
+    let base = serde_json::json!({
+        "version": 1, "task": {"title": "Depth contract"}, "assigned_paths": ["README.md"]
+    });
+    for (requested_depth, expected_depth, with_tree) in
+        [(1, 1, false), (2, 2, false), (3, 3, true), (32, 3, true)]
+    {
+        let mut input = base.clone();
+        input["max_depth"] = serde_json::json!(requested_depth);
+        if with_tree {
+            input["assignments"] = nested.clone();
+            input["run_budget"] = serde_json::json!({
+                "hard_tokens": 2_000_000,
+                "role_token_reservations": {"child_orchestrator": 100_000, "worker": 100_000, "auditor": 100_000}
+            });
+        }
+        fs::write(&plan_path, serde_json::to_vec(&input)?)?;
+        let plan = autopilot_plan_from_task_file(&repo, &plan_path)?;
+        let shape = autopilot_input_shape(&input)?;
+        let document = validated_autopilot_supervisor_shape(
+            &repo,
+            &plan,
+            &AutopilotProfile::default(),
+            &shape,
+            "autopilot-depth",
+            RunBudgetLimits::default(),
+        )?;
+        fs::write(&supervisor_path, serde_json::to_vec(&document)?)?;
+        let (validated, bound) =
+            supervise::supervisor_plan_and_document_from_task_file(&repo, &supervisor_path)?;
+        let authority = autopilot_authority_plan(&plan, &bound, &validated, &shape, false)?;
+        assert!(authority.permitted && authority.caller_selected_coordination_depth);
+        assert_eq!(authority.planned_max_depth, requested_depth.max(2));
+        assert_eq!(authority.derived_coordination_depth, expected_depth);
+        assert_eq!(validated.assignments.len(), if with_tree { 2 } else { 1 });
+        assert_eq!(
+            authority
+                .assignments
+                .iter()
+                .filter(|entry| entry.role == AgentRole::Auditor)
+                .count(),
+            validated.assignments.len() * validated.review_lenses.len()
+        );
+        if with_tree {
+            assert_eq!(
+                authority
+                    .assignments
+                    .iter()
+                    .find(|entry| entry.id == "execution")
+                    .and_then(|entry| entry.parent_id.as_deref()),
+                Some("planning")
+            );
+        }
+    }
 
-    fs::write(&plan_path, plan(", \"max_depth\": 2")).expect("supported plan");
-    autopilot_plan_from_task_file(&repo, &plan_path).expect("depth two remains supported");
-
-    fs::write(&plan_path, plan(", \"max_depth\": 3")).expect("depth three plan");
-    let error = autopilot_plan_from_task_file(&repo, &plan_path)
-        .expect_err("depth three must not be normalized away");
-    assert!(format!("{error:#}").contains("supports exactly max_depth 2"));
-
-    fs::write(
-        &plan_path,
-        plan(
-            r#", "max_depth": 2,
-                  "assignments": [{
-                    "id": "depth-two",
-                    "child_assignments": [{"id": "depth-three"}]
-                  }]"#,
+    for (shape, diagnostic) in [
+        (
+            serde_json::json!({"max_depth": "2"}),
+            "max_depth must be an integer",
         ),
-    )
-    .expect("recursive plan");
-    let error = autopilot_plan_from_task_file(&repo, &plan_path)
-        .expect_err("recursive assignments must not be normalized away");
-    assert!(format!("{error:#}").contains("no recursive child_assignments"));
-
-    fs::write(&plan_path, plan(", \"max_depth\": \"2\"")).expect("malformed plan");
-    let error = autopilot_plan_from_task_file(&repo, &plan_path)
-        .expect_err("a non-integer max_depth must be invalid");
-    assert!(format!("{error:#}").contains("max_depth must be an integer"));
+        (
+            serde_json::json!({"max_depth": 33}),
+            "max_depth must be between 1 and 32",
+        ),
+        (
+            serde_json::json!({"max_depth": 2, "assignments": nested}),
+            "at depth 3",
+        ),
+        (
+            serde_json::json!({"assignments": [{"id": "root", "child_assignments": {}}]}),
+            "child_assignments must be an array",
+        ),
+        (
+            serde_json::json!({"max_depth": 3, "execution_target": {}}),
+            "cannot set supervisor authority field",
+        ),
+        (
+            serde_json::json!({"assignments": [{"id": "root", "phase": "execution", "assigned_paths": ["outside.rs"]}]}),
+            "authorized scope",
+        ),
+        (
+            serde_json::json!({"assignments": [nested[0].clone(), {"id": "sibling", "phase": "execution", "assigned_paths": ["README.md"]}]}),
+            "overlap after normalization",
+        ),
+        (
+            serde_json::json!({"max_depth": 3, "assignments": nested, "run_budget": {
+                "hard_tokens": 2_000_000,
+                "role_token_reservations": {"child_orchestrator": 100_000, "auditor": 100_000}
+            }}),
+            "positive run_budget.role_token_reservations.worker",
+        ),
+    ] {
+        let mut input = base.clone();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(shape.as_object().unwrap().clone());
+        fs::write(&plan_path, serde_json::to_vec(&input)?)?;
+        let error = autopilot_plan_from_task_file(&repo, &plan_path).expect_err(diagnostic);
+        assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -2885,15 +2956,8 @@ fn unsupported_depth_shapes_are_typed_preflight_permission_expansions() {
     };
 
     let cases = [
-        ("depth-three-refusal", r#""max_depth": 3"#),
-        (
-            "recursive-depth-refusal",
-            r#""max_depth": 2,
-                    "assignments": [{
-                      "id": "depth-two",
-                      "child_assignments": [{"id": "depth-three"}]
-                    }]"#,
-        ),
+        ("depth-zero-refusal", r#""max_depth": 0"#),
+        ("depth-overflow-refusal", r#""max_depth": 33"#),
     ];
     for (run_id, shape) in cases {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2953,6 +3017,68 @@ fn unsupported_depth_shapes_are_typed_preflight_permission_expansions() {
         ));
         assert!(!repo.join(".mars/o2").exists());
     }
+}
+
+#[test]
+fn autopilot_run_binds_the_nested_plan_before_supervisor_dispatch_admission() -> Result<()> {
+    skip_without_containment!(ok);
+    let temp = tempfile::tempdir()?;
+    let repo = create_committed_autopilot_repo(temp.path());
+    let plan_file = temp.path().join("plan.json");
+    fs::write(
+        &plan_file,
+        serde_json::to_vec(&serde_json::json!({
+            "task": {"title": "Depth three"},
+            "assigned_paths": ["README.md"],
+            "max_depth": 3,
+            "assignments": [{
+                "id": "planning", "phase": "planning", "assigned_paths": ["README.md"],
+                "child_assignments": [{
+                    "id": "execution", "phase": "execution", "assigned_paths": ["README.md"],
+                    "worker_assignments": [{"id": "worker", "assigned_paths": ["README.md"]}]
+                }]
+            }]
+        }))?,
+    )?;
+    let run_id = RunId::new("autopilot-nested-dispatch-admission")?;
+    let report = run_autopilot_plan_file_with_retention(
+        AutopilotRunOptions {
+            repo: repo.clone(),
+            plan_file,
+            run_id: run_id.clone(),
+            codex_bin: None,
+            reviewer_command: None,
+            allow_dirty_primary: false,
+            allow_live_run_collision: false,
+            max_child_dispatches: Some(0),
+            budget_overrides: RunBudgetLimits::default(),
+            budget_max_duration_seconds: None,
+            cancellation: None,
+        },
+        Some(MachineGlobalRetentionBinding {
+            config: temp.path().join("must-not-open.json"),
+            root_id: "runtime".to_string(),
+            owner: "mars-autopilot".to_string(),
+            correction_correlation_id: run_id.to_string(),
+        }),
+    )?;
+    assert_eq!(report.status, AutopilotRunStatus::Refused);
+    assert_eq!(
+        report
+            .authority_plan
+            .context("validated authority plan")?
+            .derived_coordination_depth,
+        3
+    );
+    assert!(report.gate_denials.iter().any(|denial| matches!(
+        denial.reason,
+        GateDenialReason::BudgetAdmission {
+            denial: BudgetAdmissionDenial::NewDispatchStopped,
+        }
+    )));
+    assert!(report.supervisor.is_none());
+    assert!(!repo.join(".mars/o2").exists());
+    Ok(())
 }
 
 #[test]

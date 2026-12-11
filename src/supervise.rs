@@ -2232,6 +2232,7 @@ struct SupervisorPlanMetadata {
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
     /// In-process evidence from goal/spec lowering. Ordinary plan loading leaves it empty.
     applied_depth_decision: Option<crate::optimizer::depth_decision::DepthDecisionRecord>,
+    applied_fanout_decision: Option<depth_record::PlanFanOutDecision>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
     normal_intake_selection: Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     normal_intake_decision: Option<crate::selection::SelectionProvenance>,

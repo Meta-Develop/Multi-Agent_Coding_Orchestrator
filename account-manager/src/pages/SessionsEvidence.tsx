@@ -37,6 +37,11 @@ export default function SessionsEvidence({ run }: { run: SessionRun }) {
         <p>Operator evidence unavailable from the installed native binary.</p>
       ) : (
         <>
+          {evidence.weekly_quota_warnings?.map((warning) => (
+            <p key={warning} className="notice notice-warn" role="status">
+              <strong>Warning</strong> {warning}
+            </p>
+          ))}
           {evidence.truncated && (
             <p className="notice notice-warn">
               Evidence is truncated. These rows are incomplete; no overall

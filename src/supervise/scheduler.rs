@@ -4685,7 +4685,8 @@ fn prepare_supervisor_run(
                 admission_policy_input: &admission_policy_input,
                 quota: SupervisorQuotaSelectionInput {
                     context: quota_context.as_ref(),
-                    ledger: quota_context.as_ref().map(|_| &budget_ledger),
+                    ledger: (quota_context.is_some() || budget_ledger.shared_account.is_some())
+                        .then_some(&budget_ledger),
                 },
             },
         )?
@@ -6975,6 +6976,11 @@ fn nonpublishable_success_guidance(runtime: SupervisorRuntime) -> (&'static str,
     }
 }
 
+pub(crate) const SUPERVISOR_ASSIGNMENT_DEPTH_LIMIT: u8 = MAX_SUPERVISOR_DEPTH;
+
+// The supervisor wire format permits recursive assignments. The loader flattens
+// them in schedule order, and each scheduler slot contributes its own report
+// and inspection, including read-only planning coordinators.
 fn terminal_publishable(
     success: bool,
     runtime: SupervisorRuntime,
@@ -6993,95 +6999,222 @@ fn terminal_publishable(
     {
         return false;
     }
-    let assignment_ids = plan
-        .assignments
+    let reports_by_id = reports
         .iter()
-        .map(|assignment| assignment.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let report_ids = reports
-        .iter()
-        .map(|report| report.id.as_str())
-        .collect::<BTreeSet<_>>();
-    if assignment_ids.len() != plan.assignments.len()
-        || report_ids != assignment_ids
-        || inspections
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>()
-            != assignment_ids
-    {
+        .map(|report| (report.id.as_str(), report))
+        .collect::<BTreeMap<_, _>>();
+    if reports_by_id.len() != reports.len() {
         return false;
     }
+    let mut assignment_ids = BTreeSet::new();
     plan.assignments.iter().all(|assignment| {
-        let report = reports
-            .iter()
-            .find(|report| report.id == assignment.id)
-            .expect("exact report ids checked above");
-        let inspection = &inspections[&assignment.id];
+        let (Some(&report), Some(inspection)) = (
+            reports_by_id.get(assignment.id.as_str()),
+            inspections.get(&assignment.id),
+        ) else {
+            return false;
+        };
         let Some(aggregate) = report.review_lens_aggregate.as_ref() else {
             return false;
         };
-        if report_failed(report)
-            || report.role != assignment.role
-            || report.assigned_paths != assignment.assigned_paths
-            || inspection.binding.agent_id != assignment.id
-            || inspection.binding.clone().canonicalized().is_err()
-            || normalize_paths(report.files_changed.clone()).ok().as_ref()
-                != Some(&inspection.changed_paths)
-            || aggregate.authority() != ReviewLensAggregateAuthority::ParentComputed
-            || aggregate.decision != ReviewAggregationDecision::Accept
-            || !planning_assignment_has_report_accepting_lens(assignment, aggregate)
-            || aggregate.policy != plan.review_aggregation_policy
-            || aggregate.required_coverage
-                != supervisor_review_coverage_requirement(assignment, report)
-            || aggregate.lens_verdicts.len() != plan.review_lenses.len()
-        {
-            return false;
-        }
-        let worker_ids = assignment
-            .worker_assignments
-            .iter()
-            .map(|worker| worker.id.as_str())
-            .collect::<BTreeSet<_>>();
-        if assignment.role == AgentRole::ChildOrchestrator
-            && (worker_ids.len() != assignment.worker_assignments.len()
-                || report.worker_reports.len() != worker_ids.len()
-                || report
-                    .worker_reports
-                    .iter()
-                    .map(|worker| worker.id.as_str())
-                    .collect::<BTreeSet<_>>()
-                    != worker_ids
-                || report.worker_reports.iter().any(|worker| {
-                    worker.role != AgentRole::Worker
-                        || worker.no_further_delegation != Some(true)
-                        || reviewed_worker_failed(report, worker)
-                }))
-        {
-            return false;
-        }
-        plan.review_lenses.iter().all(|lens| {
-            let matching = aggregate
-                .lens_verdicts
-                .iter()
-                .filter(|verdict| verdict.lens.id == lens.id)
-                .collect::<Vec<_>>();
-            matching.len() == 1
-                && matching[0].reported
-                && matching[0].validation_errors.is_empty()
-                && matching[0].lens.information_scope == lens.information_scope
-                && aggregate
-                    .required_coverage
-                    .worker_ids
-                    .iter()
-                    .all(|id| matching[0].coverage.worker_ids.contains(id))
-                && aggregate
-                    .required_coverage
-                    .paths
-                    .iter()
-                    .all(|path| matching[0].coverage.paths.contains(path))
-        })
+        assignment_ids.insert(assignment.id.as_str())
+            && !report_failed(report)
+            && report.role == assignment.role
+            && report.assigned_paths == assignment.assigned_paths
+            && report.semantic_symbols == assignment.semantic_symbols
+            && report.semantic_modules == assignment.semantic_modules
+            && inspection.binding.agent_id == assignment.id
+            && inspection.binding.primary_head.is_some()
+            && inspection.binding.agent_head.is_some()
+            && inspection.binding.merge_base.is_some()
+            && inspection.binding.clone().canonicalized().as_ref().ok() == Some(&inspection.binding)
+            && normalize_paths(report.files_changed.clone()).ok().as_ref()
+                == Some(&inspection.changed_paths)
+            && inspection.changed_paths.iter().all(|path| {
+                assignment.phase == AssignmentPhase::Execution
+                    && assignment.role != AgentRole::Researcher
+                    && assignment
+                        .assigned_paths
+                        .iter()
+                        .any(|claim| path_is_covered_by_claim(path, claim))
+            })
+            && terminal_worker_reports_match(assignment, report, &inspection.changed_paths)
+            && terminal_review_matches(plan, assignment, report, aggregate)
     })
+}
+
+fn terminal_worker_reports_match(
+    assignment: &OrchestratorAssignment,
+    report: &OrchestratorReviewReport,
+    changed_paths: &[PathBuf],
+) -> bool {
+    let mut workers = assignment
+        .worker_assignments
+        .iter()
+        .map(|worker| {
+            (
+                worker.id.as_str(),
+                (
+                    &worker.assigned_paths,
+                    &worker.semantic_symbols,
+                    &worker.semantic_modules,
+                ),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if workers.len() != assignment.worker_assignments.len() {
+        return false;
+    }
+    if assignment.role == AgentRole::Worker {
+        if !workers.is_empty() {
+            return false;
+        }
+        workers.insert(
+            assignment.id.as_str(),
+            (
+                &assignment.assigned_paths,
+                &assignment.semantic_symbols,
+                &assignment.semantic_modules,
+            ),
+        );
+    }
+    if workers.is_empty() {
+        return report.worker_reports.is_empty();
+    }
+    let mut worker_changes = BTreeSet::new();
+    for worker in &report.worker_reports {
+        let Some((paths, symbols, modules)) = workers.remove(worker.id.as_str()) else {
+            return false;
+        };
+        let Ok(changes) = normalize_paths(worker.files_changed.clone()) else {
+            return false;
+        };
+        if worker.role != AgentRole::Worker
+            || worker.no_further_delegation != Some(true)
+            || &worker.assigned_paths != paths
+            || &worker.semantic_symbols != symbols
+            || &worker.semantic_modules != modules
+            || (assignment.role == AgentRole::Worker
+                && (worker.assignment_kind != AssignmentKind::Ordinary
+                    || worker.target_path.is_some()
+                    || worker.decomposition_completion.is_some()))
+            || reviewed_worker_failed(report, worker)
+            || changes.iter().any(|path| {
+                !paths
+                    .iter()
+                    .any(|claim| path_is_covered_by_claim(path, claim))
+            })
+        {
+            return false;
+        }
+        worker_changes.extend(changes);
+    }
+    workers.is_empty() && worker_changes.iter().eq(changed_paths)
+}
+
+fn terminal_review_matches(
+    plan: &SupervisorPlan,
+    assignment: &OrchestratorAssignment,
+    report: &OrchestratorReviewReport,
+    aggregate: &ReviewLensAggregate,
+) -> bool {
+    let required = supervisor_review_coverage_requirement(assignment, report);
+    if aggregate.authority() != ReviewLensAggregateAuthority::ParentComputed
+        || aggregate.decision != ReviewAggregationDecision::Accept
+        || !planning_assignment_has_report_accepting_lens(assignment, aggregate)
+        || aggregate.policy != plan.review_aggregation_policy
+        || aggregate.required_coverage != required
+        || aggregate.lens_verdicts.len() != plan.review_lenses.len()
+        || report
+            .audit_reports
+            .iter()
+            .filter(|auditor| is_parent_auditor_id(assignment, &auditor.id))
+            .count()
+            != plan.review_lenses.len()
+    {
+        return false;
+    }
+    let mut active_lenses = plan.review_lenses.clone();
+    let mut reported_verdicts = Vec::with_capacity(active_lenses.len());
+    for (index, (lens, verdict)) in active_lenses
+        .iter_mut()
+        .zip(&aggregate.lens_verdicts)
+        .enumerate()
+    {
+        let Some(request_binding) = verdict.request_binding.clone() else {
+            return false;
+        };
+        // The host selector can change model and effort for an assignment's
+        // review dispatch. Keep the rest of the configured lens immutable and
+        // validate the recorded evidence against the actual dispatched lens.
+        if let ReviewLensBackendConfig::Model {
+            model,
+            reasoning_effort,
+            ..
+        } = &mut lens.backend
+        {
+            *model = verdict.lens.model.clone();
+            *reasoning_effort = verdict.lens.reasoning_effort.clone();
+        }
+        let auditor_id = review_lens_auditor_id(assignment, index);
+        let mut auditors = report
+            .audit_reports
+            .iter()
+            .filter(|audit| audit.id == auditor_id);
+        let Some(auditor) = auditors.next() else {
+            return false;
+        };
+        if auditors.next().is_some()
+            || auditor.role != AgentRole::Auditor
+            || auditor.no_further_delegation != Some(true)
+            || !auditor.read_only
+            || !verdict.reported
+            || !verdict.validation_errors.is_empty()
+            || verdict.effective_verdict == ReviewLensVerdictStatus::ProceduralFailure
+            || (verdict.effective_verdict == ReviewLensVerdictStatus::Accept
+                && report_failed(auditor))
+            || normalize_paths(auditor.reviewed_paths.clone())
+                .ok()
+                .as_ref()
+                != Some(&verdict.coverage.paths)
+            || !auditor
+                .reviewed_worker_ids
+                .iter()
+                .map(|id| normalize_agent_id(id))
+                .collect::<Result<BTreeSet<_>>>()
+                .is_ok_and(|ids| ids.iter().eq(&verdict.coverage.worker_ids))
+            || !required
+                .worker_ids
+                .iter()
+                .all(|id| verdict.coverage.worker_ids.contains(id))
+            || !required
+                .paths
+                .iter()
+                .all(|path| verdict.coverage.paths.contains(path))
+        {
+            return false;
+        }
+        reported_verdicts.push(ReviewLensVerdict {
+            lens_id: lens.id.clone(),
+            lens: verdict.lens.clone(),
+            request_binding,
+            verdict: verdict.reported_verdict,
+            coverage: verdict.coverage.clone(),
+            evidence: verdict.evidence.clone(),
+        });
+    }
+    // The original in-memory aggregate attests to the parent-built requests.
+    // Re-aggregation checks retained descriptors, bindings and counts against
+    // one another without granting authority to a deserialized aggregate.
+    crate::review::aggregate_review_lenses(
+        &active_lenses,
+        plan.review_aggregation_policy,
+        required,
+        reported_verdicts,
+    )
+    .as_ref()
+    .ok()
+        == Some(aggregate)
 }
 
 pub(crate) fn account_observations_for_selection(
@@ -7939,13 +8072,29 @@ fn persist_supervisor_predispatch_failure(
                 .to_string(),
             vec![failure],
         ),
-        SupervisorPredispatchFailure::Selection(failure) => (
-            format!(
-                "selection preflight failed for role '{}' with typed state '{:?}': {}",
-                failure.role.as_str(), failure.kind, failure.message
-            ),
-            Vec::new(),
-        ),
+        SupervisorPredispatchFailure::Selection(failure) => {
+            let runtime = collected
+                .selection_decisions
+                .iter()
+                .find(|event| event.role == failure.role)
+                .and_then(|event| event.provenance.normalized_input.quota_source.as_ref())
+                .map_or_else(|| runtime_name(options.runtime), |source| source.runtime.as_str());
+            if let Some(observed) = budget_ledger.shared_account.as_ref().and_then(|shared| {
+                shared.weekly_exhaustion(runtime, crate::budget_ledger::unix_now().ok()?)
+            }) {
+                collected.findings.push(account_quota::weekly_finding(
+                    observed, runtime, failure.role.as_str(),
+                    crate::account_admission::ExhaustionStage::PreLaunch, None, None,
+                ));
+            }
+            (
+                format!(
+                    "selection preflight failed for role '{}' with typed state '{:?}': {}",
+                    failure.role.as_str(), failure.kind, failure.message
+                ),
+                Vec::new(),
+            )
+        }
     };
     collected.findings.push(Finding {
         severity: FindingSeverity::Error,
@@ -8866,14 +9015,34 @@ mod selection_policy_tests {
         let mut report = accepted_review_report(&assignment.id);
         report.role = assignment.role;
         report.assigned_paths = assignment.assigned_paths.clone();
-        if assignment.phase == AssignmentPhase::Execution {
+        report.semantic_symbols = assignment.semantic_symbols.clone();
+        report.semantic_modules = assignment.semantic_modules.clone();
+        if assignment.phase == AssignmentPhase::Execution
+            && assignment.role != AgentRole::Researcher
+        {
             report.files_changed = assignment.assigned_paths.clone();
+        }
+        if assignment.role == AgentRole::Worker {
+            report.worker_reports.push(serde_json::from_value(json!({
+                "id": assignment.id,
+                "role": AgentRole::Worker,
+                "assigned_paths": assignment.assigned_paths,
+                "semantic_symbols": assignment.semantic_symbols,
+                "semantic_modules": assignment.semantic_modules,
+                "files_changed": report.files_changed,
+                "no_further_delegation": true,
+                "accepted": true,
+                "rejected": false,
+                "status": "succeeded",
+            }))?);
         }
         for worker in &assignment.worker_assignments {
             report.worker_reports.push(serde_json::from_value(json!({
                 "id": worker.id,
                 "role": worker.role,
                 "assigned_paths": worker.assigned_paths,
+                "semantic_symbols": worker.semantic_symbols,
+                "semantic_modules": worker.semantic_modules,
                 "files_changed": worker.assigned_paths,
                 "no_further_delegation": true,
                 "accepted": true,
@@ -8901,6 +9070,7 @@ mod selection_policy_tests {
         plan.max_child_assignments = 7;
         let mut planning = terminal_worker_assignment("coordinated-planning");
         planning.role = AgentRole::ChildOrchestrator;
+        planning.role_category = Some(RoleCategory::DelegatingCoordinator);
         planning.phase = AssignmentPhase::Planning;
         planning.assigned_paths.clear();
         for group in 1..=2 {
@@ -9494,7 +9664,19 @@ mod selection_policy_tests {
     #[test]
     fn depth_three_publication_requires_reviewed_planning_and_every_authored_worker() -> Result<()>
     {
-        let (plan, reports, inspections) = publication_proof_for_plan(depth_three_plan()?)?;
+        let mut document = serde_json::to_value(depth_three_plan()?)?;
+        let roots = document["assignments"]
+            .as_array_mut()
+            .context("assignment array")?;
+        let children = roots.split_off(1);
+        roots[0]["child_assignments"] = Value::Array(children);
+        let loaded = super::super::plan_api::parse_supervisor_plan_with_consultant(
+            &serde_json::to_string(&document)?,
+        )?;
+        let schedule =
+            validated_scheduler_assignment_schedule(&loaded.plan, &loaded.plan_metadata)?;
+        let (plan, reports, inspections) = publication_proof_for_plan(loaded.plan)?;
+        assert_eq!(schedule, depth_three_schedule(&plan));
         let planning = &plan.assignments[0];
         let mut unreviewed = reports[0].clone();
         unreviewed.audit_reports.clear();
@@ -9530,7 +9712,6 @@ mod selection_policy_tests {
             true
         ));
 
-        let schedule = depth_three_schedule(&plan);
         let pending = BTreeSet::from([1, 2]);
         let mut outcomes = [None, None, None];
         let next_serial_assignment = |outcomes: &[_]| {
@@ -9569,8 +9750,22 @@ mod selection_policy_tests {
                 mean: Some(1.0),
             };
             construction.has_multiple_independent_assignment_scopes = true;
-            construction.collected.orchestrator_reports = reports;
-            construction.collected.candidate_inspections = inspections.clone();
+            let indexed_outcomes = reports
+                .into_iter()
+                .map(|report| {
+                    Some(AssignmentExecutionOutcome {
+                        candidate_inspection: inspections.get(&report.id).cloned(),
+                        report: Some(report),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            assert!(collect_indexed_assignment_outcomes(
+                indexed_outcomes,
+                false,
+                &mut construction.collected
+            )
+            .is_empty());
             build_supervisor_final_report(construction)
         };
         for admitted_width in [1, 2] {
@@ -9606,8 +9801,11 @@ mod selection_policy_tests {
         );
         for defect in [
             "unreviewed-planning",
+            "missing-coordinator",
+            "missing-coordinator-auditor",
             "missing-worker",
             "duplicate-worker",
+            "wrong-worker-scope",
             "rejected-worker",
             "missing-lens",
             "unsafe-execution",
@@ -9615,12 +9813,19 @@ mod selection_policy_tests {
             let mut invalid = reports.clone();
             match defect {
                 "unreviewed-planning" => invalid[0].review_lens_aggregate = None,
+                "missing-coordinator" => {
+                    invalid.pop();
+                }
+                "missing-coordinator-auditor" => {
+                    invalid[2].audit_reports.pop();
+                }
                 "missing-worker" => {
                     invalid[1].worker_reports.pop();
                 }
                 "duplicate-worker" => {
                     invalid[1].worker_reports[1] = invalid[1].worker_reports[0].clone()
                 }
+                "wrong-worker-scope" => invalid[1].worker_reports[0].assigned_paths.clear(),
                 "rejected-worker" => invalid[1].worker_reports[0].rejected = true,
                 "missing-lens" => {
                     invalid[1]
@@ -9636,6 +9841,28 @@ mod selection_policy_tests {
             let rejected = final_report(invalid, defect != "unsafe-execution", 1);
             assert!(!rejected.accepted && !rejected.publishable, "{defect}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn depth_two_execution_coordinator_requires_its_exact_worker_candidate() -> Result<()> {
+        let mut plan = depth_three_plan()?;
+        plan.assignments = vec![plan.assignments.remove(1)];
+        plan.max_depth = MIN_SUPERVISOR_DEPTH;
+        let (plan, mut reports, inspections) = publication_proof_for_plan(plan)?;
+        let publishable = |reports: &[OrchestratorReviewReport]| {
+            terminal_publishable(
+                true,
+                SupervisorRuntime::Codex,
+                SupervisorExecutionRuntime::Verified,
+                &plan,
+                reports,
+                &inspections,
+            )
+        };
+        assert!(publishable(&reports));
+        reports[0].worker_reports[0].files_changed.clear();
+        assert!(!publishable(&reports));
         Ok(())
     }
 
@@ -9684,8 +9911,7 @@ mod selection_policy_tests {
         assert_eq!(loaded.plan.max_child_retries, 0);
         let schedule =
             validated_scheduler_assignment_schedule(&loaded.plan, &loaded.plan_metadata)?;
-        let topology = coordination_topology_from_plan(&loaded.plan, &schedule);
-        assert_eq!(topology.derived_coordination_depth, 3);
+        assert_eq!(schedule.iter().map(|entry| entry.depth).max(), Some(3));
         assert!(has_multiple_independent_assignment_scopes(
             &schedule,
             &loaded.plan_metadata,
@@ -10062,7 +10288,11 @@ mod selection_policy_tests {
             "foreign-inspection",
             "foreign-candidate",
             "invalid-candidate",
+            "missing-candidate-base",
             "changed-paths",
+            "out-of-scope-candidate",
+            "missing-direct-worker",
+            "direct-worker-delegation",
             "role",
             "scope",
             "failed-report",
@@ -10089,11 +10319,24 @@ mod selection_policy_tests {
                 "invalid-candidate" => {
                     inspections.get_mut("worker-a").unwrap().binding.diff_oid = String::new();
                 }
+                "missing-candidate-base" => {
+                    inspections.get_mut("worker-a").unwrap().binding.merge_base = None;
+                }
                 "changed-paths" => inspections
                     .get_mut("worker-a")
                     .unwrap()
                     .changed_paths
                     .clear(),
+                "out-of-scope-candidate" => {
+                    let path = PathBuf::from("unclaimed.rs");
+                    reports[0].files_changed = vec![path.clone()];
+                    reports[0].worker_reports[0].files_changed = vec![path.clone()];
+                    inspections.get_mut("worker-a").unwrap().changed_paths = vec![path];
+                }
+                "missing-direct-worker" => reports[0].worker_reports.clear(),
+                "direct-worker-delegation" => {
+                    reports[0].worker_reports[0].no_further_delegation = Some(false)
+                }
                 "role" => reports[0].role = AgentRole::ChildOrchestrator,
                 "scope" => reports[0].assigned_paths.clear(),
                 "failed-report" => reports[0].accepted = false,
@@ -10135,6 +10378,9 @@ mod selection_policy_tests {
             "path-coverage",
             "unreported-lens",
             "validation-error",
+            "missing-request-binding",
+            "foreign-evidence-binding",
+            "wrong-accept-count",
             "rejected-review",
             "unconfigured-reviews",
             "duplicate-configured-lens",
@@ -10172,6 +10418,12 @@ mod selection_policy_tests {
                             .validation_errors
                             .push("invalid".to_string());
                     }
+                    "missing-request-binding" => aggregate.lens_verdicts[0].request_binding = None,
+                    "foreign-evidence-binding" => {
+                        aggregate.lens_verdicts[0].evidence[0].request_binding =
+                            format!("sha256:{}", "f".repeat(64));
+                    }
+                    "wrong-accept-count" => aggregate.validated_accepts += 1,
                     "rejected-review" => aggregate.decision = ReviewAggregationDecision::Reject,
                     "unconfigured-reviews" => plan.review_lenses.clear(),
                     "duplicate-configured-lens" => {

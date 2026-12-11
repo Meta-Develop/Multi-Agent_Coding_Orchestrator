@@ -384,6 +384,7 @@ fn collect_isolated_parent_cycle<'budget>(
             &prepared.command,
         )?);
         continuation.revalidate(context, preflight, next_attempt)?;
+        let weekly_fallback = prepared.weekly_continuation_fallback;
         let mut captured = super::dispatch_and_capture_child_attempt_with_release_state(
             context,
             outcome,
@@ -392,7 +393,14 @@ fn collect_isolated_parent_cycle<'budget>(
             next_attempt,
             prepared,
             Some(&release_state),
-        )?;
+        )
+        .map_err(|error| {
+            if weekly_fallback && release_state.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                error.context(super::WeeklyContinuationBlocked)
+            } else {
+                error
+            }
+        })?;
         // Report validity cannot establish quiescence. Only the existing returned
         // capture gate admits safe cleanup when final report preparation rejects it.
         if captured.budget_reservation.state != super::DispatchBudgetReservationState::Settled
@@ -459,17 +467,22 @@ fn collect_isolated_parent_cycle<'budget>(
     }
     let never_entered = release_state.load(std::sync::atomic::Ordering::Acquire) == 0;
     if !final_panicked && (never_entered || verified_final_capture) {
-        let cleanup = completed
-            .discard_review_candidate(context, preflight)
-            .and_then(|()| {
-                completed.release_completed_claims(
-                    context,
-                    preflight,
-                    source_attempt,
-                    turn,
-                    outcome,
-                )
+        let retain_checkpoint = never_entered
+            && result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<super::WeeklyContinuationBlocked>()
+                    .is_some()
             });
+        let candidate_cleanup = if retain_checkpoint {
+            super::inspect_assignment_candidate(context, preflight).map(|inspection| {
+                outcome.candidate_inspection = Some(inspection);
+            })
+        } else {
+            completed.discard_review_candidate(context, preflight)
+        };
+        let cleanup = candidate_cleanup.and_then(|()| {
+            completed.release_completed_claims(context, preflight, source_attempt, turn, outcome)
+        });
         match cleanup {
             Ok(()) => {
                 held.retain_on_drop = false;

@@ -20,11 +20,20 @@ pub struct CoordinatorAccountAdmission {
     account_id: u64,
     host_id: u64,
     dispatch_units: u64,
+    weekly_exhaustion: Option<WeeklyAllowanceExhausted>,
 }
 
 impl CoordinatorAccountAdmission {
     pub(crate) fn compatible_authority(&self, other: &Self) -> bool {
         self.account_id != other.account_id || self.client.same_authority(&other.client)
+    }
+
+    pub(crate) fn account_id(&self) -> u64 {
+        self.account_id
+    }
+
+    pub(crate) fn separately_entitled_from(&self, other: &Self) -> bool {
+        self.account_id != other.account_id && self.client.same_authority(&other.client)
     }
 
     pub fn new(
@@ -41,7 +50,20 @@ impl CoordinatorAccountAdmission {
             account_id,
             host_id,
             dispatch_units,
+            weekly_exhaustion: None,
         })
+    }
+
+    pub(crate) fn with_weekly_exhaustion(
+        mut self,
+        observation: Option<WeeklyAllowanceExhausted>,
+    ) -> Self {
+        self.weekly_exhaustion = observation;
+        self
+    }
+
+    pub(crate) fn weekly_exhaustion(&self) -> Option<WeeklyAllowanceExhausted> {
+        self.weekly_exhaustion
     }
 
     pub fn reserve(
@@ -866,6 +888,25 @@ pub struct AlternativeRoute {
 pub enum ExhaustionStage {
     PreLaunch,
     MidExecution,
+}
+
+/// An explicit zero-remaining observation for a provider's weekly window.
+/// The producer must bind it to the allowance it actually observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WeeklyAllowanceExhausted {
+    pub observed_at_secs: u64,
+    pub reset_at_secs: Option<u64>,
+}
+
+impl WeeklyAllowanceExhausted {
+    pub(crate) fn is_current(self, now_secs: u64, max_age_secs: u64) -> bool {
+        self.observed_at_secs > 0
+            && now_secs
+                .checked_sub(self.observed_at_secs)
+                .is_some_and(|age| age <= max_age_secs)
+            && self.reset_at_secs.is_none_or(|reset| reset > now_secs)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
