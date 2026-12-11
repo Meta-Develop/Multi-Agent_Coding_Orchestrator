@@ -1772,23 +1772,22 @@ fn validate_private_mountinfo(bytes: &[u8], mount_id: u64, allow_tmpfs: bool) ->
     // Known Linux filesystems with native owner/mode/inode semantics. Unknown,
     // virtual, Windows, FUSE, and network filesystems fail closed. Native 9p is
     // explicitly admitted separately from WSL DrvFs by Mount::drvfs().
-    if !(allow_tmpfs && selected.filesystem == "tmpfs")
-        && !matches!(
-            selected.filesystem.as_str(),
-            "ext2"
-                | "ext3"
-                | "ext4"
-                | "xfs"
-                | "btrfs"
-                | "zfs"
-                | "f2fs"
-                | "jfs"
-                | "reiserfs"
-                | "nilfs2"
-                | "bcachefs"
-                | "overlay"
-                | "9p"
-        )
+    if !(matches!(
+        selected.filesystem.as_str(),
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "xfs"
+            | "btrfs"
+            | "zfs"
+            | "f2fs"
+            | "jfs"
+            | "reiserfs"
+            | "nilfs2"
+            | "bcachefs"
+            | "overlay"
+            | "9p"
+    ) || (allow_tmpfs && selected.filesystem == "tmpfs"))
     {
         bail!("virtual, unsafe, or unsupported filesystem cannot hold authoritative repository control state");
     }
