@@ -1093,41 +1093,41 @@ fn migrated_cli_commands_use_external_stores_and_keep_execution_gated() -> Resul
 }
 
 #[test]
-fn supervisor_control_permission_preserves_the_private_git_gate_and_root_pins() -> Result<()> {
+fn supervisor_storage_admission_preserves_unmigrated_gates_and_root_pins() -> Result<()> {
     let Some(fixture) = Fixture::new(true) else {
         return Ok(());
     };
     fixture.run(|| -> Result<()> {
         let before = inventory(fixture.temp.path())?;
-        inspect_supervisor_plan_state(&fixture.repo, false)?;
-        assert!(inspect_supervisor_plan_state(&fixture.repo, true).is_err());
+        let selection = Some(&fixture.selection);
+        inspect_supervisor_plan_selection(&fixture.repo, selection, false, None)?;
+        assert!(inspect_supervisor_plan_selection(&fixture.repo, selection, true, None).is_err());
         assert_eq!(inventory(fixture.temp.path())?, before);
         let context = establish_supervisor_state(&fixture.repo, Some(&fixture.selection))?;
-        context.require_supervisor_runtime(false)?;
-        assert!(context.require_supervisor_runtime(true).is_err());
+        context.revalidate()?;
         assert!(
             context.require_runtime().is_err(),
-            "private Git projection stays gated"
+            "unmigrated legacy runtime operations stay gated"
         );
-        assert!(require_supervisor_runtime_binding(&context, None).is_err());
+        assert!(require_supervisor_runtime_binding(&context, None, None).is_err());
         let wrong = crate::machine_global::MachineGlobalRetentionBinding {
             config: fixture.temp.path().join("another.json"),
             root_id: "runtime".to_string(),
             owner: "test".to_string(),
             correction_correlation_id: "test".to_string(),
         };
-        assert!(require_supervisor_runtime_binding(&context, Some(&wrong)).is_err());
+        assert!(require_supervisor_runtime_binding(&context, Some(&wrong), None).is_err());
         assert!(!fixture.repo.commondir().join("maco/state").exists());
         let root = fixture.selection.root().context("state root")?;
         fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
-        assert!(context.require_supervisor_runtime(false).is_err());
+        assert!(context.revalidate().is_err());
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
-        context.require_supervisor_runtime(false)?;
+        context.revalidate()?;
         {
             let _fault = crate::safe_state::LinuxOpenat2Error::force(libc::ENOSYS);
-            assert!(context.require_supervisor_runtime(false).is_err());
+            assert!(context.revalidate().is_err());
         }
-        context.require_supervisor_runtime(false)?;
+        context.revalidate()?;
         let metadata = fs::metadata(root)?;
         assert!(
             validate_private_unix_metadata(&metadata, true, metadata.uid().wrapping_add(1))
@@ -1136,7 +1136,7 @@ fn supervisor_control_permission_preserves_the_private_git_gate_and_root_pins() 
         let retained = fixture.temp.path().join("retained-control");
         fs::rename(root, &retained)?;
         std::os::unix::fs::symlink(&retained, root)?;
-        assert!(context.require_supervisor_runtime(false).is_err());
+        assert!(context.revalidate().is_err());
         assert!(RepositoryStateContext::open_existing(&fixture.repo, None).is_err());
         Ok(())
     })

@@ -1,6 +1,6 @@
 //! Typed repository-state placement. External bindings support separated control
-//! stores and read-only supervision. Writable private Git projection remains
-//! gated. Namespace digests are locators; authenticated descriptors are proof.
+//! stores and isolated supervision. Namespace digests are locators;
+//! authenticated descriptors are proof.
 //!
 //! One OS-account-scoped registry pins the trusted config, root, and completed
 //! namespace identities. Config/XDG overrides cannot establish another domain.
@@ -33,7 +33,6 @@ const DESCRIPTOR: &str = "repository-state-binding-v1.json";
 const WORKTREE_DESCRIPTOR: &str = "worktree-state-binding-v1.json";
 const REGISTRY_LOCK: &str = "repository-state-registration-v1.lock";
 const MAX_DESCRIPTOR: u64 = 64 * 1024;
-const EXTERNAL_WRITABLE_INCOMPLETE: &str = "external repository-state supports read-only supervision only; writable projection integration and Windows payload publication/recovery qualification remain incomplete";
 #[cfg(any(target_os = "linux", test))]
 const MAX_MOUNTINFO: u64 = 4 * 1024 * 1024;
 
@@ -700,17 +699,6 @@ impl RepositoryStateContext {
         self.execution_gate().require_runtime()
     }
 
-    /// This grants only the already-migrated supervisor control boundary. It
-    /// must never authorize a writable child/private Git projection: those
-    /// callers deliberately continue using `require_runtime`.
-    pub(crate) fn require_supervisor_runtime(&self, writable: bool) -> Result<()> {
-        self.revalidate()?;
-        if matches!(self, Self::External { .. }) && writable {
-            bail!(EXTERNAL_WRITABLE_INCOMPLETE);
-        }
-        Ok(())
-    }
-
     /// Shared control-store location; payload execution needs separate admission.
     pub fn shared_state_path(&self) -> PathBuf {
         match self {
@@ -941,30 +929,52 @@ pub(crate) fn establish_supervisor_state(
     selection: Option<&RepositoryStateSelection>,
 ) -> Result<RepositoryStateContext> {
     let context = RepositoryStateContext::establish_or_open(repo, selection)?;
-    context.require_supervisor_runtime(false)?;
+    context.revalidate()?;
     Ok(context)
 }
 
 /// Existing-only admission runs before catalog acquisition as well as at the
 /// scheduler seam. A writable plan must not launch even a preflight provider.
-pub(crate) fn inspect_supervisor_plan_state(repo: &Repository, writable: bool) -> Result<()> {
-    let selection = control_selection(repo.commondir())?;
-    inspect_supervisor_plan_selection(repo, selection.as_ref(), writable)
-}
-
 pub(crate) fn inspect_supervisor_plan_selection(
     repo: &Repository,
     selection: Option<&RepositoryStateSelection>,
     writable: bool,
+    worktree_root: Option<&SafeRoot>,
 ) -> Result<()> {
-    let context = RepositoryStateContext::open_existing(repo, selection)?;
-    if let Some(context) = context {
-        return context.require_supervisor_runtime(writable);
+    if let Some(context) = RepositoryStateContext::open_existing(repo, selection)? {
+        context.revalidate()?;
     }
-    if writable && selection.is_some_and(|s| s.root().is_some()) {
-        bail!(EXTERNAL_WRITABLE_INCOMPLETE);
+    if let Some(selection) = selection.filter(|s| writable && s.root().is_some()) {
+        let worktree_root = worktree_root.context(
+            "writable external supervision requires an explicit owner-private Linux supervisor_worktree_root",
+        )?;
+        verify_supervisor_worktree_mount(worktree_root)?;
+        let (_, repository_worktree) = repository_directories(repo)?;
+        let control = open_control_root(selection.root().context("missing external state root")?)?;
+        let registry = selection.registry_path()?;
+        let config_parent = selection
+            .config_path()
+            .parent()
+            .context("missing config parent")?;
+        for other in [
+            control.path(),
+            &registry,
+            config_parent,
+            repository_worktree.path(),
+        ] {
+            if paths_overlap(worktree_root.path(), other) {
+                bail!("external supervisor worktree root overlaps its repository or control authority");
+            }
+        }
+        selection.revalidate()?;
     }
     Ok(())
+}
+
+pub(crate) fn verify_supervisor_worktree_mount(root: &SafeRoot) -> Result<()> {
+    require_linux()?;
+    verify_private_root(root)?;
+    validate_linux_private_mount(root, true)
 }
 
 /// Verified supervision must use the existing declared machine-global runtime
@@ -972,6 +982,7 @@ pub(crate) fn inspect_supervisor_plan_selection(
 pub(crate) fn require_supervisor_runtime_binding(
     context: &RepositoryStateContext,
     binding: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
+    worktree_root: Option<&SafeRoot>,
 ) -> Result<()> {
     let RepositoryStateContext::External { root, .. } = context else {
         return Ok(());
@@ -984,9 +995,11 @@ pub(crate) fn require_supervisor_runtime_binding(
         bail!("supervisor runtime config differs from its repository-state authority");
     }
     let roots = inspect_supervisor_runtime_selection(&root.selection, &binding.root_id)?;
-    roots
-        .context("external runtime selection disappeared")?
-        .revalidate()?;
+    let roots = roots.context("external runtime selection disappeared")?;
+    roots.revalidate()?;
+    if let Some(worktree_root) = worktree_root {
+        roots.verify_worktree_separation(worktree_root)?;
+    }
     context.revalidate()
 }
 
@@ -1007,6 +1020,17 @@ pub(crate) struct SupervisorRuntimeRoots {
 }
 
 impl SupervisorRuntimeRoots {
+    pub(crate) fn verify_worktree_separation(&self, worktree_root: &SafeRoot) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if paths_overlap(worktree_root.path(), self.runtime.path()) {
+            bail!("external supervisor worktree root overlaps the declared invocation runtime");
+        }
+        if paths_overlap(worktree_root.path(), self.durable.path()) {
+            bail!("external supervisor worktree root overlaps machine-global durable state");
+        }
+        verify_supervisor_worktree_mount(worktree_root)
+    }
+
     pub(crate) fn revalidate(&self) -> Result<()> {
         self.selection.revalidate()?;
         verify_control_root(&self.durable)?;
@@ -1670,13 +1694,17 @@ fn ensure_descriptor<T: Serialize + DeserializeOwned + PartialEq>(
 }
 
 pub(crate) fn validate_control_mount(root: &SafeRoot) -> Result<()> {
+    validate_linux_private_mount(root, false)
+}
+
+fn validate_linux_private_mount(root: &SafeRoot, allow_tmpfs: bool) -> Result<()> {
     let mount = root.linux_mount_id()?;
     // Kernel procfs files report length zero, so ordinary bounded-state readers
     // cannot read mountinfo. Bound the stream explicitly and never follow links.
     #[cfg(target_os = "linux")]
     {
         let bytes = read_mountinfo()?;
-        validate_mountinfo(&bytes, mount)?;
+        validate_private_mountinfo(&bytes, mount, allow_tmpfs)?;
         let mounts = crate::host_storage::parse_mountinfo(&bytes)?;
         if crate::host_storage::mount_for(&mounts, root.path()).map(|m| m.mount_id) != Some(mount) {
             bail!("repository-state pathname and descriptor disagree on their visible mount");
@@ -1685,15 +1713,20 @@ pub(crate) fn validate_control_mount(root: &SafeRoot) -> Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = mount;
+        let _ = (mount, allow_tmpfs);
         bail!("external repository state requires Linux mount topology");
     }
 }
 
 /// Select by kernel mount ID, rather than guessing from a `/mnt` pathname.
 /// Conservative alias rejection also covers whole-filesystem bind mounts.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn validate_mountinfo(bytes: &[u8], mount_id: u64) -> Result<()> {
+    validate_private_mountinfo(bytes, mount_id, false)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_private_mountinfo(bytes: &[u8], mount_id: u64, allow_tmpfs: bool) -> Result<()> {
     let records = crate::host_storage::parse_mountinfo(bytes)?;
     let selected = records
         .iter()
@@ -1705,22 +1738,24 @@ fn validate_mountinfo(bytes: &[u8], mount_id: u64) -> Result<()> {
     // Known Linux filesystems with native owner/mode/inode semantics. Unknown,
     // virtual, Windows, FUSE, and network filesystems fail closed. Native 9p is
     // explicitly admitted separately from WSL DrvFs by Mount::drvfs().
-    if !matches!(
-        selected.filesystem.as_str(),
-        "ext2"
-            | "ext3"
-            | "ext4"
-            | "xfs"
-            | "btrfs"
-            | "zfs"
-            | "f2fs"
-            | "jfs"
-            | "reiserfs"
-            | "nilfs2"
-            | "bcachefs"
-            | "overlay"
-            | "9p"
-    ) {
+    if !(allow_tmpfs && selected.filesystem == "tmpfs")
+        && !matches!(
+            selected.filesystem.as_str(),
+            "ext2"
+                | "ext3"
+                | "ext4"
+                | "xfs"
+                | "btrfs"
+                | "zfs"
+                | "f2fs"
+                | "jfs"
+                | "reiserfs"
+                | "nilfs2"
+                | "bcachefs"
+                | "overlay"
+                | "9p"
+        )
+    {
         bail!("virtual, unsafe, or unsupported filesystem cannot hold authoritative repository control state");
     }
     if selected.root != Path::new("/")

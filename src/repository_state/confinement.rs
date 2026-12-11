@@ -247,6 +247,10 @@ impl ConfinementStateBinding {
         &self.hidden
     }
 
+    pub(crate) fn has_external_selection(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.root().is_some())
+    }
+
     pub(crate) fn state_identity(&self) -> Option<FileIdentity> {
         self.state_identity.clone()
     }

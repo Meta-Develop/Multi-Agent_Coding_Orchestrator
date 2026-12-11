@@ -97,6 +97,148 @@ fn separated_supervisor_run_status_collect_share_external_authority() -> Result<
     })
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn writable_fake_supervision_captures_a_candidate_across_mounts() -> Result<()> {
+    use crate::{
+        machine_global::{
+            with_test_repository_state_selection, MachineGlobalConfig, RepositoryStateSelection,
+        },
+        repository_state::{inspect_supervisor_plan_selection, RepositoryStateContext},
+        safe_state::SafeRoot,
+    };
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let Some(state_temp) = crate::repository_state::eligible_control_tempdir() else {
+        return Ok(());
+    };
+    let repository_temp = tempfile::tempdir_in("/dev/shm")?;
+    let repo = repository_temp.path().join("primary");
+    Repository::init(&repo)?;
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o700))?;
+    fs::write(repo.join("README.md"), "baseline\n")?;
+    commit_injected_repository(&repo, "baseline");
+    let repository = crate::git_repository::open(&repo)?;
+    let base = repository.head()?.peel_to_commit()?.id();
+    let base_path = fs::canonicalize(state_temp.path())?;
+    let control = SafeRoot::open_or_create(base_path.join("control"))?;
+    let lanes = SafeRoot::open_or_create(base_path.join("lanes"))?;
+    let config_dir = SafeRoot::open_or_create(base_path.join("config"))?;
+    let config = config_dir.path().join("machine-global.json");
+    fs::write(
+        &config,
+        serde_json::to_vec(&MachineGlobalConfig {
+            version: 1,
+            state_root: base_path.join("machine-state"),
+            repository_state_root: Some(control.path().to_path_buf()),
+            supervisor_worktree_root: Some(lanes.path().to_path_buf()),
+            roots: Vec::new(),
+        })?,
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let registry = base_path.join("registrations");
+    let selection = RepositoryStateSelection::load(&config)?.with_test_registry(registry.clone());
+    let source = SafeRoot::open_existing(&repo)?;
+    assert_ne!(source.linux_mount_id()?, lanes.linux_mount_id()?);
+
+    with_test_repository_state_selection(selection.clone(), || -> Result<()> {
+        let admit =
+            |root| inspect_supervisor_plan_selection(&repository, Some(&selection), true, root);
+        assert!(admit(None).is_err());
+        assert!(admit(Some(&control)).is_err());
+        fs::set_permissions(lanes.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(admit(Some(&lanes)).is_err());
+        fs::set_permissions(lanes.path(), fs::Permissions::from_mode(0o700))?;
+        let retained = base_path.join("held-lanes");
+        fs::rename(lanes.path(), &retained)?;
+        symlink(&retained, lanes.path())?;
+        assert!(supervisor_worktree_root(&repository, Some(&selection)).is_err());
+        assert!(admit(Some(&lanes)).is_err());
+        fs::remove_file(lanes.path())?;
+        fs::rename(&retained, lanes.path())?;
+        assert!(!registry.exists());
+        admit(Some(&lanes))?;
+
+        let assignment = injected_assignment(true);
+        let mut options = injected_options(&repo, &base_path, "external-writable-fake");
+        options.runtime = SupervisorRuntime::Fake;
+        options.allow_dirty_primary = false;
+        let run_id = options.run_id.clone();
+        let mut runner = |_: &ExternalAgentCommand| -> ExternalAgentRun {
+            panic!("Fake supervision must not dispatch a provider")
+        };
+        let report = run_supervisor_plan_with_runner(
+            injected_plan(assignment.clone(), 0),
+            SupervisorConsultantPlan::default(),
+            options,
+            SupervisorExecutionRuntime::NonpublishableSimulation,
+            &mut runner,
+        )?;
+        assert!(report.success && !report.publishable, "{report:#?}");
+        assert!(report
+            .orchestrator_reports
+            .iter()
+            .any(|child| child.accepted));
+        assert_eq!(
+            supervisor_status(&repo, run_id.clone())?.lifecycle,
+            SupervisorRunLifecycle::Finalized
+        );
+        assert!(collect_supervisor_run(&repo, run_id)?.success);
+
+        let manager = WorktreeManager::new(&repo);
+        let lease = manager.acquire_write_execution_lease(&assignment.id)?;
+        let child = &lease.record().path;
+        assert_eq!(child.parent(), Some(lanes.path()));
+        assert!(!repo.join(".git/maco/state").exists());
+
+        // Exercise the production object importer using a synthetic private
+        // commit, without claiming provider or systemd qualification.
+        crate::external_agent::prepare_managed_child_git_boundary_for_test(child)?;
+        let boundary = crate::external_agent::bind_existing_managed_child_git_boundary(child)?;
+        assert!(boundary.private_git_dir().starts_with(control.path()));
+        let linked = crate::git_repository::open(child)?;
+        let context =
+            RepositoryStateContext::open_existing(&linked, None)?.context("linked state")?;
+        assert_eq!(
+            boundary.private_git_dir().parent(),
+            context.worktree_state_path()
+        );
+        let private = Repository::open_bare(boundary.private_git_dir())?;
+        private.odb()?.add_disk_alternate(
+            boundary
+                .shared_object_dir()
+                .to_str()
+                .context("shared objects")?,
+        )?;
+        let parent = private.find_commit(base)?;
+        let mut tree = private.treebuilder(Some(&parent.tree()?))?;
+        tree.insert("README.md", private.blob(b"candidate\n")?, 0o100644)?;
+        let tree = private.find_tree(tree.write()?)?;
+        let author = Signature::now("Fixture Owner", "fixture@example.invalid")?;
+        let candidate = private.commit(
+            Some("HEAD"),
+            &author,
+            &author,
+            "candidate",
+            &tree,
+            &[&parent],
+        )?;
+        assert!(!repository.odb()?.exists(candidate));
+        let imported = crate::external_agent::collect_and_import_managed_child_git_commit(
+            &repo,
+            child,
+            base,
+            base,
+            &[PathBuf::from("README.md")],
+        )?;
+        assert_eq!(imported.head_oid, candidate);
+        assert_eq!(repository.find_commit(candidate)?.tree_id(), tree.id());
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), base);
+        assert_eq!(fs::read(repo.join("README.md"))?, b"baseline\n");
+        Ok(())
+    })
+}
+
 fn validate_supervisor_collect_with_advertised_schema(report: &SupervisorCollectReport) {
     let schema_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("schemas/supervisor-collect-report-v1.schema.json");

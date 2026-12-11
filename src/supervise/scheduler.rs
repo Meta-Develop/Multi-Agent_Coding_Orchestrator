@@ -8046,15 +8046,24 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     let selection = crate::repository_state::control_selection(repository.commondir())?;
     let supervisor_worktree_root = supervisor_worktree_root(&repository, selection.as_ref())?;
     let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
-    crate::repository_state::inspect_supervisor_plan_state(&repository, writable)
-        .context("repository state preflight refuses this supervisor plan")?;
+    super::plan_api::refuse_external_primary_target(
+        selection.as_ref(),
+        loaded.plan_metadata.execution_target.is_some(),
+    )?;
+    crate::repository_state::inspect_supervisor_plan_selection(
+        &repository,
+        selection.as_ref(),
+        writable,
+        supervisor_worktree_root.as_ref(),
+    )
+    .context("repository state preflight refuses this supervisor plan")?;
     let state_context =
         crate::repository_state::establish_supervisor_state(&repository, selection.as_ref())?;
-    state_context.require_supervisor_runtime(writable)?;
     if execution_runtime == SupervisorExecutionRuntime::Verified {
         crate::repository_state::require_supervisor_runtime_binding(
             &state_context,
             options.machine_global_retention.as_ref(),
+            supervisor_worktree_root.as_ref().filter(|_| writable),
         )?;
     }
     #[cfg(target_os = "linux")]

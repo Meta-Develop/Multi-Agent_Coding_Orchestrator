@@ -5,11 +5,10 @@ This procedure covers [Windows route readiness][route] and the
 [operator quickstart](../OPERATOR_QUICKSTART.md#windows--wsl2-end-to-end-route)
 for installation, account setup, and launcher arguments.
 
-The current implementation supports only read-only supervision with external
-repository state. Writable supervision on that layout requires writable
-projection integration and Windows payload publication and recovery
-qualification. The readiness checks below can run while this implementation
-gate remains in place. Complete it before attempting writable qualification.
+Writable supervision with external repository state requires an explicitly
+selected Linux worktree root. The coordinator can import a validated candidate
+into the canonical repository. Live writable execution, payload recovery and
+the storage budget still require qualification on the intended DrvFs mount.
 
 ## Readiness checks
 
@@ -55,9 +54,10 @@ systemd-run --user --scope --quiet -p Delegate=yes -- \
 
 ## Placement and retention
 
-Start with Option A. Keep canonical repositories, managed worktrees, bulk
-temporary files and retained artifacts on Windows NVMe, accessed in WSL
-through `/mnt/<drive>`. Qualify DrvFs with writable `metadata,umask=077`, with
+Start with Option A. Keep canonical repositories, bulk temporary files and
+retained artifacts on Windows NVMe, accessed in WSL through `/mnt/<drive>`.
+Use a separate owner-owned `0700` Linux directory for writable managed worktrees.
+Qualify DrvFs with writable `metadata,umask=077`, with
 no `fmask`/`dmask` override, and verify the actual UID, modes and Git paths
 in the selected guest. The quickstart documents the
 [configuration for a prepared guest](../OPERATOR_QUICKSTART.md#stateless-wsl2-storage-policy--5-gib).
@@ -68,8 +68,10 @@ distro root. Verify the expected mount after restart. Use `/run/user/<uid>`
 for transient IPC and staging. When using the launcher, `--state-dir` before
 the separator selects the exact configured `repository_state_root`. For
 `supervise run` pass the established `--machine-global-config` and
-`--machine-global-runtime-root-id` after the separator. Validate the established
-binding before use. Preserve active runs, unresolved claims, effect journals
+`--machine-global-runtime-root-id` after the separator. Select the worktree
+directory in the config or pass `--worktree-root` after the separator. Use a
+separate persistent Linux mount for checkouts that must survive a guest restart.
+Validate the established binding before use. Preserve active runs, unresolved claims, effect journals
 and migration records across restarts. Retain resolved evidence for at least
 30 days after resolution under the
 [existing retention procedure](../OPERATOR_QUICKSTART.md#stateless-wsl2-storage-policy--5-gib).

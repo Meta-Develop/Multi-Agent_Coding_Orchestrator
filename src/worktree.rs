@@ -2911,6 +2911,10 @@ impl WorktreeManager {
                 bail!("per-worktree override conflicts with the bound supervisor root");
             }
             root.verify()?;
+            let selection = crate::repository_state::control_selection(repo.commondir())?;
+            if selection.as_ref().is_some_and(|s| s.root().is_some()) {
+                crate::repository_state::verify_supervisor_worktree_mount(root)?;
+            }
         }
         let use_default_root = configured_root.is_none() && options.worktree_root.is_none();
         let requested_root = configured_root
