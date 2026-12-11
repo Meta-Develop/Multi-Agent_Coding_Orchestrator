@@ -3280,11 +3280,10 @@ fn run_projected_materialization_git(
         profile,
     ));
     let submitted = spec.clone();
-    let cancellation =
-        crate::active_session_gate::coordinator::current_worker_cancellation().unwrap_or_default();
+    // This post-return materialization can run after scheduler cancellation.
     let capture = run_process_cancellable_with_start_gate_and_filesystem_evidence(
         spec,
-        &cancellation,
+        &ProcessCancellation::new(),
         ProcessStartGateCallbacks {
             prepare: None,
             validate: Some(&mut || {

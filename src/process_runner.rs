@@ -3289,9 +3289,7 @@ impl ProcessRunError {
 }
 
 pub fn run_process(spec: ProcessSpec) -> Result<ProcessOutput, ProcessRunError> {
-    let cancellation =
-        crate::active_session_gate::coordinator::current_worker_cancellation().unwrap_or_default();
-    run_process_cancellable(spec, &cancellation)
+    run_process_cancellable(spec, &ProcessCancellation::new())
 }
 
 pub fn run_process_cancellable(
@@ -4213,9 +4211,13 @@ fn run_process_cancellable_with_interaction(
     let (stdout_tee, stderr_tee) = prepared_tees.commit();
     let (mut input_writer, mut output_drainers) = match interaction {
         Some(handler) => {
+            let interactive_cancellation = active_session_clock.as_ref().map(|clock| {
+                let clock = clock.clone();
+                cancellation.child_scope_with_stop_check(move || clock.cancelled())
+            });
             let mut session = match prepared_io.start_interactive(
                 &spec.label,
-                cancellation,
+                interactive_cancellation.as_ref().unwrap_or(cancellation),
                 deadlines.elapsed,
                 spec.max_stdin_bytes,
                 spec.stdout.max_bytes,
@@ -4317,6 +4319,9 @@ fn run_process_cancellable_with_interaction(
         #[cfg(test)]
         let observed_at = test_observed_at.unwrap_or(observed_at);
         let wall_expired = deadlines.fixed.expired_at(observed_at);
+        let cancelled_in_hold = active_session_clock
+            .as_ref()
+            .is_some_and(ActiveSessionClock::cancelled);
         if !wall_expired
             && active_session_clock
                 .as_ref()
@@ -4341,12 +4346,17 @@ fn run_process_cancellable_with_interaction(
         let observed_at = active_session_clock
             .as_ref()
             .map_or(observed_at, |clock| clock.observed_at(observed_at));
-        let loop_decision = process_loop_decision(
-            status.is_some(),
-            cancellation.is_cancelled(),
-            deadlines.elapsed,
-            observed_at,
-        );
+        // The monitor can terminate a held tree before the runner observes cancellation.
+        let loop_decision = if cancelled_in_hold {
+            ProcessLoopDecision::Cancel
+        } else {
+            process_loop_decision(
+                status.is_some(),
+                cancellation.is_cancelled(),
+                deadlines.elapsed,
+                observed_at,
+            )
+        };
         let loop_decision = if wall_expired && loop_decision != ProcessLoopDecision::Cancel {
             ProcessLoopDecision::Timeout
         } else {

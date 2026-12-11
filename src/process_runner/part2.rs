@@ -1224,15 +1224,17 @@ impl AttachedProcessTree {
                             cleanup,
                         ));
                     }
+                    let cancelled = cancellation.is_cancelled()
+                        || matches!(&released, Err(error) if error.is_cancelled());
                     let source = match released {
-                        Err(error) if !cancellation.is_cancelled() => {
+                        Err(error) if !cancelled => {
                             return Err(append_process_run_error_cleanup(error, cleanup.error));
                         }
                         Err(_) => io::ErrorKind::Interrupted.into(),
                         Ok(Err(source)) => source,
                         Ok(Ok(())) => unreachable!(),
                     };
-                    return if cancellation.is_cancelled() {
+                    return if cancelled {
                         Err(ProcessRunError::Cancelled {
                             label: label.to_string(),
                             command: command.to_string(),

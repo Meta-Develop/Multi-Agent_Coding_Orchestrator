@@ -7,7 +7,9 @@ use super::{
 #[cfg(target_os = "linux")]
 use crate::active_session_gate::coordinator::{ActiveSessionWorker, WorkerDirective};
 use crate::active_session_gate::{
-    coordinator::{current_worker_coordinator, ActiveSessionCoordinator},
+    coordinator::{
+        current_worker_cancellation, current_worker_coordinator, ActiveSessionCoordinator,
+    },
     record_event, ActiveSessionGate, GateObservation, ObservationHistory,
 };
 use std::{
@@ -179,25 +181,30 @@ impl ActiveSessionAdmission {
     ) -> Result<AdmissionClearance, ProcessRunError> {
         let phase = "active-session admission";
         let fixed = deadlines.fixed;
-        let check_budget = |elapsed| {
+        let worker_cancellation = current_worker_cancellation();
+        let check_budget = |elapsed, held| {
             ensure_not_cancelled(cancellation, label, command, phase)?;
+            if let Some(worker) = worker_cancellation.as_ref().filter(|_| held) {
+                ensure_not_cancelled(worker, label, command, phase)?;
+            }
             fixed.ensure_budget(label, command, phase)?;
             ensure_setup_budget(elapsed, label, command, phase)
         };
         let mut held_at: Option<Instant> = None;
         loop {
-            let elapsed = if held_at.is_none() {
-                deadlines.elapsed
-            } else {
-                None
-            };
+            let held = held_at.is_some();
+            let elapsed = if held { None } else { deadlines.elapsed };
             let interrupted = || {
                 let now = Instant::now();
                 cancellation.is_cancelled()
+                    || (held
+                        && worker_cancellation
+                            .as_ref()
+                            .is_some_and(ProcessCancellation::is_cancelled))
                     || fixed.expired_at(now)
                     || elapsed.is_some_and(|deadline| now >= deadline)
             };
-            check_budget(elapsed)?;
+            check_budget(elapsed, held)?;
             let ready = match self {
                 Self::Supervised(coordinator) => coordinator
                     .refresh_interruptible(true, &interrupted)
@@ -217,7 +224,7 @@ impl ActiveSessionAdmission {
                     })
                 }
             };
-            check_budget(elapsed)?;
+            check_budget(elapsed, held)?;
             let (ready, _observed_at) = ready.map_err(|source| {
                 process_ownership_error(label.to_owned(), command.to_owned(), source)
             })?;
@@ -234,7 +241,7 @@ impl ActiveSessionAdmission {
             held_at.get_or_insert_with(Instant::now);
             let next_poll = Instant::now() + self.poll_interval();
             loop {
-                check_budget(None)?;
+                check_budget(None, true)?;
                 let remaining = next_poll.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -385,6 +392,7 @@ struct ClockState {
     held_at: Option<Instant>,
     held_total: Duration,
     failed: bool,
+    cancelled: bool,
 }
 
 #[derive(Clone, Default)]
@@ -410,6 +418,10 @@ impl ActiveSessionClock {
 
     pub(super) fn failed(&self) -> bool {
         self.state().failed
+    }
+
+    pub(super) fn cancelled(&self) -> bool {
+        self.state().cancelled
     }
 }
 
@@ -440,6 +452,8 @@ impl ActiveSessionMonitor {
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_stop = stop.clone();
         let cancellation = cancellation.clone();
+        // The monitor runs on a different thread and may first encounter a hold much later.
+        let worker_cancellation = current_worker_cancellation();
         let thread = thread::Builder::new()
             .name("mars-active-session".into())
             .spawn(move || {
@@ -452,7 +466,11 @@ impl ActiveSessionMonitor {
                     deadline_expired.set(expired);
                     expired
                 };
-                let interrupted = || stopped() || expired();
+                let interrupted = || {
+                    stopped()
+                        || monitor_clock.cancel_hold(worker_cancellation.as_ref())
+                        || expired()
+                };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let context = MonitorContext {
                         owned: &owned,
@@ -474,8 +492,10 @@ impl ActiveSessionMonitor {
                         }
                     }
                 }));
-                if !stopped() && (expired() || !matches!(result, Ok(Ok(())))) {
-                    if !expired() {
+                let cancelled_in_hold = monitor_clock.cancelled();
+                if cancelled_in_hold || (!stopped() && (expired() || !matches!(result, Ok(Ok(())))))
+                {
+                    if !cancelled_in_hold && !expired() {
                         monitor_clock.state().failed = true;
                         tracing::warn!(
                             "active-session tree control could not verify a required transition"
@@ -506,6 +526,15 @@ impl Drop for ActiveSessionMonitor {
 
 #[cfg(target_os = "linux")]
 impl ActiveSessionClock {
+    fn cancel_hold(&self, cancellation: Option<&ProcessCancellation>) -> bool {
+        if cancellation.is_some_and(|token| self.is_held() && token.is_cancelled()) {
+            self.state().cancelled = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish_hold(&self) {
         let mut state = self.state();
         if let Some(at) = state.held_at.take() {
@@ -532,8 +561,8 @@ impl MonitorContext<'_> {
             if let Some(remaining) = self.fixed_deadline.remaining_at(now) {
                 wait = wait.min(remaining);
             }
-            if self.fixed_deadline.unix_millis.is_some() {
-                // Recheck the wall clock even if the monotonic poll is still far away.
+            if self.fixed_deadline.unix_millis.is_some() || self.clock.is_held() {
+                // Recheck the wall clock and held cancellation between detector polls.
                 wait = wait.min(POLL_INTERVAL);
             }
             if wait.is_zero() {
