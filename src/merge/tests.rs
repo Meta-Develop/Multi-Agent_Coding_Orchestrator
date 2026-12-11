@@ -162,7 +162,7 @@ fn trusted_owner_effective_uid_exception_is_only_for_root_ancestor() {
 fn trusted_owner_system_resolver_returns_checked_target_instead_of_replaceable_symlink() {
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
-    let temp = tempfile::tempdir_in("target").expect("target fixture directory");
+    let temp = tempfile::tempdir().expect("temporary fixture directory");
     let target = temp.path().join("trusted-program");
     let replacement = temp.path().join("replacement");
     let alias = temp.path().join("program");

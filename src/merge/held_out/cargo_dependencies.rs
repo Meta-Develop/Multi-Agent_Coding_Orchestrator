@@ -371,16 +371,24 @@ mod tests {
             profile.writable_artifact_roots(),
             std::slice::from_ref(&environment_root)
         );
-        assert!(profile.visible_read_only_roots().contains(&control));
-        assert!(profile
-            .visible_read_only_roots()
-            .contains(&control.join("cargo-inputs")));
-        assert!(!profile.visible_read_only_roots().contains(&deps.root));
+        let cargo_inputs = control.join("cargo-inputs");
+        let read_only_roots = profile.visible_read_only_roots();
+        assert!(read_only_roots.contains(&control));
+        assert!(read_only_roots.contains(&cargo_inputs));
+        assert!(!read_only_roots.contains(&deps.root));
         assert!(profile.visible_read_write_roots().is_empty());
-        for root in profile.visible_read_only_roots() {
-            assert!(!["/home", "/root", "/run", "/etc"]
-                .iter()
-                .any(|p| root.starts_with(p)));
+        for root in read_only_roots {
+            // TMPDIR can be under /run. Only the exact fixture roots are approved.
+            if root == &control || root == &cargo_inputs {
+                continue;
+            }
+            assert!(
+                !["/home", "/root", "/run", "/etc"]
+                    .iter()
+                    .any(|p| root.starts_with(p)),
+                "unexpected read-only root: {}",
+                root.display()
+            );
         }
         for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "HOME", "TMPDIR"] {
             assert!(
