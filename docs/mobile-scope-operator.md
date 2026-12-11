@@ -52,14 +52,14 @@ MARS run. The selection displays the repository path **on the observer host**;
 WSL paths are not Windows paths. For the `o2` family, use MARS's read-only query:
 
 ```text
-mars supervise status '<exact-run-id>' --repo '<exact-repository-path>' --json
+mars status '<exact-run-id>' --repo '<exact-repository-path>' --json
 ```
 
 Replace the placeholders with your own recorded identity and quote them for the
 terminal's shell (the example uses POSIX/PowerShell single quotes; embedded quotes
 need shell-specific escaping). The run ID is not an Orca session ID. Check the
-reported run and state before taking any further action. `supervise status`
-reads the durable run; `supervise resume` performs finalization and is **not** a
+reported run and state before taking any further action. `mars status`
+reads the durable run; `mars resume` performs finalization and is **not** a
 read-only substitute. No execution resume command is offered by Scope. Other run
 families do not receive a guessed status/resume command; use their existing
 first-party operator workflow or the exact Scope observation link.
@@ -109,7 +109,7 @@ second-client acceptance must be performed separately by the parent/operator.
 | Scope HTML, phone list, filters and replay | Browser on the phone or desktop | Read-only existing Scope API; no shell |
 | Orca runtime and `orca pair --mobile` | Existing Orca host, explicitly operated | Orca owns authentication and invitations |
 | Installed `mobile-web` / `shared/mobile-bridge` | Official companion/browser client and host bridge | Orca's own paired access, separate from Scope |
-| Manual `mars supervise status` | Authenticated terminal on the MARS run's host | Read-only durable status; no model launch |
+| Manual `mars status` | Authenticated terminal on the MARS run's host | Read-only durable status; no model launch |
 
 ## Contract evidence and license
 

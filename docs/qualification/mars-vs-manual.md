@@ -26,7 +26,7 @@ hosted CI. The root session is not a MARS process. Its provider usage export
 for that session is the coordination-token source. Leaf and reviewer usage are
 separate and count toward total tokens, not toward coordination tokens.
 
-The MARS arm is `mars supervise run` with those same lanes. When the task has
+The MARS arm is `mars run` with those same lanes. When the task has
 held-out commands, run it as one `mars evaluation experiment` cell so the
 summary below is produced for that plan. The plan, limits, and pricing contract
 are frozen before the first paid call. Commands that prepare a live cell

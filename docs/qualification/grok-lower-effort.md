@@ -78,7 +78,7 @@ Offline validation (does not evaluate those account/prior gates):
 ```bash
 fixture=examples/supervise/qualification-grok-lower-effort.json
 sha256sum "$fixture" > "$OUT/fixture-sha256.txt"
-"$mars" supervise plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
+"$mars" plan "$fixture" --repo "$repo" --json > "$OUT/checked-plan.json" || exit 1
 ```
 
 After the exact eligibility gates pass, run with the existing managed account:
@@ -94,13 +94,13 @@ sha256sum "$repo/$prior" > "$OUT/prior-sha256.txt"
 run_id=qualification-grok-low-01
 if timeout --signal=TERM --kill-after=30s 3600 systemd-run --user --scope --quiet -p Delegate=yes \
   --working-directory="$repo" -- env MARS_GROK_BIN="$MARS_GROK_BIN" \
-  "$mars" supervise run "$fixture" --runtime codex --repo "$repo" \
+  "$mars" run "$fixture" --runtime codex --repo "$repo" \
   --run-id "$run_id" --codex-bin codex --prior-data "$prior" \
   --max-concurrent-children 1 --provider-inflight-limit 1 \
   --machine-global-config "$config" --machine-global-runtime-root-id runtime --json \
   > "$OUT/run.json" 2> "$OUT/run.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/run.exit"
-if "$mars" supervise collect "$run_id" --repo "$repo" --json \
+if "$mars" collect "$run_id" --repo "$repo" --json \
   > "$OUT/collect.json" 2> "$OUT/collect.stderr"; then rc=0; else rc=$?; fi
 printf '%s\n' "$rc" > "$OUT/collect.exit"
 ```

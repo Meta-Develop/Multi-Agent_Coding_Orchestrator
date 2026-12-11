@@ -304,8 +304,8 @@ without per-attempt native IDs continues to use its original run ID.
 | `correction` | `run_id`, `assignment_id`, `request_id`, `text`, `target` | Submit bounded corrective input using `mars steer submit` for an exact native registered live Grok ACP Worker. Legacy `answer` requests with these fields retain corrective-input semantics, without question or HITL authority. |
 | `preview` | `run_id`, `assignment_id` | Return a stored preview ID, bounded native candidate diff, source/candidate bindings, historical command facts, and pending/unavailable candidate validation. |
 | `apply` | `run_id`, `preview_id`, `request_id` | Validate and conditionally apply the exact stored preview through native `--validation-command`, `--reviewed-watermark`, `--require-validation`, and `--block-megafiles`. Requires operator branch and validation policy. |
-| `retry` | `run_id`, `request_id` | Invoke `mars supervise resume` only when the previous service is terminal and native MARS status is `resumable`. |
-| `review` | `run_id`, `assignment_id`, `request_id` | Create a new run using `mars supervise re-audit SOURCE_RUN ASSIGNMENT`; reuse the runtime reported by the authenticated finalized source. |
+| `retry` | `run_id`, `request_id` | Invoke `mars resume` only when the previous service is terminal and native MARS status is `resumable`. |
+| `review` | `run_id`, `assignment_id`, `request_id` | Create a new run using `mars re-audit SOURCE_RUN ASSIGNMENT`; reuse the runtime reported by the authenticated finalized source. |
 
 Issue input is a structured reference, scoped to the configured repository:
 
@@ -579,7 +579,7 @@ recovers the case where a real native plan selected too many files, or lacked a
 verifiable bounded scope, and the scheduler parked before starting any assignment.
 It is a new scoped attempt, not a resumption or replay of the parked job.
 
-The current service must be observably terminal, and `mars supervise status
+The current service must be observably terminal, and `mars status
 NATIVE_RUN --repo REPO --json` must authenticate a finalized unsuccessful,
 nonpublishable, non-Fake report. Explicit scheduler `started_assignment_count`
 and `completed_assignment_count` must both be integer zero. Missing historical
@@ -676,7 +676,7 @@ input returns `already_answered`; reusing a request ID for different input retur
 `idempotency_conflict`.
 
 The adapter probes only help before using the native planning commands. When
-`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `mars supervise plan
+`check` is omitted, it writes the confirmed task's exact UTF-8 bytes to a private goal file, asks `mars plan
 --from-goal GOAL --repo REPO --json`, and retains that native authored JSON intact.
 Paths and the verification target remain separate confirmation checks; no scope
 or gate suffix is appended to the task. Every authored assignment must stay
@@ -699,7 +699,7 @@ separately for that goal. Capability reflection reports
 claim that arbitrary confirmed tasks have a native verification contract.
 Oversized scope, environment requirements,
 licensed breakage, primary-worktree targets and re-audit plans are refused.
-The service then submits `mars supervise run PLAN --repo REPO --run-id NEW_ID
+The service then submits `mars run PLAN --repo REPO --run-id NEW_ID
 --machine-global-config CONFIG --machine-global-runtime-root-id ROOT --json`.
 It supplies no runtime or model, claim override, admission bypass, dirty-primary
 or protected-branch exception. MARS's native plan/runtime defaults, selection,
@@ -720,7 +720,7 @@ submission outcome was saved. `status`, `cancel`, actions and safe finalization 
 current precise native attempt; historical answer receipts retain their own
 attempt identity. Keep the same state directory to reconnect.
 
-For preview, the native `supervise status` reader verifies the finalized artifact
+For preview, the native `mars status` reader verifies the finalized artifact
 manifest. The exact assignment must appear once in `assignment_traceability`,
 with assigned paths and a `produced_diff_binding`. The helper derives claims from
 those paths and asks `mars merge preview` to collect the actual managed candidate.

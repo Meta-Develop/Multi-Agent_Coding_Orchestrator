@@ -90,7 +90,7 @@ launch preserves its original custody and does not require another probe.
 
 ## Repository transfer and candidate import
 
-The existing `supervise run --ssh-trust` route now sends a self-contained v2 Git
+The existing `mars run --ssh-trust` route now sends a self-contained v2 Git
 bundle with one deterministic, parentless assignment snapshot commit. It captures
 current tracked regular-file bytes and executable modes, including coordinator
 edits and tracked deletions. It exports no Git history, local configuration, hooks,
@@ -161,7 +161,7 @@ trusted account observer to reconcile.
 
 An assignment may explicitly select `{"kind":"ssh","target":{...}}`. Omission
 keeps local execution. Plan data cannot load trust, install a transport, or change
-credentials. `mars supervise run PLAN --ssh-trust TRUST.json` explicitly loads
+credentials. `mars run PLAN --ssh-trust TRUST.json` explicitly loads
 operator capabilities before parsing the plan. Unknown/mismatched targets refuse
 without Local fallback. Attached messaging, hosted pre-action review, non-Codex
 adapters, and additional native runtime capabilities remain unsupported.
@@ -338,12 +338,12 @@ reviewed operator inputs. The current candidate-only route cannot pass the full
 live acceptance gate; these commands exercise the available dispatch boundary:
 
 ```sh
-"$MARS_BIN" supervise plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
-systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" supervise run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
+"$MARS_BIN" plan "$SSH_PLAN" --repo "$COORD_REPO" --json > "$EVIDENCE/plan.json"
+systemd-run --user --scope --quiet -p Delegate=yes "$MARS_BIN" run "$SSH_PLAN" --repo "$COORD_REPO" --run-id "$RUN_ID" \
   --ssh-trust "$SSH_TRUST" --runtime codex --codex-bin codex \
   --machine-global-config "$MACHINE_GLOBAL_CONFIG" \
   --machine-global-runtime-root-id "$RUNTIME_ROOT_ID" --json > "$EVIDENCE/run.json"
-"$MARS_BIN" supervise collect "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/collect.json"
+"$MARS_BIN" collect "$RUN_ID" --repo "$COORD_REPO" --json > "$EVIDENCE/collect.json"
 ```
 
 The fixture must already be installed and emit bounded candidate data without
@@ -365,7 +365,7 @@ lane-check s1 1200 'cargo test --locked --test supervised_ssh_lifecycle lost_lau
 
 There is no production reply-loss switch. A live fault wrapper, immutable frozen
 input recovery and scheduler accounting handoff must be reviewed before live
-reply-loss/restart qualification. General `supervise resume` continues to refuse
+reply-loss/restart qualification. General `mars resume` continues to refuse
 uncertain assignments; transport reconciliation alone cannot settle scheduling
 or accept a candidate. Do not start a replacement run to bypass that refusal.
 
@@ -382,6 +382,6 @@ launch identity. Remote JSON/events, helper terminal receipts and a successfully
 imported patch do not supply that authority. This route runs in an offline private
 runtime home with no provider credentials/network capabilities; it deliberately
 returns a refusal instead of manufacturing `ExternalAgentRun` evidence or native
-flags. Scheduler/account settlement and general `supervise resume` of an uncertain
+flags. Scheduler/account settlement and general `mars resume` of an uncertain
 assignment remain separate gates. Restart also requires identical coordinator
 inputs; source drift fails closed rather than recovering a base from peer claims.

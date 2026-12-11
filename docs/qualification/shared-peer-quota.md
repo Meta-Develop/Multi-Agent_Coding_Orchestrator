@@ -1,12 +1,12 @@
 # Shared account allowance admission
 
-Opt in with `mars supervise run PLAN --shared-account-trust FILE` alongside
-the normal supervise options. The same flag works with `--from-goal FILE` and
+Opt in with `mars run PLAN --shared-account-trust FILE` alongside
+the normal run options. The same flag works with `--from-goal FILE` and
 explicit `--literal-goal TEXT`. Bare instruction rewriting treats this flag as
-literal goal text; use the explicit supervise command to install trust.
+literal goal text; use the explicit run command to install trust.
 The binding is installed before budget-ledger creation and held through the
-entire supervised cascade, including `supervise run --run-id` continuation.
-The separate `supervise resume` command only updates checkpoint state; supply
+entire supervised cascade, including `mars run --run-id` continuation.
+The separate `mars resume` command only updates checkpoint state; supply
 the flag again when executing the continued run. Omission keeps existing local
 admission. Neither a plan nor an environment variable can install this trust.
 

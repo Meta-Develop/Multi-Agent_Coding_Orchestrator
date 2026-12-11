@@ -81,7 +81,7 @@ For child dispatch specifically, that exact assignment must have a preceding
 or a prepared-but-pending assignment yields no dispatch evidence, while malformed
 records and a dispatch recorded after assignment completion remain structural
 errors.
-Direct `supervise run` can resume the same command and run ID from its
+Direct `mars run` can resume the same command and run ID from its
 authenticated finalized source artifacts, so it does not rerun the source
 round. It can also recover an Autopilot-origin queue by presenting that exact
 authenticated source run, normalized plan, primary baseline, and retention

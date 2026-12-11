@@ -106,7 +106,7 @@ The optional schema stage exists so prompt/report contracts can be tested withou
 
 ### Critical limitation
 
-The verified custom `--codex-bin` path cannot launch an alternate executable today: it is diagnostic-only and explicitly refused. Therefore Phase A must be run manually/out-of-band, or as a nonpublishable simulation using test inputs. It is not a verified `mars supervise` run, and its acceptance evidence must not be presented as proof that current supervise execution is remotely enabled or production-safe.
+The verified custom `--codex-bin` path cannot launch an alternate executable today: it is diagnostic-only and explicitly refused. Therefore Phase A must be run manually/out-of-band, or as a nonpublishable simulation using test inputs. It is not a verified `mars run` execution, and its acceptance evidence must not be presented as proof that current supervise execution is remotely enabled or production-safe.
 
 ### Phase A acceptance checklist
 
@@ -116,7 +116,7 @@ The verified custom `--codex-bin` path cannot launch an alternate executable tod
 - [ ] The remote helper returns checksummed, bounded final-message, log, and declared-output artifacts; an undeclared output is rejected.
 - [ ] A timeout demonstrates the remote `TERM` grace period followed by `KILL`, with a receipt tied to the same host/session/nonce/process identity.
 - [ ] A lost SSH response produces an uncertain state and a status-only reconciliation attempt, never an automatic launch resend.
-- [ ] All evidence is labeled protocol-spike or nonpublishable, and no result claims successful `mars supervise` execution.
+- [ ] All evidence is labeled protocol-spike or nonpublishable, and no result claims successful `mars run` execution.
 
 These criteria prove only the protocol mechanics and failure behavior.
 
