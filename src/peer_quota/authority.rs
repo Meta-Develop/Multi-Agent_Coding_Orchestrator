@@ -136,7 +136,7 @@ impl Snapshot {
                 .and_then(|account| account.reservations.get(&id));
             if usage.reservation_id != id
                 || !self.claimed.contains(&id)
-                || !bound.is_some_and(|request| request.host_id == usage.host_id)
+                || bound.is_none_or(|request| request.host_id != usage.host_id)
             {
                 return Err(PeerQuotaError::LedgerCorrupt);
             }
