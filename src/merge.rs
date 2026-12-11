@@ -2588,6 +2588,14 @@ impl PrivateRuntimeKind {
             _ => directory.join(layout.owner_file()),
         }
     }
+
+    #[cfg(unix)]
+    fn lease_path(self, directory: &Path) -> PathBuf {
+        match self {
+            Self::CandidateValidation => directory.join(".git").join(PRIVATE_RUNTIME_LEASE_FILE),
+            _ => directory.join(PRIVATE_RUNTIME_LEASE_FILE),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

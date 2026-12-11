@@ -214,17 +214,6 @@ impl TemporaryIndex {
         common_dir: &Path,
     ) -> std::io::Result<Self> {
         let directory = runtime_directory.path().join(".git");
-        #[cfg(unix)]
-        {
-            // The lease sits in the worktree root, outside the candidate tree.
-            let info = directory.join("info");
-            create_private_directory(&info).map_err(std::io::Error::other)?;
-            write_private_file(
-                &info.join("exclude"),
-                format!("/{PRIVATE_RUNTIME_LEASE_FILE}\n").as_bytes(),
-            )
-            .map_err(std::io::Error::other)?;
-        }
         Self::initialize_existing(&directory, common_dir, None)
     }
 
@@ -422,7 +411,7 @@ impl PrivateRuntimeDirectory {
                 nonce,
             };
             let directory_metadata = validate_private_runtime_directory(&path)?;
-            let lease = match create_private_runtime_lease(&path)
+            let lease = match create_private_runtime_lease(&path, kind)
                 .and_then(|lease| write_private_runtime_owner(&path, &owner).map(|()| lease))
             {
                 Ok(lease) => lease,
@@ -603,8 +592,16 @@ fn private_runtime_lease_options() -> OpenOptions {
 }
 
 #[cfg(unix)]
-fn create_private_runtime_lease(directory: &Path) -> Result<fs::File> {
-    let path = directory.join(PRIVATE_RUNTIME_LEASE_FILE);
+fn create_private_runtime_lease(
+    directory: &Path,
+    kind: PrivateRuntimeKind,
+) -> Result<fs::File> {
+    if kind == PrivateRuntimeKind::CandidateValidation {
+        let git_dir = directory.join(".git");
+        create_private_directory(&git_dir)?;
+        validate_private_runtime_directory(&git_dir)?;
+    }
+    let path = kind.lease_path(directory);
     let file = private_runtime_lease_options()
         .create_new(true)
         .open(&path)
@@ -615,8 +612,24 @@ fn create_private_runtime_lease(directory: &Path) -> Result<fs::File> {
 }
 
 #[cfg(unix)]
-fn private_runtime_lease_is_held(directory: &Path) -> Result<Option<bool>> {
-    let path = directory.join(PRIVATE_RUNTIME_LEASE_FILE);
+fn private_runtime_lease_is_held(
+    directory: &Path,
+    kind: PrivateRuntimeKind,
+) -> Result<Option<bool>> {
+    if kind == PrivateRuntimeKind::CandidateValidation {
+        match validate_private_runtime_directory(&directory.join(".git")) {
+            Ok(_) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let path = kind.lease_path(directory);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -664,7 +677,7 @@ fn write_private_runtime_owner(directory: &Path, owner: &PrivateRuntimeOwner) ->
         .parent()
         .context("private runtime owner path omitted parent")?;
     if owner.kind == PrivateRuntimeKind::CandidateValidation {
-        create_private_directory(owner_parent)?;
+        validate_private_runtime_directory(owner_parent)?;
     }
     let mut bytes =
         serde_json::to_vec(owner).context("failed to serialize private runtime owner")?;
@@ -798,7 +811,7 @@ fn scavenge_private_runtime_orphans_locked_with(
         let outcome = (|| -> Result<bool> {
             let directory_metadata = validate_private_runtime_directory(&path)?;
             let lease_held = if layout == PrivateRuntimeLayout::Active {
-                private_runtime_lease_is_held(&path)?
+                private_runtime_lease_is_held(&path, expected_kind)?
             } else {
                 None
             };
@@ -2628,27 +2641,6 @@ impl CandidateValidationSandbox {
             .map(Oid::from_str)
             .transpose()
             .context("candidate validation base OID was invalid")?;
-        #[cfg(unix)]
-        {
-            let lease_path = Path::new(PRIVATE_RUNTIME_LEASE_FILE);
-            let base_uses_lease_path = match base_oid {
-                Some(oid) => primary_repo
-                    .find_commit(oid)?
-                    .tree()?
-                    .get_name(PRIVATE_RUNTIME_LEASE_FILE)
-                    .is_some(),
-                None => false,
-            };
-            if base_uses_lease_path
-                || preview
-                    .candidate
-                    .changed_paths
-                    .iter()
-                    .any(|path| path.starts_with(lease_path))
-            {
-                bail!("candidate validation path {PRIVATE_RUNTIME_LEASE_FILE} is reserved for the runtime lease");
-            }
-        }
         let git_context =
             TemporaryIndex::create_in_managed(&runtime_directory, primary_repo.commondir())
                 .map_err(anyhow::Error::from)

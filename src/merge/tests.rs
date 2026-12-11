@@ -3532,9 +3532,18 @@ fn private_runtime_scavenger_reclaims_reused_and_missing_pid_but_retains_live_ow
 #[cfg(target_os = "linux")]
 #[test]
 fn private_runtime_lease_distinguishes_live_owners_from_prior_boot_residue() {
+    for kind in [
+        PrivateRuntimeKind::GhConfig,
+        PrivateRuntimeKind::CandidateValidation,
+    ] {
+        assert_private_runtime_lease_boot_reclamation(kind);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_private_runtime_lease_boot_reclamation(kind: PrivateRuntimeKind) {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = private_runtime_test_root(&temp);
-    let kind = PrivateRuntimeKind::GhConfig;
     let runtime = PrivateRuntimeDirectory::create_in_root(&root, kind).expect("reserve runtime");
     let path = runtime.path().to_path_buf();
     let mut other_boot_owner = runtime.owner.clone();
@@ -3585,7 +3594,7 @@ fn private_runtime_reservation_recovers_from_scavenger_scan_overflow() {
         .map(|entry| entry.expect("read reservation").path())
         .find(|path| paths.contains(path))
         .expect("first reservation in bounded window");
-    drop(create_private_runtime_lease(&dead).expect("simulate an abandoned lease"));
+    drop(create_private_runtime_lease(&dead, kind).expect("simulate an abandoned lease"));
 
     let error =
         scavenge_private_runtime_orphans(&root).expect_err("direct scan must reject overflow");
@@ -4280,6 +4289,74 @@ fn isolated_git_profiles_reject_redirected_source_objects() -> Result<()> {
 
 #[test]
 #[cfg(unix)]
+fn candidate_validation_lease_requires_private_git_directory() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let temp = tempfile::tempdir()?;
+    let kind = PrivateRuntimeKind::CandidateValidation;
+    let directory = temp.path();
+    let git_dir = directory.join(".git");
+    assert_eq!(private_runtime_lease_is_held(directory, kind)?, None);
+
+    let target = directory.join("target");
+    create_private_directory(&target)?;
+    symlink(&target, &git_dir)?;
+    assert!(private_runtime_lease_is_held(directory, kind).is_err());
+    fs::remove_file(&git_dir)?;
+
+    fs::write(&git_dir, b"not a directory")?;
+    assert!(private_runtime_lease_is_held(directory, kind).is_err());
+    fs::remove_file(&git_dir)?;
+
+    create_private_directory(&git_dir)?;
+    fs::set_permissions(&git_dir, fs::Permissions::from_mode(0o755))?;
+    assert!(private_runtime_lease_is_held(directory, kind).is_err());
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn exact_candidate_validation_keeps_the_lease_outside_the_snapshot() -> Result<()> {
+    skip_without_containment!(ok);
+    let temp = tempfile::tempdir()?;
+    let (repo_path, agent) = create_semantic_merge_fixture(
+        temp.path(),
+        &[
+            (".gitignore", "!/.mars-runtime-lease.lock\n"),
+            ("README.md", "baseline\n"),
+        ],
+    );
+    let lease_path = Path::new(PRIVATE_RUNTIME_LEASE_FILE);
+    for (path, contents) in [
+        ("README.md", "candidate\n"),
+        (PRIVATE_RUNTIME_LEASE_FILE, "repository-owned content\n"),
+    ] {
+        fs::write(agent.path.join(path), contents)?;
+        let preview = preview_merge_apply(semantic_preview_options(&repo_path, path))?;
+        let sandbox = CandidateValidationSandbox::create_exact_with_local_git_options(
+            &preview,
+            MergeLocalGitOptions::default(),
+        )?;
+        assert_eq!(
+            private_runtime_lease_is_held(sandbox.path(), PrivateRuntimeKind::CandidateValidation)?,
+            Some(true)
+        );
+        let repo = crate::git_repository::open(sandbox.path())?;
+        let tree = repo.find_tree(preview.candidate.snapshot_tree)?;
+        if path == PRIVATE_RUNTIME_LEASE_FILE {
+            let entry = tree.get_path(lease_path)?;
+            assert_eq!(repo.find_blob(entry.id())?.content(), contents.as_bytes());
+        } else {
+            assert!(tree.get_path(lease_path).is_err());
+            assert!(!sandbox.path().join(lease_path).exists());
+            fs::write(agent.path.join(path), "baseline\n")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn isolated_candidate_git_profiles_mask_source_controls_not_disposable_index() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let repo = Repository::init(temp.path().join("source"))?;
@@ -4287,8 +4364,8 @@ fn isolated_candidate_git_profiles_mask_source_controls_not_disposable_index() -
     let runtime =
         PrivateRuntimeDirectory::create(&common, PrivateRuntimeKind::CandidateValidation)?;
     let context = TemporaryIndex::create_in_managed(&runtime, &common)?;
-    let sandbox_repo = crate::git_repository::open(runtime.path())?;
-    assert!(sandbox_repo.status_should_ignore(Path::new(PRIVATE_RUNTIME_LEASE_FILE))?);
+    assert!(context.directory.join(PRIVATE_RUNTIME_LEASE_FILE).is_file());
+    assert!(!runtime.path().join(PRIVATE_RUNTIME_LEASE_FILE).exists());
     for profile in [
         isolated_git_workspace_profile(&context, runtime.path())?,
         isolated_git_workspace_profile_with_writable_worktree(&context, runtime.path())?,
