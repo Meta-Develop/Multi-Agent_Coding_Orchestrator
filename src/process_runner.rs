@@ -3306,7 +3306,12 @@ pub(crate) fn run_process_cancellable_with_filesystem_evidence(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
 ) -> Result<SettledProcessCapture, ProcessRunError> {
-    run_process_cancellable_with_interaction(spec, cancellation, None, None)
+    run_process_cancellable_with_interaction(
+        spec,
+        cancellation,
+        None,
+        ProcessStartGateCallbacks::default(),
+    )
 }
 
 /// Runs one process after invoking a narrow owner callback while strict containment is attached
@@ -3315,25 +3320,29 @@ pub(crate) fn run_process_cancellable_with_filesystem_evidence(
 pub(crate) fn run_process_cancellable_with_start_gate<F>(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
-    prepare: F,
+    mut prepare: F,
 ) -> Result<ProcessOutput, ProcessRunError>
 where
     F: FnMut(&ContainedProcessStartGate<'_>) -> Result<(), String>,
 {
-    run_process_cancellable_with_start_gate_and_filesystem_evidence(spec, cancellation, prepare)
-        .map(SettledProcessCapture::into_output)
+    run_process_cancellable_with_start_gate_and_filesystem_evidence(
+        spec,
+        cancellation,
+        ProcessStartGateCallbacks {
+            prepare: Some(&mut prepare),
+            validate: None,
+        },
+    )
+    .map(SettledProcessCapture::into_output)
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn run_process_cancellable_with_start_gate_and_filesystem_evidence<F>(
+pub(crate) fn run_process_cancellable_with_start_gate_and_filesystem_evidence(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
-    mut prepare: F,
-) -> Result<SettledProcessCapture, ProcessRunError>
-where
-    F: FnMut(&ContainedProcessStartGate<'_>) -> Result<(), String>,
-{
-    run_process_cancellable_with_interaction(spec, cancellation, None, Some(&mut prepare))
+    start_gate: ProcessStartGateCallbacks<'_>,
+) -> Result<SettledProcessCapture, ProcessRunError> {
+    run_process_cancellable_with_interaction(spec, cancellation, None, start_gate)
 }
 
 /// Runs one bounded interactive protocol inside the normal contained process lifecycle.
@@ -3361,9 +3370,13 @@ where
                 }),
         );
     };
-    let process =
-        run_process_cancellable_with_interaction(spec, cancellation, Some(&mut adapter), None)?
-            .into_output();
+    let process = run_process_cancellable_with_interaction(
+        spec,
+        cancellation,
+        Some(&mut adapter),
+        ProcessStartGateCallbacks::default(),
+    )?
+    .into_output();
     let interaction = interaction.ok_or_else(|| ProcessRunError::IoSetup {
         label: "interactive process".to_string(),
         command: "<redacted>".to_string(),
@@ -3380,15 +3393,14 @@ where
 /// Runs one bounded interactive protocol after an owner callback has attached
 /// launch-scoped state while the strictly contained child remains blocked.
 #[cfg(target_os = "linux")]
-pub(crate) fn run_process_interactive_with_start_gate<T, F, G>(
+pub(crate) fn run_process_interactive_with_start_gate<T, F>(
     mut spec: ProcessSpec,
     cancellation: &ProcessCancellation,
-    mut prepare: G,
+    start_gate: ProcessStartGateCallbacks<'_>,
     mut handler: F,
 ) -> Result<InteractiveProcessOutput<T>, ProcessRunError>
 where
     F: FnMut(&mut ContainedProcessSession<'_>) -> Result<T, String>,
-    G: FnMut(&ContainedProcessStartGate<'_>) -> Result<(), String>,
 {
     spec.stdin = StdinMode::Interactive;
     let mut interaction = None;
@@ -3404,7 +3416,7 @@ where
         spec,
         cancellation,
         Some(&mut adapter),
-        Some(&mut prepare),
+        start_gate,
     )?
     .into_output();
     let interaction = interaction.ok_or_else(|| ProcessRunError::IoSetup {
@@ -3422,6 +3434,16 @@ where
 
 type ProcessStartGateCallback<'callback> =
     dyn for<'gate> FnMut(&ContainedProcessStartGate<'gate>) -> Result<(), String> + 'callback;
+
+type ProcessReleaseValidation<'callback> = dyn FnMut() -> Result<(), String> + 'callback;
+
+#[derive(Default)]
+pub(crate) struct ProcessStartGateCallbacks<'callback> {
+    /// One-time setup while the contained target waits for release.
+    pub(crate) prepare: Option<&'callback mut ProcessStartGateCallback<'callback>>,
+    /// Read-only authority validation, repeated if the release is held.
+    pub(crate) validate: Option<&'callback mut ProcessReleaseValidation<'callback>>,
+}
 
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
@@ -3576,7 +3598,7 @@ fn run_process_cancellable_with_interaction(
     mut spec: ProcessSpec,
     cancellation: &ProcessCancellation,
     interaction: Option<&mut dyn FnMut(&mut ContainedProcessSession<'_>)>,
-    mut start_gate: Option<&mut ProcessStartGateCallback<'_>>,
+    mut start_gate: ProcessStartGateCallbacks<'_>,
 ) -> Result<SettledProcessCapture, ProcessRunError> {
     let started = Instant::now();
     #[cfg(target_os = "linux")]
@@ -3642,7 +3664,7 @@ fn run_process_cancellable_with_interaction(
     )?;
     #[cfg(all(test, target_os = "linux"))]
     if active_session.is_none() && start_gate_fixture_tests::enabled() {
-        return start_gate_fixture_tests::run(&spec, start_gate.as_deref_mut());
+        return start_gate_fixture_tests::run(&spec, start_gate);
     }
     let reserved_mechanical_executor = match spec.take_mechanical_executor_proof() {
         Some(proof) => {
@@ -3941,7 +3963,7 @@ fn run_process_cancellable_with_interaction(
             "containment start gate",
         ));
     }
-    if let Some(prepare) = start_gate.as_mut() {
+    if let Some(prepare) = start_gate.prepare.as_mut() {
         let Some(context) = attached_process_tree.start_gate_context() else {
             let cleanup = attached_process_tree.cleanup(
                 &mut child,
@@ -4150,6 +4172,7 @@ fn run_process_cancellable_with_interaction(
         &mut deadlines,
         cancellation,
         active_session.as_ref(),
+        start_gate.validate,
     ) {
         Ok(process_tree) => process_tree,
         Err(error) => {

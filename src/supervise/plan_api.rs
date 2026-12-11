@@ -6898,6 +6898,11 @@ fn run_loaded_supervisor_plan_cascade_with_gate(
     before_dispatch: &mut dyn FnMut(&SupervisorPlan) -> Result<Option<GateDenial>>,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorCascadeOutcome> {
+    use crate::active_session_gate::coordinator::{
+        bind_worker_coordinator, current_worker_coordinator,
+    };
+    let _caller_scope = caller_cancellation
+        .map(|caller| bind_worker_coordinator(current_worker_coordinator(), caller));
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;

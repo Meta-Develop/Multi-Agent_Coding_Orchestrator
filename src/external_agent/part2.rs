@@ -3280,13 +3280,20 @@ fn run_projected_materialization_git(
         profile,
     ));
     let submitted = spec.clone();
+    let cancellation =
+        crate::active_session_gate::coordinator::current_worker_cancellation().unwrap_or_default();
     let capture = run_process_cancellable_with_start_gate_and_filesystem_evidence(
         spec,
-        &ProcessCancellation::new(),
-        |_| {
-            view.verify(&boundary.metadata).map_err(|error| {
-                format!("private Git materialization authority changed before release: {error:#}")
-            })
+        &cancellation,
+        ProcessStartGateCallbacks {
+            prepare: None,
+            validate: Some(&mut || {
+                view.verify(&boundary.metadata).map_err(|error| {
+                    format!(
+                        "private Git materialization authority changed before release: {error:#}"
+                    )
+                })
+            }),
         },
     )?;
     let (output, _) = capture.into_parts_for_spec(&submitted);

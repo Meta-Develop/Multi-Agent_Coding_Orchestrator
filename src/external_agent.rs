@@ -36,7 +36,7 @@ use crate::process_runner::{
 #[cfg(target_os = "linux")]
 use crate::process_runner::{
     run_process_cancellable_with_start_gate_and_filesystem_evidence,
-    run_process_interactive_with_start_gate,
+    run_process_interactive_with_start_gate, ProcessStartGateCallbacks,
 };
 use crate::protected_path::{DeclaredPathCoordinate, ProtectedPathSpec};
 #[cfg(target_os = "linux")]
@@ -11673,21 +11673,24 @@ fn run_cursor_managed_process(
             run_process_interactive_with_start_gate(
                 process,
                 cancellation,
-                |gate| {
-                    verify_private_git_release(start.controls)?;
-                    *start.parent = Some(
-                        crate::runtime_adapter::cursor_managed_parent::CursorManagedParent::start(
-                            gate,
-                            start.workspace,
-                            start.assigned_paths.clone(),
-                            cancellation.clone(),
-                            start.deadline,
-                        )
-                        .map_err(|error| {
-                            format!("managed Cursor parent setup failed: {error:#}")
-                        })?,
-                    );
-                    Ok(())
+                ProcessStartGateCallbacks {
+                    prepare: Some(&mut |gate| {
+                        verify_private_git_release(start.controls)?;
+                        *start.parent = Some(
+                            crate::runtime_adapter::cursor_managed_parent::CursorManagedParent::start(
+                                gate,
+                                start.workspace,
+                                start.assigned_paths.clone(),
+                                cancellation.clone(),
+                                start.deadline,
+                            )
+                            .map_err(|error| {
+                                format!("managed Cursor parent setup failed: {error:#}")
+                            })?,
+                        );
+                        Ok(())
+                    }),
+                    validate: Some(&mut || verify_private_git_release(start.controls)),
                 },
                 |session| {
                     let mut transport = GrokAcpContainedTransport::new(session);
@@ -11715,7 +11718,21 @@ fn run_cursor_managed_process(
     result
 }
 
-// These adapters add only selected-auth revalidation to the existing paused start gate.
+#[cfg(target_os = "linux")]
+fn verify_managed_codex_release(
+    auth: Option<&ValidatedCodexAuth>,
+    controls: &ProtectedWorktreeControls,
+) -> Result<(), String> {
+    verify_private_git_release(controls)?;
+    if let Some(auth) = auth {
+        auth.verify_source_unchanged().map_err(|_| {
+            "selected Codex auth source or CAM identity changed before release".to_string()
+        })?;
+    }
+    Ok(())
+}
+
+// These adapters add selected-auth revalidation to the paused start gate.
 // Unmanaged commands retain the existing runner, stdin and protocol behavior.
 fn run_codex_batch_process(
     spec: ProcessSpec,
@@ -11743,15 +11760,9 @@ fn run_codex_batch_process(
                 run_process_cancellable_with_start_gate_and_filesystem_evidence(
                     spec,
                     cancellation,
-                    |_| {
-                        verify_private_git_release(controls)?;
-                        auth.map(|auth| auth.verify_source_unchanged())
-                            .transpose()
-                            .map(|_| ())
-                            .map_err(|_| {
-                                "selected Codex auth source or CAM identity changed before release"
-                                    .to_string()
-                            })
+                    ProcessStartGateCallbacks {
+                        prepare: None,
+                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
                     },
                 )
                 .map(|capture| capture.into_parts_for_spec(&submitted))
@@ -11803,15 +11814,9 @@ where
                 run_process_interactive_with_start_gate(
                     spec,
                     cancellation,
-                    |_| {
-                        verify_private_git_release(controls)?;
-                        auth.map(|auth| auth.verify_source_unchanged())
-                            .transpose()
-                            .map(|_| ())
-                            .map_err(|_| {
-                                "selected Codex auth source or CAM identity changed before release"
-                                    .to_string()
-                            })
+                    ProcessStartGateCallbacks {
+                        prepare: None,
+                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
                     },
                     handler,
                 )

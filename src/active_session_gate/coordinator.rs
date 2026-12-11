@@ -14,7 +14,7 @@ use super::{ActiveSessionGate, GateObservation, HOOK_POLL};
 use crate::process_runner::ProcessCancellation;
 
 struct WorkerContext {
-    coordinator: Arc<ActiveSessionCoordinator>,
+    coordinator: Option<Arc<ActiveSessionCoordinator>>,
     cancellation: ProcessCancellation,
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn current_worker_coordinator() -> Option<Arc<ActiveSessionCoordinato
     WORKER_CONTEXT.with(|slot| {
         slot.borrow()
             .as_ref()
-            .map(|context| context.coordinator.clone())
+            .and_then(|context| context.coordinator.clone())
     })
 }
 
@@ -58,7 +58,7 @@ pub(crate) fn bind_worker_coordinator(
 ) -> WorkerCoordinatorBinding {
     WorkerCoordinatorBinding {
         previous: WORKER_CONTEXT.with(|slot| {
-            slot.replace(coordinator.map(|coordinator| WorkerContext {
+            slot.replace(Some(WorkerContext {
                 coordinator,
                 cancellation: cancellation.clone(),
             }))

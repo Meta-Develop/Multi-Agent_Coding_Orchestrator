@@ -2,6 +2,9 @@ use super::messaging_bridge::worker_requests::frozen::{
     FrozenWorkerInbox, WorkerInboxEndpoint, WorkerInboxShutdown, WorkerInboxTurn,
 };
 use super::*;
+use crate::active_session_gate::coordinator::{
+    bind_worker_coordinator, current_worker_coordinator,
+};
 use crate::selection::FailureClass;
 #[path = "nested_worker.rs"]
 mod nested_worker;
@@ -1488,9 +1491,11 @@ fn dispatch_isolated_parent_workers_inner(
                 let frozen = frozen.clone();
                 let cancellation = group_cancellation.clone();
                 let worker_cancellation = cancellation.clone();
+                let worker_gate = current_worker_coordinator();
                 let plan = &plan;
                 let schedule = &schedule;
                 let execute = move || {
+                    let _worker_gate = bind_worker_coordinator(worker_gate, &worker_cancellation);
                     #[cfg(all(test, target_os = "linux"))]
                     let _cam_observe_guard =
                         super::scheduler::install_captured_cam_observe_test_harness(

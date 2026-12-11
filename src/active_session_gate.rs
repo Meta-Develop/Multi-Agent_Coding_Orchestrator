@@ -363,6 +363,8 @@ fn inspect_hook_output(exit_code: i32, bytes: &[u8]) -> GateObservation {
 struct HookExecution {
     #[cfg(unix)]
     unverified_child: Option<std::process::Child>,
+    #[cfg(windows)]
+    unverified_job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 impl HookExecution {
@@ -370,6 +372,8 @@ impl HookExecution {
         Self {
             #[cfg(unix)]
             unverified_child: None,
+            #[cfg(windows)]
+            unverified_job: None,
         }
     }
 }
@@ -504,45 +508,51 @@ fn system_process_basenames(
             continue;
         }
         let process = entry.path();
-        let name = match fs::read_to_string(process.join("comm")) {
+        let name = match fs::read(process.join("comm")) {
             Ok(name) => name,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
         // The kernel's executable link can resolve both truncated and renamed comm values.
-        let name = name.strip_suffix('\n').unwrap_or(&name);
+        let name = name.strip_suffix(b"\n").unwrap_or(&name);
         let image = fs::read_link(process.join("exe")).ok();
         let image = image
             .as_deref()
             .and_then(Path::file_name)
             .and_then(|s| s.to_str());
-        names.push(linux_process_basename(name, image, basenames)?.to_owned());
+        names.push(linux_process_basename(name, image, basenames)?);
     }
     Ok(names)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_basename<'a>(
-    comm: &'a str,
-    image: Option<&'a str>,
+fn linux_process_basename(
+    comm: &[u8],
+    image: Option<&str>,
     basenames: &[String],
-) -> io::Result<&'a str> {
+) -> io::Result<String> {
+    let decoded_comm = std::str::from_utf8(comm);
     if let Some(image) = image {
-        if basenames.contains(&normalize_basename(comm)) {
-            return Ok(comm);
+        if let Ok(comm) = decoded_comm {
+            if basenames.contains(&normalize_basename(comm)) {
+                return Ok(comm.to_owned());
+            }
         }
         // /proc appends this marker when an executable was removed after launch.
-        return Ok(image.strip_suffix(" (deleted)").unwrap_or(image));
+        return Ok(image.strip_suffix(" (deleted)").unwrap_or(image).to_owned());
     }
     if comm.len() == 15 {
-        let prefix = normalize_basename(comm);
+        let prefix = decoded_comm.unwrap_or_else(|error| {
+            std::str::from_utf8(&comm[..error.valid_up_to()]).unwrap_or_default()
+        });
+        let prefix = normalize_basename(prefix);
         if basenames.iter().any(|name| name.starts_with(&prefix)) {
             return Err(io::Error::other(
                 "protected process basename could not be verified",
             ));
         }
     }
-    Ok(comm)
+    Ok(String::from_utf8_lossy(comm).into_owned())
 }
 
 #[cfg(windows)]
@@ -832,9 +842,9 @@ fn run_hook(
     argv: &[OsString],
     timeout: Duration,
     interrupted: &dyn Fn() -> bool,
-    _execution: &mut HookExecution,
+    execution: &mut HookExecution,
 ) -> io::Result<(i32, Vec<u8>)> {
-    windows_hook::run(argv, timeout, interrupted)
+    windows_hook::run(argv, timeout, interrupted, &mut execution.unverified_job)
 }
 
 #[cfg(windows)]
@@ -992,6 +1002,24 @@ mod windows_hook {
         Ok(job)
     }
 
+    fn job_is_empty(job: &OwnedHandle) -> io::Result<bool> {
+        let mut value = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: value is writable and sized for the information class.
+        if unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut value).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(value.ActiveProcesses == 0)
+    }
+
     fn terminate_and_drain(job: &OwnedHandle) -> io::Result<()> {
         // SAFETY: this is the private job created for the current hook only.
         if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
@@ -999,21 +1027,7 @@ mod windows_hook {
         }
         let deadline = Instant::now() + CLEANUP_GRACE;
         loop {
-            let mut value = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-            // SAFETY: value is writable and sized for the information class.
-            if unsafe {
-                QueryInformationJobObject(
-                    job.as_raw_handle(),
-                    JobObjectBasicAccountingInformation,
-                    std::ptr::from_mut(&mut value).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            if value.ActiveProcesses == 0 {
+            if job_is_empty(job)? {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1077,7 +1091,16 @@ mod windows_hook {
         argv: &[OsString],
         timeout: Duration,
         interrupted: &dyn Fn() -> bool,
+        unverified_job: &mut Option<OwnedHandle>,
     ) -> io::Result<(i32, Vec<u8>)> {
+        if let Some(previous) = unverified_job.as_ref() {
+            if !job_is_empty(previous)? {
+                return Err(io::Error::other(
+                    "previous active-session hook job has not exited",
+                ));
+            }
+            *unverified_job = None;
+        }
         let deadline = Instant::now() + timeout;
         let executable = resolve_executable(&argv[0])?;
         let mut command = Vec::new();
@@ -1141,8 +1164,11 @@ mod windows_hook {
         let process = unsafe { OwnedHandle::from_raw_handle(launch.hProcess) };
         drop(unsafe { OwnedHandle::from_raw_handle(launch.hThread) });
         let result = read_output(&process, &mut stdout, deadline, interrupted);
-        // On all paths, closing this private handle also kills the entire job.
-        terminate_and_drain(&job)?;
+        // Keep the exact job handle until a later check verifies it is empty.
+        if let Err(error) = terminate_and_drain(&job) {
+            *unverified_job = Some(job);
+            return Err(error);
+        }
         result
     }
 
@@ -1429,19 +1455,24 @@ mod tests {
     #[test]
     fn unreadable_long_process_name_only_blocks_a_possible_match() {
         let patterns = ["protected-fixture".to_owned()];
-        let prefix = "protected-fixtu";
+        let prefix = b"protected-fixtu";
         assert!(linux_process_basename(prefix, None, &patterns).is_err());
         assert_eq!(
             linux_process_basename(prefix, Some("protected-fixture (deleted)"), &patterns).unwrap(),
             "protected-fixture"
         );
         assert_eq!(
-            linux_process_basename("renamed", Some("protected-fixture"), &patterns).unwrap(),
+            linux_process_basename(b"renamed", Some("protected-fixture"), &patterns).unwrap(),
             "protected-fixture"
         );
         assert_eq!(
-            linux_process_basename("ordinary-fixtur", None, &patterns).unwrap(),
+            linux_process_basename(b"ordinary-fixtur", None, &patterns).unwrap(),
             "ordinary-fixtur"
+        );
+        assert_eq!(
+            linux_process_basename(b"ordinary-fooba\xE2", Some("ordinary-fixture"), &patterns)
+                .unwrap(),
+            "ordinary-fixture"
         );
     }
 

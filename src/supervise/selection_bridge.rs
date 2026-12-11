@@ -572,6 +572,7 @@ impl crate::runtime_adapter::cursor::CursorCatalogCommandRunner
         .with_environment(EnvironmentMode::ClearAndSet(environment))
         .with_stdin(StdinMode::Null)
         .with_timeout(Some(spec.timeout()))
+        .with_absolute_deadline(std::time::Instant::now() + spec.timeout())
         .with_private_runtime_home(true)
         .with_side_effect_confinement(SideEffectConfinementProfile::TrustedFixedNetwork(
             crate::process_runner::TrustedFixedNetworkProfile::read_write(self.repo)

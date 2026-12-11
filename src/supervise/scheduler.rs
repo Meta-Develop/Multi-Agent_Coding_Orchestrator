@@ -24,7 +24,10 @@ mod authored_check_admission;
 mod preclaim;
 #[cfg(all(test, target_os = "linux"))]
 mod quarantine_tests;
-use crate::active_session_gate::coordinator::{bind_worker_coordinator, ActiveSessionCoordinator};
+use crate::active_session_gate::coordinator::{
+    bind_worker_coordinator, current_worker_cancellation, current_worker_coordinator,
+    ActiveSessionCoordinator,
+};
 use active_session::{
     execute_with_serial_active_session_monitor, SchedulerActiveSessionGate,
     ACTIVE_SESSION_ADMISSION_POLL, ACTIVE_SESSION_CANCELLATION_POLL,
@@ -8247,6 +8250,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     runtime_model_catalog: RuntimeModelCatalogAcquisition,
     external_runner: &CancellableExternalRunner<'_>,
 ) -> Result<SupervisorFinalReport> {
+    let cancellation = current_worker_cancellation()
+        .map_or_else(ProcessCancellation::new, |caller| caller.child_scope());
+    let _process_scope = bind_worker_coordinator(current_worker_coordinator(), &cancellation);
     // Before run preparation, provider reservation, or the external runner.
     let repository = crate::git_repository::discover(&options.repo)?;
     // The CLI pins explicit configuration before dispatch; subsequent APIs and
@@ -8486,7 +8492,6 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
                 .collect()
         };
         let (scheduler_result, mut progress) = {
-            let cancellation = ProcessCancellation::new();
             let shared_artifacts = Mutex::new(SharedSupervisorArtifacts {
                 writer: &mut artifact_writer,
                 journal: &mut orchestration_journal,

@@ -1108,6 +1108,7 @@ impl AttachedProcessTree {
         cleanup
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn release(
         mut self,
         child: &mut Child,
@@ -1116,6 +1117,7 @@ impl AttachedProcessTree {
         deadlines: &mut ProcessDeadlines,
         cancellation: &ProcessCancellation,
         _active_session: Option<&ActiveSessionAdmission>,
+        _validate_release: Option<&mut ProcessReleaseValidation<'_>>,
     ) -> Result<ProcessTree, ProcessRunError> {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = deadlines;
@@ -1141,6 +1143,23 @@ impl AttachedProcessTree {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             ProcessTreeBackend::Systemd(unit) => {
+                let mut validation_failure = None;
+                let mut validate_release = _validate_release;
+                let mut check_authority = || {
+                    if let Some(validate) = validate_release.as_mut() {
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(validate))
+                                .unwrap_or_else(|_| {
+                                    Err("pre-start authority validation panicked; details redacted"
+                                        .to_string())
+                                });
+                        if let Err(error) = result {
+                            validation_failure = Some(error);
+                            return Err(io::Error::other("pre-start authority validation failed"));
+                        }
+                    }
+                    Ok(())
+                };
                 let released =
                     match unit.prepare_start_gate_release(child, deadlines.setup(), cancellation) {
                         Ok(mut gate) => {
@@ -1156,12 +1175,17 @@ impl AttachedProcessTree {
                                     cancellation,
                                     label,
                                     command,
-                                    || unit.revalidate_native_start_entry(),
+                                    || {
+                                        unit.revalidate_native_start_entry()?;
+                                        check_authority()
+                                    },
                                     |deadlines| {
                                         unit.signal_start_gate(&mut gate, deadlines, cancellation)
                                     },
                                 ),
-                                _ => Ok(unit.signal_start_gate(&mut gate, deadlines, cancellation)),
+                                _ => Ok(check_authority().and_then(|()| {
+                                    unit.signal_start_gate(&mut gate, deadlines, cancellation)
+                                })),
                             }
                         }
                         Err(source) => Ok(Err(source)),
@@ -1186,6 +1210,15 @@ impl AttachedProcessTree {
                         child,
                         &mut cleanup,
                     );
+                    if let Some(error) = validation_failure {
+                        return Err(start_gate_rollback_failure(
+                            child,
+                            label,
+                            command.to_string(),
+                            error,
+                            cleanup,
+                        ));
+                    }
                     let source = match released {
                         Err(error) if !cancellation.is_cancelled() => {
                             return Err(append_process_run_error_cleanup(error, cleanup.error));

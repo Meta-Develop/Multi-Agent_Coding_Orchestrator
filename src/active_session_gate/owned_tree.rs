@@ -102,7 +102,7 @@ impl ActiveSessionAdmission {
         cancellation: &ProcessCancellation,
         label: &str,
         command: &str,
-        revalidate: impl Fn() -> io::Result<()>,
+        mut revalidate: impl FnMut() -> io::Result<()>,
         mut release: impl FnMut(&ProcessDeadlines) -> io::Result<()>,
     ) -> Result<io::Result<()>, ProcessRunError> {
         let phase = "active-session start gate";
@@ -194,6 +194,65 @@ impl ActiveSessionAdmission {
             }
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn start_gate_revalidates_authority_after_an_admission_hold() {
+    use std::{cell::Cell, collections::VecDeque};
+
+    use crate::active_session_gate::{
+        ActiveSessionGateConfig, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct FixtureTable(Mutex<VecDeque<&'static str>>);
+    impl ProcessTableProvider for FixtureTable {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            Ok(vec![self.0.lock().unwrap().pop_front().unwrap().to_owned()])
+        }
+    }
+
+    let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["protected-fixture".into()],
+    });
+    config.poll_interval = Duration::from_millis(1);
+    let gate = ActiveSessionGate::with_process_table(
+        config,
+        FixtureTable(Mutex::new(VecDeque::from([
+            "protected-fixture",
+            "ordinary-fixture",
+        ]))),
+    )
+    .unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(gate)));
+    let worker = coordinator.register_worker().unwrap();
+    let admission = ActiveSessionAdmission::Supervised(coordinator);
+    let mut deadlines = ProcessDeadlines {
+        elapsed: None,
+        fixed: FixedProcessDeadline::default(),
+    };
+    let validated = Cell::new(false);
+    let result = admission.release(
+        Some(&worker),
+        &mut deadlines,
+        &ProcessCancellation::new(),
+        "fixture",
+        "fixture",
+        || {
+            if validated.replace(true) {
+                return Err(io::Error::other(
+                    "fixture authority changed during the hold",
+                ));
+            }
+            Ok(())
+        },
+        |_| panic!("changed authority must not release the target"),
+    );
+    assert_eq!(
+        result.unwrap().unwrap_err().to_string(),
+        "fixture authority changed during the hold"
+    );
+    worker.finish().unwrap();
 }
 
 #[derive(Default)]
