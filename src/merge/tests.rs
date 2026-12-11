@@ -3533,45 +3533,57 @@ fn private_runtime_scavenger_reclaims_legacy_dead_incomplete_and_corrupt_residue
     create_private_directory(&active).expect("create active root");
 
     let kind = PrivateRuntimeKind::GhConfig;
-    let runtime = PrivateRuntimeDirectory::create_in_root(&active, kind)
-        .expect("reserve with no legacy root");
+    let legacy_roots = std::slice::from_ref(&legacy);
+    let runtime =
+        PrivateRuntimeDirectory::create_in_root_with_legacy_roots(&active, kind, legacy_roots)
+            .expect("reserve with no legacy root");
     assert!(!legacy.exists());
 
     std::os::unix::fs::symlink(&active, &legacy).expect("create unsafe legacy root fixture");
-    let error = scavenge_legacy_private_runtime_orphans_with(&active, None, |_| {
-        panic!("symlink root must be rejected before scanning")
-    })
-    .expect_err("reject a symlink legacy root");
+    let error = scavenge_legacy_private_runtime_orphans(&legacy, None)
+        .expect_err("reject a symlink legacy root");
     assert!(error.to_string().contains("not a real directory"));
     assert!(!active.join(".maco-private-runtime.lock").exists());
     fs::remove_file(&legacy).expect("remove fixture symlink");
     create_private_directory(&legacy).expect("create legacy root fixture");
 
-    // Linux's PID limit is far below i32::MAX, so this PID cannot be live.
-    let mut owner = private_runtime_owner_for_test(kind, "1000-0");
-    owner.pid = i32::MAX as u32;
-    let stale = legacy.join(format!("maco-gh-config-{}-1000-0", owner.pid));
-    let incomplete = legacy.join(format!("maco-gh-config-{}-1001-0", owner.pid));
-    let corrupt = legacy.join(format!("maco-gh-config-{}-1002-0", owner.pid));
-    let active_name = legacy.join(format!("mars-gh-config-{}-1003-0", owner.pid));
-    for path in [&stale, &incomplete, &corrupt, &active_name] {
+    let mut stale_owner = private_runtime_owner_for_test(kind, "1000-0");
+    // No Linux PID namespace can contain a PID outside the pid_t range.
+    let impossible_pid = u32::MAX;
+    let impossible_owner = PrivateRuntimeOwner {
+        pid: impossible_pid,
+        nonce: "1003-0".to_string(),
+        ..stale_owner.clone()
+    };
+    let boot_id = stale_owner.boot_id.as_mut().expect("Linux boot ID");
+    let other_boot_prefix = if boot_id.starts_with('0') { "1" } else { "0" };
+    boot_id.replace_range(..1, other_boot_prefix);
+    let stale = legacy.join(format!("maco-gh-config-{}-1000-0", stale_owner.pid));
+    let incomplete = legacy.join(format!("maco-gh-config-{impossible_pid}-1001-0"));
+    let corrupt = legacy.join(format!("maco-gh-config-{impossible_pid}-1002-0"));
+    let impossible = legacy.join(format!("maco-gh-config-{impossible_pid}-1003-0"));
+    let active_name = legacy.join(format!("mars-gh-config-{impossible_pid}-1004-0"));
+    for path in [&stale, &incomplete, &corrupt, &impossible, &active_name] {
         create_private_directory(path).expect("create residue fixture");
     }
-    write_private_file(
-        &stale.join("maco-runtime-owner.json"),
-        &serde_json::to_vec(&owner).expect("serialize legacy owner"),
-    )
-    .expect("write legacy owner");
+    for (path, owner) in [(&stale, &stale_owner), (&impossible, &impossible_owner)] {
+        write_private_file(
+            &path.join("maco-runtime-owner.json"),
+            &serde_json::to_vec(owner).expect("serialize legacy owner"),
+        )
+        .expect("write legacy owner");
+    }
     write_private_file(&corrupt.join("maco-runtime-owner.json"), b"{broken")
         .expect("write malformed legacy owner");
 
-    let fresh = PrivateRuntimeDirectory::create_in_root(&active, kind)
-        .expect("reserve after legacy scavenging");
+    let fresh =
+        PrivateRuntimeDirectory::create_in_root_with_legacy_roots(&active, kind, legacy_roots)
+            .expect("reserve after legacy scavenging");
     assert!(runtime.path().exists());
     assert!(fresh.path().exists());
     assert!(legacy.join(".maco-private-runtime.lock").is_file());
     assert!(!legacy.join(".mars-private-runtime.lock").exists());
-    for residue in [&stale, &incomplete, &corrupt] {
+    for residue in [&stale, &incomplete, &corrupt, &impossible] {
         assert!(!residue.exists(), "retained legacy residue {residue:?}");
     }
     assert!(active_name.is_dir());
@@ -3579,7 +3591,49 @@ fn private_runtime_scavenger_reclaims_legacy_dead_incomplete_and_corrupt_residue
 
 #[cfg(target_os = "linux")]
 #[test]
-fn private_runtime_scavenger_preserves_legacy_live_and_unverifiable_owners() {
+fn private_runtime_scavenger_checks_both_legacy_parents_after_selection_changes() {
+    let fixture = tempfile::tempdir().expect("tempdir");
+    let temp = fixture
+        .path()
+        .canonicalize()
+        .expect("canonical fixture parent");
+    let run_user = temp.join("run-user");
+    let fallback = temp.join("tmp");
+    let repo_root = temp.join("checkout");
+    for parent in [&run_user, &fallback, &repo_root] {
+        create_private_directory(parent).expect("create fixture parent");
+    }
+    let uid = unsafe { libc::geteuid() };
+    let legacy_name = format!("maco-runtime-{uid}");
+    let fallback_legacy = fallback.join(&legacy_name);
+    let run_user_legacy = run_user.join(&legacy_name);
+    let residue_name = format!("maco-gh-config-{}-1100-0", u32::MAX);
+    for legacy in [&fallback_legacy, &run_user_legacy] {
+        create_private_directory(legacy).expect("create legacy runtime");
+        create_private_directory(&legacy.join(&residue_name)).expect("create legacy residue");
+    }
+
+    // The old fallback holds residue even after /run/user becomes available.
+    let active = run_user.join(format!("mars-runtime-{uid}"));
+    create_private_directory(&active).expect("create preferred active root");
+    let legacy_roots = legacy_private_runtime_roots(&repo_root, [Some(run_user), Some(fallback)]);
+    let fresh = PrivateRuntimeDirectory::create_in_root_with_legacy_roots(
+        &active,
+        PrivateRuntimeKind::GhConfig,
+        &legacy_roots,
+    )
+    .expect("reserve in preferred runtime and scavenge both legacy roots");
+
+    assert_eq!(fresh.path().parent(), Some(active.as_path()));
+    for legacy in [&fallback_legacy, &run_user_legacy] {
+        assert!(!legacy.join(&residue_name).exists());
+        assert!(legacy.join(".maco-private-runtime.lock").is_file());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_runtime_scavenger_preserves_legacy_owners_with_uncertain_pid_namespace() {
     let temp = tempfile::tempdir().expect("tempdir");
     let uid = unsafe { libc::geteuid() };
     let active = temp.path().join(format!("mars-runtime-{uid}"));
@@ -3604,23 +3658,39 @@ fn private_runtime_scavenger_preserves_legacy_live_and_unverifiable_owners() {
     }
     create_private_directory(&incomplete).expect("create reservation without owner record");
 
-    let _fresh = PrivateRuntimeDirectory::create_in_root(&active, kind)
-        .expect("reserve with live legacy owners");
+    let _fresh = PrivateRuntimeDirectory::create_in_root_with_legacy_roots(
+        &active,
+        kind,
+        std::slice::from_ref(&legacy),
+    )
+    .expect("reserve with live legacy owners");
     assert!(live.is_dir());
     assert!(unverifiable.is_dir());
     assert!(incomplete.is_dir());
 
-    let mut lookups = 0;
-    scavenge_legacy_private_runtime_orphans_with(&active, live_owner.boot_id.as_deref(), |pid| {
-        assert_eq!(pid, live_owner.pid);
-        lookups += 1;
-        bail!("synthetic process identity lookup failure")
-    })
-    .expect("identity lookup failure must preserve the legacy reservations");
-    assert_eq!(lookups, 3);
-    assert!(live.is_dir());
-    assert!(unverifiable.is_dir());
-    assert!(incomplete.is_dir());
+    let Some(ProcessStartIdentity::LinuxProcStartTicks(start)) = live_owner.process_start else {
+        panic!("Linux owner omitted start ticks");
+    };
+    let layout = PrivateRuntimeLayout::Legacy;
+    let _lock = PrivateRuntimeRootLock::acquire(&legacy, layout).expect("lock legacy runtime");
+    for lookup in [
+        Ok(Some(ProcessStartIdentity::LinuxProcStartTicks(start))),
+        Ok(None),
+        Ok(Some(ProcessStartIdentity::LinuxProcStartTicks(start + 1))),
+        Err("synthetic process identity lookup failure"),
+    ] {
+        let report = scavenge_private_runtime_orphans_locked_with(
+            &legacy,
+            layout,
+            live_owner.boot_id.as_deref(),
+            |_| lookup.clone().map_err(anyhow::Error::msg),
+        )
+        .expect("local PID lookup cannot establish ownership in another namespace");
+        assert_eq!(report.removed, 0);
+        assert!(live.is_dir());
+        assert!(unverifiable.is_dir());
+        assert!(incomplete.is_dir());
+    }
 }
 
 #[cfg(unix)]

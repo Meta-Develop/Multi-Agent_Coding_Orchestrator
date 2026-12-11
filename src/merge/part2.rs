@@ -323,20 +323,36 @@ impl TemporaryIndex {
 
 impl PrivateRuntimeDirectory {
     pub(crate) fn create(repo_root: &Path, kind: PrivateRuntimeKind) -> Result<Self> {
-        let runtime_root = trusted_runtime_root(repo_root)?;
-        Self::create_in_root(&runtime_root, kind)
+        #[cfg(unix)]
+        {
+            let (runtime_root, repo_root) = trusted_runtime_paths(repo_root)?;
+            let legacy_roots =
+                legacy_private_runtime_roots(&repo_root, trusted_legacy_runtime_parents());
+            Self::create_in_root_with_legacy_roots(&runtime_root, kind, &legacy_roots)
+        }
+        #[cfg(not(unix))]
+        Self::create_in_root(&trusted_runtime_root(repo_root)?, kind)
+    }
+
+    #[cfg(all(unix, test))]
+    fn create_in_root(runtime_root: &Path, kind: PrivateRuntimeKind) -> Result<Self> {
+        Self::create_in_root_with_legacy_roots(runtime_root, kind, &[])
     }
 
     #[cfg(unix)]
-    fn create_in_root(runtime_root: &Path, kind: PrivateRuntimeKind) -> Result<Self> {
+    fn create_in_root_with_legacy_roots(
+        runtime_root: &Path,
+        kind: PrivateRuntimeKind,
+        legacy_roots: &[PathBuf],
+    ) -> Result<Self> {
         validate_private_runtime_root(runtime_root)?;
         let current_boot_id = private_runtime_boot_id()?;
-        if let Err(error) = scavenge_legacy_private_runtime_orphans_with(
-            runtime_root,
-            current_boot_id.as_deref(),
-            process_start_identity,
-        ) {
-            tracing::warn!(error = %error, "could not scavenge retained legacy private runtime");
+        for legacy_root in legacy_roots {
+            if let Err(error) =
+                scavenge_legacy_private_runtime_orphans(legacy_root, current_boot_id.as_deref())
+            {
+                tracing::warn!(error = %error, "could not scavenge retained legacy private runtime");
+            }
         }
         let _runtime_lock =
             PrivateRuntimeRootLock::acquire(runtime_root, PrivateRuntimeLayout::Active)?;
@@ -612,21 +628,11 @@ fn scavenge_private_runtime_orphans_with(
 }
 
 #[cfg(unix)]
-fn scavenge_legacy_private_runtime_orphans_with(
-    runtime_root: &Path,
+fn scavenge_legacy_private_runtime_orphans(
+    legacy_root: &Path,
     current_boot_id: Option<&str>,
-    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<()> {
-    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
-    let uid = unsafe { libc::geteuid() };
-    if runtime_root.file_name() != Some(OsStr::new(&format!("mars-runtime-{uid}"))) {
-        return Ok(());
-    }
-    let parent = runtime_root
-        .parent()
-        .context("private runtime root omitted its parent")?;
-    let legacy_root = parent.join(format!("maco-runtime-{uid}"));
-    match validate_private_runtime_root(&legacy_root) {
+    match validate_private_runtime_root(legacy_root) {
         Ok(()) => {}
         Err(error)
             if error
@@ -638,14 +644,22 @@ fn scavenge_legacy_private_runtime_orphans_with(
         Err(error) => return Err(error),
     }
     let layout = PrivateRuntimeLayout::Legacy;
-    let _runtime_lock = PrivateRuntimeRootLock::acquire(&legacy_root, layout)?;
+    let _runtime_lock = PrivateRuntimeRootLock::acquire(legacy_root, layout)?;
     scavenge_private_runtime_orphans_locked_with(
-        &legacy_root,
+        legacy_root,
         layout,
         current_boot_id,
-        process_identity,
+        process_start_identity,
     )?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn legacy_private_runtime_pid_is_impossible(pid: u32) -> bool {
+    // Legacy records lack PID namespace identity. A local /proc miss or a
+    // different start time cannot rule out the same PID in another namespace.
+    // A value outside Linux's positive pid_t range cannot occur in any namespace.
+    cfg!(target_os = "linux") && pid > libc::pid_t::MAX as u32
 }
 
 #[cfg(unix)]
@@ -653,8 +667,13 @@ fn scavenge_private_runtime_orphans_locked_with(
     runtime_root: &Path,
     layout: PrivateRuntimeLayout,
     current_boot_id: Option<&str>,
-    mut process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
+    process_identity: impl FnMut(u32) -> Result<Option<ProcessStartIdentity>>,
 ) -> Result<PrivateRuntimeScavengeReport> {
+    #[cfg(target_os = "linux")]
+    let mut process_identity = process_identity;
+    #[cfg(not(target_os = "linux"))]
+    let _ = process_identity;
+
     let mut managed = Vec::new();
     for entry in fs::read_dir(runtime_root)
         .with_context(|| format!("failed to scan private runtime {}", runtime_root.display()))?
@@ -706,17 +725,10 @@ fn scavenge_private_runtime_orphans_locked_with(
             };
             let Some((owner, owner_metadata)) = owner_record else {
                 let pid = incomplete_private_runtime_pid(&path, expected_kind, layout)?;
-                if layout == PrivateRuntimeLayout::Legacy {
-                    // A missing or malformed record cannot distinguish a live owner from PID reuse.
-                    if !cfg!(target_os = "linux") {
-                        bail!(
-                            "cannot verify the PID in legacy runtime reservation {}",
-                            path.display()
-                        );
-                    }
-                    if process_identity(pid)?.is_some() {
-                        return Ok(false);
-                    }
+                if layout == PrivateRuntimeLayout::Legacy
+                    && !legacy_private_runtime_pid_is_impossible(pid)
+                {
+                    return Ok(false);
                 }
                 remove_private_runtime_directory_by_identity(
                     runtime_root,
@@ -727,8 +739,11 @@ fn scavenge_private_runtime_orphans_locked_with(
             };
             validate_private_runtime_owner(&path, &owner, expected_kind, layout, current_boot_id)?;
 
-            let owner_is_live = if private_runtime_owner_boot_matches(&owner, current_boot_id)? {
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let same_boot = private_runtime_owner_boot_matches(&owner, current_boot_id)?;
+            let retain_owner = if layout == PrivateRuntimeLayout::Legacy {
+                same_boot && !legacy_private_runtime_pid_is_impossible(owner.pid)
+            } else if same_boot {
+                #[cfg(target_os = "linux")]
                 {
                     match process_identity(owner.pid).with_context(|| {
                         format!(
@@ -741,7 +756,7 @@ fn scavenge_private_runtime_orphans_locked_with(
                         None => false,
                     }
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                #[cfg(not(target_os = "linux"))]
                 {
                     if owner.pid == std::process::id() {
                         true
@@ -755,7 +770,7 @@ fn scavenge_private_runtime_orphans_locked_with(
             } else {
                 false
             };
-            if owner_is_live {
+            if retain_owner {
                 return Ok(false);
             }
 

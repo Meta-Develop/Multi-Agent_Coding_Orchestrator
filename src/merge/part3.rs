@@ -1462,6 +1462,10 @@ fn disabled_git_path(runtime_root: &Path, label: &str) -> PathBuf {
 }
 
 pub(crate) fn trusted_runtime_root(repo_root: &Path) -> Result<PathBuf> {
+    trusted_runtime_paths(repo_root).map(|(runtime_root, _)| runtime_root)
+}
+
+fn trusted_runtime_paths(repo_root: &Path) -> Result<(PathBuf, PathBuf)> {
     #[cfg(unix)]
     let candidate = private_unix_runtime_root()?;
     #[cfg(target_os = "windows")]
@@ -1490,33 +1494,19 @@ pub(crate) fn trusted_runtime_root(repo_root: &Path) -> Result<PathBuf> {
             repo_root.display()
         );
     }
-    Ok(runtime_root)
+    Ok((runtime_root, repo_root))
 }
 
 #[cfg(unix)]
 fn private_unix_runtime_root() -> Result<PathBuf> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     // SAFETY: geteuid has no arguments and returns the effective numeric uid.
     let uid = unsafe { libc::geteuid() };
     let run_user = PathBuf::from(format!("/run/user/{uid}"));
     let parent = match validate_private_unix_directory(&run_user, uid) {
         Ok(()) => run_user,
-        Err(_) => {
-            let temporary =
-                fs::canonicalize("/tmp").context("failed to resolve /tmp runtime fallback")?;
-            let metadata = fs::symlink_metadata(&temporary)
-                .context("failed to inspect /tmp runtime fallback")?;
-            let mode = metadata.permissions().mode();
-            if metadata.file_type().is_symlink()
-                || !metadata.file_type().is_dir()
-                || metadata.uid() != 0
-                || mode & 0o1000 == 0
-            {
-                bail!("/tmp is not a root-owned sticky directory; refusing runtime fallback");
-            }
-            temporary
-        }
+        Err(_) => private_unix_runtime_tmp_parent()?,
     };
     let directory = parent.join(format!("mars-runtime-{uid}"));
     let mut builder = fs::DirBuilder::new();
@@ -1532,6 +1522,49 @@ fn private_unix_runtime_root() -> Result<PathBuf> {
     }
     validate_private_unix_directory(&directory, uid)?;
     Ok(directory)
+}
+
+#[cfg(unix)]
+fn private_unix_runtime_tmp_parent() -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let temporary = fs::canonicalize("/tmp").context("failed to resolve /tmp runtime fallback")?;
+    let metadata =
+        fs::symlink_metadata(&temporary).context("failed to inspect /tmp runtime fallback")?;
+    if metadata.file_type().is_symlink()
+        || !metadata.file_type().is_dir()
+        || metadata.uid() != 0
+        || metadata.permissions().mode() & 0o1000 == 0
+    {
+        bail!("/tmp is not a root-owned sticky directory; refusing runtime fallback");
+    }
+    Ok(temporary)
+}
+
+#[cfg(unix)]
+fn trusted_legacy_runtime_parents() -> [Option<PathBuf>; 2] {
+    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
+    let uid = unsafe { libc::geteuid() };
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    let run_user = validate_private_unix_directory(&run_user, uid)
+        .ok()
+        .and_then(|()| fs::canonicalize(run_user).ok());
+    [run_user, private_unix_runtime_tmp_parent().ok()]
+}
+
+#[cfg(unix)]
+fn legacy_private_runtime_roots(repo_root: &Path, parents: [Option<PathBuf>; 2]) -> Vec<PathBuf> {
+    // SAFETY: geteuid has no arguments and returns the effective numeric uid.
+    let uid = unsafe { libc::geteuid() };
+    let basename = format!("maco-runtime-{uid}");
+    let mut roots = Vec::new();
+    for parent in parents.into_iter().flatten() {
+        let root = parent.join(&basename);
+        if !root.starts_with(repo_root) && !repo_root.starts_with(&root) && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 #[cfg(unix)]
