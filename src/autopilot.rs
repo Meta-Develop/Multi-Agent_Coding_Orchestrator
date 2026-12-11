@@ -883,7 +883,7 @@ fn load_autopilot_plan_from_goal_spec(
     Ok(LoadedAutopilotPlan {
         plan,
         input_shape: AutopilotInputShape::default(),
-        derived_supervisor_plan: Some(derived_supervisor_plan),
+        derived_supervisor_plan: Some(derived_supervisor_plan.into_value()),
     })
 }
 

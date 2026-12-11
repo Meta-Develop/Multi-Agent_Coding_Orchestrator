@@ -987,12 +987,7 @@ pub(super) fn normalized_supervisor_plan_sha256(
     assignment_metadata: &AssignmentMetadata,
     plan_metadata: &SupervisorPlanMetadata,
 ) -> Result<String> {
-    let value = super::plan_api::supervisor_plan_value_for_binding(
-        plan,
-        consultant,
-        assignment_metadata,
-        plan_metadata,
-    )?;
+    let value = supervisor_plan_value(plan, consultant, assignment_metadata, plan_metadata)?;
     let bytes = serde_json::to_vec(&value).context("failed to encode normalized plan binding")?;
     Ok(crate::artifacts::state_auth::sha256_hex(&bytes))
 }

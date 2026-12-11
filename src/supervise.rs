@@ -2230,6 +2230,8 @@ struct SupervisorPlanMetadata {
     bounded_code_change: Option<bounded_change::Contract>,
     operator_pricing: Option<operator_pricing::FrozenOperatorPricing>,
     resolved_routing_policy: Option<crate::selection::routing_policy::FrozenRoutingPolicy>,
+    /// In-process evidence from goal/spec lowering. Ordinary plan loading leaves it empty.
+    applied_depth_decision: Option<crate::optimizer::depth_decision::DepthDecisionRecord>,
     task_routing_assessment: Option<TaskRoutingAssessment>,
     normal_intake_selection: Option<crate::selection::routing_policy::SelectedLaunchRequest>,
     normal_intake_decision: Option<crate::selection::SelectionProvenance>,

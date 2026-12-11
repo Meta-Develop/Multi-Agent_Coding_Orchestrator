@@ -379,22 +379,21 @@ pub fn supervisor_plan_document_from_goal_spec(
     goal: &str,
     spec: &str,
 ) -> Result<Value> {
-    Ok(supervisor_plan_and_document_from_goal_spec(repo, goal, spec)?.1)
+    Ok(
+        supervisor_plan_and_document_from_goal_spec(repo, goal, spec)?
+            .1
+            .into_value(),
+    )
 }
 
 pub(crate) fn supervisor_plan_and_document_from_goal_spec(
     repo: impl AsRef<Path>,
     goal: &str,
     spec: &str,
-) -> Result<(SupervisorPlan, Value)> {
+) -> Result<(SupervisorPlan, SupervisorPlanDocument)> {
     let repo = discover_repo_root(repo.as_ref())?;
     let loaded = supervisor_plan_and_consultant_from_goal_spec(&repo, goal, spec, None)?;
-    let document = supervisor_plan_value(
-        &loaded.plan,
-        &loaded.consultant,
-        &loaded.assignment_metadata,
-        &loaded.plan_metadata,
-    )?;
+    let document = SupervisorPlanDocument::from_loaded(&loaded)?;
     Ok((loaded.plan, document))
 }
 
@@ -402,21 +401,114 @@ pub fn supervisor_plan_document_from_task_file(
     repo: impl AsRef<Path>,
     task_file: impl AsRef<Path>,
 ) -> Result<Value> {
-    Ok(supervisor_plan_and_document_from_task_file(repo, task_file)?.1)
+    Ok(
+        supervisor_plan_and_document_from_task_file(repo, task_file)?
+            .1
+            .into_value(),
+    )
 }
 
 pub(crate) fn supervisor_plan_and_document_from_task_file(
     repo: impl AsRef<Path>,
     task_file: impl AsRef<Path>,
-) -> Result<(SupervisorPlan, Value)> {
+) -> Result<(SupervisorPlan, SupervisorPlanDocument)> {
     let loaded = supervisor_plan_and_consultant_from_task_file(repo, task_file)?;
-    let document = supervisor_plan_value(
-        &loaded.plan,
-        &loaded.consultant,
-        &loaded.assignment_metadata,
-        &loaded.plan_metadata,
-    )?;
+    let document = SupervisorPlanDocument::from_loaded(&loaded)?;
     Ok((loaded.plan, document))
+}
+
+/// Carries the lowering decision through normal intake's in-process JSON edits.
+/// Only the report is serialized. A plan loaded from JSON has no such receipt.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct SupervisorPlanDocument {
+    value: Value,
+    #[serde(skip)]
+    applied_depth: Option<BoundAppliedDepth>,
+}
+
+struct BoundAppliedDepth {
+    plan_sha256: String,
+    record: DepthDecisionRecord,
+}
+
+impl SupervisorPlanDocument {
+    fn from_loaded(loaded: &LoadedSupervisorPlan) -> Result<Self> {
+        let value = supervisor_plan_report_value(
+            &loaded.plan,
+            &loaded.consultant,
+            &loaded.assignment_metadata,
+            &loaded.plan_metadata,
+        )?;
+        let applied_depth = match &loaded.plan_metadata.applied_depth_decision {
+            Some(record) => Some(BoundAppliedDepth {
+                plan_sha256: applied_depth_document_sha256(&value)?,
+                record: record.clone(),
+            }),
+            None => None,
+        };
+        Ok(Self {
+            value,
+            applied_depth,
+        })
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.value
+    }
+
+    fn load_normal_intake(self, repo: &Path) -> Result<LoadedSupervisorPlan> {
+        let record = if let Some(applied) = self.applied_depth {
+            (applied_depth_document_sha256(&self.value)? == applied.plan_sha256)
+                .then_some(applied.record)
+        } else {
+            None
+        };
+        let mut loaded = load_normal_intake_document(self.value, repo)?;
+        loaded.plan_metadata.applied_depth_decision = record;
+        Ok(loaded)
+    }
+}
+
+impl std::fmt::Debug for SupervisorPlanDocument {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.value, formatter)
+    }
+}
+
+impl std::ops::Deref for SupervisorPlanDocument {
+    type Target = Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl std::ops::DerefMut for SupervisorPlanDocument {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+fn applied_depth_document_sha256(document: &Value) -> Result<String> {
+    // Normal intake appends its runtime selection after lowering. Bind all
+    // other fields, including the receipt and the frozen routing policy.
+    let bound_fields: BTreeMap<_, _> = document
+        .as_object()
+        .context("normalized supervisor plan must be a JSON object")?
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "normal_intake_selection"
+                    | "normal_intake_decision"
+                    | "normal_intake_decision_sha256"
+            )
+        })
+        .collect();
+    Ok(crate::artifacts::state_auth::sha256_hex(
+        &serde_json::to_vec(&bound_fields)?,
+    ))
 }
 
 /// Static repository conditions for the offline `supervise plan` command.
@@ -576,7 +668,7 @@ pub fn supervisor_plan_document_from_task_planning_session(
 ) -> Result<Value> {
     let loaded =
         supervisor_plan_and_consultant_from_task_planning_session(goal, spec, None, session, None)?;
-    supervisor_plan_value(
+    supervisor_plan_report_value(
         &loaded.plan,
         &loaded.consultant,
         &loaded.assignment_metadata,
@@ -927,6 +1019,7 @@ pub(super) fn supervisor_plan_and_consultant_from_goal_spec_proposal(
         path_proposal: proposal.diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         resolved_routing_policy,
+        applied_depth_decision: None,
         task_routing_assessment,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -1082,54 +1175,6 @@ fn coordinated_goal_spec_depth_decision(
     )?)
 }
 
-fn applied_goal_spec_depth_record(
-    plan: &SupervisorPlan,
-    metadata: &SupervisorPlanMetadata,
-) -> Result<Option<DepthDecisionRecord>> {
-    let Some(tree) = metadata
-        .resolved_routing_policy
-        .as_ref()
-        .map(|frozen| &frozen.policy.tree)
-    else {
-        return Ok(None);
-    };
-    let Some(bound) = tree.max_workers_per_coordinator else {
-        return Ok(None);
-    };
-    let task_hash = crate::artifacts::state_auth::sha256_hex(plan.task.as_bytes());
-    let coordinator_prefix = format!("coordinated-execution-{}", &task_hash[..16]);
-    let mut workstream_count = 0;
-    for assignment in &plan.assignments {
-        if assignment.phase == AssignmentPhase::Execution {
-            if !assignment.id.starts_with(&coordinator_prefix)
-                || assignment.effective_role_category() != RoleCategory::DelegatingCoordinator
-                || assignment.worker_assignments.is_empty()
-                || assignment.worker_assignments.len() > bound
-            {
-                return Ok(None);
-            }
-            workstream_count += assignment.worker_assignments.len();
-        }
-    }
-    if workstream_count < 2 {
-        return Ok(None);
-    }
-    // Applied lowering preserves each proposal workstream as one nested Worker.
-    // Together with the frozen tree, that retains the original decision inputs.
-    // The emitted plan depth is the result, so it cannot supply the input ceiling.
-    let record = coordinated_goal_spec_depth_decision(workstream_count, tree, bound)?;
-    if matches!(
-        record.decision,
-        DepthDecision::Selected { depth, workers, .. }
-            if depth.checked_add(1) == Some(plan.max_depth)
-                && workers == u64::from(record.input.work_units)
-    ) {
-        Ok(Some(record))
-    } else {
-        Ok(None)
-    }
-}
-
 /// Goal/spec coordinated lowering under the operator's per-coordinator Worker
 /// bound (#830): the coordination-depth decision selects the plan shape.
 ///
@@ -1153,14 +1198,14 @@ fn lower_depth_applied_coordinated_proposal(
         &frozen.policy.tree,
         max_workers_per_coordinator,
     )?;
-    match record.decision {
+    let mut lowered = match &record.decision {
         DepthDecision::Refused { reason } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: {reason}"
         ),
         DepthDecision::Selected { depth: 1, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth 1 cannot hold coordinated workstreams"
         ),
-        DepthDecision::Selected { workers, .. } if workers != u64::from(record.input.work_units) =>
+        DepthDecision::Selected { workers, .. } if *workers != u64::from(record.input.work_units) =>
         {
             bail!(
                 "coordinated proposal refused by the applied coordination-depth decision: merging workstreams is not supported (decision holds {workers} Workers for {workstream_count} workstreams)"
@@ -1192,7 +1237,9 @@ fn lower_depth_applied_coordinated_proposal(
         DepthDecision::Selected { depth, .. } => bail!(
             "coordinated proposal refused by the applied coordination-depth decision: depth {depth} exceeds the one nested coordinator level"
         ),
-    }
+    }?;
+    lowered.plan_metadata.applied_depth_decision = Some(record);
+    Ok(lowered)
 }
 
 /// Depth-3 applied lowering: one read-only Planning root scheduling contiguous
@@ -1601,7 +1648,7 @@ mod task_routing_lowering_tests {
         let role = parsed.plan.assignments[0].role;
         let error = run_supervisor_normal_document_cascade(
             options.clone(),
-            document,
+            SupervisorPlanDocument::from_loaded(&normalized).unwrap(),
             SupervisorConcurrencyPolicy::default(),
             false,
             None,
@@ -2011,7 +2058,7 @@ mod task_routing_lowering_tests {
     }
 
     fn intake_document(loaded: &LoadedSupervisorPlan) -> Value {
-        supervisor_plan_value(
+        supervisor_plan_report_value(
             &loaded.plan,
             &loaded.consultant,
             &loaded.assignment_metadata,
@@ -2058,7 +2105,7 @@ mod task_routing_lowering_tests {
     }
 
     #[test]
-    fn applied_goal_spec_fanout_records_the_lowering_inputs_after_round_trip() {
+    fn applied_goal_spec_depth_survives_in_process_normal_intake() {
         let repo = tempfile::tempdir().unwrap();
         git2::Repository::init(repo.path()).unwrap();
         for (work_units, depth, coordinators) in [(2, 2, 1), (4, 3, 3)] {
@@ -2095,17 +2142,59 @@ mod task_routing_lowering_tests {
                 &crate::optimizer::EvaluationFunction::shipped_default(),
             )
             .unwrap();
-            let document = intake_document(&generated);
+            let document = SupervisorPlanDocument::from_loaded(&generated).unwrap();
             assert_eq!(document["max_depth"], depth + 1);
-            let decision = &document["depth_decision"];
+            let decision = document["depth_decision"].clone();
             assert_eq!(decision["mode"], "applied");
+            assert_eq!(
+                decision["input_source"],
+                "goal_spec_workstream_capacity_prior"
+            );
             assert_eq!(decision["record"], serde_json::to_value(expected).unwrap());
             assert_eq!(decision["record"]["decision"]["depth"], depth);
             assert_eq!(decision["record"]["decision"]["coordinators"], coordinators);
             write_tree_policy(repo.path(), 3, 3);
-            let reloaded = load_normal_intake_document(document.clone(), repo.path()).unwrap();
-            assert_eq!(intake_document(&reloaded)["depth_decision"], *decision);
+            let reloaded = document.load_normal_intake(repo.path()).unwrap();
+            assert_eq!(intake_document(&reloaded)["depth_decision"], decision);
         }
+    }
+
+    #[test]
+    fn authored_shape_and_supplied_depth_decision_are_shadow_evidence() {
+        let repo = tempfile::tempdir().unwrap();
+        git2::Repository::init(repo.path()).unwrap();
+        write_tree_policy(repo.path(), 2, 4);
+        let generated = loaded(repo.path(), independent_workstream_proposal(4));
+        let carried = SupervisorPlanDocument::from_loaded(&generated).unwrap();
+        let mut authored = serde_json::to_value(&carried).unwrap();
+
+        // Even the exact lowered shape and verbatim receipt can be supplied
+        // by an author. Reopening JSON must never promote them to provenance.
+        let file = repo.path().join("plan.json");
+        assert_eq!(authored["depth_decision"]["mode"], "applied");
+        std::fs::write(&file, serde_json::to_vec(&authored).unwrap()).unwrap();
+        let report = supervisor_plan_document_from_task_file(repo.path(), &file).unwrap();
+        assert_eq!(report["assignments"], authored["assignments"]);
+        assert_eq!(
+            report["resolved_routing_policy"],
+            authored["resolved_routing_policy"]
+        );
+        assert_eq!(report["depth_decision"]["mode"], "shadow");
+
+        authored.as_object_mut().unwrap().remove("depth_decision");
+        let reloaded = load_normal_intake_document(authored, repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
+
+        let mut mutated = carried;
+        mutated["max_gate_corrections"] = json!(0);
+        let reloaded = mutated.load_normal_intake(repo.path()).unwrap();
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
     }
 
     #[test]
@@ -2143,11 +2232,11 @@ mod task_routing_lowering_tests {
 
         let reloaded = load_normal_intake_document(snapshot.clone(), repo.path()).unwrap();
         assert_eq!(binding(&reloaded), persisted_sha256);
-        let report = intake_document(&reloaded);
-        assert_eq!(report["depth_decision"]["mode"], "applied");
-        let record = &report["depth_decision"]["record"];
-        assert_eq!(record["input"]["depth_ceiling"], 3);
-        assert_eq!(record["decision"]["depth"], 3);
+        assert_eq!(binding(&generated), persisted_sha256);
+        assert_eq!(
+            intake_document(&reloaded)["depth_decision"]["mode"],
+            "shadow"
+        );
 
         snapshot["max_gate_corrections"] = json!(0);
         let changed = load_normal_intake_document(snapshot, repo.path()).unwrap();
@@ -3909,6 +3998,7 @@ fn supervisor_plan_and_consultant_from_provider_session(
         path_proposal: session.proposal().diagnostics.clone(),
         router: SupervisorRouterConfig::default(),
         resolved_routing_policy,
+        applied_depth_decision: None,
         task_routing_assessment,
         normal_intake_selection: None,
         normal_intake_decision: None,
@@ -5671,6 +5761,7 @@ fn collect_assignment_metadata(
     Ok(())
 }
 
+/// Historical canonical plan document used for checkpoint and cascade bindings.
 pub(super) fn supervisor_plan_value(
     plan: &SupervisorPlan,
     consultant: &SupervisorConsultantPlan,
@@ -5682,13 +5773,13 @@ pub(super) fn supervisor_plan_value(
         consultant,
         assignment_metadata,
         plan_metadata,
-        true,
+        false,
     )
 }
 
-/// Keep the historical depth record in the full normalized document used for
-/// checkpoint and cascade bindings. Its inputs are recomputed from the plan.
-pub(super) fn supervisor_plan_value_for_binding(
+/// Project decision evidence for reports while keeping canonical plan bytes
+/// compatible with the historical checkpoint and cascade bindings.
+pub(super) fn supervisor_plan_report_value(
     plan: &SupervisorPlan,
     consultant: &SupervisorConsultantPlan,
     assignment_metadata: &AssignmentMetadata,
@@ -5699,7 +5790,7 @@ pub(super) fn supervisor_plan_value_for_binding(
         consultant,
         assignment_metadata,
         plan_metadata,
-        false,
+        true,
     )
 }
 
@@ -5884,8 +5975,10 @@ fn supervisor_plan_value_with_depth_evidence(
     );
     let topology = coordination_topology_from_plan(plan, &plan_metadata.assignment_schedule);
     let (applied_record, legacy_worker_bound) = if render_applied_depth_evidence {
-        (applied_goal_spec_depth_record(plan, plan_metadata)?, None)
+        (plan_metadata.applied_depth_decision.clone(), None)
     } else {
+        // Preserve the historical record verbatim in the canonical document,
+        // including its mode label when the frozen policy supplies a bound.
         (
             None,
             plan_metadata
@@ -5897,7 +5990,7 @@ fn supervisor_plan_value_with_depth_evidence(
     let depth_decision = match applied_record {
         Some(record) => super::depth_record::PlanDepthDecision {
             mode: "applied".to_string(),
-            input_source: "plan_shape_worker_capacity_prior".to_string(),
+            input_source: "goal_spec_workstream_capacity_prior".to_string(),
             tokens_per_work_unit: record.model.worker_capacity_tokens,
             plan_coordination_depth: topology.derived_coordination_depth,
             record,
@@ -6749,7 +6842,7 @@ pub fn run_supervisor_goal_spec_cascade_with_concurrency_policy_and_primary_work
 /// task again nor falls back to reading a later repository routing policy.
 pub(crate) fn run_supervisor_normal_document_cascade(
     options: SupervisorRunOptions,
-    document: Value,
+    document: SupervisorPlanDocument,
     concurrency_policy: SupervisorConcurrencyPolicy,
     allow_primary_worktree: bool,
     objective_profile_override: Option<String>,
@@ -6757,7 +6850,7 @@ pub(crate) fn run_supervisor_normal_document_cascade(
     let max_concurrent_children = concurrency_policy.resolve(HostProcessCapacity::measured());
     validate_max_concurrent_children(max_concurrent_children)?;
     let repo = discover_repo_root(&options.repo)?;
-    let loaded = load_normal_intake_document(document, &repo)?;
+    let loaded = document.load_normal_intake(&repo)?;
     run_loaded_supervisor_normal_cascade(
         options,
         loaded,
@@ -7485,6 +7578,7 @@ pub(super) fn evidence_only_reaudit_plan_from_source(
         path_proposal: source_loaded.plan_metadata.path_proposal.clone(),
         router: source_loaded.plan_metadata.router.clone(),
         resolved_routing_policy: source_loaded.plan_metadata.resolved_routing_policy.clone(),
+        applied_depth_decision: None,
         task_routing_assessment: source_loaded.plan_metadata.task_routing_assessment.clone(),
         normal_intake_selection: source_loaded.plan_metadata.normal_intake_selection.clone(),
         normal_intake_decision: source_loaded.plan_metadata.normal_intake_decision.clone(),
