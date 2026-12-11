@@ -80,12 +80,16 @@ pub enum RepoGitStatus {
 }
 
 pub fn scan_repository(repo_path: impl AsRef<Path>) -> Result<RepoMap> {
-    let repo = crate::git_repository::discover(repo_path.as_ref()).with_context(|| {
-        format!(
-            "failed to discover repository from {}",
-            repo_path.as_ref().display()
-        )
-    })?;
+    scan_repository_with_status(repo_path.as_ref(), false)
+}
+
+pub(crate) fn scan_repository_for_supervision(repo_path: &Path) -> Result<RepoMap> {
+    scan_repository_with_status(repo_path, true)
+}
+
+fn scan_repository_with_status(repo_path: &Path, supervisor: bool) -> Result<RepoMap> {
+    let repo = crate::git_repository::discover(repo_path)
+        .with_context(|| format!("failed to discover repository from {}", repo_path.display()))?;
     let root = repo
         .workdir()
         .context("repository map requires a non-bare repository")?
@@ -94,12 +98,13 @@ pub fn scan_repository(repo_path: impl AsRef<Path>) -> Result<RepoMap> {
     let mut deadline = Instant::now()
         .checked_add(REPOSITORY_MAP_MAX_DURATION)
         .context("repository map deadline overflowed")?;
-    let first = capture_repository_map_snapshot(&repository_binding, &mut deadline)?;
-    let second = capture_repository_map_snapshot(&repository_binding, &mut deadline)?;
+    let first = capture_repository_map_snapshot(&repository_binding, &mut deadline, supervisor)?;
+    let second = capture_repository_map_snapshot(&repository_binding, &mut deadline, supervisor)?;
     let (statuses, inventory) = if first == second {
         second
     } else {
-        let retry = capture_repository_map_snapshot(&repository_binding, &mut deadline)?;
+        let retry =
+            capture_repository_map_snapshot(&repository_binding, &mut deadline, supervisor)?;
         if second != retry {
             anyhow::bail!("repository map changed across its bounded retry");
         }
@@ -255,13 +260,15 @@ fn physical_line_count(contents: &[u8]) -> Result<u64> {
 fn capture_repository_map_snapshot(
     binding: &crate::worktree::RepositoryBindingGuard,
     deadline: &mut Instant,
+    supervisor: bool,
 ) -> Result<RepositoryMapSnapshot> {
     let (statuses, process_queue_wait, cleanup_elapsed) =
-        crate::worktree::bounded_repository_status_paths_bound_with_process_wait_trusted(
+        crate::worktree::bounded_repository_map_status_paths_bound_with_process_wait(
             binding,
             REPOSITORY_MAP_MAX_ENTRIES,
             REPOSITORY_MAP_MAX_TOTAL_PATH_BYTES,
             remaining_map_time(*deadline, "before bounded Git status")?,
+            supervisor,
         )?;
     // Queue wait and final cleanup run outside the status execution budget.
     // Exclude their measured durations once per snapshot from the outer budget

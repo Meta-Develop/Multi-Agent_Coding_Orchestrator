@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "platform": "WindowsWsl2",
+  "steps": [
+    {
+      "step": "DetectPrerequisites",
+      "guidance": "Detect WSL2 and a headless Linux backend without changing user WSL distros; identify missing OS approvals or a required restart.",
+      "outcome": { "status": "Completed", "summary": "Found the selected WSL2 distribution." }
+    },
+    {
+      "step": "PrepareExecutionBackend",
+      "guidance": "Prepare an explicitly approved headless WSL2 backend with systemd/cgroup v2; preserve user distros and use owner-private temporary storage, separate from persistent control state.",
+      "outcome": { "status": "Completed", "summary": "Verified WSL2 readiness after restart." }
+    },
+    {
+      "step": "ConnectProvider",
+      "guidance": "Verify a supported provider CLI and complete its sign-in; store no credentials or tokens in the checkpoint.",
+      "outcome": { "status": "Completed", "summary": "Verified sign-in using the provider CLI." }
+    },
+    {
+      "step": "SelectRepository",
+      "guidance": "Select an absolute repository path in the execution backend's namespace and preserve that repository as user-owned data.",
+      "outcome": { "status": "Completed", "summary": "Verified the existing repository in the backend namespace." }
+    },
+    {
+      "step": "RunDoctorCheck",
+      "guidance": "Run mars doctor --repo PATH on the selected backend; resolve failures and review filesystem and storage warnings before execution.",
+      "outcome": { "status": "Blocked", "reason": "The execution backend lacks private temporary storage." }
+    },
+    {
+      "step": "FirstReviewedTask",
+      "guidance": "Run a bounded task using the operator quickstart, obtain independent review, and record the reviewed result before declaring setup complete.",
+      "outcome": { "status": "Pending" }
+    }
+  ],
+  "selected_repository": "/mnt/c/Projects/Existing repo"
+}

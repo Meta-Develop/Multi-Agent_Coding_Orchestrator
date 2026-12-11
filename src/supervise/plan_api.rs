@@ -160,12 +160,50 @@ fn validate_run_budget_pre_dispatch(
             && loaded.plan_metadata.execution_target.is_none()
             && loaded.plan_metadata.evidence_only_reaudit.is_none(),
     )?;
+    validate_plan_storage_pre_dispatch(loaded, options, verified_execution)
+}
+
+pub(super) fn validate_plan_storage_pre_dispatch(
+    loaded: &LoadedSupervisorPlan,
+    options: &SupervisorRunOptions,
+    verified_execution: bool,
+) -> Result<()> {
     let repository = crate::git_repository::discover(&options.repo)?;
-    crate::repository_state::inspect_supervisor_plan_state(
+    let selection = crate::repository_state::control_selection(repository.commondir())?;
+    let root = supervisor_worktree_root(&repository, selection.as_ref())?;
+    let writable = super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan);
+    refuse_external_primary_target(
+        selection.as_ref(),
+        loaded.plan_metadata.execution_target.is_some(),
+    )?;
+    crate::repository_state::inspect_supervisor_plan_selection(
         &repository,
-        super::plan_validation::plan_has_writable_worker_or_assignment(&loaded.plan),
+        selection.as_ref(),
+        writable,
+        root.as_ref(),
     )
-    .context("repository state preflight refuses this supervisor plan")
+    .context("repository state preflight refuses this supervisor plan")?;
+    if let Some(selection) = selection
+        .as_ref()
+        .filter(|s| verified_execution && s.root().is_some())
+    {
+        crate::repository_state::validate_external_supervisor_runtime(
+            selection,
+            options.machine_global_retention.as_ref(),
+            root.as_ref(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn refuse_external_primary_target(
+    selection: Option<&crate::machine_global::RepositoryStateSelection>,
+    primary_target: bool,
+) -> Result<()> {
+    if primary_target && selection.is_some_and(|s| s.root().is_some()) {
+        bail!("external repository state requires isolated writable execution; primary worktree execution is unsupported");
+    }
+    Ok(())
 }
 
 pub(crate) fn supervisor_plan_has_writable_roles(plan: &SupervisorPlan) -> bool {
@@ -255,6 +293,10 @@ impl PreparedSupervisorPlan {
 
     pub(crate) fn runtime(&self) -> SupervisorRuntime {
         self.runtime
+    }
+
+    pub(crate) fn uses_primary_worktree(&self) -> bool {
+        self.loaded.plan_metadata.execution_target.is_some()
     }
 
     fn verify_options(&self, options: &SupervisorRunOptions) -> Result<()> {

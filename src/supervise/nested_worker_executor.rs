@@ -200,11 +200,11 @@ impl NestedArtifactLayout {
         })
     }
 
-    fn artifacts(&self, run_dir: &Path) -> ChildAttemptArtifacts {
+    fn artifacts(&self, run_dir: &Path, incoming: &Path, capture: &Path) -> ChildAttemptArtifacts {
         ChildAttemptArtifacts {
             prompt_path: run_dir.join(&self.root).join("prompt.md"),
-            report_path: run_dir.join(&self.incoming).join("report.json"),
-            log_path: run_dir.join(&self.capture).join("events.jsonl"),
+            report_path: incoming.join("report.json"),
+            log_path: capture.join("events.jsonl"),
             raw_report_relative: self.root.join("report.json"),
             raw_stdout_relative: self.root.join("stdout.jsonl"),
             command_record_relative: self.root.join("command.json"),
@@ -364,7 +364,14 @@ fn execute_nested_worker_dispatch(
         layout.root =
             nested_artifact_root(&preflight.assignment.id, parent_attempt, worker_id, true);
     }
-    let artifacts = layout.artifacts(context.run_dir);
+    let (incoming_path, capture_path) =
+        with_supervisor_artifacts(context.artifacts, |writer, _| {
+            Ok((
+                writer.supervisor_invocation_scratch_path(&layout.incoming)?,
+                writer.supervisor_invocation_scratch_path(&layout.capture)?,
+            ))
+        })?;
+    let artifacts = layout.artifacts(context.run_dir, &incoming_path, &capture_path);
     let budget_plan = policy.apply(context.plan);
     let catalog = runtime_model_catalog_for_launch(
         context.runtime_model_catalog,
@@ -401,7 +408,7 @@ fn execute_nested_worker_dispatch(
                 semantic_intent_token: preflight.semantic_token,
             },
         },
-        &context.run_dir.join(&layout.incoming),
+        &incoming_path,
         &projected_metadata,
         context.field_guide,
         runtime,
@@ -512,6 +519,9 @@ fn execute_nested_worker_dispatch(
     let mut safety_verified = false;
     let mut quiescence_verified = false;
     let mut result = (|| -> Result<Option<NestedWorkerAttemptEvidence>> {
+        if incoming.path() != incoming_path || capture.path() != capture_path {
+            bail!("nested invocation scratch paths changed during reservation");
+        }
         let incoming_root = SecureOutputRoot::open_private(incoming.path())?;
         let capture_root = SecureOutputRoot::open_private(capture.path())?;
         command = bind_worker_journal_artifacts(
@@ -992,11 +1002,20 @@ mod tests {
         assert_ne!(layout.incoming, other.incoming);
         assert_ne!(layout.root, next.root);
         assert_ne!(layout.root, other.root);
-        let artifacts = layout.artifacts(Path::new("run"));
+        let artifacts = layout.artifacts(
+            Path::new("retained-run"),
+            Path::new("private-runtime/incoming"),
+            Path::new("private-runtime/capture"),
+        );
         assert_eq!(
             artifacts.report_path,
-            Path::new("run").join(&layout.incoming).join("report.json")
+            Path::new("private-runtime/incoming/report.json")
         );
+        assert_eq!(
+            artifacts.log_path,
+            Path::new("private-runtime/capture/events.jsonl")
+        );
+        assert!(artifacts.prompt_path.starts_with("retained-run"));
         assert_eq!(
             artifacts.raw_report_relative,
             Path::new("nested/parent/attempt-1/worker/report.json")

@@ -658,6 +658,24 @@ jobs:
       - name: Compile all tests without running them
         run: cargo test --locked --all-targets --no-run
 
+      - name: Run Windows first-run lifecycle fixtures
+        if: matrix.os == 'windows-latest'
+        run: cargo test --locked --test first_run_lifecycle
+
+      - name: Run macOS host diagnostics and fail-closed runtime tests
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          export TMPDIR="$(cd "$RUNNER_TEMP" && pwd -P)"
+          cargo test --locked --lib -- \
+            doctor::macos::tests:: \
+            macos_ \
+            required_containment_platform_contract_is_explicit_and_fail_closed \
+            safe_state::tests::atomic_writer_uses_private_regular_files_and_preserves_lock_inode \
+            safe_state::tests::safe_root_refuses_symlink_ancestor_and_names_the_failing_path
+          cargo test --locked --test cli_smoke doctor_
+          cargo test --locked --test first_run_lifecycle
+
   required-rust-gate:
     name: Required Rust CI gate
     runs-on: ubuntu-latest

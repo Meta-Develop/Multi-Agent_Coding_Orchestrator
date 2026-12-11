@@ -460,7 +460,7 @@ fn evaluate(snapshot: &Snapshot) -> Report {
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
-            "use a Linux VM with systemd and cgroup v2, or an explicit remote Linux executor with --ssh-trust; qualify the Linux route separately; local macOS writable containment remains refused until a reviewed Darwin backend lands",
+            "run the entire workflow on a Linux coordinator with systemd and cgroup v2, in a VM or on a Linux host. Qualify the Linux route separately using docs/qualification/macos.md. Use --ssh-trust only from a qualified Linux coordinator. Native macOS writable containment requires a reviewed Darwin backend",
         );
         storage.observations.macos_route = Some(route.clone());
     }

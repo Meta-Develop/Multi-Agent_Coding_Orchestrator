@@ -48,12 +48,13 @@ enum RequiredContainmentRefusal {
     ReviewedBackendPlatformMismatch,
 }
 
+pub(crate) const MACOS_REQUIRED_CONTAINMENT_REFUSAL: &str =
+    "macOS writable-runtime admission refused before spawn: MacOsHasNoReviewedProfile (no reviewed bounded side-effect containment profile); a Unix process group or worktree isolation is not verified side-effect confinement";
+
 impl fmt::Display for RequiredContainmentRefusal {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::MacOsHasNoReviewedProfile => {
-                "macOS writable-runtime admission refused before spawn: no reviewed bounded side-effect containment profile exists; a Unix process group or worktree isolation is not verified side-effect confinement"
-            }
+            Self::MacOsHasNoReviewedProfile => MACOS_REQUIRED_CONTAINMENT_REFUSAL,
             Self::WindowsHasNoReviewedProfile => {
                 "Windows writable-runtime admission refused before spawn: no reviewed bounded side-effect containment profile exists; a Job Object alone or worktree isolation is not verified side-effect confinement"
             }
@@ -112,4 +113,39 @@ fn select_required_containment_backend(
             source: refusal.into_io_error(),
         }
     })
+}
+
+/// Check Darwin admission before doing operation-specific setup.
+#[cfg(target_os = "macos")]
+pub(crate) fn require_macos_containment(label: &str, command: &str) -> Result<(), ProcessRunError> {
+    select_required_containment_backend(RequiredContainmentPlatform::current(), label, command)
+        .map(|_| ())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_required_write_is_refused_before_spawn() {
+    let temp = tempfile::tempdir().expect("private fixture");
+    let marker = temp.path().join("must-not-be-created");
+    let spec = ProcessSpec::direct(
+        "Darwin writable fixture",
+        "/usr/bin/touch",
+        [marker.as_os_str()],
+        temp.path(),
+        128,
+    )
+    .with_stdin(StdinMode::Null)
+    .with_timeout(Some(Duration::from_secs(5)));
+
+    let Err(ProcessRunError::ContainmentUnavailable { source, .. }) = run_process(spec) else {
+        panic!("Required native launch must refuse before spawn");
+    };
+    assert_eq!(source.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(
+        source
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<RequiredContainmentRefusal>()),
+        Some(&RequiredContainmentRefusal::MacOsHasNoReviewedProfile),
+    );
+    assert!(!marker.exists());
 }

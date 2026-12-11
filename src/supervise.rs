@@ -806,7 +806,7 @@ pub(crate) fn bind_supervisor_worktree_root(
     })
 }
 
-fn supervisor_worktree_root(
+pub(crate) fn supervisor_worktree_root(
     repository: &Repository,
     selection: Option<&crate::machine_global::RepositoryStateSelection>,
 ) -> Result<Option<SafeRoot>> {

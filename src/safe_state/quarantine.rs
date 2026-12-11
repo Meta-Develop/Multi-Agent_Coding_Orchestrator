@@ -1647,6 +1647,19 @@ pub(crate) fn quarantine_directory_between(
     }
 }
 
+pub(crate) fn validate_empty_quarantine_container(
+    parent: &SafeRoot,
+    source: &OsStr,
+    name: &OsStr,
+    expected: &FileIdentity,
+) -> Result<()> {
+    let slot = open_container(parent, name, Some(source), expected)?;
+    if slot.root.identity() == expected || slot.payload.is_some() || slot.cleanup_authorized {
+        bail!("quarantine slot is not an empty container prepared for the source");
+    }
+    Ok(())
+}
+
 // Returns the real payload root for lock binding and marker inspection. The
 // caller's expected identity is always that of the payload, never the slot.
 pub(crate) fn quarantined_payload_root(

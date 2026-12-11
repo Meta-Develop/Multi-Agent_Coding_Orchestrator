@@ -7984,11 +7984,19 @@ mod external_status_visibility {
                 .expect("linked worktree");
             let linked = crate::git_repository::open(&linked_path).expect("linked repository");
             let primary_context = fixture.establish(&fixture.repository);
+            let staged_context = RepositoryStateContext::open_existing(&linked, None)
+                .expect("linked status inspection")
+                .expect("registered common directory");
+            assert!(staged_context.worktree_state_path().is_none());
+            let staged_runtime = external_bounded_status_runtime_root(&staged_context)
+                .expect("read-only status for a staged checkout");
+            assert!(staged_context.worktree_state_path().is_none());
             let linked_context = fixture.establish(&linked);
             let primary_state =
                 external_bounded_status_runtime_root(&primary_context).expect("primary runtime");
             let linked_state =
                 external_bounded_status_runtime_root(&linked_context).expect("linked runtime");
+            assert_eq!(staged_runtime.identity(), linked_state.identity());
             assert_ne!(primary_state.path(), linked_state.path());
             let mismatched = primary_state
                 .reserve_random_direct_child_directory("mismatched-worktree-test")
