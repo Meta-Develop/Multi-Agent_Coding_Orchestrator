@@ -2,6 +2,9 @@
 
 Use `mars run` with a plan or goal file on Linux or in a WSL2 guest with an
 existing systemd user session. Native Windows is refused before spawn.
+For an installed binary, check that `mars --help` lists each top-level command
+before using these examples. Earlier builds can interpret an unrecognized
+command name as an instruction.
 For a literal goal, use `mars <instruction>`. If the first word matches a
 subcommand or starts with `-`, use `mars -- <instruction>`.
 

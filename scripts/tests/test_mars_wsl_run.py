@@ -273,9 +273,8 @@ class LauncherTests(unittest.TestCase):
         calls = self.process_mock.call_args_list
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--exec', '/usr/bin/wslpath', '-a', '-u', r'C:\example'])
-        self.assertEqual(calls[1].args[0][:8], ['wsl.exe', '--distribution', 'ExampleLinux',
-            '--cd', '/mnt/q/custom repo', '--exec', '/bin/sh', '-c'])
-        self.assertIn('command -v mars', calls[1].args[0][8])
+        self.assertEqual(calls[1].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
+            '--cd', '/', '--exec', '/bin/sh', '-c', RUN.GUEST_MARS_LOOKUP])
         self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
             '--exec', GUEST_MARS, '--version'])
@@ -622,7 +621,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(calls[0].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
                                            '--exec', '/usr/bin/wslpath', '-a', '-u',
                                            r'C:\projects\example'])
-        self.assertEqual(calls[1].args[0][4], '/mnt/q/custom repo')
+        self.assertEqual(calls[1].args[0][4], '/')
         self.assertEqual(calls[2].args[0], ['mars.exe', '--version'])
         self.assertEqual(calls[3].args[0], ['wsl.exe', '--distribution', 'ExampleLinux',
                                            '--exec', GUEST_MARS, '--version'])

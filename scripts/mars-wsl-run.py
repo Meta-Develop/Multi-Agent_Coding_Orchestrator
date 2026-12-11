@@ -116,11 +116,25 @@ def probe_parity(distro, windows_mars, wsl_mars, run):
                                wsl_mars, '--version']))
 
 
-def resolve_guest_mars(distro, repo, run):
-    script = ('path=$(command -v mars) && [ -f "$path" ] && [ -x "$path" ] '
-              '&& exec /usr/bin/readlink -f -- "$path"')
-    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--cd', repo,
-                                '--exec', '/bin/sh', '-c', script])
+GUEST_MARS_LOOKUP = '''set -f
+IFS=:
+for directory in $PATH; do
+    case "$directory" in
+        /*) path="$directory/mars" ;;
+        *) continue ;;
+    esac
+    if [ -f "$path" ] && [ -x "$path" ]; then
+        exec /usr/bin/readlink -f -- "$path"
+    fi
+done
+exit 1
+'''
+
+
+def resolve_guest_mars(distro, run):
+    # Ignore relative PATH entries and resolve independently of the checkout.
+    output = probe_output(run, ['wsl.exe', '--distribution', distro, '--cd', '/',
+                                '--exec', '/bin/sh', '-c', GUEST_MARS_LOOKUP])
     return executable(re.sub(r'\r?\n\Z', '', output))
 
 
@@ -320,7 +334,7 @@ def main(argv=None, run=None, translator=None, parity_probe=None,
                              sort_keys=True), file=stdout)
             return 0
         if args.wsl_mars is None:
-            wsl_mars = resolve_guest_mars(args.distro, path, run)
+            wsl_mars = resolve_guest_mars(args.distro, run)
         native, guest = parity_probe(args.distro, windows_mars, wsl_mars, run)
         native_identity, guest_identity = version_identity(native), version_identity(guest)
         matches = native_identity == guest_identity

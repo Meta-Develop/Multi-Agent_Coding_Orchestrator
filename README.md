@@ -1,7 +1,10 @@
 # Multi-Agent Runtime System (MARS)
 
 Rust CLI and runtime foundation for local-first multi-agent work across coding,
-research, documents, and operations. The CLI is `mars`.
+research, documents, and operations. The CLI is `mars`. Before using a named
+command in these examples with an installed binary, confirm that `mars --help`
+lists its top-level command. Earlier builds can interpret an unrecognized
+command name as an instruction.
 
 The owned [MARS Workbench source](account-manager/) is included with its
 desktop application and a native core build. Its separate lockfiles and
@@ -67,7 +70,9 @@ Reviewed `machine-global.json` (version 1). The root named by `--machine-global-
 }
 ```
 
-`1000` is the operator uid. Create both directories before launch. `goal.md` is the goal file read by `--from-goal`.
+`1000` is the operator uid. Create both directories before launch. `goal.md` is
+the goal file read by `--from-goal`. Continue only if `mars --help` lists both
+top-level commands `run` and `collect`.
 
 ```bash
 mars run --runtime codex --repo . --run-id one-task \
