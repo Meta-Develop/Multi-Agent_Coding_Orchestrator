@@ -566,13 +566,13 @@ fn gate_repository_state_selection(
             discover_repo(source)?;
         }
     }
-    // An unqualified prune uses the same state admission as run-artifact prune.
-    // An explicit --family still selects the existing repository retention path.
+    // Only the default and explicit supervise family use migrated admission.
     let admission_command = match command.as_slice() {
         ["artifacts", "prune"]
-            if leaf
-                .get_one::<ArtifactRetentionFamilyArg>("family")
-                .is_none() =>
+            if matches!(
+                leaf.get_one::<ArtifactRetentionFamilyArg>("family"),
+                None | Some(ArtifactRetentionFamilyArg::Supervise)
+            ) =>
         {
             &["supervise", "artifacts", "prune"][..]
         }
@@ -735,9 +735,10 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | ["repo", "query", "risk"]
             | ["agents", "list"]
             | ["worktree", "list" | "pending"]
-            | ["status" | "collect"]
+            // Plan inspects existing state before its read-only worktree preflight.
+            | ["plan" | "status" | "collect"]
             | ["artifacts", "list" | "latest"]
-            | ["supervise", "status" | "collect"]
+            | ["supervise", "plan" | "status" | "collect"]
             | ["supervise", "artifacts", "list" | "latest" | "prune"]
     )
 }
@@ -1195,6 +1196,153 @@ mod repository_state_admission_tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn public_supervise_commands_preserve_external_state_admission() -> Result<()> {
+        use crate::machine_global::{
+            with_test_repository_state_selection, RepositoryStateSelection,
+        };
+        use crate::safe_state::SafeRoot;
+
+        let Some(temp) = crate::repository_state::eligible_control_tempdir() else {
+            return Ok(());
+        };
+        let base = fs::canonicalize(temp.path())?;
+        let repo = base.join("repo");
+        git2::Repository::init(&repo)?;
+        let state = SafeRoot::open_or_create(base.join("control"))?;
+        let config = base.join("machine-global.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&MachineGlobalConfig {
+                version: 1,
+                state_root: base.join("machine-state"),
+                repository_state_root: Some(state.path().to_path_buf()),
+                supervisor_worktree_root: None,
+                roots: Vec::new(),
+            })?,
+        )?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let selection =
+            RepositoryStateSelection::load(&config)?.with_test_registry(base.join("registrations"));
+        let admit = |args: &[&str], requested: &Path, explicit_config: bool| -> Result<()> {
+            let mut argv = vec![
+                OsString::from("mars"),
+                "--state-dir".into(),
+                requested.as_os_str().to_owned(),
+            ];
+            argv.extend(args.iter().copied().map(OsString::from));
+            argv.extend([OsString::from("--repo"), repo.as_os_str().to_owned()]);
+            if explicit_config {
+                argv.extend([
+                    OsString::from("--machine-global-config"),
+                    config.as_os_str().to_owned(),
+                ]);
+            }
+            let cli = Cli::try_parse_from(route_literal_instruction_args(argv))?;
+            gate_repository_state_selection(&cli.matches, cli.state_dir.as_deref())
+        };
+
+        let before = admission_inventory(&base)?;
+        with_test_repository_state_selection(selection, || -> Result<()> {
+            for prefix in [&[][..], &["supervise"][..]] {
+                // Execution still defers to Run's own runtime and parsed-plan admission.
+                let run = [
+                    prefix,
+                    &[
+                        "run",
+                        "plan.json",
+                        "--machine-global-runtime-root-id",
+                        "runtime",
+                    ],
+                ]
+                .concat();
+                admit(&run, state.path(), true)?;
+
+                for args in [
+                    &["status", "example"][..],
+                    &["collect", "example"],
+                    &["artifacts", "list"],
+                    &["artifacts", "latest"],
+                    &["artifacts", "prune", "--dry-run"],
+                ] {
+                    admit(&[prefix, args].concat(), state.path(), false)?;
+                }
+
+                for (args, explicit_config) in [
+                    (&["resume", "example"][..], false),
+                    (
+                        &["feedback", "--run-id", "example", "--forge", "fake"],
+                        false,
+                    ),
+                    (
+                        &[
+                            "re-audit",
+                            "example",
+                            "assignment",
+                            "--machine-global-runtime-root-id",
+                            "runtime",
+                        ],
+                        true,
+                    ),
+                ] {
+                    let error = admit(&[prefix, args].concat(), state.path(), explicit_config)
+                        .expect_err("unmigrated command admitted external state");
+                    assert!(
+                        error.to_string().contains("unsupported until PR-B2"),
+                        "{error:#}"
+                    );
+                }
+            }
+
+            for (args, explicit_config) in [
+                (&["run", "--dry-run", "plan.json"][..], true),
+                (&["plan", "plan.json"], true),
+                (&["supervise", "plan", "plan.json"], true),
+                (
+                    &["artifacts", "prune", "--family", "supervise", "--dry-run"],
+                    false,
+                ),
+            ] {
+                admit(args, state.path(), explicit_config)
+                    .with_context(|| format!("admitting {args:?} with external state"))?;
+                let error = admit(args, &base.join("unregistered"), explicit_config)
+                    .expect_err("selector outside the configured root was admitted");
+                assert!(
+                    error.to_string().contains("must exactly match"),
+                    "{error:#}"
+                );
+            }
+
+            for family in ArtifactRetentionFamilyArg::value_variants() {
+                if *family == ArtifactRetentionFamilyArg::Supervise {
+                    continue;
+                }
+                let value = family
+                    .to_possible_value()
+                    .context("retention family value")?;
+                let error = admit(
+                    &[
+                        "artifacts",
+                        "prune",
+                        "--family",
+                        value.get_name(),
+                        "--dry-run",
+                    ],
+                    state.path(),
+                    false,
+                )
+                .expect_err("other retention family admitted external state");
+                assert!(
+                    error.to_string().contains("unsupported until PR-B2"),
+                    "{error:#}"
+                );
+            }
+            Ok(())
+        })?;
+        assert_eq!(before, admission_inventory(&base)?);
+        Ok(())
     }
 
     #[test]
