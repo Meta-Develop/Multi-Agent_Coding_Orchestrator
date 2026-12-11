@@ -262,6 +262,7 @@ fn compare_executed_runs(
     manifest: &ExperimentManifest,
     runs: &[ObservedExperimentRun],
 ) -> Result<Vec<DispatchComparison>> {
+    let runtime_bound = super::runtime_binding::requires_runtime_bound_evidence(manifest, runs);
     let mut comparisons = Vec::new();
     for repetition in 0..manifest.repetitions {
         for left_index in 0..manifest.profiles.len() {
@@ -290,12 +291,17 @@ fn compare_executed_runs(
                     .measurements
                     .as_ref()
                     .and_then(|measurements| measurements.observed_dispatch.as_ref());
-                let comparability =
-                    compare_observed_dispatch_records(left_dispatch, right_dispatch);
-                let execution_telemetry_comparability = compare_observed_supervisor_execution(
-                    left_dispatch.and_then(|record| record.supervisor_execution.as_ref()),
-                    right_dispatch.and_then(|record| record.supervisor_execution.as_ref()),
-                );
+                let (comparability, execution_telemetry_comparability) = if runtime_bound {
+                    compare_runtime_bound_runs(left, right)
+                } else {
+                    (
+                        compare_observed_dispatch_records(left_dispatch, right_dispatch),
+                        compare_observed_supervisor_execution(
+                            left_dispatch.and_then(|record| record.supervisor_execution.as_ref()),
+                            right_dispatch.and_then(|record| record.supervisor_execution.as_ref()),
+                        ),
+                    )
+                };
                 comparisons.push(DispatchComparison {
                     left_profile_id: left_profile.id.clone(),
                     right_profile_id: right_profile.id.clone(),
@@ -306,7 +312,7 @@ fn compare_executed_runs(
                         || execution_telemetry_comparability
                             == ExecutionTelemetryComparability::Incomparable)
                         .then(|| {
-                            "not_process_observable: one or both runs lack complete supervisor execution telemetry"
+                            "not_process_observable: one or both runs lack comparable dispatch, usage or pricing evidence"
                                 .to_string()
                         }),
                 });
@@ -314,6 +320,60 @@ fn compare_executed_runs(
         }
     }
     Ok(comparisons)
+}
+
+fn compare_runtime_bound_runs(
+    left: &ObservedExperimentRun,
+    right: &ObservedExperimentRun,
+) -> (
+    RequirementFourComparability,
+    ExecutionTelemetryComparability,
+) {
+    fn dispatch(
+        run: &ObservedExperimentRun,
+    ) -> Option<super::runtime_binding::AppliedRoleSelections<'_>> {
+        let binding = run.profile_binding.as_ref()?;
+        let measurements = run.measurements.as_ref()?;
+        if !measurements.captured_role_identity_matches(binding)
+            || !parent_review_capture_proven(measurements, &run.held_out)
+        {
+            return None;
+        }
+        binding.applied_role_selections(measurements).ok()
+    }
+    let comparability = match (dispatch(left), dispatch(right)) {
+        (Some(left), Some(right)) if left != right => {
+            RequirementFourComparability::DispatchGroundedSelectionsDiffer
+        }
+        (Some(_), Some(_)) => RequirementFourComparability::DispatchGroundedSelectionsEquivalent,
+        _ => RequirementFourComparability::Incomparable,
+    };
+    let telemetry = match (
+        left.runtime_bound_measurements(),
+        right.runtime_bound_measurements(),
+    ) {
+        (Ok(left), Ok(right))
+            if left
+                .pricing
+                .as_ref()
+                .and_then(|pricing| pricing.contract.as_ref())
+                == right
+                    .pricing
+                    .as_ref()
+                    .and_then(|pricing| pricing.contract.as_ref()) =>
+        {
+            if left.total_usage == right.total_usage
+                && left.total_cost_usd == right.total_cost_usd
+                && left.role_usage == right.role_usage
+            {
+                ExecutionTelemetryComparability::Equivalent
+            } else {
+                ExecutionTelemetryComparability::Different
+            }
+        }
+        _ => ExecutionTelemetryComparability::Incomparable,
+    };
+    (comparability, telemetry)
 }
 
 fn pareto_conclusion(comparisons: &[DispatchComparison]) -> ParetoConclusion {
@@ -341,6 +401,7 @@ fn aggregate_profiles(
     manifest: &ExperimentManifest,
     runs: &[ObservedExperimentRun],
 ) -> Result<Vec<ExecutedProfileSummary>> {
+    let runtime_bound = super::runtime_binding::requires_runtime_bound_evidence(manifest, runs);
     let mut summaries = Vec::with_capacity(manifest.profiles.len());
     for profile in &manifest.profiles {
         let profile_sha256 = sha256_hex(&serde_json::to_vec(profile)?);
@@ -482,7 +543,7 @@ fn aggregate_profiles(
                     unknown_reason = reason;
                 }
             }
-            match classify_accepted_quality(profile, run) {
+            match classify_accepted_quality(profile, run, runtime_bound) {
                 AcceptedQualityCell::Qualified { accepted_outcome } => {
                     qualified_total += 1;
                     if accepted_outcome {
@@ -696,7 +757,18 @@ fn observed_role_models_match_profile(
 fn classify_accepted_quality(
     profile: &EvaluationProfile,
     run: &ObservedExperimentRun,
+    runtime_bound: bool,
 ) -> AcceptedQualityCell {
+    if runtime_bound {
+        return match run.require_paid_cell_evidence() {
+            Ok(()) => AcceptedQualityCell::Qualified {
+                accepted_outcome: true,
+            },
+            Err(error) => AcceptedQualityCell::OutcomeUnknown {
+                reason: error.to_string(),
+            },
+        };
+    }
     if !run.held_out.passed() {
         return AcceptedQualityCell::RefusedMissingReviewCoverage {
             reason: "held-out candidate validation did not pass".to_string(),
@@ -1271,6 +1343,172 @@ mod tests {
             real_provider_execution: crate::evaluation::executed_experiment::RealProviderExecutionObservation::NotRequested,
             measurements: Some(measurements),
         }
+    }
+
+    #[test]
+    fn runtime_bound_comparison_uses_applied_identity_and_requires_capture_binding() -> Result<()> {
+        use crate::evaluation::{ObservedProfileBinding, ObservedRoleIdentity};
+        use crate::runtime_adapter::IdentityBasis;
+        use crate::supervise::{RoleUsageObservation, RoleUsageReport, SupervisorOwnUsage};
+
+        let manifest = observation_manifest();
+        let mut run = observed_run(&manifest.profiles[0], "manifest", 0.025, "synthetic-model");
+        let usage = Usage {
+            input_tokens: 6,
+            output_tokens: 4,
+            total_tokens: 10,
+        };
+        let mut report = build_supervisor_report(0.025, "synthetic-model", true);
+        report.total_usage = Some(usage.saturating_add(usage));
+        report.supervisor_own_usage =
+            Some(SupervisorOwnUsage::process_observed_no_provider_client());
+        let mut pricing = super::super::executed_measurements::synthetic_pricing(true);
+        let mut audit_charge = pricing.charges[0].clone();
+        audit_charge.role = AgentRole::Auditor;
+        audit_charge.reservation_id = 2;
+        pricing.charges.push(audit_charge);
+        let mut budget =
+            crate::supervise_budget::RunBudgetLedger::new(Default::default())?.report()?;
+        budget.pricing_contract = pricing.contract;
+        budget.charges = pricing.charges;
+        budget.cost_complete = true;
+        report.run_budget = Some(budget);
+        let mut binding = ObservedProfileBinding {
+            comparison_sha256: "a".repeat(64),
+            effective_plan_sha256: "b".repeat(64),
+            roles: BTreeMap::new(),
+        };
+        for role in [AgentRole::Worker, AgentRole::Auditor] {
+            report.role_usage.insert(
+                role,
+                RoleUsageReport {
+                    models: Vec::new(),
+                    usage: Some(usage),
+                    cost_usd: Some(0.0125),
+                    observation: RoleUsageObservation::ProcessObserved,
+                    unavailable_reason: None,
+                },
+            );
+            binding.roles.insert(
+                role,
+                ObservedRoleIdentity {
+                    requested_runtime: SupervisorRuntime::Codex,
+                    requested_model: Some("synthetic-model".into()),
+                    requested_effort: Some("xhigh".into()),
+                    observed_model: None,
+                    observed_effort: None,
+                    model_basis: Some(IdentityBasis::Requested),
+                    effort_basis: Some(IdentityBasis::Requested),
+                    unavailable_reason: None,
+                },
+            );
+        }
+        let bytes = serde_json::to_vec(&report)?;
+        let workspace = tempfile::TempDir::new()?;
+        let mut measurements = observed_run_measurements_from_captured_supervisor_final_report(
+            &run.held_out,
+            &report,
+            &bytes,
+            workspace.path(),
+            &BTreeSet::new(),
+        )?;
+        let mut unpriced = run.clone();
+        let unpriced_measurements = unpriced.measurements.as_mut().unwrap();
+        assert!(unpriced_measurements.pricing.is_none());
+        unpriced_measurements.bind_captured_role_identity(&binding, false)?;
+        unpriced.profile_binding = Some(binding.clone());
+        assert_eq!(
+            compare_runtime_bound_runs(&unpriced, &unpriced),
+            (
+                RequirementFourComparability::DispatchGroundedSelectionsEquivalent,
+                ExecutionTelemetryComparability::Incomparable,
+            )
+        );
+        let replay: ObservedExperimentRun =
+            serde_json::from_slice(&serde_json::to_vec(&unpriced)?)?;
+        assert_eq!(
+            compare_runtime_bound_runs(&unpriced, &replay),
+            (
+                RequirementFourComparability::Incomparable,
+                ExecutionTelemetryComparability::Incomparable,
+            )
+        );
+
+        let mut inherited = unpriced.clone();
+        inherited
+            .profile_binding
+            .as_mut()
+            .unwrap()
+            .roles
+            .get_mut(&AgentRole::Worker)
+            .unwrap()
+            .requested_runtime = SupervisorRuntime::Grok;
+        inherited
+            .measurements
+            .as_mut()
+            .unwrap()
+            .bind_captured_role_identity(inherited.profile_binding.as_ref().unwrap(), true)?;
+        assert!(manifest.profiles[0].worker_runtime.is_none());
+        // Removing the public binding cannot turn a captured mixed cell into a
+        // legacy same-runtime observation, even when both arms omit it.
+        inherited.profile_binding = None;
+        let runtime_bound = super::super::runtime_binding::requires_runtime_bound_evidence(
+            &manifest,
+            std::slice::from_ref(&inherited),
+        );
+        assert!(matches!(
+            classify_accepted_quality(&manifest.profiles[0], &inherited, runtime_bound),
+            AcceptedQualityCell::OutcomeUnknown { .. }
+        ));
+        let mut inherited_peer = inherited.clone();
+        inherited_peer.held_out.run.profile_id = manifest.profiles[1].id.clone();
+        let comparison = compare_executed_runs(&manifest, &[inherited, inherited_peer])?;
+        assert_eq!(
+            comparison[0].comparability,
+            RequirementFourComparability::Incomparable
+        );
+        assert_eq!(
+            comparison[0].execution_telemetry_comparability,
+            ExecutionTelemetryComparability::Incomparable
+        );
+
+        measurements.bind_captured_role_identity(&binding, false)?;
+        run.profile_binding = Some(binding);
+        run.measurements = Some(measurements);
+        assert_eq!(
+            compare_runtime_bound_runs(&run, &run),
+            (
+                RequirementFourComparability::DispatchGroundedSelectionsEquivalent,
+                ExecutionTelemetryComparability::Equivalent,
+            )
+        );
+
+        let mut changed = run.clone();
+        changed
+            .profile_binding
+            .as_mut()
+            .unwrap()
+            .roles
+            .get_mut(&AgentRole::Worker)
+            .unwrap()
+            .requested_effort = Some("high".into());
+        assert_eq!(
+            compare_runtime_bound_runs(&run, &changed),
+            (
+                RequirementFourComparability::Incomparable,
+                ExecutionTelemetryComparability::Incomparable,
+            )
+        );
+        changed
+            .measurements
+            .as_mut()
+            .unwrap()
+            .bind_captured_role_identity(changed.profile_binding.as_ref().unwrap(), false)?;
+        assert_eq!(
+            compare_runtime_bound_runs(&run, &changed).0,
+            RequirementFourComparability::DispatchGroundedSelectionsDiffer
+        );
+        Ok(())
     }
 
     /// Controlled in-memory parent report fixture: exercises observation Pareto

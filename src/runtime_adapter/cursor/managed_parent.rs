@@ -1663,6 +1663,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normal_managed_cursor_refuses_shared_services_before_rpc_admission() {
+        let state = Mutex::new(SharedState::default());
+        let response = handle_request(
+            &Request {
+                id: "shared-services".into(),
+                method: "createSharedServices".into(),
+                payload: json!({
+                    "moduleId": "./src/acp/shared-services.ts",
+                    "originalFactoryInvocation": "forbidden",
+                    "arguments": [],
+                }),
+            },
+            &state,
+            &test_budget(),
+        );
+        assert_eq!(response["result"]["ack"], false);
+        let response = handle_request(
+            &Request {
+                id: "admit".into(),
+                method: "admitRpcAttempt".into(),
+                payload: json!({"attemptId": "cursor-rpc-1"}),
+            },
+            &state,
+            &test_budget(),
+        );
+        assert_eq!(response["ok"], false);
+        let held = state.lock().unwrap();
+        assert_eq!(held.evidence.shared_services_refusals, 1);
+        assert_eq!(held.evidence.admitted_attempts, 0);
+    }
+
+    #[test]
     fn request_frames_recapture_usage_and_refuse_malformed_or_truncated_output() -> Result<()> {
         let requests = [
             json!({"id": "admit", "method": "admitRpcAttempt", "payload": {
