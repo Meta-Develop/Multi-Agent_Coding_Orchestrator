@@ -72,6 +72,7 @@ impl HostDispatch for DispatchSeam {
         _: &ExternalAgentCommand,
         _: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         _: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun> {
         if !self.already_launched.load(Ordering::SeqCst) {
@@ -79,6 +80,7 @@ impl HostDispatch for DispatchSeam {
             self.stages.fetch_add(1, Ordering::SeqCst);
             self.became_busy.store(true, Ordering::SeqCst);
             admit_new_launch()?;
+            before_launch([1; 32])?;
             self.launches.fetch_add(1, Ordering::SeqCst);
         }
         bail!("fixture stopped after admission seam")

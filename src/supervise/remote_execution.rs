@@ -9,17 +9,18 @@ use crate::{
         state_auth::{AuthenticationDomain, RepositoryAuthenticator},
     },
     external_agent::executor::{
-        AssignmentId, BoundedMillis, CleanupRequest, CollectedResult,
-        CollectionAuthority as CollectionBinding, Digest, DurableCollection, Effect, ExecutorError,
-        IdempotencyKey, InputManifest, LaunchSpec, Nonce, OutputPolicy, SshTransport,
-        SupervisedAttemptId, SupervisedCheckpoint, SupervisedEvent, SupervisedSshAttempt,
-        SupervisedSshExecutor, TerminationPolicy,
+        AssignmentId, BoundedMillis, CleanupReceipt, CleanupRequest, CollectedResult,
+        CollectionAuthority as CollectionBinding, CollectionReceipt, Digest, DurableCollection,
+        Effect, ExecutorError, IdempotencyKey, InputManifest, LaunchSpec, LogicalPath, Nonce,
+        OutputPolicy, SshTransport, SupervisedAttemptId, SupervisedCheckpoint, SupervisedEvent,
+        SupervisedSshAttempt, SupervisedSshExecutor, TerminationPolicy,
     },
     peer_placement::OperatorPeerAdmission,
+    peer_quota::authority::QuotaAttempt,
     safe_state::SafeRoot,
     state_journal::{AuthenticatedStateJournal, JournalSpec, MigratedJournalRecord},
 };
-use std::{num::NonZeroU32, time::Instant};
+use std::{borrow::Cow, num::NonZeroU32, time::Instant};
 
 /// A deterministic violation of the frozen candidate's content requirements.
 /// Import failures without this marker require reconciliation.
@@ -29,6 +30,20 @@ pub struct CandidateContentRejection(pub String);
 
 fn error_is_candidate_content_rejection(error: &anyhow::Error) -> bool {
     error.is::<CandidateContentRejection>()
+}
+
+pub(super) fn candidate_assignment_scopes(scopes: &[PathBuf]) -> Result<Vec<LogicalPath>> {
+    let mut logical = normalize_paths(scopes.to_vec())?
+        .into_iter()
+        .map(|path| {
+            let path = path.to_str().context("SSH assignment scope is not UTF-8")?;
+            #[cfg(windows)]
+            let path = path.replace('\\', "/");
+            Ok(LogicalPath::new(format!("workspace/{path}"))?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    logical.sort();
+    Ok(logical)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -60,6 +75,12 @@ impl SshDispatchIdentity {
             &serde_json::to_vec(self)?,
         ))
     }
+
+    fn quota_attempt(&self, nonce: &Nonce) -> Result<QuotaAttempt> {
+        Ok(crate::artifacts::state_auth::sha256_bytes(
+            &serde_json::to_vec(&(self, nonce))?,
+        ))
+    }
 }
 
 /// Bounded inputs from the coordinator's secure readers, using `workspace/` for
@@ -88,6 +109,14 @@ pub trait SupervisedSshCoordinator: Send + Sync {
     /// Classify command capabilities without staging inputs or inspecting the repository.
     fn command_uses_canonical_candidate_route(&self, _command: &ExternalAgentCommand) -> bool {
         true
+    }
+    /// Rebuild the previous canonical stage only for an authenticated resume.
+    fn prepare_predecessor_recovery_for_scopes(
+        &self,
+        _command: &ExternalAgentCommand,
+        _scopes: &[PathBuf],
+    ) -> Result<Option<SupervisedSshInputs>> {
+        Ok(None)
     }
     /// Reconstruct the staging request used by older coordinator versions.
     /// Only used to match the initial intent of an authenticated existing journal.
@@ -212,6 +241,7 @@ trait HostDispatch: Send + Sync {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun>;
 }
@@ -430,6 +460,20 @@ impl SupervisedSshHost {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
     ) -> Result<ExternalAgentRun> {
+        self.dispatch_with_launch_admission(repo, identity, scopes, command, cancellation, &|_| {
+            Ok(())
+        })
+    }
+
+    pub(super) fn dispatch_with_launch_admission(
+        &self,
+        repo: &Path,
+        identity: SshDispatchIdentity,
+        scopes: &[PathBuf],
+        command: &ExternalAgentCommand,
+        cancellation: &ProcessCancellation,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
+    ) -> Result<ExternalAgentRun> {
         let custody = std::cell::Cell::new(LaunchCustody::NotStarted);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.peer_assignment.as_ref().is_some_and(|request| {
@@ -445,19 +489,22 @@ impl SupervisedSshHost {
                 }
                 bail!("peer placement runtime or assignment binding mismatch; no fallback");
             }
-            let budget_cancellation = command.live_cost_cancellation_scope(cancellation);
-            let cancellation = budget_cancellation.as_ref().unwrap_or(cancellation);
+            // Staged launch refusal cancels the attempt to discard its staging.
+            let attempt_cancellation = command
+                .live_cost_cancellation_scope(cancellation)
+                .unwrap_or_else(|| cancellation.child_scope());
             self.dispatch.dispatch(
                 repo,
                 identity,
                 scopes,
                 command,
-                cancellation,
+                &attempt_cancellation,
                 &|| {
                     self.peer_assignment
                         .as_ref()
                         .map_or(Ok(()), |request| self.admit_new_peer_launch(request))
                 },
+                before_launch,
                 &custody,
             )
         }))
@@ -629,6 +676,7 @@ pub(super) fn cleaned_failure_host(
             command: &ExternalAgentCommand,
             _: &ProcessCancellation,
             _: &dyn Fn() -> Result<()>,
+            _: &dyn Fn(QuotaAttempt) -> Result<()>,
             custody: &std::cell::Cell<LaunchCustody>,
         ) -> Result<ExternalAgentRun> {
             use crate::safe_state::AtomicStateWriter;
@@ -717,6 +765,8 @@ struct ConfiguredHost<T> {
     executor: SupervisedSshExecutor<T>,
     coordinator: Arc<dyn SupervisedSshCoordinator>,
 }
+
+const COLLECTION_CHUNK_BYTES: usize = 64 * 1024;
 
 enum RemoteJournalSpec {}
 impl JournalSpec for RemoteJournalSpec {
@@ -810,7 +860,10 @@ fn validate_migration_history(instance: &str, records: &[MigratedJournalRecord])
 #[derive(Default)]
 struct SshJournalReplay {
     checkpoint: Option<SupervisedCheckpoint>,
+    confirmed_stage: Option<SupervisedCheckpoint>,
     collection: Option<DurableCollection>,
+    terminal_rejection: Option<CollectionReceipt>,
+    pending_collection: Option<(Vec<u8>, usize)>,
     collection_binding: Option<CollectionBinding>,
     collection_digest: Option<String>,
     cleanup_receipt_key: Option<IdempotencyKey>,
@@ -840,6 +893,17 @@ impl SshJournalReplay {
         let checkpoint = self.checkpoint.as_ref().unwrap_or(&intent.checkpoint);
         LaunchCustody::from_checkpoint(checkpoint.may_have_launched())
     }
+
+    fn predecessor_stage_for_discard(&self) -> Option<&SupervisedCheckpoint> {
+        let checkpoint = self.checkpoint.as_ref().or(self.confirmed_stage.as_ref())?;
+        if checkpoint.has_confirmed_unlaunched_stage() {
+            return Some(checkpoint);
+        }
+        if self.cancelled && self.discard_required && checkpoint.is_cancelled_before_launch() {
+            return self.confirmed_stage.as_ref();
+        }
+        None
+    }
 }
 
 fn replay_ssh_history<'a>(
@@ -855,6 +919,15 @@ fn replay_ssh_history<'a>(
     let intent = Intent::deserialize(payload).context("invalid SSH intent")?;
     if instance != intent.identity.journal_id()? {
         bail!("SSH history identity differs from its authenticated instance");
+    }
+    if let Some(attempt) = intent.quota_attempt {
+        if attempt
+            != intent
+                .identity
+                .quota_attempt(&intent.checkpoint.binding.nonce)?
+        {
+            bail!("SSH history quota claim differs from its authenticated attempt");
+        }
     }
     intent.termination.policy()?;
     if intent.checkpoint.binding.run_id.as_str() != intent.identity.run_id
@@ -880,12 +953,27 @@ fn replay_ssh_history<'a>(
     let mut collection_workspace = None;
     let mut collection_cleanup_key_stage_verified = false;
     let mut committed_checkpoint = None;
-    let mut replay = SshJournalReplay::default();
+    let mut replay = SshJournalReplay {
+        confirmed_stage: intent
+            .checkpoint
+            .has_confirmed_unlaunched_stage()
+            .then(|| intent.checkpoint.clone()),
+        ..SshJournalReplay::default()
+    };
     let mut lineage = intent.checkpoint.clone();
     let mut observed_checkpoint_cleanup_key = intent.checkpoint.cleanup_key().cloned();
     for (phase, subject, payload) in records {
         if subject.is_some() {
             bail!("SSH history has an unexpected subject");
+        }
+        if replay.terminal_rejection.is_some()
+            && (replay.cleaned
+                || !matches!(
+                    phase,
+                    "before_cleanup" | "cleanup_uncertain" | "cleanup_receipt"
+                ))
+        {
+            bail!("SSH terminal collection rejection permits only exact cleanup reconciliation");
         }
         let mut progress_is_prelaunch_cancellation = false;
         let checkpoint = match phase {
@@ -913,13 +1001,10 @@ fn replay_ssh_history<'a>(
                 {
                     bail!("SSH progress changes the committed collection checkpoint");
                 }
-                if collecting {
-                    // A retry can record cancellation or an uncertain collection
-                    // against the same terminal checkpoint after a partial write.
-                    if replay.checkpoint.as_ref() != Some(&progress.checkpoint) {
-                        bail!("SSH progress changes the checkpoint during an active collection");
-                    }
-                    collecting = false;
+                // Cancellation and lost replies can be recorded during a partial
+                // write without dropping the authenticated collection prefix.
+                if collecting && replay.checkpoint.as_ref() != Some(&progress.checkpoint) {
+                    bail!("SSH progress changes the checkpoint during an active collection");
                 }
                 replay.cancelled |= progress.cancelled;
                 if let Some(reason) = progress.receipt.strip_prefix("prelaunch refusal: ") {
@@ -958,7 +1043,7 @@ fn replay_ssh_history<'a>(
                 if !collecting {
                     bail!("SSH collection chunk outside an active collection");
                 }
-                let chunk = Vec::<u8>::deserialize(payload)?;
+                let chunk = collection_chunk_bytes(payload)?;
                 if chunks.len().saturating_add(chunk.len())
                     > RemoteJournalSpec::MAX_TOTAL_BYTES as usize
                 {
@@ -974,6 +1059,7 @@ fn replay_ssh_history<'a>(
                 }
                 collecting = false;
                 let commit = CollectionCommit::deserialize(payload)?;
+                let chunks = std::mem::take(&mut chunks);
                 if commit.chunks != chunk_count
                     || commit.digest != crate::artifacts::state_auth::sha256_hex(&chunks)
                 {
@@ -1025,6 +1111,23 @@ fn replay_ssh_history<'a>(
                 replay.collection_digest = Some(commit.digest);
                 committed_checkpoint = Some(commit.checkpoint.clone());
                 Some(commit.checkpoint)
+            }
+            "terminal_collection_rejected" => {
+                if collection_started_seen || replay.collection_digest.is_some() {
+                    bail!("SSH terminal rejection conflicts with candidate collection");
+                }
+                let receipt = CollectionReceipt::deserialize(payload)?;
+                let checkpoint = replay.checkpoint.as_ref().unwrap_or(&intent.checkpoint);
+                let key =
+                    checkpoint.validate_terminal_collection_rejection(&target.host_id, &receipt)?;
+                observed_checkpoint_cleanup_key = Some(key);
+                collection_workspace = Some(receipt.identity().workspace_id().clone());
+                collection_cleanup_key_stage_verified = true;
+                replay.collection_digest = Some(receipt.manifest_digest().as_str().to_owned());
+                replay.terminal_rejection = Some(receipt);
+                replay.rejected = true;
+                replay.cleanup_ready = true;
+                None
             }
             "before_import"
             | "candidate_imported"
@@ -1130,13 +1233,35 @@ fn replay_ssh_history<'a>(
             if checkpoint.execution_lineage_depth() > lineage.execution_lineage_depth() {
                 lineage = checkpoint.clone();
             }
+            if checkpoint.has_confirmed_unlaunched_stage() {
+                replay.confirmed_stage = Some(checkpoint.clone());
+            } else if replay.cancelled
+                && checkpoint.is_cancelled_before_launch()
+                && replay.confirmed_stage.is_some()
+            {
+                // The validated cancellation can be durable before its receipt or cleanup intent.
+                replay.discard_required = true;
+            }
             if let Some(key) = checkpoint.cleanup_key() {
                 observed_checkpoint_cleanup_key = Some(key.clone());
             }
             replay.checkpoint = Some(checkpoint);
         }
     }
+    replay.pending_collection = collecting.then_some((chunks, chunk_count));
     Ok((intent, replay))
+}
+
+fn collection_chunk_bytes(payload: &Value) -> Result<Cow<'_, [u8]>> {
+    if let Some(text) = payload.as_str() {
+        if text.is_empty() || text.len() > COLLECTION_CHUNK_BYTES {
+            bail!("SSH collection text chunk exceeds its bounds");
+        }
+        Ok(Cow::Borrowed(text.as_bytes()))
+    } else {
+        // Journals written before compact text chunks encoded each byte twice.
+        Ok(Cow::Owned(Vec::<u8>::deserialize(payload)?))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1194,6 +1319,7 @@ pub(crate) fn seed_migration_test_history(repo: &Path) -> Result<PathBuf> {
             command_digest: "1".repeat(64),
             scopes: vec![PathBuf::from("src")],
             checkpoint: checkpoint.clone(),
+            quota_attempt: None,
             termination: DurableTermination {
                 term_grace_ms: 100,
                 kill_wait_ms: 100,
@@ -1299,6 +1425,8 @@ struct Intent {
     command_digest: String,
     scopes: Vec<PathBuf>,
     checkpoint: SupervisedCheckpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_attempt: Option<QuotaAttempt>,
     termination: DurableTermination,
 }
 
@@ -1406,6 +1534,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
         command: &ExternalAgentCommand,
         cancellation: &ProcessCancellation,
         admit_new_launch: &dyn Fn() -> Result<()>,
+        before_launch: &dyn Fn(QuotaAttempt) -> Result<()>,
         custody: &std::cell::Cell<LaunchCustody>,
     ) -> Result<ExternalAgentRun> {
         custody.set(LaunchCustody::Submitted);
@@ -1444,15 +1573,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
             (Some(intent), replay)
         };
-        let expected_scopes = normalize_paths(scopes.to_vec())?
-            .into_iter()
-            .map(|path| {
-                crate::external_agent::executor::LogicalPath::new(format!(
-                    "workspace/{}",
-                    path.to_string_lossy().replace('\\', "/")
-                ))
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let expected_scopes = candidate_assignment_scopes(scopes)?;
         let command_digest =
             crate::artifacts::state_auth::sha256_hex(&serde_json::to_vec(&json!({
                 "program": command.program, "cwd": command.cwd, "prompt": command.prompt,
@@ -1496,6 +1617,13 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     kill_wait_ms: grace,
                 }
             });
+        let quota_attempt = match &existing {
+            Some(intent) => match intent.quota_attempt {
+                Some(digest) => digest,
+                None => crate::artifacts::state_auth::sha256_bytes(&serde_json::to_vec(&identity)?),
+            },
+            None => identity.quota_attempt(&binding.nonce)?,
+        };
         let prepare_attempt = |inputs: SupervisedSshInputs| -> Result<_> {
             if inputs.outputs.assignment_scopes() != expected_scopes {
                 bail!("SSH output policy differs from the coordinator's assignment scopes");
@@ -1512,28 +1640,51 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             Ok((attempt, frozen_manifest))
         };
         let mut used_legacy_recovery = false;
-        let mut prepared = match self.coordinator.prepare_for_scopes(command, scopes) {
-            Ok(inputs) => Ok(prepare_attempt(inputs)?),
-            Err(error) => Err(error),
-        };
+        let mut prepared = self
+            .coordinator
+            .prepare_for_scopes(command, scopes)
+            .and_then(prepare_attempt);
         if let Some(intent) = &existing {
             let noncanonical = !self
                 .coordinator
                 .command_uses_canonical_candidate_route(command);
-            let needs_legacy_recovery = noncanonical
-                && match &prepared {
-                    Ok((attempt, _)) => !attempt.matches_checkpoint_request(&intent.checkpoint),
-                    Err(_) => true,
-                };
-            if needs_legacy_recovery {
-                if let Some(inputs) = self
-                    .coordinator
-                    .prepare_legacy_head_recovery_for_scopes(command, scopes)?
+            let matches_current = prepared
+                .as_ref()
+                .is_ok_and(|(attempt, _)| attempt.matches_checkpoint_request(&intent.checkpoint));
+            if !matches_current {
+                if let Some(stage) = replay
+                    .predecessor_stage_for_discard()
+                    .filter(|_| !noncanonical)
                 {
-                    let legacy = prepare_attempt(inputs)?;
-                    if legacy.0.matches_checkpoint_request(&intent.checkpoint) {
-                        prepared = Ok(legacy);
-                        used_legacy_recovery = true;
+                    if !replay.stage_discarded {
+                        let mut progress = Progress {
+                            checkpoint: replay.checkpoint.clone().unwrap_or_else(|| stage.clone()),
+                            receipt: "cancelled stage cleanup intent".into(),
+                            cancelled: true,
+                        };
+                        append_remote(&mut journal, "before_effect", None, &progress)?;
+                        let receipt = self.executor.discard_confirmed_stage(stage)?;
+                        progress.receipt =
+                            format!("cancelled stage cleanup confirmed: {receipt:?}");
+                        append_remote(&mut journal, "receipt", None, &progress)?;
+                    }
+                    bail!("SSH predecessor stage discarded before launch");
+                }
+                let recovery = if noncanonical {
+                    self.coordinator
+                        .prepare_legacy_head_recovery_for_scopes(command, scopes)?
+                } else if replay.launch_custody(intent) == LaunchCustody::NotStarted {
+                    // A prepared or uncertain predecessor has no confirmed stage to discard.
+                    None
+                } else {
+                    self.coordinator
+                        .prepare_predecessor_recovery_for_scopes(command, scopes)?
+                };
+                if let Some(inputs) = recovery {
+                    let recovered = prepare_attempt(inputs)?;
+                    if recovered.0.matches_checkpoint_request(&intent.checkpoint) {
+                        prepared = Ok(recovered);
+                        used_legacy_recovery = noncanonical;
                     }
                 }
             }
@@ -1568,6 +1719,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     command_digest,
                     scopes: scopes.to_vec(),
                     checkpoint: attempt.checkpoint(),
+                    quota_attempt: Some(quota_attempt),
                     termination,
                 },
             )?;
@@ -1579,7 +1731,10 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             && (used_legacy_recovery || replay.collection.is_some());
         let SshJournalReplay {
             checkpoint,
+            confirmed_stage: _,
             collection,
+            terminal_rejection,
+            pending_collection,
             collection_binding,
             mut collection_digest,
             cleanup_receipt_key,
@@ -1607,6 +1762,24 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                 .map(|bytes| (bytes, collection_binding.as_ref())),
             used_legacy_recovery,
         )?;
+        let finish_terminal_rejection =
+            |journal: &mut RemoteJournal,
+             receipt: &CollectionReceipt,
+             attempt: &SupervisedSshAttempt<'_, T>| {
+                if cleaned {
+                    custody.set(LaunchCustody::Cleaned);
+                } else if self.coordinator.cleanup_after_candidate_import() {
+                    let barrier = json!({"collection_digest": receipt.manifest_digest()});
+                    cleanup_terminal_workspace(journal, &barrier, || {
+                        attempt.cleanup_rejected_collection(receipt)
+                    })?;
+                    custody.set(LaunchCustody::Cleaned);
+                }
+                bail!("SSH terminal collection rejected a change outside assignment scope");
+            };
+        if let Some(receipt) = &terminal_rejection {
+            return finish_terminal_rejection(&mut journal, receipt, &attempt);
+        }
         if cleaned {
             let identity = attempt
                 .collected_identity()
@@ -1708,18 +1881,43 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     checkpoint.may_have_launched(),
                 ));
             }
-            let event = match attempt.advance_with_deadline(|| {
-                // The write-ahead checkpoint can be Submitted while the
-                // in-memory attempt is still waiting to launch.
-                if unlaunched && !used_legacy_recovery && !cancellation.is_cancelled() {
-                    if let Err(refusal) = verify_canonical_candidate_store(journal.authenticator())
-                    {
-                        cancellation.cancel();
-                        prelaunch_refusal = Some(refusal);
+            let mut final_admission_refused = false;
+            let event = match attempt.advance_with_deadline(
+                || {
+                    // The write-ahead checkpoint can be Submitted while the
+                    // in-memory attempt is still waiting to launch.
+                    if unlaunched && !used_legacy_recovery && !cancellation.is_cancelled() {
+                        if let Err(refusal) =
+                            verify_canonical_candidate_store(journal.authenticator())
+                        {
+                            cancellation.cancel();
+                            prelaunch_refusal = Some(refusal);
+                        }
                     }
+                    deadline_expired()
+                },
+                || {
+                    before_launch(quota_attempt).inspect_err(|_| {
+                        final_admission_refused = true;
+                    })
+                },
+            ) {
+                Err(ExecutorError::TerminalCollectionRejected(receipt)) => {
+                    if collection.is_some() || pending_collection.is_some() {
+                        bail!(
+                            "SSH terminal rejection conflicts with a retained candidate collection"
+                        );
+                    }
+                    let target = self.selection.ssh_target().context("SSH target missing")?;
+                    checkpoint.validate_terminal_collection_rejection(&target.host_id, &receipt)?;
+                    append_remote(
+                        &mut journal,
+                        "terminal_collection_rejected",
+                        None,
+                        &*receipt,
+                    )?;
+                    return finish_terminal_rejection(&mut journal, &receipt, &attempt);
                 }
-                deadline_expired()
-            }) {
                 Err(error @ ExecutorError::NotStarted(_)) => {
                     // A trusted local refusal can undo the write-ahead state.
                     let retry = attempt.checkpoint();
@@ -1727,7 +1925,13 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     let cancelled_at_record = cancellation.is_cancelled();
                     let mut progress = Progress {
                         checkpoint: retry,
-                        receipt: error.to_string(),
+                        receipt: if let Some(refusal) = &prelaunch_refusal {
+                            format!("prelaunch refusal: {refusal:#}")
+                        } else if final_admission_refused {
+                            format!("prelaunch refusal: {error}")
+                        } else {
+                            error.to_string()
+                        },
                         cancelled: cancelled_at_record,
                     };
                     append_remote(&mut journal, "not_started", None, &progress)?;
@@ -1765,12 +1969,27 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
             if let SupervisedEvent::Collected(Effect::Confirmed(result)) = event {
                 if collection.is_none() {
-                    // Large bundles use bounded journal records; only the final
+                    // Large collections use bounded journal records; only the final
                     // authenticated commit makes any of these bytes importable.
                     let bytes = serde_json::to_vec(&DurableCollection::capture(&result))?;
-                    append_remote(&mut journal, "collection_started", None, &json!({}))?;
-                    for chunk in bytes.chunks(64 * 1024) {
+                    let (remaining, mut chunks) = if let Some((prefix, count)) = &pending_collection
+                    {
+                        // Recovery can continue only the exact bytes already held by
+                        // the coordinator, even if the peer changes its reply.
+                        let remaining = bytes.strip_prefix(prefix.as_slice()).context(
+                            "SSH collection reply differs from the authenticated partial collection",
+                        )?;
+                        (remaining, *count)
+                    } else {
+                        append_remote(&mut journal, "collection_started", None, &json!({}))?;
+                        (bytes.as_slice(), 0)
+                    };
+                    for chunk in remaining.chunks(COLLECTION_CHUNK_BYTES) {
+                        // The durable collection contains ASCII paths, media types,
+                        // digests and numeric byte arrays. Store that JSON as text.
+                        let chunk = std::str::from_utf8(chunk)?;
                         append_remote(&mut journal, "collection_chunk", None, &chunk)?;
+                        chunks += 1;
                     }
                     let digest = crate::artifacts::state_auth::sha256_hex(&bytes);
                     append_remote(
@@ -1779,7 +1998,7 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                         None,
                         &CollectionCommit {
                             digest: digest.clone(),
-                            chunks: bytes.chunks(64 * 1024).len(),
+                            chunks,
                             checkpoint: if used_legacy_recovery {
                                 attempt.checkpoint().without_collected_cleanup_key()
                             } else {
@@ -1851,6 +2070,24 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             }
         };
         let barrier = json!({"collection_digest": collection_digest.context("SSH collection has no persistence receipt")?});
+        if frozen_manifest.digest() != result.identity().staged_digest() {
+            bail!("SSH collection differs from its frozen staging manifest");
+        }
+        // Check the retained path list against the coordinator's assignment.
+        // The candidate importer independently derives the same list from the reconstructed tree.
+        if result
+            .identity()
+            .collection_authority()
+            .policy()
+            .assignment_scopes()
+            != expected_scopes
+            || result
+                .changed_paths()
+                .iter()
+                .any(|path| !expected_scopes.iter().any(|scope| path.is_within(scope)))
+        {
+            bail!("SSH collection does not match the coordinator's assignment scopes");
+        }
         // Legacy journals recorded storage errors as rejections. An uncleaned
         // legacy attempt must revalidate or import before it can authorize cleanup.
         let rejection_proven = rejected && (cleaned || collection_binding.is_some());
@@ -1860,15 +2097,14 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
             // exact restored stage, not a successful candidate's receipt/tree.
             // Never reimport, promote the rejection or forge native recapture.
             frozen_manifest.revalidate()?;
-            if frozen_manifest.digest() != result.identity().staged_digest() {
-                bail!("SSH rejected collection differs from its frozen staging manifest");
-            }
             if self.coordinator.cleanup_after_candidate_import() {
                 if !cleanup_ready {
                     append_remote(&mut journal, "candidate_held", None, &barrier)?;
                 }
                 if !cleaned {
-                    cleanup_terminal_candidate(&attempt, &mut journal, &barrier)?;
+                    cleanup_terminal_workspace(&mut journal, &barrier, || {
+                        attempt.cleanup_collected()
+                    })?;
                 }
                 custody.set(LaunchCustody::Cleaned);
             }
@@ -1999,7 +2235,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                         append_remote(&mut journal, "candidate_held", None, &barrier)?;
                     }
                     if !cleaned {
-                        cleanup_terminal_candidate(&attempt, &mut journal, &barrier)?;
+                        cleanup_terminal_workspace(&mut journal, &barrier, || {
+                            attempt.cleanup_collected()
+                        })?;
                     }
                     custody.set(LaunchCustody::Cleaned);
                     return Err(refusal.context(
@@ -2020,7 +2258,9 @@ impl<T: SshTransport> HostDispatch for ConfiguredHost<T> {
                     append_remote(&mut journal, "candidate_held", None, &barrier)?;
                 }
                 if !cleaned {
-                    cleanup_terminal_candidate(&attempt, &mut journal, &barrier)?;
+                    cleanup_terminal_workspace(&mut journal, &barrier, || {
+                        attempt.cleanup_collected()
+                    })?;
                 }
                 custody.set(LaunchCustody::Cleaned);
                 return Err(refusal.context("SSH candidate imported in isolated local review worktree; remote workspace removed; native acceptance refused"));
@@ -2102,13 +2342,13 @@ fn discard_cancelled_stage<T: SshTransport>(
     append_remote(journal, "receipt", None, &progress)
 }
 
-fn cleanup_terminal_candidate<T: SshTransport>(
-    attempt: &SupervisedSshAttempt<'_, T>,
+fn cleanup_terminal_workspace(
     journal: &mut RemoteJournal,
     barrier: &Value,
+    cleanup: impl FnOnce() -> std::result::Result<Effect<CleanupReceipt>, ExecutorError>,
 ) -> Result<()> {
     append_remote(journal, "before_cleanup", None, barrier)?;
-    match attempt.cleanup_collected()? {
+    match cleanup()? {
         Effect::Confirmed(receipt) if receipt.workspace_removed() => {
             append_remote(
                 journal,
@@ -2132,7 +2372,7 @@ fn cleanup_terminal_candidate<T: SshTransport>(
                     "receipt": format!("{effect:?}"),
                 }),
             )?;
-            bail!("candidate persisted; terminal cleanup uncertain; reconcile identical checkpoint")
+            bail!("terminal cleanup uncertain; reconcile identical checkpoint")
         }
     }
 }
@@ -2152,8 +2392,12 @@ fn append_remote<T: Serialize>(
     FAIL_PHASE.with(|slot| -> Result<()> {
         let cancelled_receipt = phase == "receipt"
             && serde_json::to_value(payload)?["receipt"] == "CancelledBeforeLaunch";
+        let discard_intent = slot.borrow().as_deref() == Some("stage_discard_intent")
+            && phase == "before_effect"
+            && serde_json::to_value(payload)?["receipt"] == "cancelled stage cleanup intent";
         if slot.borrow().as_deref() == Some(phase)
             || (cancelled_receipt && slot.borrow().as_deref() == Some("cancelled_receipt"))
+            || discard_intent
         {
             slot.replace(None);
             bail!("injected SSH checkpoint publication failure: {phase}");

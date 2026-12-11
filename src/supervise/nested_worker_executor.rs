@@ -533,12 +533,19 @@ fn execute_nested_worker_dispatch(
                 .timeout
                 .min(validation.admit(&preflight.assignment.id, cancellation)?);
         }
-        let mut reservation = match reserve_dispatch_budget(
+        let placed_runtime = context
+            .assignment_metadata
+            .placed_ssh_runtime(&preflight.assignment.id, Some(worker_id));
+        let mut reservation = match reserve_dispatch_budget_cancellable(
             &budget_plan,
             context.budget_config,
             context.budget_ledger,
             (AgentRole::Worker, runtime),
             &command,
+            &context
+                .assignment_metadata
+                .executor(&preflight.assignment.id, Some(worker_id)),
+            &ProcessCancellation::default(),
         )? {
             DispatchBudgetAdmission::Admitted(reservation) => reservation,
             DispatchBudgetAdmission::Refused(refusal) => {
@@ -599,7 +606,12 @@ fn execute_nested_worker_dispatch(
         permit.revalidate(preflight, parent_attempt)?;
         super::runtime_executables::validate_launch(&command)?;
         record_live_budget_admission(context.artifacts, &reservation, &command)?;
-        reservation.mark_invoked_for_runtime(runtime)?;
+        reservation.mark_invoked_for_executor(
+            runtime,
+            context.assignment_metadata,
+            &preflight.assignment.id,
+            Some(worker_id),
+        )?;
         invoked = true;
         let mut review_journal = SupervisorPreActionJournalSink {
             artifacts: context.artifacts,
@@ -607,24 +619,27 @@ fn execute_nested_worker_dispatch(
             parent: Some(&preflight.assignment.id),
         };
         let run = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assignment_executor::dispatch_assignment_external(
-                context.assignment_metadata,
-                context.repo,
-                &context.options.run_id,
-                &preflight.assignment.id,
-                Some(worker_id),
-                parent_attempt,
-                &subject.assigned_paths,
-                &command,
-                cancellation,
-                requires_hosted_pre_action_review(&command).then_some(
-                    ExternalPreActionReviewRuntime {
-                        context: &review,
-                        journal: &mut review_journal,
-                    },
-                ),
-                context.external_runner,
-            )
+            reservation.with_ssh_launch_admission(placed_runtime, |admit_launch| {
+                assignment_executor::dispatch_assignment_external(
+                    context.assignment_metadata,
+                    context.repo,
+                    &context.options.run_id,
+                    &preflight.assignment.id,
+                    Some(worker_id),
+                    parent_attempt,
+                    &subject.assigned_paths,
+                    &command,
+                    cancellation,
+                    requires_hosted_pre_action_review(&command).then_some(
+                        ExternalPreActionReviewRuntime {
+                            context: &review,
+                            journal: &mut review_journal,
+                        },
+                    ),
+                    context.external_runner,
+                    admit_launch,
+                )
+            })
         })) {
             Ok(Err(error)) if remote_execution::terminal_cleanup_confirmed(&error) => {
                 quiescence_verified = true;

@@ -211,6 +211,12 @@ impl SshTransport for LifecycleSshClient {
     fn discard_stage(&self, r: StageTransportRequest) -> TransportCall<DiscardStageReceipt> {
         self.call(Request::DiscardStage(r), 64 * 1024)
     }
+    fn discard_confirmed_stage(
+        &self,
+        r: ConfirmedStageDiscardRequest,
+    ) -> TransportCall<DiscardStageReceipt> {
+        self.call(Request::DiscardConfirmedStage(r), 64 * 1024)
+    }
     fn launch(&self, r: LaunchTransportRequest) -> TransportCall<LaunchReceipt> {
         self.call(Request::Launch(r), 64 * 1024)
     }
@@ -231,6 +237,7 @@ impl SshTransport for LifecycleSshClient {
         match self.call(Request::Collect(r), max) {
             TransportCall::Response(r) => {
                 let r: CollectionReceipt = r;
+                let rejection = r.rejection;
                 match CollectionReceipt::from_wire_bounded(
                     r.protocol_version,
                     r.key,
@@ -242,7 +249,10 @@ impl SshTransport for LifecycleSshClient {
                     r.manifest_digest,
                     &limits,
                 ) {
-                    Ok(r) => TransportCall::Response(r),
+                    Ok(mut r) => {
+                        r.rejection = rejection;
+                        TransportCall::Response(r)
+                    }
                     Err(e) => TransportCall::LostResponse {
                         detail: e.to_string(),
                     },

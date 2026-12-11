@@ -12,6 +12,7 @@ pub(super) fn pricing_for_runtime(
         .map(|resolved| resolved.pricing)
 }
 
+#[cfg(test)]
 pub(super) fn reserve_dispatch_budget<'a>(
     plan: &SupervisorPlan,
     budget_config: &SupervisorBudgetConfig,
@@ -25,6 +26,7 @@ pub(super) fn reserve_dispatch_budget<'a>(
         ledger,
         role_runtime,
         command,
+        &ExecutorSelection::Local,
         &ProcessCancellation::default(),
     )
 }
@@ -35,6 +37,7 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
     ledger: &'a RunBudgetLedger,
     role_runtime: (AgentRole, SupervisorRuntime),
     command: &ExternalAgentCommand,
+    executor: &ExecutorSelection,
     cancellation: &ProcessCancellation,
 ) -> Result<DispatchBudgetAdmission<'a>> {
     let (role, runtime) = role_runtime;
@@ -125,12 +128,15 @@ pub(super) fn reserve_dispatch_budget_cancellable<'a>(
                     return Err(error.into());
                 }
             }
-            if let Err(error) = ledger
-                .shared_account
-                .reserve(reservation.id.get(), runtime_name(runtime))
-            {
-                ledger.release(reservation.id)?;
-                return Err(error).context("shared account admission refused before dispatch");
+            // SSH admits shared allowance only at a new launch, after recovery.
+            if executor.ssh_target().is_none() {
+                if let Err(error) = ledger
+                    .shared_account
+                    .reserve(reservation.id.get(), runtime_name(runtime))
+                {
+                    ledger.release(reservation.id)?;
+                    return Err(error).context("shared account admission refused before dispatch");
+                }
             }
             Ok(DispatchBudgetAdmission::Admitted(
                 DispatchBudgetReservation {

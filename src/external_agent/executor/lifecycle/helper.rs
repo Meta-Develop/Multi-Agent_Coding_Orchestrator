@@ -1,4 +1,5 @@
 use super::*;
+use crate::safe_state::BoundedRegularReader;
 use std::{
     fs::{self, File, OpenOptions},
     os::{
@@ -13,6 +14,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+const EVENTS_OUTPUT: &str = "output/events";
+const RUNNER_EVENTS: &str = "runner-events.json";
 
 #[cfg(test)]
 #[path = "capacity_tests.rs"]
@@ -96,27 +100,10 @@ fn atomic(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn read_bytes(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let m = file.metadata()?;
-    if !m.is_file() || m.nlink() != 1 || m.len() > max {
-        bail!("unsafe or oversized helper file");
-    }
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(max + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        bail!("helper file grew beyond bound");
-    }
-    Ok(bytes)
-}
-
 fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&read_bytes(path, MAX_FRAME)?)?)
+    Ok(serde_json::from_slice(
+        &BoundedRegularReader::read_tree_no_follow(path, MAX_FRAME)?,
+    )?)
 }
 
 fn serve(root: &Path, host: &str) -> Result<()> {
@@ -255,7 +242,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     let logical = entry.path().as_str();
                     let prefix = match entry.purpose() {
                         ManifestPurpose::WorkspaceInput => "workspace/",
-                        ManifestPurpose::Prompt | ManifestPurpose::Schema => "input/",
+                        ManifestPurpose::Prompt
+                        | ManifestPurpose::Schema
+                        | ManifestPurpose::ReadOnlyInput => "input/",
                         _ => "output/",
                     };
                     if !logical.starts_with(prefix)
@@ -266,6 +255,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                         bail!(
                             "manifest path is outside its namespace or uses reserved Git metadata"
                         );
+                    }
+                    if entry.purpose() == ManifestPurpose::ReadOnlyInput {
+                        super::repository::source_path(&logical[prefix.len()..])?;
                     }
                     let path = files.join(logical);
                     fs::DirBuilder::new()
@@ -288,6 +280,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                     .iter()
                     .find(|entry| entry.path().as_str() == super::repository::BUNDLE_PATH)
                 {
+                    if bundle.purpose() != ManifestPurpose::Schema {
+                        bail!("reserved bundle must use its repository input declaration");
+                    }
                     if stage
                         .manifest
                         .entries()
@@ -385,14 +380,38 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             }
             private_dir(&dir)?;
             let state: StageState = read(&dir.join("stage.json"))?;
-            if state.request != request || entry_exists(&dir.join("launch-intent.json"))? {
-                bail!("stage cleanup refuses mismatched or possibly launched assignment");
+            if state.request != request {
+                bail!("stage cleanup refuses mismatched assignment");
             }
-            // Keep the tombstone even if removal loses its reply. Launch checks
-            // this intent before spawning, under the same helper lock.
-            atomic(&dir.join("discard-stage.json"), &receipt)?;
-            remove_assignment_files(&dir)?;
-            Ok(Reply::DiscardStage(receipt))
+            discard_unlaunched_stage(&dir, receipt)
+        }
+        Request::DiscardConfirmedStage(request) => {
+            let dir = session(root, &request.session_id)?;
+            let state: StageState = read(&dir.join("stage.json"))?;
+            let expected = submitted(&state);
+            if state.request.target != request.target
+                || request.stage_key != *state.request.stage.key()
+                || request.stage_key != *state.receipt.key()
+                || request.stage_key.as_str() != request.session_id.as_str()
+                || state.receipt.protocol_version() != EXECUTOR_PROTOCOL_VERSION
+                || state.receipt.identity() != &request.assignment
+                || state.receipt.staged_digest() != state.request.stage.manifest().digest()
+                || &request.assignment != expected.assignment()
+                || &request.session_id != expected.session_id()
+                || &request.workspace_id != expected.workspace_id()
+                || &request.launch_key != expected.launch_key()
+            {
+                bail!("confirmed stage cleanup refuses mismatched assignment");
+            }
+            discard_unlaunched_stage(
+                &dir,
+                DiscardStageReceipt {
+                    protocol_version: EXECUTOR_PROTOCOL_VERSION,
+                    stage_key: request.stage_key,
+                    identity: request.assignment,
+                    workspace_removed: true,
+                },
+            )
         }
         Request::Launch(request) => {
             let dir = session(root, request.submitted.session_id())?;
@@ -519,9 +538,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
         }
         Request::Collect(request) => {
             let dir = checked_identity(root, &request.identity)?;
-            if matches!(
+            if !matches!(
                 status(&dir, &request.identity)?,
-                ExecutionStatus::Running(_)
+                ExecutionStatus::Exited { .. } | ExecutionStatus::Signaled { .. }
             ) {
                 bail!("collection requires terminal custody");
             }
@@ -574,14 +593,13 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             let patch = CollectedBlob::checksummed(patch, request.read_limits.patch_max_bytes())?;
             let mut outputs = Vec::new();
             for output in request.policy.declared_outputs() {
-                let path = safe_output(&files, output.path())?;
+                let Some(bytes) = read_declared_output(&files, output)? else {
+                    continue;
+                };
                 outputs.push(CollectedOutputEnvelope::from_wire(
                     output.path().to_string(),
                     output.media_type().into(),
-                    CollectedBlob::checksummed(
-                        read_bytes(&path, output.max_bytes())?,
-                        output.max_bytes(),
-                    )?,
+                    CollectedBlob::checksummed(bytes, output.max_bytes())?,
                 )?);
             }
             let digest = CollectionReceipt::canonical_manifest_digest(
@@ -593,7 +611,7 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 &paths,
                 &outputs,
             );
-            let receipt = CollectionReceipt::from_wire_bounded(
+            let mut receipt = CollectionReceipt::from_wire_bounded(
                 EXECUTOR_PROTOCOL_VERSION,
                 request.key,
                 request.identity.clone(),
@@ -604,7 +622,9 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
                 digest,
                 &request.read_limits,
             )?;
-            super::super::ssh::restore_collection_receipt(&request.identity, receipt.clone())?;
+            if super::super::ssh::collection_is_outside_scope(&request.identity, receipt.clone())? {
+                receipt = CollectionReceipt::outside_scope_rejection(request.identity)?;
+            }
             atomic(&path, &receipt)?;
             Ok(Reply::Collect(receipt))
         }
@@ -614,12 +634,21 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             if request.workspace_id != *request.identity.workspace_id()
                 || request.key != expected
                 || !dir.join("collection.json").exists()
-                || matches!(
+                || !matches!(
                     status(&dir, &request.identity)?,
-                    ExecutionStatus::Running(_)
+                    ExecutionStatus::Exited { .. } | ExecutionStatus::Signaled { .. }
                 )
             {
                 bail!("cleanup authority or terminal collection missing");
+            }
+            let collection: CollectionReceipt = read(&dir.join("collection.json"))?;
+            if collection.rejection.is_some() {
+                super::super::ssh::validate_terminal_collection_rejection(
+                    &request.identity,
+                    &collection,
+                )?;
+            } else {
+                super::super::ssh::validate_receipt_for_identity(&request.identity, &collection)?;
             }
             let receipt = CleanupReceipt::from_wire(
                 EXECUTOR_PROTOCOL_VERSION,
@@ -635,6 +664,16 @@ fn dispatch(root: &Path, request: Request) -> Result<Reply> {
             Ok(Reply::Cleanup(receipt))
         }
     }
+}
+
+fn discard_unlaunched_stage(dir: &Path, receipt: DiscardStageReceipt) -> Result<Reply> {
+    if entry_exists(&dir.join("launch-intent.json"))? {
+        bail!("stage cleanup refuses possibly launched assignment");
+    }
+    // Keep the tombstone across a lost reply. Launch checks it under the same lock.
+    atomic(&dir.join("discard-stage.json"), &receipt)?;
+    remove_assignment_files(dir)?;
+    Ok(Reply::DiscardStage(receipt))
 }
 
 fn submitted(state: &StageState) -> SubmittedLaunchIdentity {
@@ -689,9 +728,10 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
     let mut pending = vec![root.to_path_buf()];
     let mut count = 0usize;
     let mut total = 0u64;
+    let max_entries = 2 * super::repository::MAX_REPOSITORY_ENTRIES + 1;
     while let Some(path) = pending.pop() {
         count += 1;
-        if count > 4096 {
+        if count > max_entries {
             bail!("candidate tree exceeds entry limit");
         }
         if path
@@ -703,7 +743,7 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
         let metadata = fs::symlink_metadata(&path)?;
         if metadata.is_dir() {
             for entry in fs::read_dir(path)? {
-                if pending.len() + count >= 4096 {
+                if pending.len() + count >= max_entries {
                     bail!("candidate tree exceeds entry limit");
                 }
                 pending.push(entry?.path());
@@ -712,7 +752,9 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
             total = total
                 .checked_add(metadata.len())
                 .context("candidate size overflow")?;
-            if metadata.len() > 8 * 1024 * 1024 || total > 32 * 1024 * 1024 {
+            if metadata.len() > 8 * 1024 * 1024
+                || total > super::repository::MAX_REPOSITORY_BYTES as u64
+            {
                 bail!("candidate tree exceeds byte limit");
             }
         } else {
@@ -722,12 +764,33 @@ fn bound_candidate_tree(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn safe_output(root: &Path, logical: &LogicalPath) -> Result<PathBuf> {
-    let path = root.join(logical.as_str());
-    if fs::canonicalize(&path)? != path {
-        bail!("candidate output traverses a symlink");
+fn read_declared_output(root: &Path, output: &DeclaredOutput) -> Result<Option<Vec<u8>>> {
+    if output.path().as_str() == EVENTS_OUTPUT && entry_exists(&root.join(RUNNER_EVENTS))? {
+        // Older runners wrote stdout under output/. New runners retain it
+        // outside the sandbox's writable roots, including an explicit null
+        // when the capture was truncated.
+        let read_limit = output.max_bytes() * 4 + 4;
+        let state =
+            BoundedRegularReader::read_tree_no_follow(root.join(RUNNER_EVENTS), read_limit)?;
+        return Ok(serde_json::from_slice(&state)?);
     }
-    Ok(path)
+    let mut components = Path::new(output.path().as_str()).components().peekable();
+    let mut path = root.to_path_buf();
+    while let Some(component) = components.next() {
+        path.push(component.as_os_str());
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if components.peek().is_some() && !metadata.is_dir() => {
+                bail!("candidate output ancestor must be a directory without links");
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(BoundedRegularReader::read_tree_no_follow(
+        path,
+        output.max_bytes(),
+    )?))
 }
 
 fn process_token(pid: u32) -> Result<Option<StartToken>> {
@@ -841,8 +904,12 @@ fn runner(dir: &Path) -> Result<()> {
     };
     let profile = StrictOfflineWorkspaceProfile::read_write(files.join("workspace"))
         .with_visible_read_only_root(files.join(".git"))
-        .with_visible_read_only_root(files.join("input"))
-        .with_writable_artifact_root(files.join("output"));
+        .with_visible_read_only_root(files.join("input"));
+    let profile = if entry_exists(&files.join("output"))? {
+        profile.with_writable_artifact_root(files.join("output"))
+    } else {
+        profile
+    };
     let profile = if program.is_absolute() {
         profile.with_visible_read_only_file(&program)
     } else {
@@ -861,8 +928,8 @@ fn runner(dir: &Path) -> Result<()> {
             ("LANG".into(), "C.UTF-8".into()),
         ]),
     ))
-    .with_stdin(StdinMode::Bytes(read_bytes(
-        &safe_output(&files, &request.stdin)?,
+    .with_stdin(StdinMode::Bytes(BoundedRegularReader::read_tree_no_follow(
+        files.join(request.stdin.as_str()),
         8 * 1024 * 1024,
     )?))
     .with_timeout(Some(Duration::from_millis(request.deadline.get())))
@@ -896,23 +963,19 @@ fn runner(dir: &Path) -> Result<()> {
     if !output.process_tree.is_verified_empty() || !output.side_effects.is_verified() {
         bail!("native runner could not prove terminal containment");
     }
-    if let Some(entry) = state
+    if let Some(limit) = state
         .request
         .stage
         .manifest
         .entries()
         .iter()
-        .find(|e| e.path().as_str() == "output/events")
+        .find(|e| e.path().as_str() == EVENTS_OUTPUT)
+        .and_then(ManifestEntry::output_max_bytes)
     {
-        let path = files.join(entry.path().as_str());
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        file.write_all(output.stdout.as_bytes())?;
-        file.sync_all()?;
+        let bytes = output.stdout.as_bytes();
+        let capture =
+            (!output.stdout.is_truncated() && bytes.len() as u64 <= limit).then_some(bytes);
+        atomic(&files.join(RUNNER_EVENTS), &capture)?;
     }
     let exit = output.status.context("native runner omitted exit status")?;
     let outcome = match exit.code() {
@@ -932,6 +995,38 @@ mod bound_tests {
         Ok(tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()?)
+    }
+
+    #[test]
+    fn declared_output_reads_only_bounded_regular_single_link_paths() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = private_tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let output = DeclaredOutput::new(
+            LogicalPath::new("output/journals/worker")?,
+            "application/octet-stream",
+            16,
+        )?;
+        create_dir(&root.join("output"))?;
+        assert_eq!(read_declared_output(&root, &output)?, None);
+        create_dir(&root.join("other"))?;
+        fs::write(root.join("other/worker"), b"outside")?;
+        symlink(root.join("other"), root.join("output/journals"))?;
+        assert!(read_declared_output(&root, &output).is_err());
+        fs::remove_file(root.join("output/journals"))?;
+        create_dir(&root.join("output/journals"))?;
+        let path = root.join(output.path().as_str());
+        symlink(root.join("missing"), &path)?;
+        assert!(read_declared_output(&root, &output).is_err());
+        fs::remove_file(&path)?;
+        fs::hard_link(root.join("other/worker"), &path)?;
+        assert!(read_declared_output(&root, &output).is_err());
+        fs::remove_file(&path)?;
+        fs::write(&path, [b'x'; 17])?;
+        assert!(read_declared_output(&root, &output).is_err());
+        fs::write(&path, [0xff, 0])?;
+        assert_eq!(read_declared_output(&root, &output)?, Some(vec![0xff, 0]));
+        Ok(())
     }
 
     fn stage_fixture(root: &Path, bundle: Vec<u8>) -> Result<StageTransportRequest> {
@@ -1223,10 +1318,26 @@ mod bound_tests {
         let request = stage_fixture(&root, source_bundle()?)?;
         dispatch(&root, Request::Stage(request.clone()))?;
         let dir = root.join(request.stage.key().as_str());
+        let state: StageState = read(&dir.join("stage.json"))?;
+        let staged = submitted(&state);
+        let discard = ConfirmedStageDiscardRequest {
+            target: request.target.clone(),
+            stage_key: request.stage.key().clone(),
+            assignment: staged.assignment().clone(),
+            session_id: staged.session_id().clone(),
+            workspace_id: staged.workspace_id().clone(),
+            launch_key: staged.launch_key().clone(),
+        };
+        let mismatched = ConfirmedStageDiscardRequest {
+            stage_key: IdempotencyKey::new(Digest::for_bytes(b"different-stage").as_str())?,
+            ..discard.clone()
+        };
+        assert!(dispatch(&root, Request::DiscardConfirmedStage(mismatched)).is_err());
         // A durable launch intent without a reply is uncertain custody, even
         // with no PID/terminal receipt. Never remove this workspace.
         fs::write(dir.join("launch-intent.json"), b"unresolved launch")?;
         assert!(dispatch(&root, Request::DiscardStage(request)).is_err());
+        assert!(dispatch(&root, Request::DiscardConfirmedStage(discard)).is_err());
         assert_eq!(fs::read(dir.join("files/workspace/a.txt"))?, b"pinned\n");
         Ok(())
     }

@@ -59,6 +59,8 @@ pub enum ExecutorError {
     ChangedPathOutsideScope(String),
     #[error("remote collection was rejected: {reason}")]
     CollectionRejected { reason: String },
+    #[error("remote terminal collection rejected a change outside assignment scope")]
+    TerminalCollectionRejected(Box<CollectionReceipt>),
 }
 
 pub type ExecutorResult<T> = Result<T, ExecutorError>;
@@ -549,6 +551,7 @@ impl TypedArgv {
 pub enum ManifestPurpose {
     Prompt,
     Schema,
+    ReadOnlyInput,
     WorkspaceInput,
     FinalMessageOutput,
     JsonLogOutput,
@@ -560,6 +563,7 @@ impl ManifestPurpose {
         match self {
             Self::Prompt => b"prompt",
             Self::Schema => b"schema",
+            Self::ReadOnlyInput => b"read-only-input",
             Self::WorkspaceInput => b"workspace-input",
             Self::FinalMessageOutput => b"final-message-output",
             Self::JsonLogOutput => b"json-log-output",
@@ -568,7 +572,10 @@ impl ManifestPurpose {
     }
 
     pub fn is_input(self) -> bool {
-        matches!(self, Self::Prompt | Self::Schema | Self::WorkspaceInput)
+        matches!(
+            self,
+            Self::Prompt | Self::Schema | Self::ReadOnlyInput | Self::WorkspaceInput
+        )
     }
 
     pub fn is_output(self) -> bool {
@@ -616,7 +623,7 @@ impl ManifestEntry {
         if !purpose.is_input() {
             return Err(invalid(
                 "manifest input purpose",
-                "must be prompt, schema, or workspace input",
+                "must be prompt, schema, read-only or workspace input",
             ));
         }
         if bytes.len() > MAX_INPUT_FILE_BYTES {
@@ -940,6 +947,17 @@ impl StageRequest {
 pub struct StageTransportRequest {
     pub target: SshTargetConfig,
     pub stage: StageRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedStageDiscardRequest {
+    pub target: SshTargetConfig,
+    pub stage_key: IdempotencyKey,
+    pub assignment: AssignmentIdentity,
+    pub session_id: SessionId,
+    pub workspace_id: WorkspaceId,
+    pub launch_key: IdempotencyKey,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2352,6 +2370,14 @@ pub struct CollectionReceipt {
     pub(super) changed_paths: Vec<String>,
     pub(super) outputs: Vec<CollectedOutputEnvelope>,
     pub(super) manifest_digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rejection: Option<TerminalCollectionRejection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TerminalCollectionRejection {
+    OutsideAssignmentScope,
 }
 
 impl CollectionReceipt {
@@ -2465,7 +2491,48 @@ impl CollectionReceipt {
             changed_paths,
             outputs,
             manifest_digest,
+            rejection: None,
         })
+    }
+
+    /// A scope rejection carries the collection binding and an empty payload.
+    pub fn outside_scope_rejection(identity: ExecutionIdentity) -> ExecutorResult<Self> {
+        let authority = identity.collection_authority();
+        let mut receipt = Self {
+            protocol_version: EXECUTOR_PROTOCOL_VERSION,
+            key: authority.collection_key().clone(),
+            policy_digest: authority.policy_digest().clone(),
+            identity,
+            patch: CollectedBlob::checksummed(Vec::new(), 1)?,
+            changed_paths: Vec::new(),
+            outputs: Vec::new(),
+            manifest_digest: Digest::for_bytes(&[]),
+            rejection: Some(TerminalCollectionRejection::OutsideAssignmentScope),
+        };
+        receipt.manifest_digest = receipt.expected_manifest_digest();
+        Ok(receipt)
+    }
+
+    pub(super) fn expected_manifest_digest(&self) -> Digest {
+        let digest = Self::canonical_manifest_digest(
+            self.protocol_version,
+            &self.key,
+            &self.identity,
+            &self.policy_digest,
+            &self.patch,
+            &self.changed_paths,
+            &self.outputs,
+        );
+        match self.rejection {
+            None => digest,
+            Some(TerminalCollectionRejection::OutsideAssignmentScope) => Digest::for_bytes(
+                format!(
+                    "terminal-collection-outside-assignment-scope\n{}",
+                    digest.as_str()
+                )
+                .as_bytes(),
+            ),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

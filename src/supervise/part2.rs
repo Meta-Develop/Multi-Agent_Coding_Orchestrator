@@ -227,6 +227,93 @@ fn set_dispatch_pre_runner_fault(role: AgentRole) {
 
 impl DispatchBudgetReservation<'_> {
     fn mark_invoked_for_runtime(&mut self, launch_runtime: SupervisorRuntime) -> Result<()> {
+        self.validate_before_invocation(launch_runtime)?;
+        // A completed claim stays charged, but a refused local launch never enters Invoked.
+        self.ledger.shared_account.claim_for_provider_release(
+            self.reservation.id.get(),
+            runtime_name(launch_runtime),
+            None,
+        )?;
+        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
+        Ok(())
+    }
+
+    fn mark_invoked_for_executor(
+        &mut self,
+        launch_runtime: SupervisorRuntime,
+        metadata: &AssignmentMetadata,
+        assignment_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<()> {
+        let selection = metadata.executor(assignment_id, worker_id);
+        if selection == ExecutorSelection::Local {
+            return self.mark_invoked_for_runtime(launch_runtime);
+        }
+        self.validate_before_invocation(launch_runtime)?;
+        // Keep run-budget custody armed for reconciliation of existing SSH
+        // attempts. Shared account claims belong to the transport launch boundary.
+        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
+        Ok(())
+    }
+
+    fn claim_before_ssh_launch(
+        &self,
+        attempt: crate::peer_quota::authority::QuotaAttempt,
+        placed_runtime: Option<&str>,
+    ) -> Result<()> {
+        let DispatchBudgetReservationState::Invoked(runtime) = self.state else {
+            bail!("SSH launch has no matching dispatch budget reservation");
+        };
+        if self.ledger.dispatch_stopped() {
+            bail!("run budget stopped before SSH provider invocation");
+        }
+        let runtime = runtime_name(runtime);
+        if placed_runtime.is_some_and(|placed| placed != runtime) {
+            bail!("peer placement runtime does not match the dispatch budget runtime");
+        }
+        self.ledger
+            .shared_account
+            .reserve_and_claim_for_ssh(
+                self.reservation.id.get(),
+                runtime,
+                attempt,
+                placed_runtime.is_some(),
+            )
+            .context("shared account admission refused before SSH provider invocation")
+    }
+
+    fn with_ssh_launch_admission(
+        &self,
+        placed_runtime: Option<&str>,
+        dispatch: impl FnOnce(
+            &dyn Fn(crate::peer_quota::authority::QuotaAttempt) -> Result<()>,
+        ) -> Result<ExternalAgentRun>,
+    ) -> Result<ExternalAgentRun> {
+        // The SSH transport records a textual no-start receipt. Retain the typed
+        // fence refusal for checkpoint handling once custody confirms no launch.
+        let weekly_refusal = std::cell::Cell::new(None);
+        dispatch(
+            &|attempt| match self.claim_before_ssh_launch(attempt, placed_runtime) {
+                Err(error) if error.is::<account_quota::WeeklyReleaseRefused>() => {
+                    let message = format!("{error:#}");
+                    weekly_refusal.set(Some(error));
+                    Err(anyhow::Error::msg(message))
+                }
+                admission => admission,
+            },
+        )
+        .map_err(|error| {
+            if let Some(refusal) = weekly_refusal
+                .take()
+                .filter(|_| !remote_execution::launch_may_have_started(&error))
+            {
+                return refusal.context(format!("{error:#}"));
+            }
+            error
+        })
+    }
+
+    fn validate_before_invocation(&self, launch_runtime: SupervisorRuntime) -> Result<()> {
         if self.state != DispatchBudgetReservationState::Reserved(launch_runtime) {
             bail!("budget reservation was invoked outside its reserved runtime or state");
         }
@@ -254,12 +341,6 @@ impl DispatchBudgetReservation<'_> {
                 self.reservation.role.as_str()
             );
         }
-        let runtime = runtime_name(launch_runtime);
-        // A completed claim stays charged, but a refused launch never enters Invoked.
-        self.ledger
-            .shared_account
-            .claim_for_provider_release(self.reservation.id.get(), runtime)?;
-        self.state = DispatchBudgetReservationState::Invoked(launch_runtime);
         Ok(())
     }
 
@@ -466,9 +547,9 @@ impl DispatchBudgetReservation<'_> {
         let codex_protocol_usage_verified = commands.is_none_or(|commands| {
             use crate::external_agent::codex_app_server::TurnTerminalStatus;
             commands.turn_status == TurnTerminalStatus::Completed
-                && run.authenticated_app_server_evidence().is_some_and(|evidence| {
-                    run.codex_parent_evidence.as_ref() == Some(evidence)
-                })
+                && run
+                    .authenticated_app_server_evidence()
+                    .is_some_and(|evidence| run.codex_parent_evidence.as_ref() == Some(evidence))
         });
         let capacity_rejection_verified = launch_runtime == SupervisorRuntime::Vibe
             && identity_verified
@@ -589,7 +670,9 @@ impl DispatchBudgetReservation<'_> {
 
 impl Drop for DispatchBudgetReservation<'_> {
     fn drop(&mut self) {
-        self.ledger.shared_account.finish(self.reservation.id.get());
+        if let Err(error) = self.ledger.shared_account.finish(self.reservation.id.get()) {
+            eprintln!("shared account settlement could not be confirmed: {error}");
+        }
         let result = match self.state {
             DispatchBudgetReservationState::Reserved(_) => {
                 self.ledger.release(self.reservation.id).map(|_| ())
@@ -1323,7 +1406,8 @@ mod codex_budget_interruption_settlement_tests {
         BudgetInterruption, CommandExecutionEvidence, TurnTerminalStatus,
     };
     use crate::external_agent::{
-        CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage, CodexPermissionEvidence,
+        CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage,
+        CodexPermissionEvidence,
     };
     use crate::process_runner::{ContainmentBackend, SideEffectConfinementProfileKind};
 
@@ -1356,7 +1440,11 @@ mod codex_budget_interruption_settlement_tests {
         .unwrap();
         let reserve = |tokens| {
             ledger
-                .reserve(BudgetReservationRequest { role: AgentRole::Worker, tokens, cost_usd: None })
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens,
+                    cost_usd: None,
+                })
                 .unwrap()
                 .reservation()
                 .unwrap()
@@ -1429,7 +1517,9 @@ mod codex_budget_interruption_settlement_tests {
             server_rerouted_model: None,
             model_mismatch: false,
             turn_usage: if matches!(capture, Capture::MissingUsage) {
-                CodexParentTurnUsage::Unknown { reason: "no usage notice".into() }
+                CodexParentTurnUsage::Unknown {
+                    reason: "no usage notice".into(),
+                }
             } else {
                 CodexParentTurnUsage::Known {
                     input_tokens: 40,

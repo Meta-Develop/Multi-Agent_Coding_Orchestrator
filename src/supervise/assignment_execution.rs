@@ -3332,13 +3332,18 @@ fn prepare_child_attempt_with_purpose<'a>(
         }
     };
     let launch_runtime = assignment_launch_runtime(assignment, options, budget_policy);
-    if let Some(finding) = weekly_launch_refusal(budget_ledger, assignment.role, launch_runtime) {
-        outcome.findings.push(finding);
-        outcome.assignment_failed = true;
-        if continuation.is_some() {
-            return Err(WeeklyContinuationBlocked.into());
+    let executor = assignment_metadata.executor(&assignment.id, None);
+    // SSH checks the weekly fence for a fresh launch after journal recovery.
+    if executor == ExecutorSelection::Local {
+        if let Some(finding) = weekly_launch_refusal(budget_ledger, assignment.role, launch_runtime)
+        {
+            outcome.findings.push(finding);
+            outcome.assignment_failed = true;
+            if continuation.is_some() {
+                return Err(WeeklyContinuationBlocked.into());
+            }
+            return Ok(AssignmentExecutionDisposition::Complete);
         }
-        return Ok(AssignmentExecutionDisposition::Complete);
     }
     let launch_catalog =
         runtime_model_catalog_for_launch(runtime_model_catalog, options.runtime, launch_runtime)
@@ -3845,6 +3850,7 @@ fn prepare_child_attempt_with_purpose<'a>(
         budget_ledger,
         (assignment.role, launch_runtime),
         &command,
+        &executor,
         &context.cancellation,
     );
     let budget_reservation = match budget_admission {
@@ -4803,13 +4809,18 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
             return Err(error);
         }
     };
-    if let Err(error) = budget_reservation.mark_invoked_for_runtime(launch_runtime) {
+    if let Err(error) = budget_reservation.mark_invoked_for_executor(
+        launch_runtime,
+        assignment_metadata,
+        &assignment.id,
+        None,
+    ) {
         if refused_by_weekly_allowance(&error) {
-            if let Some(finding) =
-                weekly_launch_refusal(budget_reservation.ledger, assignment.role, launch_runtime)
-            {
-                outcome.findings.push(finding);
-            }
+            outcome.findings.extend(weekly_launch_refusal(
+                budget_reservation.ledger,
+                assignment.role,
+                launch_runtime,
+            ));
         }
         drop(messaging_server);
         drop(incoming_output_root);
@@ -4832,6 +4843,7 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
         launch_runtime,
     ) {
         (true, _) => {
+            let placed_runtime = assignment_metadata.placed_ssh_runtime(&assignment.id, None);
             if let Some(state) = release_state {
                 state.store(2, Ordering::Release);
             }
@@ -4839,19 +4851,22 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                 if requires_hosted_pre_action_review(&command) {
                     bail!("SSH dispatch requires an equivalent hosted pre-action review route");
                 }
-                assignment_executor::dispatch_assignment_external(
-                    assignment_metadata,
-                    context.repo,
-                    &options.run_id,
-                    &assignment.id,
-                    None,
-                    attempt,
-                    &assignment.assigned_paths,
-                    &command,
-                    cancellation,
-                    None,
-                    *external_runner,
-                )
+                budget_reservation.with_ssh_launch_admission(placed_runtime, |admit_launch| {
+                    assignment_executor::dispatch_assignment_external(
+                        assignment_metadata,
+                        context.repo,
+                        &options.run_id,
+                        &assignment.id,
+                        None,
+                        attempt,
+                        &assignment.assigned_paths,
+                        &command,
+                        cancellation,
+                        None,
+                        *external_runner,
+                        admit_launch,
+                    )
+                })
             }));
             match result {
                 Ok(Ok(run)) => Ok(run),
@@ -4877,8 +4892,19 @@ fn dispatch_and_capture_child_attempt_with_release_state<'a>(
                     drop(messaging_server);
                     budget_reservation.state =
                         DispatchBudgetReservationState::Reserved(launch_runtime);
+                    let weekly_release_refused = error.is::<account_quota::WeeklyReleaseRefused>();
+                    if weekly_release_refused {
+                        outcome.findings.extend(weekly_launch_refusal(
+                            budget_reservation.ledger,
+                            assignment.role,
+                            launch_runtime,
+                        ));
+                    }
                     if let Some(state) = release_state {
-                        state.store(1, Ordering::Release);
+                        state.store(
+                            if weekly_release_refused { 0 } else { 1 },
+                            Ordering::Release,
+                        );
                     }
                     Err(error)
                 }
@@ -8182,6 +8208,7 @@ fn prepare_parent_auditor<'a>(
         budget_ledger,
         (AgentRole::Auditor, launch_runtime),
         &auditor_command,
+        &ExecutorSelection::Local,
         &context.cancellation,
     )? {
         DispatchBudgetAdmission::Admitted(reservation) => reservation,
@@ -11054,6 +11081,18 @@ mod decomposition_tests {
                 bail!("terminal assignment preflight refused")
             }
         };
+        if dispatch_case == Some("ssh-cleaned") {
+            let now = crate::budget_ledger::unix_now()?;
+            budget_ledger.shared_account.record_weekly_exhaustion(
+                runtime_name(runtime),
+                crate::account_admission::WeeklyAllowanceExhausted {
+                    observed_at_secs: now,
+                    reset_at_secs: Some(now + 3_600),
+                },
+                now,
+            );
+            assert!(weekly_launch_refusal(&budget_ledger, role, runtime).is_some());
+        }
         let schema_path = dirs.schemas.join("orchestrator-review-report.schema.json");
         let worker_schema_path = dirs.schemas.join("worker-report.schema.json");
         let auditor_schema_path = dirs.schemas.join("auditor-report.schema.json");
