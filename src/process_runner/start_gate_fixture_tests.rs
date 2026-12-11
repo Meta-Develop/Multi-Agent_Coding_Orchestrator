@@ -35,9 +35,8 @@ fn paused_child() {
 
 pub(super) fn run(
     spec: &ProcessSpec,
-    start_gate: Option<&mut ProcessStartGateCallback<'_>>,
+    mut start_gate: ProcessStartGateCallbacks<'_>,
 ) -> Result<SettledProcessCapture, ProcessRunError> {
-    let prepare = start_gate.expect("paused fixture requires the production start callback");
     let root = tempfile::tempdir().expect("paused child directory");
     struct OwnedChild(Child);
     impl Drop for OwnedChild {
@@ -76,8 +75,16 @@ pub(super) fn run(
         runtime_directory: root.path(),
         cgroup_path: root.path(),
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(&context)))
-        .unwrap_or_else(|_| Err("pre-start owner callback panicked; details redacted".into()));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(prepare) = start_gate.prepare.as_mut() {
+            prepare(&context)?;
+        }
+        if let Some(validate) = start_gate.validate.as_mut() {
+            validate()?;
+        }
+        Ok(())
+    }))
+    .unwrap_or_else(|_| Err("pre-start owner callback panicked; details redacted".into()));
     let cleanup_error = child.0.kill().err().map(|error| error.to_string());
     // Empty-tree proof is scoped to this exact no-descendant fixture and is
     // accepted by the shared rollback code only after its wait confirms exit.

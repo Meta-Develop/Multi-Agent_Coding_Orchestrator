@@ -10,6 +10,7 @@ mod test_support;
 
 pub mod account_admission;
 pub(crate) mod account_authority;
+pub mod active_session_gate;
 pub mod agent;
 pub mod agent_lifecycle;
 pub mod artifacts;
