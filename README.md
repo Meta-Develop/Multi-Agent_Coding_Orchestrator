@@ -150,10 +150,10 @@ The current implementation covers a local-first command-line slice:
   `--role-category` stamps every assignment (and nested worker assignment) as
   `selection_source=operator_override`; omitting it keeps automatic selection
   derived from the plan role. Resume of an existing supervised run refuses a new
-  `--role-category`. A loadable plan sniffs `assignment.runtime` and otherwise
-  defaults to Codex; `--from-goal`, `--literal-goal`, missing, and unparsable
-  plans require explicit `--runtime`. Bare `mars <instruction>` injects
-  `--runtime codex`. Normalized planning-phase Codex
+  `--role-category`. With `--runtime` omitted, a loadable positional plan uses
+  its first assignment's runtime or defaults to Codex. A fresh explicit goal
+  run selects its runtime through account-bound intake. Bare
+  `mars <instruction>` injects `--runtime codex`. Normalized planning-phase Codex
   children receive a read-only workspace and read-only access to their own Git
   worktree metadata in both the outer systemd containment and inner Codex
   permission profile. Only their exact private final-message staging root is
@@ -3435,13 +3435,11 @@ generator, and the final-report contract denies unknown properties recursively
 through command, gate, follow-up, traceability, breaker, review-report, claim,
 and semantic-intent records.
 
-`plan` and `run` each require exactly one input source. The
-positional `TASK_FILE` keeps its existing contract: valid JSON is normalized as
-an authored supervisor plan, and other UTF-8 text is treated as a task
-specification.
-`--from-goal <FILE>` is mutually exclusive with the positional input and always
-treats the bounded UTF-8 file as a high-level goal/spec, even if its contents
-happen to be valid JSON.
+`plan <TASK_FILE>` accepts an authored JSON supervisor plan or a plain-text task
+specification. `run <SUPERVISOR_PLAN>` requires a JSON supervisor plan.
+Both commands also accept `--from-goal <FILE>` instead of a positional file.
+This option treats the bounded UTF-8 file as a high-level goal or specification,
+even if its contents are valid JSON.
 
 `run` accepts optional `--role-category`. Omitted
 keeps automatic selection derived from the plan role. When set, the CLI stamps
@@ -3907,7 +3905,7 @@ Explicit `--runtime` retains operator selection; positional plans and resumed
 runs retain plan-runtime sniffing when it is omitted. Omitting
 `--codex-bin` does not select Fake. Stay local with
 `run --literal-goal ... --runtime fake`.
-When running a task, plan, or goal file, supply the reviewed
+When running a JSON plan or a goal file, supply the reviewed
 `--machine-global-config` and `--machine-global-runtime-root-id` bindings.
 A literal goal can resolve the default machine-global binding.
 `inbox run` remains the fake-first reaction loop and

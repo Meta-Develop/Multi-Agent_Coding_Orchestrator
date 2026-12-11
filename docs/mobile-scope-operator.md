@@ -49,11 +49,17 @@ per-run events endpoint remains unchanged.
 On your already authenticated desktop, or in the official companion's existing
 terminal on the same execution host, return to the exact repository and durable
 MARS run. The selection displays the repository path **on the observer host**;
-WSL paths are not Windows paths. For the `o2` family, use MARS's read-only query:
+WSL paths are not Windows paths. For the `o2` family, check `mars --help` on
+that host. If the command list includes top-level `status`, use this read-only
+query:
 
 ```text
 mars status '<exact-run-id>' --repo '<exact-repository-path>' --json
 ```
+
+If the installed build exposes the legacy `supervise` group instead, use
+`mars supervise status` with the same operands. Earlier builds can interpret
+an unrecognized top-level command as an instruction.
 
 Replace the placeholders with your own recorded identity and quote them for the
 terminal's shell (the example uses POSIX/PowerShell single quotes; embedded quotes
