@@ -3232,8 +3232,12 @@ fn prepare_child_attempt_with_purpose<'a>(
     }
     let (incoming_name, capture_name) =
         invocation_scratch_names(*index, attempt, false, *concurrent_mode || managed_parent);
-    let incoming_path = run_dir.join(&incoming_name);
-    let capture_path = run_dir.join(&capture_name);
+    let (incoming_path, capture_path) = with_supervisor_artifacts(artifacts, |writer, _| {
+        Ok((
+            writer.supervisor_invocation_scratch_path(&incoming_name)?,
+            writer.supervisor_invocation_scratch_path(&capture_name)?,
+        ))
+    })?;
     let capacity_retry = matches!(purpose, ChildAttemptPurpose::CapacityRetry);
     let mut attempt_artifacts = child_attempt_artifacts(
         dirs,
@@ -7577,7 +7581,6 @@ fn prepare_parent_auditor<'a>(
         budget_config,
         options,
         repo,
-        run_dir,
         dirs,
         execution_runtime,
         artifacts,
@@ -7683,8 +7686,13 @@ fn prepare_parent_auditor<'a>(
     let auditor_prompt_path = dirs.assignments.join(format!("{auditor_stem}.prompt.md"));
     let (auditor_incoming_name, auditor_capture_name) =
         invocation_scratch_names(*index, *auditor_attempt, true, *concurrent_mode);
-    let auditor_incoming_path = run_dir.join(&auditor_incoming_name);
-    let auditor_capture_path = run_dir.join(&auditor_capture_name);
+    let (auditor_incoming_path, auditor_capture_path) =
+        with_supervisor_artifacts(artifacts, |writer, _| {
+            Ok((
+                writer.supervisor_invocation_scratch_path(&auditor_incoming_name)?,
+                writer.supervisor_invocation_scratch_path(&auditor_capture_name)?,
+            ))
+        })?;
     let auditor_report_path = auditor_incoming_path.join(format!("{auditor_stem}.json"));
     let auditor_log_path = auditor_capture_path.join(format!("{auditor_stem}.jsonl"));
     let auditor_artifacts = ChildAttemptArtifacts {

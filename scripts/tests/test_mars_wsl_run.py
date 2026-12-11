@@ -138,6 +138,17 @@ class LauncherTests(unittest.TestCase):
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
+    def test_bare_goals_cannot_bypass_supervisor_scope(self):
+        for arguments in (['review-readme'], ['run', 'review README'],
+                          ['--', 'review README']):
+            with self.subTest(arguments=arguments):
+                code, _, errors = self.cli(repo=r'I:\projects\example', arguments=arguments)
+                self.assertEqual(code, 1)
+                self.assertIn('supervise run --from-goal', errors[-1]['error'])
+        self.translate.assert_not_called()
+        self.parity.assert_not_called()
+        self.run.assert_not_called()
+
     def test_state_paths_refused_before_translation_or_parity(self):
         for state in ('', 'state', '~/.local/state', '$HOME/state', r'C:\state',
                       r'\\server\share\state', 'C:state', '/mnt/c/state', '/mnt/Z/state',

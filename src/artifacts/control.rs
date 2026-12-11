@@ -162,6 +162,7 @@ impl ArtifactRunWriter {
             .transpose()
     }
     fn audit_payload(&self) -> Result<BTreeSet<PathBuf>> {
+        ensure_no_private_invocation_reservations(self.control.as_ref())?;
         audit_artifact_payload(&self.run, self.control.is_some())
     }
     fn verify_evidence(&self) -> Result<()> {

@@ -146,6 +146,7 @@ Arguments after `--` retain their boundaries and use Linux paths, relative to
 the declared repository when applicable. A forwarded `--repo` must be `.` or
 that same Linux repository. Retain run/collect reports and complete the live
 acceptance checks below before declaring this Windows-to-WSL2 route qualified.
+Pass goals to the wrapper through `supervise run --from-goal` to enter this scope.
 
 A `/mnt/<drive>` repository emits a structured **DrvFs/9p Git overhead** warning.
 Follow the Option A layout in the [storage policy](#stateless-wsl2-storage-policy--5-gib):
@@ -266,8 +267,11 @@ selects authenticated repository/worktree control namespaces; a declared
 runtime `roots` entry selected by `--machine-global-runtime-root-id` remains
 inside `/run/user/<uid>`. Active runs, checkpoints, locks, claims, registration
 keys, migration records, finalization authority and effect WAL belong on
-persistent Linux storage. Transient IPC/sockets/staging belong under the trusted
-runtime directory. Do not substitute DrvFs, tmpfs, or disposable Cargo storage
+persistent Linux storage. Transient IPC, staging, and live worker execution
+journals belong under the trusted runtime directory. The coordinator copies
+validated evidence into the retained run payload and leaves a recovery marker
+if it cannot prove that invocation scratch was cleaned up. Do not substitute
+DrvFs, tmpfs, or disposable Cargo storage
 for either persistent state root.
 
 Both persistent directories must already exist with canonical, symlink-free

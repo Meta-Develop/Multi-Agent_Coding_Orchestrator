@@ -186,6 +186,15 @@ fn writable_fake_supervision_captures_a_candidate_across_mounts() -> Result<()> 
         assert!(collect_supervisor_run(&repo, run_id)?.success);
 
         let manager = WorktreeManager::new(&repo);
+        let other_lanes = SafeRoot::open_or_create(base_path.join("other-lanes"))?;
+        let wrong_manager = WorktreeManager::new(&repo).with_supervisor_root(Some(other_lanes));
+        let error = wrong_manager
+            .acquire_write_execution_lease(&assignment.id)
+            .err()
+            .context("a reused lane must stay under the currently selected root")?;
+        assert!(
+            format!("{error:#}").contains("outside the admitted external supervisor worktree root")
+        );
         let lease = manager.acquire_write_execution_lease(&assignment.id)?;
         let child = &lease.record().path;
         assert_eq!(child.parent(), Some(lanes.path()));
@@ -235,6 +244,40 @@ fn writable_fake_supervision_captures_a_candidate_across_mounts() -> Result<()> 
         assert_eq!(repository.find_commit(candidate)?.tree_id(), tree.id());
         assert_eq!(repository.head()?.peel_to_commit()?.id(), base);
         assert_eq!(fs::read(repo.join("README.md"))?, b"baseline\n");
+
+        let runtime = SafeRoot::open_or_create(base_path.join("invocations"))?;
+        let mut writer = ArtifactRunWriter::reserve(
+            &repo,
+            RunArtifactFamily::Supervise,
+            RunId::new("external-runtime-journal")?,
+            "mars-supervise",
+        )?;
+        writer.bind_supervisor_invocation_runtime(runtime.clone())?;
+        let incoming = Path::new("incoming");
+        let expected = writer.supervisor_invocation_scratch_path(incoming)?;
+        let marker = writer.run_dir().join(incoming);
+        let checkpoint = writer.resume_binding()?;
+        let scratch = writer.create_supervisor_invocation_scratch_dir(incoming)?;
+        let journals = precreate_worker_execution_journals(&assignment, &scratch)?;
+        assert_eq!(scratch.path(), expected);
+        assert_eq!(scratch.path().parent(), Some(runtime.path()));
+        assert!(!journals.is_empty());
+        assert!(journals.iter().all(|path| path.starts_with(runtime.path())));
+        assert!(!marker.exists());
+        assert!(writer.resume_binding().is_err());
+        writer.discard_scratch(&scratch)?;
+        assert!(!marker.exists());
+        assert!(!expected.exists());
+        writer.resume_binding()?;
+        let interrupted = writer.create_supervisor_invocation_scratch_dir(incoming)?;
+        drop(interrupted);
+        drop(writer);
+        assert!(!marker.exists());
+        assert!(expected.exists());
+        let error = ArtifactRunWriter::reopen_unfinalized(&repo, &checkpoint)
+            .err()
+            .context("an unresolved private invocation must deny reopening")?;
+        assert!(format!("{error:#}").contains("unresolved private supervisor invocation scratch"));
         Ok(())
     })
 }

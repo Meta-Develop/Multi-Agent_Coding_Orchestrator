@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{hash_map::RandomState, BTreeMap, BTreeSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     hash::{BuildHasher, Hash, Hasher},
     io::Write,
@@ -552,6 +552,7 @@ pub struct ArtifactRunWriter {
     total_bytes: u64,
     run_lock: BoundArtifactLock,
     control: Option<ArtifactControl>,
+    invocation_runtime: Option<SafeRoot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,10 +561,32 @@ enum ArtifactScratchKind {
     SupervisorInvocation,
 }
 
+const INVOCATION_RECOVERY_PREFIX: &str = "private-invocation-";
+
+fn invocation_recovery_name(name: &Path) -> String {
+    format!("{INVOCATION_RECOVERY_PREFIX}{}", name.display())
+}
+
+fn ensure_no_private_invocation_reservations(control: Option<&ArtifactControl>) -> Result<()> {
+    if let Some(control) = control {
+        let names = control
+            .run
+            .direct_child_names_bounded(MAX_ARTIFACT_SCRATCH_DIRECTORIES + 16)?;
+        if names.iter().any(|name| {
+            name.to_string_lossy()
+                .starts_with(INVOCATION_RECOVERY_PREFIX)
+        }) {
+            bail!("unresolved private supervisor invocation scratch requires recovery");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ArtifactScratchReservation {
     identity: FileIdentity,
     kind: ArtifactScratchKind,
+    recovery_marker: Option<FileIdentity>,
 }
 
 /// Authenticated-journal payload required to reopen one unfinalized artifact run.
@@ -838,6 +861,7 @@ impl ArtifactRunWriter {
                 total_bytes: 0,
                 run_lock,
                 control,
+                invocation_runtime: None,
             })
         })();
         finish_with_artifact_lock_verification(result, root_lock.verify(family_lock_root))
@@ -916,6 +940,7 @@ impl ArtifactRunWriter {
             let lock_root = control.as_ref().map_or(&run, |control| &control.run);
             verify_artifact_run_coordinate(&repository, binding.family, &run_id, &run_root)?;
             verify_writer_evidence_at(&binding.writer_evidence, &run_root, &run, lock_root)?;
+            ensure_no_private_invocation_reservations(control.as_ref())?;
             if finalization_marker_name(lock_root)?.is_some() {
                 bail!("artifact resume run is already finalized");
             }
@@ -972,6 +997,7 @@ impl ArtifactRunWriter {
                 total_bytes,
                 run_lock,
                 control,
+                invocation_runtime: None,
             };
             for recovery in recoverable_files {
                 let relative = validate_artifact_relative_path(recovery.relative)?;
@@ -1002,6 +1028,42 @@ impl ArtifactRunWriter {
 
     pub fn run_dir(&self) -> &Path {
         self.run.path()
+    }
+
+    pub(crate) fn bind_supervisor_invocation_runtime(&mut self, root: SafeRoot) -> Result<()> {
+        self.verify_lock()?;
+        if self.family != RunArtifactFamily::Supervise
+            || self.control.is_none()
+            || !self.outstanding_scratches.is_empty()
+            || self.invocation_runtime.is_some()
+        {
+            bail!("private invocation runtime requires a fresh external supervisor writer");
+        }
+        crate::repository_state::verify_supervisor_worktree_mount(&root)?;
+        if self.run.path().starts_with(root.path()) || root.path().starts_with(self.run.path()) {
+            bail!("private invocation runtime overlaps the retained run payload");
+        }
+        self.invocation_runtime = Some(root);
+        self.verify_lock()
+    }
+
+    pub(crate) fn supervisor_invocation_scratch_path(&self, name: &Path) -> Result<PathBuf> {
+        let name = validate_artifact_scratch_name(name)?;
+        let (parent, filename) =
+            self.scratch_parent(&name, ArtifactScratchKind::SupervisorInvocation);
+        parent.direct_child(filename)
+    }
+
+    fn scratch_parent(&self, name: &Path, kind: ArtifactScratchKind) -> (&SafeRoot, OsString) {
+        if let (ArtifactScratchKind::SupervisorInvocation, Some(runtime)) =
+            (kind, &self.invocation_runtime)
+        {
+            let digest = sha256_hex(
+                format!("{}/{}", self.writer_evidence.reservation_id, name.display()).as_bytes(),
+            );
+            return (runtime, format!("mars-invocation-{digest}").into());
+        }
+        (&self.run, name.as_os_str().to_owned())
     }
 
     pub(crate) fn read_optional_authenticated(
@@ -1123,14 +1185,39 @@ impl ArtifactRunWriter {
                 );
             }
 
-            let reservation = self.run.reserve_direct_child_directory(name.as_os_str())?;
-            reservation.verify(&self.run)?;
+            let (parent, filename) = self.scratch_parent(&name, kind);
+            // A recovery marker under the private run lock survives loss of
+            // the transient runtime. The Windows payload cannot clear it.
+            let marker = if parent.path() != self.run.path() {
+                crate::repository_state::verify_supervisor_worktree_mount(parent)?;
+                let control = self
+                    .control
+                    .as_ref()
+                    .context("missing private invocation control")?;
+                let marker = control
+                    .run
+                    .reserve_direct_child_directory(invocation_recovery_name(&name))?;
+                marker.verify(&control.run)?;
+                control.run.sync_directory_fenced()?;
+                Some(marker)
+            } else {
+                None
+            };
+            let reservation = parent.reserve_direct_child_directory(&filename)?;
+            reservation.verify(parent)?;
+            if marker.is_some() {
+                let mount = parent.linux_mount_id()?;
+                if parent.direct_child_linux_mount_id(&filename)? != Some(mount) {
+                    bail!("invocation scratch crossed its declared Linux runtime mount");
+                }
+            }
             let identity = reservation.identity().clone();
             self.outstanding_scratches.insert(
                 name.clone(),
                 ArtifactScratchReservation {
                     identity: identity.clone(),
                     kind,
+                    recovery_marker: marker.map(|entry| entry.identity().clone()),
                 },
             );
             Ok(ArtifactScratchDirectory {
@@ -1154,8 +1241,10 @@ impl ArtifactRunWriter {
         self.verify_lock()?;
         let result = (|| -> Result<()> {
             self.verify_scratch_capability(scratch)?;
-            if self.run.direct_child_exists(scratch.name.as_os_str())? {
-                scratch.reservation.verify(&self.run)?;
+            let tracked = &self.outstanding_scratches[&scratch.name];
+            let (parent, filename) = self.scratch_parent(&scratch.name, tracked.kind);
+            if parent.direct_child_exists(&filename)? {
+                scratch.reservation.verify(parent)?;
             }
             self.discard_tracked_scratch(&scratch.name, &scratch.identity)
         })();
@@ -1192,17 +1281,46 @@ impl ArtifactRunWriter {
     }
 
     fn discard_tracked_scratch(&mut self, name: &Path, identity: &FileIdentity) -> Result<()> {
-        remove_artifact_scratch_tree(&self.run, name.as_os_str(), identity).with_context(|| {
+        let tracked = self
+            .outstanding_scratches
+            .get(name)
+            .context("artifact scratch tracking disappeared before cleanup")?;
+        if &tracked.identity != identity {
+            bail!("artifact scratch tracking identity changed before cleanup");
+        }
+        let marker = tracked
+            .recovery_marker
+            .as_ref()
+            .map(|expected| -> Result<_> {
+                let control = self
+                    .control
+                    .as_ref()
+                    .context("missing private invocation control")?;
+                let marker = control
+                    .run
+                    .bind_existing_direct_child_directory(invocation_recovery_name(name))?;
+                if marker.identity() != expected {
+                    bail!("artifact scratch recovery marker changed identity");
+                }
+                Ok((&control.run, marker))
+            })
+            .transpose()?;
+        let (parent, filename) = self.scratch_parent(name, tracked.kind);
+        remove_artifact_scratch_tree(parent, &filename, identity).with_context(|| {
             format!(
                 "failed to safely discard artifact scratch directory {}",
                 name.display()
             )
         })?;
-        if self.run.direct_child_exists(name.as_os_str())? {
+        if parent.direct_child_exists(&filename)? {
             bail!(
                 "artifact scratch source name reappeared after cleanup: {}",
                 name.display()
             );
+        }
+        if let Some((control, marker)) = marker {
+            control.remove_empty_reserved_direct_child_directory(marker)?;
+            control.sync_directory_fenced()?;
         }
         let removed = self
             .outstanding_scratches
@@ -1217,7 +1335,6 @@ impl ArtifactRunWriter {
     fn verify_scratch_capability(&self, scratch: &ArtifactScratchDirectory) -> Result<()> {
         if scratch.run_identity != *self.run.identity()
             || scratch.writer_reservation_id != self.writer_evidence.reservation_id
-            || scratch.path != self.run.path().join(&scratch.name)
         {
             bail!("artifact scratch capability belongs to a different run reservation");
         }
@@ -1225,8 +1342,10 @@ impl ArtifactRunWriter {
             .outstanding_scratches
             .get(&scratch.name)
             .context("artifact scratch capability is no longer outstanding")?;
+        let (parent, filename) = self.scratch_parent(&scratch.name, tracked.kind);
         if tracked.identity != scratch.identity
             || scratch.reservation.identity() != &scratch.identity
+            || scratch.path != parent.direct_child(filename)?
         {
             bail!("artifact scratch capability identity does not match the tracked reservation");
         }

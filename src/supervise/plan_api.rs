@@ -174,7 +174,28 @@ fn validate_run_budget_pre_dispatch(
         writable,
         root.as_ref(),
     )
-    .context("repository state preflight refuses this supervisor plan")
+    .context("repository state preflight refuses this supervisor plan")?;
+    if let Some(selection) = selection
+        .as_ref()
+        .filter(|s| verified_execution && s.root().is_some())
+    {
+        let binding = options
+            .machine_global_retention
+            .as_ref()
+            .context("external supervision requires a machine-global runtime binding")?;
+        if binding.config != selection.config_path() {
+            bail!("supervisor runtime config differs from its repository-state authority");
+        }
+        let roots = crate::repository_state::inspect_supervisor_runtime_selection(
+            selection,
+            &binding.root_id,
+        )?
+        .context("external runtime selection disappeared")?;
+        if let Some(root) = root.as_ref().filter(|_| writable) {
+            roots.verify_worktree_separation(root)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn refuse_external_primary_target(

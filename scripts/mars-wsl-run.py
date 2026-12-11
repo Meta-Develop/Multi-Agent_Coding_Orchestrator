@@ -17,6 +17,17 @@ class Refusal(ValueError):
     """An unsafe input or an unverified launch prerequisite."""
 
 
+# Unknown first words go to MARS's literal goal router. The wrapper requires
+# an explicit supervisor command so that route cannot bypass scope admission.
+EXPLICIT_COMMANDS = frozenset((
+    'agent', 'agents', 'artifacts', 'autopilot', 'consult', 'coord', 'doctor',
+    'eval-harness', 'evaluation', 'help', 'inbox', 'init', 'issue', 'live', 'llm',
+    'machine-global', 'merge', 'optimizer', 'orchestrate', 'peer', 'pr',
+    'refresh-codex-models', 'repo', 'review', 'scope', 'state', 'steer',
+    'supervise', 'sync', 'worktree', '--help', '--version',
+))
+
+
 def require(condition, message):
     if not condition:
         raise Refusal(message)
@@ -164,9 +175,8 @@ def launch_command(distro, repo, mars, arguments, state_dir=None):
 
 
 def check_arguments(arguments, repo, state_dir, windows_drive):
-    require(bool(arguments) and (arguments[0] in ('--version', '--help') or
-                                bool(re.fullmatch(r'[a-z][a-z0-9-]*', arguments[0]))),
-            'Pass a MARS command after -- (for example supervise run or doctor)')
+    require(bool(arguments) and arguments[0] in EXPLICIT_COMMANDS,
+            'Pass an explicit MARS command after --. For a goal, use supervise run --from-goal FILE')
     require(all(clean_text(value, empty=True) for value in arguments),
             'Forwarded arguments contain controls or are too long')
     authority = {}

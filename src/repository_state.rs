@@ -714,6 +714,22 @@ impl RepositoryStateContext {
         }
     }
 
+    /// The read-only status sandbox needs a stable runtime coordinate during
+    /// staged checkout validation, before the final linked path is registered.
+    /// Computing this name does not grant authority to create durable state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn worktree_status_coordinate(&self) -> Result<PathBuf> {
+        let Self::External {
+            root,
+            worktree_binding,
+            ..
+        } = self
+        else {
+            bail!("the external status coordinate requires a shared repository registration");
+        };
+        Ok(root.worktrees.path().join(worktree_binding.namespace()?))
+    }
+
     pub(crate) fn common_dir(&self) -> &Path {
         match self {
             Self::LegacyRepoLocal { common, .. } => common.path(),
@@ -983,9 +999,9 @@ pub(crate) fn require_supervisor_runtime_binding(
     context: &RepositoryStateContext,
     binding: Option<&crate::machine_global::MachineGlobalRetentionBinding>,
     worktree_root: Option<&SafeRoot>,
-) -> Result<()> {
+) -> Result<Option<SafeRoot>> {
     let RepositoryStateContext::External { root, .. } = context else {
-        return Ok(());
+        return Ok(None);
     };
     let binding =
         binding.context("external supervision requires a machine-global runtime binding")?;
@@ -1000,7 +1016,15 @@ pub(crate) fn require_supervisor_runtime_binding(
     if let Some(worktree_root) = worktree_root {
         roots.verify_worktree_separation(worktree_root)?;
     }
-    context.revalidate()
+    context.revalidate()?;
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Some(roots.runtime))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
 }
 
 /// Retained, existing-only prerequisites. CLI keeps these capabilities alive

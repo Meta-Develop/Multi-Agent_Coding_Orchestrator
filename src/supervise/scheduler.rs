@@ -8059,13 +8059,15 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
     .context("repository state preflight refuses this supervisor plan")?;
     let state_context =
         crate::repository_state::establish_supervisor_state(&repository, selection.as_ref())?;
-    if execution_runtime == SupervisorExecutionRuntime::Verified {
+    let invocation_runtime = if execution_runtime == SupervisorExecutionRuntime::Verified {
         crate::repository_state::require_supervisor_runtime_binding(
             &state_context,
             options.machine_global_retention.as_ref(),
             supervisor_worktree_root.as_ref().filter(|_| writable),
-        )?;
-    }
+        )?
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     let _catalog_guard = {
         #[cfg(test)]
@@ -8129,6 +8131,9 @@ pub(super) fn run_supervisor_plan_with_runner_and_creation(
         worktree_creation,
         runtime_model_catalog,
     )?;
+    if let Some(runtime) = invocation_runtime {
+        artifact_writer.bind_supervisor_invocation_runtime(runtime)?;
+    }
     let manager = manager.with_supervisor_root(supervisor_worktree_root);
     let _routing_policy_guard = crate::selection::routing_policy::bind_routing_policy(
         plan_metadata.resolved_routing_policy.clone(),
