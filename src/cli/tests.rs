@@ -3126,6 +3126,55 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
 }
 
 #[test]
+fn plan_and_run_dry_run_require_config_with_runtime_root_id() -> Result<()> {
+    use clap::{builder::Resettable, error::ErrorKind, FromArgMatches};
+
+    // Keep the missing-config case independent of the caller's environment.
+    let parser = Cli::command().mut_subcommand("plan", |plan| {
+        plan.mut_arg("machine_global_config", |arg| arg.env(Resettable::Reset))
+            .mut_arg("machine_global_runtime_root_id", |arg| {
+                arg.env(Resettable::Reset)
+            })
+    });
+    let config = ["--machine-global-config", "/srv/config.json"];
+    let runtime = ["--machine-global-runtime-root-id", "runtime"];
+    for command in [
+        &["plan", "plan.json"][..],
+        &["run", "--dry-run", "plan.json"],
+        &["run", "plan.json", "--dry-run"],
+    ] {
+        let argv = ["mars"].into_iter().chain(command.iter().copied());
+        let error = parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(argv.clone().chain(runtime)))
+            .expect_err("plan runtime root ID requires machine-global config");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert!(error.to_string().contains("--machine-global-config"));
+
+        parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(argv.clone().chain(config)))?;
+        let matches = parser
+            .clone()
+            .try_get_matches_from(route_literal_instruction_args(
+                argv.chain(config).chain(runtime),
+            ))?;
+        let Command::Plan(args) = Cli::from_arg_matches(&matches)?.command else {
+            panic!("expected plan command");
+        };
+        assert_eq!(
+            args.machine_global_config.as_deref(),
+            Some(Path::new(config[1]))
+        );
+        assert_eq!(
+            args.machine_global_runtime_root_id.as_deref(),
+            Some(runtime[1])
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn supervise_machine_global_binding_names_each_missing_flag() {
     let both = resolve_supervise_machine_global_binding(false, None, None)
         .expect_err("explicit run requires both flags");

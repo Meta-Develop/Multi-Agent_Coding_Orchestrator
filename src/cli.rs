@@ -3404,7 +3404,11 @@ struct PlanSuperviseArgs {
     #[arg(long, env = "MARS_MACHINE_GLOBAL_CONFIG", value_name = "FILE")]
     machine_global_config: Option<PathBuf>,
     /// Check the selected invocation runtime root. Omit to check all configured roots.
-    #[arg(long, env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID")]
+    #[arg(
+        long,
+        env = "MARS_MACHINE_GLOBAL_RUNTIME_ROOT_ID",
+        requires = "machine_global_config"
+    )]
     machine_global_runtime_root_id: Option<String>,
     /// Existing canonical directory for managed child worktrees.
     #[arg(long, value_name = "DIR")]
