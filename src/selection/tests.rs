@@ -3927,8 +3927,35 @@ fn skip_following_rust_item(source: &str) -> &str {
             continue;
         }
         match c {
-            b'"' | b'\'' => {
+            b'/' if bytes[i..].starts_with(b"//") => {
+                i = source[i..].find('\n').map_or(bytes.len(), |end| i + end);
+            }
+            b'/' if bytes[i..].starts_with(b"/*") => {
+                i += 2;
+                let mut comment_depth = 1;
+                while i < bytes.len() && comment_depth > 0 {
+                    if bytes[i..].starts_with(b"/*") {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if bytes[i..].starts_with(b"*/") {
+                        comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
                 in_string = Some(c);
+                i += 1;
+            }
+            b'\'' => {
+                // A lifetime starts with an apostrophe but has no closing quote.
+                if source[i + 1..].chars().next().is_some_and(|ch| {
+                    ch == '\\' || bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+                }) {
+                    in_string = Some(c);
+                }
                 i += 1;
             }
             b'{' => {
@@ -3948,6 +3975,26 @@ fn skip_following_rust_item(source: &str) -> &str {
         }
     }
     &source[i..]
+}
+
+#[test]
+fn cfg_test_item_skips_comments_lifetimes_and_char_literals() {
+    let source = r#"
+#[cfg(test)]
+mod tests {
+    // This item's comment contains }
+    /* } /* nested comment */ still inside the comment's braces } */
+    fn helper<'a>(value: &'a str) -> &'a str {
+        let _chars = ['}', '\'', 'é'];
+        value
+    }
+}
+const PRODUCTION: &str = "visible";
+"#;
+    assert_eq!(
+        rust_source_excluding_cfg_test(source).trim(),
+        r#"const PRODUCTION: &str = "visible";"#
+    );
 }
 
 #[test]

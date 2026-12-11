@@ -236,6 +236,19 @@ pub(crate) fn capture() -> Result<Option<SharedAccountDispatch>, PeerQuotaError>
 }
 
 impl SharedAccountDispatch {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn has_no_account_state(&self) -> bool {
+        self.routes.is_empty()
+            && self
+                .reservations
+                .lock()
+                .is_ok_and(|claims| claims.is_empty())
+            && self
+                .weekly_exhaustions
+                .lock()
+                .is_ok_and(|observations| observations.is_empty())
+    }
+
     fn weekly_allowance(&self, runtime: &str) -> WeeklyAllowance {
         match self.routes.get(runtime) {
             Some(route) => WeeklyAllowance::SharedAccount(route.account_id()),

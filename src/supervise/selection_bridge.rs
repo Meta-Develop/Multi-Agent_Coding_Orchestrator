@@ -9181,6 +9181,7 @@ pub(super) mod tests {
         run_id: &str,
         allow_current_fallback: bool,
     ) -> Result<SupervisorAutomaticSelectionState> {
+        use crate::budget_ledger::{unix_now, CompletedPoolConsumption, WorkspaceBudgetLedger};
         use crate::optimizer::{
             ids::RuntimeSlug,
             quota_pools::{
@@ -9225,7 +9226,22 @@ pub(super) mod tests {
                 pools: vec![original, current, next],
             },
         };
+        {
+            let now = unix_now()?;
+            let mut workspace = WorkspaceBudgetLedger::open_or_create(repo)?;
+            for pool in &context.config.pools {
+                workspace.record_completed_pool_consumption(CompletedPoolConsumption {
+                    completion_id: format!("weekly-fixture-{}", pool.runtime.as_str()),
+                    pool: pool.key(),
+                    tokens: 0,
+                    requests: 0,
+                    cost_usd: Some(0.0),
+                    unix_seconds: now,
+                })?;
+            }
+        }
         ledger.attach_quota_config(repo, run_id, &context.config)?;
+        ledger.quota_consumption_ledger(&context.config, unix_now()?)?;
 
         let model = "grok-weekly-fixture";
         let advertised = AdvertisedCatalogSet {
@@ -9253,7 +9269,7 @@ pub(super) mod tests {
         let choice = decision.choice.as_ref().context("initial parent choice")?;
         assert_eq!(choice.candidate.runtime, "codex");
         let input = &mut decision.normalized_input;
-        // Model the prior A -> B choice, with B already selected under A's grant.
+        // Model the prior A -> B choice, with B already selected under the grant of A.
         input.quota_source = Some(reference(&context.config.pools[0]));
         // The synthetic alternate has the same selector evidence as the known
         // parent candidate. It still has to pass the real command launch binding.

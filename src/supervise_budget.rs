@@ -1283,6 +1283,14 @@ impl RunBudgetLedger {
         self.limits
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn has_no_quota_state(&self) -> bool {
+        self.lock_rolling().is_ok_and(|rolling| {
+            rolling
+                .is_none_or(|attached| attached.quota.is_none() && attached.quota_pools.is_empty())
+        }) && self.shared_account.has_no_account_state()
+    }
+
     #[cfg(test)]
     fn new_with_elapsed(
         limits: RunBudgetLimits,

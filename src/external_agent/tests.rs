@@ -18250,10 +18250,15 @@ mod managed_worker_live_budget {
             actual.visible_read_write_files(),
             std::slice::from_ref(&journal.path)
         );
-        assert_eq!(
-            actual,
-            original.with_visible_read_only_file(&binding.helper_path)
-        );
+        let mut expected = original.with_visible_read_only_file(&binding.helper_path);
+        if let Some(nix_store) = verified_codex_journal_nix_store().filter(|store| {
+            !controls.worker_read_only_roots.contains(store)
+                && validate_worker_read_only_roots(&spec, &controls, Some(store.as_os_str()))
+                    .is_ok_and(|roots| !roots.is_empty())
+        }) {
+            expected = expected.with_visible_read_only_root(nix_store);
+        }
+        assert_eq!(actual, expected);
         Ok(())
     }
 

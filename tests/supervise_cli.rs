@@ -1385,6 +1385,14 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
 
     // The run receipt includes parsed Worker defaults and the effective CLI ceiling.
     let mut expected_executed_plan = plan.clone();
+    // A saved plan has no live lowering receipt. Depth still uses the same
+    // unbounded plan shape, which produces a shadow decision.
+    assert_eq!(plan["depth_decision"]["mode"], "shadow");
+    assert!(expected_executed_plan
+        .as_object_mut()
+        .context("generated plan object")?
+        .remove("fanout_decision")
+        .is_some());
     for worker in expected_executed_plan["assignments"][0]["worker_assignments"]
         .as_array_mut()
         .context("generated Worker assignments")?
@@ -1448,6 +1456,7 @@ fn supervise_plan_then_run_with_cli_token_ceiling_completes_without_plan_edit() 
     let executed_plan: Value = serde_json::from_slice(&fs::read(
         repo_path.join(".mars/o2/runs/goal-plan-max-tokens/assignments/supervisor-plan.json"),
     )?)?;
+    assert_eq!(executed_plan["depth_decision"]["mode"], "shadow");
     assert_eq!(
         executed_plan["run_budget"]["role_token_reservations"],
         plan["run_budget"]["role_token_reservations"]

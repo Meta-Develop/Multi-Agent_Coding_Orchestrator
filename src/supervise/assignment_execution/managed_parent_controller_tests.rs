@@ -51,7 +51,7 @@ pub(super) fn observe_weekly_preparation_fixture(ledger: &RunBudgetLedger) -> Re
             None
         );
         // Age the coordinator snapshot for the next reserve only, after both Workers return.
-        crate::peer_quota::authority::set_next_reserve_time_for_test(now + 3_600);
+        crate::peer_quota::authority::set_next_reserve_time_for_test(now + 7_200);
         return Ok(());
     }
     if !matches!(

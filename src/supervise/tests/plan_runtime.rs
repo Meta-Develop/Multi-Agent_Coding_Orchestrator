@@ -3167,7 +3167,15 @@ fn per_coordinator_bound_refuses_a_single_worker_coordinator() {
 
     let unbounded =
         supervisor_plan_document_from_task_file(&repo, &task_file).expect("plan without the bound");
-    assert_unbounded_coordinated_baseline(&unbounded, 3);
+    assert_unbounded_coordinated_baseline(&unbounded, 2);
+    assert_eq!(
+        unbounded["fanout_decision"]["workload_prior"],
+        "bounded_workstream_prior"
+    );
+    assert_eq!(
+        unbounded["fanout_decision"]["record"]["input"]["work_units"],
+        3
+    );
     write_per_coordinator_bound_policy(&repo);
 
     let error = supervisor_plan_document_from_task_file(&repo, &task_file)

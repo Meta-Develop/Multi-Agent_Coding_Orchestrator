@@ -249,6 +249,17 @@ pub(super) fn fixture_selection_profile(
 }
 
 fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
+    let case = case.to_owned();
+    // The unoptimized nested driver can exceed the default test thread stack.
+    std::thread::Builder::new()
+        .name("driver-fixture".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || run_driver_fixture(&case, scheduler))?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run_driver_fixture(case: &str, scheduler: Option<(usize, bool)>) -> Result<()> {
     let attached_capture = matches!(
         case,
         "attached-capture-success"
@@ -543,10 +554,10 @@ fn driver_fixture_with_scheduler(case: &str, scheduler: Option<(usize, bool)>) -
         use crate::account_admission::CoordinatorAccountAdmission;
         use crate::peer_quota::authority::PeerQuotaClient;
         use crate::supervise::account_quota::{
-            bind_shared_account_routes, tests::fixture, SharedAccountRoute,
+            bind_shared_account_routes, tests::fixture_with_staleness, SharedAccountRoute,
         };
 
-        let (directory, store, source) = fixture(100);
+        let (directory, store, source) = fixture_with_staleness(100, 3_600);
         let current = SharedAccountRoute {
             runtime: "codex".into(),
             admission: source.admission.clone(),

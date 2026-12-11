@@ -9,6 +9,17 @@ pub(in crate::supervise) fn fixture(
     crate::peer_quota::authority::PeerQuotaStore,
     SharedAccountRoute,
 ) {
+    fixture_with_staleness(limit, 60)
+}
+
+pub(in crate::supervise) fn fixture_with_staleness(
+    limit: u64,
+    max_staleness_secs: u64,
+) -> (
+    tempfile::TempDir,
+    crate::peer_quota::authority::PeerQuotaStore,
+    SharedAccountRoute,
+) {
     use crate::peer_quota::{authority::*, AccountQuotaState, SharedQuotaLedger};
     use std::{os::unix::fs::PermissionsExt, time::Duration};
     let directory = tempfile::tempdir().unwrap();
@@ -25,7 +36,7 @@ pub(in crate::supervise) fn fixture(
     store
         .provision(
             SharedQuotaLedger::new(
-                60,
+                max_staleness_secs,
                 2,
                 BTreeMap::from([(
                     1,

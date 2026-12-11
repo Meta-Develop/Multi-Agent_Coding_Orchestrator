@@ -6537,7 +6537,10 @@ fn complete_selected_budget_fixture(
         || serde_json::to_vec(plan)? != serde_json::to_vec(&completed)?
         || request.admission_policy_input.entrypoint_bound != bootstrap.concurrency
         || request.quota.context.is_some()
-        || request.quota.ledger.is_some()
+        || request
+            .quota
+            .ledger
+            .is_some_and(|ledger| !ledger.has_no_quota_state())
         || history.is_some_and(|history| {
             history.provenance.projected_attempt_count != 0
                 || !history.provenance.source_digests.is_empty()
@@ -10328,6 +10331,11 @@ mod selection_policy_tests {
                     &json!({
                         "id": &worker.id, "role": AgentRole::Worker, "assigned_paths": [PATH],
                         "files_changed": [PATH], "no_further_delegation": true,
+                        "commands_run": [{
+                            "command": ["injected-worker-edit", PATH], "cwd": &command.cwd,
+                            "exit_code": 0, "status": ReviewStatus::Succeeded,
+                            "timeout_seconds": 1, "duration_ms": 1, "timed_out": false,
+                        }],
                         "validation_results": [{"name": "fixture candidate edit", "status": "succeeded"}],
                         "accepted": true, "rejected": false, "status": ReviewStatus::Succeeded,
                         "remaining_risk": "none", "next_safe_action": "review the candidate",
@@ -10336,11 +10344,13 @@ mod selection_policy_tests {
                 Some(content)
             };
             let mut run = injected_verified_run(command);
+            let journals = run.worker_journal_artifacts().to_vec();
             run.stdout = CapturedOutput::from_captured_bytes_for_test(
                 &CapturedBytes::from_bytes_for_test(
                     b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}\n".to_vec(),
                 ),
             );
+            run.replace_worker_journal_artifacts(journals);
             run.stdout.target_launch_attempted = true;
             run.retain_live_budget_invocation_for_test(command);
             // Leave native edits uncommitted for the production materializer.

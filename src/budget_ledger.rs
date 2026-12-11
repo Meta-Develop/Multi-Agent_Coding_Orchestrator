@@ -1178,7 +1178,11 @@ impl WorkspaceBudgetLedger {
             projection
                 .insert_snapshot(
                     entitlement.key(),
-                    LedgerEntry::local(usage.tokens, usage.requests, usage.observation_revision),
+                    LedgerEntry::from_workspace_usage(
+                        usage.tokens,
+                        usage.requests,
+                        usage.observation_revision,
+                    ),
                 )
                 .map_err(|error| {
                     anyhow::anyhow!("failed to project authenticated quota consumption: {error}")
@@ -2614,6 +2618,11 @@ mod tests {
         let (_temp, repo) = repository();
         let rolling = pool("rolling", ResetWindow::RollingHours { hours: 1 });
         let monthly = pool("monthly", ResetWindow::CalendarMonth);
+        let completion_id = format!(
+            "nested-driver-test-{}/session/{}/reservation/1",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
         let mut ledger = WorkspaceBudgetLedger::open_or_create(&repo).expect("create");
         ledger
             .record_completed_pool_consumption(completion(
@@ -2625,7 +2634,7 @@ mod tests {
             .expect("old rolling");
         ledger
             .record_completed_pool_consumption(completion(
-                "new/reservation/1",
+                &completion_id,
                 rolling.clone(),
                 12,
                 10_000,
@@ -2676,6 +2685,13 @@ mod tests {
         let entry = projection.entries.get(&rolling).expect("rolling entry");
         assert_eq!(entry.tokens, 12);
         assert_eq!(entry.requests, 1);
+        assert_eq!(
+            entry.observation_revision,
+            format!(
+                "sha256:{}",
+                crate::artifacts::state_auth::sha256_hex(completion_id.as_bytes())
+            )
+        );
         assert_eq!(
             entry.source,
             crate::optimizer::quota_pools::ConsumptionSource::LocalObserved
