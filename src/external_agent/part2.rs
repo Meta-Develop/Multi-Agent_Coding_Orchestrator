@@ -235,13 +235,25 @@ fn run_fixed_version_probe(
     )
     .with_stdin(StdinMode::Null)
     .with_timeout(Some(timeout));
-    // Version probes keep the runtime's private home: they yield no session evidence.
+    // Version probes keep the runtime's private home and receive access-only auth.
+    #[cfg(target_os = "linux")]
+    let process_spec = if let Some(auth) = codex_auth {
+        let bytes = codex_auth_writeback::access_only_codex_auth(&auth.bytes).map_err(|error| {
+            EnvironmentProbeFailure {
+                category: EnvironmentFailureCategory::ProbeFailed,
+                summary: error.to_string(),
+                timed_out: false,
+            }
+        })?;
+        with_codex_runtime_auth_file(process_spec, bytes, None)
+    } else {
+        process_spec
+    };
     let process_spec = with_external_runtime_context(
         process_spec,
         environment.clone(),
         side_effect_profile.clone(),
         invocation,
-        codex_auth,
         agent_lifecycle,
         None,
     );
@@ -373,7 +385,6 @@ fn with_external_runtime_context(
     environment: BTreeMap<String, String>,
     side_effect_profile: SideEffectConfinementProfile,
     invocation: ExternalAgentInvocation,
-    codex_auth: Option<&ValidatedCodexAuth>,
     agent_lifecycle: Option<&AgentLaunchMetadata>,
     staged_codex_home: Option<&Path>,
 ) -> ProcessSpec {
@@ -393,26 +404,21 @@ fn with_external_runtime_context(
         Some(home) => prepared.with_staged_codex_home(home),
         None => prepared,
     };
-    let prepared = match agent_lifecycle {
+    match agent_lifecycle {
         Some(metadata) => prepared.with_agent_lifecycle(metadata.clone()),
         None => prepared,
-    };
-    #[cfg(target_os = "linux")]
-    {
-        match (codex_auth, staged_codex_home) {
-            (Some(auth), Some(_)) => {
-                prepared.with_staged_codex_home_file("auth.json", auth.bytes.clone())
-            }
-            (Some(auth), None) => {
-                prepared.with_private_runtime_file("auth.json", auth.bytes.clone())
-            }
-            (None, _) => prepared,
-        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = codex_auth;
-        prepared
+}
+
+#[cfg(target_os = "linux")]
+fn with_codex_runtime_auth_file(
+    process_spec: ProcessSpec,
+    bytes: Vec<u8>,
+    staged_codex_home: Option<&Path>,
+) -> ProcessSpec {
+    match staged_codex_home {
+        Some(_) => process_spec.with_staged_codex_home_file("auth.json", bytes),
+        None => process_spec.with_private_runtime_file("auth.json", bytes),
     }
 }
 
@@ -1198,7 +1204,11 @@ fn prepare_codex_runtime_model_catalog_process(
             ExternalCodexProfile::read_only(&spec_parent),
         ));
         let process_spec = match &auth {
-            Some(auth) => process_spec.with_private_runtime_file("auth.json", auth.bytes.clone()),
+            Some(auth) => with_codex_runtime_auth_file(
+                process_spec,
+                codex_auth_writeback::access_only_codex_auth(&auth.bytes)?,
+                None,
+            ),
             None => process_spec,
         };
 
@@ -7911,7 +7921,6 @@ fn ensure_trusted_codex_auth_file_metadata(
     }
 }
 
-#[derive(Debug)]
 struct ValidatedCodexAuth {
     #[cfg(target_os = "linux")]
     managed_authority: Option<crate::account_authority::codex::CodexLaunchAuthority>,
@@ -7923,6 +7932,14 @@ struct ValidatedCodexAuth {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+}
+
+impl std::fmt::Debug for ValidatedCodexAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ValidatedCodexAuth")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ValidatedCodexAuth {

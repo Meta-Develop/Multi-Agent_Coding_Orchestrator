@@ -1,7 +1,7 @@
 //! Persists ChatGPT tokens that a staged Codex home rotated back to the
 //! canonical source `auth.json` (#1021). The cross-process lease protects the
-//! initial source read and holds exclusive custody through any ChatGPT launch
-//! and its write-back, including reactive refresh by the child (#1039).
+//! initial source read and holds exclusive custody through refresh-capable
+//! launches and their write-back (#1039).
 
 use std::{
     fs,
@@ -97,7 +97,7 @@ fn chatgpt_account(bytes: &[u8]) -> Option<String> {
 }
 
 /// A ChatGPT access token that expires within this margin is refreshed before a
-/// launch while no other launch of its source runs (#1039).
+/// turn under exclusive custody of the rotating credential (#1039).
 pub(super) const CODEX_AUTH_PROACTIVE_REFRESH_MARGIN: Duration =
     Duration::from_secs(3 * 24 * 60 * 60);
 const CODEX_AUTH_LEASE_FILE: &str = ".auth.json.mars-lease";
@@ -196,10 +196,60 @@ pub(super) enum CodexAuthLeaseFailure {
     RefreshUnsupported,
     #[error("refreshable Codex auth has no verified ChatGPT account identity")]
     MissingAccount,
+    #[error("Codex auth could not be prepared for access-only staging")]
+    AccessOnlyStaging,
 }
 
 pub(super) fn has_refresh_token(bytes: &[u8]) -> bool {
     refresh_token(bytes).is_some_and(|token| !token.is_empty())
+}
+
+/// The audited Codex versions deserialize this field as a required String.
+/// Keep the rest of the record, including API keys and account metadata.
+pub(super) fn access_only_codex_auth(bytes: &[u8]) -> Result<Vec<u8>> {
+    use serde_json::Value;
+
+    #[derive(serde::Deserialize)]
+    struct AuthFields {
+        #[serde(rename = "tokens")]
+        _tokens: Option<TokenFields>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TokenFields {
+        #[serde(rename = "refresh_token")]
+        _refresh_token: Option<serde::de::IgnoredAny>,
+    }
+
+    // Typed field deserialization rejects duplicate token fields before Value
+    // can collapse them and obscure which credential must be excluded.
+    serde_json::from_slice::<AuthFields>(bytes)
+        .map_err(|_| CodexAuthLeaseFailure::AccessOnlyStaging)?;
+    let mut auth: Value =
+        serde_json::from_slice(bytes).map_err(|_| CodexAuthLeaseFailure::AccessOnlyStaging)?;
+    let refresh = match auth
+        .get_mut("tokens")
+        .and_then(|tokens| tokens.get_mut("refresh_token"))
+    {
+        Some(Value::String(token)) => std::mem::take(token),
+        Some(_) => return Err(CodexAuthLeaseFailure::AccessOnlyStaging.into()),
+        None => String::new(),
+    };
+    let staged =
+        serde_json::to_string(&auth).map_err(|_| CodexAuthLeaseFailure::AccessOnlyStaging)?;
+    if staged.len() > MAX_PROMPT_BYTES {
+        return Err(CodexAuthLeaseFailure::AccessOnlyStaging.into());
+    }
+    if !refresh.is_empty() {
+        // The same serializer escapes every JSON string in the handoff. Refuse an
+        // extra copy of the rotating credential anywhere in the staged record.
+        let escaped = serde_json::to_string(&refresh)
+            .map_err(|_| CodexAuthLeaseFailure::AccessOnlyStaging)?;
+        if staged.contains(&escaped[1..escaped.len() - 1]) {
+            return Err(CodexAuthLeaseFailure::AccessOnlyStaging.into());
+        }
+    }
+    Ok(staged.into_bytes())
 }
 
 fn check_auth_admission(
@@ -490,8 +540,7 @@ impl LockedCodexAuthSource {
     }
 }
 
-/// Holds exclusive custody for ChatGPT launches. The qualified turn protocol
-/// leaves reactive refresh inside Codex and supplies no access-token-only lane.
+/// Holds exclusive custody until a verified access-only handoff or refresh settlement.
 pub(super) struct CodexAuthLease {
     source: LockedCodexAuthSource,
     pub(super) refresh_account: bool,
@@ -533,9 +582,28 @@ impl CodexAuthLease {
         }))
     }
 
+    /// Release access-only custody once the caller accepts the verified payload.
+    /// On the refresh path, arm the fence before handing off the original bytes.
+    pub(super) fn prepare_target<T>(
+        self,
+        auth: &ValidatedCodexAuth,
+        handoff: impl FnOnce(Vec<u8>) -> Result<T>,
+    ) -> Result<(T, Option<Self>)> {
+        if self.refresh_account {
+            self.arm(auth)?;
+            return Ok((handoff(auth.bytes.clone())?, Some(self)));
+        }
+        let bytes = access_only_codex_auth(&auth.bytes)?;
+        self.source.verify_auth(auth)?;
+        self.source.require_settled()?;
+        let staged = handoff(bytes)?;
+        drop(self);
+        Ok((staged, None))
+    }
+
     /// Persist the fence before the target can consume a refresh token. Drop
     /// releases only the lock. It never repairs credentials or clears the fence.
-    pub(super) fn arm(&self, auth: &ValidatedCodexAuth) -> Result<()> {
+    fn arm(&self, auth: &ValidatedCodexAuth) -> Result<()> {
         self.source.verify_auth(auth)?;
         self.source.require_settled()?;
         let token = refresh_token(&auth.bytes)
@@ -563,18 +631,14 @@ impl CodexAuthLease {
         auth: &ValidatedCodexAuth,
         staged: Result<Option<Vec<u8>>>,
         target_may_have_run: bool,
-        completed: bool,
     ) -> Result<()> {
         self.source.verify_auth(auth)?;
         if target_may_have_run {
             let staged = staged?
                 .context("codex staged auth capture or containment could not be verified")?;
-            // An unsuccessful launch may have consumed the source refresh token
-            // before recording its replacement. A proactive refresh must always
-            // settle with evidence of rotation.
-            if (self.refresh_account || !completed)
-                && refresh_token(&staged) == refresh_token(&auth.bytes)
-            {
+            // A refresh-capable target may have consumed the source token.
+            // Require evidence of rotation regardless of the turn's outcome.
+            if refresh_token(&staged) == refresh_token(&auth.bytes) {
                 return Err(CodexAuthLeaseFailure::Unsettled.into());
             }
             match write_back_rotated_codex_auth(&auth.path, &auth.bytes, &staged, || {
@@ -962,6 +1026,99 @@ mod tests {
     }
 
     #[test]
+    fn due_auth_on_a_channel_without_proactive_refresh_is_refused() -> Result<()> {
+        let _socket = CamAuthoritySocketTestGuard::install(None);
+        let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
+        let (dir, source) = trusted_source_fixture(&launch)?;
+        let staged_home = tempfile::tempdir_in(dir.path())?;
+        let cancellation = ProcessCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let locked = LockedCodexAuthSource::enter(dir.path(), deadline, &cancellation)?;
+        let auth =
+            ValidatedCodexAuth::load_from_home(dir.path())?.context("fixture auth missing")?;
+        let error = CodexAuthLease::bind(
+            locked,
+            &auth,
+            Some(staged_home.path()),
+            false,
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .context("a channel without proactive refresh must refuse a due credential")?;
+        assert!(matches!(
+            error.downcast_ref::<CodexAuthLeaseFailure>(),
+            Some(CodexAuthLeaseFailure::RefreshUnsupported)
+        ));
+        assert!(!staged_home.path().join("auth.json").exists());
+        assert_eq!(read_source(&source), launch);
+        Ok(())
+    }
+
+    #[test]
+    fn access_only_staging_preserves_api_keys_and_auth_metadata() -> Result<()> {
+        let api = br#"{"auth_mode":"apikey","OPENAI_API_KEY":"synthetic-api-key","tokens":null}"#;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&access_only_codex_auth(api)?)?,
+            serde_json::from_slice::<serde_json::Value>(api)?
+        );
+        let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjQxMDI0NDQ4MDB9");
+        let mut expected: serde_json::Value = serde_json::from_slice(&launch)?;
+        expected["tokens"]["refresh_token"] = serde_json::json!("");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&access_only_codex_auth(&launch)?)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_access_only_handoff_exposes_no_credential_and_leaves_no_fence() -> Result<()> {
+        let _socket = CamAuthoritySocketTestGuard::install(None);
+        let secret = "synthetic-rotating-credential\"with-escape";
+        let mut auth: serde_json::Value =
+            serde_json::from_slice(&jwt_auth_bytes("acct-1", "eyJleHAiOjQxMDI0NDQ4MDB9"))?;
+        auth["tokens"]["refresh_token"] = serde_json::json!(secret);
+        auth["copied_credential"] = serde_json::json!(secret);
+        let launch = serde_json::to_vec(&auth)?;
+        let (dir, source) = trusted_source_fixture(&launch)?;
+        let staged_home = tempfile::tempdir_in(dir.path())?;
+        let cancellation = ProcessCancellation::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (auth, lease) = admit_fixture(
+            dir.path(),
+            Some(staged_home.path()),
+            deadline,
+            &cancellation,
+        )?;
+        let auth = auth.context("fixture auth missing")?;
+        let lease = lease.context("fixture lease missing")?;
+        assert!(!lease.refresh_account);
+        assert!(!format!("{auth:?}").contains("synthetic-rotating-credential"));
+        let error = lease
+            .prepare_target(&auth, |bytes| {
+                write_fixture_auth(&staged_home.path().join("auth.json"), &bytes)
+            })
+            .err()
+            .context("a second copy of the credential must refuse staging")?;
+        assert!(matches!(
+            error.downcast_ref::<CodexAuthLeaseFailure>(),
+            Some(CodexAuthLeaseFailure::AccessOnlyStaging)
+        ));
+        assert!(!format!("{error:#}").contains("synthetic-rotating-credential"));
+        assert!(!staged_home.path().join("auth.json").exists());
+        assert_eq!(read_source(&source), launch);
+        assert_eq!(
+            fs::metadata(dir.path().join(CODEX_AUTH_LEASE_FILE))?.len(),
+            0
+        );
+
+        let duplicates = br#"{"tokens":{"refresh_token":"synthetic-shadowed","refresh_token":""}}"#;
+        assert!(access_only_codex_auth(duplicates).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn the_disposable_model_catalog_home_gets_no_refresh_token() -> Result<()> {
         let _socket = CamAuthoritySocketTestGuard::install(None);
         let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
@@ -985,6 +1142,16 @@ mod tests {
     const MOCK_CODEX: &str = r#"#!/bin/sh
 set -eu
 [ "$#" = 1 ] && [ "$1" = app-server ] || exit 10
+IFS= read -r auth < "$CODEX_HOME/auth.json" || [ -n "$auth" ]
+case "$auth" in
+    *'"refresh_token":"old"'*) expected_refresh=true ;;
+    *'"refresh_token":""'*)
+        expected_refresh=false
+        case "$auth" in *'"old"'*|*'"rotated"'*) exit 20 ;; esac
+        : > "$MOCK_ROOT/live-$MOCK_INDEX"
+        ;;
+    *) exit 21 ;;
+esac
 request() {
     IFS= read -r message || exit 11
     case "$message" in *\"method\":\""$1"\"*) ;; *) exit 12 ;; esac
@@ -996,6 +1163,7 @@ IFS= read -r message || exit 13
 id=2
 case "$message" in
     *'"method":"account/read"'*)
+        [ "$expected_refresh" = true ] || exit 22
         case "$message" in *'"refreshToken":true'*) ;; *) exit 14 ;; esac
         IFS= read -r auth < "$CODEX_HOME/auth.json" || [ -n "$auth" ]
         case "$auth" in *'"refresh_token":"old"'*) ;; *) exit 15 ;; esac
@@ -1013,12 +1181,18 @@ case "$message" in
 esac
 case "$message" in *'"method":"thread/start"'*) ;; *) exit 17 ;; esac
 IFS= read -r auth < "$CODEX_HOME/auth.json" || [ -n "$auth" ]
-case "$auth" in *'"refresh_token":"rotated"'*) ;; *) exit 18 ;; esac
+case "$expected_refresh:$auth" in
+    true:*'"refresh_token":"rotated"'*|false:*'"refresh_token":""'*) ;;
+    *) exit 18 ;;
+esac
 printf '{"id":%s,"result":{"thread":{"id":"thread-1"},"model":"mock","approvalPolicy":"never","approvalsReviewer":"user","activePermissionProfile":{"id":"mars_external_codex"},"cwd":"/workspace"}}\n' "$id"
 request turn/start
 printf '{"id":%s,"result":{"turn":{"id":"turn-1","status":"inProgress"}}}\n' "$((id + 1))"
 printf '%s\n' '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"inProgress"}}}'
 printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}'
+if [ "$expected_refresh" = false ]; then
+    printf '%s\n' '{"tokens":{"refresh_token":"synthetic-child-only"}}' > "$CODEX_HOME/auth.json"
+fi
 if IFS= read -r message; then exit 19; fi
 "#;
 
@@ -1040,7 +1214,7 @@ if IFS= read -r message; then exit 19; fi
     }
 
     #[test]
-    fn four_processes_share_one_forced_codex_auth_rotation() -> Result<()> {
+    fn same_source_rotates_once_and_fresh_targets_overlap() -> Result<()> {
         let expired = jwt_auth_bytes("acct-1", "eyJleHAiOjF9"); // {"exp":1}
         let (root, source) = trusted_source_fixture(&expired)?;
         let root = root.path();
@@ -1103,8 +1277,15 @@ if IFS= read -r message; then exit 19; fi
         }
         assert!(root.join("rotation").is_file());
         assert!(!root.join("reuse").exists());
+        assert_eq!(live_access_only_targets(root), REFRESH_CALLERS - 1);
         assert_eq!(read_source(&source), rotated);
         Ok(())
+    }
+
+    fn live_access_only_targets(root: &Path) -> usize {
+        (0..REFRESH_CALLERS)
+            .filter(|index| root.join(format!("live-{index}")).is_file())
+            .count()
     }
 
     #[test]
@@ -1134,7 +1315,11 @@ if IFS= read -r message; then exit 19; fi
             admit_fixture(&root, Some(staged_home.path()), deadline, &cancellation)?;
         let auth = auth.context("fixture auth missing")?;
         let lease = lease.context("fixture lease missing")?;
-        write_fixture_auth(&staged_home.path().join("auth.json"), &auth.bytes)?;
+        let refresh_account = lease.refresh_account;
+        let ((), lease) = lease.prepare_target(&auth, |bytes| {
+            write_fixture_auth(&staged_home.path().join("auth.json"), &bytes)
+        })?;
+        assert_eq!(lease.is_some(), refresh_account);
         let turn = AppServerTurn {
             cwd: "/workspace".to_string(),
             permission_profile: "mars_external_codex".to_string(),
@@ -1143,7 +1328,7 @@ if IFS= read -r message; then exit 19; fi
             model: None,
             minimum_effort: None,
             output_schema: None,
-            refresh_account: lease.refresh_account,
+            refresh_account,
         };
         let spec = ProcessSpec::direct(
             "mock Codex app-server",
@@ -1158,11 +1343,21 @@ if IFS= read -r message; then exit 19; fi
                 staged_home.path().to_string_lossy().into_owned(),
             ),
             ("MOCK_ROOT".to_string(), root.to_string_lossy().into_owned()),
+            ("MOCK_INDEX".to_string(), index.to_string()),
         ])))
         .with_containment(ContainmentPolicy::TrustedBestEffort)
         .with_timeout(Some(deadline.saturating_duration_since(Instant::now())));
-        lease.arm(&auth)?;
         let result = run_process_interactive(spec, &cancellation, |session| {
+            if !refresh_account {
+                // A fresh mock signals only after checking its own staged bytes.
+                // Every fresh target must reach this point before any can turn.
+                while live_access_only_targets(&root) < REFRESH_CALLERS - 1 {
+                    if Instant::now() >= deadline || cancellation.is_cancelled() {
+                        return Err("access-only fixture targets did not overlap".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             run_app_server_turn(
                 &mut ContainedJsonLineTransport::new(session),
                 &turn,
@@ -1177,12 +1372,9 @@ if IFS= read -r message; then exit 19; fi
             TurnTerminalStatus::Completed
         );
         assert_contained_fixture_success(&result.process);
-        lease.finish(
-            &auth,
-            capture_staged_codex_auth(staged_home.path()),
-            true,
-            true,
-        )?;
+        if let Some(lease) = lease {
+            lease.finish(&auth, capture_staged_codex_auth(staged_home.path()), true)?;
+        }
         fs::write(root.join(format!("completed-{index}")), b"completed")?;
         Ok(())
     }
@@ -1205,7 +1397,7 @@ if IFS= read -r message; then exit 19; fi
         write_fixture_auth(&occupied, b"existing fixture data")?;
         lease.arm(&auth)?;
         let rotated = auth_bytes("acct-1", "rotated");
-        assert!(lease.finish(&auth, Ok(Some(rotated)), true, true).is_err());
+        assert!(lease.finish(&auth, Ok(Some(rotated)), true).is_err());
         let error = admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation)
             .err()
             .context("a subsequent caller must be fenced after uncertain write-back")?;
@@ -1342,7 +1534,7 @@ if IFS= read -r message; then exit 19; fi
             "/nonexistent/mars-auth-test/socket",
         )));
         assert!(lease
-            .finish(&auth, Ok(Some(auth_bytes("acct-1", "rotated"))), true, true)
+            .finish(&auth, Ok(Some(auth_bytes("acct-1", "rotated"))), true)
             .is_err());
         assert_eq!(read_source(&source), launch);
         let error = admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation)

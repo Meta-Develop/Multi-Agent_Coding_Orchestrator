@@ -8476,7 +8476,7 @@ fn run_external_agent_runtime_inner(
     };
     let mut target_controls = protected_controls.clone();
     target_controls.writable_artifact_root = Some(staged_artifact_root);
-    // Both Codex paths need parent-owned auth custody through process teardown.
+    // Both Codex paths use a parent-owned home for late auth staging.
     // Consultants retain their existing --ephemeral mode.
     let stage_codex_home = spec.invocation == ExternalAgentInvocation::CodexSupervisor
         || (cfg!(target_os = "linux")
@@ -9141,6 +9141,20 @@ fn run_external_agent_runtime_inner(
         }
     } else {
         None
+    };
+    #[cfg(target_os = "linux")]
+    let side_effect_profile = match (side_effect_profile, &codex_auth, &codex_auth_lease) {
+        (Some(SideEffectConfinementProfile::ExternalCodex(profile)), Some(auth), Some(_)) => {
+            // Mask the source even when a visible workspace or extra root would expose it.
+            let source_home = auth
+                .path
+                .parent()
+                .expect("validated Codex auth file has a parent");
+            Some(SideEffectConfinementProfile::ExternalCodex(
+                profile.with_hidden_root(source_home),
+            ))
+        }
+        (profile, _, _) => profile,
     };
     // Grok reads the prompt by pathname. Prepare its helper and held effective
     // prompt before credential-profile binding and the actual sandbox preflight.
@@ -10099,7 +10113,6 @@ fn run_external_agent_runtime_inner(
                 external_environment,
                 side_effect_profile,
                 target_spec.invocation,
-                codex_auth.as_ref(),
                 agent_lifecycle.as_ref(),
                 staged_codex_home.as_deref(),
             )
@@ -10387,15 +10400,36 @@ fn run_external_agent_runtime_inner(
         }
     };
     #[cfg(target_os = "linux")]
-    if let (Some(lease), Some(auth)) = (&codex_auth_lease, &codex_auth) {
-        if let Err(error) = lease.arm(auth) {
-            record_external_error(
-                &mut report,
-                format!("failed to establish Codex credential refresh custody: {error:#}"),
-            );
-            return report;
+    let (process_spec, codex_auth_lease) = if let Some(auth) = &codex_auth {
+        use codex_auth_writeback::{access_only_codex_auth, CodexAuthLeaseFailure};
+
+        let staged_home = staged_codex_home.as_deref();
+        let handoff = match (codex_auth_lease, staged_home) {
+            (Some(lease), Some(_)) => lease.prepare_target(auth, |bytes| {
+                // The runner publishes this owner-private file before opening the start gate.
+                Ok(process_spec.with_staged_codex_home_file("auth.json", bytes))
+            }),
+            (Some(_), None) => Err(CodexAuthLeaseFailure::MissingCustody.into()),
+            (None, _) => access_only_codex_auth(&auth.bytes).map(|bytes| {
+                (
+                    with_codex_runtime_auth_file(process_spec, bytes, staged_home),
+                    None,
+                )
+            }),
+        };
+        match handoff {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                record_external_error(
+                    &mut report,
+                    format!("failed to establish Codex credential custody: {error:#}"),
+                );
+                return report;
+            }
         }
-    }
+    } else {
+        (process_spec, None)
+    };
     // The shell directories must survive every return/panic while the target may live.
     if !output_staging.shell_directories.is_empty() || output_staging.vibe.is_some() {
         output_staging.preserve_unquiescent = true;
@@ -11226,7 +11260,7 @@ fn run_external_agent_runtime_inner(
             report.publishable = false;
         }
     }
-    // The lease remains owned until target reap, protocol drain and staging cleanup finish.
+    // Refresh custody remains owned through target reap, protocol drain and staging cleanup.
     if let Some(auth) = &codex_auth {
         let auth_unchanged = auth.verify_source_unchanged().is_ok();
         if !auth_unchanged {
@@ -11242,14 +11276,8 @@ fn run_external_agent_runtime_inner(
         #[cfg(target_os = "linux")]
         if auth_unchanged {
             if let Some(lease) = codex_auth_lease {
-                let completed =
-                    report.error.is_none() && !report.timed_out && report.exit_code == Some(0);
-                if let Err(error) = lease.finish(
-                    auth,
-                    staged_codex_auth,
-                    codex_target_may_have_run,
-                    completed,
-                ) {
+                if let Err(error) = lease.finish(auth, staged_codex_auth, codex_target_may_have_run)
+                {
                     report.error = append_external_error(
                         report.error.take(),
                         Some(format!(
@@ -14528,7 +14556,6 @@ fn run_grok_environment_preflight(
         environment.clone(),
         profile.clone(),
         ExternalAgentInvocation::Grok,
-        None,
         lifecycle,
         None,
     );
