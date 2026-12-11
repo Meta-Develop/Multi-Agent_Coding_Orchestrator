@@ -247,6 +247,7 @@ struct SystemdUnit {
     name: String,
     cgroup_membership: String,
     cgroup_path: PathBuf,
+    active_session_tree: Option<Arc<OwnedTree>>,
     runtime_dir: PathBuf,
     client_runtime: PathBuf,
     isolated_root: Option<tempfile::TempDir>,
@@ -588,6 +589,7 @@ impl SystemdUnit {
             name,
             cgroup_membership,
             cgroup_path,
+            active_session_tree: None,
             runtime_dir,
             client_runtime,
             isolated_root: None,
@@ -623,6 +625,14 @@ impl SystemdUnit {
     }
 
     fn build_command(&mut self, spec: &ProcessSpec) -> std::io::Result<Command> {
+        self.build_command_with_runtime_timeout(spec, spec.timeout)
+    }
+
+    fn build_command_with_runtime_timeout(
+        &mut self,
+        spec: &ProcessSpec,
+        runtime_timeout: Option<Duration>,
+    ) -> std::io::Result<Command> {
         if let Some(profile) = spec.side_effects.external_claude() {
             profile
                 .containment_owner()
@@ -778,7 +788,7 @@ impl SystemdUnit {
                     "systemd containment runtime directory name is not valid UTF-8",
                 )
             })?;
-        let runtime_max = systemd_runtime_max(spec.timeout)?;
+        let runtime_max = systemd_runtime_max(runtime_timeout)?;
         let mut command = Command::new(&self.systemd_run);
         command
             .env_clear()
@@ -1665,6 +1675,23 @@ impl SystemdUnit {
             ));
         }
         self.owner_channel.take();
+        if let Some(tree) = &self.active_session_tree {
+            tree.kill()?;
+            let deadline = Instant::now() + SYSTEMD_OPERATION_GRACE;
+            loop {
+                match tree.populated()? {
+                    None => return Ok(()),
+                    Some(false) if !tree.still_at_path()? => return Ok(()),
+                    Some(_) if Instant::now() >= deadline => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "owned active-session cgroup did not empty and collect after termination",
+                        ));
+                    }
+                    Some(_) => wait_for_lifecycle_progress(IO_CANCEL_POLL_INTERVAL),
+                }
+            }
+        }
         if matches!(cgroup_populated(&self.cgroup_path)?, Some(true)) {
             match OpenOptions::new()
                 .write(true)
@@ -3257,6 +3284,7 @@ impl PreparedChildIo {
         })?;
         Ok(ContainedProcessSession {
             lifecycle_process: None,
+            active_session_clock: None,
             #[cfg(target_os = "linux")]
             peer_binding: None,
             #[cfg(target_os = "linux")]
@@ -3310,6 +3338,7 @@ impl ContainedProcessStartGate<'_> {
 
 pub(crate) struct ContainedProcessSession<'a> {
     lifecycle_process: Option<crate::agent_lifecycle::AgentProcessRecord>,
+    active_session_clock: Option<ActiveSessionClock>,
     #[cfg(target_os = "linux")]
     peer_binding: Option<(u32, String, PathBuf)>,
     #[cfg(target_os = "linux")]
@@ -3499,9 +3528,10 @@ impl ContainedProcessSession<'_> {
             return Ok(InteractiveProcessRead::Eof);
         }
 
-        let requested_deadline = Instant::now()
+        let requested_deadline = self
+            .active_session_now()
             .checked_add(wait)
-            .unwrap_or_else(Instant::now);
+            .unwrap_or_else(|| self.active_session_now());
         let deadline = self
             .operation_deadline
             .map_or(requested_deadline, |operation| {
@@ -3509,16 +3539,21 @@ impl ContainedProcessSession<'_> {
             });
         loop {
             self.ensure_interactive_live()?;
-            let now = Instant::now();
+            let now = self.active_session_now();
             if now >= deadline {
                 return Ok(InteractiveProcessRead::Timeout);
             }
             self.output_drainers.stderr.drain_ready(&self.label);
             let remaining = deadline.saturating_duration_since(now);
+            let read_wait = if self.active_session_clock.is_some() {
+                remaining.min(POLL_INTERVAL)
+            } else {
+                remaining
+            };
             match self
                 .output_drainers
                 .stdout
-                .receive_interactive(remaining, &self.label)?
+                .receive_interactive(read_wait, &self.label)?
             {
                 InteractivePipeRead::Chunk(chunk) => {
                     self.pending_stdout.extend_from_slice(&chunk);
@@ -3527,6 +3562,7 @@ impl ContainedProcessSession<'_> {
                         return Ok(InteractiveProcessRead::Line);
                     }
                 }
+                InteractivePipeRead::Timeout if self.active_session_clock.is_some() => continue,
                 InteractivePipeRead::Timeout => return Ok(InteractiveProcessRead::Timeout),
                 InteractivePipeRead::Eof => {
                     self.stdout_eof = true;
@@ -3615,16 +3651,33 @@ impl ContainedProcessSession<'_> {
     }
 
     fn ensure_interactive_live(&mut self) -> Result<(), String> {
+        while let Some(clock) = &self.active_session_clock {
+            if clock.failed() {
+                return self
+                    .fail_io("active-session control lost verified containment or suspension");
+            }
+            if self.cancellation.is_cancelled() || !clock.is_held() {
+                break;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
         if self.cancellation.is_cancelled() {
             return self.fail_io("contained interactive session was cancelled");
         }
         if self
             .operation_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| self.active_session_now() >= deadline)
         {
             return self.fail_io("contained interactive session reached its operation deadline");
         }
         Ok(())
+    }
+
+    fn active_session_now(&self) -> Instant {
+        let now = Instant::now();
+        self.active_session_clock
+            .as_ref()
+            .map_or(now, |clock| clock.observed_at(now))
     }
 
     fn fail_io<T>(&mut self, message: impl Into<String>) -> Result<T, String> {

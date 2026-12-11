@@ -19,10 +19,15 @@ use coding_agent_manager_lib::paths::{project_dirs, stored_accounts_path};
 #[cfg(target_os = "linux")]
 use coding_agent_manager_lib::providers::observe_selected_account;
 
+mod active_session;
 mod authored_check_admission;
 mod preclaim;
 #[cfg(all(test, target_os = "linux"))]
 mod quarantine_tests;
+use active_session::{
+    execute_with_serial_active_session_monitor, SchedulerActiveSessionGate,
+    ACTIVE_SESSION_ADMISSION_POLL, ACTIVE_SESSION_CANCELLATION_POLL,
+};
 pub(super) use preclaim::assignment_requires_file_change;
 #[cfg(test)]
 use preclaim::evaluate_preclaim_viability;
@@ -2010,6 +2015,7 @@ fn run_serial_assignment_schedule(
     cancellation: &ProcessCancellation,
     serial_semantic_warn_intents: &Mutex<Vec<(usize, SemanticIntent)>>,
 ) -> Result<()> {
+    let mut active_session = SchedulerActiveSessionGate::from_env(context.run_dir);
     let fallback_preclaim_evidence = progress
         .prepared_preclaim_decisions
         .is_none()
@@ -2051,6 +2057,12 @@ fn run_serial_assignment_schedule(
         let Some(index) = next else {
             bail!("supervisor scheduler could not select a hierarchy-ready pending assignment");
         };
+        if let Some(gate) = active_session.as_mut() {
+            if !gate.permits_dispatch(0, cancellation)? {
+                gate.wait_for_next_check(cancellation)?;
+                continue;
+            }
+        }
         let assignment = &context.plan.assignments[index];
         let preclaim = schedule_preclaim_decision(
             context,
@@ -2086,15 +2098,7 @@ fn run_serial_assignment_schedule(
                 .extend(pending.iter().copied());
             break;
         };
-        pending.remove(&index);
-        record_assignment_started_checkpoint(
-            context.artifacts,
-            assignment,
-            index,
-            context.budget_ledger,
-        )?;
-        let concurrency_guard = progress.concurrency.assignment_started();
-        let outcome = execute_supervisor_assignment(AssignmentExecutionContext {
+        let execution = AssignmentExecutionContext {
             index,
             concurrent_mode: false,
             plan: context.plan,
@@ -2132,8 +2136,23 @@ fn run_serial_assignment_schedule(
             runtime_model_catalog: context.runtime_model_catalog,
             cancellation: cancellation.child_scope(),
             external_runner: context.external_runner,
-        });
-        drop(concurrency_guard);
+        };
+        let (outcome, monitor_result) = execute_with_serial_active_session_monitor(
+            active_session.as_mut(),
+            cancellation,
+            pending.len() > 1,
+            || {
+                pending.remove(&index);
+                record_assignment_started_checkpoint(
+                    context.artifacts,
+                    assignment,
+                    index,
+                    context.budget_ledger,
+                )?;
+                let _concurrency_guard = progress.concurrency.assignment_started();
+                Ok(execute_supervisor_assignment(execution))
+            },
+        )?;
         let stored = finish_serial_assignment(
             &mut progress.indexed_outcomes[index],
             outcome,
@@ -2157,6 +2176,7 @@ fn run_serial_assignment_schedule(
         let abort = stored.requires_scheduler_abort();
         let budget_stopped = stored.budget_dispatch_stopped;
         progress.commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
+        monitor_result?;
         if abort || budget_stopped {
             progress.budget_prevented_dispatch |= budget_stopped;
             if !pending.is_empty()
@@ -2472,12 +2492,51 @@ fn concurrent_assignment_terminal_checkpoint_failure_defers_resource_release() -
     })
 }
 
+fn poll_concurrent_admission_commit(
+    context: &AssignmentSchedulerContext<'_, '_>,
+    pending_admission: &mut Option<(usize, mpsc::Receiver<()>)>,
+    wait_for: Option<usize>,
+) -> Result<()> {
+    let Some((index, receiver)) = pending_admission.as_ref() else {
+        return Ok(());
+    };
+    let assignment = &context.plan.assignments[*index];
+    let result = if wait_for == Some(*index) {
+        receiver
+            .recv()
+            .map_err(|_| mpsc::TryRecvError::Disconnected)
+    } else {
+        receiver.try_recv()
+    };
+    match result {
+        Ok(()) => {}
+        Err(mpsc::TryRecvError::Empty) => return Ok(()),
+        Err(mpsc::TryRecvError::Disconnected) => {
+            return Err(mpsc::RecvError).with_context(|| {
+                format!(
+                    "supervisor assignment '{}' ended before committing or declining budget admission",
+                    assignment.id
+                )
+            });
+        }
+    }
+    #[cfg(test)]
+    observe_budget_admission_for_test(
+        context.options.run_id.as_str(),
+        "admission_committed",
+        &assignment.id,
+    );
+    *pending_admission = None;
+    Ok(())
+}
+
 fn run_concurrent_assignment_schedule(
     context: &AssignmentSchedulerContext<'_, '_>,
     progress: &mut SchedulerProgress,
     cancellation: &ProcessCancellation,
     semantic_block_gate: &SemanticBlockGate,
 ) -> Result<()> {
+    let mut active_session = SchedulerActiveSessionGate::from_env(context.run_dir);
     // This guard stays armed through the scope's implicit joins on unwind.
     let mut post_join_cleanup =
         ConcurrentOwnerCleanupGuard::new(context.budget_ledger, context.plan, cancellation);
@@ -2499,6 +2558,7 @@ fn run_concurrent_assignment_schedule(
         let mut pending = (0..context.plan.assignments.len()).collect::<BTreeSet<_>>();
         let mut active = BTreeMap::new();
         let mut selected_unspawned = None;
+        let mut pending_admission = None;
         let mut stop_scheduling = false;
         let mut terminal_checkpoint_failed = false;
         let mut next_semantic_block_order = 0usize;
@@ -2506,11 +2566,24 @@ fn run_concurrent_assignment_schedule(
             release_concurrent_assignment(outcome, context.sync_store, context.semantic_store);
         };
 
-        let schedule_result = (|| loop {
+        let schedule_result = (|| 'schedule: loop {
             if pending.is_empty() && active.is_empty() {
                 break Ok(());
             }
-            if !stop_scheduling {
+            if let Some(gate) = active_session.as_mut() {
+                if !stop_scheduling {
+                    SchedulerActiveSessionGate::ensure_not_cancelled(cancellation)?;
+                }
+                if !active.is_empty()
+                    && !cancellation.is_cancelled()
+                    && gate.time_until_check().is_zero()
+                {
+                    gate.observe(active.len(), !stop_scheduling && !pending.is_empty())?;
+                }
+            }
+            poll_concurrent_admission_commit(context, &mut pending_admission, None)?;
+            let mut dispatch_held = false;
+            if !stop_scheduling && pending_admission.is_none() {
                 suppress_failed_schedule_descendants(context, progress, &mut pending)?;
                 progress
                     .commit_completed_selection_prefix(context.options.runtime, context.run_dir)?;
@@ -2568,6 +2641,12 @@ fn run_concurrent_assignment_schedule(
                     let assignment = &context.plan.assignments[index];
                     if active.len() >= progress.budget_degradation.effective_fan_out {
                         break;
+                    }
+                    if let Some(gate) = active_session.as_mut() {
+                        if !gate.permits_dispatch(active.len(), cancellation)? {
+                            dispatch_held = true;
+                            break;
+                        }
                     }
                     let preclaim = schedule_preclaim_decision(
                         context,
@@ -2722,18 +2801,19 @@ fn run_concurrent_assignment_schedule(
                         Ok(handle) => {
                             active.insert(index, handle);
                             selected_unspawned = None;
-                            admission_receiver.recv().with_context(|| {
-                                format!(
-                                    "supervisor assignment '{}' ended before committing or declining budget admission",
-                                    assignment.id
-                                )
-                            })?;
-                            #[cfg(test)]
-                            observe_budget_admission_for_test(
-                                context.options.run_id.as_str(),
-                                "admission_committed",
-                                &assignment.id,
-                            );
+                            pending_admission = Some((index, admission_receiver));
+                            // Wait for the existing budget handshake before
+                            // admitting another assignment. The gate may hold
+                            // the preparing assignment, so leave the enabled
+                            // event loop free to process other completions.
+                            poll_concurrent_admission_commit(
+                                context,
+                                &mut pending_admission,
+                                active_session.is_none().then_some(index),
+                            )?;
+                            if pending_admission.is_some() {
+                                break;
+                            }
                         }
                         Err(error) => {
                             #[cfg(test)]
@@ -2784,6 +2864,10 @@ fn run_concurrent_assignment_schedule(
                 if pending.is_empty() || stop_scheduling {
                     break Ok(());
                 }
+                if let Some(gate) = active_session.as_ref().filter(|_| dispatch_held) {
+                    gate.wait_for_next_check(cancellation)?;
+                    continue;
+                }
                 break Err(anyhow::anyhow!(
                     "supervisor scheduler could not select a hierarchy-ready pending assignment"
                 ));
@@ -2795,9 +2879,57 @@ fn run_concurrent_assignment_schedule(
                 "scheduler_draining",
                 "scheduler",
             );
-            let completed_index = completion_receiver
-                .recv()
-                .context("supervisor assignment completion channel closed")?;
+            let completed_index = loop {
+                let Some(gate) = active_session.as_ref() else {
+                    break completion_receiver
+                        .recv()
+                        .context("supervisor assignment completion channel closed")?;
+                };
+                if cancellation.is_cancelled() {
+                    if !stop_scheduling {
+                        continue 'schedule;
+                    }
+                    break completion_receiver
+                        .recv()
+                        .context("supervisor assignment completion channel closed")?;
+                }
+                let poll_cap = if pending_admission.is_some() {
+                    ACTIVE_SESSION_ADMISSION_POLL
+                } else {
+                    ACTIVE_SESSION_CANCELLATION_POLL
+                };
+                match completion_receiver.recv_timeout(gate.time_until_check().min(poll_cap)) {
+                    Ok(index) => break index,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if gate.time_until_check().is_zero() || cancellation.is_cancelled() {
+                            continue 'schedule;
+                        }
+                        if pending_admission.is_some() {
+                            poll_concurrent_admission_commit(
+                                context,
+                                &mut pending_admission,
+                                None,
+                            )?;
+                            if pending_admission.is_none() {
+                                continue 'schedule;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .context("supervisor assignment completion channel closed")
+                    }
+                }
+            };
+            // A completing assignment has finished its preparation. Resolve
+            // its handshake before using the outcome, including sender loss.
+            if pending_admission.is_some() {
+                poll_concurrent_admission_commit(
+                    context,
+                    &mut pending_admission,
+                    Some(completed_index),
+                )?;
+            }
             let handle = active
                 .remove(&completed_index)
                 .context("supervisor completion referenced an inactive assignment")?;

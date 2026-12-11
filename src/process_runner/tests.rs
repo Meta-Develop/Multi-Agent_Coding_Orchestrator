@@ -934,6 +934,7 @@ fn private_channel_unknown_target_never_claims_exit() {
     };
     let mut session = ContainedProcessSession {
         lifecycle_process: None,
+        active_session_clock: None,
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -996,6 +997,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     // This exercises the peer guard directly, not launched-child containment.
     let session = |peer_binding| ContainedProcessSession {
         lifecycle_process: None,
+        active_session_clock: None,
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -3881,6 +3883,7 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
         name: "mars-cursor-helper-command-fixture.service".to_string(),
         cgroup_membership: "/mars-cursor-helper-command-fixture".to_string(),
         cgroup_path: PathBuf::from("/sys/fs/cgroup/mars-cursor-helper-command-fixture"),
+        active_session_tree: None,
         runtime_dir: runtime.to_path_buf(),
         client_runtime: runtime
             .parent()
