@@ -36,7 +36,7 @@ use crate::process_runner::{
 #[cfg(target_os = "linux")]
 use crate::process_runner::{
     run_process_cancellable_with_start_gate_and_filesystem_evidence,
-    run_process_interactive_with_start_gate,
+    run_process_interactive_with_start_gate, ProcessStartGateCallbacks,
 };
 use crate::protected_path::{DeclaredPathCoordinate, ProtectedPathSpec};
 #[cfg(target_os = "linux")]
@@ -7543,6 +7543,7 @@ struct GrokVerifiedAccountSession {
 struct ClaudeVerifiedAccountSession {
     authority: crate::account_authority::ClaudeLaunchAuthority,
     deadline_unix_millis: u64,
+    wall_deadline: Instant,
     helper_registration_nonce: String,
     containment_owner: ClaudeContainmentOwnerBinding,
 }
@@ -7597,6 +7598,9 @@ fn prepare_verified_claude_account_session(
     lifecycle: &mut Option<LaunchLifecycleHandle>,
 ) -> Result<ClaudeVerifiedAccountSession> {
     let deadline_unix_millis = unix_deadline_millis(remaining)?;
+    let wall_deadline = deadline.min(active_session_deadline_from_unix_millis(
+        deadline_unix_millis,
+    ));
     let frozen = spec.claude_run_account_binding.as_ref();
     let authority = with_provider_launch_admission(spec, deadline, lifecycle, |admission| {
         crate::account_authority::claude::acquire_claude_launch_authority(
@@ -7619,9 +7623,23 @@ fn prepare_verified_claude_account_session(
     Ok(ClaudeVerifiedAccountSession {
         authority,
         deadline_unix_millis,
+        wall_deadline,
         helper_registration_nonce: private_parent_nonce()?,
         containment_owner: ClaudeContainmentOwnerBinding::new(),
     })
+}
+
+#[cfg(target_os = "linux")]
+fn active_session_deadline_from_unix_millis(deadline: u64) -> Instant {
+    // Sample the monotonic clock first so the projection cannot add sampling time to the lease.
+    let monotonic_now = Instant::now();
+    let wall_now = std::time::SystemTime::now();
+    let remaining = std::time::UNIX_EPOCH
+        .checked_add(Duration::from_millis(deadline))
+        .and_then(|deadline| deadline.duration_since(wall_now).ok());
+    remaining
+        .and_then(|remaining| monotonic_now.checked_add(remaining))
+        .unwrap_or(monotonic_now)
 }
 
 #[cfg(target_os = "linux")]
@@ -9488,6 +9506,8 @@ fn run_external_agent_runtime_inner(
             .apply_launch_environment(&mut external_environment);
     }
     #[cfg(target_os = "linux")]
+    let mut cursor_transport_deadlines = None;
+    #[cfg(target_os = "linux")]
     if let Some(session) = cursor_session.as_ref() {
         session
             .authority
@@ -9513,6 +9533,8 @@ fn run_external_agent_runtime_inner(
                     return report;
                 }
             };
+        cursor_transport_deadlines =
+            Some((active_session_deadline_from_unix_millis(deadline), deadline));
         external_environment.insert(
             "MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
             deadline.to_string(),
@@ -10214,6 +10236,18 @@ fn run_external_agent_runtime_inner(
         } else {
             process_spec
         };
+    #[cfg(target_os = "linux")]
+    let process_spec = if let Some(session) = claude_session.as_ref() {
+        process_spec
+            .with_active_session_wall_deadline(session.wall_deadline)
+            .with_active_session_unix_deadline_millis(session.deadline_unix_millis)
+    } else if let Some((wall_deadline, unix_deadline_millis)) = cursor_transport_deadlines {
+        process_spec
+            .with_active_session_wall_deadline(wall_deadline)
+            .with_active_session_unix_deadline_millis(unix_deadline_millis)
+    } else {
+        process_spec
+    };
     let mut process_spec = match runtime {
         ExternalExecutionRuntime::Verified => {
             let Some(side_effect_profile) = side_effect_profile else {
@@ -10666,18 +10700,24 @@ fn run_external_agent_runtime_inner(
         }
     } else if target_spec.uses_live_claude_managed_worker_budget() {
         #[cfg(target_os = "linux")]
-        let output = executor::launch_lifecycle::execute(
-            claude_session
-                .as_ref()
-                .map(|session| session.authority.launch.custody())
-                .as_deref_mut(),
-            cancellation,
-            || {
-                run_codex_batch_process(process_spec, cancellation, None, &target_controls)
-                    .map(|(output, _)| output)
-            },
-            |output| output,
-        );
+        let output = if let Some(session) = claude_session.as_ref() {
+            run_managed_batch_process(
+                process_spec,
+                cancellation,
+                Some(&mut session.authority.launch.custody()),
+                &target_controls,
+                || {
+                    verify_private_git_release(&target_controls)?;
+                    session.authority.verify_binding_unchanged().map_err(|_| {
+                        "managed Claude account/credential source changed before target release"
+                            .to_string()
+                    })
+                },
+            )
+        } else {
+            run_codex_batch_process(process_spec, cancellation, None, &target_controls)
+        }
+        .map(|(output, _)| output);
         #[cfg(not(target_os = "linux"))]
         let output = run_process_cancellable(process_spec, cancellation);
         match output {
@@ -10973,7 +11013,7 @@ fn run_external_agent_runtime_inner(
             };
             let mut parent = None;
             let interactive = run_cursor_managed_process(
-                process_spec,
+                process_spec.with_active_session_wall_deadline(cursor_operation_deadline),
                 cancellation,
                 CursorManagedStart {
                     workspace: &target_spec.cwd,
@@ -12085,21 +12125,24 @@ fn run_cursor_managed_process(
             run_process_interactive_with_start_gate(
                 process,
                 cancellation,
-                |gate| {
-                    verify_private_git_release(start.controls)?;
-                    *start.parent = Some(
-                        crate::runtime_adapter::cursor_managed_parent::CursorManagedParent::start(
-                            gate,
-                            start.workspace,
-                            start.assigned_paths.clone(),
-                            cancellation.clone(),
-                            start.deadline,
-                        )
-                        .map_err(|error| {
-                            format!("managed Cursor parent setup failed: {error:#}")
-                        })?,
-                    );
-                    Ok(())
+                ProcessStartGateCallbacks {
+                    prepare: Some(&mut |gate| {
+                        verify_private_git_release(start.controls)?;
+                        *start.parent = Some(
+                            crate::runtime_adapter::cursor_managed_parent::CursorManagedParent::start(
+                                gate,
+                                start.workspace,
+                                start.assigned_paths.clone(),
+                                cancellation.clone(),
+                                start.deadline,
+                            )
+                            .map_err(|error| {
+                                format!("managed Cursor parent setup failed: {error:#}")
+                            })?,
+                        );
+                        Ok(())
+                    }),
+                    validate: Some(&mut || verify_private_git_release(start.controls)),
                 },
                 |session| {
                     let mut transport = GrokAcpContainedTransport::new(session);
@@ -12127,61 +12170,87 @@ fn run_cursor_managed_process(
     result
 }
 
-// Revalidate admitted auth at the paused start gate before releasing credentials.
+#[cfg(target_os = "linux")]
+fn verify_managed_codex_release(
+    auth: Option<&ValidatedCodexAuth>,
+    controls: &ProtectedWorktreeControls,
+) -> Result<(), String> {
+    verify_private_git_release(controls)?;
+    if let Some(auth) = auth {
+        auth.verify_source_unchanged().map_err(|_| {
+            "selected Codex auth source or CAM identity changed before release".to_string()
+        })?;
+    }
+    Ok(())
+}
+
+// These adapters add selected-auth revalidation to the paused start gate.
+// Unmanaged commands retain the existing runner, stdin and protocol behavior.
 fn run_codex_batch_process(
     spec: ProcessSpec,
     cancellation: &ProcessCancellation,
     auth: Option<&ValidatedCodexAuth>,
     controls: &ProtectedWorktreeControls,
 ) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
+    #[cfg(target_os = "linux")]
+    if auth.is_some() || controls.managed_git_view.is_some() {
+        return run_managed_batch_process(
+            spec,
+            cancellation,
+            auth.and_then(|auth| auth.managed_authority.as_ref())
+                .map(|authority| authority.launch.custody())
+                .as_deref_mut(),
+            controls,
+            || verify_managed_codex_release(auth, controls),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (auth, controls);
+    let submitted = spec.clone();
+    run_process_cancellable_with_filesystem_evidence(spec, cancellation)
+        .map(|capture| capture.into_parts_for_spec(&submitted))
+}
+
+#[cfg(target_os = "linux")]
+fn run_managed_batch_process(
+    spec: ProcessSpec,
+    cancellation: &ProcessCancellation,
+    custody: Option<&mut ExternalLaunchCustody>,
+    controls: &ProtectedWorktreeControls,
+    mut validate: impl FnMut() -> Result<(), String>,
+) -> Result<(ProcessOutput, Option<ReadOnlyFilesystemEvidence>), ProcessRunError> {
     // Match the exact submission before runner stamping or consumed-proof changes.
     let submitted = spec.clone();
-    #[cfg(target_os = "linux")]
     let view_use = controls
         .managed_git_view
         .as_ref()
         .map(ManagedChildGitView::begin_use);
-    #[cfg(target_os = "linux")]
-    if auth.is_some() || controls.managed_git_view.is_some() {
-        let result = executor::launch_lifecycle::execute(
-            auth.and_then(|auth| auth.managed_authority.as_ref())
-                .map(|authority| authority.launch.custody())
-                .as_deref_mut(),
-            cancellation,
-            || {
-                run_process_cancellable_with_start_gate_and_filesystem_evidence(
-                    spec,
-                    cancellation,
-                    |_| {
-                        verify_private_git_release(controls)?;
-                        auth.map(|auth| auth.verify_source_unchanged())
-                            .transpose()
-                            .map(|_| ())
-                            .map_err(|_| {
-                                "selected Codex auth source or CAM identity changed before release"
-                                    .to_string()
-                            })
-                    },
-                )
-                .map(|capture| capture.into_parts_for_spec(&submitted))
-            },
-            |(output, _)| output,
+    let result = executor::launch_lifecycle::execute(
+        custody,
+        cancellation,
+        || {
+            run_process_cancellable_with_start_gate_and_filesystem_evidence(
+                spec,
+                cancellation,
+                ProcessStartGateCallbacks {
+                    prepare: None,
+                    validate: Some(&mut validate),
+                },
+            )
+            .map(|capture| capture.into_parts_for_spec(&submitted))
+        },
+        |(output, _)| output,
+    );
+    if let Some(usage) = view_use {
+        usage.settle(
+            result
+                .as_ref()
+                .map_or_else(private_git_error_is_quiescent, |(output, _)| {
+                    output.process_tree.is_verified_empty()
+                }),
         );
-        if let Some(usage) = view_use {
-            usage.settle(
-                result
-                    .as_ref()
-                    .map_or_else(private_git_error_is_quiescent, |(output, _)| {
-                        output.process_tree.is_verified_empty()
-                    }),
-            );
-        }
-        return result;
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (auth, controls);
-    run_process_cancellable_with_filesystem_evidence(spec, cancellation)
-        .map(|capture| capture.into_parts_for_spec(&submitted))
+    result
 }
 
 fn run_codex_interactive_process<T, F>(
@@ -12210,15 +12279,9 @@ where
                 run_process_interactive_with_start_gate(
                     spec,
                     cancellation,
-                    |_| {
-                        verify_private_git_release(controls)?;
-                        auth.map(|auth| auth.verify_source_unchanged())
-                            .transpose()
-                            .map(|_| ())
-                            .map_err(|_| {
-                                "selected Codex auth source or CAM identity changed before release"
-                                    .to_string()
-                            })
+                    ProcessStartGateCallbacks {
+                        prepare: None,
+                        validate: Some(&mut || verify_managed_codex_release(auth, controls)),
                     },
                     handler,
                 )

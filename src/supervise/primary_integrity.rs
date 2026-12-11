@@ -647,7 +647,8 @@ fn sanitized_git_output_once(
     )
     .with_environment(EnvironmentMode::ClearAndSet(environment))
     .with_stdin(StdinMode::Null)
-    .with_timeout(Some(SNAPSHOT_GIT_TIMEOUT));
+    .with_timeout(Some(SNAPSHOT_GIT_TIMEOUT))
+    .with_absolute_deadline(std::time::Instant::now() + SNAPSHOT_GIT_TIMEOUT);
     let output = run_process(match runtime {
         SupervisorExecutionRuntime::Verified => {
             // A linked worktree's .git marker points outside the workspace. The
@@ -670,6 +671,7 @@ fn sanitized_git_output_once(
                 ))
         }
         SupervisorExecutionRuntime::NonpublishableSimulation => process_spec
+            .with_active_session_low_load()
             .with_containment(crate::process_runner::ContainmentPolicy::TrustedBestEffort),
     })?;
     if output.timed_out

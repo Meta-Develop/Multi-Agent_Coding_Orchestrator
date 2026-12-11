@@ -827,7 +827,19 @@ impl PreparedProcessTree {
         }
     }
 
-    fn build_command(&mut self, spec: &ProcessSpec) -> std::io::Result<Command> {
+    fn build_command_with_active_session(&mut self, _spec: &ProcessSpec) -> io::Result<Command> {
+        #[cfg(target_os = "linux")]
+        if let PreparedContainmentBackend::Systemd(unit) = &mut self.backend {
+            // The runner excludes paused time. The independent orphan fuse remains active.
+            return unit.build_command_with_runtime_timeout(_spec, None);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "active-session gating requires verified Linux systemd cgroup v2 containment",
+        ))
+    }
+
+    fn build_command(&mut self, spec: &ProcessSpec) -> io::Result<Command> {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             PreparedContainmentBackend::Systemd(unit) => unit.build_command(spec),
@@ -859,8 +871,8 @@ impl PreparedProcessTree {
                     || spec.private_runtime_cursor_home
                     || spec.staged_codex_home.is_some()
                 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
                         "private runtime HOME requires the strict Linux systemd backend",
                     ));
                 }
@@ -977,6 +989,7 @@ impl PreparedProcessTree {
                 }
                 let side_effects = unit.side_effect_evidence();
                 Ok(AttachedProcessTree {
+                    active_session_worker: None,
                     backend: ProcessTreeBackend::Systemd(unit),
                     side_effects,
                 })
@@ -991,17 +1004,20 @@ impl PreparedProcessTree {
                     }
                 })?;
                 Ok(AttachedProcessTree {
+                    active_session_worker: None,
                     backend: ProcessTreeBackend::WindowsJob(job),
                     side_effects: self.side_effects,
                 })
             }
             #[cfg(unix)]
             PreparedContainmentBackend::UnixProcessGroup => Ok(AttachedProcessTree {
+                active_session_worker: None,
                 backend: ProcessTreeBackend::UnixProcessGroup,
                 side_effects: self.side_effects,
             }),
             #[cfg(not(any(unix, target_os = "windows")))]
             PreparedContainmentBackend::DirectChild => Ok(AttachedProcessTree {
+                active_session_worker: None,
                 backend: ProcessTreeBackend::DirectChild,
                 side_effects: self.side_effects,
             }),
@@ -1010,11 +1026,33 @@ impl PreparedProcessTree {
 }
 
 struct AttachedProcessTree {
+    active_session_worker: Option<Arc<ActiveSessionWorker>>,
     backend: ProcessTreeBackend,
     side_effects: SideEffectConfinementEvidence,
 }
 
 impl AttachedProcessTree {
+    #[cfg(target_os = "linux")]
+    fn bind_active_session_tree(
+        &mut self,
+        child: &mut Child,
+        deadline: Option<Instant>,
+        cancellation: &ProcessCancellation,
+    ) -> io::Result<()> {
+        let ProcessTreeBackend::Systemd(unit) = &mut self.backend else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let pid = unit.target_pid(child, deadline, cancellation)?;
+        let tree = Arc::new(OwnedTree::capture(
+            &unit.cgroup_path,
+            Path::new(&unit.cgroup_membership),
+            pid,
+        )?);
+        // Keep pinned rollback available even if the independent guardian cannot arm.
+        unit.active_session_tree = Some(tree.clone());
+        tree.arm_owner_death(&unit.shell)
+    }
+
     #[cfg(target_os = "linux")]
     fn start_gate_context(&self) -> Option<ContainedProcessStartGate<'_>> {
         match &self.backend {
@@ -1058,26 +1096,31 @@ impl AttachedProcessTree {
     }
 
     fn cleanup(&mut self, child: &mut Child, label: &str, context: &str) -> TreeCleanup {
-        cleanup_process_tree_backend(
+        let mut cleanup = cleanup_process_tree_backend(
             &mut self.backend,
             self.side_effects,
             child,
             false,
             label,
             context,
-        )
+        );
+        finish_active_session_cleanup(&mut self.active_session_worker, child, &mut cleanup);
+        cleanup
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn release(
         mut self,
         child: &mut Child,
         label: &str,
         command: &str,
-        operation_deadline: Option<Instant>,
+        deadlines: &mut ProcessDeadlines,
         cancellation: &ProcessCancellation,
+        _active_session: Option<&ActiveSessionAdmission>,
+        _validate_release: Option<&mut ProcessReleaseValidation<'_>>,
     ) -> Result<ProcessTree, ProcessRunError> {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = operation_deadline;
+        let _ = deadlines;
         if cancellation.is_cancelled() {
             let cleanup = self.cleanup(child, label, "containment start-gate cancellation");
             return Err(ProcessRunError::Cancelled {
@@ -1100,15 +1143,98 @@ impl AttachedProcessTree {
         match &mut self.backend {
             #[cfg(target_os = "linux")]
             ProcessTreeBackend::Systemd(unit) => {
-                if let Err(source) =
-                    unit.release_start_gate(child, operation_deadline, cancellation)
-                {
+                let mut validation_failure = None;
+                let has_release_validator = _validate_release.is_some();
+                let mut validate_release = _validate_release;
+                let mut check_authority = || {
+                    if let Some(validate) = validate_release.as_mut() {
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(validate))
+                                .unwrap_or_else(|_| {
+                                    Err("pre-start authority validation panicked; details redacted"
+                                        .to_string())
+                                });
+                        if let Err(error) = result {
+                            validation_failure = Some(error);
+                            return Err(io::Error::other("pre-start authority validation failed"));
+                        }
+                    }
+                    Ok(())
+                };
+                let released =
+                    match unit.prepare_start_gate_release(child, deadlines.setup(), cancellation) {
+                        Ok(mut gate) => {
+                            match (_active_session, self.active_session_worker.as_deref()) {
+                                (Some(ActiveSessionAdmission::Supervised(_)), None) => {
+                                    Ok(Err(io::Error::other(
+                                        "active-session worker was not registered before release",
+                                    )))
+                                }
+                                (Some(admission), worker) => admission.release(
+                                    worker,
+                                    deadlines,
+                                    cancellation,
+                                    label,
+                                    command,
+                                    || unit.revalidate_native_start_entry(),
+                                    has_release_validator.then_some(&mut check_authority),
+                                    |deadlines, clear_until| {
+                                        unit.signal_start_gate(
+                                            &mut gate,
+                                            deadlines,
+                                            cancellation,
+                                            Some(clear_until),
+                                        )
+                                    },
+                                ),
+                                _ => Ok(check_authority().and_then(|()| {
+                                    unit.signal_start_gate(&mut gate, deadlines, cancellation, None)
+                                        .map(|_| ())
+                                })),
+                            }
+                        }
+                        Err(source) => Ok(Err(source)),
+                    };
+                if !matches!(&released, Ok(Ok(()))) {
+                    let deadline_expired = deadlines.setup_expired();
                     if let Err(error) = unit.rollback_startup(label) {
                         fail_closed_stuck_owner(&format!(
                             "{label} systemd containment start-gate rollback: {error}"
                         ));
                     }
-                    return if cancellation.is_cancelled() {
+                    let mut cleanup = TreeCleanup {
+                        error: None,
+                        process_tree: ProcessTreeEvidence::VerifiedEmpty(
+                            ContainmentBackend::SystemdUserService,
+                        ),
+                        side_effects: self.side_effects,
+                        read_only: None,
+                    };
+                    finish_active_session_cleanup(
+                        &mut self.active_session_worker,
+                        child,
+                        &mut cleanup,
+                    );
+                    if let Some(error) = validation_failure {
+                        return Err(start_gate_rollback_failure(
+                            child,
+                            label,
+                            command.to_string(),
+                            error,
+                            cleanup,
+                        ));
+                    }
+                    let cancelled = cancellation.is_cancelled()
+                        || matches!(&released, Err(error) if error.is_cancelled());
+                    let source = match released {
+                        Err(error) if !cancelled => {
+                            return Err(append_process_run_error_cleanup(error, cleanup.error));
+                        }
+                        Err(_) => io::ErrorKind::Interrupted.into(),
+                        Ok(Err(source)) => source,
+                        Ok(Ok(())) => unreachable!(),
+                    };
+                    return if cancelled {
                         Err(ProcessRunError::Cancelled {
                             label: label.to_string(),
                             command: command.to_string(),
@@ -1116,42 +1242,41 @@ impl AttachedProcessTree {
                             evidence: Some(Box::new(ProcessFailureEvidence {
                                 stdout: CapturedBytes::default(),
                                 stderr: CapturedBytes::default(),
-                                process_tree: ProcessTreeEvidence::VerifiedEmpty(
-                                    ContainmentBackend::SystemdUserService,
-                                ),
+                                process_tree: cleanup.process_tree,
                                 side_effects: self.side_effects,
-                                process_error: Some(format!(
-                                    "{label} was cancelled by its run supervisor"
-                                )),
+                                process_error: append_error(
+                                    Some(format!("{label} was cancelled by its run supervisor")),
+                                    cleanup.error,
+                                ),
                                 stdin_error: None,
                             })),
                         })
                     } else if environment_failure_from_source(&source).is_some() {
-                        Err(process_ownership_error(
-                            label.to_string(),
-                            command.to_string(),
-                            source,
+                        Err(append_process_run_error_cleanup(
+                            process_ownership_error(label.to_string(), command.to_string(), source),
+                            cleanup.error,
                         ))
-                    } else if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                    {
-                        Err(setup_timeout_error(
-                            label,
-                            command,
-                            "strict containment start gate",
-                            source.to_string(),
+                    } else if deadline_expired || deadlines.setup_expired() {
+                        Err(append_process_run_error_cleanup(
+                            setup_timeout_error(
+                                label,
+                                command,
+                                "strict containment start gate",
+                                source.to_string(),
+                            ),
+                            cleanup.error,
                         ))
                     } else {
-                        Err(process_ownership_error(
-                            label.to_string(),
-                            command.to_string(),
-                            source,
+                        Err(append_process_run_error_cleanup(
+                            process_ownership_error(label.to_string(), command.to_string(), source),
+                            cleanup.error,
                         ))
                     };
                 }
             }
             #[cfg(target_os = "windows")]
             ProcessTreeBackend::WindowsJob(job) => {
-                if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if deadlines.setup_expired() {
                     let cleanup = job.cleanup(label, "startup timeout rollback", self.side_effects);
                     if cleanup.error.is_some() || !cleanup.process_tree.is_verified_empty() {
                         fail_closed_stuck_owner(&format!(
@@ -1191,15 +1316,20 @@ impl AttachedProcessTree {
             ProcessTreeBackend::DirectChild => {}
         }
         Ok(ProcessTree {
+            active_session_monitor: None,
             backend: self.backend,
             side_effects: self.side_effects,
+            active_session_worker: self.active_session_worker,
         })
     }
 }
 
 struct ProcessTree {
+    // The monitor joins before backend drop or explicit cleanup can touch the tree.
+    active_session_monitor: Option<ActiveSessionMonitor>,
     backend: ProcessTreeBackend,
     side_effects: SideEffectConfinementEvidence,
+    active_session_worker: Option<Arc<ActiveSessionWorker>>,
 }
 
 enum ProcessTreeBackend {
@@ -1222,6 +1352,29 @@ struct TreeCleanup {
 }
 
 impl ProcessTree {
+    #[cfg(target_os = "linux")]
+    fn start_active_session_monitor(
+        &mut self,
+        admission: ActiveSessionAdmission,
+        cancellation: &ProcessCancellation,
+        fixed_deadline: FixedProcessDeadline,
+    ) -> io::Result<()> {
+        let ProcessTreeBackend::Systemd(unit) = &self.backend else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        let tree = unit.active_session_tree.clone().ok_or_else(|| {
+            io::Error::other("active-session control is missing its verified cgroup binding")
+        })?;
+        self.active_session_monitor = Some(ActiveSessionMonitor::start(
+            admission,
+            tree,
+            cancellation,
+            self.active_session_worker.clone(),
+            fixed_deadline,
+        )?);
+        Ok(())
+    }
+
     fn cleanup(
         &mut self,
         child: &mut Child,
@@ -1229,14 +1382,69 @@ impl ProcessTree {
         label: &str,
         context: &str,
     ) -> TreeCleanup {
-        cleanup_process_tree_backend(
+        let monitor = self.active_session_monitor.take();
+        if let Some(monitor) = &monitor {
+            monitor.request_stop();
+            #[cfg(target_os = "linux")]
+            if let ProcessTreeBackend::Systemd(unit) = &self.backend {
+                if let Some(tree) = &unit.active_session_tree {
+                    // Terminate before joining a monitor that may still be collecting its hook.
+                    // Backend cleanup retries termination as needed and proves the tree empty.
+                    let _ = tree.kill();
+                }
+            }
+        }
+        drop(monitor);
+        let mut cleanup = cleanup_process_tree_backend(
             &mut self.backend,
             self.side_effects,
             child,
             child_already_exited,
             label,
             context,
-        )
+        );
+        finish_active_session_cleanup(&mut self.active_session_worker, child, &mut cleanup);
+        cleanup
+    }
+}
+
+fn retire_active_session_worker(worker: Arc<ActiveSessionWorker>) -> io::Result<()> {
+    Arc::try_unwrap(worker)
+        .map_err(|_| io::Error::other("active-session monitor still owns its worker token"))?
+        .finish()
+}
+
+fn finish_active_session_cleanup(
+    token: &mut Option<Arc<ActiveSessionWorker>>,
+    child: &mut Child,
+    cleanup: &mut TreeCleanup,
+) {
+    let Some(worker) = token.take() else {
+        return;
+    };
+    let deadline = Instant::now() + EXIT_AND_DRAIN_GRACE;
+    let verified = (|| {
+        if wait_for_exit_until(child, deadline)?.is_none() {
+            return Err(io::Error::other(
+                "active-session worker launcher did not exit",
+            ));
+        }
+        if !cleanup.process_tree.is_verified_empty() {
+            return Err(io::Error::other(
+                "active-session containment is not verified empty",
+            ));
+        }
+        Ok(())
+    })();
+    // A released token dropped after failed proof permanently closes the shared latch.
+    if let Err(error) = verified.and_then(|()| retire_active_session_worker(worker)) {
+        cleanup.error = append_error(cleanup.error.take(), Some(error.to_string()));
+        let backend = match cleanup.process_tree {
+            ProcessTreeEvidence::VerifiedEmpty(backend)
+            | ProcessTreeEvidence::TrustedBestEffort(backend)
+            | ProcessTreeEvidence::Unverified(backend) => backend,
+        };
+        cleanup.process_tree = ProcessTreeEvidence::Unverified(backend);
     }
 }
 

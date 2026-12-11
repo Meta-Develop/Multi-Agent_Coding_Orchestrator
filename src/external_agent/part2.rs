@@ -3281,13 +3281,19 @@ fn run_projected_materialization_git(
         profile,
     ));
     let submitted = spec.clone();
+    // This post-return materialization can run after scheduler cancellation.
     let capture = run_process_cancellable_with_start_gate_and_filesystem_evidence(
         spec,
         &ProcessCancellation::new(),
-        |_| {
-            view.verify(&boundary.metadata).map_err(|error| {
-                format!("private Git materialization authority changed before release: {error:#}")
-            })
+        ProcessStartGateCallbacks {
+            prepare: None,
+            validate: Some(&mut || {
+                view.verify(&boundary.metadata).map_err(|error| {
+                    format!(
+                        "private Git materialization authority changed before release: {error:#}"
+                    )
+                })
+            }),
         },
     )?;
     let (output, _) = capture.into_parts_for_spec(&submitted);

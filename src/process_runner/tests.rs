@@ -934,6 +934,8 @@ fn private_channel_unknown_target_never_claims_exit() {
     };
     let mut session = ContainedProcessSession {
         lifecycle_process: None,
+        active_session_clock: None,
+        fixed_deadline: FixedProcessDeadline::default(),
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -996,6 +998,8 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     // This exercises the peer guard directly, not launched-child containment.
     let session = |peer_binding| ContainedProcessSession {
         lifecycle_process: None,
+        active_session_clock: None,
+        fixed_deadline: FixedProcessDeadline::default(),
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -3881,6 +3885,7 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
         name: "mars-cursor-helper-command-fixture.service".to_string(),
         cgroup_membership: "/mars-cursor-helper-command-fixture".to_string(),
         cgroup_path: PathBuf::from("/sys/fs/cgroup/mars-cursor-helper-command-fixture"),
+        active_session_tree: None,
         runtime_dir: runtime.to_path_buf(),
         client_runtime: runtime
             .parent()
@@ -3916,6 +3921,29 @@ fn systemd_unit_fixture(runtime: &Path, helper_search_path: Option<OsString>) ->
         cleaned: false,
         oom_kill_baseline: None,
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_start_gate_does_not_write_after_clearance_expires() {
+    let temp = tempfile::tempdir().unwrap();
+    let unit = systemd_unit_fixture(&temp.path().join("runtime"), None);
+    let gate_path = temp.path().join("signal");
+    let mut gate = File::create(&gate_path).unwrap();
+    let deadlines = ProcessDeadlines {
+        elapsed: None,
+        fixed: FixedProcessDeadline::default(),
+    };
+    let released = unit
+        .signal_start_gate(
+            &mut gate,
+            &deadlines,
+            &ProcessCancellation::new(),
+            Some(Instant::now()),
+        )
+        .unwrap();
+    assert!(!released);
+    assert_eq!(fs::metadata(gate_path).unwrap().len(), 0);
 }
 
 #[cfg(target_os = "linux")]
@@ -6924,6 +6952,349 @@ fn sandbox_property_probe_never_signals_reaped_leader_group() {
         witness_status.is_none(),
         "reaped leader's group was signalled"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_admission_expires_with_a_bound_detector() {
+    use crate::active_session_gate::{
+        coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+        ActiveSessionGate, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct ProtectedSession;
+    impl ProcessTableProvider for ProtectedSession {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            Ok(vec!["synthetic-game".into()])
+        }
+    }
+
+    let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    config.poll_interval = Duration::from_millis(1);
+    let detector = ActiveSessionGate::with_process_table(config, ProtectedSession).unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+    coordinator.refresh(true).unwrap();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &ProcessCancellation::new());
+    let now = Instant::now();
+    let earlier = now + Duration::from_millis(25);
+    let later = now + Duration::from_secs(5);
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("started");
+    let spec = ProcessSpec::shell(
+        "active-session deadline fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_timeout(Some(Duration::from_secs(10)))
+    .with_absolute_deadline(later)
+    .with_active_session_wall_deadline(earlier)
+    .with_active_session_wall_deadline(later);
+    let mut deadlines = ProcessDeadlines::new(&spec, now).unwrap();
+    deadlines
+        .extend_for_hold(Duration::from_secs(60), "fixture", "sh")
+        .unwrap();
+    assert_eq!(deadlines.elapsed, Some(now + Duration::from_secs(70)));
+    assert_eq!(deadlines.setup(), Some(earlier));
+
+    let result = run_process(spec);
+    assert!(
+        matches!(
+            result,
+            Err(ProcessRunError::SetupTimeout {
+                phase: "active-session admission",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(Instant::now() < later);
+    assert!(!marker.exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_admission_refuses_stale_unix_lease_with_monotonic_budget() {
+    use crate::active_session_gate::{
+        coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+        ActiveSessionGate, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct UncalledDetector;
+    impl ProcessTableProvider for UncalledDetector {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            panic!("expired admission must not consult the detector");
+        }
+    }
+
+    let config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    let detector = ActiveSessionGate::with_process_table(config, UncalledDetector).unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+    let cancellation = ProcessCancellation::new();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let now = Instant::now();
+    let cutoff = now + Duration::from_secs(60);
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("started");
+    let spec = ProcessSpec::shell(
+        "active-session stale Unix lease fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(cutoff)
+    .with_active_session_unix_deadline_millis(0)
+    .with_active_session_unix_deadline_millis(u64::MAX);
+
+    let deadlines = ProcessDeadlines::new(&spec, now).unwrap();
+    assert_eq!(deadlines.setup(), Some(cutoff));
+    assert!(deadlines.fixed.expired_at(now));
+    cancellation.cancel();
+    let result = run_process(spec.clone());
+    assert!(
+        matches!(
+            result,
+            Err(ProcessRunError::SetupTimeout {
+                phase: "active-session admission",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    // Explicit process cancellation still takes precedence over an expired lease.
+    assert!(run_process_cancellable(spec, &cancellation)
+        .unwrap_err()
+        .is_cancelled());
+    assert!(Instant::now() < cutoff);
+    assert!(!marker.exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn active_session_fixture_coordinator(
+    protected: Arc<AtomicBool>,
+) -> Arc<crate::active_session_gate::coordinator::ActiveSessionCoordinator> {
+    use crate::active_session_gate::{
+        coordinator::ActiveSessionCoordinator, ActiveSessionGate, DetectorConfig,
+        ProcessTableProvider,
+    };
+
+    struct FixtureTable(Arc<AtomicBool>);
+    impl ProcessTableProvider for FixtureTable {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            let name = if self.0.load(Ordering::Acquire) {
+                "synthetic-game"
+            } else {
+                "ordinary-fixture"
+            };
+            Ok(vec![name.into()])
+        }
+    }
+
+    let mut config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    config.poll_interval = Duration::from_millis(20);
+    let detector = ActiveSessionGate::with_process_table(config, FixtureTable(protected)).unwrap();
+    Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_process_cancels_at_active_session_admission_hold() {
+    use crate::active_session_gate::coordinator::bind_worker_coordinator;
+
+    let coordinator = active_session_fixture_coordinator(Arc::new(AtomicBool::new(true)));
+    let cancellation = ProcessCancellation::new();
+    cancellation.cancel();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "active-session admission cancellation fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(Instant::now() + Duration::from_secs(5));
+
+    let result = run_process(spec);
+    assert!(
+        matches!(
+            result,
+            Err(ProcessRunError::Cancelled {
+                phase: "active-session admission",
+                evidence: None,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(!coordinator.permits_dispatch().unwrap());
+    assert!(!directory.path().join("started").exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_hold_at_release_cancels_and_collects_the_unreleased_tree() {
+    use crate::active_session_gate::coordinator::bind_worker_coordinator;
+
+    if !strict_backend_available_for_tests() {
+        return;
+    }
+    let protected = Arc::new(AtomicBool::new(false));
+    let coordinator = active_session_fixture_coordinator(protected.clone());
+    let cancellation = ProcessCancellation::new();
+    cancellation.cancel();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "active-session pre-release cancellation fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(Instant::now() + CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT);
+
+    let error = run_process_cancellable_with_start_gate_and_filesystem_evidence(
+        spec,
+        &ProcessCancellation::new(),
+        ProcessStartGateCallbacks {
+            prepare: None,
+            validate: Some(&mut || {
+                protected.store(true, Ordering::Release);
+                Ok(())
+            }),
+        },
+    )
+    .err()
+    .expect("the active-session hold must prevent release");
+    let evidence = error
+        .cancellation_evidence()
+        .expect("cancellation cleanup evidence");
+    assert!(evidence.process_tree.is_verified_empty());
+    assert!(!directory.path().join("started").exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn clear_monitor_honors_worker_cancellation_when_a_hold_begins() {
+    use crate::active_session_gate::coordinator::bind_worker_coordinator;
+
+    if !strict_backend_available_for_tests() {
+        return;
+    }
+    let protected = Arc::new(AtomicBool::new(false));
+    let coordinator = active_session_fixture_coordinator(protected.clone());
+    let cancellation = ProcessCancellation::new();
+    cancellation.cancel();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "active-session clear collection fixture",
+        Shell::UnixSh,
+        "printf collected",
+        directory.path(),
+        128,
+    )
+    .with_timeout(Some(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT));
+    let clear = run_process(spec).unwrap();
+    assert!(clear.status.is_some_and(|status| status.success()));
+    assert_eq!(clear.stdout.as_bytes(), b"collected");
+    assert!(clear.process_error.is_none());
+    coordinator.verify_finished().unwrap();
+
+    let spec = ProcessSpec::shell(
+        "active-session in-flight cancellation fixture",
+        Shell::UnixSh,
+        "printf 'ready\n'; IFS= read -r request",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(Instant::now() + CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT);
+    let result = run_process_interactive(spec, &ProcessCancellation::new(), |session| {
+        let mut line = Vec::new();
+        assert_eq!(
+            session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line)?,
+            InteractiveProcessRead::Line
+        );
+        assert_eq!(line, b"ready");
+        protected.store(true, Ordering::Release);
+        assert!(!coordinator.refresh(false).unwrap().permitted);
+        // Cancellation is latched before the tree is killed, so the first read
+        // may return the cancellation error directly or observe pipe EOF first.
+        match session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line) {
+            Err(error) => Err(error),
+            Ok(InteractiveProcessRead::Eof) => {
+                session.receive_line(CONTENTION_RESILIENT_PROCESS_TEST_TIMEOUT, 128, &mut line)
+            }
+            Ok(other) => panic!("expected cancellation or EOF after hold, got {other:?}"),
+        }
+    })
+    .unwrap();
+    assert!(result
+        .interaction
+        .is_err_and(|error| error.contains("was cancelled")));
+    assert!(!result.process.timed_out);
+    assert!(result.process.process_tree.is_verified_empty());
+    assert!(result
+        .process
+        .process_error
+        .is_some_and(|error| error.contains("was cancelled")));
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn default_low_load_process_finishes_after_worker_cancellation() {
+    use crate::active_session_gate::{
+        coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+        ActiveSessionGate, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct UncalledDetector;
+    impl ProcessTableProvider for UncalledDetector {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            panic!("low-load process must bypass the detector");
+        }
+    }
+
+    let config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    let detector = ActiveSessionGate::with_process_table(config, UncalledDetector).unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+    let cancellation = ProcessCancellation::new();
+    cancellation.cancel();
+    let _binding = bind_worker_coordinator(Some(coordinator), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "post-return collection fixture",
+        Shell::UnixSh,
+        "printf collected",
+        directory.path(),
+        128,
+    )
+    .with_timeout(Some(Duration::from_secs(5)))
+    .with_containment(ContainmentPolicy::TrustedBestEffort)
+    .with_active_session_low_load();
+
+    let output = run_process(spec.clone()).unwrap();
+    assert!(output.status.is_some_and(|status| status.success()));
+    assert_eq!(output.stdout.as_bytes(), b"collected");
+    assert!(run_process_cancellable(spec, &cancellation)
+        .unwrap_err()
+        .is_cancelled());
 }
 
 #[cfg(target_os = "linux")]

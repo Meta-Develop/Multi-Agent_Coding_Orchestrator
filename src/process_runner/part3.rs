@@ -247,6 +247,7 @@ struct SystemdUnit {
     name: String,
     cgroup_membership: String,
     cgroup_path: PathBuf,
+    active_session_tree: Option<Arc<OwnedTree>>,
     runtime_dir: PathBuf,
     client_runtime: PathBuf,
     isolated_root: Option<tempfile::TempDir>,
@@ -588,6 +589,7 @@ impl SystemdUnit {
             name,
             cgroup_membership,
             cgroup_path,
+            active_session_tree: None,
             runtime_dir,
             client_runtime,
             isolated_root: None,
@@ -623,6 +625,14 @@ impl SystemdUnit {
     }
 
     fn build_command(&mut self, spec: &ProcessSpec) -> std::io::Result<Command> {
+        self.build_command_with_runtime_timeout(spec, spec.timeout)
+    }
+
+    fn build_command_with_runtime_timeout(
+        &mut self,
+        spec: &ProcessSpec,
+        runtime_timeout: Option<Duration>,
+    ) -> std::io::Result<Command> {
         if let Some(profile) = spec.side_effects.external_claude() {
             profile
                 .containment_owner()
@@ -778,7 +788,7 @@ impl SystemdUnit {
                     "systemd containment runtime directory name is not valid UTF-8",
                 )
             })?;
-        let runtime_max = systemd_runtime_max(spec.timeout)?;
+        let runtime_max = systemd_runtime_max(runtime_timeout)?;
         let mut command = Command::new(&self.systemd_run);
         command
             .env_clear()
@@ -990,7 +1000,15 @@ impl SystemdUnit {
         cancellation: &ProcessCancellation,
     ) -> std::io::Result<()> {
         let now = Instant::now();
-        let mut timings = PhaseTimings::new(now, operation_deadline, operation_deadline.map(|d| d.saturating_duration_since(now)).unwrap_or(SYSTEMD_OPERATION_GRACE), Duration::ZERO, "attachment");
+        let mut timings = PhaseTimings::new(
+            now,
+            operation_deadline,
+            operation_deadline
+                .map(|d| d.saturating_duration_since(now))
+                .unwrap_or(SYSTEMD_OPERATION_GRACE),
+            Duration::ZERO,
+            "attachment",
+        );
         self.confirm_attached_timed(child, operation_deadline, cancellation, &mut timings)
     }
 
@@ -1006,19 +1024,35 @@ impl SystemdUnit {
         let now = attach_now();
         timings.enter("ownership_observation", now);
         let deadline = systemd_attach_deadline(now, operation_deadline);
-        let allowance = deadline.as_ref().map(|d| d.saturating_duration_since(now).as_millis()).unwrap_or(0);
+        let allowance = deadline
+            .as_ref()
+            .map(|d| d.saturating_duration_since(now).as_millis())
+            .unwrap_or(0);
         let result = if cancellation.is_cancelled() {
             check_attach_budget(now, cancellation)
-        } else { match deadline {
-            Ok(deadline) => self.confirm_attached_inner(child, deadline, cancellation, timings),
-            Err(source) => Err(source),
-        }};
+        } else {
+            match deadline {
+                Ok(deadline) => self.confirm_attached_inner(child, deadline, cancellation, timings),
+                Err(source) => Err(source),
+            }
+        };
         // Freeze timings before diagnostics and attach() rollback remove the gate evidence.
         let observed = attach_now();
-        let summary = format!("{} attach_allowance_ms={} operation_remaining_ms={}", timings.snapshot(observed), allowance, operation_deadline.map(|d| d.saturating_duration_since(observed).as_millis()).unwrap_or(u128::MAX));
+        let summary = format!(
+            "{} attach_allowance_ms={} operation_remaining_ms={}",
+            timings.snapshot(observed),
+            allowance,
+            operation_deadline
+                .map(|d| d.saturating_duration_since(observed).as_millis())
+                .unwrap_or(u128::MAX)
+        );
         tracing::debug!(timings = %summary, completed = result.is_ok(), "systemd attachment finished before cleanup");
         result.map_err(|source| {
-            let diagnostics = format!("systemd transient unit {}; {}", self.name, self.start_gate_diagnostics(child));
+            let diagnostics = format!(
+                "systemd transient unit {}; {}",
+                self.name,
+                self.start_gate_diagnostics(child)
+            );
             with_phase_diagnostics(source, format!("{summary}; {diagnostics}"))
         })
     }
@@ -1155,7 +1189,14 @@ impl SystemdUnit {
                     ],
                 )?;
                 self.fifos_prepared = true;
-                timings.enter(if self.observed_owned { "owner_channel" } else { "ownership_observation" }, Instant::now());
+                timings.enter(
+                    if self.observed_owned {
+                        "owner_channel"
+                    } else {
+                        "ownership_observation"
+                    },
+                    Instant::now(),
+                );
             }
             if self.observed_owned && self.owner_channel.is_none() && self.owner_fifo_path.exists()
             {
@@ -1293,7 +1334,11 @@ impl SystemdUnit {
         }
     }
 
-    fn verify_effective_sandbox(&self, deadline: Instant, cancellation: &ProcessCancellation) -> std::io::Result<()> {
+    fn verify_effective_sandbox(
+        &self,
+        deadline: Instant,
+        cancellation: &ProcessCancellation,
+    ) -> std::io::Result<()> {
         check_attach_budget(deadline, cancellation)?;
         let sandbox = self.sandbox.as_ref().ok_or_else(|| {
             std::io::Error::other("strict sandbox verification omitted requested profile")
@@ -1318,12 +1363,12 @@ impl SystemdUnit {
         check_attach_budget(deadline, cancellation)
     }
 
-    fn release_start_gate(
+    fn prepare_start_gate_release(
         &mut self,
         child: &mut Child,
         operation_deadline: Option<Instant>,
         cancellation: &ProcessCancellation,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<File> {
         // Immutable-entry authenticity revalidation is required before FIFO release, but it
         // must not consume the 3s platform start-gate grace. Enforce the original total
         // operation deadline around that work, then start platform grace after it returns.
@@ -1378,8 +1423,12 @@ impl SystemdUnit {
                     "systemd containment start-gate release was cancelled",
                 ));
             }
-            match signal_systemd_fifo(&self.start_fifo_path, b"start\n", deadline) {
-                Ok(()) => return Ok(()),
+            enforce_total_operation_deadline(operation_deadline)?;
+            match open_systemd_fifo_writer(&self.start_fifo_path) {
+                Ok(gate) => {
+                    enforce_total_operation_deadline(Some(deadline))?;
+                    return Ok(gate);
+                }
                 Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
                 Err(error) => return Err(error),
             }
@@ -1404,6 +1453,42 @@ impl SystemdUnit {
             }
             thread::sleep(IO_CANCEL_POLL_INTERVAL);
         }
+    }
+
+    fn revalidate_native_start_entry(&self) -> io::Result<()> {
+        if let Some(entry) = &self.prepared_native_entry {
+            entry.revalidate()?;
+        }
+        Ok(())
+    }
+
+    fn signal_start_gate(
+        &self,
+        gate: &mut File,
+        deadlines: &ProcessDeadlines,
+        cancellation: &ProcessCancellation,
+        clear_until: Option<Instant>,
+    ) -> io::Result<bool> {
+        if let Some(tree) = &self.active_session_tree {
+            tree.verify_release()?;
+        }
+        if cancellation.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "systemd containment start-gate release was cancelled",
+            ));
+        }
+        if deadlines.setup_expired() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the total operation deadline was exhausted during containment setup",
+            ));
+        }
+        if clear_until.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(false);
+        }
+        gate.write_all(b"start\n")?;
+        Ok(true)
     }
 
     fn target_pid(
@@ -1665,6 +1750,23 @@ impl SystemdUnit {
             ));
         }
         self.owner_channel.take();
+        if let Some(tree) = &self.active_session_tree {
+            tree.kill()?;
+            let deadline = Instant::now() + SYSTEMD_OPERATION_GRACE;
+            loop {
+                match tree.populated()? {
+                    None => return tree.finish_owner_death(),
+                    Some(false) if !tree.still_at_path()? => return tree.finish_owner_death(),
+                    Some(_) if Instant::now() >= deadline => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "owned active-session cgroup did not empty and collect after termination",
+                        ));
+                    }
+                    Some(_) => wait_for_lifecycle_progress(IO_CANCEL_POLL_INTERVAL),
+                }
+            }
+        }
         if matches!(cgroup_populated(&self.cgroup_path)?, Some(true)) {
             match OpenOptions::new()
                 .write(true)
@@ -1874,7 +1976,14 @@ fn run_control_command_capture_bounded(
     label: &str,
     client_runtime: &Path,
 ) -> std::io::Result<(ExitStatus, CapturedBytes, CapturedBytes)> {
-    run_control_command_capture_bounded_until(program, args, label, client_runtime, None, &ProcessCancellation::new())
+    run_control_command_capture_bounded_until(
+        program,
+        args,
+        label,
+        client_runtime,
+        None,
+        &ProcessCancellation::new(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1889,7 +1998,10 @@ fn run_control_command_capture_bounded_until(
     use std::os::unix::process::CommandExt;
 
     if cancellation.is_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "systemd sandbox property probe was cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "systemd sandbox property probe was cancelled",
+        ));
     }
     let deadline = bounded_operation_deadline(SYSTEMD_OPERATION_GRACE, operation_deadline)?;
     check_attach_budget(deadline, cancellation)?;
@@ -1930,9 +2042,8 @@ fn run_control_command_capture_bounded_until(
             let cleanup = terminate_unix_process_group(&mut child, false, label);
             let status = wait_for_exit_until(&mut child, Instant::now() + SYSTEMD_OPERATION_GRACE)?
                 .unwrap_or_else(|| fail_closed_stuck_owner(label));
-            let detail = cleanup.unwrap_or_else(|| {
-                format!("{label} control rollback completed with {status}")
-            });
+            let detail = cleanup
+                .unwrap_or_else(|| format!("{label} control rollback completed with {status}"));
             let _ = finish_output_drainers_after_exit(&mut drainers, EXIT_AND_DRAIN_GRACE);
             let _ = drainers.cancel_incomplete(label);
             return Err(with_phase_diagnostics(error, detail));
@@ -2489,9 +2600,16 @@ fn open_systemd_owner_fifo(path: &Path) -> std::io::Result<File> {
 
 #[cfg(target_os = "linux")]
 fn signal_systemd_fifo(path: &Path, token: &[u8], deadline: Instant) -> std::io::Result<()> {
+    let mut gate = open_systemd_fifo_writer(path)?;
+    enforce_total_operation_deadline(Some(deadline))?;
+    gate.write_all(token)
+}
+
+#[cfg(target_os = "linux")]
+fn open_systemd_fifo_writer(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
-    let mut gate = OpenOptions::new()
+    let gate = OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -2507,8 +2625,7 @@ fn signal_systemd_fifo(path: &Path, token: &[u8], deadline: Instant) -> std::io:
             format!("systemd containment gate {} is not a FIFO", path.display()),
         ));
     }
-    enforce_total_operation_deadline(Some(deadline))?;
-    gate.write_all(token)
+    Ok(gate)
 }
 
 #[cfg(target_os = "linux")]
@@ -2547,10 +2664,21 @@ fn enforce_total_operation_deadline(operation_deadline: Option<Instant>) -> std:
 }
 
 #[cfg(target_os = "linux")]
-fn systemd_attach_deadline(now: Instant, operation_deadline: Option<Instant>) -> io::Result<Instant> {
+fn systemd_attach_deadline(
+    now: Instant,
+    operation_deadline: Option<Instant>,
+) -> io::Result<Instant> {
     let allowance = match operation_deadline {
         Some(deadline) => {
-            let remaining = deadline.checked_duration_since(now).filter(|r| !r.is_zero()).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "systemd attachment operation deadline is exhausted"))?;
+            let remaining = deadline
+                .checked_duration_since(now)
+                .filter(|r| !r.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "systemd attachment operation deadline is exhausted",
+                    )
+                })?;
             remaining.min(SYSTEMD_OPERATION_GRACE.max(SYSTEMD_ATTACH_CEILING.min(remaining / 2)))
         }
         None => SYSTEMD_OPERATION_GRACE,
@@ -2561,10 +2689,16 @@ fn systemd_attach_deadline(now: Instant, operation_deadline: Option<Instant>) ->
 #[cfg(target_os = "linux")]
 fn check_attach_budget(deadline: Instant, cancellation: &ProcessCancellation) -> io::Result<()> {
     if cancellation.is_cancelled() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "systemd containment attachment was cancelled"));
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "systemd containment attachment was cancelled",
+        ));
     }
     if attach_now() >= deadline {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "systemd transient unit did not reach its start gate before the bounded setup deadline"));
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "systemd transient unit did not reach its start gate before the bounded setup deadline",
+        ));
     }
     Ok(())
 }
@@ -2579,7 +2713,11 @@ fn attach_now() -> Instant {
 }
 
 #[cfg(target_os = "linux")]
-fn attach_checkpoint(phase: &'static str, deadline: Instant, cancellation: &ProcessCancellation) -> io::Result<()> {
+fn attach_checkpoint(
+    phase: &'static str,
+    deadline: Instant,
+    cancellation: &ProcessCancellation,
+) -> io::Result<()> {
     #[cfg(test)]
     run_attach_test_hook(phase);
     let _ = phase;
@@ -3258,6 +3396,8 @@ impl PreparedChildIo {
         })?;
         Ok(ContainedProcessSession {
             lifecycle_process: None,
+            active_session_clock: None,
+            fixed_deadline: FixedProcessDeadline::default(),
             #[cfg(target_os = "linux")]
             peer_binding: None,
             #[cfg(target_os = "linux")]
@@ -3311,6 +3451,8 @@ impl ContainedProcessStartGate<'_> {
 
 pub(crate) struct ContainedProcessSession<'a> {
     lifecycle_process: Option<crate::agent_lifecycle::AgentProcessRecord>,
+    active_session_clock: Option<ActiveSessionClock>,
+    fixed_deadline: FixedProcessDeadline,
     #[cfg(target_os = "linux")]
     peer_binding: Option<(u32, String, PathBuf)>,
     #[cfg(target_os = "linux")]
@@ -3474,7 +3616,8 @@ impl ContainedProcessSession<'_> {
         self.output_drainers.drain_ready();
         #[cfg(target_os = "linux")]
         if self.private_target_state() == PrivateTargetState::Exited {
-            return self.fail_io("contained private-channel target exited before protocol completion");
+            return self
+                .fail_io("contained private-channel target exited before protocol completion");
         }
         Ok(())
     }
@@ -3496,6 +3639,9 @@ impl ContainedProcessSession<'_> {
         if max_line_bytes == 0 || max_line_bytes > MAX_REQUIRED_STREAM_BYTES {
             return self.fail_io("interactive line bound is zero or exceeds the hard ceiling");
         }
+        if self.fixed_deadline.is_set() {
+            self.ensure_interactive_live()?;
+        }
         if let Some(line) = self.take_pending_line(max_line_bytes)? {
             destination.extend_from_slice(&line);
             return Ok(InteractiveProcessRead::Line);
@@ -3504,9 +3650,10 @@ impl ContainedProcessSession<'_> {
             return Ok(InteractiveProcessRead::Eof);
         }
 
-        let requested_deadline = Instant::now()
+        let requested_deadline = self
+            .active_session_now()
             .checked_add(wait)
-            .unwrap_or_else(Instant::now);
+            .unwrap_or_else(|| self.active_session_now());
         let deadline = self
             .operation_deadline
             .map_or(requested_deadline, |operation| {
@@ -3514,17 +3661,26 @@ impl ContainedProcessSession<'_> {
             });
         loop {
             self.ensure_interactive_live()?;
-            let now = Instant::now();
+            let now = self.active_session_now();
             if now >= deadline {
                 return Ok(InteractiveProcessRead::Timeout);
             }
             self.output_drainers.stderr.drain_ready(&self.label);
             let remaining = deadline.saturating_duration_since(now);
-            match self
+            let poll = self.active_session_clock.is_some() || self.fixed_deadline.is_set();
+            let read_wait = if poll {
+                remaining.min(POLL_INTERVAL)
+            } else {
+                remaining
+            };
+            let read = self
                 .output_drainers
                 .stdout
-                .receive_interactive(remaining, &self.label)?
-            {
+                .receive_interactive(read_wait, &self.label)?;
+            if self.fixed_deadline.expired_at(Instant::now()) {
+                return self.fail_io("contained interactive session reached its wall deadline");
+            }
+            match read {
                 InteractivePipeRead::Chunk(chunk) => {
                     self.pending_stdout.extend_from_slice(&chunk);
                     if let Some(line) = self.take_pending_line(max_line_bytes)? {
@@ -3532,6 +3688,7 @@ impl ContainedProcessSession<'_> {
                         return Ok(InteractiveProcessRead::Line);
                     }
                 }
+                InteractivePipeRead::Timeout if poll => continue,
                 InteractivePipeRead::Timeout => return Ok(InteractiveProcessRead::Timeout),
                 InteractivePipeRead::Eof => {
                     self.stdout_eof = true;
@@ -3620,16 +3777,39 @@ impl ContainedProcessSession<'_> {
     }
 
     fn ensure_interactive_live(&mut self) -> Result<(), String> {
-        if self.cancellation.is_cancelled() {
-            return self.fail_io("contained interactive session was cancelled");
+        loop {
+            if self.cancellation.is_cancelled() {
+                return self.fail_io("contained interactive session was cancelled");
+            }
+            if self.fixed_deadline.expired_at(Instant::now()) {
+                return self.fail_io("contained interactive session reached its wall deadline");
+            }
+            let Some(clock) = &self.active_session_clock else {
+                break;
+            };
+            if clock.failed() {
+                return self
+                    .fail_io("active-session control lost verified containment or suspension");
+            }
+            if !clock.is_held() {
+                break;
+            }
+            thread::sleep(POLL_INTERVAL);
         }
         if self
             .operation_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_some_and(|deadline| self.active_session_now() >= deadline)
         {
             return self.fail_io("contained interactive session reached its operation deadline");
         }
         Ok(())
+    }
+
+    fn active_session_now(&self) -> Instant {
+        let now = Instant::now();
+        self.active_session_clock
+            .as_ref()
+            .map_or(now, |clock| clock.observed_at(now))
     }
 
     fn fail_io<T>(&mut self, message: impl Into<String>) -> Result<T, String> {
@@ -4428,11 +4608,22 @@ mod start_gate_deadline_phase_tests {
             }
         }
         for expired in [now, now - Duration::from_nanos(1)] {
-            assert_eq!(systemd_attach_deadline(now, Some(expired)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                systemd_attach_deadline(now, Some(expired))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
         }
-        assert_eq!(systemd_attach_deadline(now, None).unwrap(), now + SYSTEMD_OPERATION_GRACE);
+        assert_eq!(
+            systemd_attach_deadline(now, None).unwrap(),
+            now + SYSTEMD_OPERATION_GRACE
+        );
         if let Some(large) = now.checked_add(Duration::from_secs(u32::MAX as u64)) {
-            assert_eq!(systemd_attach_deadline(large, Some(large + Duration::from_secs(12))).unwrap(), large + Duration::from_secs(6));
+            assert_eq!(
+                systemd_attach_deadline(large, Some(large + Duration::from_secs(12))).unwrap(),
+                large + Duration::from_secs(6)
+            );
         }
     }
 
