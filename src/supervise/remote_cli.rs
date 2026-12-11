@@ -292,10 +292,6 @@ fn translate_candidate_prompt(
         if path.is_absolute() && path.parent().is_some() {
             let rendered = path.to_str().context("SSH prompt path is not UTF-8")?;
             prompt = prompt.replace(rendered, &logical);
-            #[cfg(windows)]
-            prompt = prompt
-                .replace(&rendered.replace('\\', "/"), &logical)
-                .replace(&rendered.replace('\\', "\\\\"), &logical);
         }
     }
     let mut translated = String::with_capacity(prompt.len());

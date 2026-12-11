@@ -527,9 +527,9 @@ impl DispatchBudgetReservation<'_> {
         let codex_protocol_usage_verified = commands.is_none_or(|commands| {
             use crate::external_agent::codex_app_server::TurnTerminalStatus;
             commands.turn_status == TurnTerminalStatus::Completed
-                && run.authenticated_app_server_evidence().is_some_and(|evidence| {
-                    run.codex_parent_evidence.as_ref() == Some(evidence)
-                })
+                && run
+                    .authenticated_app_server_evidence()
+                    .is_some_and(|evidence| run.codex_parent_evidence.as_ref() == Some(evidence))
         });
         let capacity_rejection_verified = launch_runtime == SupervisorRuntime::Vibe
             && identity_verified
@@ -1388,7 +1388,8 @@ mod codex_budget_interruption_settlement_tests {
         BudgetInterruption, CommandExecutionEvidence, TurnTerminalStatus,
     };
     use crate::external_agent::{
-        CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage, CodexPermissionEvidence,
+        CodexParentEvidence, CodexParentResolvedField, CodexParentTurnUsage,
+        CodexPermissionEvidence,
     };
     use crate::process_runner::{ContainmentBackend, SideEffectConfinementProfileKind};
 
@@ -1421,7 +1422,11 @@ mod codex_budget_interruption_settlement_tests {
         .unwrap();
         let reserve = |tokens| {
             ledger
-                .reserve(BudgetReservationRequest { role: AgentRole::Worker, tokens, cost_usd: None })
+                .reserve(BudgetReservationRequest {
+                    role: AgentRole::Worker,
+                    tokens,
+                    cost_usd: None,
+                })
                 .unwrap()
                 .reservation()
                 .unwrap()
@@ -1494,7 +1499,9 @@ mod codex_budget_interruption_settlement_tests {
             server_rerouted_model: None,
             model_mismatch: false,
             turn_usage: if matches!(capture, Capture::MissingUsage) {
-                CodexParentTurnUsage::Unknown { reason: "no usage notice".into() }
+                CodexParentTurnUsage::Unknown {
+                    reason: "no usage notice".into(),
+                }
             } else {
                 CodexParentTurnUsage::Known {
                     input_tokens: 40,
