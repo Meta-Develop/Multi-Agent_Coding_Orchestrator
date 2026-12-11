@@ -1721,13 +1721,28 @@ fn bind_worker_journal_append_operation(
             inner_controls
                 .exact_read_only_input_files
                 .push(binding.helper_path.clone());
+            let mut codex_profile = codex_profile
+                .clone()
+                .with_visible_read_only_file(&binding.helper_path);
+            // The held MARS image can live outside the store while its ELF
+            // interpreter and runtime libraries still resolve through it.
+            let nix_store = Path::new("/nix/store");
+            if verified_codex_journal_nix_store()
+                && !inner_controls
+                    .worker_read_only_roots
+                    .iter()
+                    .any(|root| root == nix_store)
+                && validate_worker_read_only_roots(spec, controls, Some(nix_store.as_os_str()))
+                    .is_ok_and(|roots| !roots.is_empty())
+            {
+                inner_controls
+                    .worker_read_only_roots
+                    .push(nix_store.to_path_buf());
+                codex_profile = codex_profile.with_visible_read_only_root(nix_store);
+            }
             argv[codex_rule.context("Codex inner rule missing")?] =
                 OsString::from(codex_filesystem_permissions(spec, &inner_controls));
-            SideEffectConfinementProfile::ExternalCodex(
-                codex_profile
-                    .clone()
-                    .with_visible_read_only_file(&binding.helper_path),
-            )
+            SideEffectConfinementProfile::ExternalCodex(codex_profile)
         }
         Some(SideEffectConfinementProfile::ExternalGrok(grok_profile)) if grok => {
             // Required MARS outer containment stays unchanged. Only this exact
@@ -1742,6 +1757,22 @@ fn bind_worker_journal_append_operation(
     });
     prompt.extend_from_slice(appendix.as_bytes());
     Ok(Some(binding))
+}
+
+#[cfg(target_os = "linux")]
+fn verified_codex_journal_nix_store() -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::symlink_metadata("/nix")
+        .is_ok_and(|parent| parent.is_dir() && parent.uid() == 0 && parent.mode() & 0o022 == 0)
+        && fs::symlink_metadata("/nix/store").is_ok_and(|store| {
+            // A multi-user Nix installation can use a sticky nixbld group.
+            let mode = store.mode();
+            store.is_dir()
+                && store.uid() == 0
+                && mode & 0o6002 == 0
+                && (mode & 0o020 == 0 || mode & 0o1000 != 0)
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2308,13 +2339,12 @@ mod worker_journal_append_binding_tests {
     }
 
     #[test]
-    fn worker_append_production_binding_preserves_native_flags_and_mounts_only_current_executable()
-    {
+    fn worker_append_production_binding_preserves_flags_and_read_only_nix_dependencies() {
         let (_temp, spec, controls) = fixture();
         let original_profile = profile(&spec);
         let mut mounted = original_profile.clone();
         let mut prompt = b"original prompt".to_vec();
-        let original_argv = codex_supervisor_argv(&spec, &controls, None);
+        let original_argv = codex_app_server_argv(&spec, &controls);
         let mut argv = original_argv.clone();
         let original_digest = argv_digest(&argv).unwrap();
         let binding = bind_worker_journal_append_operation(
@@ -2374,17 +2404,26 @@ mod worker_journal_append_binding_tests {
         let Some(SideEffectConfinementProfile::ExternalCodex(original)) = original_profile else {
             panic!("Codex profile expected");
         };
+        let nix_store = Path::new("/nix/store");
+        let has_verified_nix_store = verified_codex_journal_nix_store();
+        let mut expected_profile = original.with_visible_read_only_file(&binding.helper_path);
+        if has_verified_nix_store {
+            expected_profile = expected_profile.with_visible_read_only_root(nix_store);
+        }
         assert_eq!(
             mounted,
-            Some(SideEffectConfinementProfile::ExternalCodex(
-                original.with_visible_read_only_file(&binding.helper_path),
-            ))
+            Some(SideEffectConfinementProfile::ExternalCodex(expected_profile))
         );
         let before_permissions = OsString::from(codex_filesystem_permissions(&spec, &controls));
         let mut expected_controls = controls.clone();
         expected_controls
             .exact_read_only_input_files
             .push(binding.helper_path.clone());
+        if has_verified_nix_store {
+            expected_controls
+                .worker_read_only_roots
+                .push(nix_store.to_path_buf());
+        }
         let after_permissions =
             OsString::from(codex_filesystem_permissions(&spec, &expected_controls));
         for (before, after) in original_argv.iter().zip(&argv) {
@@ -2399,7 +2438,22 @@ mod worker_journal_append_binding_tests {
         }
         assert_eq!(argv.len(), original_argv.len());
         assert_ne!(argv_digest(&argv).unwrap(), original_digest);
-        assert!(after_permissions.to_str().unwrap().contains(&format!(
+        let after_permissions = argv
+            .iter()
+            .filter_map(|argument| argument.to_str())
+            .find(|argument| argument.starts_with("permissions.mars_external_codex.filesystem="))
+            .unwrap();
+        assert!(after_permissions.contains("\":minimal\"=\"read\""));
+        assert_eq!(
+            after_permissions.contains("\"/nix/store\"=\"read\""),
+            has_verified_nix_store
+        );
+        assert!(!after_permissions.contains("\"/nix\"="));
+        assert_eq!(
+            after_permissions.matches("=\"write\"").count(),
+            before_permissions.to_str().unwrap().matches("=\"write\"").count()
+        );
+        assert!(after_permissions.contains(&format!(
             "{}=\"read\"",
             toml_basic_string(binding.helper_path.to_str().unwrap())
         )));
