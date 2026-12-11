@@ -280,9 +280,13 @@ pub(super) fn requires_runtime_bound_evidence(
         .iter()
         .any(|profile| profile.worker_runtime.is_some())
         || runs.iter().any(|run| {
-            run.profile_binding
+            run.measurements
                 .as_ref()
-                .is_some_and(ObservedProfileBinding::worker_uses_secondary_runtime)
+                .is_some_and(super::ObservedRunMeasurements::captured_runtime_bound_comparison)
+                || run
+                    .profile_binding
+                    .as_ref()
+                    .is_some_and(ObservedProfileBinding::worker_uses_secondary_runtime)
         })
 }
 

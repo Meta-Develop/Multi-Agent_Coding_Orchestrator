@@ -1415,7 +1415,7 @@ mod tests {
         let mut unpriced = run.clone();
         let unpriced_measurements = unpriced.measurements.as_mut().unwrap();
         assert!(unpriced_measurements.pricing.is_none());
-        unpriced_measurements.bind_captured_role_identity(&binding)?;
+        unpriced_measurements.bind_captured_role_identity(&binding, false)?;
         unpriced.profile_binding = Some(binding.clone());
         assert_eq!(
             compare_runtime_bound_runs(&unpriced, &unpriced),
@@ -1434,7 +1434,7 @@ mod tests {
             )
         );
 
-        let mut inherited = replay.clone();
+        let mut inherited = unpriced.clone();
         inherited
             .profile_binding
             .as_mut()
@@ -1443,7 +1443,15 @@ mod tests {
             .get_mut(&AgentRole::Worker)
             .unwrap()
             .requested_runtime = SupervisorRuntime::Grok;
+        inherited
+            .measurements
+            .as_mut()
+            .unwrap()
+            .bind_captured_role_identity(inherited.profile_binding.as_ref().unwrap(), true)?;
         assert!(manifest.profiles[0].worker_runtime.is_none());
+        // Removing the public binding cannot turn a captured mixed cell into a
+        // legacy same-runtime observation, even when both arms omit it.
+        inherited.profile_binding = None;
         let runtime_bound = super::super::runtime_binding::requires_runtime_bound_evidence(
             &manifest,
             std::slice::from_ref(&inherited),
@@ -1464,7 +1472,7 @@ mod tests {
             ExecutionTelemetryComparability::Incomparable
         );
 
-        measurements.bind_captured_role_identity(&binding)?;
+        measurements.bind_captured_role_identity(&binding, false)?;
         run.profile_binding = Some(binding);
         run.measurements = Some(measurements);
         assert_eq!(
@@ -1495,7 +1503,7 @@ mod tests {
             .measurements
             .as_mut()
             .unwrap()
-            .bind_captured_role_identity(changed.profile_binding.as_ref().unwrap())?;
+            .bind_captured_role_identity(changed.profile_binding.as_ref().unwrap(), false)?;
         assert_eq!(
             compare_runtime_bound_runs(&run, &changed).0,
             RequirementFourComparability::DispatchGroundedSelectionsDiffer

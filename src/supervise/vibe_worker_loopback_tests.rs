@@ -190,24 +190,16 @@ fn vibe_worker_loopback_http_429_retries_once_and_settles_reported_usage() -> Re
     let _runtime = runtime_executables::bind_new(&repo, &run_id, options.runtime, &program, &[])?;
     let mut writer =
         ArtifactRunWriter::reserve(&repo, RunArtifactFamily::Supervise, run_id.clone(), "test")?;
-    let metadata = SupervisorPlanMetadata {
-        assignment_schedule: vec![AssignmentScheduleEntry {
-            assignment_id: assignment.id.clone(),
-            parent_assignment_id: None,
-            depth: 1,
-            flattened_index: 0,
-        }],
-        ..Default::default()
-    };
+    let metadata = &loaded.plan_metadata;
     schema_artifacts::write_plan_snapshot(
         &mut writer,
         Path::new("assignments/supervisor-plan.json"),
         plan,
         &loaded.consultant,
         &loaded.assignment_metadata,
-        &metadata,
+        metadata,
     )?;
-    messaging_bridge::initialize_supervisor_messaging_session(&mut writer, plan, &metadata)?;
+    messaging_bridge::initialize_supervisor_messaging_session(&mut writer, plan, metadata)?;
     let run_dir = writer.run_dir().to_path_buf();
     let dirs = RunDirs::for_writer(&writer);
     schema_artifacts::write_worker_schema(

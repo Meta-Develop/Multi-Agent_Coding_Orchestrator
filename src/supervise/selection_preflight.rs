@@ -476,6 +476,22 @@ pub fn evaluate_supervisor_selection_preflight(
                 }),
                 ReviewLensBackendConfig::Precomputed { .. } => None,
             };
+            if runtime_name == SupervisorRuntime::GeminiCli.as_str()
+                && request
+                    .as_ref()
+                    .is_some_and(|request| request.effort.is_some())
+            {
+                let mut diagnostic = unavailable_diagnostic(
+                    AgentRole::Auditor,
+                    Some(lens.id.clone()),
+                    request,
+                    crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT.to_string(),
+                );
+                diagnostic.status = SelectionPreflightStatus::Rejected;
+                diagnostic.rejection = Some(SelectionPreflightRejection::InvalidContract);
+                diagnostics.push(diagnostic);
+                continue;
+            }
             let Some(baseline) = frozen.roles.get(&AgentRole::Auditor) else {
                 diagnostics.push(unavailable_diagnostic(
                     AgentRole::Auditor,

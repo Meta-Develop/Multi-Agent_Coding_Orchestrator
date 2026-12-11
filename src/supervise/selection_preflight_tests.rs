@@ -47,6 +47,32 @@ fn plan() -> Result<SupervisorPlan> {
 }
 
 #[test]
+fn gemini_preflight_rejects_authored_auditor_role_and_lens_effort() -> Result<()> {
+    let _policy = bind_fixture_routing_policy()?;
+    let plan = plan()?;
+    let inputs = frozen_preflight_fixture(&plan)?;
+    let report =
+        evaluate_supervisor_selection_preflight(&plan, SupervisorRuntime::GeminiCli, inputs)?;
+    for lens in [None, Some("authored")] {
+        let diagnostic = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.role == AgentRole::Auditor && entry.lens_id.as_deref() == lens)
+            .context("Gemini Auditor refusal")?;
+        assert_eq!(
+            diagnostic.rejection,
+            Some(SelectionPreflightRejection::InvalidContract)
+        );
+        assert_eq!(
+            diagnostic.message,
+            crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT
+        );
+    }
+    assert!(!report.compatible);
+    Ok(())
+}
+
+#[test]
 fn collects_researcher_auditor_and_lens_rejections_from_one_snapshot() -> Result<()> {
     let _policy = bind_fixture_routing_policy()?;
     let plan = plan()?;

@@ -2399,10 +2399,13 @@ fn authored_role_selection(
         return Ok((None, None));
     };
     let runtime = authored_override_runtime(plan, role, primary)?;
+    if runtime == SupervisorRuntime::GeminiCli
+        && matches!(role, AgentRole::Worker | AgentRole::Auditor)
+        && configured.reasoning_effort.is_some()
+    {
+        bail!(crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT);
+    }
     if role == AgentRole::Worker && runtime == SupervisorRuntime::GeminiCli {
-        if configured.reasoning_effort.is_some() {
-            bail!(crate::external_agent::gemini_bridge::UNSUPPORTED_EFFORT);
-        }
         let model = configured
             .model
             .as_deref()

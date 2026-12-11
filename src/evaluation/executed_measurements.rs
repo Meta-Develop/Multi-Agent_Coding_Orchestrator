@@ -49,6 +49,7 @@ pub(crate) struct ParentReviewCaptureProof {
     public_measurements_sha256: String,
     held_out_evidence_sha256: String,
     role_identity_sha256: Option<String>,
+    runtime_bound_comparison: bool,
 }
 
 /// Typed measurements bound to one held-out profile repetition.
@@ -116,11 +117,19 @@ impl ObservedRunMeasurements {
     pub(super) fn bind_captured_role_identity(
         &mut self,
         binding: &super::ObservedProfileBinding,
+        runtime_bound_comparison: bool,
     ) -> Result<()> {
         if let Some(proof) = &mut self.parent_review_capture_proof {
             proof.role_identity_sha256 = Some(sha256_hex(&serde_json::to_vec(binding)?));
+            proof.runtime_bound_comparison = runtime_bound_comparison;
         }
         Ok(())
+    }
+
+    pub(super) fn captured_runtime_bound_comparison(&self) -> bool {
+        self.parent_review_capture_proof
+            .as_ref()
+            .is_some_and(|proof| proof.runtime_bound_comparison)
     }
 
     pub(super) fn captured_role_identity_matches(
@@ -361,6 +370,7 @@ fn seal_parent_review_capture_proof(
         held_out_evidence_sha256: hash_held_out_evidence_for_proof(held_out)
             .expect("held-out evidence was sealed immediately after in-process capture"),
         role_identity_sha256: None,
+        runtime_bound_comparison: false,
     }
 }
 

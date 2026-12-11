@@ -815,7 +815,7 @@ where
                         ArtifactFileDisposition::PrivateEvidence,
                     )?;
                     profile_binding.observe(&reader);
-                    measurements.bind_captured_role_identity(&profile_binding)?;
+                    measurements.bind_captured_role_identity(&profile_binding, paid_comparison)?;
                     Ok((
                         report.success,
                         Some(prefix.join(report_relative)),
