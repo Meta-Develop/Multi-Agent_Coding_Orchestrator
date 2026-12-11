@@ -14396,10 +14396,7 @@ impl EnvironmentPreflightProcessEvidence {
 
     fn record_error(&mut self, error: &ProcessRunError) {
         if let Some(evidence) = error.pre_release_rollback_evidence() {
-            let verified = evidence.process_tree.is_verified_empty()
-                && evidence.side_effects.is_verified()
-                && evidence.process_error.is_none()
-                && evidence.stdin_error.is_none();
+            let verified = evidence.rollback_verified();
             self.record(
                 if verified {
                     evidence.process_tree
@@ -14493,6 +14490,11 @@ impl EnvironmentPreflightProcessEvidence {
 }
 
 fn process_run_error_definitely_before_process_start(error: &ProcessRunError) -> bool {
+    if matches!(error, ProcessRunError::IoSetup { .. }) {
+        return error
+            .pre_release_rollback_evidence()
+            .is_some_and(crate::process_runner::ProcessFailureEvidence::rollback_verified);
+    }
     matches!(
         error,
         ProcessRunError::Cancelled { evidence: None, .. }

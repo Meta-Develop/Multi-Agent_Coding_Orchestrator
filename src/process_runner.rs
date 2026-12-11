@@ -3090,6 +3090,15 @@ pub struct ProcessFailureEvidence {
     pub stdin_error: Option<String>,
 }
 
+impl ProcessFailureEvidence {
+    pub(crate) fn rollback_verified(&self) -> bool {
+        self.process_tree.is_verified_empty()
+            && self.side_effects.is_verified()
+            && self.process_error.is_none()
+            && self.stdin_error.is_none()
+    }
+}
+
 /// Live rollback evidence from the runner, never reconstructed from error text.
 #[derive(Debug, Error)]
 #[error("{message}")]
@@ -3278,6 +3287,18 @@ impl ProcessRunError {
             .get_ref()?
             .downcast_ref::<PreReleaseRollbackFailure>()
             .map(|failure| &failure.evidence)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn pre_release_io_setup_for_test(evidence: ProcessFailureEvidence) -> Self {
+        Self::IoSetup {
+            label: "fixture target".to_string(),
+            command: "fixture".to_string(),
+            source: std::io::Error::other(PreReleaseRollbackFailure {
+                message: "fixture pre-release refusal".to_string(),
+                evidence,
+            }),
+        }
     }
 
     /// Typed pre-spawn failure when Required Linux containment cannot find a

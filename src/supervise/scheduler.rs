@@ -7399,7 +7399,6 @@ fn terminal_review_matches(
             || !auditor.read_only
             || !verdict.reported
             || !verdict.validation_errors.is_empty()
-            || verdict.effective_verdict == ReviewLensVerdictStatus::ProceduralFailure
             || (verdict.effective_verdict == ReviewLensVerdictStatus::Accept
                 && report_failed(auditor))
             || normalize_paths(auditor.reviewed_paths.clone())
@@ -7433,8 +7432,8 @@ fn terminal_review_matches(
         });
     }
     // The original in-memory aggregate attests to the parent-built requests.
-    // Re-aggregation checks retained descriptors, bindings and counts against
-    // one another without granting authority to a deserialized aggregate.
+    // Re-aggregation checks retained descriptors, bindings and counts and
+    // applies the plan's policy to procedural failures.
     crate::review::aggregate_review_lenses(
         &active_lenses,
         plan.review_aggregation_policy,
@@ -9182,6 +9181,17 @@ mod selection_policy_tests {
         Vec<OrchestratorReviewReport>,
         BTreeMap<String, SupervisorCandidateInspection>,
     )> {
+        publication_proof_with_procedural_lens(plan, None)
+    }
+
+    fn publication_proof_with_procedural_lens(
+        plan: SupervisorPlan,
+        procedural_lens: Option<usize>,
+    ) -> Result<(
+        SupervisorPlan,
+        Vec<OrchestratorReviewReport>,
+        BTreeMap<String, SupervisorCandidateInspection>,
+    )> {
         let mut reports = Vec::new();
         let mut inspections = BTreeMap::new();
         for assignment in &plan.assignments {
@@ -9215,7 +9225,17 @@ mod selection_policy_tests {
                 .review_lenses
                 .iter()
                 .zip(&requests)
-                .map(|(lens, request)| {
+                .enumerate()
+                .map(|(index, (lens, request))| {
+                    if Some(index) == procedural_lens {
+                        return ReviewLensVerdict::for_lens(
+                            lens,
+                            request.request_binding.clone(),
+                            ReviewLensVerdictStatus::ProceduralFailure,
+                            coverage.clone(),
+                            Vec::new(),
+                        );
+                    }
                     let evidence_content = serde_json::to_string(&serde_json::json!({
                         "fixture": "publication-proof",
                         "request": request,
@@ -10536,6 +10556,66 @@ mod selection_policy_tests {
             &reports,
             &inspections,
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_publication_applies_review_quorum_to_a_procedural_verdict() -> Result<()> {
+        let procedural_lens = 1;
+        for (policy, expected_decision) in [
+            (
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 2 },
+                ReviewAggregationDecision::Accept,
+            ),
+            (
+                ReviewAggregationPolicy::ValidatedQuorum { minimum_accepts: 3 },
+                ReviewAggregationDecision::ProceduralFailure,
+            ),
+            (
+                ReviewAggregationPolicy::AllMustAccept,
+                ReviewAggregationDecision::ProceduralFailure,
+            ),
+        ] {
+            let mut plan = test_plan();
+            plan.assignments = vec![terminal_worker_assignment("worker-a")];
+            plan.review_aggregation_policy = policy;
+            // The auditor reported full coverage, but its process failed.
+            let (plan, mut reports, inspections) =
+                publication_proof_with_procedural_lens(plan, Some(procedural_lens))?;
+            let aggregate = reports[0].review_lens_aggregate.as_ref().unwrap();
+            assert_eq!(aggregate.decision, expected_decision);
+            assert_eq!(aggregate.procedural_failures, 1);
+            assert!(aggregate.lens_verdicts[procedural_lens]
+                .validation_errors
+                .is_empty());
+
+            let publishable = |reports: &[OrchestratorReviewReport]| {
+                terminal_publishable(
+                    true,
+                    SupervisorRuntime::Grok,
+                    SupervisorExecutionRuntime::Verified,
+                    &plan,
+                    reports,
+                    &inspections,
+                )
+            };
+            let accepted = expected_decision == ReviewAggregationDecision::Accept;
+            assert_eq!(publishable(&reports), accepted, "{policy:?}");
+            if accepted {
+                reports[0].audit_reports[procedural_lens]
+                    .reviewed_paths
+                    .clear();
+                reports[0]
+                    .review_lens_aggregate
+                    .as_mut()
+                    .unwrap()
+                    .lens_verdicts[procedural_lens]
+                    .coverage
+                    .paths
+                    .clear();
+                assert!(!publishable(&reports));
+            }
+        }
         Ok(())
     }
 

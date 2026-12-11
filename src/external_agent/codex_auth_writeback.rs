@@ -747,12 +747,15 @@ mod tests {
     };
     use super::super::{
         admit_codex_launch_auth, codex_runtime_model_catalog_auth,
-        set_injected_codex_auth_home_for_test, ExternalAgentCommand,
+        process_run_error_definitely_before_process_start, set_injected_codex_auth_home_for_test,
+        ExternalAgentCommand,
     };
     use crate::account_authority::authority_socket_config::CamAuthoritySocketTestGuard;
     use crate::process_runner::{
         run_process, run_process_interactive, ContainmentBackend, ContainmentPolicy,
-        EnvironmentMode, ProcessOutput, ProcessSpec, ProcessTreeEvidence, StdinMode,
+        EnvironmentMode, ProcessFailureEvidence, ProcessOutput, ProcessRunError, ProcessSpec,
+        ProcessTreeEvidence, SideEffectConfinementEvidence, SideEffectConfinementProfileKind,
+        StdinMode,
     };
 
     fn auth_bytes(account: &str, refresh: &str) -> Vec<u8> {
@@ -1451,6 +1454,84 @@ if IFS= read -r message; then exit 19; fi
             lease.finish(&auth, capture_staged_codex_auth(staged_home.path()), true)?;
         }
         fs::write(root.join(format!("completed-{index}")), b"completed")?;
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_fence_clears_only_after_verified_pre_release_io_rollback() -> Result<()> {
+        let _socket = CamAuthoritySocketTestGuard::install(None);
+        let backend = ContainmentBackend::SystemdUserService;
+        let profile = SideEffectConfinementProfileKind::ExternalCodex;
+        let verified = ProcessFailureEvidence {
+            stdout: Default::default(),
+            stderr: Default::default(),
+            process_tree: ProcessTreeEvidence::VerifiedEmpty(backend),
+            side_effects: SideEffectConfinementEvidence::Verified(profile),
+            process_error: None,
+            stdin_error: None,
+        };
+        for (error, clears_fence) in [
+            (
+                ProcessRunError::pre_release_io_setup_for_test(verified.clone()),
+                true,
+            ),
+            (
+                ProcessRunError::pre_release_io_setup_for_test(ProcessFailureEvidence {
+                    process_tree: ProcessTreeEvidence::Unverified(backend),
+                    ..verified.clone()
+                }),
+                false,
+            ),
+            (
+                ProcessRunError::pre_release_io_setup_for_test(ProcessFailureEvidence {
+                    side_effects: SideEffectConfinementEvidence::Unverified(profile),
+                    ..verified.clone()
+                }),
+                false,
+            ),
+            (
+                ProcessRunError::pre_release_io_setup_for_test(ProcessFailureEvidence {
+                    process_error: Some("fixture cleanup failure".to_string()),
+                    ..verified
+                }),
+                false,
+            ),
+            (
+                ProcessRunError::IoSetup {
+                    label: "fixture target".to_string(),
+                    command: "fixture".to_string(),
+                    source: std::io::Error::other("fixture pre-release refusal"),
+                },
+                false,
+            ),
+        ] {
+            let launch = jwt_auth_bytes("acct-1", "eyJleHAiOjF9");
+            let (dir, source) = trusted_source_fixture(&launch)?;
+            let staged = tempfile::tempdir_in(dir.path())?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let cancellation = ProcessCancellation::new();
+            let (auth, lease) =
+                admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation)?;
+            let auth = auth.context("fixture auth missing")?;
+            let lease = lease.context("fixture lease missing")?;
+            let (staged_auth, lease) = lease.prepare_target(&auth, deadline, Ok)?;
+            let lease = lease.context("fixture must arm the refresh fence")?;
+            let target_may_have_run = !process_run_error_definitely_before_process_start(&error);
+            let settlement = lease.finish(&auth, Ok(Some(staged_auth)), target_may_have_run);
+            assert_eq!(settlement.is_ok(), clears_fence, "{error}");
+            assert_eq!(read_source(&source), launch);
+
+            let next = admit_fixture(dir.path(), Some(staged.path()), deadline, &cancellation);
+            if clears_fence {
+                assert!(next?.1.is_some());
+            } else {
+                let error = next.err().context("the source must remain fenced")?;
+                assert!(matches!(
+                    error.downcast_ref::<CodexAuthLeaseFailure>(),
+                    Some(CodexAuthLeaseFailure::Unsettled)
+                ));
+            }
+        }
         Ok(())
     }
 
