@@ -173,6 +173,7 @@ fn host_git_version() -> anyhow::Result<String> {
         .with_environment(EnvironmentMode::ClearAndSet(environment))
         .with_stdin(StdinMode::Null)
         .with_timeout(Some(GIT_VERSION_TIMEOUT))
+        .with_active_session_low_load()
         .with_containment(ContainmentPolicy::TrustedBestEffort),
     )
     .context("failed to run git --version")?;

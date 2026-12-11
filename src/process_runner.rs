@@ -9,7 +9,7 @@ pub(crate) use input_snapshot::ReadOnlyInputSnapshot;
 #[path = "active_session_gate/owned_tree.rs"]
 mod owned_active_session;
 #[cfg(target_os = "linux")]
-use owned_active_session::{install_owned_group_entry, MonitorTree, OwnedGroup, OwnedTree};
+use owned_active_session::OwnedTree;
 use owned_active_session::{ActiveSessionAdmission, ActiveSessionClock, ActiveSessionMonitor};
 #[cfg(target_os = "linux")]
 mod claude;
@@ -46,7 +46,7 @@ use std::{
         Arc, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -2494,6 +2494,8 @@ pub struct ProcessSpec {
     /// An enclosing operation may already have spent part of its budget preparing this spec.
     absolute_deadline: Option<Instant>,
     active_session_wall_deadline: Option<Instant>,
+    active_session_unix_deadline_millis: Option<u64>,
+    active_session_low_load: bool,
     active_session_gate_config: Option<ActiveSessionGateConfig>,
     active_session_gate_run_dir: Option<PathBuf>,
     pub stdout: StreamCapture,
@@ -2586,6 +2588,8 @@ impl ProcessSpec {
             timeout: None,
             absolute_deadline: None,
             active_session_wall_deadline: None,
+            active_session_unix_deadline_millis: None,
+            active_session_low_load: false,
             active_session_gate_config: None,
             active_session_gate_run_dir: None,
             stdout: StreamCapture::bounded(capture_limit_bytes),
@@ -2631,6 +2635,8 @@ impl ProcessSpec {
             timeout: None,
             absolute_deadline: None,
             active_session_wall_deadline: None,
+            active_session_unix_deadline_millis: None,
+            active_session_low_load: false,
             active_session_gate_config: None,
             active_session_gate_run_dir: None,
             stdout: StreamCapture::bounded(capture_limit_bytes),
@@ -2824,6 +2830,15 @@ impl ProcessSpec {
         self
     }
 
+    /// Also checks the original Unix epoch cutoff against the current system clock.
+    pub fn with_active_session_unix_deadline_millis(mut self, deadline: u64) -> Self {
+        self.active_session_unix_deadline_millis = Some(
+            self.active_session_unix_deadline_millis
+                .map_or(deadline, |previous| previous.min(deadline)),
+        );
+        self
+    }
+
     fn elapsed_deadline(&self, started: Instant) -> Result<Option<Instant>, ProcessRunError> {
         self.timeout
             .map(|timeout| {
@@ -2858,6 +2873,12 @@ impl ProcessSpec {
 
     pub fn with_stderr(mut self, stderr: StreamCapture) -> Self {
         self.stderr = stderr;
+        self
+    }
+
+    /// Exempts a bounded, internal read-only probe from the worker launch gate.
+    pub(crate) fn with_active_session_low_load(mut self) -> Self {
+        self.active_session_low_load = true;
         self
     }
 
@@ -3581,11 +3602,6 @@ fn run_process_cancellable_with_interaction(
         current_dir: spec.current_dir.clone(),
         source,
     })?;
-    #[cfg(all(test, target_os = "linux"))]
-    if start_gate_fixture_tests::enabled() {
-        return start_gate_fixture_tests::run(&spec, start_gate.as_deref_mut());
-    }
-
     if let StdinMode::Bytes(bytes) = &spec.stdin {
         if bytes.len() > spec.max_stdin_bytes {
             return Err(ProcessRunError::StdinTooLarge {
@@ -3602,13 +3618,15 @@ fn run_process_cancellable_with_interaction(
             current_dir: spec.current_dir.clone(),
             source,
         })?;
-    if active_session.is_some() && !cfg!(target_os = "linux") {
+    if active_session.is_some()
+        && (!cfg!(target_os = "linux") || spec.containment != ContainmentPolicy::Required)
+    {
         return Err(ProcessRunError::ContainmentUnavailable {
             label: spec.label.clone(),
             command: command_display,
             source: io::Error::new(
                 io::ErrorKind::Unsupported,
-                "active-session gating has no verified suspension backend on this platform",
+                "active-session gating requires verified Linux systemd cgroup v2 containment",
             ),
         });
     }
@@ -3620,6 +3638,10 @@ fn run_process_cancellable_with_interaction(
         &command_display,
         &mut deadlines,
     )?;
+    #[cfg(all(test, target_os = "linux"))]
+    if active_session.is_none() && start_gate_fixture_tests::enabled() {
+        return start_gate_fixture_tests::run(&spec, start_gate.as_deref_mut());
+    }
     let reserved_mechanical_executor = match spec.take_mechanical_executor_proof() {
         Some(proof) => {
             Some(
@@ -3742,7 +3764,7 @@ fn run_process_cancellable_with_interaction(
     }
     timings.enter("command_build", Instant::now());
     let command = if active_session.is_some() {
-        prepared_process_tree.build_command_with_active_session(&spec, true)
+        prepared_process_tree.build_command_with_active_session(&spec)
     } else {
         prepared_process_tree.build_command(&spec)
     };
@@ -3810,57 +3832,16 @@ fn run_process_cancellable_with_interaction(
         "child spawn gate",
     )
     .map_err(|error| timings.timeout_context(error))?;
-    #[cfg(target_os = "linux")]
-    let group_worker = if prepared_process_tree.launches_active_session_group() {
-        register_active_session_worker(active_session.as_ref(), &spec.label, &command_display)?
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let group_worker = None;
-    let mut spawn = || {
-        command.spawn().map_err(|source| ProcessRunError::Spawn {
-            label: spec.label.clone(),
-            command: command_display.clone(),
-            current_dir: spec.current_dir.clone(),
-            source: with_phase_diagnostics(source, timings.snapshot(Instant::now())),
-        })
-    };
-    #[cfg(target_os = "linux")]
-    let spawn_result = match (active_session.as_ref(), group_worker.as_deref()) {
-        // The private group and its inherited containment filter are installed in
-        // pre_exec. Publish the token and start the workload in one release.
-        (Some(admission), Some(worker)) => admission
-            .release(
-                worker,
-                &mut deadlines,
-                cancellation,
-                &spec.label,
-                &command_display,
-                |_| spawn(),
-            )
-            .and_then(|result| result),
-        _ => spawn(),
-    };
-    #[cfg(not(target_os = "linux"))]
-    let spawn_result = spawn();
-    let mut child = match spawn_result {
-        Ok(child) => child,
-        Err(error) => {
-            #[cfg(target_os = "linux")]
-            // A failed spawn never executed the workload.
-            if let Some(worker) = group_worker {
-                return Err(append_process_run_error_cleanup(
-                    error,
-                    retire_active_session_worker(worker)
-                        .err()
-                        .map(|source| source.to_string()),
-                ));
-            }
-            return Err(error);
-        }
-    };
-    let operation_deadline = deadlines.setup();
+    deadlines
+        .fixed
+        .ensure_budget(&spec.label, &command_display, "child spawn gate")
+        .map_err(|error| timings.timeout_context(error))?;
+    let mut child = command.spawn().map_err(|source| ProcessRunError::Spawn {
+        label: spec.label.clone(),
+        command: command_display.clone(),
+        current_dir: spec.current_dir.clone(),
+        source: with_phase_diagnostics(source, timings.snapshot(Instant::now())),
+    })?;
     #[cfg(test)]
     if let Some(marker) = env::var_os("MARS_TEST_AFTER_CHILD_SPAWN_MARKER") {
         if let Err(source) = fs::write(marker, b"spawned") {
@@ -3890,7 +3871,6 @@ fn run_process_cancellable_with_interaction(
             return Err(append_process_run_error_cleanup(error, cleanup));
         }
     };
-    attached_process_tree.active_session_worker = group_worker;
     if cancellation.is_cancelled() {
         return Err(cancel_attached_process(
             &mut attached_process_tree,
@@ -4125,29 +4105,23 @@ fn run_process_cancellable_with_interaction(
         None
     };
     #[cfg(target_os = "linux")]
-    if active_session.is_some() && spec.containment == ContainmentPolicy::Required {
+    if let Some(admission) = active_session.as_ref() {
         let phase = "active-session start gate";
-        let admission = await_active_session_admission(
-            active_session.as_ref(),
-            cancellation,
-            &spec,
-            &command_display,
-            &mut deadlines,
-        )
-        .and_then(|()| {
-            attached_process_tree
-                .bind_active_session_tree(&mut child, deadlines.setup(), cancellation)
-                .map_err(|source| {
-                    process_ownership_error(spec.label.clone(), command_display.clone(), source)
-                })?;
-            attached_process_tree.active_session_worker = register_active_session_worker(
-                active_session.as_ref(),
-                &spec.label,
-                &command_display,
-            )?;
-            Ok(())
-        });
-        if let Err(error) = admission {
+        let binding = admission
+            .wait(cancellation, &spec.label, &command_display, &mut deadlines)
+            .and_then(|()| {
+                attached_process_tree
+                    .bind_active_session_tree(&mut child, deadlines.setup(), cancellation)
+                    .map_err(|source| {
+                        process_ownership_error(spec.label.clone(), command_display.clone(), source)
+                    })?;
+                attached_process_tree.active_session_worker =
+                    admission.register_worker().map_err(|source| {
+                        process_ownership_error(spec.label.clone(), command_display.clone(), source)
+                    })?;
+                Ok(())
+            });
+        if let Err(error) = binding {
             if error.is_cancelled() || cancellation.is_cancelled() {
                 return Err(cancel_attached_process(
                     &mut attached_process_tree,
@@ -4184,7 +4158,7 @@ fn run_process_cancellable_with_interaction(
     #[cfg(target_os = "linux")]
     if let Some(active_session) = active_session {
         if let Err(source) =
-            process_tree.start_active_session_monitor(active_session, cancellation, deadlines.wall)
+            process_tree.start_active_session_monitor(active_session, cancellation, deadlines.fixed)
         {
             let error =
                 process_ownership_error(spec.label.clone(), command_display.clone(), source);
@@ -4244,7 +4218,7 @@ fn run_process_cancellable_with_interaction(
             };
             session.lifecycle_process = lifecycle_process;
             session.active_session_clock = active_session_clock.clone();
-            session.wall_deadline = deadlines.wall;
+            session.fixed_deadline = deadlines.fixed;
             #[cfg(target_os = "linux")]
             if matches!(
                 spec.side_effects.kind(),
@@ -4294,7 +4268,7 @@ fn run_process_cancellable_with_interaction(
         let test_observed_at = PROCESS_WAIT_TEST_HOOK
             .with(|hook| hook.borrow_mut().as_mut().map(|hook| hook(&mut child)));
         if status.is_none() {
-            status = match process_tree.try_wait(&mut child) {
+            status = match child.try_wait() {
                 Ok(status) => status,
                 Err(source) => {
                     let evidence = cleanup_after_wait_error(
@@ -4317,9 +4291,7 @@ fn run_process_cancellable_with_interaction(
         let observed_at = Instant::now();
         #[cfg(test)]
         let observed_at = test_observed_at.unwrap_or(observed_at);
-        let wall_expired = deadlines
-            .wall
-            .is_some_and(|deadline| observed_at >= deadline);
+        let wall_expired = deadlines.fixed.expired_at(observed_at);
         if !wall_expired
             && active_session_clock
                 .as_ref()
@@ -4546,6 +4518,10 @@ fn await_active_session_admission(
 ) -> Result<(), ProcessRunError> {
     if let Some(admission) = admission {
         admission.wait(cancellation, &spec.label, command, deadlines)?;
+    } else if deadlines.fixed.unix_millis.is_some() {
+        deadlines
+            .fixed
+            .ensure_budget(&spec.label, command, "preflight")?;
     }
     Ok(())
 }
@@ -4556,19 +4532,76 @@ fn earliest_deadline(left: Option<Instant>, right: Option<Instant>) -> Option<In
 
 struct ProcessDeadlines {
     elapsed: Option<Instant>,
-    wall: Option<Instant>,
+    fixed: FixedProcessDeadline,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FixedProcessDeadline {
+    monotonic: Option<Instant>,
+    unix_millis: Option<u64>,
+}
+
+impl FixedProcessDeadline {
+    fn is_set(self) -> bool {
+        self.monotonic.is_some() || self.unix_millis.is_some()
+    }
+
+    fn remaining_at(self, now: Instant) -> Option<Duration> {
+        let monotonic = self
+            .monotonic
+            .map(|cutoff| cutoff.saturating_duration_since(now));
+        let wall = self.unix_millis.map(|cutoff| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(Duration::ZERO, |now| {
+                    Duration::from_millis(cutoff).saturating_sub(now)
+                })
+        });
+        monotonic.into_iter().chain(wall).min()
+    }
+
+    fn expired_at(self, now: Instant) -> bool {
+        self.remaining_at(now)
+            .is_some_and(|remaining| remaining.is_zero())
+    }
+
+    fn ensure_budget(
+        self,
+        label: &str,
+        command: &str,
+        phase: &'static str,
+    ) -> Result<(), ProcessRunError> {
+        if self.expired_at(Instant::now()) {
+            return Err(setup_timeout_error(
+                label,
+                command,
+                phase,
+                "the fixed operation deadline was exhausted before command release",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ProcessDeadlines {
     fn new(spec: &ProcessSpec, started: Instant) -> Result<Self, ProcessRunError> {
         Ok(Self {
             elapsed: spec.elapsed_deadline(started)?,
-            wall: spec.wall_deadline(),
+            fixed: FixedProcessDeadline {
+                monotonic: spec.wall_deadline(),
+                unix_millis: spec.active_session_unix_deadline_millis,
+            },
         })
     }
 
     fn setup(&self) -> Option<Instant> {
-        earliest_deadline(self.elapsed, self.wall)
+        earliest_deadline(self.elapsed, self.fixed.monotonic)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn setup_expired(&self) -> bool {
+        let now = Instant::now();
+        self.fixed.expired_at(now) || self.elapsed.is_some_and(|deadline| now >= deadline)
     }
 
     fn extend_for_hold(

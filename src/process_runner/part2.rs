@@ -648,21 +648,11 @@ enum PreparedContainmentBackend {
     WindowsJob,
     #[cfg(unix)]
     UnixProcessGroup,
-    #[cfg(target_os = "linux")]
-    LinuxActiveSessionGroup,
     #[cfg(not(any(unix, target_os = "windows")))]
     DirectChild,
 }
 
 impl PreparedProcessTree {
-    #[cfg(target_os = "linux")]
-    fn launches_active_session_group(&self) -> bool {
-        matches!(
-            self.backend,
-            PreparedContainmentBackend::LinuxActiveSessionGroup
-        )
-    }
-
     fn prepare_native_entry(
         &mut self,
         spec: &ProcessSpec,
@@ -837,26 +827,20 @@ impl PreparedProcessTree {
         }
     }
 
-    fn build_command(&mut self, spec: &ProcessSpec) -> io::Result<Command> {
-        self.build_command_with_active_session(spec, false)
+    fn build_command_with_active_session(&mut self, _spec: &ProcessSpec) -> io::Result<Command> {
+        #[cfg(target_os = "linux")]
+        if let PreparedContainmentBackend::Systemd(unit) = &mut self.backend {
+            // The runner excludes paused time. The independent orphan fuse remains active.
+            return unit.build_command_with_runtime_timeout(_spec, None);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "active-session gating requires verified Linux systemd cgroup v2 containment",
+        ))
     }
 
-    fn build_command_with_active_session(
-        &mut self,
-        spec: &ProcessSpec,
-        _gated: bool,
-    ) -> io::Result<Command> {
-        #[cfg(target_os = "linux")]
-        if _gated && matches!(self.backend, PreparedContainmentBackend::UnixProcessGroup) {
-            self.backend = PreparedContainmentBackend::LinuxActiveSessionGroup;
-        }
+    fn build_command(&mut self, spec: &ProcessSpec) -> io::Result<Command> {
         match &mut self.backend {
-            #[cfg(target_os = "linux")]
-            PreparedContainmentBackend::Systemd(unit) if _gated => {
-                // Paused time is excluded by the runner. Keep the independent
-                // orphan safety fuse in service even when its normal budget is paused.
-                unit.build_command_with_runtime_timeout(spec, None)
-            }
             #[cfg(target_os = "linux")]
             PreparedContainmentBackend::Systemd(unit) => unit.build_command(spec),
             #[cfg(target_os = "windows")]
@@ -881,20 +865,22 @@ impl PreparedProcessTree {
             }
             #[cfg(unix)]
             PreparedContainmentBackend::UnixProcessGroup => {
-                use std::os::unix::process::CommandExt;
-                let mut command = compatibility_unix_command(spec)?;
-                command.process_group(0);
-                Ok(command)
-            }
-            #[cfg(target_os = "linux")]
-            PreparedContainmentBackend::LinuxActiveSessionGroup => {
-                use std::os::unix::process::CommandExt;
-                let mut command = compatibility_unix_command(spec)?;
-                // SAFETY: this callback uses only syscalls to create a private session and
-                // pin descendants to it before any workload code can execute.
-                unsafe {
-                    command.pre_exec(install_owned_group_entry);
+                if spec.private_runtime_home
+                    || spec.private_runtime_codex_home
+                    || spec.private_runtime_grok_home
+                    || spec.private_runtime_cursor_home
+                    || spec.staged_codex_home.is_some()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "private runtime HOME requires the strict Linux systemd backend",
+                    ));
                 }
+                use std::os::unix::process::CommandExt;
+                let mut command = spec.command.build();
+                command.process_group(0);
+                command.current_dir(&spec.current_dir);
+                configure_environment(&mut command, &spec.environment);
                 Ok(command)
             }
             #[cfg(not(any(unix, target_os = "windows")))]
@@ -1029,17 +1015,6 @@ impl PreparedProcessTree {
                 backend: ProcessTreeBackend::UnixProcessGroup,
                 side_effects: self.side_effects,
             }),
-            #[cfg(target_os = "linux")]
-            PreparedContainmentBackend::LinuxActiveSessionGroup => {
-                let group = OwnedGroup::capture(child.id()).map_err(|source| {
-                    process_ownership_error(label.to_owned(), command.to_owned(), source)
-                })?;
-                Ok(AttachedProcessTree {
-                    active_session_worker: None,
-                    backend: ProcessTreeBackend::LinuxActiveSessionGroup(Arc::new(group)),
-                    side_effects: self.side_effects,
-                })
-            }
             #[cfg(not(any(unix, target_os = "windows")))]
             PreparedContainmentBackend::DirectChild => Ok(AttachedProcessTree {
                 active_session_worker: None,
@@ -1048,25 +1023,6 @@ impl PreparedProcessTree {
             }),
         }
     }
-}
-
-#[cfg(unix)]
-fn compatibility_unix_command(spec: &ProcessSpec) -> io::Result<Command> {
-    if spec.private_runtime_home
-        || spec.private_runtime_codex_home
-        || spec.private_runtime_grok_home
-        || spec.private_runtime_cursor_home
-        || spec.staged_codex_home.is_some()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "private runtime HOME requires the strict Linux systemd backend",
-        ));
-    }
-    let mut command = spec.command.build();
-    command.current_dir(&spec.current_dir);
-    configure_environment(&mut command, &spec.environment);
-    Ok(command)
 }
 
 struct AttachedProcessTree {
@@ -1132,8 +1088,6 @@ impl AttachedProcessTree {
             }
             #[cfg(unix)]
             ProcessTreeBackend::UnixProcessGroup => Ok(child.id()),
-            #[cfg(target_os = "linux")]
-            ProcessTreeBackend::LinuxActiveSessionGroup(_) => Ok(child.id()),
             #[cfg(target_os = "windows")]
             ProcessTreeBackend::WindowsJob(_) => Ok(child.id()),
             #[cfg(not(any(unix, target_os = "windows")))]
@@ -1150,12 +1104,7 @@ impl AttachedProcessTree {
             label,
             context,
         );
-        finish_active_session_cleanup(
-            &mut self.active_session_worker,
-            &self.backend,
-            child,
-            &mut cleanup,
-        );
+        finish_active_session_cleanup(&mut self.active_session_worker, child, &mut cleanup);
         cleanup
     }
 
@@ -1202,20 +1151,27 @@ impl AttachedProcessTree {
                                     cancellation,
                                     label,
                                     command,
-                                    |deadline| {
-                                        unit.signal_start_gate(&mut gate, deadline, cancellation)
+                                    |deadlines| {
+                                        unit.signal_start_gate(&mut gate, deadlines, cancellation)
                                     },
                                 ),
-                                _ => Ok(unit.signal_start_gate(
-                                    &mut gate,
-                                    deadlines.setup(),
-                                    cancellation,
-                                )),
+                                (Some(ActiveSessionAdmission::Supervised(_)), None) => {
+                                    Ok(Err(io::Error::other(
+                                        "active-session worker was not registered before release",
+                                    )))
+                                }
+                                (Some(admission), None) => admission
+                                    .wait(cancellation, label, command, deadlines)
+                                    .map(|()| {
+                                        unit.signal_start_gate(&mut gate, deadlines, cancellation)
+                                    }),
+                                _ => Ok(unit.signal_start_gate(&mut gate, deadlines, cancellation)),
                             }
                         }
                         Err(source) => Ok(Err(source)),
                     };
                 if !matches!(&released, Ok(Ok(()))) {
+                    let deadline_expired = deadlines.setup_expired();
                     if let Err(error) = unit.rollback_startup(label) {
                         fail_closed_stuck_owner(&format!(
                             "{label} systemd containment start-gate rollback: {error}"
@@ -1231,7 +1187,6 @@ impl AttachedProcessTree {
                     };
                     finish_active_session_cleanup(
                         &mut self.active_session_worker,
-                        &self.backend,
                         child,
                         &mut cleanup,
                     );
@@ -1265,10 +1220,7 @@ impl AttachedProcessTree {
                             process_ownership_error(label.to_string(), command.to_string(), source),
                             cleanup.error,
                         ))
-                    } else if deadlines
-                        .setup()
-                        .is_some_and(|deadline| Instant::now() >= deadline)
-                    {
+                    } else if deadline_expired || deadlines.setup_expired() {
                         Err(append_process_run_error_cleanup(
                             setup_timeout_error(
                                 label,
@@ -1288,10 +1240,7 @@ impl AttachedProcessTree {
             }
             #[cfg(target_os = "windows")]
             ProcessTreeBackend::WindowsJob(job) => {
-                if deadlines
-                    .setup()
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
+                if deadlines.setup_expired() {
                     let cleanup = job.cleanup(label, "startup timeout rollback", self.side_effects);
                     if cleanup.error.is_some() || !cleanup.process_tree.is_verified_empty() {
                         fail_closed_stuck_owner(&format!(
@@ -1327,8 +1276,6 @@ impl AttachedProcessTree {
             }
             #[cfg(unix)]
             ProcessTreeBackend::UnixProcessGroup => {}
-            #[cfg(target_os = "linux")]
-            ProcessTreeBackend::LinuxActiveSessionGroup(_) => {}
             #[cfg(not(any(unix, target_os = "windows")))]
             ProcessTreeBackend::DirectChild => {}
         }
@@ -1356,8 +1303,6 @@ enum ProcessTreeBackend {
     WindowsJob(WindowsJob),
     #[cfg(unix)]
     UnixProcessGroup,
-    #[cfg(target_os = "linux")]
-    LinuxActiveSessionGroup(Arc<OwnedGroup>),
     #[cfg(not(any(unix, target_os = "windows")))]
     DirectChild,
 }
@@ -1376,43 +1321,22 @@ impl ProcessTree {
         &mut self,
         admission: ActiveSessionAdmission,
         cancellation: &ProcessCancellation,
-        wall_deadline: Option<Instant>,
+        fixed_deadline: FixedProcessDeadline,
     ) -> io::Result<()> {
-        let tree = match &self.backend {
-            ProcessTreeBackend::Systemd(unit) => {
-                let tree = unit.active_session_tree.clone().ok_or_else(|| {
-                    io::Error::other(
-                        "active-session control is missing its verified cgroup binding",
-                    )
-                })?;
-                MonitorTree::Systemd(tree)
-            }
-            ProcessTreeBackend::LinuxActiveSessionGroup(group) => {
-                MonitorTree::LinuxGroup(group.clone())
-            }
-            _ => return Err(io::ErrorKind::Unsupported.into()),
+        let ProcessTreeBackend::Systemd(unit) = &self.backend else {
+            return Err(io::ErrorKind::Unsupported.into());
         };
+        let tree = unit.active_session_tree.clone().ok_or_else(|| {
+            io::Error::other("active-session control is missing its verified cgroup binding")
+        })?;
         self.active_session_monitor = Some(ActiveSessionMonitor::start(
             admission,
             tree,
             cancellation,
             self.active_session_worker.clone(),
-            wall_deadline,
+            fixed_deadline,
         )?);
         Ok(())
-    }
-
-    fn try_wait(&mut self, child: &mut Child) -> io::Result<Option<ExitStatus>> {
-        #[cfg(target_os = "linux")]
-        if let ProcessTreeBackend::LinuxActiveSessionGroup(group) = &self.backend {
-            if !group.leader_exited()? {
-                return Ok(None);
-            }
-            // Joining prevents a late monitor signal from racing the leader's reaping.
-            drop(self.active_session_monitor.take());
-            group.kill()?;
-        }
-        child.try_wait()
     }
 
     fn cleanup(
@@ -1431,25 +1355,9 @@ impl ProcessTree {
             label,
             context,
         );
-        finish_active_session_cleanup(
-            &mut self.active_session_worker,
-            &self.backend,
-            child,
-            &mut cleanup,
-        );
+        finish_active_session_cleanup(&mut self.active_session_worker, child, &mut cleanup);
         cleanup
     }
-}
-
-#[cfg(target_os = "linux")]
-fn register_active_session_worker(
-    admission: Option<&ActiveSessionAdmission>,
-    label: &str,
-    command: &str,
-) -> Result<Option<Arc<ActiveSessionWorker>>, ProcessRunError> {
-    admission
-        .map_or(Ok(None), ActiveSessionAdmission::register_worker)
-        .map_err(|source| process_ownership_error(label.to_owned(), command.to_owned(), source))
 }
 
 fn retire_active_session_worker(worker: Arc<ActiveSessionWorker>) -> io::Result<()> {
@@ -1460,7 +1368,6 @@ fn retire_active_session_worker(worker: Arc<ActiveSessionWorker>) -> io::Result<
 
 fn finish_active_session_cleanup(
     token: &mut Option<Arc<ActiveSessionWorker>>,
-    _backend: &ProcessTreeBackend,
     child: &mut Child,
     cleanup: &mut TreeCleanup,
 ) {
@@ -1468,22 +1375,11 @@ fn finish_active_session_cleanup(
         return;
     };
     let deadline = Instant::now() + EXIT_AND_DRAIN_GRACE;
-    #[cfg(target_os = "linux")]
-    let group = match _backend {
-        ProcessTreeBackend::LinuxActiveSessionGroup(group) if cleanup.error.is_none() => {
-            Some(group)
-        }
-        _ => None,
-    };
     let verified = (|| {
         if wait_for_exit_until(child, deadline)?.is_none() {
             return Err(io::Error::other(
                 "active-session worker launcher did not exit",
             ));
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(group) = group {
-            return group.verify_empty_until(deadline);
         }
         if !cleanup.process_tree.is_verified_empty() {
             return Err(io::Error::other(
@@ -1526,17 +1422,6 @@ fn cleanup_process_tree_backend(
             #[cfg(target_os = "linux")]
             read_only: None,
             error: terminate_unix_process_group(_child, _child_already_exited, label),
-            process_tree: ProcessTreeEvidence::TrustedBestEffort(
-                ContainmentBackend::UnixProcessGroup,
-            ),
-            side_effects,
-        },
-        #[cfg(target_os = "linux")]
-        ProcessTreeBackend::LinuxActiveSessionGroup(group) => TreeCleanup {
-            read_only: None,
-            error: group.kill().err().map(|error| {
-                format!("{label} {_context} verified process-group termination failed: {error}")
-            }),
             process_tree: ProcessTreeEvidence::TrustedBestEffort(
                 ContainmentBackend::UnixProcessGroup,
             ),

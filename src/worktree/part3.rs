@@ -4730,6 +4730,7 @@ fn require_default_group_ignored(
             remaining_worktree_status_time(deadline, "before default exclude Git check")?
                 .min(WORKTREE_STATUS_COMMAND_TIMEOUT),
         ))
+        .with_active_session_low_load()
         .with_containment(ContainmentPolicy::TrustedBestEffort),
     )?;
     if output.timed_out || output.stdout.is_truncated() || output.stderr.is_truncated() {
@@ -5611,7 +5612,11 @@ impl RepositoryCleanlinessCapability {
         self.verify_primary_association(repository, &binding)
     }
 
-    fn require_clean_related_worktree(&self, path: &Path, staging_root: Option<&Path>) -> Result<()> {
+    fn require_clean_related_worktree(
+        &self,
+        path: &Path,
+        staging_root: Option<&Path>,
+    ) -> Result<()> {
         let primary = RepositoryBindingGuard::bind(&self.repository.repository_workdir)
             .context("failed to rebind managed repository cleanliness capability")?;
         self.verify_primary_association(&self.repository, &primary)?;
@@ -5658,7 +5663,11 @@ impl CreationCleanliness<'_> {
         }
     }
 
-    fn require_clean_related_worktree(&self, path: &Path, staging_root: Option<&Path>) -> Result<()> {
+    fn require_clean_related_worktree(
+        &self,
+        path: &Path,
+        staging_root: Option<&Path>,
+    ) -> Result<()> {
         match self {
             Self::Bound(cleanliness) => {
                 cleanliness.require_clean_related_worktree(path, staging_root)

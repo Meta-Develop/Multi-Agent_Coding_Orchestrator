@@ -1,5 +1,7 @@
+#[cfg(target_os = "linux")]
+use super::ensure_setup_budget;
 use super::{
-    ensure_not_cancelled, ensure_setup_budget, process_ownership_error, ProcessCancellation,
+    ensure_not_cancelled, process_ownership_error, FixedProcessDeadline, ProcessCancellation,
     ProcessDeadlines, ProcessRunError, ProcessSpec, POLL_INTERVAL,
 };
 #[cfg(target_os = "linux")]
@@ -55,6 +57,9 @@ impl Receipt {
 
 impl ActiveSessionAdmission {
     pub(super) fn from_spec(spec: &ProcessSpec) -> io::Result<Option<Self>> {
+        if spec.active_session_low_load {
+            return Ok(None);
+        }
         if let Some(coordinator) = current_worker_coordinator() {
             return Ok(Some(Self::Supervised(coordinator)));
         }
@@ -96,7 +101,7 @@ impl ActiveSessionAdmission {
         cancellation: &ProcessCancellation,
         label: &str,
         command: &str,
-        mut release: impl FnMut(Option<Instant>) -> T,
+        mut release: impl FnMut(&ProcessDeadlines) -> T,
     ) -> Result<T, ProcessRunError> {
         let phase = "active-session start gate";
         loop {
@@ -105,7 +110,8 @@ impl ActiveSessionAdmission {
                 .try_release(|| {
                     ensure_not_cancelled(cancellation, label, command, phase)?;
                     ensure_setup_budget(setup_deadline, label, command, phase)?;
-                    Ok(release(setup_deadline))
+                    deadlines.fixed.ensure_budget(label, command, phase)?;
+                    Ok(release(deadlines))
                 })
                 .map_err(|source| {
                     process_ownership_error(label.to_owned(), command.to_owned(), source)
@@ -127,13 +133,13 @@ impl ActiveSessionAdmission {
         deadlines: &mut ProcessDeadlines,
     ) -> Result<(), ProcessRunError> {
         let phase = "active-session admission";
-        let check_budget = |wall| {
+        let check_budget = |fixed: FixedProcessDeadline| {
             ensure_not_cancelled(cancellation, label, command, phase)?;
-            ensure_setup_budget(wall, label, command, phase)
+            fixed.ensure_budget(label, command, phase)
         };
         let mut held_at = None;
         loop {
-            check_budget(deadlines.wall)?;
+            check_budget(deadlines.fixed)?;
             let ready = match self {
                 Self::Supervised(coordinator) => coordinator
                     .refresh(true)
@@ -143,7 +149,7 @@ impl ActiveSessionAdmission {
                     })?,
                 Self::Standalone { gate, receipt } => {
                     let observation = gate.check();
-                    check_budget(deadlines.wall)?;
+                    check_budget(deadlines.fixed)?;
                     if observation.permitted && held_at.is_some() {
                         receipt.observe_clear(observation);
                     } else if !observation.permitted && held_at.is_none() {
@@ -152,7 +158,7 @@ impl ActiveSessionAdmission {
                     observation.permitted
                 }
             };
-            check_budget(deadlines.wall)?;
+            check_budget(deadlines.fixed)?;
             if ready {
                 return deadlines.extend_for_hold(
                     held_at.map_or(Duration::ZERO, |at: Instant| at.elapsed()),
@@ -163,7 +169,7 @@ impl ActiveSessionAdmission {
             held_at.get_or_insert_with(Instant::now);
             let next_poll = Instant::now() + self.poll_interval();
             loop {
-                check_budget(deadlines.wall)?;
+                check_budget(deadlines.fixed)?;
                 let remaining = next_poll.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -217,10 +223,10 @@ impl ActiveSessionMonitor {
     #[cfg(target_os = "linux")]
     pub(super) fn start(
         admission: ActiveSessionAdmission,
-        owned: MonitorTree,
+        owned: Arc<OwnedTree>,
         cancellation: &ProcessCancellation,
         worker: Option<Arc<ActiveSessionWorker>>,
-        wall_deadline: Option<Instant>,
+        fixed_deadline: FixedProcessDeadline,
     ) -> io::Result<Self> {
         let clock = ActiveSessionClock::default();
         let monitor_clock = clock.clone();
@@ -232,14 +238,20 @@ impl ActiveSessionMonitor {
             .spawn(move || {
                 let stopped =
                     || monitor_stop.load(Ordering::Acquire) || cancellation.is_cancelled();
-                let expired = || wall_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                let deadline_expired = std::cell::Cell::new(false);
+                let expired = || {
+                    let expired =
+                        deadline_expired.get() || fixed_deadline.expired_at(Instant::now());
+                    deadline_expired.set(expired);
+                    expired
+                };
                 let interrupted = || stopped() || expired();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let context = MonitorContext {
                         owned: &owned,
                         clock: &monitor_clock,
                         interrupted: &interrupted,
-                        wall_deadline,
+                        fixed_deadline,
                     };
                     match admission {
                         ActiveSessionAdmission::Supervised(coordinator) => {
@@ -297,61 +309,36 @@ impl ActiveSessionClock {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) enum MonitorTree {
-    Systemd(Arc<OwnedTree>),
-    LinuxGroup(Arc<OwnedGroup>),
-}
-
-#[cfg(target_os = "linux")]
-impl MonitorTree {
-    fn live(&self) -> io::Result<bool> {
-        match self {
-            Self::Systemd(tree) => tree.monitor_live(),
-            Self::LinuxGroup(group) => Ok(!group.leader_exited()?),
-        }
-    }
-
-    fn verify_held(&self) -> io::Result<()> {
-        match self {
-            Self::Systemd(tree) => tree.verify_held(),
-            Self::LinuxGroup(group) => group.verify_held(),
-        }
-    }
-
-    fn set_frozen(&self, freeze: bool, stopped: &dyn Fn() -> bool) -> io::Result<()> {
-        match self {
-            Self::Systemd(tree) => tree.set_frozen(freeze, stopped),
-            Self::LinuxGroup(group) => group.set_frozen(freeze, stopped),
-        }
-    }
-
-    fn kill(&self) -> io::Result<()> {
-        match self {
-            Self::Systemd(tree) => tree.kill(),
-            Self::LinuxGroup(group) => group.kill(),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 struct MonitorContext<'a> {
-    owned: &'a MonitorTree,
+    owned: &'a OwnedTree,
     clock: &'a ActiveSessionClock,
     interrupted: &'a dyn Fn() -> bool,
-    wall_deadline: Option<Instant>,
+    fixed_deadline: FixedProcessDeadline,
 }
 
 #[cfg(target_os = "linux")]
 impl MonitorContext<'_> {
     fn wait(&self, interval: Duration) {
-        let wait = self.wall_deadline.map_or(interval, |deadline| {
-            interval.min(deadline.saturating_duration_since(Instant::now()))
-        });
-        thread::park_timeout(wait);
+        let next_poll = Instant::now() + interval;
+        while !(self.interrupted)() {
+            let now = Instant::now();
+            let mut wait = next_poll.saturating_duration_since(now);
+            if let Some(remaining) = self.fixed_deadline.remaining_at(now) {
+                wait = wait.min(remaining);
+            }
+            if self.fixed_deadline.unix_millis.is_some() {
+                // Recheck the wall clock even if the monotonic poll is still far away.
+                wait = wait.min(POLL_INTERVAL);
+            }
+            if wait.is_zero() {
+                return;
+            }
+            thread::park_timeout(wait);
+        }
     }
 
     fn live(&self) -> io::Result<bool> {
-        Ok(!(self.interrupted)() && self.owned.live()?)
+        Ok(!(self.interrupted)() && self.owned.monitor_live()?)
     }
 
     fn freeze(&self) -> io::Result<()> {
@@ -430,9 +417,7 @@ fn monitor_standalone(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::install_owned_group_entry;
-#[cfg(target_os = "linux")]
-pub(super) use linux::{OwnedGroup, OwnedTree};
+pub(super) use linux::OwnedTree;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -589,216 +574,6 @@ printf '%s\n' 1
     struct Events {
         frozen: bool,
         populated: bool,
-    }
-
-    #[cfg(all(
-        target_endian = "little",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    pub(in crate::process_runner) fn install_owned_group_entry() -> io::Result<()> {
-        // seccomp_data starts with the syscall number followed by the audit architecture.
-        // Refuse compatibility ABIs so their differently numbered group syscalls cannot escape.
-        #[cfg(target_arch = "x86_64")]
-        const AUDIT_ARCH: u32 = 0xc000_003e;
-        #[cfg(target_arch = "aarch64")]
-        const AUDIT_ARCH: u32 = 0xc000_00b7;
-        const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
-        const EQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
-        const BIT_SET: u16 = (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16;
-        const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
-        const X32_ABI_BIT: u32 = 0x4000_0000;
-        let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
-        let mut instructions = [
-            instruction(LOAD, 0, 0, 4),
-            instruction(EQ, 1, 0, AUDIT_ARCH),
-            instruction(RETURN, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
-            instruction(LOAD, 0, 0, 0),
-            instruction(BIT_SET, 2, 0, X32_ABI_BIT),
-            instruction(EQ, 1, 0, libc::SYS_setsid as u32),
-            instruction(EQ, 0, 1, libc::SYS_setpgid as u32),
-            instruction(RETURN, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
-            instruction(RETURN, 0, 0, libc::SECCOMP_RET_ALLOW),
-        ];
-        let filter = libc::sock_fprog {
-            len: instructions.len() as u16,
-            filter: instructions.as_mut_ptr(),
-        };
-        // SAFETY: this runs only in Command::pre_exec. These syscalls use initialized
-        // arguments and never lock Rust state or allocate. All descendants inherit the filter.
-        if unsafe {
-            libc::setsid() < 0
-                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1_u64, 0_u64, 0_u64, 0_u64) != 0
-                || libc::prctl(
-                    libc::PR_SET_SECCOMP,
-                    libc::SECCOMP_MODE_FILTER,
-                    &filter as *const libc::sock_fprog,
-                ) != 0
-        } {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    #[cfg(not(all(
-        target_endian = "little",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )))]
-    pub(in crate::process_runner) fn install_owned_group_entry() -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    /// The leader is our direct child and stays unreaped until the monitor
-    /// joins and this group receives any final signal. Its private session
-    /// prevents unrelated processes from joining the group.
-    pub(in crate::process_runner) struct OwnedGroup {
-        pid: libc::pid_t,
-        start_ticks: u64,
-        killed: AtomicBool,
-    }
-
-    impl OwnedGroup {
-        pub(in crate::process_runner) fn capture(pid: u32) -> io::Result<Self> {
-            let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
-            let start_ticks = Self::identity(pid)?;
-            let owned = Self {
-                pid,
-                start_ticks,
-                killed: AtomicBool::new(false),
-            };
-            owned.leader_exited()?;
-            Ok(owned)
-        }
-
-        fn identity(pid: libc::pid_t) -> io::Result<u64> {
-            let stat = fs::read(format!("/proc/{pid}/stat"))?;
-            Self::parse_identity(pid, &stat)
-        }
-
-        fn parse_identity(pid: libc::pid_t, stat: &[u8]) -> io::Result<u64> {
-            let invalid = || refusal("active-session group leader identity is unavailable");
-            let tail = stat
-                .rsplit(|byte| *byte == b')')
-                .next()
-                .ok_or_else(invalid)?;
-            let fields = tail
-                .split(|byte| byte.is_ascii_whitespace())
-                .filter(|field| !field.is_empty())
-                .collect::<Vec<_>>();
-            let number = |index: usize| -> io::Result<u64> {
-                std::str::from_utf8(fields.get(index).ok_or_else(invalid)?)
-                    .ok()
-                    .and_then(|field| field.parse().ok())
-                    .ok_or_else(invalid)
-            };
-            // Fields 5, 6 and 22 are the PGID, SID and start time. The tail begins at field 3.
-            if pid <= 0 || number(2)? != pid as u64 || number(3)? != pid as u64 {
-                return Err(invalid());
-            }
-            number(19)
-        }
-
-        fn verify(&self) -> io::Result<()> {
-            Self::verify_incarnation(self.start_ticks, Self::identity(self.pid)?)
-        }
-
-        fn verify_incarnation(expected_ticks: u64, start_ticks: u64) -> io::Result<()> {
-            if start_ticks != expected_ticks {
-                return Err(refusal("active-session group leader start time changed"));
-            }
-            Ok(())
-        }
-
-        pub(in crate::process_runner) fn leader_exited(&self) -> io::Result<bool> {
-            let mut status = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            // SAFETY: valid output storage and our own child. WNOWAIT retains its PID.
-            if unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    status.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: successful waitid initialized the status; zero means no exit is ready.
-            Ok(unsafe { status.assume_init().si_pid() } == self.pid)
-        }
-
-        fn kill_verified_group(&self) -> io::Result<()> {
-            self.leader_exited()?; // Refuse a leader that is no longer our unreaped child.
-            self.verify()?;
-            // SAFETY: verified the privately launched session/group and retained its leader PID.
-            if unsafe { libc::kill(-self.pid, libc::SIGKILL) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-
-        pub(super) fn verify_held(&self) -> io::Result<()> {
-            // Process groups have no kernel-wide stopped state. Leader and ancestry samples
-            // cannot account for an uninterruptible, reparented, or otherwise unseen member.
-            // Decline suspension and let the monitor terminate the verified group.
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "active-session process group cannot verify a tree-wide hold",
-            ))
-        }
-
-        pub(super) fn set_frozen(
-            &self,
-            _freeze: bool,
-            _stopped: &dyn Fn() -> bool,
-        ) -> io::Result<()> {
-            self.verify_held()
-        }
-
-        pub(in crate::process_runner) fn kill(&self) -> io::Result<()> {
-            if !self.killed.load(Ordering::Acquire) {
-                match self.kill_verified_group() {
-                    Ok(()) => {}
-                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
-                    Err(error) => return Err(error),
-                }
-                self.killed.store(true, Ordering::Release);
-            }
-            Ok(())
-        }
-
-        /// Called after the group was signalled with its leader still pinned, and
-        /// the leader has been reaped. A reused PGID can only delay verification.
-        pub(in crate::process_runner) fn verify_empty_until(
-            &self,
-            deadline: Instant,
-        ) -> io::Result<()> {
-            loop {
-                // SAFETY: signal zero only checks for group existence. It changes no process.
-                if unsafe { libc::kill(-self.pid, 0) } != 0 {
-                    match io::Error::last_os_error().raw_os_error() {
-                        Some(libc::ESRCH) => return Ok(()),
-                        Some(libc::EPERM) => {}
-                        _ => return Err(io::Error::last_os_error()),
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "active-session process group remained present after termination",
-                    ));
-                }
-                thread::sleep(POLL_INTERVAL);
-            }
-        }
-    }
-
-    impl Drop for OwnedGroup {
-        fn drop(&mut self) {
-            if let Err(error) = self.kill() {
-                tracing::error!(error_kind = ?error.kind(), "active-session group drop could not verify termination");
-            }
-        }
     }
 
     impl OwnedTree {
@@ -1011,7 +786,7 @@ printf '%s\n' 1
         pub(super) fn set_frozen(
             &self,
             freeze: bool,
-            stopped: &dyn Fn() -> bool,
+            interrupted: &dyn Fn() -> bool,
         ) -> io::Result<()> {
             self.verify_target()?;
             self.verify_owner_death()?;
@@ -1024,13 +799,14 @@ printf '%s\n' 1
                 ));
             }
             let mut control = self.open(c"cgroup.freeze", libc::O_WRONLY)?;
-            if stopped() {
+            // Sample cancellation and both deadline clocks after containment revalidation.
+            if interrupted() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             control.write_all(if freeze { b"1\n" } else { b"0\n" })?;
             let deadline = Instant::now() + super::super::SYSTEMD_OPERATION_GRACE;
             loop {
-                if stopped() {
+                if interrupted() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 let events = self
@@ -1073,38 +849,6 @@ printf '%s\n' 1
 
     fn refusal(message: &'static str) -> io::Error {
         io::Error::new(io::ErrorKind::PermissionDenied, message)
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn active_session_gate_rejects_reused_or_moved_group_leader() {
-        let fake_stat = |group, session, start| {
-            format!("420 (fixture ) with spaces) T 5 {group} {session} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start}")
-        };
-        let verify = |group_id, session_id, start| {
-            OwnedGroup::parse_identity(420, fake_stat(group_id, session_id, start).as_bytes())
-                .and_then(|identity| OwnedGroup::verify_incarnation(12345, identity))
-        };
-        assert!(verify(420, 420, 12345).is_ok());
-        assert!(verify(420, 420, 12346).is_err());
-        assert!(verify(421, 420, 12345).is_err());
-        assert!(verify(420, 421, 12345).is_err());
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn active_session_group_refuses_unverifiable_hold_and_resume() {
-        // No child is launched or signalled by this fixture.
-        let group = OwnedGroup {
-            pid: 420,
-            start_ticks: 12345,
-            killed: AtomicBool::new(true),
-        };
-        for freeze in [true, false] {
-            let error = group.set_frozen(freeze, &|| false).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        }
-        assert!(group.verify_held().is_err());
     }
 
     #[cfg(test)]

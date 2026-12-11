@@ -3,8 +3,8 @@
 use multi_agent_runtime_system::active_session_gate::{ActiveSessionGateConfig, DetectorConfig};
 use multi_agent_runtime_system::process_runner::{
     run_process, ContainmentBackend, ContainmentPolicy, EnvironmentMode, ProcessRunError,
-    ProcessSpec, ProcessTreeEvidence, SideEffectConfinementEvidence, SideEffectConfinementProfile,
-    SideEffectConfinementProfileKind, StdinMode, StrictOfflineWorkspaceProfile,
+    ProcessSpec, ProcessTreeEvidence, SideEffectConfinementProfile, StdinMode,
+    StrictOfflineWorkspaceProfile,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const FIXTURE_TEST: &str = "active_session_gate_fixture_process";
 const MODE: &str = "MARS_TEST_ACTIVE_SESSION_MODE";
 const PARENT: &str = "MARS_TEST_ACTIVE_SESSION_PARENT";
-const GROUP_HOOK: &str = "MARS_TEST_ACTIVE_SESSION_GROUP_HOOK";
+const FIXTURE_HOOK: &str = "MARS_TEST_ACTIVE_SESSION_HOOK";
 const RUN_BUDGET: Duration = Duration::from_secs(8);
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(5);
@@ -45,7 +45,8 @@ esac
 #[derive(Clone, Copy)]
 enum FixtureBackend {
     StrictCgroup,
-    TrustedGroup { expect_refusal: bool },
+    StrictCgroupProgrammatic,
+    TrustedGroup,
 }
 
 #[test]
@@ -60,69 +61,20 @@ fn active_session_gate_holds_in_flight_tree_and_defers_new_launch() {
     exercise_cgroup_hold();
 }
 
-#[cfg(all(
-    target_endian = "little",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
 #[test]
-fn active_session_gate_refuses_unverifiable_group_hold_and_defers_admission() {
+fn active_session_gate_rejects_trusted_group_before_worker_start() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
-    let first_dir = root.join("first");
-    let deferred_dir = root.join("deferred");
-    let first_hook = root.join("first-hook");
-    let deferred_hook = root.join("deferred-hook");
-
+    let run_dir = root.join("group");
     set_state(root, "idle");
-    let mut first = FixtureRunner::start(
-        &first_dir,
-        &first_hook,
-        FixtureBackend::TrustedGroup {
-            expect_refusal: true,
-        },
+    let mut runner =
+        FixtureRunner::start(&run_dir, &root.join("hook"), FixtureBackend::TrustedGroup);
+    runner.wait_success();
+    assert!(
+        !run_dir.join("worker-started").try_exists().unwrap(),
+        "trusted group worker started despite containment refusal"
     );
-    let running = capture_running_workers(&mut first, &first_dir);
-
-    set_state(root, "active");
-    let mut deferred = FixtureRunner::start(
-        &deferred_dir,
-        &deferred_hook,
-        FixtureBackend::TrustedGroup {
-            expect_refusal: false,
-        },
-    );
-    let cleanup_deadline = Instant::now() + CLEANUP_LIMIT;
-    first.wait_success_until(cleanup_deadline);
-    wait_until_deadline(
-        "trusted group's fixture workers to exit",
-        cleanup_deadline,
-        || running.iter().all(FixtureProcess::exited),
-    );
-    // An exact receipt list also excludes workers_paused and workers_resumed.
-    assert_events(&first_dir, &[("active_session_detected", 1, 0)]);
-    wait_until("programmatic group hook holds admission", || {
-        deferred.assert_running();
-        fs::read_to_string(deferred_hook.with_extension("observations"))
-            .is_ok_and(|log| log.lines().filter(|&state| state == "active").count() >= 2)
-            && has_event(&deferred_dir, "spawn_held")
-    });
-    assert!(!deferred_dir.join("worker-started").try_exists().unwrap());
-
-    set_state(root, "idle");
-    wait_until("programmatic group hook admits work after clear", || {
-        deferred.assert_running();
-        progress(&deferred_dir).iter().all(|count| *count >= 2)
-    });
-    fs::write(deferred_dir.join("finish"), b"").unwrap();
-    deferred.wait_success();
-    assert_events(
-        &deferred_dir,
-        &[
-            ("active_session_detected", 1, 0),
-            ("spawn_held", 1, 0),
-            ("active_session_cleared", 0, 0),
-        ],
-    );
+    assert_eq!(progress(&run_dir), [0, 0]);
 }
 
 fn exercise_cgroup_hold() {
@@ -141,8 +93,11 @@ fn exercise_cgroup_hold() {
     });
 
     set_state(root, "active");
-    let mut deferred =
-        FixtureRunner::start(&deferred_dir, &deferred_hook, FixtureBackend::StrictCgroup);
+    let mut deferred = FixtureRunner::start(
+        &deferred_dir,
+        &deferred_hook,
+        FixtureBackend::StrictCgroupProgrammatic,
+    );
     wait_until("verified freeze and deferred admission", || {
         first.assert_running();
         deferred.assert_running();
@@ -283,19 +238,17 @@ fn active_session_gate_fixture_process() {
     };
     match mode.to_str().unwrap() {
         "cgroup-runner" => run_fixture_worker(FixtureBackend::StrictCgroup),
-        "group-runner" => run_fixture_worker(FixtureBackend::TrustedGroup {
-            expect_refusal: false,
-        }),
-        "group-refusal-runner" => run_fixture_worker(FixtureBackend::TrustedGroup {
-            expect_refusal: true,
-        }),
+        "cgroup-programmatic-runner" => {
+            run_fixture_worker(FixtureBackend::StrictCgroupProgrammatic)
+        }
+        "group-runner" => run_fixture_worker(FixtureBackend::TrustedGroup),
         "leader" => {
+            fs::write("worker-started", b"").unwrap();
             let mut command = fixture_command("descendant");
             if std::env::var_os(PARENT).is_some() {
                 bind_to_fixture_parent();
                 command.env(PARENT, process::id().to_string());
             }
-            fs::write("worker-started", b"").unwrap();
             let mut descendant = command.spawn().unwrap();
             write_progress("leader-progress");
             assert!(descendant.wait().unwrap().success());
@@ -326,41 +279,35 @@ fn run_fixture_worker(backend: FixtureBackend) {
     .with_stdin(StdinMode::Null)
     .with_timeout(Some(RUN_BUDGET));
     let spec = match backend {
-        FixtureBackend::StrictCgroup => {
+        FixtureBackend::StrictCgroup => spec,
+        FixtureBackend::StrictCgroupProgrammatic | FixtureBackend::TrustedGroup => {
+            let mut config = ActiveSessionGateConfig::new(DetectorConfig::Hook {
+                argv: vec!["/bin/sh".into(), std::env::var_os(FIXTURE_HOOK).unwrap()],
+            });
+            config.poll_interval = POLL_INTERVAL;
+            spec.with_active_session_gate_config(config)
+        }
+    };
+    let spec = match backend {
+        FixtureBackend::StrictCgroup | FixtureBackend::StrictCgroupProgrammatic => {
             let profile = StrictOfflineWorkspaceProfile::read_write(&run_dir)
                 .with_visible_read_only_file(&binary);
             spec.with_side_effect_confinement(SideEffectConfinementProfile::StrictOfflineWorkspace(
                 profile,
             ))
         }
-        FixtureBackend::TrustedGroup { .. } => {
+        FixtureBackend::TrustedGroup => {
             environment.insert(PARENT.to_owned(), process::id().to_string());
-            let mut config = ActiveSessionGateConfig::new(DetectorConfig::Hook {
-                argv: vec!["/bin/sh".into(), std::env::var_os(GROUP_HOOK).unwrap()],
-            });
-            config.poll_interval = POLL_INTERVAL;
             spec.with_containment(ContainmentPolicy::TrustedBestEffort)
-                .with_active_session_gate_config(config)
         }
     };
     let result = run_process(spec.with_environment(EnvironmentMode::ClearAndSet(environment)));
-    if let FixtureBackend::TrustedGroup {
-        expect_refusal: true,
-    } = backend
-    {
-        let error = result.expect_err("trusted group must refuse a tree-wide hold");
-        let ProcessRunError::Wait {
-            source, evidence, ..
-        } = error
-        else {
-            panic!("expected a wait error from the refused transition, got {error:?}");
+    if let FixtureBackend::TrustedGroup = backend {
+        let error = result.expect_err("gated trusted group must refuse launch");
+        let ProcessRunError::ContainmentUnavailable { source, .. } = error else {
+            panic!("expected a containment error before launch, got {error:?}");
         };
-        assert_eq!(
-            source.to_string(),
-            "active-session control lost verified containment or suspension"
-        );
-        assert!(evidence.process_error.is_none(), "{evidence:?}");
-        assert_trusted_group_evidence(evidence.process_tree, evidence.side_effects);
+        assert!(source.to_string().contains("active-session"), "{source}");
         return;
     }
     let output = result.expect("fixture runner succeeds");
@@ -370,34 +317,11 @@ fn run_fixture_worker(backend: FixtureBackend) {
         output.status.is_some_and(|status| status.success()),
         "{output:?}"
     );
-    match backend {
-        FixtureBackend::StrictCgroup => {
-            assert_eq!(
-                output.process_tree,
-                ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::SystemdUserService)
-            );
-            assert!(output.safety_evidence_verified(), "{output:?}");
-        }
-        FixtureBackend::TrustedGroup { .. } => {
-            assert_trusted_group_evidence(output.process_tree, output.side_effects);
-        }
-    }
-}
-
-fn assert_trusted_group_evidence(
-    process_tree: ProcessTreeEvidence,
-    side_effects: SideEffectConfinementEvidence,
-) {
     assert_eq!(
-        process_tree,
-        ProcessTreeEvidence::TrustedBestEffort(ContainmentBackend::UnixProcessGroup)
+        output.process_tree,
+        ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::SystemdUserService)
     );
-    assert_eq!(
-        side_effects,
-        SideEffectConfinementEvidence::TrustedBestEffort(
-            SideEffectConfinementProfileKind::TrustedCompatibility
-        )
-    );
+    assert!(output.safety_evidence_verified(), "{output:?}");
 }
 
 fn bind_to_fixture_parent() {
@@ -456,25 +380,19 @@ impl FixtureRunner {
     fn start(directory: &Path, hook: &Path, backend: FixtureBackend) -> Self {
         fs::create_dir(directory).unwrap();
         fs::write(hook, HOOK).unwrap();
-        let command = match backend {
-            FixtureBackend::StrictCgroup => {
-                let mut command = fixture_command("cgroup-runner");
-                let hook_command = serde_json::to_string(&("/bin/sh", hook)).unwrap();
-                command
-                    .env("MARS_ACTIVE_SESSION_CHECK_CMD", hook_command)
-                    .env("MARS_ACTIVE_SESSION_POLL_MS", "50");
-                command
-            }
-            FixtureBackend::TrustedGroup { expect_refusal } => {
-                let mut command = fixture_command(if expect_refusal {
-                    "group-refusal-runner"
-                } else {
-                    "group-runner"
-                });
-                command.env(GROUP_HOOK, hook);
-                command
-            }
-        };
+        let mut command = fixture_command(match backend {
+            FixtureBackend::StrictCgroup => "cgroup-runner",
+            FixtureBackend::StrictCgroupProgrammatic => "cgroup-programmatic-runner",
+            FixtureBackend::TrustedGroup => "group-runner",
+        });
+        if let FixtureBackend::StrictCgroup = backend {
+            let hook_command = serde_json::to_string(&("/bin/sh", hook)).unwrap();
+            command
+                .env("MARS_ACTIVE_SESSION_CHECK_CMD", hook_command)
+                .env("MARS_ACTIVE_SESSION_POLL_MS", "50");
+        } else {
+            command.env(FIXTURE_HOOK, hook);
+        }
         Self::spawn(directory, command)
     }
 
@@ -502,18 +420,12 @@ impl FixtureRunner {
     }
 
     fn wait_success(&mut self) {
-        self.wait_success_until(Instant::now() + WAIT_LIMIT);
-    }
-
-    fn wait_success_until(&mut self, deadline: Instant) {
-        wait_until_deadline("runner cleanup", deadline, || {
-            match self.child.try_wait().unwrap() {
-                Some(status) => {
-                    assert!(status.success(), "{}", self.diagnostics());
-                    true
-                }
-                None => false,
+        wait_until("runner cleanup", || match self.child.try_wait().unwrap() {
+            Some(status) => {
+                assert!(status.success(), "{}", self.diagnostics());
+                true
             }
+            None => false,
         });
     }
 
@@ -526,7 +438,7 @@ impl Drop for FixtureRunner {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             // Only kill the exact fixture runner. The cgroup guardian owns strict cleanup.
-            // Trusted workers bind to their fixture parents before recording any progress,
+            // Compatibility fixtures bind to their parents before launching descendants,
             // so SIGKILL propagates from the runner through the leader to the descendant.
             let _ = self.child.kill();
             let _ = self.child.wait();

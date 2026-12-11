@@ -935,7 +935,7 @@ fn private_channel_unknown_target_never_claims_exit() {
     let mut session = ContainedProcessSession {
         lifecycle_process: None,
         active_session_clock: None,
-        wall_deadline: None,
+        fixed_deadline: FixedProcessDeadline::default(),
         peer_binding: Some((pid, start.clone(), temp.path().to_path_buf())),
         private_target: None,
         label: "private-channel unknown target fixture".into(),
@@ -999,7 +999,7 @@ fn private_peer_identity_refusal_is_fixed_and_preserves_guard_order() {
     let session = |peer_binding| ContainedProcessSession {
         lifecycle_process: None,
         active_session_clock: None,
-        wall_deadline: None,
+        fixed_deadline: FixedProcessDeadline::default(),
         peer_binding,
         private_target: None,
         label: "private peer guard fixture".into(),
@@ -6989,6 +6989,61 @@ fn active_session_admission_expires_with_a_bound_detector() {
         "{result:?}"
     );
     assert!(Instant::now() < later);
+    assert!(!marker.exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn active_session_admission_refuses_stale_unix_lease_with_monotonic_budget() {
+    use crate::active_session_gate::{
+        coordinator::{bind_worker_coordinator, ActiveSessionCoordinator},
+        ActiveSessionGate, DetectorConfig, ProcessTableProvider,
+    };
+
+    struct UncalledDetector;
+    impl ProcessTableProvider for UncalledDetector {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            panic!("expired admission must not consult the detector");
+        }
+    }
+
+    let config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+        basenames: vec!["synthetic-game".into()],
+    });
+    let detector = ActiveSessionGate::with_process_table(config, UncalledDetector).unwrap();
+    let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()));
+    let now = Instant::now();
+    let cutoff = now + Duration::from_secs(60);
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("started");
+    let spec = ProcessSpec::shell(
+        "active-session stale Unix lease fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(cutoff)
+    .with_active_session_unix_deadline_millis(0)
+    .with_active_session_unix_deadline_millis(u64::MAX);
+
+    let deadlines = ProcessDeadlines::new(&spec, now).unwrap();
+    assert_eq!(deadlines.setup(), Some(cutoff));
+    assert!(deadlines.fixed.expired_at(now));
+    let result = run_process(spec);
+    assert!(
+        matches!(
+            result,
+            Err(ProcessRunError::SetupTimeout {
+                phase: "active-session admission",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(Instant::now() < cutoff);
     assert!(!marker.exists());
     coordinator.verify_finished().unwrap();
 }

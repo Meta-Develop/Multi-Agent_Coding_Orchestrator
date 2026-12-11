@@ -81,6 +81,7 @@ pub(crate) enum WorkerDirective {
 #[derive(Default)]
 struct State {
     observation: Option<GateObservation>,
+    refresh_in_progress: bool,
     spawn_held_recorded: bool,
     workers: BTreeMap<u64, WorkerState>,
     next_worker: u64,
@@ -90,8 +91,10 @@ struct State {
 
 impl State {
     fn is_clear(&self) -> bool {
-        self.observation
-            .is_some_and(|observation| observation.permitted)
+        !self.refresh_in_progress
+            && self
+                .observation
+                .is_some_and(|observation| observation.permitted)
     }
 
     fn permits_dispatch(&self) -> bool {
@@ -146,6 +149,7 @@ impl State {
 /// Every released tree owes a verified stop and resume once a hold is observed.
 pub(crate) struct ActiveSessionCoordinator {
     detector: Arc<ActiveSessionGate>,
+    refresh_lock: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -153,6 +157,7 @@ impl ActiveSessionCoordinator {
     pub(crate) fn new(detector: Arc<ActiveSessionGate>) -> Self {
         Self {
             detector,
+            refresh_lock: Mutex::new(()),
             state: Mutex::new(State::default()),
         }
     }
@@ -180,10 +185,18 @@ impl ActiveSessionCoordinator {
     /// Publish fresh evidence. An idle observation permits a verified thaw
     /// but leaves dispatch closed until all stop/resume obligations resolve.
     pub(crate) fn refresh(&self, has_pending_dispatch: bool) -> io::Result<GateObservation> {
-        let mut state = self.operational_state()?;
+        // Serialize observation through publication while keeping the state
+        // readable during detection so workers can act on published stops.
+        let _refresh = self
+            .refresh_lock
+            .lock()
+            .map_err(|_| io::Error::other("active-session detector refresh unavailable"))?;
+        self.operational_state()?.refresh_in_progress = true;
         let observation = self.detector.check();
+        let mut state = self.operational_state()?;
         let was_blocked = state.observation.is_some_and(|old| !old.permitted);
         state.observation = Some(observation);
+        state.refresh_in_progress = false;
         if !observation.permitted {
             for worker in state.workers.values_mut() {
                 if *worker == WorkerState::Running {
@@ -324,5 +337,103 @@ impl Drop for ActiveSessionWorker {
                 state.unverified_cleanup |= worker != WorkerState::Registered;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    use super::*;
+    use crate::active_session_gate::{
+        ActiveSessionGateConfig, DetectorConfig, ProcessTableProvider,
+    };
+
+    const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct BlockingProcessTable {
+        checks: AtomicUsize,
+        entered: mpsc::Sender<()>,
+        publish: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl ProcessTableProvider for BlockingProcessTable {
+        fn process_basenames(&self) -> io::Result<Vec<String>> {
+            match self.checks.fetch_add(1, Ordering::Relaxed) {
+                0 | 2 => {}
+                1 => return Ok(vec!["protected-fixture".into()]),
+                3 => {
+                    self.entered.send(()).unwrap();
+                    self.publish
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(SYNC_TIMEOUT)
+                        .expect("coordinator operations must finish while detection is blocked");
+                }
+                _ => panic!("unexpected detector call"),
+            }
+            Ok(vec!["ordinary-fixture".into()])
+        }
+    }
+
+    #[test]
+    fn blocked_refresh_preserves_stop_and_withholds_stale_clear() {
+        let (entered, started) = mpsc::channel();
+        let (allow_publish, publish) = mpsc::channel();
+        let config = ActiveSessionGateConfig::new(DetectorConfig::ProcessPatterns {
+            basenames: vec!["protected-fixture".into()],
+        });
+        let detector = ActiveSessionGate::with_process_table(
+            config,
+            BlockingProcessTable {
+                checks: AtomicUsize::new(0),
+                entered,
+                publish: Mutex::new(publish),
+            },
+        )
+        .unwrap();
+        let coordinator = Arc::new(ActiveSessionCoordinator::new(Arc::new(detector)));
+        assert!(coordinator.refresh(false).unwrap().permitted);
+
+        let stopping = coordinator.register_worker().unwrap();
+        let stopped = coordinator.register_worker().unwrap();
+        assert_eq!(stopping.try_release(|| ()).unwrap(), Some(()));
+        assert_eq!(stopped.try_release(|| ()).unwrap(), Some(()));
+        assert!(!coordinator.refresh(false).unwrap().permitted);
+        stopped.acknowledge_stopped().unwrap();
+        assert!(coordinator.refresh(false).unwrap().permitted);
+        assert_eq!(stopped.directive().unwrap(), WorkerDirective::Resume);
+
+        let waiting = coordinator.register_worker().unwrap();
+        thread::scope(|scope| {
+            let refresh = scope.spawn(|| coordinator.refresh(true));
+            started.recv_timeout(SYNC_TIMEOUT).unwrap();
+            assert_eq!(stopping.directive().unwrap(), WorkerDirective::Stop);
+            stopping.acknowledge_stopped().unwrap();
+            assert_eq!(stopped.directive().unwrap(), WorkerDirective::Hold);
+            assert!(!stopped
+                .try_resume(|| panic!("stale clear thawed a worker"))
+                .unwrap());
+
+            // Remove the stop obligations to isolate the refresh admission gate.
+            stopping.finish().unwrap();
+            stopped.finish().unwrap();
+            assert!(!coordinator.permits_dispatch().unwrap());
+            assert_eq!(waiting.try_release(|| ()).unwrap(), None);
+
+            allow_publish.send(()).unwrap();
+            assert!(refresh.join().unwrap().unwrap().permitted);
+        });
+
+        assert!(coordinator.permits_dispatch().unwrap());
+        assert_eq!(waiting.try_release(|| ()).unwrap(), Some(()));
+        waiting.finish().unwrap();
+        coordinator.verify_finished().unwrap();
     }
 }

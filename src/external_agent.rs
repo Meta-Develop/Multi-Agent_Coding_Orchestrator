@@ -9224,7 +9224,7 @@ fn run_external_agent_runtime_inner(
             .apply_launch_environment(&mut external_environment);
     }
     #[cfg(target_os = "linux")]
-    let mut cursor_transport_wall_deadline = None;
+    let mut cursor_transport_deadlines = None;
     #[cfg(target_os = "linux")]
     if let Some(session) = cursor_session.as_ref() {
         session
@@ -9251,7 +9251,8 @@ fn run_external_agent_runtime_inner(
                     return report;
                 }
             };
-        cursor_transport_wall_deadline = Some(active_session_deadline_from_unix_millis(deadline));
+        cursor_transport_deadlines =
+            Some((active_session_deadline_from_unix_millis(deadline), deadline));
         external_environment.insert(
             "MARS_CURSOR_OPERATION_DEADLINE_UNIX_MILLIS".to_string(),
             deadline.to_string(),
@@ -9921,7 +9922,13 @@ fn run_external_agent_runtime_inner(
     };
     #[cfg(target_os = "linux")]
     let process_spec = if let Some(session) = claude_session.as_ref() {
-        process_spec.with_active_session_wall_deadline(session.wall_deadline)
+        process_spec
+            .with_active_session_wall_deadline(session.wall_deadline)
+            .with_active_session_unix_deadline_millis(session.deadline_unix_millis)
+    } else if let Some((wall_deadline, unix_deadline_millis)) = cursor_transport_deadlines {
+        process_spec
+            .with_active_session_wall_deadline(wall_deadline)
+            .with_active_session_unix_deadline_millis(unix_deadline_millis)
     } else {
         process_spec
     };
@@ -10651,12 +10658,8 @@ fn run_external_agent_runtime_inner(
                 return report;
             };
             let mut parent = None;
-            let wall_deadline = cursor_transport_wall_deadline
-                .map_or(cursor_operation_deadline, |deadline| {
-                    deadline.min(cursor_operation_deadline)
-                });
             let interactive = run_cursor_managed_process(
-                process_spec.with_active_session_wall_deadline(wall_deadline),
+                process_spec.with_active_session_wall_deadline(cursor_operation_deadline),
                 cancellation,
                 CursorManagedStart {
                     workspace: &target_spec.cwd,
