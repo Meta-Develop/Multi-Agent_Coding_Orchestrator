@@ -22,14 +22,18 @@ tests. The caller plan is
 [`model-mix-pilot-plan.json`](../../examples/supervise/model-mix-pilot-plan.json);
 the comparison declaration is
 [`model-mix-pilot-manifest.json`](../../examples/supervise/model-mix-pilot-manifest.json).
-The manifest's `worker_runtime` is an intervention on the single direct Worker,
-never a change to the parent runtime or a nested-worker grant. Omission preserves
-legacy model-only observation. Runtime-bound arms must explicitly declare
-model, effort and fail-closed selection for all six roles. Partial bindings,
-differing role sets, Fake,
-nested assignments and runtime bindings missing from the executable allowlist
-are rejected. All effective plans are checked before any artifact reservation
-or paid cell. Only role models and the explicit Worker runtime can differ.
+The manifest's `worker_runtime` sets the runtime of the single direct Worker.
+When every arm omits `worker_runtime`, the effective caller plan supplies the
+assignment runtime, with the parent runtime as the default. An inherited
+runtime that differs from the parent triggers the same paid pricing preflight
+and later-cell evidence requirements as an explicit override. Legacy
+single-provider observations with no override keep their existing admission path.
+Explicitly bound arms must declare model, effort and fail-closed selection for
+all six roles. The evaluator rejects partial bindings, differing role sets,
+Fake, nested assignments and runtime bindings missing from the executable
+allowlist for explicitly bound arms. It checks effective plans before artifact
+reservation or paid dispatch. Only role models and the explicit Worker runtime
+can differ between arms.
 
 With the accepted executable and this checkout, validate offline:
 

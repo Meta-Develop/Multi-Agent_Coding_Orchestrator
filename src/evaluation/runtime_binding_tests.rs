@@ -200,6 +200,11 @@ fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
     let manifest = pilot_manifest();
     let mut baseline_only = manifest.clone();
     baseline_only.profiles.truncate(1);
+    let mut inherited_grok = manifest.clone();
+    inherited_grok.profiles.remove(0);
+    for profile in &mut inherited_grok.profiles {
+        profile.worker_runtime = None;
+    }
     let (_source, source_repo, base_commit) = init_committed_source_repo("baseline");
     let dir = tempfile::TempDir::new().unwrap();
     let path = direct_plan(dir.path());
@@ -229,6 +234,22 @@ fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
     )
     .unwrap();
 
+    let error =
+        super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+            &inherited_grok,
+            request.clone(),
+            &artifact_repo,
+            || panic!("inherited Grok must refuse before reservation or paid dispatch"),
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("requires an operator pricing contract"),
+        "{error:#}"
+    );
+    no_reserved_runs(&artifact_repo);
+
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "../../fixtures/schemas/operator-pricing-plan-v1.valid.json"
     ))
@@ -257,6 +278,11 @@ fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
         ),
         (
             &manifest,
+            &exact_grok[..],
+            "pricing is unsupported for runtime 'grok', model 'grok-4.6'",
+        ),
+        (
+            &inherited_grok,
             &exact_grok[..],
             "pricing is unsupported for runtime 'grok', model 'grok-4.6'",
         ),
@@ -298,6 +324,24 @@ fn paid_comparison_refuses_insufficient_pricing_before_reservation() {
         assert!(error.to_string().contains(expected), "{error:#}");
         no_reserved_runs(&artifact_repo);
     }
+
+    // Omitted runtime overrides still admit a legacy single-provider run to the reservation hook.
+    baseline_only.profiles[0].worker_runtime = None;
+    plan["assignments"][0]["runtime"] = json!("codex");
+    for key in ["pricing_contract", "model_pricing", "pricing_plan_id"] {
+        plan.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(&request.provider_plan, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let error =
+        super::super::executed_experiment::run_held_out_real_provider_experiment_with_admission(
+            &baseline_only,
+            request,
+            &artifact_repo,
+            || anyhow::bail!("legacy run reached the reservation hook"),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "legacy run reached the reservation hook");
+    no_reserved_runs(&artifact_repo);
 }
 
 #[test]

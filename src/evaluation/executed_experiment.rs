@@ -429,15 +429,15 @@ pub(crate) fn run_held_out_real_provider_experiment_with_admission<F>(
 where
     F: FnOnce() -> Result<()>,
 {
-    let parent_runtime = request.runtime;
     run_held_out_real_provider_experiment_with_dispatch_and_admission(
         manifest,
         request,
         artifact_repo,
         supervise::run_held_out_production_experiment,
-        |frozen| {
-            pricing::require_paid_comparison_coverage(manifest, parent_runtime, frozen)?;
-            before_reservation()
+        |frozen, request| {
+            let paid_comparison = pricing::admit_paid_comparison(manifest, request, frozen)?;
+            before_reservation()?;
+            Ok(paid_comparison)
         },
     )
 }
@@ -459,7 +459,13 @@ pub(super) fn run_held_out_real_provider_experiment_with_dispatch(
         request,
         artifact_repo,
         dispatch,
-        |_| Ok(()),
+        // Synthetic dispatch fixtures exercise explicit pilot withholding without live pricing.
+        |_, _| {
+            Ok(manifest
+                .profiles
+                .iter()
+                .any(|profile| profile.worker_runtime.is_some()))
+        },
     )
 }
 
@@ -475,7 +481,10 @@ fn run_held_out_real_provider_experiment_with_dispatch_and_admission<F>(
     before_reservation: F,
 ) -> Result<ExecutedExperimentResults>
 where
-    F: FnOnce(&supervise::FrozenHeldOutProductionCallerPlan) -> Result<()>,
+    F: FnOnce(
+        &supervise::FrozenHeldOutProductionCallerPlan,
+        &HeldOutRealProviderExperimentRequest,
+    ) -> Result<bool>,
 {
     manifest.validate_for_observation()?;
     refuse_incomplete_real_provider_request(&request)?;
@@ -545,7 +554,7 @@ where
         &source_tree,
         &runtime_allowlist.artifact_value(),
     )?;
-    before_reservation(&frozen)?;
+    let paid_comparison = before_reservation(&frozen, &request)?;
     crate::git_repository::configure_libgit2_repository_extensions()?;
     let repo = artifacts::discover_repo_root(artifact_repo)?;
     let family = RunArtifactFamily::Supervise;
@@ -744,7 +753,7 @@ where
                         measurements,
                     };
                     retain_completed_run(&writer, &run)?;
-                    if profile.worker_runtime.is_some() {
+                    if paid_comparison {
                         stop_reason.get_or_insert_with(|| {
                             "previous cell could not dispatch successfully".into()
                         });
@@ -848,12 +857,11 @@ where
                 real_provider_execution: run_observation,
                 measurements,
             };
-            if let Some(error) = profile
-                .worker_runtime
-                .and_then(|_| run.require_paid_cell_evidence().err())
-            {
-                stop_reason.get_or_insert_with(|| format!("previous cell: {error}"));
-                run.failure.get_or_insert_with(|| error.to_string());
+            if paid_comparison {
+                if let Err(error) = run.require_paid_cell_evidence() {
+                    stop_reason.get_or_insert_with(|| format!("previous cell: {error}"));
+                    run.failure.get_or_insert_with(|| error.to_string());
+                }
             }
             retain_completed_run(&writer, &run)?;
             runs.push(run);

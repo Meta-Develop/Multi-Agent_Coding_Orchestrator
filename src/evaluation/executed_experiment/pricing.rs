@@ -1,7 +1,10 @@
+use super::HeldOutRealProviderExperimentRequest;
 use crate::{
     evaluation::ExperimentManifest,
     llm::pricing_contract::OperatorPricingContract,
-    supervise::{AgentRole, FrozenHeldOutProductionCallerPlan, SupervisorRuntime},
+    supervise::{
+        self, AgentRole, FrozenHeldOutProductionCallerPlan, SupervisorPlan, SupervisorRuntime,
+    },
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -13,19 +16,43 @@ struct PricingDeclaration {
     pricing_plan_id: Option<String>,
 }
 
-pub(super) fn require_paid_comparison_coverage(
+pub(super) fn admit_paid_comparison(
     manifest: &ExperimentManifest,
-    parent_runtime: SupervisorRuntime,
+    request: &HeldOutRealProviderExperimentRequest,
     frozen: &FrozenHeldOutProductionCallerPlan,
-) -> Result<()> {
-    if !manifest
+) -> Result<bool> {
+    let parent_runtime = request.runtime;
+    let explicit_runtime = manifest
         .profiles
         .iter()
-        .any(|profile| profile.worker_runtime.is_some())
-    {
-        return Ok(());
+        .any(|profile| profile.worker_runtime.is_some());
+    // With all overrides omitted, the validated effective plans inherit the same assignment runtime.
+    let inherited_runtime = if explicit_runtime {
+        parent_runtime
+    } else {
+        let profile = &manifest.profiles[0];
+        let bytes = supervise::materialize_held_out_profile_runtime_caller_plan_in_repo(
+            frozen,
+            &profile.role_models,
+            None,
+            Some(&request.source.source_repo),
+        )?;
+        let plan: SupervisorPlan = serde_json::from_slice(&bytes)?;
+        plan.assignments[0].runtime.unwrap_or(parent_runtime)
+    };
+    if !explicit_runtime && inherited_runtime == parent_runtime {
+        return Ok(false);
     }
+    require_paid_comparison_coverage(manifest, parent_runtime, inherited_runtime, frozen)?;
+    Ok(true)
+}
 
+fn require_paid_comparison_coverage(
+    manifest: &ExperimentManifest,
+    parent_runtime: SupervisorRuntime,
+    inherited_runtime: SupervisorRuntime,
+    frozen: &FrozenHeldOutProductionCallerPlan,
+) -> Result<()> {
     // The caller-plan loader has validated the contract and normalized rate digest.
     let declaration: PricingDeclaration = serde_json::from_slice(&frozen.caller_plan_bytes)?;
     let contract = declaration
@@ -42,9 +69,7 @@ pub(super) fn require_paid_comparison_coverage(
 
     let mut unsupported = None;
     for profile in &manifest.profiles {
-        let worker_runtime = profile
-            .worker_runtime
-            .context("runtime-bound paid comparison requires an explicit worker runtime")?;
+        let worker_runtime = profile.worker_runtime.unwrap_or(inherited_runtime);
         // The direct Worker and its independent Auditor are required for every paid cell.
         for (role, runtime) in [
             (AgentRole::Worker, worker_runtime),
