@@ -3603,6 +3603,73 @@ fn external_retention_replay_preserves_private_invocation_reservations() -> Resu
 
 #[cfg(target_os = "linux")]
 #[test]
+fn external_retention_replay_accepts_a_prepared_empty_control_quarantine() -> Result<()> {
+    with_external_artifact_test_repository(|repo| {
+        let family = RunArtifactFamily::Supervise;
+        let run_id = RunId::new("retention-prepared-control")?;
+        drop(ArtifactRunWriter::reserve(
+            repo,
+            family,
+            run_id.clone(),
+            "mars-supervise",
+        )?);
+        let repository = discover_artifact_repository(repo)?;
+        let control = open_artifact_control(&repository, family, run_id.as_str(), false)?
+            .context("private artifact control")?;
+        let payload_root = open_existing_run_root(&repository, family)?;
+        let payload = payload_root.bind_existing_direct_child_directory(run_id.as_str())?;
+        let intent = ArtifactRetentionIntent {
+            run_id: run_id.as_str().to_string(),
+            payload_root: payload_root.identity().clone(),
+            payload: payload.identity().clone(),
+            control_runs: control.runs.identity().clone(),
+            control_run: control.run.identity().clone(),
+            quarantine: retention_item_quarantine_name(run_id.as_str(), payload.identity())?
+                .into_string()
+                .expect("UTF-8 retention quarantine name"),
+        };
+        AtomicStateWriter::write_direct(
+            &control.root,
+            RETENTION_INTENT,
+            &serde_json::to_vec(&intent)?,
+        )?;
+        {
+            let _errno = crate::safe_state::inject_rename_noreplace_errno(libc::EINVAL);
+            crate::safe_state::interrupt_after_quarantine_container_prepare();
+            let error = crate::safe_state::remove_quarantined_direct_child_tree(
+                &control.runs,
+                run_id.as_str(),
+                &intent.control_run,
+                TreeLinkPolicy::RejectLinksAndSpecialFiles,
+            )
+            .err()
+            .context("expected preparation interruption")?;
+            assert!(format!("{error:#}")
+                .contains("injected interruption after durable quarantine container preparation"));
+        }
+        let cleanup = crate::safe_state::quarantined_direct_child_cleanup_name(
+            run_id.as_str(),
+            &intent.control_run,
+        )?;
+        assert!(control.runs.direct_child_exists(run_id.as_str())?);
+        assert!(control.runs.direct_child_exists(&cleanup)?);
+        assert!(crate::safe_state::quarantined_payload_root(
+            &control.runs,
+            &cleanup,
+            &intent.control_run
+        )?
+        .is_none());
+        prune_runs(repo, family, 0, false)?;
+        assert!(read_retention_intent(&control.root)?.is_none());
+        assert!(!control.runs.direct_child_exists(run_id.as_str())?);
+        assert!(!control.runs.direct_child_exists(&cleanup)?);
+        assert!(!payload_root.direct_child_exists(run_id.as_str())?);
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn retention_intent_recovers_orphan_proofs_in_payload_and_control_roots() -> Result<()> {
     for control_crash in [false, true] {
         let temp = TempDir::new()?;

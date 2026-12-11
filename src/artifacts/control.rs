@@ -402,8 +402,18 @@ fn recover_external_artifact_retention(
         runs.direct_child_exists(&intent.run_id)?,
         runs.direct_child_exists(&cleanup_name)?,
     ) {
-        (true, true) => bail!("retention control run exists at both recovery coordinates"),
-        (true, false) => {
+        (true, cleanup_exists) => {
+            if cleanup_exists {
+                #[cfg(target_os = "linux")]
+                crate::safe_state::validate_empty_quarantine_container(
+                    &runs,
+                    OsStr::new(&intent.run_id),
+                    &cleanup_name,
+                    &intent.control_run,
+                )?;
+                #[cfg(not(target_os = "linux"))]
+                bail!("external retention cleanup requires Linux quarantine verification");
+            }
             let binding = runs.bind_existing_direct_child_directory(&intent.run_id)?;
             let run = SafeRoot::open_existing(binding.path())?;
             binding.verify(&runs)?;
