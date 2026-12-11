@@ -476,6 +476,7 @@ impl ActiveSessionMonitor {
                         owned: &owned,
                         clock: &monitor_clock,
                         interrupted: &interrupted,
+                        worker_cancellation: worker_cancellation.as_ref(),
                         fixed_deadline,
                     };
                     match admission {
@@ -535,6 +536,15 @@ impl ActiveSessionClock {
         }
     }
 
+    fn finish_resume(&self, cancellation: Option<&ProcessCancellation>) -> io::Result<()> {
+        // Thaw verification may have completed after its last cancellation check.
+        if self.cancel_hold(cancellation) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.finish_hold();
+        Ok(())
+    }
+
     fn finish_hold(&self) {
         let mut state = self.state();
         if let Some(at) = state.held_at.take() {
@@ -543,11 +553,28 @@ impl ActiveSessionClock {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn active_session_resume_latches_cancellation_after_thaw_verification() {
+    let clock = ActiveSessionClock::default();
+    clock.state().held_at = Some(Instant::now());
+    let cancellation = ProcessCancellation::new();
+
+    assert!(!clock.cancel_hold(Some(&cancellation)));
+    cancellation.cancel();
+
+    let error = clock.finish_resume(Some(&cancellation)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(clock.cancelled());
+    assert!(clock.is_held());
+}
+
 #[cfg(target_os = "linux")]
 struct MonitorContext<'a> {
     owned: &'a OwnedTree,
     clock: &'a ActiveSessionClock,
     interrupted: &'a dyn Fn() -> bool,
+    worker_cancellation: Option<&'a ProcessCancellation>,
     fixed_deadline: FixedProcessDeadline,
 }
 
@@ -615,7 +642,7 @@ fn monitor_supervised(
                     || context.owned.request_frozen(false, context.interrupted),
                     || context.owned.confirm_frozen(false, &interrupted),
                 )? {
-                    context.clock.finish_hold();
+                    context.clock.finish_resume(context.worker_cancellation)?;
                 } else if matches!(worker.directive()?, WorkerDirective::Stop) {
                     continue;
                 }
@@ -651,7 +678,7 @@ fn monitor_standalone(
             }
             (true, true) => {
                 context.thaw()?;
-                context.clock.finish_hold();
+                context.clock.finish_resume(context.worker_cancellation)?;
                 held = false;
                 receipt.record("workers_resumed", observation, 1);
             }
