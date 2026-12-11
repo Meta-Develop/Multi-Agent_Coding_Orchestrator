@@ -64,6 +64,14 @@ pub(crate) fn observe_output(
 
 pub(crate) fn observe_error(custody: Option<&mut ExternalLaunchCustody>, error: &ProcessRunError) {
     let Some(custody) = custody else { return };
+    if matches!(error, ProcessRunError::SetupTimeout { .. }) {
+        if error.setup_timeout_definitely_before_process_start() {
+            custody.finalize(LaunchFinalization::Refused);
+        } else {
+            custody.exit_unknown();
+        }
+        return;
+    }
     if let ProcessRunError::Wait { evidence, .. } = error {
         if evidence.process_tree.is_verified_empty() {
             custody.finalize(LaunchFinalization::AbnormalExit);
@@ -90,8 +98,7 @@ pub(crate) fn observe_error(custody: Option<&mut ExternalLaunchCustody>, error: 
     }
     match error {
         ProcessRunError::Spawn { .. } => custody.finalize(LaunchFinalization::SpawnFailed),
-        ProcessRunError::SetupTimeout { .. }
-        | ProcessRunError::TeeConflict { .. }
+        ProcessRunError::TeeConflict { .. }
         | ProcessRunError::StdinTooLarge { .. }
         | ProcessRunError::ContainmentUnavailable { .. }
         | ProcessRunError::EnvironmentFailure {

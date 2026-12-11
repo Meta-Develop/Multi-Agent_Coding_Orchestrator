@@ -4268,6 +4268,9 @@ fn run_process_cancellable_with_interaction(
                 ));
             }
             let cleanup = attached_process_tree.cleanup(&mut child, &spec.label, phase);
+            if matches!(error, ProcessRunError::SetupTimeout { .. }) {
+                return Err(error.with_setup_timeout_rollback(&mut child, cleanup));
+            }
             return Err(append_process_run_error_cleanup(
                 error,
                 append_error(

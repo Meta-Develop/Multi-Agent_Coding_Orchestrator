@@ -293,23 +293,72 @@ fn pre_release_error(kind: &str) -> ProcessRunError {
 #[test]
 fn production_launch_lifecycle_pre_release_refusals_release_custody() {
     let _socket = CamAuthoritySocketTestGuard::install(None);
-    for kind in ["setup-timeout", "tee-conflict"] {
+    let pre_spawn_timeout = run_process_cancellable(
+        ProcessSpec::direct("expired fixture", "/bin/true", [] as [&str; 0], ".", 128)
+            .with_timeout(Some(Duration::ZERO))
+            .with_active_session_low_load(),
+        &ProcessCancellation::new(),
+    )
+    .unwrap_err();
+    let verified = ProcessFailureEvidence {
+        stdout: Default::default(),
+        stderr: Default::default(),
+        process_tree: ProcessTreeEvidence::VerifiedEmpty(ContainmentBackend::SystemdUserService),
+        side_effects: SideEffectConfinementEvidence::Unverified(
+            SideEffectConfinementProfileKind::ExternalGrok,
+        ),
+        process_error: None,
+        stdin_error: None,
+    };
+    for (error, refused) in [
+        (pre_release_error("tee-conflict"), true),
+        (pre_spawn_timeout, true),
+        (
+            ProcessRunError::pre_release_setup_timeout_for_test(verified.clone()),
+            true,
+        ),
+        (pre_release_error("setup-timeout"), false),
+        (
+            ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                process_tree: ProcessTreeEvidence::Unverified(
+                    ContainmentBackend::SystemdUserService,
+                ),
+                ..verified.clone()
+            }),
+            false,
+        ),
+        (
+            ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                process_error: Some("fixture launcher cleanup failure".into()),
+                ..verified
+            }),
+            false,
+        ),
+    ] {
         let (_guard, mut authority, registry) = fixture();
         let (credentials, handle) = construct(&mut authority);
         {
             let mut custody = authority.launch_custody().unwrap();
             custody.begin_spawn().unwrap();
             assert_eq!(handle.snapshot().phase, LaunchPhase::Running);
-            observe_error(Some(&mut custody), &pre_release_error(kind));
+            observe_error(Some(&mut custody), &error);
         }
         assert_eq!(
             handle.snapshot().phase,
-            LaunchPhase::Finalized(LaunchFinalization::Refused)
+            if refused {
+                LaunchPhase::Finalized(LaunchFinalization::Refused)
+            } else {
+                LaunchPhase::ExitUnknown
+            }
         );
         assert_busy(&registry);
         drop(credentials);
         drop(authority);
-        assert_released(&registry);
+        if refused {
+            assert_released(&registry);
+        } else {
+            assert_busy(&registry);
+        }
     }
 }
 
@@ -320,7 +369,7 @@ fn production_launch_lifecycle_preflight_refusals_preserve_live_child_evidence()
     let _socket = CamAuthoritySocketTestGuard::install(None);
     for kind in ["setup-timeout", "tee-conflict"] {
         for earlier_verified in [None, Some(true), Some(false)] {
-            let earlier_live_child = earlier_verified == Some(false);
+            let may_have_live_child = earlier_verified == Some(false) || kind == "setup-timeout";
             let (_guard, mut authority, registry) = fixture();
             let (credentials, handle) = construct(&mut authority);
             let mut evidence = EnvironmentPreflightProcessEvidence::default();
@@ -354,13 +403,13 @@ fn production_launch_lifecycle_preflight_refusals_preserve_live_child_evidence()
             assert!(evidence
                 .side_effects
                 .is_some_and(|effects| !effects.is_verified()));
-            assert_eq!(evidence.may_have_live_child(), earlier_live_child);
+            assert_eq!(evidence.may_have_live_child(), may_have_live_child);
             if evidence.may_have_live_child() {
                 authority.launch_custody().unwrap().exit_unknown();
             }
             drop(credentials);
             drop(authority);
-            if earlier_live_child {
+            if may_have_live_child {
                 assert_eq!(handle.snapshot().phase, LaunchPhase::ExitUnknown);
                 assert_busy(&registry);
             } else {

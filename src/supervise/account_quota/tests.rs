@@ -12,6 +12,7 @@ pub(in crate::supervise) fn fixture(
     fixture_with_staleness(limit, 60)
 }
 
+#[cfg(unix)]
 pub(in crate::supervise) fn fixture_with_staleness(
     limit: u64,
     max_staleness_secs: u64,

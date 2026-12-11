@@ -14548,10 +14548,17 @@ fn retain_pre_release_refusal_evidence(
     profile: SideEffectConfinementProfileKind,
 ) {
     if let Some(evidence) = error.pre_release_refusal_evidence(profile) {
-        report.process_tree = Some(evidence.process_tree);
+        let definitely_before_start = process_run_error_definitely_before_process_start(error);
+        report.process_tree = Some(match evidence.process_tree {
+            // An empty tree alone cannot establish quiescence when launcher cleanup failed.
+            ProcessTreeEvidence::VerifiedEmpty(backend) if !definitely_before_start => {
+                ProcessTreeEvidence::Unverified(backend)
+            }
+            tree => tree,
+        });
         report.side_effects = Some(evidence.side_effects);
         report.timed_out = matches!(error, ProcessRunError::SetupTimeout { .. });
-        report.stdout.target_launch_attempted = false;
+        report.stdout.target_launch_attempted = !definitely_before_start;
     }
 }
 
@@ -15387,6 +15394,52 @@ mod preflight_quiescence_regression {
             "text is not rollback proof"
         );
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn target_setup_timeout_requires_rollback_before_reusing_preflight_quiescence() {
+        use crate::process_runner::ProcessFailureEvidence;
+
+        let command = ExternalAgentCommand::codex(
+            "codex",
+            ".",
+            "prompt",
+            "log",
+            "output",
+            Duration::from_secs(1),
+        );
+        let backend = ContainmentBackend::SystemdUserService;
+        let profile = SideEffectConfinementProfileKind::ExternalCodex;
+        let mut preflight = EnvironmentPreflightProcessEvidence::default();
+        preflight.record(
+            ProcessTreeEvidence::VerifiedEmpty(backend),
+            SideEffectConfinementEvidence::Verified(profile),
+            true,
+        );
+        for (process_tree, cleanup_failed, quiescent) in [
+            (ProcessTreeEvidence::VerifiedEmpty(backend), false, true),
+            (ProcessTreeEvidence::Unverified(backend), false, false),
+            (ProcessTreeEvidence::VerifiedEmpty(backend), true, false),
+        ] {
+            let error =
+                ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                    stdout: Default::default(),
+                    stderr: Default::default(),
+                    process_tree,
+                    side_effects: SideEffectConfinementEvidence::Verified(profile),
+                    process_error: cleanup_failed
+                        .then(|| "fixture launcher cleanup failure".into()),
+                    stdin_error: None,
+                });
+            let mut report = explicit_custom_policy_refusal(&command);
+            retain_environment_preflight_process_evidence(&mut report, &preflight);
+            report.stdout.target_launch_attempted = true;
+            retain_pre_release_refusal_evidence(&mut report, &error, profile);
+            assert!(report.timed_out);
+            assert_eq!(report.stdout.target_launch_attempted, !quiescent);
+            assert_eq!(report.scratch_quiescence_verified(), quiescent);
+        }
     }
 
     #[test]

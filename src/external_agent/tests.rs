@@ -19188,11 +19188,9 @@ fn provider_setup_refusals_retain_requested_containment_without_granting_custody
                 report.side_effects,
                 Some(SideEffectConfinementEvidence::Unverified(profile))
             );
-            assert!(!report.stdout.target_launch_attempted);
+            assert_eq!(report.stdout.target_launch_attempted, timeout);
             assert!(!report.publishable);
-            // Never-started target proof permits cleanup, but a previous uncertain
-            // preflight child still prevents it after this target refusal.
-            assert!(report.scratch_quiescence_verified());
+            assert_eq!(report.scratch_quiescence_verified(), !timeout);
             report
                 .stdout
                 .run_metadata
@@ -19202,6 +19200,11 @@ fn provider_setup_refusals_retain_requested_containment_without_granting_custody
                 .run_metadata
                 .environment_preflight_quiescence_verified = false;
             assert!(!report.scratch_quiescence_verified());
+            report
+                .stdout
+                .run_metadata
+                .environment_preflight_quiescence_verified = true;
+            assert_eq!(report.scratch_quiescence_verified(), !timeout);
             let restored: ExternalAgentRun = serde_json::from_slice(&serde_json::to_vec(&report)?)?;
             assert_eq!(restored.process_tree, report.process_tree);
             assert_eq!(restored.side_effects, report.side_effects);

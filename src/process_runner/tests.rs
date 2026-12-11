@@ -7194,6 +7194,50 @@ fn default_process_cancels_at_active_session_admission_hold() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn active_session_admission_timeout_after_attachment_retains_rollback() {
+    use crate::active_session_gate::coordinator::bind_worker_coordinator;
+
+    if !strict_backend_available_for_tests() {
+        return;
+    }
+    let protected = Arc::new(AtomicBool::new(false));
+    let coordinator = active_session_fixture_coordinator(protected.clone());
+    let cancellation = ProcessCancellation::new();
+    let _binding = bind_worker_coordinator(Some(coordinator.clone()), &cancellation);
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::shell(
+        "active-session post-attachment timeout fixture",
+        Shell::UnixSh,
+        "touch started",
+        directory.path(),
+        128,
+    )
+    .with_active_session_wall_deadline(Instant::now() + Duration::from_secs(10));
+
+    let error = run_process_cancellable_with_start_gate(spec, &cancellation, |_| {
+        protected.store(true, Ordering::Release);
+        Ok(())
+    })
+    .expect_err("the protected session must time out before target release");
+    assert!(protected.load(Ordering::Acquire), "the child must attach");
+    assert!(matches!(
+        error,
+        ProcessRunError::SetupTimeout {
+            phase: "active-session admission",
+            ..
+        }
+    ));
+    assert!(error.pre_release_rollback_evidence().is_some(), "{error}");
+    assert!(
+        error.setup_timeout_definitely_before_process_start(),
+        "{error}"
+    );
+    assert!(!directory.path().join("started").exists());
+    coordinator.verify_finished().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn active_session_hold_at_release_cancels_and_collects_the_unreleased_tree() {
     use crate::active_session_gate::coordinator::bind_worker_coordinator;
 

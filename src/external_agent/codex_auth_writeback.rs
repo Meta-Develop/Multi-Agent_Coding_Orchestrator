@@ -1530,6 +1530,13 @@ if IFS= read -r message; then exit 19; fi
             ),
             (
                 ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
+                    side_effects: SideEffectConfinementEvidence::Unverified(profile),
+                    ..verified.clone()
+                }),
+                true,
+            ),
+            (
+                ProcessRunError::pre_release_setup_timeout_for_test(ProcessFailureEvidence {
                     process_tree: ProcessTreeEvidence::Unverified(backend),
                     ..verified.clone()
                 }),
