@@ -342,6 +342,41 @@ fn workspace_config_enforces_counts_ids_paths_labels_and_strict_safety() {
     assert!(workspace_repo_specs(&loaded).is_err());
 }
 
+#[test]
+fn legacy_only_inbox_config_refuses_load_and_scan() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().to_path_buf();
+    #[cfg(unix)]
+    let repo = repo.canonicalize()?;
+    Repository::init_opts(
+        &repo,
+        git2::RepositoryInitOptions::new().external_template(false),
+    )?;
+    fs::write(repo.join("maco-inbox.json"), b"{}\n")?;
+
+    let load_error = load_config(&repo).expect_err("legacy-only config must refuse to load");
+    let scan_error = scan_inbox(InboxScanOptions {
+        repo,
+        github: false,
+        permission_mode: Some(InboxPermissionMode::Fake),
+        max_items: None,
+        action_policy_override: None,
+        review_policy_file: None,
+    })
+    .expect_err("legacy-only config must refuse before selecting inbox items");
+
+    let expected = if cfg!(unix) {
+        "rename or migrate maco-inbox.json to mars-inbox.json"
+    } else {
+        "verified no-follow safe-root handles are unsupported on this platform"
+    };
+    for (operation, error) in [("load", load_error), ("scan", scan_error)] {
+        let error = format!("{error:#}");
+        assert!(error.contains(expected), "{operation}: {error}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn repository_and_workspace_configs_reject_links_special_files_oversize_and_non_utf8() {

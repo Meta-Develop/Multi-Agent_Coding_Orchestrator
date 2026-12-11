@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{CandidateKey, ReasoningEffort};
 use crate::safe_state::BoundedRegularReader;
+#[cfg(unix)]
+use crate::safe_state::SafeRoot;
 
 const DEFAULT_POLICY: &str = include_str!("data/routing-policy.json");
+const LEGACY_ROUTING_POLICY_FILE: &str = "maco-routing-policy.json";
 pub const ROUTING_POLICY_FILE: &str = "mars-routing-policy.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -679,6 +682,7 @@ pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
             {
+                refuse_legacy_routing_policy(repo)?;
                 (
                     DEFAULT_POLICY.as_bytes().to_vec(),
                     "bundled-routing-policy".to_string(),
@@ -695,6 +699,29 @@ pub fn load_routing_policy(repo: &Path) -> Result<FrozenRoutingPolicy> {
         sha256: crate::artifacts::state_auth::sha256_hex(&normalized),
         source,
     })
+}
+
+fn refuse_legacy_routing_policy(repo: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let legacy_exists =
+        SafeRoot::open_existing(repo)?.direct_child_exists(LEGACY_ROUTING_POLICY_FILE)?;
+    #[cfg(not(unix))]
+    // SafeRoot does not support handle-relative inspection here.
+    let legacy_exists = match std::fs::symlink_metadata(repo.join(LEGACY_ROUTING_POLICY_FILE)) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to inspect legacy routing policy {LEGACY_ROUTING_POLICY_FILE}")
+            });
+        }
+    };
+    if legacy_exists {
+        bail!(
+            "legacy routing policy found: rename {LEGACY_ROUTING_POLICY_FILE} to {ROUTING_POLICY_FILE}"
+        );
+    }
+    Ok(())
 }
 
 /// Exact GUI principal identity, without credential material. Equality tokens stay opaque.
@@ -1101,6 +1128,24 @@ mod tests {
         );
         features.risk = 10_001;
         assert!(evaluate_task_grain(&features, &policy.tree).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn load_routing_policy_refuses_legacy_filename_before_bundled_fallback() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().canonicalize()?;
+        assert_eq!(load_routing_policy(&repo)?.source, "bundled-routing-policy");
+
+        let legacy_path = repo.join(LEGACY_ROUTING_POLICY_FILE);
+        std::fs::write(&legacy_path, DEFAULT_POLICY)?;
+        let error = load_routing_policy(&repo).expect_err("legacy policy must block fallback");
+        assert!(error
+            .to_string()
+            .contains("rename maco-routing-policy.json to mars-routing-policy.json"));
+
+        std::fs::rename(legacy_path, repo.join(ROUTING_POLICY_FILE))?;
+        assert_eq!(load_routing_policy(&repo)?.source, ROUTING_POLICY_FILE);
         Ok(())
     }
 

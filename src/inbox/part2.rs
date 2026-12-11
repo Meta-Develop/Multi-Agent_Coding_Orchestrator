@@ -53,6 +53,9 @@ fn load_config(repo: &Path) -> Result<LoadedConfig> {
             Some(PathBuf::from(CONFIG_FILE)),
         )
     } else {
+        if root.direct_child_exists("maco-inbox.json")? {
+            bail!("legacy inbox config found: rename or migrate maco-inbox.json to {CONFIG_FILE}");
+        }
         (InboxConfig::default(), None)
     };
     Ok(LoadedConfig {
