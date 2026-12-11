@@ -59,7 +59,7 @@ binding. Before the first submission the service re-reads CI, permissions,
 protection and source evidence, and holds the source operation lease through
 admission. Changed evidence is refused. The finalized source is not a live
 correction target: a fixed corrective goal enters the existing `Service.launch`
-path (`supervise run --from-goal`) with normal admission, runtime selection and
+path (`mars run --from-goal`) with normal admission, runtime selection and
 review. The goal contains identity and validated scope only. This feature adds
 no runtime selector, gate override, user-supplied command, alternate credential
 store, or provider launcher. Existing live correction remains governed by its

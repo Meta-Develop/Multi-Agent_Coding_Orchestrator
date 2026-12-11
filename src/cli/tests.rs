@@ -563,7 +563,7 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
     else {
         panic!("expected repository artifact prune command");
     };
-    assert_eq!(args.family, ArtifactRetentionFamilyArg::Program);
+    assert_eq!(args.family, Some(ArtifactRetentionFamilyArg::Program));
     assert_eq!(args.policy.repo, PathBuf::from("repo"));
     assert_eq!(args.policy.keep, 3);
     assert_eq!(args.policy.max_age_seconds, Some(86_400));
@@ -586,6 +586,19 @@ fn artifact_prune_parses_family_age_size_and_unfinalized_grace() {
         Cli::try_parse_from(["mars", "artifacts", "prune", "--family", family])
             .unwrap_or_else(|error| panic!("retention family {family} must parse: {error}"));
     }
+}
+
+#[test]
+fn artifact_prune_parses_without_a_family_override() {
+    let parsed = Cli::try_parse_from(["mars", "artifacts", "prune"])
+        .expect("artifact prune should accept its default family");
+    let Command::Artifacts(RepositoryArtifactsCommand {
+        command: RepositoryArtifactsSubcommand::Prune(args),
+    }) = parsed.command
+    else {
+        panic!("expected artifact prune command");
+    };
+    assert!(args.family.is_none());
 }
 
 #[test]
@@ -2803,8 +2816,7 @@ fn supervise_reaudit_omitted_runtime_fails_closed_before_side_effects() {
     };
     assert_eq!(reaudit.runtime, None);
 
-    let error = supervise
-        .run(None)
+    let error = run_supervise_command(supervise.command, None)
         .expect_err("omitted --runtime must fail closed");
     assert_eq!(error.to_string(), SUPERVISE_REAUDIT_RUNTIME_REQUIRED);
     assert!(
@@ -2919,9 +2931,8 @@ fn sniff_loads_without_local_identity_and_plan_command_refuses() {
         "--json",
     ])
     .expect("parse supervise plan");
-    let error = expect_supervise_command(parsed.command)
-        .run(None)
-        .expect_err("supervise plan --repo refuses a writable plan without local identity");
+    let error = run_supervise_command(expect_supervise_command(parsed.command).command, None)
+        .expect_err("plan --repo refuses a writable plan without local identity");
     let diagnostic = format!("{error:#}");
     assert!(
         diagnostic.contains("static repository conditions refuse this writable plan"),
@@ -2977,7 +2988,6 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         routed,
         [
             OsString::from("mars"),
-            OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
             OsString::from("Update README.md"),
@@ -2992,7 +3002,6 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         forced,
         [
             OsString::from("mars"),
-            OsString::from("supervise"),
             OsString::from("run"),
             OsString::from("--literal-goal"),
             OsString::from("supervise is quoted instruction text"),
@@ -3002,9 +3011,8 @@ fn route_literal_instruction_args_injects_codex_runtime() {
     );
 
     let parsed = Cli::try_parse_from(routed).expect("routed literal must parse");
-    let supervise = expect_supervise_command(parsed.command);
-    let SuperviseSubcommand::Run(args) = supervise.command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = parsed.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3016,8 +3024,8 @@ fn route_literal_instruction_args_injects_codex_runtime() {
         "/opt/codex",
     ]))
     .expect("option-shaped words other than --runtime remain literal text");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(quoted.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = quoted.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(
@@ -3027,16 +3035,15 @@ fn route_literal_instruction_args_injects_codex_runtime() {
 
     let explicit = Cli::try_parse_from(route_literal_instruction_args([
         "mars",
-        "supervise",
         "run",
         "--literal-goal",
         "Update README.md",
         "--runtime",
         "grok",
     ]))
-    .expect("explicit supervise runtime is retained");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(explicit.command).command else {
-        panic!("expected supervise run");
+    .expect("explicit run retains its runtime");
+    let Command::Run(args) = explicit.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Grok));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3062,8 +3069,8 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
         "README.md",
     ]))
     .expect("separate --runtime is a runtime override");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(separate.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = separate.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Grok));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3074,8 +3081,8 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
         "--runtime=codex",
     ]))
     .expect("equals --runtime is a runtime override");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(equals.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = equals.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));
@@ -3083,8 +3090,8 @@ fn route_literal_instruction_args_honors_runtime_flag_equals_and_default() {
     let defaulted =
         Cli::try_parse_from(route_literal_instruction_args(["mars", "Update README.md"]))
             .expect("bare instruction defaults runtime");
-    let SuperviseSubcommand::Run(args) = expect_supervise_command(defaulted.command).command else {
-        panic!("expected supervise run");
+    let Command::Run(args) = defaulted.command else {
+        panic!("expected run");
     };
     assert_eq!(args.runtime, Some(supervise::SupervisorRuntime::Codex));
     assert_eq!(args.literal_goal.as_deref(), Some("Update README.md"));

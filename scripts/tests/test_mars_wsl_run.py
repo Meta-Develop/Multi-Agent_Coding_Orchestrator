@@ -80,7 +80,7 @@ class LauncherTests(unittest.TestCase):
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
-    def test_state_supervise_scope_keeps_explicit_authority_and_literal_values(self):
+    def test_state_run_scope_keeps_explicit_authority_and_literal_values(self):
         state = "/home/operator/private state;$(id)/repositories"
         config = "/home/operator/reviewed config;$(id)/machine-global.json"
         for authority in (['--machine-global-config', config,
@@ -88,7 +88,7 @@ class LauncherTests(unittest.TestCase):
                           ['--machine-global-config=' + config,
                            '--machine-global-runtime-root-id=reviewed.runtime-1']):
             with self.subTest(authority=authority):
-                arguments = ['supervise', 'run', '--repo', '.'] + authority
+                arguments = ['run', '--repo', '.'] + authority
                 code, _, _ = self.cli(repo=r'C:\projects\example', arguments=arguments,
                                       extra=['--state-dir', state])
                 self.assertEqual(code, 0)
@@ -186,28 +186,31 @@ class LauncherTests(unittest.TestCase):
         for authority in values:
             with self.subTest(authority=authority):
                 self.assertEqual(self.cli(repo=r'C:\example',
-                                          arguments=['supervise', 'run'] + authority)[0], 1)
+                                          arguments=['run'] + authority)[0], 1)
         self.translate.assert_not_called()
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
-    def test_supervise_plan_forwards_config_without_runtime_root_id(self):
+    def test_plan_forwards_config_without_runtime_root_id(self):
         config = '/home/operator/.config/mars/machine-global.json'
-        arguments = ['supervise', 'plan', '--repo', '.', '--from-goal', '/srv/goal.md',
-                     '--machine-global-config', config]
-        code, output, _ = self.cli(mode='--plan', arguments=arguments)
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output)['argv'][6:], ['mars'] + arguments)
+        for command in (['plan'], ['supervise', 'plan']):
+            with self.subTest(command=command):
+                arguments = command + ['--repo', '.', '--from-goal', '/srv/goal.md',
+                                       '--machine-global-config', config]
+                code, output, _ = self.cli(mode='--plan', arguments=arguments)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(output)['argv'][6:], ['mars'] + arguments)
 
-        code, _, errors = self.cli(arguments=arguments + ['--machine-global-runtime-root-id=runtime'])
-        self.assertEqual(code, 1)
-        self.assertIn('supervise plan', errors[-1]['error'])
+                root_id = '--machine-global-runtime-root-id=runtime'
+                code, _, errors = self.cli(arguments=arguments + [root_id])
+                self.assertEqual(code, 1)
+                self.assertIn('mars plan', errors[-1]['error'])
         self.translate.assert_not_called()
         self.parity.assert_not_called()
         self.run.assert_not_called()
 
     def test_literal_operands_do_not_become_state_or_authority_options(self):
-        arguments = ['supervise', 'run', '--', '--state-dir=/literal',
+        arguments = ['run', '--', '--state-dir=/literal',
                      '--machine-global-config=literal']
         self.assertEqual(self.cli(arguments=arguments)[0], 0)
         self.assertEqual(self.run.call_args.args[0][-len(arguments):], arguments)
@@ -216,7 +219,7 @@ class LauncherTests(unittest.TestCase):
         state = ['--state-dir', '/home/operator/state']
         for identity in (version_output(version='0.4.0'), version_output(state='dirty'),
                          'mars 0.3.0'):
-            for arguments in (['supervise', 'run'], ['doctor']):
+            for arguments in (['run'], ['doctor']):
                 with self.subTest(identity=identity, arguments=arguments):
                     self.parity.return_value = (version_output(), identity)
                     self.assertEqual(self.cli(extra=state, arguments=arguments)[0], 1)
@@ -224,7 +227,7 @@ class LauncherTests(unittest.TestCase):
         self.parity.reset_mock()
         for mode in ('--plan', '--execute'):
             self.assertEqual(self.cli(repo=r'C:\example', mode=mode,
-                arguments=['supervise', 'run'], extra=state + ['--allow-version-mismatch'])[0], 1)
+                arguments=['run'], extra=state + ['--allow-version-mismatch'])[0], 1)
         self.translate.assert_not_called()
         self.parity.assert_not_called()
         self.run.assert_not_called()
@@ -240,7 +243,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_state_execute_keeps_hidden_distro_probes_and_child_exit_status(self):
         state = '/home/operator/private-state'
-        arguments = ['supervise', 'run', '--repo', '.', '--machine-global-config',
+        arguments = ['run', '--repo', '.', '--machine-global-config',
                      '/home/operator/.config/mars/machine-global.json',
                      '--machine-global-runtime-root-id', 'runtime']
         self.process_mock.side_effect = [
@@ -366,7 +369,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_matching_one_line_versions_refused_before_launch(self):
         self.parity.return_value = ('mars 0.3.0', 'mars 0.3.0')
-        for arguments in (['supervise', 'run'], ['doctor'], ['--version'], ['--help']):
+        for arguments in (['run'], ['doctor'], ['--version'], ['--help']):
             for extra in ([], ['--allow-version-mismatch']):
                 with self.subTest(arguments=arguments, extra=extra):
                     code, output, errors = self.cli(arguments=arguments, extra=extra)
@@ -374,15 +377,15 @@ class LauncherTests(unittest.TestCase):
                     self.assertEqual(output, '')
                     self.assertEqual(errors[0]['level'], 'error')
                     self.assertIn('restricted to read-only diagnostics' if extra and
-                                  arguments == ['supervise', 'run'] else
+                                  arguments == ['run'] else
                                   'four-line structured build identity', errors[0]['error'])
         self.run.assert_not_called()
         self.process_mock.assert_not_called()
 
-    def test_matching_one_line_probes_never_launch_supervise(self):
+    def test_matching_one_line_probes_never_launch_run(self):
         runner = Mock(side_effect=[SimpleNamespace(returncode=0, stdout='mars 0.3.0\n'),
                                    SimpleNamespace(returncode=0, stdout='mars 0.3.0\n')])
-        code, output, errors = self.cli(arguments=['supervise', 'run'], run=runner,
+        code, output, errors = self.cli(arguments=['run'], run=runner,
                                         parity_probe=RUN.probe_parity)
         self.assertEqual(code, 1)
         self.assertEqual(output, '')
@@ -442,9 +445,9 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(warnings[0]['code'], 'version_mismatch_allowed')
         self.assertEqual(self.run.call_count, 2)
 
-    def test_override_refused_for_supervise_and_non_diagnostics_before_probes(self):
+    def test_override_refused_for_run_and_non_diagnostics_before_probes(self):
         for mode in ('--execute', '--plan'):
-            for arguments in (['supervise', 'run'], ['supervise', 'run', '--help'],
+            for arguments in (['run'], ['run', '--help'], ['supervise', 'run'],
                               ['init'], ['doctor', 'supervise', 'run'],
                               ['doctor', '--unexpected'], ['--help', 'supervise', 'run'],
                               ['--version', 'supervise', 'run']):
@@ -477,15 +480,18 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.cli(extra=['--allow-version-mismatch'])[0], 1)
         self.run.assert_not_called()
 
-    def test_supervise_forwarding_uses_fixed_script_and_positional_values(self):
-        arguments = ['supervise', 'run', '--from-goal', "goals/a 'quoted';$(id).md",
-                     '--repo', '.', '--json', '--label', '']
-        code, _, _ = self.cli(repo="/srv/project's repo;$(id)", arguments=arguments)
-        self.assertEqual(code, 0)
-        command = self.run.call_args.args[0]
-        self.assertEqual(command[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
-        self.assertEqual(command[9:12], ['mars-wsl-run', "/srv/project's repo;$(id)", 'mars'])
-        self.assertEqual(command[12:], arguments)
+    def test_run_forwarding_uses_fixed_script_and_positional_values(self):
+        repo = "/srv/project's repo;$(id)"
+        for prefix in (['run'], ['supervise', 'run']):
+            with self.subTest(prefix=prefix):
+                arguments = prefix + ['--from-goal', "goals/a 'quoted';$(id).md",
+                                      '--repo', '.', '--json', '--label', '']
+                code, _, _ = self.cli(repo=repo, arguments=arguments)
+                self.assertEqual(code, 0)
+                command = self.run.call_args.args[0]
+                self.assertEqual(command[5:9], ['--exec', '/bin/sh', '-c', RUN.SCOPE_SCRIPT])
+                self.assertEqual(command[9:12], ['mars-wsl-run', repo, 'mars'])
+                self.assertEqual(command[12:], arguments)
         self.assertNotIn('$(id)', RUN.SCOPE_SCRIPT)
         self.assertIn('Delegate=yes', RUN.SCOPE_SCRIPT)
         self.assertIn('DBUS_SESSION_BUS_ADDRESS', RUN.SCOPE_SCRIPT)

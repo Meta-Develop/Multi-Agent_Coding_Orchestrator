@@ -122,7 +122,6 @@ fn supervise_collect_cli_advertises_and_validates_its_interrupted_contract() -> 
     let output = run_json_refusal_in(
         &repository,
         [
-            "supervise",
             "collect",
             run_id,
             "--repo",
@@ -386,7 +385,6 @@ fn beta_feedback_cli_json_matches_the_published_schema() -> Result<()> {
     let success = run_json_in(
         &repo,
         [
-            "supervise",
             "feedback",
             "--run-id",
             "beta-ok",
@@ -410,7 +408,6 @@ fn beta_feedback_cli_json_matches_the_published_schema() -> Result<()> {
     let dry_run = run_json_in(
         &repo,
         [
-            "supervise",
             "feedback",
             "--run-id",
             "beta-failed",

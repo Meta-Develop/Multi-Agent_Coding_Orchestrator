@@ -77,7 +77,6 @@ fn json_plan_inventory_failure_emits_structured_error_envelope_on_stdout() -> Re
 
     let output = Command::new(BIN)
         .args([
-            "supervise",
             "plan",
             path_str(&task)?,
             "--repo",
@@ -141,7 +140,6 @@ fn fake_backed_multi_assignment_plan_run_completes_under_cli_token_ceiling() -> 
 
     let output = Command::new(BIN)
         .args([
-            "supervise",
             "run",
             path_str(&plan)?,
             "--repo",
@@ -303,7 +301,6 @@ impl BudgetCliFixture {
     fn run_with_rolling(&self, run_id: &str, max_rolling_tokens: &str) -> Result<Output> {
         Command::new(BIN)
             .args([
-                "supervise",
                 "run",
                 path_str(&self.plan)?,
                 "--repo",

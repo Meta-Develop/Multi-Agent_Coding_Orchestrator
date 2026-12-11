@@ -87,6 +87,8 @@ class Host:
                 return result()
             props = self.units.get(unit, {"LoadState": "not-found"})
             return result(text="\n".join(k + "=" + v for k, v in props.items()))
+        if argv[0] == self.mars and argv[1:] == ["--help"]:
+            return result(text="Commands:\n  supervise  runs\n")
         if argv[0] == self.mars and argv[1:3] == ["supervise", "status"]:
             run_id = argv[3]
             status = self.statuses.get(run_id)

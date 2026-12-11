@@ -93,7 +93,7 @@ The producer allowlists fields; raw tasks, reviewer prose, logs, commands,
 credentials and configuration do not enter this contract. The JSON Schema is
 [workbench-operator-v1.schema.json](workbench-operator-v1.schema.json).
 
-Native `supervise status` uses the existing authenticated finalized artifact
+Native `mars status` uses the existing authenticated finalized artifact
 reader. Its Rust projector reads unfinished progress only from the existing
 authenticated, structurally checked checkpoint reader. Active/locked or invalid
 journals expose no checkpoint progress. There is no text-log parser or unsigned
@@ -168,7 +168,7 @@ Ordinary scoped issue submission is available without a prior failed run:
 `scope` is issue-only and has the same validation as a confirmed planning answer:
 1–16 distinct existing tracked regular repository files, an explicit verification
 target among them, and 1–4096 UTF-8 bytes of operator task. The repository must be
-clean. Native `supervise plan` receives the **exact task bytes**, with no suffix or
+clean. Native `mars plan` receives the **exact task bytes**, with no suffix or
 issue prose. Its intact authored plan must cover exactly the confirmed files and
 bind every assignment to a native existing-file or bounded code/test verification
 contract. Tracked files, HEAD and branch are rechecked before submission. No contract means refusal,
@@ -207,9 +207,9 @@ owner-controlled and outside the worktree. No policy is created or changed by
 this feature.
 
 Workbench submits a typed `bounded_code_change` request file to the existing
-`mars supervise plan <FILE> --repo <REPO> --json` command. It preserves exact task
+`mars plan <FILE> --repo <REPO> --json` command. It preserves exact task
 bytes, supplies only the confirmed scope and policy selector, and executes the
-intact authored document with ordinary `supervise run`. Native lowering still
+intact authored document with `mars run`. Native lowering still
 uses the frozen routing policy and its direct Worker or planning/Worker route;
 this feature supplies no model/runtime selection. Builds without the feature
 return `native_unsupported` with an upgrade instruction. The native request is:

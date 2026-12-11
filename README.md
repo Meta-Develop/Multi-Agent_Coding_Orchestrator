@@ -33,7 +33,7 @@ reviewable and recoverable:
 
 ### Quickstart: one supervised Codex task on Linux
 
-`mars init`, `mars repo`, `mars llm`, and `mars supervise plan` stay local, including on Windows. `mars supervise run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
+`mars init`, `mars repo`, `mars llm`, and `mars plan` stay local, including on Windows. `mars run` needs Linux. The process must already sit in a delegated systemd user manager (`user@<uid>.service` on the unified cgroup v2 hierarchy). Windows refuses writable-runtime admission before spawn.
 
 Operator command sequence for that host, including Codex and Grok: [operator quickstart](docs/OPERATOR_QUICKSTART.md).
 
@@ -70,14 +70,14 @@ Reviewed `machine-global.json` (version 1). The root named by `--machine-global-
 `1000` is the operator uid. Create both directories before launch. `goal.md` is the goal file read by `--from-goal`.
 
 ```bash
-mars supervise run --runtime codex --repo . --run-id one-task \
+mars run --runtime codex --repo . --run-id one-task \
   --from-goal goal.md --codex-bin codex \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
-mars supervise collect one-task --repo . --json
+mars collect one-task --repo . --json
 ```
 
-The durable report is `.mars/o2/runs/one-task/reports/supervisor-final.json`. `supervise run` exits successfully only when its printed cascade has `follow_up_cascade_success` set to true; otherwise it exits with `supervise run failed`.
+The durable report is `.mars/o2/runs/one-task/reports/supervisor-final.json`. `run` exits successfully only when its printed cascade has `follow_up_cascade_success` set to true; otherwise it exits with `supervise run failed`.
 
 The current implementation covers a local-first command-line slice:
 
@@ -109,11 +109,7 @@ The current implementation covers a local-first command-line slice:
 - `mars coord preview/claim/status/release/release-agent` provides standalone
   repo-local semantic intent coordination for paths, modules, and symbols
   without automatic task planning.
-- `mars orchestrate validate <plan-file>` validates a local JSON orchestration plan.
-- `mars orchestrate run <plan-file>` runs a local JSON orchestration plan. Verified assignment creation derives the capability-bound repository cleanliness input before creating managed worktrees; a dirty primary repository fails with the required remedy.
-- `mars orchestrate resume <checkpoint-file>` authenticates the repository-bound v3 journal, validates repository HEAD, plan snapshot, worktree metadata, path boundaries, and claims, then reruns validation/capture for completed commands without rerunning those commands.
 - `mars worktree diff` collects a registered agent worktree diff and uses active sync claims when `--claim` is omitted.
-- `mars orchestrate collect` reads a prior JSON run summary and builds merge candidates with validation reports from agent summaries.
 - `mars merge preview --json` captures the review artifact required before
   primary-worktree integration. After that complete preview receives authority
   review, `mars merge apply` accepts either the unchanged full preview JSON or an
@@ -137,25 +133,24 @@ The current implementation covers a local-first command-line slice:
 - `mars pr publish --forge fake|github` turns a safe agent worktree result into a local agent-worktree commit when validation is not required, or publishes a committed `--from-branch` task branch through the same gates. `--squash-onto <base>` builds a deterministic import commit on a disjoint base lineage, and `--exclude <path>` refuses referenced-but-missing exclusions. Publication re-previews the exact candidate before either emitting a deterministic fake PR URL or, with explicit `--forge github`, publishing an OID-bound remote ref and verifying the resulting GitHub receipt. A durable transaction journal reconciles a lost push or `gh` response when the same command is rerun. With `--require-validation`, publication is a two-stage workflow: commit or preview first, validate that exact binding, then publish with the bound envelope.
 - `mars issue preview` redacts issue bodies without creating anything.
 - `mars issue create --forge fake|github` creates a deterministic fake issue URL locally or, with explicit `--forge github`, shells out to `gh issue create`.
-- `mars supervise feedback --run-id <ID> --forge fake|github` files a redacted defect issue when a finished supervise run did not succeed. A succeeded run is a no-op. `--dry-run` prints the redacted title, body, and fingerprint without contacting a forge. `--forge fake` reads `.mars/feedback/fake-open-issues.json` when that file is present.
+- `mars feedback --run-id <ID> --forge fake|github` files a redacted defect issue for a failed run. A succeeded run is a no-op. `--dry-run` prints the redacted title, body, and fingerprint without contacting a forge. `--forge fake` reads `.mars/feedback/fake-open-issues.json` when that file is present.
 - `mars live status`, `mars live validate`, `mars live apply`,
   `mars live heartbeat`, `mars live release`, and `mars live override-release`
   expose and safely mutate repo-local Markdown claim liveness for active,
   blocked, ready-for-review, handoff, and done work.
 - `mars llm providers` and `mars llm prompt-preview` expose the provider-neutral prompt boundary without network calls.
 
-- `mars agent run` executes one agent assignment in an isolated managed worktree. Verified assignment creation derives the capability-bound repository cleanliness input before creating the worktree; a dirty primary repository fails with the required remedy.
-- `mars supervise plan <task-or-plan-file>` normalizes the existing plain-text
-  task or JSON plan form, while `mars supervise plan --from-goal <file>`
+- `mars plan <task-or-plan-file>` normalizes the existing plain-text
+  task or JSON plan form, while `mars plan --from-goal <file>`
   explicitly decomposes a high-level goal/spec into a validated full supervisor
   plan.
-- `mars supervise run <task-or-plan-file>` and
-  `mars supervise run --from-goal <file>` accept the same mutually exclusive
-  positional-plan or high-level-goal inputs as `supervise plan`, then execute
+- `mars run <task-or-plan-file>` and
+  `mars run --from-goal <file>` accept the same mutually exclusive
+  positional-plan or high-level-goal inputs as `plan`, then execute
   the resulting validated plan through the live supervisor gates. Optional
   `--role-category` stamps every assignment (and nested worker assignment) as
   `selection_source=operator_override`; omitting it keeps automatic selection
-  derived from the plan role. Resume of an existing run refuses a new
+  derived from the plan role. Resume of an existing supervised run refuses a new
   `--role-category`. A loadable plan sniffs `assignment.runtime` and otherwise
   defaults to Codex; `--from-goal`, `--literal-goal`, missing, and unparsable
   plans require explicit `--runtime`. Bare `mars <instruction>` injects
@@ -218,7 +213,7 @@ The current implementation covers a local-first command-line slice:
   sessions receive only the auditor contract. The in-process Fake runtime executes the same depth, claim,
   journal, review-lens, economics, KPI, and final primary-integrity gates
   without launching an external executable; its successful output is always
-  non-publishable. `mars supervise plan/status/collect` remain available. The
+  non-publishable. `mars plan`, `mars status`, and `mars collect` remain available. The
   supervisor scheduler launches opt-in O1 child orchestrators through the
   Codex CLI in isolated child worktrees under an O2 supervisor, with
   conservative network-bound fan-out as the default. Admission composes that
@@ -240,16 +235,20 @@ The current implementation covers a local-first command-line slice:
   CLI subprocess workflows, report peer-O2 escalation candidates instead of
   taking them over, and preserve structured reporting without applying worker
   changes to the primary worktree automatically.
-- `mars supervise status` reports durable supervisor run artifact state without
+- `mars status` reports durable supervisor run artifact state without
   launching workers or applying changes.
-- `mars supervise collect` emits the versioned lifecycle-aware
+- `mars collect` emits the versioned lifecycle-aware
   `supervisor_collect_report` contract and preserves the same
   no-automatic-primary-apply boundary. Finalized output flattens the complete
   supervisor-final fields for compatibility; active, resumable, uncertain,
   interrupted, and inconsistent-finalized snapshots explicitly advertise
   `final_report_available: false` and use
   `<unavailable-until-finalized>` instead of an empty or invented plan path.
-- `mars supervise artifacts list/latest/prune` inspects or prunes durable
+- `mars resume <run-id>` resumes safe finalization from an authenticated
+  scheduler checkpoint.
+- `mars re-audit <source-run-id> <assignment-id>` reruns evidence reporting
+  and parent audit for a preserved assignment diff.
+- `mars artifacts list/latest/prune` inspects or prunes durable
   supervisor run artifacts.
 - `mars consult ask` asks a terminal read-only cross-runtime consultant for
   advisory help, using deterministic fake mode by default or an explicit
@@ -264,13 +263,13 @@ The current implementation covers a local-first command-line slice:
   out-of-band and is not counted against autonomous depth. That path is a
   run store, not a shipped launcher; in-repo agents must not add
   `.agents/scripts/o2-autopilot`.
-- `mars <instruction>` is the live local-first entrypoint: a bare instruction
-  routes into supervised goal/spec (`supervise run --literal-goal`). Use
+- `mars <instruction>` sends a bare goal to the same execution pipeline as
+  `mars run`. MARS derives the coordination topology from the goal and repository. Use
   `mars -- <instruction>` when its first word matches a subcommand or starts
   with `-`; for example, `mars -- review the parser`. Literal routing starts
   a live supervised run with normal account, model, and admission requirements.
   Explicit subcommands and top-level options keep their normal meaning. Use
-  `mars supervise plan/run/status/collect` for authored plans or `--from-goal`
+  `mars plan` and `mars run` for authored plans or `--from-goal`
   files, and `mars inbox scan/run/status/collect/watch` for the fake-first
   reaction loop. Inbox still uses the autopilot library path; it does not
   restore the retired CLI.
@@ -406,9 +405,8 @@ tracks provider-specific work.
 
 ### Runtime foundations and limitations
 
-The current capabilities are listed above. `mars agent run` remains a local
-`fake`-only runner in an isolated managed worktree; real CLI runtimes use
-`mars supervise run` under the documented host-capability and role gates.
+The hidden `mars agent run` compatibility command runs a Fake assignment in
+an isolated managed worktree. Use `mars run` for the supported runtime and role gates.
 Applying collected patches still requires an authorized review of the exact
 merge preview.
 
@@ -724,7 +722,7 @@ the retention operation ID, while the purge token remains in a mode-0600 private
 receipt beside the JSON log. This is a launch-time obligation for that orchestrator
 path, not protection against commands launched outside it.
 
-`supervise run` requires the same `--machine-global-config` and
+`run` requires the same `--machine-global-config` and
 `--machine-global-runtime-root-id` pair. Every child-orchestrator launch and every
 parent acceptance-auditor review-lens launch carries that binding to its private
 output-staging cleanup. Missing programmatic bindings fail before verified dispatch;
@@ -763,9 +761,9 @@ The current cleanup/retention audit is:
 | Unregistered direct-child directories found by `worktree gc`                                                                                                    | Routed                                   | These may be nonempty arbitrary external directories and therefore match the destructive incident shape; treating routing as optional would be unjustified. GC requires an explicit reviewed binding when such targets exist, preflights the complete orphan set, quarantines allowed targets, and reports a typed denial plus logical actor `mars-worktree-gc` when refused.                                                                                                                                                                                                                                                                                                                                                                                              |
 | Pre-worktree final reservation and staging setup rollback/recovery/finalization                                                                                 | Known transactional bypass, attributed   | These paths exist before the child is a repository worktree, but they are not adopted retention targets: MARS creates the exclusive reservation and authenticated create intent, binds the exact inode, removes only a still-empty reservation/staging root, and preserves changed, nonempty, or unbound paths for manual recovery. Final replacement accepts only the verified clean staged worktree. Routing these transaction-internal names into retention quarantine would break the idempotent create protocol rather than protect pre-existing data. While retained, the authenticated operation records agent, phase, root/path identity, and branch; each direct mutation also emits its fixed operation label with `process_attribution=not_process_observable`. |
 | Machine-global state-root lock/state/temp maintenance                                                                                                           | Known infrastructure bypass              | The state root is deliberately disjoint from declared data roots: the gate must lock and replace its own bounded authenticated state before it can evaluate a claim, so recursively gating that state is ill-founded. State writes and temp cleanup are identity-bound, bounded, and lock-fenced. The fixed private state root and filenames identify the machine-global subsystem, but successful bootstrap/temp cleanup is not durably process-observable. Retention purge is not included in this bypass: it rechecks the gate and retains its owner, operation ID, coordinates, identities, and final `purged` phase.                                                                                                                                                  |
-| External-agent output staging used by `merge arbitrate` or `supervise run`                                                                                      | Routed                                   | Creation resolves the explicitly declared root ID first and places the private staging directory beneath that exact reviewed machine-global runtime root. Cleanup revalidates the same directory/root binding. Supervise applies the binding to child-orchestrator and parent review-lens auditor launches; review-lens temporary Git workspaces therefore reach this same runtime-staging cleanup path. Refusals use `GateDenial`; allowed operations use the existing retention record.                                                                                                                                                                                                                                                                                  |
+| External-agent output staging used by `merge arbitrate` or `run`                                                                                      | Routed                                   | Creation resolves the explicitly declared root ID first and places the private staging directory beneath that exact reviewed machine-global runtime root. Cleanup revalidates the same directory/root binding. Supervise applies the binding to child-orchestrator and parent review-lens auditor launches; review-lens temporary Git workspaces therefore reach this same runtime-staging cleanup path. Refusals use `GateDenial`; allowed operations use the existing retention record.                                                                                                                                                                                                                                                                                  |
 | Parent review-lens isolated Git workspaces under `/tmp/mars-review-lens-*`                                                                                      | Known process-owned ephemeral bypass     | `tempfile` creates an unpredictable, exclusively owned directory for one lens; no operator, sibling agent, or caller supplies or adopts its path. `TempDir::drop` recursively removes that leaf, so this is a distinct deletion from the routed `/run/user/<uid>` output staging. Its hazard is materially weaker than shared staging, while routing it through the runtime-root binding would misrepresent an independently created `/tmp` leaf as part of that reviewed root. The supervisor run and lens identity provide logical context while their artifacts remain, but successful `Drop` cleanup is not durably process-observable. Any change that accepts a caller path or permits adoption must route the cleanup instead of relying on this exception.         |
-| External-agent output staging used without a machine-global binding by other entrypoints                                                                        | Known bypass, attributed                 | `supervise run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=mars-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation.                                                                                                                                                                                                                                                                                                      |
+| External-agent output staging used without a machine-global binding by other entrypoints                                                                        | Known bypass, attributed                 | `run` and `merge arbitrate` do not take this path. For callers that genuinely lack a reviewed binding, completed cleanup records `actor=mars-external-agent`, `operation=delete_private_output_staging`, the reason, and `process_attribution=not_process_observable` in the serialized run; early `Drop` cleanup emits the same actor/operation marker before deletion. This identifies the cooperative bypass without claiming process-level observation.                                                                                                                                                                                                                                                                                                      |
 | External-agent staging setup rollback                                                                                                                           | Known empty-directory bypass, attributed | If exclusive output reservation fails, setup emits `actor=mars-external-agent`, `operation=delete_empty_output_staging_setup_rollback`, and `process_attribution=not_process_observable` before removing only the newly created, still-empty staging directory. No external data was accepted into that directory.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Bounded worktree-status crash scavenging under `/tmp/mars-worktree-status-<uid>`                                                                                | Known bypass                             | It removes only identity-bound, bounded files from MARS's per-user status root, but no reviewed root configuration is available at that call site. The call site and per-user root identify the subsystem; the deleting process is not durably observed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | Merge private-runtime orphan scavenging and close cleanup under `/run/user/<uid>` or `/tmp/mars-runtime-<uid>`                                                  | Known bypass                             | Runtime teardown and orphan recovery must also work before a repository/configuration is available. Owner records carry PID, process start time, boot ID, and runtime kind while present, but successful deletion removes those records; this is not durable deletion attribution.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -821,7 +819,7 @@ cargo run -- autopilot artifacts prune --repo . --keep 10 \
   --max-age-seconds 2592000 --max-total-bytes 2147483648 \
   --unfinalized-grace-seconds 604800 --dry-run --json
 cargo run -- inbox artifacts list --repo . --json
-cargo run -- supervise artifacts latest --repo . --json
+cargo run -- artifacts latest --repo . --json
 cargo run -- consult artifacts list --repo . --json
 ```
 
@@ -974,9 +972,9 @@ from repository maps, semantic maps, and task-path proposal helpers.
 ## Install
 
 Local read/plan commands such as `mars repo map` (including `--semantic`),
-`mars llm`, and `mars supervise plan` have portable implementations and do not
+`mars llm`, and `mars plan` have portable implementations and do not
 require Linux containment. Live supervised execution, including
-`mars <instruction>` and `mars supervise run`, requires Linux with a delegated
+`mars <instruction>` and `mars run`, requires Linux with a delegated
 systemd user manager on unified cgroup v2. Commands using Linux-only primitives
 fail explicitly on other platforms; see [Platform boundary](#platform-boundary).
 Native Windows and macOS builds are compile-portability targets; full native
@@ -1485,7 +1483,7 @@ Grok 4.7 ACP writable admission
 stays off pending Linux credential-confined, account-bound managed acceptance
 in Issue #616, returning
 `writable_grok47_acp_qualification_required`. The sole exception is an explicit
-operator `supervise run --qualify-grok47-acp` on a fresh Codex-supervised run:
+operator `run --qualify-grok47-acp` on a fresh Codex-supervised run:
 one 4.7/xhigh terminal Worker, at most 160,000 hard tokens, a 1,200-second child
 timeout, and zero retries or gate corrections. The exception is process-local,
 bound to the repository/run/assignment, and becomes usable only after writing
@@ -1503,8 +1501,8 @@ That receipt is not MARS Linux containment proof, and choosing `acp_stdio`
 does not elevate 4.7 capabilities, with or without an output schema. Select 4.7 explicitly with a `role_models` entry whose
 `model` is `grok-4.7` and whose `reasoning_effort` is `xhigh`. That selection
 also requires `--prior-data` containing a dated admissible 4.7 prior and an
-eligible operator capability row; see [Operator prior data for a supervise
-run](#operator-prior-data-for-a-supervise-run). Without both, selection fails
+eligible operator capability row; see [Operator prior data for a supervised
+run](#operator-prior-data-for-a-supervised-run). Without both, selection fails
 closed. Runtime catalogue membership alone does not bypass dated selector
 quality/cost gates. The advertised `grok-4.7-build-fast` CLI slug has no typed
 writable contract, is not treated as a public-API model, and is not selected
@@ -1630,8 +1628,8 @@ weights that are out of range or do not sum to 100. The CLI never accepts an
 alternate profile-file path.
 
 Selection precedence is `--objective-profile NAME` over the authored
-`objective_profile` plan field over the built-in default. Both `mars supervise
-plan` and `mars supervise run` expose the flag; the plan command records the
+`objective_profile` plan field over the built-in default. Both `mars plan`
+and `mars run` expose the flag. The plan command records the
 request in its normalized output, while the run command resolves the effective
 profile once against the discovered repository before selector initialization.
 Unknown profile names and invalid override files fail before child dispatch.
@@ -1792,7 +1790,7 @@ run.
 
 ### CLI run ceilings
 
-`mars supervise run` accepts the same per-supervisor-run
+`mars run` accepts the same per-supervisor-run
 hard ceilings:
 
 - `--max-tokens` (`--max-total-tokens` alias)
@@ -1824,7 +1822,7 @@ token usage separate from complete priced cost (`usage_complete` and
 unavailable, including when token usage is already complete. See
 [Operator pricing](docs/OPERATOR_PRICING.md).
 
-`mars supervise run` and `mars inbox run` also accept optional workspace rolling-quota ceilings:
+`mars run` and `mars inbox run` also accept optional workspace rolling-quota ceilings:
 
 - `--max-rolling-tokens`
 - `--max-rolling-cost-usd`
@@ -1847,7 +1845,7 @@ ledger; in-flight reservations remain local to the run.
 
 ### Repository-local quota pools
 
-`mars supervise run` accepts an optional
+`mars run` accepts an optional
 `--quota-config REPO_RELATIVE_FILE`. The path is resolved inside `--repo` with
 no symlink traversal, and the bounded JSON file is parsed with unknown fields
 denied. When the flag is omitted, admission and selection retain their existing
@@ -1904,9 +1902,9 @@ pool state and exhaustion decision are retained as typed selection provenance
 and assignment-ledger evidence. `max_concurrent_sessions` also tightens the
 resolved scheduler fan-out.
 
-### Operator prior data for a supervise run
+### Operator prior data for a supervised run
 
-`mars supervise run --prior-data REPO_RELATIVE_FILE` accepts one bounded,
+`mars run --prior-data REPO_RELATIVE_FILE` accepts one bounded,
 strict JSON snapshot owned by the operator. Its top-level fields are
 `schema_version: 1`, `dataset_id`, `revision`, `published_on`, `models`, and
 `capability_policy`. Each `models` entry uses the `ModelPrior` shape shown in
@@ -2418,7 +2416,8 @@ Release all claims for an agent:
 cargo run -- sync release-agent agent-a --repo .
 ```
 
-Run a local orchestration plan:
+Existing local orchestration plans use the hidden `orchestrate` compatibility
+commands below. For new goal-based tasks, use `mars plan` and `mars run`.
 
 ```json
 {
@@ -3206,12 +3205,12 @@ as a manual reconciliation point.
 Beta feedback:
 
 ```bash
-cargo run -- supervise feedback --run-id <ID> --repo . --forge fake --dry-run --json
-cargo run -- supervise feedback --run-id <ID> --repo . --forge fake --json
-cargo run -- supervise feedback --run-id <ID> --repo . --forge github --json
+cargo run -- feedback --run-id <ID> --repo . --forge fake --dry-run --json
+cargo run -- feedback --run-id <ID> --repo . --forge fake --json
+cargo run -- feedback --run-id <ID> --repo . --forge github --json
 ```
 
-`mars supervise feedback` reads that run's finished `supervisor-final.json` and
+`mars feedback` reads that run's finished `supervisor-final.json` and
 the gate or finding records it references. A succeeded run returns
 `created=false` with reason `run_succeeded`. An unfinished run is refused. A
 failed or refused run builds a neutral defect record with Summary, Expected
@@ -3399,36 +3398,36 @@ Run an opt-in supervisor-of-orchestrators plan:
 
 ```bash
 # Explicitly decompose a high-level goal/spec:
-cargo run -- supervise plan --from-goal goal.md --repo . --json
+cargo run -- plan --from-goal goal.md --repo . --json
 # Preserve the positional form for either plain-text tasks or authored JSON plans:
-cargo run -- supervise plan supervisor-plan.json --repo . --json
+cargo run -- plan supervisor-plan.json --repo . --json
 # Selects the default Codex runtime and uses native workspace-write in managed worktrees:
-cargo run -- supervise run supervisor-plan.json --repo . --run-id supervise-demo \
+cargo run -- run supervisor-plan.json --repo . --run-id supervise-demo \
   --codex-bin codex \
   --quota-config config/operator-quota.json \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
 # Operator role-category override recorded as selection_source=operator_override:
-cargo run -- supervise run supervisor-plan.json --repo . --run-id supervise-role \
+cargo run -- run supervisor-plan.json --repo . --run-id supervise-role \
   --runtime fake --role-category non_delegating_terminal_worker \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
 # Decompose the goal and execute that same validated plan through the live gates:
-cargo run -- supervise run --from-goal goal.md --repo . \
+cargo run -- run --from-goal goal.md --repo . \
   --run-id supervise-goal-demo --runtime codex --codex-bin codex \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
 # Explicit serial opt-out:
-cargo run -- supervise run supervisor-plan.json --repo . --run-id supervise-serial \
+cargo run -- run supervisor-plan.json --repo . --run-id supervise-serial \
   --codex-bin codex --max-concurrent-children 1 \
   --machine-global-config /exact/path/to/machine-global.json \
   --machine-global-runtime-root-id runtime --json
-cargo run -- supervise status supervise-demo --repo . --json
-cargo run -- supervise collect supervise-demo --repo . --json
-cargo run -- supervise artifacts latest --repo . --json
+cargo run -- status supervise-demo --repo . --json
+cargo run -- collect supervise-demo --repo . --json
+cargo run -- artifacts latest --repo . --json
 ```
 
-Machine consumers of `supervise collect` should resolve the exact Draft
+Machine consumers of `collect` should resolve the exact Draft
 2020-12 contract from its `schema` field. Version 1 currently identifies
 `schemas/supervisor-collect-report-v1.schema.json`; the newly finalized report
 contract remains `schemas/supervisor-final-report-v1.schema.json`. Both tracked
@@ -3437,7 +3436,7 @@ generator, and the final-report contract denies unknown properties recursively
 through command, gate, follow-up, traceability, breaker, review-report, claim,
 and semantic-intent records.
 
-`supervise plan` and `supervise run` each require exactly one input source. The
+`plan` and `run` each require exactly one input source. The
 positional `TASK_FILE` keeps its existing contract: valid JSON is normalized as
 an authored supervisor plan, and other UTF-8 text is treated as a task
 specification.
@@ -3445,19 +3444,19 @@ specification.
 treats the bounded UTF-8 file as a high-level goal/spec, even if its contents
 happen to be valid JSON.
 
-`supervise run` accepts optional `--role-category`. Omitted
+`run` accepts optional `--role-category`. Omitted
 keeps automatic selection derived from the plan role. When set, the CLI stamps
 every assignment and nested `worker_assignments` entry with that category and
 `selection_source=operator_override` before launch. Accepted values are
 `delegating_coordinator`, `non_delegating_terminal_worker`,
 `read_only_researcher`, and `read_only_review_auditor` (hyphen aliases are
 accepted). Unknown names fail at argument parsing, before repository access.
-Resume of an existing supervise run refuses `--role-category`; the frozen
+Resume of an existing supervised run refuses `--role-category`; the frozen
 categories from the original launch remain in force. The override does not
 bypass role-authority admission: a weak-model coordinator remains a typed
 refusal.
 
-`supervise run` persists launch preflight evidence under
+`run` persists launch preflight evidence under
 `preflight/` (git status, repository map, sync status, and in-process runtime
 probe outcomes, each with an explicit success/failure marker). It also appends
 an operator heartbeat ledger at `liveness/heartbeat.jsonl` and writes
@@ -3495,7 +3494,7 @@ scope and the operator separately passing `--allow-primary-worktree`:
 ```
 
 ```bash
-cargo run -- supervise run primary-plan.json --repo . \
+cargo run -- run primary-plan.json --repo . \
   --run-id bounded-primary-deploy --allow-primary-worktree \
   --codex-bin codex \
   --machine-global-config /exact/path/to/machine-global.json \
@@ -3542,7 +3541,7 @@ present/absent, null, and unknown phases are rejected rather than inheriting
 writable execution authority. The execution child keeps
 the proposed `assigned_paths` and any parser-backed Rust
 `semantic_symbols` and `semantic_modules`. These are proposed path claims and
-semantic intents; `supervise run` still acquires and enforces the authoritative
+semantic intents; `run` still acquires and enforces the authoritative
 runtime claims. Fragments whose scopes overlap are coalesced, and the complete
 proposal is checked for cross-subtree path, module, and symbol disjointness
 before the validated plan is emitted or any child can launch.
@@ -3610,7 +3609,7 @@ surface: supervisor plan validation already rejected an empty `assignments`
 array. The run path continues to use that library validation and does not
 reimplement a second empty-plan check.
 
-`mars supervise run` has a default Codex runtime and admits writable production
+`mars run` has a default Codex runtime and admits writable production
 execution only inside a verified managed child worktree. Its file-entry path
 acquires the repository-cleanliness capability used to create that worktree,
 claims each assignment's paths, records semantic coordination metadata when the
@@ -3890,14 +3889,15 @@ credentials, or a real Codex login.
 
 Run the fake-first autonomous workflow:
 
-The shipped spine is `mars <instruction>`, `mars supervise run`, and
-`mars inbox run`. A bare instruction routes into supervised goal/spec.
+Start a task with `mars <instruction>` or `mars run`. Both use the same
+execution pipeline. Existing scripts can still use the hidden `mars supervise`
+compatibility command.
 Use `mars -- <instruction>` if its first word matches a subcommand or starts
 with `-`, for example `mars -- review the parser`. Literal routing starts a
 live supervised run with normal account, model, and admission requirements;
 explicit subcommands and top-level options retain their normal meaning.
-`supervise run` accepts a positional task/plan or decomposes
-`--from-goal <file>` through the same planner as `supervise plan`, then
+`run` accepts a positional task/plan or decomposes
+`--from-goal <file>` through the same planner as `plan`, then
 executes the validated plan through the live supervisor gates. Pass
 `--runtime fake` for the deterministic in-process Fake runtime. A bare
 `mars <instruction>` routes through `--literal-goal`, with extra words kept
@@ -3907,11 +3907,11 @@ required account, model, and admission evidence must pass the existing gates.
 Explicit `--runtime` retains operator selection; positional plans and resumed
 runs retain plan-runtime sniffing when it is omitted. Omitting
 `--codex-bin` does not select Fake. Stay local with
-`supervise run --literal-goal ... --runtime fake`.
-Explicit `supervise run` must name the reviewed machine-global
-configuration and runtime root used by supervise output-staging cleanup;
-`mars <instruction>` resolves the default machine-global binding when those
-flags are omitted. `inbox run` remains the fake-first reaction loop and
+`run --literal-goal ... --runtime fake`.
+When running a task, plan, or goal file, supply the reviewed
+`--machine-global-config` and `--machine-global-runtime-root-id` bindings.
+A literal goal can resolve the default machine-global binding.
+`inbox run` remains the fake-first reaction loop and
 still dispatches selected item work through the autopilot library path.
 
 `mars autopilot plan` and `mars autopilot run` are retired and fail closed
@@ -3956,12 +3956,12 @@ a live `autopilot run` recipe:
 ```
 
 ```bash
-cargo run -- supervise run --literal-goal "Update the README without touching Rust code." \
+cargo run -- run --literal-goal "Update the README without touching Rust code." \
   --repo . \
   --runtime fake \
   --machine-global-config /etc/mars/machine-global.json \
   --machine-global-runtime-root-id runtime --json
-cargo run -- supervise run --from-goal goal.md --repo . \
+cargo run -- run --from-goal goal.md --repo . \
   --run-id readme-goal-demo \
   --runtime fake \
   --machine-global-config /etc/mars/machine-global.json \

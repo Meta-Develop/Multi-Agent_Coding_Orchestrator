@@ -50,7 +50,6 @@ fn supervise_plan_entrypoint_accepts_relative_linked_worktree() -> Result<()> {
     .context("write supervisor plan")?;
 
     let plan = run_mars_success_json(&[
-        "supervise",
         "plan",
         path_str(&plan_path)?,
         "--repo",

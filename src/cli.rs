@@ -130,7 +130,7 @@ const RETIRED_AUTOPILOT_EXECUTION_MESSAGE: &str =
 #[derive(Debug, Parser)]
 #[command(about = "Multi-Agent Runtime System")]
 #[command(
-    after_help = "Literal instructions: mars <instruction>\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral routing starts a live supervised run with normal account, model, and admission requirements."
+    after_help = "Start a run with mars <instruction>, or use mars run for a plan or goal file.\nUse mars -- <instruction> when the first word matches a subcommand or starts with '-'.\nExample: mars -- review the parser\nLiteral instructions use the normal account, model, and admission requirements."
 )]
 #[command(version = crate::build_identity::LONG_VERSION)]
 #[command(long_version = crate::build_identity::LONG_VERSION)]
@@ -182,7 +182,7 @@ impl clap::FromArgMatches for Cli {
 
 impl Parser for Cli {}
 
-/// Routes a bare instruction into the existing supervised goal/spec entrypoint.
+/// Routes a bare instruction into the same execution entrypoint as an explicit run.
 ///
 /// Explicit subcommand names and option-shaped first arguments retain Clap's
 /// normal behavior. `--` can be used as the first argument to force an
@@ -218,7 +218,6 @@ where
 
     vec![
         args[0].clone(),
-        OsString::from("supervise"),
         OsString::from("run"),
         OsString::from("--literal-goal"),
         instruction,
@@ -398,7 +397,8 @@ impl Cli {
     pub fn run(self) -> Result<()> {
         crate::git_repository::configure_libgit2_repository_extensions()
             .context("failed to configure supported Git repository extensions")?;
-        gate_repository_state_selection(&self.matches, self.state_dir.as_deref())?;
+        let state_dir = self.state_dir.as_deref();
+        gate_repository_state_selection(&self.matches, state_dir)?;
 
         match self.command {
             Command::Doctor(args) => crate::doctor::run(&args.repo, args.json),
@@ -410,7 +410,7 @@ impl Cli {
             Command::Repo(command) => command.run(),
             Command::State(command) => command.run(),
             Command::Worktree(command) => command.run(),
-            Command::Merge(command) => command.run(self.state_dir.as_deref()),
+            Command::Merge(command) => command.run(state_dir),
             Command::Live(command) => command.run(),
             Command::Pr(command) => command.run(),
             Command::Issue(command) => command.run(),
@@ -419,7 +419,26 @@ impl Cli {
             Command::Peer(command) => command.run(),
             Command::Coord(command) => command.run(),
             Command::Orchestrate(command) => command.run(),
-            Command::Supervise(command) => command.run(self.state_dir.as_deref()),
+            Command::Run(args) => run_supervise_command(SuperviseSubcommand::Run(*args), state_dir),
+            Command::Plan(args) => {
+                run_supervise_command(SuperviseSubcommand::Plan(args), state_dir)
+            }
+            Command::Status(args) => {
+                run_supervise_command(SuperviseSubcommand::Status(args), state_dir)
+            }
+            Command::Collect(args) => {
+                run_supervise_command(SuperviseSubcommand::Collect(args), state_dir)
+            }
+            Command::Resume(args) => {
+                run_supervise_command(SuperviseSubcommand::Resume(args), state_dir)
+            }
+            Command::Feedback(args) => {
+                run_supervise_command(SuperviseSubcommand::Feedback(args), state_dir)
+            }
+            Command::Reaudit(args) => {
+                run_supervise_command(SuperviseSubcommand::Reaudit(args), state_dir)
+            }
+            Command::Supervise(command) => run_supervise_command(command.command, state_dir),
             Command::Consult(command) => command.run(),
             Command::Inbox(command) => command.run(),
             Command::Scope(command) => command.run(),
@@ -429,7 +448,7 @@ impl Cli {
             Command::Agent(command) => command.run(),
             Command::Agents(command) => command.run(),
             Command::Llm(command) => command.run(),
-            Command::Evaluation(command) => command.run(self.state_dir.as_deref()),
+            Command::Evaluation(command) => command.run(state_dir),
             Command::EvalHarness(command) => command.run(),
             Command::Optimizer(command) => command.run(),
             Command::Steer(command) => command.run(),
@@ -472,7 +491,7 @@ fn gate_repository_state_selection(
     // repository-state admission before accessing repository or runner state.
     if matches!(
         command.as_slice(),
-        ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
+        ["run"] | ["supervise", "run"] | ["merge", "arbitrate"] | ["evaluation", "experiment"]
     ) {
         return Ok(());
     }
@@ -532,8 +551,20 @@ fn gate_repository_state_selection(
             discover_repo(source)?;
         }
     }
+    // An unqualified prune uses the same state admission as run-artifact prune.
+    // An explicit --family still selects the existing repository retention path.
+    let admission_command = match command.as_slice() {
+        ["artifacts", "prune"]
+            if leaf
+                .get_one::<ArtifactRetentionFamilyArg>("family")
+                .is_none() =>
+        {
+            &["supervise", "artifacts", "prune"][..]
+        }
+        path => path,
+    };
     admit_repository_state_paths(
-        &command,
+        admission_command,
         &common_directories,
         path_arg("machine_global_config"),
         path_arg("workspace"),
@@ -590,7 +621,7 @@ fn admit_repository_state_paths(
     check_workspace: bool,
     requested: Option<&Path>,
 ) -> Result<()> {
-    if matches!(command, ["supervise", "run"]) {
+    if matches!(command, ["run"] | ["supervise", "run"]) {
         // Run owns explicit configuration/runtime binding and parsed-plan
         // admission. Never route it through the legacy generic runtime gate,
         // including callers entering this helper without the outer Clap gate.
@@ -689,6 +720,8 @@ fn migrated_control_command(command: &[&str]) -> bool {
             | ["repo", "query", "risk"]
             | ["agents", "list"]
             | ["worktree", "list" | "pending"]
+            | ["status" | "collect"]
+            | ["artifacts", "list" | "latest"]
             | ["supervise", "status" | "collect"]
             | ["supervise", "artifacts", "list" | "latest" | "prune"]
     )
@@ -1416,9 +1449,29 @@ enum Command {
     Peer(PeerCapacityCommand),
     /// Manage repository-local semantic coordination intents.
     Coord(CoordCommand),
+    /// Start a run from a plan or goal file.
+    #[command(
+        after_help = "Pass a plan file or --from-goal <FILE>. For a literal instruction, use mars <instruction>."
+    )]
+    Run(Box<RunSuperviseArgs>),
+    /// Build a validated run plan from a task file or goal specification.
+    Plan(PlanSuperviseArgs),
+    /// Report durable run status.
+    Status(StatusSuperviseArgs),
+    /// Collect the durable final report for a run.
+    Collect(CollectSuperviseArgs),
+    /// Resume safe finalization from an authenticated checkpoint.
+    Resume(ResumeSuperviseArgs),
+    /// File a redacted defect issue for a failed run.
+    Feedback(FeedbackSuperviseArgs),
+    /// Re-run evidence and audit stages for a preserved assignment diff.
+    #[command(name = "re-audit")]
+    Reaudit(ReauditSuperviseArgs),
     /// Run local orchestration plans.
+    #[command(hide = true)]
     Orchestrate(OrchestrateCommand),
     /// Run opt-in supervisor-of-orchestrators plans for supported runtimes.
+    #[command(hide = true)]
     Supervise(Box<SuperviseCommand>),
     /// Ask a read-only cross-runtime consultant for advice.
     Consult(ConsultCommand),
@@ -1428,11 +1481,12 @@ enum Command {
     Scope(ScopeCommand),
     /// Inspect artifacts from retired autopilot runs.
     Autopilot(AutopilotCommand),
-    /// Apply retention to one repository-local bulk artifact family.
+    /// List, inspect, or prune durable run artifacts.
     Artifacts(RepositoryArtifactsCommand),
     /// Run independent review adapters.
     Review(ReviewCommand),
     /// Run a provider-backed agent in an isolated worktree.
+    #[command(hide = true)]
     Agent(AgentCommand),
     /// Inspect and stop live MARS-launched agent processes.
     Agents(AgentsCommand),
@@ -2113,12 +2167,6 @@ struct ValidateOrchestrateArgs {
 struct SuperviseCommand {
     #[command(subcommand)]
     command: SuperviseSubcommand,
-}
-
-impl SuperviseCommand {
-    fn run(self, state_dir: Option<&Path>) -> Result<()> {
-        run_supervise_command(self.command, state_dir)
-    }
 }
 
 fn emit_supervisor_plan_error(error: anyhow::Error, json: bool) -> Result<()> {
@@ -2817,6 +2865,7 @@ fn validate_supervise_goal_spec(spec: String) -> Result<String> {
 enum SuperviseSubcommand {
     /// Execute a command or observe a native edit and append to the exact precreated Worker
     /// journal.
+    #[command(hide = true)]
     JournalAppend(WorkerJournalAppendArgs),
     /// Build a validated plan from a goal/spec, task file, or JSON supervisor plan.
     Plan(PlanSuperviseArgs),
@@ -2915,7 +2964,7 @@ struct SelectionPreflightArgs {
 
 #[derive(Debug, Clone, Copy, Default, Args)]
 struct RunBudgetArgs {
-    /// Hard ceiling for total provider tokens committed by this supervise run.
+    /// Hard ceiling for total provider tokens committed by this run.
     ///
     /// Tightens the plan `run_budget` by taking the minimum and is retained on
     /// the run budget ledger as `sources.cli` alongside the original plan values.
@@ -2925,7 +2974,7 @@ struct RunBudgetArgs {
         value_parser = parse_positive_usize
     )]
     max_tokens: Option<usize>,
-    /// Hard ceiling for total provider cost committed by this supervise run, in USD.
+    /// Hard ceiling for total provider cost committed by this run, in USD.
     ///
     /// Tightens the plan `run_budget` by taking the minimum and is retained on
     /// the run budget ledger as `sources.cli` alongside the original plan values.
@@ -2939,7 +2988,7 @@ struct RunBudgetArgs {
         value_parser = parse_positive_finite_f64
     )]
     max_cost_usd: Option<f64>,
-    /// Maximum elapsed duration for admitting new supervise dispatches.
+    /// Maximum elapsed duration for admitting new dispatches.
     ///
     /// Tightens `run_budget.max_duration_seconds` by taking the minimum and is
     /// retained on the run budget ledger as `sources.cli`.
@@ -2949,14 +2998,14 @@ struct RunBudgetArgs {
         value_parser = parse_positive_seconds
     )]
     max_duration_seconds: Option<u64>,
-    /// Hard ceiling for provider tokens consumed across supervise/autopilot runs
+    /// Hard ceiling for provider tokens consumed across runs
     /// in the workspace rolling window (default 24h).
     #[arg(
         long = "max-rolling-tokens",
         value_parser = parse_positive_usize
     )]
     max_rolling_tokens: Option<usize>,
-    /// Hard ceiling for provider cost consumed across supervise/autopilot runs
+    /// Hard ceiling for provider cost consumed across runs
     /// in the workspace rolling window, in USD.
     ///
     /// Placeholder catalog rates leave that cost unavailable. Admission fails
@@ -3254,7 +3303,7 @@ struct RunSuperviseArgs {
     /// means off.
     #[arg(long)]
     development_codex_network: bool,
-    /// Additional canonical executable for a distinct non-Fake runtime in this Linux supervise run.
+    /// Additional canonical executable for a distinct non-Fake runtime on Linux.
     /// Requires a canonical absolute primary --runtime-bin; resume must match the frozen allowlist.
     #[arg(
         long = "additional-runtime-bin",
@@ -3277,10 +3326,10 @@ struct RunSuperviseArgs {
     /// Named objective profile. Overrides the authored plan selection.
     #[arg(long, value_name = "NAME")]
     objective_profile: Option<String>,
-    /// Allow supervise to run when the primary worktree is dirty.
+    /// Allow execution when the primary worktree is dirty.
     #[arg(long)]
     allow_dirty_primary: bool,
-    /// Launch even when another live supervise or autopilot run still targets this repository.
+    /// Launch even when another live run still targets this repository.
     /// Launch-only: grants no authority to kill, interrupt, revert, or discard another run.
     #[arg(long)]
     force_live_run: bool,
@@ -3350,7 +3399,7 @@ struct RunSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ReauditSuperviseArgs {
-    /// Authenticated finalized supervise run containing the evidence-only rejection.
+    /// Authenticated finalized run containing the evidence-only rejection.
     source_run_id: String,
     /// Assignment whose preserved candidate should be re-audited.
     assignment_id: String,
@@ -3398,7 +3447,7 @@ struct StatusSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct ResumeSuperviseArgs {
-    /// Interrupted supervise run id to resume.
+    /// Interrupted run id to resume.
     run_id: String,
     /// Repository path.
     #[arg(long, default_value = ".")]
@@ -3425,7 +3474,7 @@ struct CollectSuperviseArgs {
 
 #[derive(Debug, Args)]
 struct FeedbackSuperviseArgs {
-    /// Finished supervise run id.
+    /// Finished run id.
     #[arg(long)]
     run_id: String,
     /// Repository path.
@@ -4450,32 +4499,42 @@ struct RepositoryArtifactsCommand {
 
 impl RepositoryArtifactsCommand {
     fn run(self) -> Result<()> {
-        match self.command {
+        let command = match self.command {
+            RepositoryArtifactsSubcommand::List(args) => ArtifactsSubcommand::List(args),
+            RepositoryArtifactsSubcommand::Latest(args) => ArtifactsSubcommand::Latest(args),
             RepositoryArtifactsSubcommand::Prune(args) => {
-                let policy = args.policy.retention_policy();
-                let report = artifacts::prune_artifacts_with_policy(
-                    args.policy.repo,
-                    args.family.into(),
-                    &policy,
-                    args.policy.dry_run,
-                )?;
-                print_query_report(&report, args.policy.json)
+                if let Some(family) = args.family {
+                    let policy = args.policy.retention_policy();
+                    let report = artifacts::prune_artifacts_with_policy(
+                        args.policy.repo,
+                        family.into(),
+                        &policy,
+                        args.policy.dry_run,
+                    )?;
+                    return print_query_report(&report, args.policy.json);
+                }
+                ArtifactsSubcommand::Prune(args.policy)
             }
-        }
+        };
+        ArtifactsCommand { command }.run(RunArtifactFamily::Supervise)
     }
 }
 
 #[derive(Debug, Subcommand)]
 enum RepositoryArtifactsSubcommand {
-    /// Reclaim one authenticated, external-driver, legacy, or program-log family.
+    /// List run artifact directories newest first.
+    List(ListArtifactsArgs),
+    /// Show the latest run artifact directory.
+    Latest(ListArtifactsArgs),
+    /// Reclaim old run artifacts or artifacts from a specified family.
     Prune(RepositoryPruneArtifactsArgs),
 }
 
 #[derive(Debug, Args)]
 struct RepositoryPruneArtifactsArgs {
-    /// Artifact family to inspect and prune.
+    /// Override the default run artifact family.
     #[arg(long, value_enum)]
-    family: ArtifactRetentionFamilyArg,
+    family: Option<ArtifactRetentionFamilyArg>,
     #[command(flatten)]
     policy: PruneArtifactsArgs,
 }

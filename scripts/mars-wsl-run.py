@@ -141,7 +141,7 @@ def version_identity(value):
 SCOPE_SCRIPT = '''set -eu
 uid=$(/usr/bin/id -u)
 if [ "$uid" -eq 0 ]; then
-    printf '%s\\n' 'supervise requires an ordinary non-root WSL user' >&2
+    printf '%s\\n' 'mars run requires an ordinary non-root WSL user' >&2
     exit 1
 fi
 export XDG_RUNTIME_DIR="/run/user/$uid"
@@ -157,7 +157,7 @@ def launch_command(distro, repo, mars, arguments, state_dir=None):
     # remain positional values, including spaces, quotes and shell metacharacters.
     prefix = ['wsl.exe', '--distribution', distro, '--cd', repo, '--exec']
     global_arguments = [] if state_dir is None else ['--state-dir', state_dir]
-    if arguments[:2] == ['supervise', 'run']:
+    if arguments[:1] == ['run'] or arguments[:2] == ['supervise', 'run']:
         return prefix + ['/bin/sh', '-c', SCOPE_SCRIPT, 'mars-wsl-run',
                          repo, mars] + global_arguments + arguments
     return prefix + [mars] + global_arguments + arguments
@@ -166,7 +166,7 @@ def launch_command(distro, repo, mars, arguments, state_dir=None):
 def check_arguments(arguments, repo):
     require(bool(arguments) and (arguments[0] in ('--version', '--help') or
                                 bool(re.fullmatch(r'[a-z][a-z0-9-]*', arguments[0]))),
-            'Pass a MARS command after -- (for example supervise run or doctor)')
+            'Pass a MARS command after -- (for example run or doctor)')
     require(all(clean_text(value, empty=True) for value in arguments),
             'Forwarded arguments contain controls or are too long')
     authority = {}
@@ -198,9 +198,9 @@ def check_arguments(arguments, repo):
                         and operand not in ('.', '..'),
                         'Forwarded --machine-global-runtime-root-id is invalid')
         index += 1
-    if arguments[:2] == ['supervise', 'plan']:
+    if arguments[:1] == ['plan'] or arguments[:2] == ['supervise', 'plan']:
         require('--machine-global-runtime-root-id' not in authority,
-                'supervise plan accepts --machine-global-config without a runtime root ID')
+                'mars plan accepts --machine-global-config without a runtime root ID')
     else:
         require(('--machine-global-config' in authority) ==
                 ('--machine-global-runtime-root-id' in authority),

@@ -24,6 +24,7 @@ TOOLS = tuple('/usr/bin/' + name for name in
               ('python3', 'git', 'bwrap', 'systemctl', 'systemd-run', 'loginctl'))
 SHA256 = re.compile(r'[0-9a-fA-F]{64}')
 STORE_ROOT = re.compile(r'/nix/store/[0-9a-z]{32}-[A-Za-z0-9+._?=-]+')
+SUBCOMMAND = re.compile(r'^  ([a-z][a-z0-9-]*)(?:[ \t]{2,}|\r?$)', re.M)
 MAX_DOCTOR_OUTPUT = 256 * 1024
 
 
@@ -242,13 +243,19 @@ def inspect_environment(home=None, uid=None, username='', wsl_conf=Path('/etc/ws
             seen.add(str(physical))
             version = try_command(run, [str(physical), '--version'], env)
             help_text = try_command(run, [str(physical), '--help'], env)
-            run_help = try_command(run, [str(physical), 'supervise', 'run', '--help'], env)
+            commands = set(SUBCOMMAND.findall(help_text))
+            run_help = ''
+            if 'run' in commands:
+                run_help = try_command(run, [str(physical), 'run', '--help'], env)
+            elif 'supervise' in commands:
+                run_help = try_command(run, [str(physical), 'supervise', 'run', '--help'], env)
             merge_help = try_command(run, [str(physical), 'merge', 'apply', '--help'], env)
             item = {'candidate': str(candidate), 'path': str(physical), 'version': version,
-                    'has_supervise': bool(re.search(r'\bsupervise\b', help_text)) and bool(run_help),
-                    'has_machine_global': bool(re.search(r'\bmachine-global\b', help_text)) and
+                    # Keep the readiness schema key for either run entry point.
+                    'has_supervise': bool(run_help),
+                    'has_machine_global': 'machine-global' in commands and
                         all(flag in run_help for flag in ('--run-id', '--machine-global-config', '--machine-global-runtime-root-id')),
-                    'has_steer': bool(re.search(r'\bsteer\b', help_text)),
+                    'has_steer': 'steer' in commands,
                     # Current releases bind apply to a reviewed merge preview
                     # via --reviewed-watermark; also recognize an explicit preview flag.
                     'has_merge_preview': bool(re.search(r'--(?:reviewed-watermark|preview)(?=\s|=|$)', merge_help))}
