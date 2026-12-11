@@ -3510,7 +3510,10 @@ fn build_supervisor_final_report(
     let role_usage = complete_role_usage_reports(role_usage);
     let mut role_economics_profile =
         execution_role_economics_profile(plan, runtime, runtime_model_catalog);
-    if has_multiple_independent_assignment_scopes && achieved_concurrency.peak == 1 {
+    if max_concurrent_children > 1
+        && has_multiple_independent_assignment_scopes
+        && achieved_concurrency.peak == 1
+    {
         collected.findings.push(Finding {
             severity: FindingSeverity::Warning,
             message: format!(
@@ -8791,27 +8794,34 @@ mod selection_policy_tests {
             );
             let diff = format!("Synthetic candidate paths: {:?}", report.files_changed);
             let output_report = serde_json::to_string(&report)?;
-            let verdicts = plan
+            let requests = plan
                 .review_lenses
                 .iter()
                 .map(|lens| {
-                    let request = crate::review::build_review_lens_request(
+                    crate::review::build_review_lens_request(
                         lens,
                         crate::review::ReviewLensRequestSources {
                             child_transcript: &child_transcript,
                             diff: &diff,
                             output_report: &output_report,
                         },
-                    )?;
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let verdicts = plan
+                .review_lenses
+                .iter()
+                .zip(&requests)
+                .map(|(lens, request)| {
                     let evidence_content = serde_json::to_string(&serde_json::json!({
                         "fixture": "publication-proof",
-                        "request": &request,
+                        "request": request,
                         "coverage": &coverage,
                         "verdict": "accept",
                     }))?;
                     ReviewLensVerdict::for_lens(
                         lens,
-                        request.request_binding,
+                        request.request_binding.clone(),
                         ReviewLensVerdictStatus::Accept,
                         coverage.clone(),
                         vec![(
@@ -8835,12 +8845,14 @@ mod selection_policy_tests {
                         "status": "succeeded",
                     }))?);
                 }
-                report.review_lens_aggregate = Some(crate::review::aggregate_review_lenses(
-                    &plan.review_lenses,
-                    plan.review_aggregation_policy,
-                    required,
-                    verdicts,
-                )?);
+                report.review_lens_aggregate =
+                    Some(crate::review::aggregate_review_lenses_against_requests(
+                        &plan.review_lenses,
+                        &requests,
+                        plan.review_aggregation_policy,
+                        required,
+                        verdicts,
+                    )?);
             }
             inspections.insert(assignment.id.clone(), candidate);
             reports.push(report);
@@ -9542,11 +9554,12 @@ mod selection_policy_tests {
         assert_eq!(next_serial_assignment(&outcomes)?, Some(1));
 
         let run_id = RunId::new("depth-three-publication")?;
-        let final_report = |reports: Vec<OrchestratorReviewReport>, success| {
+        let final_report = |reports: Vec<OrchestratorReviewReport>, success, admitted_width| {
             let mut construction =
                 super::decomposition_tests::test_report_construction(&plan, run_id.clone());
             construction.runtime = SupervisorRuntime::Codex;
             construction.execution_runtime = SupervisorExecutionRuntime::Verified;
+            construction.max_concurrent_children = admitted_width;
             construction.success = success;
             construction.external_containment_failed = !success;
             construction.achieved_concurrency = AchievedConcurrency {
@@ -9560,13 +9573,17 @@ mod selection_policy_tests {
             construction.collected.candidate_inspections = inspections.clone();
             build_supervisor_final_report(construction)
         };
-        let completed = final_report(reports.clone(), true);
-        assert!(completed.accepted);
-        assert!(completed.publishable);
-        assert!(completed
-            .findings
-            .iter()
-            .any(|finding| finding.message.contains("width 1")));
+        for admitted_width in [1, 2] {
+            let completed = final_report(reports.clone(), true, admitted_width);
+            assert!(completed.accepted && completed.publishable);
+            assert_eq!(
+                completed
+                    .findings
+                    .iter()
+                    .any(|finding| finding.message.contains("fan-out collapsed")),
+                admitted_width > 1
+            );
+        }
         assert_eq!(
             reports[0]
                 .review_lens_aggregate
@@ -9612,9 +9629,80 @@ mod selection_policy_tests {
                 "unsafe-execution" => {}
                 _ => unreachable!(),
             }
-            let rejected = final_report(invalid, defect != "unsafe-execution");
+            let rejected = final_report(invalid, defect != "unsafe-execution", 1);
             assert!(!rejected.accepted && !rejected.publishable, "{defect}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn goal_generated_depth_three_tree_is_publishable_with_complete_parent_proof() -> Result<()> {
+        use super::super::plan_api::supervisor_plan_and_consultant_from_goal_spec_proposal;
+        use crate::selection::routing_policy::{load_routing_policy, ROUTING_POLICY_FILE};
+
+        let repo = tempfile::tempdir()?;
+        git2::Repository::init(repo.path())?;
+        let mut policy = load_routing_policy(repo.path())?.policy;
+        policy.tree.max_workers_per_coordinator = Some(2);
+        fs::write(
+            repo.path().join(ROUTING_POLICY_FILE),
+            serde_json::to_vec(&policy)?,
+        )?;
+        let mut fragments = Vec::new();
+        let mut assignments = Vec::new();
+        for index in 1..=4 {
+            let id = format!("workstream-{index}");
+            let path = format!("src/unit-{index}.rs");
+            let task = format!("Update the test fixture in {path}.");
+            fragments.push(json!({"id": id, "text": task}));
+            assignments.push(json!({
+                "id": id,
+                "task": task,
+                "fragment_ids": [id],
+                "assigned_paths": [path],
+                "semantic_symbols": [],
+                "semantic_modules": [],
+            }));
+        }
+        let loaded = supervisor_plan_and_consultant_from_goal_spec_proposal(
+            "Update the four independent test fixtures",
+            "Validate each workstream within its assigned file",
+            None,
+            serde_json::from_value(json!({
+                "fragments": fragments,
+                "assignments": assignments,
+                "diagnostics": {"degraded": false, "notes": []},
+                "disjointness": {"disjoint": true, "conflicts": []},
+            }))?,
+            Some(repo.path()),
+        )?;
+        assert_eq!(loaded.plan.max_gate_corrections, 2);
+        assert_eq!(loaded.plan.max_child_retries, 0);
+        let schedule =
+            validated_scheduler_assignment_schedule(&loaded.plan, &loaded.plan_metadata)?;
+        let topology = coordination_topology_from_plan(&loaded.plan, &schedule);
+        assert_eq!(topology.derived_coordination_depth, 3);
+        assert!(has_multiple_independent_assignment_scopes(
+            &schedule,
+            &loaded.plan_metadata,
+        ));
+        let (plan, reports, inspections) = publication_proof_for_plan(loaded.plan)?;
+        let [planning, first, second] = plan.assignments.as_slice() else {
+            bail!("expected one planning and two execution coordinators");
+        };
+        assert_eq!(planning.phase, AssignmentPhase::Planning);
+        for coordinator in [first, second] {
+            assert!(is_managed_execution_coordinator(coordinator));
+            assert_eq!(coordinator.worker_assignments.len(), 2);
+        }
+        assert!(terminal_publishable(
+            true,
+            SupervisorRuntime::Codex,
+            SupervisorExecutionRuntime::Verified,
+            &plan,
+            &reports,
+            &inspections,
+        ));
         Ok(())
     }
 
